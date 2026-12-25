@@ -1,0 +1,254 @@
+# Builds and tries Sanderling on a Mac with Apple silicon. It publishes nothing.
+name: Mac
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version for people to download, such as 0.1.0-preview.1. Empty for a test
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-${{ github.ref }}-${{ inputs.version }}
+
+jobs:
+  mac:
+    if: github.event_name != 'push' || github.ref_type == 'tag' || contains(github.event.head_commit.message, '[mac]') || contains(github.event.head_commit.message, '[mac package]')
+    runs-on: macos-15
+    timeout-minutes: 150
+    env:
+      CARGO_INCREMENTAL: 0
+      # The oldest version of macOS it is for.
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+      # For the names of functions in reports of crashes.
+      CARGO_PROFILE_RELEASE_STRIP: none
+      IS_PACKAGE: ${{ github.ref_type == 'tag' || inputs.version != '' || contains(github.event.head_commit.message, '[mac package]') }}
+      # What is only tried out is also packed when a test fails, so that one run says all there is to say.
+      IS_TRIAL: ${{ github.ref_type != 'tag' }}
+    steps:
+      - &code
+        uses: actions/checkout@v4
+      - run: mkdir report
+      # First, as nothing else is worth its time without it.
+      - name: Take the certificate
+        if: env.IS_PACKAGE == 'true'
+        env:
+          SIGNING: ${{ secrets.MAC_SIGNING }}
+        run: |
+          [ -n "$SIGNING" ] || { echo "The secret MAC_SIGNING is missing."; exit 1; }
+          # Made by packaging/macos/certificate.ps1. GitHub only hides the whole from the log.
+          part() { printf %s "$SIGNING" | base64 -D | python3 -c 'import json, sys; print(json.load(sys.stdin)[sys.argv[1]], end="")' "$1"; }
+          PASSWORD=$(part password)
+          echo "::add-mask::$PASSWORD"
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          secret=$(openssl rand -hex 24)
+          part certificate | base64 -D > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$secret" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$secret" "$keychain"
+          security import "$RUNNER_TEMP/certificate.p12" -P "$PASSWORD" -f pkcs12 -k "$keychain" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/certificate.p12"
+          # What stands between that certificate and Apple's, if this machine does not have it.
+          curl -sSfLo "$RUNNER_TEMP/between.cer" https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
+          security import "$RUNNER_TEMP/between.cer" -k "$keychain" || true
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$secret" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          name=$(security find-identity -v -p codesigning "$keychain" | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -1)
+          [ -n "$name" ] || { echo "The secret holds no Developer ID Application certificate with its key."; exit 1; }
+          echo "SANDERLING_SIGN_AS=$name" >> "$GITHUB_ENV"
+      - name: About this machine, and room on its disk
+        run: |
+          {
+            sw_vers; sysctl hw.memsize hw.ncpu; xcodebuild -version; df -h /
+            system_profiler SPDisplaysDataType SPAudioDataType
+          } | tee report/machine.txt
+          # The simulators and what is for Android take about 40 GB. Nothing here uses them.
+          sudo rm -rf /Library/Developer/CoreSimulator "$HOME/Library/Developer/CoreSimulator" "$HOME/Library/Android" &
+          sleep 40; df -h /
+      - &restore
+        uses: actions/cache/restore@v4
+        with:
+          path: &cached |
+            ~/.cargo/registry
+            target
+          key: mac-${{ github.run_id }}
+          restore-keys: mac-
+      - run: python3 packaging/macos/unchanged.py before
+      # Small, and without the browser: what fails here would be hard to find in it.
+      - name: Test video, sound and WebGL by themselves
+        id: parts
+        run: |
+          code=0
+          # How late waits end, as usual and with the strictest timers for the whole program.
+          cargo test --release --locked -p sanderling-media --lib timings -- --ignored --nocapture 2>&1 | grep -A40 '^running' || true
+          taskpolicy -l 0 cargo test --release --locked -p sanderling-media --lib timings -- --ignored --nocapture 2>&1 | grep -A40 '^running' || true
+          cargo test --release --locked -p sanderling-media --no-fail-fast 2>&1 | tee report/media.txt || {
+            code=1
+            # How pictures and time went.
+            cargo run --release --locked -p sanderling-media --example probe -- --steps media/tests/files/index-first.mp4 2>&1 | tail -80 | tee report/media-steps.txt
+          }
+          RUST_LOG=info cargo test --release --locked -p sanderling-picture --no-fail-fast -- --nocapture 2>&1 | tee report/picture.txt || code=1
+          cargo test --release --locked -p sanderling-shader -p sanderling-webgl --no-fail-fast 2>&1 | tee report/webgl.txt || code=1
+          exit $code
+        shell: bash -o pipefail {0}
+        continue-on-error: true
+        timeout-minutes: 40
+      - name: Build the browser
+        id: build
+        run: cargo build --release --locked --bin sanderling
+      - name: Open pages in a window
+        id: pages
+        run: |
+          python3 packaging/macos/package.py app 0.0.0-test release
+          ditto -c -k --keepParent target/package/macos/Sanderling.app report/Sanderling.app.zip
+          CI=true packaging/macos/try.sh report/pages
+        continue-on-error: true
+        timeout-minutes: 16
+      # Now, because the tests take longer and may be cancelled.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pages
+          path: report
+          retention-days: 7
+      - name: Build the tests
+        id: tests-build
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          cargo test --release --locked --no-run
+          cargo test --release --locked --no-run -p sanderling-media
+          cargo test --release --locked --no-run -p sanderling-picture
+          cargo test --release --locked --no-run -p sanderling-shader -p sanderling-webgl
+          python3 packaging/macos/unchanged.py after
+      # Kept even if something fails, so that the next run does not have to build Servo again.
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: *cached
+          key: mac-${{ github.run_id }}
+      # Macs answer only at 127.0.0.1 by themselves. The tests of processes need a second site.
+      - run: sudo ifconfig lo0 alias 127.0.0.2
+      - name: Test the browser
+        id: tests
+        if: always() && steps.tests-build.outcome == 'success'
+        run: cargo test --release --locked --no-fail-fast 2>&1 | tee report/tests.txt
+        shell: bash -o pipefail {0}
+        timeout-minutes: 40
+      - name: Test video more often
+        if: always() && steps.tests-build.outcome == 'success'
+        run: |
+          for round in 1 2 3 4; do
+            cargo test --release --locked --test media 2>&1 | grep -A60 '^running'
+          done | tee report/video.txt
+          ! grep -q FAILED report/video.txt
+        shell: bash -o pipefail {0}
+        timeout-minutes: 10
+      # Its collector looks for objects on the stacks of threads, which each system has elsewhere.
+      - name: Test the JavaScript engine's memory
+        if: always() && steps.tests-build.outcome == 'success'
+        run: cargo test --release --manifest-path js/servo/mozjs/Cargo.toml --test reflectors --test handle_gc 2>&1 | tee report/engine.txt
+        shell: bash -o pipefail {0}
+        timeout-minutes: 15
+        continue-on-error: true
+
+      # What people download. Without the secrets the app gets a signature that is only good here.
+      - uses: actions/cache@v4
+        if: (success() || env.IS_TRIAL == 'true' && !cancelled()) && steps.build.outcome == 'success' && env.IS_PACKAGE == 'true'
+        id: about
+        with:
+          path: about
+          key: cargo-about-0.9.3-mac
+      - if: (success() || env.IS_TRIAL == 'true' && !cancelled()) && env.IS_PACKAGE == 'true' && steps.about.outputs.cache-hit != 'true'
+        run: cargo install cargo-about --version 0.9.3 --locked --features cli --root about
+      - name: Make the packages
+        if: (success() || env.IS_TRIAL == 'true' && !cancelled()) && steps.build.outcome == 'success' && env.IS_PACKAGE == 'true'
+        env:
+          SIGNING: ${{ secrets.MAC_SIGNING }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          part() { printf %s "$SIGNING" | base64 -D | python3 -c 'import json, sys; print(json.load(sys.stdin)[sys.argv[1]], end="")' "$1"; }
+          if [ -n "$SIGNING" ]; then KEY_ID=$(part key_id); ISSUER=$(part issuer); fi
+          export PATH="$PWD/about/bin:$PATH"
+          version="${GITHUB_REF_NAME#v}"
+          [ "$GITHUB_REF_TYPE" = tag ] || version="0.0.0-test.g$(git rev-parse --short HEAD)"
+          [ -z "$VERSION" ] || version="$VERSION"
+          cargo build --profile preview --locked --bin sanderling
+          cargo build --profile preview --locked -p sanderling-release
+          python3 packaging/macos/package.py app "$version"
+          folder=target/package/macos
+          check() {
+            xcrun notarytool submit "$1" --key "$RUNNER_TEMP/key.p8" --key-id "$KEY_ID" --issuer "$ISSUER" --wait --timeout 30m --output-format json | tee answer.json
+            [ "$(plutil -extract status raw answer.json)" = Accepted ] && return
+            xcrun notarytool log "$(plutil -extract id raw answer.json)" --key "$RUNNER_TEMP/key.p8" --key-id "$KEY_ID" --issuer "$ISSUER"
+            return 1
+          }
+          # Apple's answer goes into the app, so that it also opens without a network.
+          if [ -n "$SIGNING" ] && [ -n "$SANDERLING_SIGN_AS" ]; then
+            part key > "$RUNNER_TEMP/key.p8"
+            ditto -c -k --keepParent $folder/Sanderling.app app.zip
+            check app.zip
+            xcrun stapler staple $folder/Sanderling.app
+            python3 packaging/macos/package.py pack "$version"
+            check $folder/*.dmg
+            xcrun stapler staple $folder/*.dmg
+            rm "$RUNNER_TEMP/key.p8"
+            spctl --assess --type execute --verbose $folder/Sanderling.app
+            # The image has changed since.
+            (cd $folder && shasum -a 256 *.dmg *.tar.zst > SHA256SUMS-macos.txt)
+          else
+            python3 packaging/macos/package.py pack "$version"
+          fi
+          cat $folder/SHA256SUMS-macos.txt
+      - uses: actions/upload-artifact@v4
+        if: (success() || env.IS_TRIAL == 'true' && !cancelled()) && steps.build.outcome == 'success' && env.IS_PACKAGE == 'true'
+        with:
+          name: package-macos
+          path: |
+            target/package/macos/*.dmg
+            target/package/macos/*.tar.zst
+            target/package/macos/SHA256SUMS-macos.txt
+          retention-days: 7
+      - name: Keep what is known about failures
+        if: always()
+        run: cp -R "$HOME/Library/Logs/DiagnosticReports" report/crashes 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report
+          path: |
+            report
+            !report/Sanderling.app.zip
+          retention-days: 7
+      - name: Say how it went
+        if: always()
+        run: |
+          grep -hE '^test .*FAILED|^test result: FAILED|panicked at|^error' report/*.txt | sort -u | head -150 || true
+          [ "${{ steps.parts.outcome }} ${{ steps.pages.outcome }}" = "success success" ]
+
+  video:
+    if: github.event_name == 'push' && contains(github.event.head_commit.message, '[mac video]')
+    runs-on: macos-15
+    timeout-minutes: 40
+    env:
+      CARGO_INCREMENTAL: 0
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+      CARGO_PROFILE_RELEASE_STRIP: none
+    steps:
+      - *code
+      - *restore
+      - run: python3 packaging/macos/unchanged.py before
+      - run: cargo test --release --locked --test media --no-run
+      # Several at once, so that they get into each other's way.
+      - run: |
+          for i in 1 2 3; do
+            (
+              for round in 1 2 3 4 5 6 7; do cargo test --release --locked --test media || break; done
+              SANDERLING_MEDIA_ONLY='source*40' cargo test --release --locked --test media
+            ) > report/video-$i.txt 2>&1 &
+          done
+          wait
+          grep -hvE '^warning|^ *(\||=|-->|[0-9]+ \|)' report/video-*.txt
+          ! grep -q FAILED report/video-*.txt

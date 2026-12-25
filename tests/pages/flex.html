@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>flex running</title>
+<!-- The expected sizes are Chrome's. The page shows "flex ready" there too. -->
+<style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font: 10px/12px sans-serif }
+    .flex { display: flex; column-gap: 3px }
+    .icon { width: 50px; height: 5px; flex-shrink: 0 }
+    span { display: inline-block; height: 10px }
+    .page { display: grid; grid-template-columns: 300px minmax(0, 1fr); column-gap: 16px; width: 900px }
+    .column { display: grid }
+    li { display: flex; align-items: center; column-gap: 10px }
+    .title { display: flex; width: 100%; flex-direction: column }
+    .clamped { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden }
+</style>
+<body>
+<!-- The Trending column of yahoo.com. -->
+<div class="page">
+    <section class="column" id="column"><div><ol><li>
+        <div class="icon"></div>
+        <div class="title"><a class="clamped"><p class="clamped" id="headline"></p></a></div>
+        <div>New</div>
+    </li></ol></div></section>
+    <main>Main</main>
+</div>
+<script>
+// Each case: its items, then the min-content and max-content width of the container, on a
+// single line and with `flex-wrap: wrap`.
+const cases = [
+    ["an icon and text", "I T", [93, 123, 50, 123]],
+    ["only text", "T", [40, 70, 40, 70]],
+    ["text and one word", "T W", [58, 88, 40, 88]],
+    ["text with width 100%", "I T:width:100%", [93, 123, 50, 123]],
+    ["text that cannot shrink", "T:flex-shrink:0 T", [83, 143, 40, 143]],
+    ["text that shrinks half", "T:flex-shrink:.5 W", [58, 88, 40, 88]],
+    ["flex: 1", "I T:flex:1", [93, 123, 50, 123]],
+    ["flex: 2 and flex: 1", "T:flex:2 W:flex:1", [58, 88, 40, 88]],
+    ["flex: 1 1 0px", "I T:flex:1_1_0px", [93, 123, 50, 123]],
+    ["flex: 0 1 0px", "I T:flex:0_1_0px", [93, 93, 50, 93]],
+    ["flex: 0 0 200px", "I T:flex:0_0_200px", [253, 253, 50, 253]],
+    ["flex: 0 1 200px", "I T:flex:0_1_200px", [93, 123, 50, 123]],
+    ["flex: 1 1 200px", "I T:flex:1_1_200px", [93, 123, 50, 123]],
+    ["flex: 0 0 50%", "T:flex:0_0_50% T:flex:0_0_50%", [83, 143, 40, 143]],
+    ["a grow factor below 1", "I T:flex:.5_1_0px", [93, 123, 50, 123]],
+    ["width", "I T:width:200px", [253, 253, 200, 253]],
+    ["max-width", "I T:max-width:45px", [93, 98, 50, 98]],
+    ["min-width", "I T:min-width:60px", [113, 123, 60, 123]],
+    ["overflow", "I T:overflow:hidden", [93, 123, 50, 123]],
+    ["no wrapping", "I T:white-space:nowrap", [123, 123, 70, 123]],
+    ["margins", "I T:margin:0_7px", [107, 137, 54, 137]],
+    ["nothing", "", [0, 0, 0, 0]],
+];
+// Boxes instead of words, so that no font is involved.
+const word = width => `<span style="width:${width}px"></span>`;
+const items = {
+    I: style => `<div class="icon" style="${style}"></div>`,
+    T: style => `<div style="${style}">${word(20)}${word(40)}${word(10)}</div>`,
+    W: style => `<div style="${style}">${word(15)}</div>`,
+};
+const errors = [];
+for (const [name, content, expected] of cases) {
+    const html = content.split(" ").filter(Boolean).map(item => items[item[0]](item.slice(2).replaceAll("_", " "))).join("");
+    const actual = [];
+    for (const wrap of ["nowrap", "wrap"]) {
+        for (const width of ["min-content", "max-content"]) {
+            const flex = document.createElement("div");
+            flex.className = "flex";
+            flex.style.cssText = `flex-wrap: ${wrap}; width: ${width}`;
+            flex.innerHTML = html;
+            document.body.append(flex);
+            actual.push(Math.round(flex.getBoundingClientRect().width));
+            flex.remove();
+        }
+    }
+    if (`${actual}` != `${expected}`) errors.push(`${name}: ${actual} instead of ${expected}`);
+}
+headline.innerHTML = Array(12).fill(word(40)).join(" ");
+const width = column.firstElementChild.getBoundingClientRect().width;
+if (width != 300) errors.push(`the column is ${width} wide`);
+document.title = errors.length ? errors.join("; ") : "flex ready";
+</script>

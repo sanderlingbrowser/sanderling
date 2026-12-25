@@ -1,0 +1,12 @@
+{
+  // Used by tests/extensions.rs. May use only the page that the user clicks its button on.
+  "manifest_version": 3,
+  "name": "Test of clicks",
+  "version": "1.0",
+  "permissions": ["activeTab", "scripting"],
+  "optional_permissions": ["bookmarks"],
+  "optional_host_permissions": ["https://*.example/*"],
+  "action": { "default_title": "Click here" },
+  "background": { "service_worker": "worker.js" },
+  "chrome_url_overrides": { "newtab": "new.html" }
+}

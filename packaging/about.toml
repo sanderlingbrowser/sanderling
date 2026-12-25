@@ -1,0 +1,17 @@
+# Which licenses the Windows package may contain. cargo-about fails on any other.
+targets = ["x86_64-pc-windows-msvc"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "BSD-3-Clause",
+    "BSD-2-Clause",
+    "Zlib",
+    "ISC",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+]

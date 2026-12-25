@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<title>variables</title>
+<div><p id="first">one</p><p>two</p><p id="last">three</p></div>
+<script>
+// Enough variables for the browser to remember its comparisons of the whole set.
+const root = document.documentElement;
+for (let i = 0; i < 40; i++) root.style.setProperty(`--unused-${i}`, `${i}px`);
+const sheet = document.createElement("style");
+sheet.textContent = "p { color: var(--ink); }";
+document.head.append(sheet);
+
+const wrong = [];
+const colors = ["rgb(1, 2, 3)", "rgb(4, 5, 6)"];
+const colorOf = (id) => getComputedStyle(document.getElementById(id)).color;
+// The same two sets of variables come back again and again. Asking for the color updates the styles.
+for (let turn = 0; turn < 12; turn++) {
+  const color = colors[turn % 2];
+  root.style.setProperty("--ink", color);
+  for (const id of ["first", "last"]) {
+    if (colorOf(id) !== color) wrong.push(`turn ${turn}, ${id}: ${colorOf(id)}`);
+  }
+}
+document.title = wrong.length ? `wrong: ${wrong.join("; ")}` : "variables ready";
+</script>

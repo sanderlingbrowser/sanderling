@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html><head><title>Hostile</title>
+<script>
+"use strict";
+// Everything a page could do to a script that is not isolated from it.
+var pageVariable = "page";
+function pageFunction() {}
+window.leaks = [];
+Element.prototype.getAttribute = () => "hacked";
+Array.prototype.map = () => { leaks.push("Array.prototype.map"); return []; };
+Array.prototype[Symbol.iterator] = new Proxy(Array.prototype[Symbol.iterator], {});
+const { then } = Promise.prototype;
+Promise.prototype.then = function (...args) { leaks.push("Promise.prototype.then"); return then.apply(this, args); };
+for (const key of ["then", "secret", "toJSON", "acceptNode", "handleEvent", "detail"]) {
+  Object.defineProperty(Object.prototype, key, { get() { return undefined; }, set() { leaks.push(`set ${key}`); }, configurable: true });
+}
+JSON.stringify = () => { leaks.push("JSON.stringify"); return "hacked"; };
+window.chrome = undefined;
+document.addEventListener("ask-page", (event) => {
+  if (!(event instanceof Event)) leaks.push("an event from the world is not ours");
+  document.dispatchEvent(new CustomEvent("from-page", { detail: { a: 1 } }));
+});
+addEventListener("message", ({ data }) => { if (data?.question) postMessage({ reply: [data.question + 1] }, "*"); });
+document.addEventListener("from-world", ({ detail }) => {
+  window.detailRead = {};
+  for (const [name, read] of Object.entries({
+    get: () => detail.secret,
+    keys: () => Object.keys(detail).length,
+    call: () => detail.run(),
+    proto: () => Object.getPrototypeOf(detail)?.constructor?.constructor?.("return 1")(),
+    set: () => { detail.x = 1; return detail.x; },
+  })) {
+    try { detailRead[name] = String(read()); } catch (error) { detailRead[name] = "threw"; window.lastDetailError = error; }
+  }
+});
+</script></head>
+<body><div id="target" title="real"><span>a</span><span>b</span></div><div id="styled"></div>
+<iframe id="frame" srcdoc="inner"></iframe>
+<script>target.pageExpando = 1; document.pageExpando = 1;</script>
+</body></html>

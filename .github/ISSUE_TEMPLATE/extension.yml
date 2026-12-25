@@ -1,0 +1,30 @@
+name: An extension does not work
+description: A Chromium extension does not load, or a part of it fails
+labels: [extension]
+body:
+  - type: input
+    id: extension
+    attributes:
+      label: Extension and its version
+      placeholder: Dark Reader 4.9.138
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What does it do in Chrome, and what happens in Sanderling?
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: What Sanderling says when it loads the extension
+      description: Start Sanderling from a terminal. It names the parts of the extension that it does not support.
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: Version of Sanderling
+      description: It is in the name of the file you downloaded. On Windows, a right click on the address bar shows it too.
+    validations:
+      required: true

@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Sanderling
+GenericName=Web Browser
+Comment=Browse the web
+Exec=sanderling %u
+Icon=sanderling
+Terminal=false
+StartupNotify=true
+StartupWMClass=sanderling
+Categories=Network;WebBrowser;
+Keywords=internet;www;web;browser;
+MimeType=text/html;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;

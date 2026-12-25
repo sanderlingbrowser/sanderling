@@ -1,0 +1,17 @@
+[package]
+name = "sanderling-passkeys"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Passkeys and security keys, with the help of Windows"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WindowsWebServices",
+    "Win32_System_LibraryLoader",
+] }

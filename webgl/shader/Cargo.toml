@@ -1,0 +1,15 @@
+[package]
+name = "sanderling-shader"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Translates the shaders of WebGL pages, after ANGLE has checked them, for wgpu."
+
+[dependencies]
+naga = "31"
+
+[dev-dependencies]
+naga = { version = "31", features = ["msl-out", "spv-out", "wgsl-out"] }
+pollster = "0.4"
+wgpu = { version = "31", default-features = false, features = ["metal", "naga-ir", "std", "vulkan"] }

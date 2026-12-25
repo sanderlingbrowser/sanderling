@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="script-src 'unsafe-inline'">
+<title>webassembly failed</title>
+<script>
+const empty = new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]);
+
+async function main() {
+  let refused = 0;
+  try {
+    new WebAssembly.Module(empty);
+  } catch (e) {
+    refused += e instanceof WebAssembly.CompileError;
+  }
+  await WebAssembly.compile(empty).catch(e => { refused += e instanceof WebAssembly.CompileError; });
+  await WebAssembly.instantiate(empty).catch(e => { refused += e instanceof WebAssembly.CompileError; });
+  document.title = refused === 3 ? "webassembly forbidden" : `webassembly failed: ${refused} of 3 refused`;
+}
+
+main();
+</script>
+</head>
+<body></body>
+</html>

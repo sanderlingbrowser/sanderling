@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<!-- Things that broke on popular sites. The server sends this with a policy that only lets styles
+     with the nonce through. The title says what is wrong. -->
+<html>
+<meta charset="utf-8">
+<title>not done</title>
+<link rel="stylesheet" href="/linked.css" nonce="abc_D-1">
+<style nonce="abc_D-1">
+  body { font: 20px sans-serif; font-variant-numeric: tabular-nums; }
+  li, .line { width: max-content; }
+  li { list-style-position: inside; }
+  .code { counter-reset: line 9; }
+  .code .line::before { counter-increment: line; content: counter(line); }
+  .chapter { counter-reset: section; }
+  .chapter::before { counter-increment: chapter; content: ""; }
+  .chapter p { width: max-content; counter-increment: section; }
+  .chapter p::before { content: counters(section, "–") "/" counter(section, upper-roman); }
+  .greek { list-style-type: lower-greek; }
+  .roman { list-style-type: upper-roman; }
+  q { quotes: "aaaa" "b" "cccccc" "dd"; }
+  .any { width: min-content; overflow-wrap: anywhere; }
+  .long { width: 100px; overflow-wrap: break-word; }
+  #box { width: 100px; height: 20px; opacity: 1; }
+</style>
+<body>
+<ol id="plain"><li>x</li><li>x</li><li>x</li></ol>
+<ol id="from" start="98"><li>x</li><li value="1000">x</li><li>x</li></ol>
+<ol id="down" reversed><li>x</li><li>x</li><li>x</li></ol>
+<ol id="greek" class="greek"><li>x</li><li>x</li></ol>
+<ol id="roman" class="roman" start="88"><li>x</li><li>x</li></ol>
+<div class="code"><div class="line"></div><div class="line"></div></div>
+<div class="chapter"><p></p><p></p><p></p><p></p></div>
+<q id="quote">x<q>x</q></q>
+<div id="any" class="any">abcW</div>
+<div id="long" class="long">a_word_that_is_much_longer_than_its_box</div>
+<img id="missing" src="/missing.png" alt="Missing">
+<table id="table"><tr><td style="height: 60px"></td><td style="padding: 0"><div>x</div></td></tr></table>
+<div id="box"></div>
+<script src="/popular.js"></script>
+</body>
+</html>

@@ -1,0 +1,1 @@
+window.stub = location.protocol;

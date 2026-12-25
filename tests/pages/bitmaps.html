@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<title>Bitmaps</title>
+<!-- Pictures of createImageBitmap that wait before they are used, and that are used more than once.
+     tests/bitmaps.rs opens this, and any other browser can too. The title says what went wrong. -->
+<script>
+"use strict";
+const SIZE = 512;
+const gl = document.createElement("canvas").getContext("webgl2");
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function same(what, found, expected) {
+    if (!expected.every((n, i) => Math.abs(found[i] - n) <= 1)) throw `${what}: ${[...found]}, not ${expected}`;
+}
+
+/** A picture whose upper half is red and whose lower half is `lower`, as a file. */
+function file(lower) {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = SIZE;
+    const context = canvas.getContext("2d");
+    context.fillStyle = "red";
+    context.fillRect(0, 0, SIZE, SIZE / 2);
+    context.fillStyle = lower;
+    context.fillRect(0, SIZE / 2, SIZE, SIZE / 2);
+    return new Promise((resolve) => canvas.toBlob(resolve));
+}
+
+/** The pixels near the first and the last corner of what is in the bound texture. */
+function corners(texture) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+    const read = (at) => {
+        const pixel = new Uint8Array(4);
+        gl.readPixels(at, at, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+        return [...pixel];
+    };
+    return [...read(5), ...read(SIZE - 5)];
+}
+
+function upload(bitmap, inParts) {
+    const texture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    if (inParts) {
+        gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, SIZE, SIZE);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
+    } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
+    }
+    return corners(texture);
+}
+
+function drawn(bitmap) {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = SIZE;
+    const context = canvas.getContext("2d");
+    context.drawImage(bitmap, 0, 0);
+    const pixel = (at) => context.getImageData(at, at, 1, 1).data;
+    return [...pixel(5), ...pixel(SIZE - 5)];
+}
+
+async function run() {
+    const red = [255, 0, 0, 255], green = [0, 255, 0, 255], blue = [0, 0, 255, 255];
+    const picture = await createImageBitmap(await file("lime"));
+    // Long enough for the browser to let go of the pixels.
+    await pause(1500);
+    same("size after a while", [picture.width, picture.height], [SIZE, SIZE]);
+    for (let i = 0; i < 5; i++) same(`upload ${i}`, upload(picture, i % 2), [...red, ...green]);
+    same("drawn after uploads", drawn(picture), [...red, ...green]);
+    same("uploaded after drawing", upload(picture, true), [...red, ...green]);
+    for (let i = 0; i < 30; i++) {
+        same(`uploaded in turns ${i}`, upload(picture, false), [...red, ...green]);
+        same(`drawn in turns ${i}`, drawn(picture), [...red, ...green]);
+    }
+
+    const flipped = await createImageBitmap(await file("blue"), { imageOrientation: "flipY" });
+    same("uploaded at once", upload(flipped, false), [...blue, ...red]);
+    const copy = await createImageBitmap(flipped);
+    same("a copy after the upload", drawn(copy), [...blue, ...red]);
+    await pause(1500);
+    same("a structured clone", drawn(structuredClone(flipped)), [...blue, ...red]);
+
+    const atlas = await createImageBitmap(await file("blue"));
+    for (const [row, color] of [[0, red], [SIZE / 2, blue], [0, red], [SIZE / 2, blue]]) {
+        gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+        gl.pixelStorei(gl.UNPACK_SKIP_ROWS, row);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 16, 16, 0, gl.RGBA, gl.UNSIGNED_BYTE, atlas);
+        gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
+        same(`a tile from row ${row}`, corners(gl.getParameter(gl.TEXTURE_BINDING_2D)), color);
+    }
+
+    const small = await createImageBitmap(await file("lime"), 0, SIZE / 2, SIZE, SIZE / 2);
+    await pause(1500);
+    same("a part", drawn(small), [...green]);
+    same("size of a part", [small.width, small.height], [SIZE, SIZE / 2]);
+    const moved = structuredClone(small, { transfer: [small] });
+    same("moved away", [small.width, small.height], [0, 0]);
+    same("moved", drawn(moved), [...green]);
+
+    picture.close();
+    same("closed", [picture.width, picture.height], [0, 0]);
+    if (gl && gl.getError()) throw "an error of WebGL";
+    return "all right";
+}
+
+run().catch((error) => error).then((result) => { document.title = result; });
+</script>

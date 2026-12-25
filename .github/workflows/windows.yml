@@ -1,0 +1,146 @@
+# Builds and tests Sanderling on Windows, away from anyone's own computer.
+# Started by hand, or by a push to main.
+name: Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore: [.github/workflows/draft.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: windows-2022
+    timeout-minutes: 300
+    env:
+      CARGO_INCREMENTAL: 0
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        with:
+          path: &cached |
+            ~/.cargo/registry
+            target
+          key: windows-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ github.run_id }}
+          restore-keys: windows-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
+      - run: cargo build --release --locked
+      - run: cargo test --release --locked --no-run
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sanderling-windows
+          path: target/release/*.exe
+          retention-days: 7
+      # Kept even if a test fails, so that the next run does not have to build Servo again.
+      - uses: actions/cache/save@v4
+        with:
+          path: *cached
+          key: windows-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ github.run_id }}
+      # These machines have no graphics card. Mesa draws without one. It has to be next to the
+      # programs that use it: the browser, and the tests that contain it.
+      - name: Get Mesa, for drawing without a graphics card
+        shell: bash
+        env:
+          VERSION: 25.3.1
+          SHA256: f9b13c94fc80e2ceeca8325441d0ea3859af4ad36182993e1fa96fe9740edf80
+        run: |
+          curl -sSfLo "$RUNNER_TEMP/mesa.7z" "https://github.com/pal1000/mesa-dist-win/releases/download/$VERSION/mesa3d-$VERSION-release-msvc.7z"
+          echo "$SHA256 *$RUNNER_TEMP/mesa.7z" | sha256sum --check
+          7z x -y "-o$RUNNER_TEMP/mesa" "$RUNNER_TEMP/mesa.7z" 'x64/*' > /dev/null
+          cp "$RUNNER_TEMP"/mesa/x64/{opengl32,libgallium_wgl}.dll target/release/
+      # WebGL draws with Vulkan. Mesa has a driver for it, but not the loader that finds drivers,
+      # vulkan-1.dll. Chrome, which these machines have, brings one. The driver goes in the
+      # registry, because the loader ignores environment variables for administrators.
+      - name: Get Vulkan, for WebGL without a graphics card
+        shell: pwsh
+        run: |
+          $loader = Get-ChildItem "$env:ProgramFiles\Google\Chrome\Application\*\vulkan-1.dll" | Select-Object -First 1
+          if (-not $loader) { throw "Chrome has no vulkan-1.dll" }
+          Copy-Item $loader target\release\
+          $drivers = "HKLM:\SOFTWARE\Khronos\Vulkan\Drivers"
+          New-Item $drivers -Force | Out-Null
+          New-ItemProperty $drivers -Name "$env:RUNNER_TEMP\mesa\x64\lvp_icd.x86_64.json" -Value 0 -PropertyType DWord -Force | Out-Null
+      - name: Put Mesa and Vulkan next to the tests
+        shell: bash
+        run: |
+          # Newer versions of Cargo give each test a folder of its own.
+          find target/release -mindepth 2 -name '*.exe' -printf '%h\n' | sort -u | while read -r folder; do
+            cp "$RUNNER_TEMP"/mesa/x64/{opengl32,libgallium_wgl}.dll target/release/vulkan-1.dll "$folder"
+          done
+      # Before the long ones: installing, updating and going back.
+      - run: cargo test --release --locked -p sanderling-updater -p sanderling-release
+      # All tests in `tests`, with pages in the sandbox, as in the browser that people get. The most
+      # important ones come first. One that hangs does not stop the others.
+      - name: Test with pages in the sandbox
+        if: ${{ !cancelled() }}
+        timeout-minutes: 45
+        shell: pwsh
+        env:
+          GALLIUM_DRIVER: llvmpipe
+          SANDERLING_PAGE_ERRORS: ${{ runner.temp }}\page-errors.txt
+        run: |
+          $program = Join-Path $PWD 'target\release\sanderling.exe'
+          if (-not (Test-Path $program)) { throw 'The browser was not built' }
+          $env:SANDERLING_CONTENT_PROGRAM = $program
+          $first = 'processes', 'media', 'webgl2', 'ad_blocking', 'extensions'
+          $others = Get-ChildItem tests\*.rs | ForEach-Object BaseName | Where-Object { $_ -notin $first }
+          $failed = @()
+          foreach ($name in $first + $others) {
+            Write-Host "::group::$name"
+            $test = Start-Process cargo "test --release --locked --test $name" -NoNewWindow -PassThru
+            $null = $test.Handle
+            $result = 'passed'
+            if (-not $test.WaitForExit(240000)) {
+              taskkill /T /F /PID $test.Id | Out-Null
+              $result = 'took too long'
+            } elseif ($test.ExitCode -ne 0) { $result = 'failed' }
+            Start-Sleep -Milliseconds 500
+            $left = @(Get-Process sanderling -ErrorAction SilentlyContinue)
+            if ($left) {
+              $result += ", and left $($left.Count) processes behind"
+              $left | Stop-Process -Force -ErrorAction SilentlyContinue
+            }
+            if (Test-Path $env:SANDERLING_PAGE_ERRORS) {
+              Get-Content $env:SANDERLING_PAGE_ERRORS -Tail 40
+              Remove-Item $env:SANDERLING_PAGE_ERRORS -ErrorAction SilentlyContinue
+            }
+            Write-Host '::endgroup::'
+            Write-Host "$name $result"
+            if ($result -ne 'passed') {
+              $failed += "$name $result"
+              # Once more with everything it says, because a test that aborts keeps that to itself.
+              Write-Host "::group::$name again"
+              $env:RUST_BACKTRACE = '1'
+              $test = Start-Process cargo "test --release --locked --test $name -- --nocapture" -NoNewWindow -PassThru
+              $null = $test.Handle
+              if (-not $test.WaitForExit(240000)) { taskkill /T /F /PID $test.Id | Out-Null }
+              Write-Host '::endgroup::'
+              Remove-Item Env:RUST_BACKTRACE
+              Write-Host "The second time, $name ended with $($test.ExitCode)"
+              Get-Process sanderling -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            }
+          }
+          if ($failed) {
+            Write-Host 'What Windows wrote down of crashes:'
+            Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000 } -MaxEvents 5 -ErrorAction SilentlyContinue | ForEach-Object Message
+          }
+          if ($failed) { throw "With the sandbox: $($failed -join '; ')" }
+      # The tests of the browser's parts, and some with the sandbox turned off, as a setting allows.
+      # `crash` and `closed_frames` need the pages in their own process.
+      - name: Test the parts, and pages without the sandbox
+        if: ${{ !cancelled() }}
+        timeout-minutes: 30
+        run: >-
+          cargo test --release --locked --no-fail-fast --lib --bins --test processes --test media
+          --test webgl2 --test extensions --test crash --test closed_frames
+        env:
+          # Draw on the processor.
+          GALLIUM_DRIVER: llvmpipe
+          SANDERLING_PROCESSES: 0

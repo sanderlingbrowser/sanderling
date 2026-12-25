@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>loading</title>
+<style>
+  body { margin: 20px; font: 16px/24px sans-serif; background: #fff; color: #000 }
+  div[contenteditable] { width: 300px; min-height: 72px; margin-bottom: 20px; outline: none }
+  p { margin: 0 }
+</style>
+<!-- Like the editor of Gemini: an empty paragraph with a line break to click into. -->
+<div id="paragraphs" contenteditable="true"><p><br></p></div>
+<div id="empty" contenteditable="true"></div>
+<!-- Like the editors that change the document themselves. -->
+<div id="own" contenteditable="true"><p><br></p></div>
+<script>
+  const log = [];
+  const place = (node, offset) => (node.data ?? node.nodeName) + ':' + offset;
+  for (const type of ['beforeinput', 'input', 'compositionend'])
+    document.addEventListener(type, event => {
+      const range = event.getTargetRanges?.()[0];
+      log.push([type, event.inputType, event.data, event.isTrusted,
+        range ? place(range.startContainer, range.startOffset) + ' ' +
+          place(range.endContainer, range.endOffset) : ''].join('|'));
+    });
+  own.addEventListener('beforeinput', event => {
+    event.preventDefault();
+    const paragraph = own.firstChild;
+    if (event.inputType === 'insertText')
+      paragraph.textContent += event.data.toUpperCase();
+    getSelection().collapse(paragraph, paragraph.childNodes.length);
+  });
+  const selected = () => {
+    const selection = getSelection();
+    return place(selection.anchorNode, selection.anchorOffset) + ' ' +
+      place(selection.focusNode, selection.focusOffset);
+  };
+  document.title = 'ready';
+</script>

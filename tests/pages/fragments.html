@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<title>fragments loading</title>
+<div id="host"></div>
+<script>
+  // Sanderling reads simple markup itself and leaves the rest to the full parser. This sets the
+  // same markup twice, the second time with a comment that only the full parser accepts, and
+  // checks that both give the same nodes.
+  const MARKUP = [
+    '<b>x</b>y',
+    '<div class="a b" id=q data-x="1">t<p>one</p><p>two &amp; &lt;b&gt;</p></div>',
+    '<ul><li>a</li><li>b<ul><li>c</li></ul></li></ul>',
+    '<button type=button disabled>Go</button><input type="checkbox" checked><input value="v&quot;w">',
+    '<a href="/x?y=1&amp;z=2" title=\'q\'>l<b>m</b></a><br><hr><img alt="i" width=10>',
+    '<p style="color: red">red</p>',
+    '<label>n<input name=a value=b></label>',
+    '<h2>a<span>b</span></h2><section><h3>c</h3></section>',
+    '<br id=x/>',
+    // Only the full parser gets these right.
+    '<p>a<div>b</div></p>',
+    '<table><tr><td>x</td></tr></table>',
+    '<b><i>x</b></i>',
+    '<li>a<li>b',
+    '&copy;&notit;',
+    '<svg><a>x</a></svg>',
+    '<x-y>c</x-y>',
+    '<div onclick="1">e</div>',
+    '<select><option>1</select>',
+  ];
+  // The content of these is text, not markup.
+  const TEXT_ONLY = ["textarea", "title", "style", "xmp", "noscript", "iframe", "script"];
+  const PARENTS = [
+    "div", "p", "span", "li", "td", "th", "button", "a", "ul", "body", "form", "pre", "label",
+    "h1", "fieldset", "dd", "x-z", "table", "tr", "select", "option", "template", ...TEXT_ONLY,
+  ];
+  const host = document.getElementById("host");
+  const problems = [];
+  const check = (what, ok) => ok || problems.push(what);
+
+  const describe = (node) => {
+    if (node.nodeType === Node.TEXT_NODE) return JSON.stringify(node.data);
+    if (node.nodeType === Node.COMMENT_NODE) return "";
+    const attributes = Array.from(node.attributes, (a) => `${a.name}=${a.value}`);
+    const place = [node.namespaceURI, node.localName, node.ownerDocument === document, node.isConnected];
+    return `<${place} ${attributes}>${children(node)}</>`;
+  };
+  const children = (node) => Array.from(node.childNodes, describe).join("");
+
+  for (const parent of PARENTS) {
+    for (const markup of MARKUP) {
+      for (const connected of [false, true]) {
+        const simple = document.createElement(parent);
+        const full = document.createElement(parent);
+        if (connected && parent !== "body") host.append(simple, full);
+        simple.innerHTML = markup;
+        const isText = TEXT_ONLY.includes(parent);
+        full.innerHTML = isText ? markup : markup + "<!---->";
+        check(`${markup} in ${parent}`, children(simple) === children(full));
+        if (isText) check(`text in ${parent}`, simple.childElementCount === 0);
+        host.replaceChildren();
+      }
+    }
+  }
+
+  host.innerHTML = "<div id=one><b>1</b></div>";
+  check("finding by id", document.getElementById("one")?.textContent === "1");
+  host.firstChild.outerHTML = "<p id=two>2</p>";
+  check("outerHTML", host.innerHTML === '<p id="two">2</p>');
+  host.firstChild.insertAdjacentHTML("afterend", "<p>3</p><p>4</p>");
+  check("insertAdjacentHTML", host.childElementCount === 3 && host.lastChild.textContent === "4");
+  host.innerHTML = "<form></form>";
+  const form = host.firstChild;
+  form.innerHTML = "<div><input name=i value=7></div>";
+  check("form owner", form.elements.i?.value === "7" && form.elements.i.form === form);
+  host.innerHTML = "<label><input type=checkbox checked> t</label>";
+  check("checked", host.querySelector("input").checked);
+  host.innerHTML = '<p style="color: rgb(1, 2, 3)">x</p>';
+  check("style attribute", getComputedStyle(host.firstChild).color === "rgb(1, 2, 3)");
+  const range = document.createRange().createContextualFragment("<i>x</i>");
+  check("createContextualFragment", range.firstChild.localName === "i");
+  const shadow = document.createElement("div").attachShadow({ mode: "open" });
+  shadow.innerHTML = "<b>s</b>";
+  check("shadow root", shadow.firstChild.localName === "b");
+
+  const observer = new MutationObserver((records) => {
+    observer.disconnect();
+    check("one mutation record", records.length === 1);
+    host.innerHTML =
+      '<img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7">';
+    const finish = () => {
+      document.title = problems.length ? `failed: ${problems.slice(0, 5).join("; ")}` : "fragments ready";
+    };
+    host.firstChild.onload = finish;
+    host.firstChild.onerror = () => {
+      problems.push("loading an image");
+      finish();
+    };
+  });
+  observer.observe(host, { childList: true, subtree: true });
+  host.innerHTML = "<div><b>a</b><b>b</b></div>";
+</script>

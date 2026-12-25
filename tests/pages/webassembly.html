@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>webassembly failed</title>
+<script>
+// memory: one page
+// env.add(a, b): imported; triple(n) uses it twice
+// sum(n): triple(1) + triple(2) + … + triple(n), in a loop
+// fill(b): sets the first 16 bytes of the memory to b, with a vector
+const base64 = "AGFzbQEAAAABEANgAn9/AX9gAX8Bf2ABfwACCwEDZW52A2FkZAAAAwUEAQEBAgUDAQABBxcDBm1lbW9yeQIAA3N1bQADBGZpbGwABAo+BAgAIAAgABAACwoAIAAQASAAEAALGwEBfwNAIAEgABACaiEBIABBAWsiAA0ACyABCwwAQQAgAP0P/QsEAAs=";
+const imports = { env: { add: (a, b) => a + b } };
+const bytes = Uint8Array.from(atob(base64), c => c.charCodeAt(0));
+
+function check(what, found, expected) {
+  if (found !== expected) throw new Error(`${what}: ${found} instead of ${expected}`);
+}
+
+function use({ exports }) {
+  // Often enough to be compiled to machine code on the way
+  for (let i = 0; i < 2000; i++) check("sum", exports.sum(10), 165);
+  check("a long loop", exports.sum(100000), (3 * 100000 * 100001 / 2) | 0);
+  exports.fill(7);
+  const memory = new Uint8Array(exports.memory.buffer);
+  check("the vector", memory.slice(0, 17).join(""), "7".repeat(16) + "0");
+}
+
+async function main() {
+  use(new WebAssembly.Instance(new WebAssembly.Module(bytes), imports));
+  use((await WebAssembly.instantiate(bytes, imports)).instance);
+  const response = () => new Response(bytes, { headers: { "Content-Type": "application/wasm" } });
+  use((await WebAssembly.instantiateStreaming(response(), imports)).instance);
+  use(await WebAssembly.instantiate(await WebAssembly.compileStreaming(Promise.resolve(response())), imports));
+  const wrongType = await WebAssembly.compileStreaming(new Response(bytes)).catch(e => e);
+  check("a response of another type", wrongType instanceof TypeError, true);
+  const broken = await WebAssembly.compile(bytes.slice(0, 20)).catch(e => e);
+  check("half a module", broken instanceof WebAssembly.CompileError, true);
+  document.title = "webassembly ready";
+}
+
+main().catch(e => { document.title = `webassembly failed: ${e}`; });
+</script>
+</head>
+<body></body>
+</html>

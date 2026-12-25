@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<!-- Changes a tree with containers at random, and checks after each change that every element has
+     the styles that the sizes of its containers ask for. See containers.rs. -->
+<style>
+    .box { display: block; padding: 3px }
+    .inline { container-type: inline-size }
+    .size { container-type: size; height: 90px }
+    .named { container-name: one }
+    .half { width: 50% }
+    .float { float: left; min-width: 40px }
+    .flex { display: flex }
+    .gone { display: none }
+    .contents { display: contents }
+    .content::before { content: "some words that take a lot of space" }
+    @container (min-width: 200px) { .box { order: 1 } }
+    @container (max-width: 120px) { .box { z-index: 2 } }
+    @container one (width > 150px) { .box { flex-grow: 3 } }
+    @container (height > 80px) { .box { flex-shrink: 4 } }
+    @container (width > 180px) { .box::after { content: "a"; order: 5 } }
+    @container (width > 100px) { .grows { width: 80% } }
+    .box { scroll-margin-top: 0; margin-top: 0; min-height: 10cqw }
+</style>
+<div id="outside"></div>
+<script>
+    const CLASSES = ["inline", "inline", "size", "named", "half", "float", "flex", "gone",
+        "contents", "content", "grows"];
+
+    function check(root, step) {
+        const visit = (element, containers) => {
+            const style = getComputedStyle(element);
+            if (style.display == "none") return;
+            const fail = (name, value, expected) => {
+                throw new Error(`step ${step}: ${name} is ${value} instead of ${expected} for ` +
+                    `"${element.className}" in ${containers.map(c => JSON.stringify(c))}`);
+            };
+            const expect = (name, value, expected) => {
+                if (value != expected) fail(name, value, expected);
+            };
+            const nearest = containers.at(-1);
+            const named = containers.findLast(container => container.named);
+            const sized = containers.findLast(container => container.height !== undefined);
+            expect("order", style.order, nearest?.width >= 200 ? 1 : 0);
+            expect("z-index", style.zIndex, nearest?.width <= 120 ? 2 : "auto");
+            expect("flex-grow", style.flexGrow, named?.width > 150 ? 3 : 0);
+            expect("flex-shrink", style.flexShrink, sized?.height > 80 ? 4 : 1);
+            const least = parseFloat(style.minHeight);
+            const unit = nearest?.width ?? innerWidth;
+            if (Math.abs(least - unit / 10) > 0.05) fail("min-height", least, unit / 10);
+
+            const isContainer = style.containerType != "normal";
+            const isBox = style.display != "contents";
+            const inside = isContainer ? [...containers, {
+                width: isBox ? parseFloat(style.width) : NaN,
+                height: style.containerType != "size" ? undefined
+                    : isBox ? parseFloat(style.height) : NaN,
+                named: style.containerName == "one",
+            }] : containers;
+            const after = getComputedStyle(element, "::after");
+            expect("::after", after.content.replace("none", ""),
+                inside.at(-1)?.width > 180 ? '"a"' : "");
+            for (const child of element.children) visit(child, inside);
+        };
+        visit(root, []);
+    }
+
+    function run(seeds, steps) {
+        for (let seed = 1; seed <= seeds; seed++) {
+            let state = seed * 7919;
+            const random = count => {
+                state = (state * 1103515245 + 12345) % 2147483648;
+                return Math.floor(state / 65536) % count;
+            };
+            const make = depth => {
+                const element = document.createElement("div");
+                element.className = "box";
+                for (let i = random(4); i > 0; i--) {
+                    element.classList.add(CLASSES[random(CLASSES.length)]);
+                }
+                if (depth > 0) {
+                    for (let i = random(4); i > 0; i--) element.append(make(depth - 1));
+                }
+                return element;
+            };
+            const root = document.createElement("div");
+            root.className = "box inline";
+            root.style.width = "400px";
+            outside.replaceChildren(root);
+            root.append(make(4), make(4));
+            try {
+                for (let step = 0; step < steps; step++) {
+                    check(root, step);
+                    const all = [...root.querySelectorAll(".box")];
+                    const element = all[random(all.length)];
+                    switch (random(6)) {
+                        case 0:
+                            root.style.width = 100 + random(500) + "px";
+                            break;
+                        case 1:
+                            if (all.length < 80) (element ?? root).append(make(2));
+                            break;
+                        case 2:
+                            if (all.length > 5) element.remove();
+                            break;
+                        default:
+                            element?.classList.toggle(CLASSES[random(CLASSES.length)]);
+                    }
+                }
+                check(root, steps);
+            } catch (error) {
+                return `seed ${seed}, ${error.message ?? error}`;
+            }
+        }
+        return other();
+    }
+
+    /// Transitions do not start from styles that were only computed to find out the sizes.
+    function other() {
+        outside.innerHTML = `<style>
+            .moves { transition: width 100s linear; width: 100px }
+            @container (width > 50px) { .moves { width: 40px } }
+            .tall { container: tall / size }
+        </style><div class=inline style="width: 200px"><div class=moves></div></div>
+        <div class=float><div class=inline>Text</div></div>
+        <div class=tall><div style="height: 50px"></div></div>`;
+        const [moves] = document.getElementsByClassName("moves");
+        if (moves.offsetWidth != 40) return `starts with a width of ${moves.offsetWidth}`;
+        moves.parentNode.style.width = "45px";
+        if (moves.offsetWidth != 40) return `jumps to a width of ${moves.offsetWidth}`;
+        if (moves.getAnimations?.().length === 0) return "has no transition";
+        const [tall] = document.getElementsByClassName("tall");
+        if (tall.offsetHeight != 0) return `has a height of ${tall.offsetHeight}`;
+        const [float] = document.getElementsByClassName("float");
+        if (float.offsetWidth != 40) return `is ${float.offsetWidth} wide`;
+        const [, rule] = outside.firstChild.sheet.cssRules;
+        const text = `${rule.constructor.name} ${rule.conditionText} ${rule.containerQuery}`;
+        if (text != "CSSContainerRule (width > 50px) (width > 50px)") return text;
+
+        // The size does not matter for these.
+        outside.innerHTML = `<style>
+            .kind { --kind: b } @container style(--kind: a) { p { order: 7 } }
+        </style><div class=kind><p>Text</p></div>`;
+        const [paragraph] = document.getElementsByTagName("p");
+        const order = () => getComputedStyle(paragraph).order;
+        if (order() != 0) return "matches another style";
+        paragraph.parentNode.style.setProperty("--kind", "a");
+        if (order() != 7) return "does not match a style";
+        return "ok";
+    }
+</script>

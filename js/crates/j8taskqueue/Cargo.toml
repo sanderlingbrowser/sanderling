@@ -1,0 +1,14 @@
+[package]
+name = "j8taskqueue"
+description = "j8's task queue: lock-free dataflow scheduling; tasks run in parallel on the host's thread pool as soon as their dependencies finish; union-find families, quotas counted in bytecodes"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+j8lockfree.workspace = true
+
+[lints]
+workspace = true

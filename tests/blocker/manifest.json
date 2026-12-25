@@ -1,0 +1,18 @@
+{
+  // Used by tests/extensions.rs. Blocks and changes requests, and adds scripts while pages run.
+  "manifest_version": 3,
+  "name": "Test blocker",
+  "version": "1.0",
+  "permissions": ["declarativeNetRequest", "scripting", "contextMenus", "notifications", "bookmarks", "cookies", "userScripts", "downloads", "idle"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "action": { "default_title": "Blocks things" },
+  "background": { "service_worker": "worker.js" },
+  "declarative_net_request": {
+    "rule_resources": [
+      { "id": "main", "enabled": true, "path": "main.json" },
+      { "id": "more", "enabled": false, "path": "/more.json" }
+    ]
+  },
+  "web_accessible_resources": [{ "resources": ["stub.js", "stopped.html"], "matches": ["<all_urls>"] }],
+  "content_scripts": [{ "matches": ["http://127.0.0.1/plain*"], "js": ["relay.js"], "run_at": "document_start" }]
+}

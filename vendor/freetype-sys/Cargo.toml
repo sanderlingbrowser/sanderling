@@ -1,0 +1,16 @@
+[package]
+name = "freetype-sys"
+version = "0.23.0"
+authors = ["Coeuvre <coeuvre@gmail.com>"]
+links = "freetype"
+description = "Low level binding for FreeType font library"
+license = "MIT"
+repository = "https://github.com/PistonDevelopers/freetype-sys"
+edition = "2018"
+
+[features]
+# Does nothing, because the C sources of FreeType and libpng are not in here. Servo names it.
+bundled = []
+
+[build-dependencies]
+pkg-config = "0.3.11"

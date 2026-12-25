@@ -1,0 +1,19 @@
+THIRD-PARTY SOFTWARE
+
+This browser is built from the software below. Each license is followed by the
+packages it applies to and its full text. The source of every package is on
+crates.io, at https://crates.io/crates/NAME/VERSION, except for the ones this
+project has changed, which are in the "engine" and "vendor" folders of its own
+source. SOURCE.txt says where that is.
+
+{{#each licenses}}
+================================================================================
+{{{name}}}
+
+{{#each used_by}}
+  {{{crate.name}}} {{{crate.version}}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

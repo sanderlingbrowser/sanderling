@@ -1,0 +1,31 @@
+[package]
+name = "j8platform"
+description = "j8 platform layer: the standard-library implementation of the Platform trait"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# For programs whose allocator is mimalloc: `Held`
+held = ["dep:libmimalloc-sys", "dep:libc"]
+
+[dependencies]
+libmimalloc-sys = { version = "0.1", features = ["extended"], optional = true }
+dunce.workspace = true
+j8framework.workspace = true
+functable.workspace = true
+moremath = { workspace = true, features = ["std"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libc = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+jiff = { workspace = true, features = ["tz-system"] }
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+sys-locale = "0.3"
+
+[lints]
+workspace = true

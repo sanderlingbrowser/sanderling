@@ -1,0 +1,39 @@
+name: Crash or freeze
+description: A tab or the whole browser stopped
+labels: [crash]
+body:
+  - type: textarea
+    id: before
+    attributes:
+      label: What did you do just before?
+      description: Include the address of the page, unless it is private. Issues are public.
+    validations:
+      required: true
+  - type: dropdown
+    id: what
+    attributes:
+      label: What stopped?
+      options:
+        - One tab
+        - The whole browser closed
+        - The whole browser froze
+    validations:
+      required: true
+  - type: textarea
+    id: crashes
+    attributes:
+      label: Last lines of crashes.txt
+      description: It is in %LOCALAPPDATA%\Sanderling on Windows, ~/Library/Application Support/Sanderling on a Mac and ~/.local/share/sanderling on Linux. It holds places in our code and the version, not addresses or contents of pages.
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: Version of Sanderling
+      description: It is in the name of the file you downloaded. On Windows, a right click on the address bar shows it too.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System, its version, and graphics card
+      placeholder: Windows 11 24H2, NVIDIA RTX 3060

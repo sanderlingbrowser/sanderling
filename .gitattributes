@@ -1,0 +1,8 @@
+# The tests compare these byte by byte.
+tests/** -text
+# As their authors made them, also on Windows.
+lists/*.txt -text
+# Windows only finds the labels in them reliably with its own line ends.
+*.cmd text eol=crlf
+# Workflows are of no use in the archives of the source that go with a release.
+/.github export-ignore

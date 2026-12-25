@@ -1,0 +1,10 @@
+{
+  // Used by tests/extensions.rs. Watches, stops and changes requests with chrome.webRequest.
+  "manifest_version": 2,
+  "name": "Test watcher",
+  "version": "1.0",
+  "permissions": ["webRequest", "webRequestBlocking", "privacy", "http://127.0.0.1/*"],
+  "background": { "scripts": ["background.js"] },
+  "web_accessible_resources": ["own.js"],
+  "content_scripts": [{ "matches": ["http://127.0.0.1/plain*"], "js": ["relay.js"], "run_at": "document_start" }]
+}

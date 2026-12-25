@@ -1,0 +1,43 @@
+name: A site looks wrong or does not work
+description: Something on a web page is missing, misplaced, slow or broken
+labels: [site]
+body:
+  - type: markdown
+    attributes:
+      value: Issues are public. Please leave out private addresses, names and account details.
+  - type: input
+    id: address
+    attributes:
+      label: Address of the page
+      placeholder: https://example.com/page
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happens, and what should happen?
+      description: A picture of Sanderling beside another browser says a lot.
+    validations:
+      required: true
+  - type: dropdown
+    id: blocking
+    attributes:
+      label: Does it work with ad blocking off for this site?
+      description: Click the shield next to the address bar, then reload.
+      options:
+        - It is still broken
+        - It works then
+        - I have not tried
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version of Sanderling
+      description: It is in the name of the file you downloaded. On Windows, a right click on the address bar shows it too.
+    validations:
+      required: true
+  - type: input
+    id: extensions
+    attributes:
+      label: Extensions you have added, if any

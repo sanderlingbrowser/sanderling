@@ -1,0 +1,1 @@
+window.fromMainWorld = typeof chrome;

@@ -1,0 +1,15 @@
+[package]
+name = "j8bytecode"
+description = "j8 instruction set: 64-bit register instructions shared by JavaScript and WebAssembly, the constant pool, functions and units; the dependency root of j8"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+j8macros.workspace = true
+j8pages.workspace = true
+
+[lints]
+workspace = true

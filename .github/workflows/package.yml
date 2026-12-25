@@ -1,0 +1,139 @@
+# Builds the Windows zip that people download. It publishes nothing: the zip is
+# attached to the run, and a person puts it in a release.
+name: Package
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version for people to download, such as 0.1.0-preview.1. Empty for a test
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-${{ github.ref }}-${{ inputs.version }}-${{ inputs.version && github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 240
+    env:
+      CARGO_INCREMENTAL: 0
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        with:
+          path: &cached |
+            ~/.cargo/registry
+            target
+          key: package-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ github.run_id }}
+          restore-keys: |
+            package-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
+      - uses: actions/cache@v4
+        id: about
+        with:
+          path: about
+          key: cargo-about-0.9.3
+      - if: steps.about.outputs.cache-hit != 'true'
+        run: cargo install cargo-about --version 0.9.3 --locked --features cli --root about
+      - run: echo "$PWD/about/bin" >> $env:GITHUB_PATH
+      - run: cargo build --profile preview --locked --bin sanderling
+      # Kept even if a later step fails, so that the next run does not have to build Servo again.
+      - uses: actions/cache/save@v4
+        with:
+          path: *cached
+          key: package-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ github.run_id }}
+      - name: Make the zip
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          [ "$GITHUB_REF_TYPE" = tag ] || version="0.0.0-test.g$(git rev-parse --short HEAD)"
+          [ -z "$VERSION" ] || version="$VERSION"
+          python packaging/package.py "$version"
+      # Before the test, so that a package that fails it can be looked at.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: |
+            target/package/*.zip
+            target/package/*.exe
+            target/package/*.tar.zst
+            target/package/SHA256SUMS.txt
+          retention-days: 7
+      # These machines have no graphics card. Mesa draws without one. It is not in the zip.
+      - name: Get Mesa, for drawing without a graphics card
+        shell: bash
+        env:
+          VERSION: 25.3.1
+          SHA256: f9b13c94fc80e2ceeca8325441d0ea3859af4ad36182993e1fa96fe9740edf80
+        run: |
+          curl -sSfLo "$RUNNER_TEMP/mesa.7z" "https://github.com/pal1000/mesa-dist-win/releases/download/$VERSION/mesa3d-$VERSION-release-msvc.7z"
+          echo "$SHA256 *$RUNNER_TEMP/mesa.7z" | sha256sum --check
+          7z x -y "-o$RUNNER_TEMP/mesa" "$RUNNER_TEMP/mesa.7z" 'x64/*' > /dev/null
+      - name: Try the zip without the build tools
+        shell: pwsh
+        env:
+          GALLIUM_DRIVER: llvmpipe
+        run: |
+          $folder = Join-Path $env:RUNNER_TEMP 'unpacked here'
+          Get-ChildItem target/package/*-windows-x64.zip | Expand-Archive -DestinationPath $folder
+          $program = Get-ChildItem $folder -Recurse -Filter sanderling.exe
+          Copy-Item "$env:RUNNER_TEMP/mesa/x64/opengl32.dll", "$env:RUNNER_TEMP/mesa/x64/libgallium_wgl.dll" $program.DirectoryName
+          $output = Join-Path $env:RUNNER_TEMP 'output.txt'
+          $errors = Join-Path $env:RUNNER_TEMP 'errors.txt'
+          $env:PATH = "$env:SystemRoot\System32"
+          foreach ($name in 'article', 'canvases') {
+            $page = ([uri](Resolve-Path "pages/$name.html").Path).AbsoluteUri
+            $run = Start-Process $program.FullName '--measure', $page -PassThru -RedirectStandardOutput $output -RedirectStandardError $errors
+            $handle = $run.Handle # Without this, ExitCode stays empty.
+            if (-not $run.WaitForExit(120000)) { $run.Kill(); throw 'it did not finish in two minutes' }
+            Get-Content $errors, $output
+            if ($run.ExitCode -ne 0) { throw "it stopped with code $($run.ExitCode)" }
+            # A page that crashed has no title, and the code is 0 then too.
+            $title = (Get-Content -Raw $output | ConvertFrom-Json).title
+            if ($title -ne "$name ready") { throw "the page has the title '$title'" }
+          }
+      - name: Try the setup program
+        shell: pwsh
+        env:
+          GALLIUM_DRIVER: llvmpipe
+        run: |
+          $setup = (Get-ChildItem target/package/*-setup.exe).FullName
+          $folder = "$env:LOCALAPPDATA\Programs\Sanderling"
+          $entry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Sanderling'
+          $link = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Sanderling.lnk"
+          function Run($program, $arguments) {
+            $run = Start-Process $program $arguments -PassThru
+            $handle = $run.Handle
+            if (-not $run.WaitForExit(120000)) { $run.Kill(); throw "$program did not finish" }
+            if ($run.ExitCode -ne 0) { throw "$program stopped with code $($run.ExitCode)" }
+          }
+          Run $setup '/S'
+          foreach ($path in "$folder\sanderling.exe", $entry, $link) {
+            if (-not (Test-Path $path)) { throw "$path is missing" }
+          }
+          $version = (Get-Content -Raw "$folder\state.json" | ConvertFrom-Json).current
+          $files = "$folder\versions\$version"
+          Copy-Item "$env:RUNNER_TEMP/mesa/x64/opengl32.dll", "$env:RUNNER_TEMP/mesa/x64/libgallium_wgl.dll" $files
+          # Through the launcher, as from the Start menu.
+          Run "$folder\sanderling.exe" 'about:blank'
+          Start-Sleep 20
+          $browser = Get-Process sanderling | Where-Object Path -eq "$files\sanderling.exe"
+          if (-not $browser) { throw 'the browser does not run' }
+          # It must not be removed while it runs. The work is done by a copy, whose end we await.
+          Run "$folder\uninstall.exe" '/S'
+          Start-Sleep 5
+          if (-not (Test-Path "$files\sanderling.exe")) { throw 'it was removed while it was running' }
+          $browser | Stop-Process
+          $browser | Wait-Process
+          Run "$folder\uninstall.exe" '/S'
+          Start-Sleep 10
+          foreach ($path in $folder, $entry, $link) {
+            if (Test-Path $path) { throw "$path is still there" }
+          }

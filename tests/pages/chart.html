@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<style>
+  body { margin: 0; font: 20px sans-serif }
+  svg, span, input { position: absolute }
+  :root { --positive: rgb(0, 128, 0) }
+  .hidden { appearance: none; background: none; margin: 0 }
+  .hidden::-webkit-slider-runnable-track { appearance: none; background: none; border: 0 }
+  .hidden::-webkit-slider-thumb { appearance: none; background: none; border: 0; width: 0; height: 0 }
+</style>
+<svg id="svg" width="400" height="300" style="left: 20px; top: 10px">
+  <defs><rect id="notDrawn" width="5" height="5" /></defs>
+  <rect id="percent" width="50%" height="50" fill="none" />
+  <rect id="rect" x="10" y="20" width="30" height="40" stroke="red" stroke-width="4" />
+  <path id="path" d="M0 0H100V50" fill="none" stroke="blue" stroke-width="8" />
+  <circle id="circle" cx="50" cy="50" r="10" />
+  <line id="line" x1="0" y1="5" x2="50" y2="5" />
+  <polygon id="polygon" points="0,0 10,0 10,10" transform="translate(300 200)" />
+  <g id="group"><rect id="inGroup" transform="translate(100)" x="10" y="20" width="30" height="40" /></g>
+  <g id="empty"></g>
+  <linearGradient><stop id="tint" stop-color="var(--positive)" /></linearGradient>
+  <path id="colored" d="M300 100H390" stroke="var(--positive)" stroke-width="10" />
+  <g font-size="10" text-anchor="end"><text id="label" x="390" y="200">Price 341.00</text></g>
+  <rect id="hidden" x="1" y="2" width="3" height="4" visibility="hidden" />
+  <g id="turned" transform="translate(10 20) rotate(90) scale(2)"></g>
+  <text id="text" x="100" y="200" text-anchor="end">Price 341.00</text>
+  <text id="faded" x="100" y="230" opacity="0" fill="none">Price 341.00</text>
+  <text id="spaced" x="100" y="260" style="letter-spacing: 5px">Price 341.00</text>
+  <rect id="cover" width="400" height="300" fill="none" />
+</svg>
+<svg viewBox="0 0 100 50" width="200" height="100" style="left: 20px; top: 320px">
+  <rect id="scaled" x="10" y="10" width="10" height="10" />
+</svg>
+<span id="span" style="left: 20px; top: 450px">Price 341.00</span>
+<svg width="200" height="20" style="left: 50px; top: 500px">
+  <mask id="mask"><rect width="100" height="20" fill="white" /></mask>
+  <rect id="masked" width="100" height="20" />
+  <rect id="wronglyMasked" x="100" width="50" height="20" />
+</svg>
+<svg width="80" height="40" style="left: 20px; top: 550px"><text y="25">Text</text></svg>
+<svg width="80" height="40" style="left: 120px; top: 550px"><text y="25">Text</text></svg>
+<input type="range" value="50" class="hidden" style="left: 250px; top: 550px; width: 200px; height: 40px">
+<script>
+  const round = (...numbers) => numbers.map(number => Math.round(number * 100) / 100 + 0).join(' ');
+  const rectangle = ({ x, y, width, height }) => round(x, y, width, height);
+  const box = element => rectangle(element.getBBox());
+  const client = element => rectangle(element.getBoundingClientRect());
+  const matrix = ({ a, b, c, d, e, f }) => round(a, b, c, d, e, f);
+  const screen = element => matrix(element.getScreenCTM());
+  const point = ({ x, y }) => round(x, y);
+  const near = (a, b, distance = 2) => Math.abs(a - b) <= distance;
+  const under = (x, y) => document.elementFromPoint(x, y).id;
+  const at = (x, y) => Object.assign(svg.createSVGPoint(), { x, y });
+  const setMasks = () => {
+    const page = location.href.split('#')[0];
+    masked.setAttribute('mask', `url("${page}#mask")`);
+    wronglyMasked.setAttribute('mask', 'url(#missing)');
+  };
+</script>

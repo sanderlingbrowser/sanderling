@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en">
+<title>database loading</title>
+<script>
+  // The page opens itself in a frame to see what becomes of a change when its page goes away.
+  const inFrame = parent !== window;
+
+  const result = (request) => new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  const finished = (transaction) => new Promise((resolve, reject) => {
+    transaction.oncomplete = () => resolve("complete");
+    transaction.onabort = () => reject(transaction.error ?? new Error("aborted"));
+  });
+  const nameOfError = (promise) => promise.then(() => "no error", (error) => error.name);
+
+  function open(version, change) {
+    const request = indexedDB.open("test", version);
+    if (change) request.onupgradeneeded = () => change(request.result, request.transaction);
+    return result(request);
+  }
+
+  const problems = [];
+  const same = (what, value, expected) => {
+    value = JSON.stringify(value);
+    expected = JSON.stringify(expected);
+    if (value !== expected) problems.push(`${what}: ${value}, not ${expected}`);
+  };
+
+  // Follows a cursor: each move says where to go next.
+  function walk(source, range, direction, ...moves) {
+    return new Promise((resolve, reject) => {
+      const seen = [];
+      const request = source.openCursor(range, direction);
+      request.onerror = () => reject(request.error);
+      request.onsuccess = () => {
+        const cursor = request.result;
+        if (!cursor) return resolve([...seen, "end"]);
+        seen.push(`${cursor.key} ${cursor.primaryKey} ${cursor.value.name}`);
+        if (!moves.length) return resolve(seen);
+        moves.shift()(cursor);
+      };
+    });
+  }
+  const next = (cursor) => cursor.continue();
+
+  const read = (database) => database.transaction("people").objectStore("people");
+
+  async function indexes(database) {
+    const change = database.transaction("people", "readwrite");
+    const people = change.objectStore("people");
+    for (const [name, mail, tags] of [
+      ["Bo", "b@example", ["x", "y", "x", {}]],
+      ["Al", "a@example", ["y"]],
+      ["Bo", "c@example", "z"],
+      ["Cy", undefined, []],
+    ]) people.add({ name, mail, tags });
+    same("transaction", await finished(change), "complete");
+
+    const store = read(database);
+    const names = store.index("name");
+    same("getAll", (await result(names.getAll())).map((person) => person.id), [2, 1, 3, 4]);
+    same("getAll with a range", (await result(names.getAll("Bo", 1))).map((person) => person.id), [1]);
+    same("getAllKeys", await result(names.getAllKeys(IDBKeyRange.lowerBound("Bo", true))), [4]);
+    same("get", (await result(store.index("mail").get("c@example"))).id, 3);
+    same("get nothing", await result(store.index("mail").get("d@example")) ?? "nothing", "nothing");
+    same("getKey", await result(names.getKey("Bo")), 1);
+    same("count", await result(names.count("Bo")), 2);
+    same("left out", await result(store.index("mail").count()), 3);
+    same("multiEntry", await result(store.index("tags").getAllKeys()), [1, 1, 2, 3]);
+    same("two keys", await result(store.index("both").getKey(["Bo", "c@example"])), 3);
+    same("source", names.get("Bo").source === names, true);
+  }
+
+  async function cursors(database) {
+    const names = read(database).index("name");
+    same("next", await walk(names, null, "next", next, next, next, next),
+      ["Al 2 Al", "Bo 1 Bo", "Bo 3 Bo", "Cy 4 Cy", "end"]);
+    same("prev", await walk(names, null, "prev", next, next, next),
+      ["Cy 4 Cy", "Bo 3 Bo", "Bo 1 Bo", "Al 2 Al"]);
+    same("nextunique", await walk(names, null, "nextunique", next, next, next),
+      ["Al 2 Al", "Bo 1 Bo", "Cy 4 Cy", "end"]);
+    same("prevunique", await walk(names, null, "prevunique", next, next),
+      ["Cy 4 Cy", "Bo 1 Bo", "Al 2 Al"]);
+    same("advance", await walk(names, null, "next", (cursor) => cursor.advance(3)), ["Al 2 Al", "Cy 4 Cy"]);
+    same("continue to a key", await walk(names, null, "next", (cursor) => cursor.continue("C")),
+      ["Al 2 Al", "Cy 4 Cy"]);
+    same("continuePrimaryKey",
+      await walk(names, null, "next", (cursor) => cursor.continuePrimaryKey("Bo", 2)), ["Al 2 Al", "Bo 3 Bo"]);
+    same("range", await walk(names, IDBKeyRange.only("Bo"), "next", next, next), ["Bo 1 Bo", "Bo 3 Bo", "end"]);
+    same("object store", await walk(names.objectStore, IDBKeyRange.upperBound(3), "prev", next),
+      ["3 3 Bo", "2 2 Al"]);
+  }
+
+  async function changes(database) {
+    let change = database.transaction("people", "readwrite");
+    let people = change.objectStore("people");
+    await walk(people.index("name"), "Al", "next", (cursor) => {
+      cursor.update({ ...cursor.value, name: "Di" });
+      cursor.continue();
+    });
+    people.delete(1);
+    await finished(change);
+    same("after changes", await walk(read(database).index("name"), null, "next", next, next, next),
+      ["Bo 3 Bo", "Cy 4 Cy", "Di 2 Di", "end"]);
+    same("tags of a deleted record", await result(read(database).index("tags").getAllKeys()), [2, 3]);
+
+    // An error that the page handles leaves the rest of the transaction alone.
+    change = database.transaction("people", "readwrite");
+    people = change.objectStore("people");
+    const refused = people.add({ name: "Ed", mail: "c@example" });
+    const error = new Promise((resolve) => refused.onerror = (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      resolve(refused.error.name);
+    });
+    people.add({ id: 20, name: "Flo" });
+    same("unique", await error, "ConstraintError");
+    same("handled error", await finished(change), "complete");
+
+    // Otherwise it undoes everything.
+    change = database.transaction("people", "readwrite");
+    people = change.objectStore("people");
+    people.clear();
+    people.add({ id: 30, name: "Gus" });
+    people.add({ id: 30, name: "Gus" });
+    same("unhandled error", await nameOfError(finished(change)), "ConstraintError");
+    same("undone", await result(read(database).getAllKeys()), [2, 3, 4, 20]);
+    same("undone in the index", await result(read(database).index("name").getAllKeys()), [3, 4, 2, 20]);
+
+    // Transactions that are made before the first of them has run.
+    const all = [1, 2, 3].map(() => {
+      const transaction = database.transaction("people", "readwrite");
+      transaction.objectStore("people").add({ name: "Hal" });
+      return finished(transaction);
+    });
+    await Promise.all(all);
+    same("generated keys", await result(read(database).index("name").getAllKeys("Hal")), [21, 22, 23]);
+  }
+
+  async function upgrades(database) {
+    database.close();
+    const aborted = open(2, (database, transaction) => {
+      database.createObjectStore("other").put(1, 1);
+      transaction.objectStore("people").clear();
+      transaction.objectStore("people").deleteIndex("name");
+      transaction.abort();
+    });
+    same("aborted upgrade", await nameOfError(aborted), "AbortError");
+    const refused = open(2, (_, transaction) => {
+      transaction.objectStore("people").createIndex("only", "name", { unique: true });
+    });
+    same("index that cannot be", await nameOfError(refused), "AbortError");
+
+    database = await open();
+    const people = read(database);
+    same("version", database.version, 1);
+    same("object stores", [...database.objectStoreNames], ["people"]);
+    same("indexes", [...people.indexNames], ["both", "mail", "name", "tags"]);
+    same("records", await result(people.index("name").count()), 7);
+    database.close();
+
+    let atOnce;
+    database = await open(3, (_, transaction) => {
+      const people = transaction.objectStore("people");
+      people.createIndex("again", "name").count("Hal").onsuccess = (event) => atOnce = event.target.result;
+      people.name = "persons";
+    });
+    same("index on old records", atOnce, 3);
+    database.close();
+    database = await open();
+    const persons = database.transaction("persons").objectStore("persons");
+    same("new name", await result(persons.index("again").getAllKeys("Bo")), [3]);
+    return database;
+  }
+
+  async function pageThatGoesAway(database) {
+    const frame = document.createElement("iframe");
+    const writing = new Promise((resolve) => addEventListener("message", resolve, { once: true }));
+    frame.src = "?frame";
+    document.body.append(frame);
+    await writing;
+    frame.remove();
+    const change = database.transaction("persons", "readwrite");
+    same("change of a page that is gone", await result(change.objectStore("persons").count()), 7);
+    await finished(change);
+  }
+
+  // Writes, and keeps the transaction going for as long as the page is there.
+  async function writeForever() {
+    const database = await open();
+    const store = database.transaction("persons", "readwrite").objectStore("persons");
+    store.add({ name: "Ida" }).onsuccess = function again() {
+      parent.postMessage("writing", "*");
+      store.get(1).onsuccess = again;
+    };
+  }
+
+  addEventListener("load", async () => {
+    if (inFrame) return writeForever();
+    try {
+      let database = await open(1, (database) => {
+        const people = database.createObjectStore("people", { keyPath: "id", autoIncrement: true });
+        people.createIndex("name", "name");
+        people.createIndex("mail", "mail", { unique: true });
+        people.createIndex("tags", "tags", { multiEntry: true });
+        people.createIndex("both", ["name", "mail"]);
+      });
+      await indexes(database);
+      await cursors(database);
+      await changes(database);
+      database = await upgrades(database);
+      await pageThatGoesAway(database);
+      database.close();
+    } catch (error) {
+      problems.push(String(error));
+    }
+    document.title = problems.length ? `database: ${problems.slice(0, 5).join("; ")}` : "database ready";
+  });
+</script>
+<body></body>
+</html>

@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<!-- Adds, changes and removes stylesheets and their rules at random, and checks after each change
+     that every element has the styles that the rules ask for. See stylesheets.rs. -->
+<style>body { margin: 0 } div, span { display: block }</style>
+<body><div id="holder"></div><script>
+    const SELECTORS = [
+        ".a", "#x", "span", "div", ".a .b", ".b > .c", ".a + .b", ".c ~ .a", "[data-k]", "*",
+        ".a:has(.c)", ":not(.a)", ".b:nth-child(2)", ":is(.a, .c) span", ".root", ":root .d",
+        ".d:empty", ".a, .d", "div:where(.b)", ".a.c",
+    ];
+    // Every rule has a value of its own.
+    const PROPERTIES = ["z-index", "order"];
+    let state = 1;
+    const random = (limit) => {
+        state = (Math.imul(state, 1103515245) + 12345) & 0x7fffffff;
+        return (state >>> 8) % limit;
+    };
+    const pick = (list) => list[random(list.length)];
+    let value = 1;
+    const rule = () => {
+        const text = `${pick(SELECTORS)} { ${pick(PROPERTIES)}: ${value++} !important }`;
+        switch (random(12)) {
+            case 0: return `@media (min-width: 1px) { ${text} ${pick(SELECTORS)} { order: ${value++} } }`;
+            case 1: return `@media (max-width: 1px) { ${text} }`;
+            case 2: return `@supports (display: block) { ${text} }`;
+            case 3: return `@keyframes ${pick(["k1", "k2"])} { from, to { opacity: 0.${1 + random(9)} } }`;
+            case 4: return `${pick(SELECTORS)} { --own: ${value++} }`;
+            case 5: return `${pick(SELECTORS)}::before { content: "${value++}" }`;
+            case 6: return `${pick([".a", ".b"])} { animation: ${pick(["k1", "k2"])} 1000s linear infinite }`;
+            case 7: return `.a { & .b { order: ${value++} } &.c { z-index: ${value++} } }`;
+            default: return text;
+        }
+    };
+    const rules = (count) => Array.from({ length: count }, rule).join("\n");
+    const make = (depth) => {
+        const element = document.createElement(random(3) ? "div" : "span");
+        element.className = pick(["", "a", "b", "c", "d", "a b", "a c", "b d"]);
+        if (random(9) == 0) element.id = "x";
+        if (random(5) == 0) element.dataset.k = "1";
+        if (depth) for (let count = random(4); count; count--) element.append(make(depth - 1));
+        return element;
+    };
+
+    const change = (root) => {
+        const styles = [...document.querySelectorAll("style.random")];
+        const style = pick(styles);
+        const sheet = style?.sheet;
+        const elements = [root, ...root.querySelectorAll("*")];
+        switch (random(9)) {
+            case 0:
+            case 1: {
+                const style = document.createElement("style");
+                style.className = "random";
+                // Often the same text, as such stylesheets share their rules.
+                style.textContent = random(3) ? rules(1 + random(3)) : ".a { order: 1 }\n.b { z-index: 2 }";
+                switch (random(3)) {
+                    case 0: document.head.append(style); break;
+                    // Then only the body has changed.
+                    case 1: holder.append(style); break;
+                    default: styles.length ? pick(styles).before(style) : holder.append(style);
+                }
+                return "add";
+            }
+            case 2:
+                if (styles.length > 3) style.remove();
+                return "remove";
+            case 3:
+            case 4:
+                sheet?.insertRule(rule(), random(sheet.cssRules.length + 1));
+                return "insertRule";
+            case 5:
+                if (sheet?.cssRules.length) sheet.deleteRule(random(sheet.cssRules.length));
+                return "deleteRule";
+            case 6:
+                if (random(2)) {
+                    if (sheet) sheet.disabled = !sheet.disabled;
+                    return "disabled";
+                }
+                if (style) style.media = pick(["", "print", "screen"]);
+                return "media";
+            case 7: {
+                const inner = [...(sheet?.cssRules ?? [])].find((rule) => rule instanceof CSSMediaRule);
+                inner?.insertRule(`.b { order: ${value++} !important }`, 0);
+                const own = [...(sheet?.cssRules ?? [])].find((rule) => rule instanceof CSSStyleRule);
+                own?.style.setProperty("order", value++);
+                return "inside a rule";
+            }
+            default:
+                pick(elements).className = pick(["", "a", "b", "c", "d", "a b"]);
+                return "class";
+        }
+    };
+
+    const WATCHED = ["z-index", "order", "--own", "animation-name"];
+    const read = (root) => [root, ...root.querySelectorAll("*")].map((element) => {
+        const style = getComputedStyle(element);
+        return WATCHED.map((name) => style.getPropertyValue(name)).join() +
+            getComputedStyle(element, "::before").content;
+    });
+
+    // Returns the first thing that is wrong, or "ok".
+    const run = (seeds, changes) => {
+        for (let seed = 1; seed <= seeds; seed++) {
+            state = seed * 7919;
+            document.querySelectorAll("style.random").forEach((style) => style.remove());
+            const root = document.createElement("div");
+            root.className = "root";
+            for (let count = 4; count; count--) root.append(make(3));
+            document.body.append(root);
+            read(root);
+            for (let count = 0; count < changes; count++) {
+                const steps = [];
+                for (let step = random(3); step >= 0; step--) steps.push(change(root));
+                const is = read(root);
+                // Elements that are new to the page have no styles yet that could be out of date.
+                root.style.display = "none";
+                document.body.offsetWidth;
+                const copy = root.cloneNode(true);
+                root.replaceWith(copy);
+                copy.style.display = "";
+                const expected = read(copy);
+                copy.replaceWith(root);
+                root.style.display = "";
+                const at = is.findIndex((text, index) => text != expected[index]);
+                if (at >= 0) {
+                    const css = [...document.querySelectorAll("style.random")]
+                        .map((style) => [...style.sheet.cssRules].map((rule) => rule.cssText).join("\n"));
+                    return `seed ${seed}, change ${count} (${steps}), element ${at}: ` +
+                        `${is[at]} and not ${expected[at]}\n${css.join("\n--\n")}`;
+                }
+                read(root);
+            }
+            root.remove();
+        }
+        return "ok";
+    };
+
+    const frames = async () => {
+        for (let count = 0; count < 3; count++) await new Promise(requestAnimationFrame);
+    };
+    const insert = (text) => {
+        const style = document.createElement("style");
+        style.textContent = text;
+        document.head.append(style);
+        return style;
+    };
+
+    // Only elements with such an animation get new styles when a `@keyframes` rule changes.
+    const checkKeyframes = async () => {
+        const box = document.createElement("div");
+        box.className = "moving";
+        document.body.append(box);
+        const opacity = () => getComputedStyle(box).opacity;
+        const found = [];
+        const styles = [insert(".moving { animation: move 1000s infinite }")];
+        await frames();
+        found.push(opacity());
+        styles.push(insert("@keyframes move { from, to { opacity: 0.5 } }"));
+        await frames();
+        found.push(opacity());
+        styles[1].sheet.insertRule("@keyframes move { from, to { opacity: 0.25 } }", 1);
+        await frames();
+        found.push(opacity());
+        styles[1].sheet.deleteRule(1);
+        await frames();
+        found.push(opacity());
+        styles.forEach((style) => style.remove());
+        box.remove();
+        document.title = found.join();
+    };
+</script>

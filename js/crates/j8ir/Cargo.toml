@@ -1,0 +1,15 @@
+[package]
+name = "j8ir"
+description = "The graph j8 compiles hot code from: operations, frame states for deoptimization, simplification, and the memory machine code shares with the runtime"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+j8bytecode.workspace = true
+j8framework.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<title>searches loading</title>
+<div id="host"></div>
+<script>
+  // Sanderling skips the parts of a page that cannot have what a script searches for. This changes a
+  // page at random and compares each search with a walk through every node.
+  let seed = 1;
+  const random = (n) => {
+    seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+    return (seed >>> 8) % n;
+  };
+  const pick = (list) => list[random(list.length)];
+
+  const SVG = "http://www.w3.org/2000/svg";
+  const TAGS = ["div", "p", "span", "x-y", "form", "input", "section"];
+  const CLASSES = ["a", "b", "Long-Name", "c1", "c2", "c3"];
+  const ATTRIBUTES = ["data-x", "data-y", "title", "name", "required"];
+  const SELECTORS = [
+    "div", "SPAN", "x-y", "g", "linearGradient", "input", "u", ".a", ".Long-Name", ".long-name",
+    ".c2.c3", "[data-x]", "[DATA-Y]", '[title="t"]', '[data-x~="v"]', "[viewBox]", "div .a",
+    "section > [data-y]", "p.b[name]", ".a, .b", ":not(.a)", "form input[required]",
+    "[viewBox].c1", "[DATA-Y][data-x]", "svg[viewBox]", "div [viewBox]", "LINEARGRADIENT",
+  ];
+
+  const host = document.getElementById("host");
+  const detached = document.createElement("div");
+  const fragment = document.createDocumentFragment();
+  const shadow = document.createElement("div").attachShadow({ mode: "open" });
+  host.append(shadow.host);
+  const roots = [host, detached, fragment, shadow, document];
+  const problems = [];
+
+  const walk = (node, found = []) => {
+    for (const child of node.children) {
+      found.push(child);
+      walk(child, found);
+    }
+    return found;
+  };
+  const same = (what, actual, expected) => {
+    actual = Array.from(actual);
+    if (actual.length !== expected.length || actual.some((e, i) => e !== expected[i])) {
+      problems.push(`${what}: ${actual.length}, not ${expected.length}`);
+    }
+  };
+
+  const create = () => {
+    if (random(6) === 0) {
+      const element = document.createElementNS(SVG, pick(["svg", "g", "linearGradient", "s:g"]));
+      if (random(2)) element.setAttribute("viewBox", "0 0 1 1");
+      return element;
+    }
+    const element = document.createElement(pick(TAGS));
+    if (element.localName === "input") {
+      element.type = pick(["radio", "radio", "radio", "text"]);
+      element.name = pick(["r", "s", ""]);
+    }
+    return element;
+  };
+  // Inside the parts that the test may change.
+  const anyNode = () => {
+    const root = pick(roots.slice(0, 4));
+    return pick([root, ...walk(root).filter((element) => element !== shadow.host)]);
+  };
+  const isElement = (node) => node.nodeType === Node.ELEMENT_NODE;
+
+  const change = () => {
+    const node = anyNode();
+    const other = anyNode();
+    switch (random(12)) {
+      case 0: case 1: case 2: case 3:
+        node.insertBefore(create(), pick([null, node.firstChild]));
+        break;
+      case 4: case 5:
+        if (isElement(node)) node.classList.toggle(pick(CLASSES));
+        break;
+      case 6:
+        if (isElement(node)) node.setAttribute(pick(ATTRIBUTES), pick(["t", "v w", "v"]));
+        break;
+      case 7:
+        // Move a subtree.
+        if (isElement(node) && node.parentNode && node !== host && !node.contains(other)) {
+          other.append(node);
+        }
+        break;
+      case 8:
+        if (isElement(node) && node !== host && node !== detached) node.remove();
+        break;
+      case 9:
+        if (isElement(node) && node !== host) other.append(node.cloneNode(true));
+        break;
+      case 10:
+        if (isElement(node) && node !== host) {
+          node.innerHTML = '<u class="c1 c2">x</u><p data-y=1><input type=radio name=r required>';
+        } else {
+          const attribute = document.createAttribute("class");
+          attribute.value = "b c3";
+          if (isElement(node)) node.setAttributeNode(attribute);
+        }
+        break;
+      case 11:
+        if (node.localName === "input") node.checked = random(2) === 0;
+        break;
+    }
+  };
+
+  // Radio buttons are in one group if they are in the same tree and form and have the same name.
+  // Checking one must uncheck the others, and then none of them is missing a choice.
+  const checkRadios = () => {
+    const all = new Set(roots.flatMap((root) => walk(root)));
+    const inputs = [...all].filter((element) => element.type === "radio" && element.name);
+    if (!inputs.length) return;
+    const input = pick(inputs);
+    const group = inputs.filter((other) => other.name === input.name &&
+      other.form === input.form && other.getRootNode() === input.getRootNode());
+    input.checked = false;
+    input.checked = true;
+    for (const other of group) {
+      if (other.checked !== (other === input)) problems.push("checked in a group");
+      if (other.validity.valueMissing) problems.push("missing in a group");
+    }
+  };
+
+  try {
+    for (let round = 0; round < 1500 && !problems.length; round++) {
+      change();
+      const root = pick([...roots, anyNode()]);
+      const all = walk(root);
+      const selector = pick(SELECTORS);
+      const matching = all.filter((element) => element.matches(selector));
+      same(selector, root.querySelectorAll(selector), matching);
+      if (root.querySelector(selector) !== (matching[0] ?? null)) problems.push(`one ${selector}`);
+      if (root.getElementsByTagName) {
+        const tag = pick(["div", "SPAN", "g", "s:g", "linearGradient", "input", "*"]);
+        same(`tag ${tag}`, root.getElementsByTagName(tag), all.filter((element) =>
+          tag === "*" || element.nodeName === tag ||
+          (element.namespaceURI !== SVG && element.localName === tag.toLowerCase())));
+        same("tag in a namespace", root.getElementsByTagNameNS(SVG, "g"),
+          all.filter((element) => element.namespaceURI === SVG && element.localName === "g"));
+        const names = pick(["a", "b c3", "long-name", "Long-Name"]);
+        const found = root.getElementsByClassName(names);
+        const expected = all.filter((element) =>
+          names.split(" ").every((name) => element.classList.contains(name)));
+        same(`class ${names}`, found, expected);
+        // Reading by index moves forwards and backwards from the last one.
+        for (let i = 0; i < 3 && expected.length; i++) {
+          const index = random(expected.length);
+          if (found[index] !== expected[index]) problems.push(`class ${names} at ${index}`);
+        }
+      }
+      if (round % 25 === 0) checkRadios();
+    }
+  } catch (error) {
+    problems.push(String(error));
+  }
+  document.title = problems.length ? `searches: ${problems.slice(0, 5).join("; ")}` : "searches ready";
+</script>
+</html>

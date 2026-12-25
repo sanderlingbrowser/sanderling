@@ -1,0 +1,15 @@
+[
+  { "id": 1, "action": { "type": "block" }, "condition": { "urlFilter": "/ads/" } },
+  { "id": 2, "priority": 2, "action": { "type": "allow" }, "condition": { "urlFilter": "/ads/allowed" } },
+  { "id": 3, "priority": 3, "action": { "type": "redirect", "redirect": { "extensionPath": "/stub.js" } },
+    "condition": { "urlFilter": "/ads/replaced.js|", "resourceTypes": ["script"] } },
+  { "id": 4, "action": { "type": "redirect", "redirect": { "transform": { "queryTransform": { "removeParams": ["track"] } } } },
+    "condition": { "urlFilter": "track=" } },
+  { "id": 5, "action": { "type": "modifyHeaders", "responseHeaders": [{ "header": "x-test", "operation": "set", "value": "changed" }] },
+    "condition": { "urlFilter": "/headers" } },
+  { "id": 6, "action": { "type": "redirect", "redirect": { "extensionPath": "/stopped.html" } },
+    "condition": { "urlFilter": "/strict/", "resourceTypes": ["main_frame"] } },
+  { "id": 7, "action": { "type": "redirect", "redirect": { "extensionPath": "/stopped.html" } },
+    "condition": { "urlFilter": "/typed", "resourceTypes": ["main_frame"],
+      "responseHeaders": [{ "header": "content-type", "values": ["text/*"], "excludedValues": ["text/html*"] }] } }
+]

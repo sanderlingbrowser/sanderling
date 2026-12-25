@@ -1,0 +1,355 @@
+//! A list to choose from that the browser itself opens, such as a folder of bookmarks.
+
+use std::rc::Rc;
+use std::sync::Arc;
+
+use servo::{DevicePoint, WindowRenderingContext};
+use vello_cpu::Pixmap;
+use vello_cpu::kurbo::{Point, Rect};
+use winit::window::Theme;
+
+use crate::canvas::Canvas;
+use crate::keys;
+use crate::overlay::{Room, below};
+use crate::strip::{self, ICON, TEXT_SIZE, draw_icon, draw_lines, rounded, scaled};
+use crate::text::Fonts;
+
+const ROW: f64 = 28.0;
+const PADDING: f64 = 6.0;
+const SIDE: f64 = 14.0;
+const INDENT: f64 = 16.0;
+const ARROW: f64 = 20.0;
+const NARROWEST: f64 = 140.0;
+const WIDEST: f64 = 340.0;
+/// Between a label and its keys.
+const KEYS_GAP: f64 = 28.0;
+const LONGEST_LABEL: usize = 200;
+
+pub enum Sign {
+    None,
+    Page(Option<Arc<Pixmap>>),
+    Folder,
+}
+
+pub struct Row<T> {
+    label: String,
+    /// The keys that do the same, at the right end.
+    keys: String,
+    sign: Sign,
+    /// How many folders it is in.
+    depth: usize,
+    /// None for something that cannot be chosen.
+    choice: Option<T>,
+    is_separator: bool,
+    /// Whether it opens another menu next to it.
+    opens_menu: bool,
+    is_checked: bool,
+}
+
+impl<T> Row<T> {
+    pub fn new(label: &str, choice: impl Into<Option<T>>) -> Self {
+        Self {
+            label: label.trim().chars().take(LONGEST_LABEL).collect(),
+            keys: String::new(),
+            sign: Sign::None,
+            depth: 0,
+            choice: choice.into(),
+            is_separator: false,
+            opens_menu: false,
+            is_checked: false,
+        }
+    }
+
+    /// A row for one of the browser's own functions, with its keys in the label, as in
+    /// "New tab (Ctrl+T)".
+    pub fn with_keys(label: &str, choice: impl Into<Option<T>>) -> Self {
+        let label = keys::label(label);
+        let split = label.strip_suffix(')').and_then(|label| label.rsplit_once(" ("));
+        let (label, keys) = split.unwrap_or((&label, ""));
+        Self {
+            keys: keys.to_owned(),
+            ..Self::new(label, choice)
+        }
+    }
+
+    pub fn with_sign(self, sign: Sign) -> Self {
+        Self { sign, ..self }
+    }
+
+    pub fn with_depth(self, depth: usize) -> Self {
+        Self { depth, ..self }
+    }
+
+    pub fn with_arrow(self) -> Self {
+        Self {
+            opens_menu: true,
+            ..self
+        }
+    }
+
+    pub fn with_check(self, is_checked: bool) -> Self {
+        Self { is_checked, ..self }
+    }
+
+    pub fn separator() -> Self {
+        Self {
+            is_separator: true,
+            ..Self::new("", None)
+        }
+    }
+
+    fn text_left(&self) -> f64 {
+        let sign = match self.sign {
+            Sign::None => 0.0,
+            _ => ICON + 8.0,
+        };
+        SIDE + self.depth as f64 * INDENT + sign
+    }
+}
+
+pub struct Menu<T> {
+    canvas: Canvas,
+    rows: Vec<Row<T>>,
+    /// On the window, in pixels of the screen.
+    place: Rect,
+    scale: f64,
+    chosen: Option<usize>,
+    /// The row whose own menu is open.
+    pub opened: Option<usize>,
+    /// How far it has scrolled.
+    offset: f64,
+    is_drawn: bool,
+}
+
+impl<T> Menu<T> {
+    /// Opens under a part of the window, given in pixels of the screen, or next to it.
+    pub fn new(
+        window: Rc<WindowRenderingContext>,
+        rows: Vec<Row<T>>,
+        anchor: Rect,
+        is_beside: bool,
+        fonts: &mut Fonts,
+        room: Room,
+    ) -> Self {
+        /// Measuring more takes too long, and the longest are rarely far down.
+        const MEASURED: usize = 300;
+        // Unlike what pages open, it can cover the strip.
+        let room = Room { top: 0.0, ..room };
+        let scale = room.scale;
+        let size = (TEXT_SIZE * scale) as f32;
+        let widest = rows
+            .iter()
+            .take(MEASURED)
+            .map(|row| {
+                let has_sign = row.opens_menu || row.is_checked;
+                let arrow = if has_sign { ARROW } else { 0.0 };
+                let text = f64::from(fonts.line(&row.label, size).width) / scale;
+                let keys = match &*row.keys {
+                    "" => 0.0,
+                    keys => KEYS_GAP + f64::from(fonts.line(keys, size).width) / scale,
+                };
+                row.text_left() + text + keys + SIDE + arrow
+            })
+            .fold(NARROWEST, f64::max);
+        let width = (widest.min(WIDEST) * scale).round().min(room.width);
+        let height = ((rows.len() as f64 * ROW + 2.0 * PADDING) * scale).round();
+        let place = if is_beside {
+            let left = if anchor.x1 + width <= room.width {
+                anchor.x1
+            } else {
+                (anchor.x0 - width).max(0.0)
+            };
+            let height = height.min(room.height);
+            let top = (anchor.y0 - PADDING * scale).min(room.height - height);
+            let top = top.max(0.0);
+            Rect::new(left, top, left + width, top + height)
+        } else {
+            below(anchor, (width, height), room)
+        };
+        Self {
+            canvas: Canvas::new(window),
+            rows,
+            place,
+            scale,
+            chosen: None,
+            opened: None,
+            offset: 0.0,
+            is_drawn: false,
+        }
+    }
+
+    pub fn contains(&self, point: DevicePoint) -> bool {
+        self.place
+            .contains((f64::from(point.x), f64::from(point.y)))
+    }
+
+    fn row_at(&self, point: DevicePoint) -> Option<usize> {
+        if !self.contains(point) {
+            return None;
+        }
+        let y = (f64::from(point.y) - self.place.y0) / self.scale - PADDING + self.offset;
+        let index = (y / ROW).floor();
+        let row = self.rows.get(index as usize).filter(|_| index >= 0.0)?;
+        row.choice.is_some().then_some(index as usize)
+    }
+
+    /// Returns whether another row is chosen now.
+    pub fn mouse_moved(&mut self, point: DevicePoint) -> bool {
+        let row = self.row_at(point);
+        let is_changed = self.contains(point) && row != self.chosen;
+        if is_changed {
+            self.chosen = row;
+            self.is_drawn = false;
+        }
+        is_changed
+    }
+
+    pub fn chosen(&self) -> Option<&T> {
+        self.rows[self.chosen?].choice.as_ref()
+    }
+
+    pub fn chosen_index(&self) -> Option<usize> {
+        self.chosen
+    }
+
+    /// Where the chosen row is on the window, as wide as the menu.
+    pub fn chosen_area(&self) -> Option<Rect> {
+        let top = self.chosen? as f64 * ROW + PADDING - self.offset;
+        let top = self.place.y0 + top * self.scale;
+        Some(Rect::new(
+            self.place.x0,
+            top,
+            self.place.x1,
+            top + ROW * self.scale,
+        ))
+    }
+
+    /// Goes to the next or previous row that can be chosen, around the ends.
+    pub fn step(&mut self, forward: bool) {
+        let count = self.rows.len();
+        let start = match (self.chosen, forward) {
+            (Some(now), _) => now,
+            (None, true) => count.saturating_sub(1),
+            (None, false) => 0,
+        };
+        let next = (1..=count)
+            .map(|step| {
+                let step = if forward { step } else { count - step };
+                (start + step) % count
+            })
+            .find(|index| self.rows[*index].choice.is_some());
+        if let Some(next) = next {
+            self.chosen = Some(next);
+            let top = next as f64 * ROW;
+            self.set_offset(self.offset.min(top).max(top + ROW - self.room()));
+        }
+    }
+
+    pub fn scroll(&mut self, pixels: f64) {
+        self.set_offset(self.offset - pixels / self.scale);
+    }
+
+    /// The height that there is for rows.
+    fn room(&self) -> f64 {
+        self.place.height() / self.scale - 2.0 * PADDING
+    }
+
+    fn set_offset(&mut self, offset: f64) {
+        let most = (self.rows.len() as f64 * ROW - self.room()).max(0.0);
+        self.offset = offset.clamp(0.0, most);
+        self.is_drawn = false;
+    }
+
+    pub fn draw(&mut self, fonts: &mut Fonts, theme: Theme) {
+        if !self.is_drawn {
+            self.is_drawn = true;
+            self.draw_picture(fonts, theme);
+        }
+        self.canvas
+            .show(self.place.x0.round() as i32, self.place.y0.round() as i32);
+    }
+
+    fn draw_picture(&mut self, fonts: &mut Fonts, theme: Theme) {
+        let colors = strip::colors(theme);
+        let scale = self.scale;
+        let canvas = &mut self.canvas;
+        let (width, height) = (self.place.width() / scale, self.place.height() / scale);
+        canvas.begin(
+            self.place.width().round() as u32,
+            self.place.height().round() as u32,
+        );
+        let whole = scaled(Rect::new(0.0, 0.0, width, height), scale);
+        canvas.fill(&whole, colors.faint);
+        canvas.fill(&whole.inset(-scale.round().max(1.0)), colors.front);
+        canvas.clip(whole.inset(-(PADDING - 2.0) * scale));
+        let size = (TEXT_SIZE * scale) as f32;
+        for (index, row) in self.rows.iter().enumerate() {
+            let top = PADDING + index as f64 * ROW - self.offset;
+            if top + ROW < 0.0 || top > height {
+                continue;
+            }
+            let middle = top + ROW / 2.0;
+            if row.is_separator {
+                let line = Rect::new(10.0, middle, width - 10.0, middle + 1.0);
+                canvas.fill(&scaled(line, scale), colors.hover);
+                continue;
+            }
+            if self.chosen == Some(index) || self.opened == Some(index) {
+                let place = Rect::new(4.0, top, width - 4.0, top + ROW);
+                canvas.fill(&rounded(place, 4.0, scale), colors.selection);
+            }
+            let icon = match &row.sign {
+                Sign::None => None,
+                Sign::Page(icon) => Some((icon.as_ref(), false)),
+                Sign::Folder => Some((None, true)),
+            };
+            let left = row.text_left();
+            if let Some((icon, is_folder)) = icon {
+                let center = Point::new(left - 8.0 - ICON / 2.0, middle);
+                draw_icon(canvas, center, icon, is_folder, scale, colors);
+            }
+            let mut right = width - SIDE;
+            if row.opens_menu || row.is_checked {
+                right -= ARROW;
+                let center = Point::new(width - SIDE - 2.0, middle);
+                let lines = if row.is_checked { CHECK } else { ARROW_RIGHT };
+                draw_lines(canvas, center, lines, scale, colors.faint);
+            }
+            let color = if row.choice.is_some() {
+                colors.text
+            } else {
+                colors.faint
+            };
+            let line = fonts.line(&row.label, size);
+            canvas.clip(scaled(Rect::new(left, top, right, top + ROW), scale));
+            let baseline = (middle + TEXT_SIZE * 0.36) * scale;
+            canvas.text(&line, size, (left * scale, baseline), color);
+            if !row.keys.is_empty() {
+                let keys = fonts.line(&row.keys, size);
+                let left = right * scale - f64::from(keys.width);
+                canvas.text(&keys, size, (left, baseline), colors.faint);
+            }
+            canvas.unclip();
+        }
+        canvas.unclip();
+        self.canvas.finish();
+    }
+}
+
+pub const CHECK: &[&[(f64, f64)]] = &[&[(-4.0, 0.0), (-1.0, 3.0), (4.0, -3.0)]];
+pub const ARROW_RIGHT: &[&[(f64, f64)]] = &[&[(-2.0, -4.0), (2.0, 0.0), (-2.0, 4.0)]];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_stand_apart() {
+        let row = Row::with_keys("Full screen (F11)", ());
+        assert_eq!((&*row.label, &*row.keys), ("Full screen", "F11"));
+        let row = Row::with_keys("Reload", ());
+        assert_eq!((&*row.label, &*row.keys), ("Reload", ""));
+        // The title of a page can look like it.
+        assert_eq!(Row::new("Cars (F1)", ()).label, "Cars (F1)");
+    }
+}

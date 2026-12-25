@@ -1,0 +1,35 @@
+[package]
+name = "mozjs"
+# The version Servo pins, so that `[patch.crates-io]` can replace it.
+version = "0.28.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "The mozjs (SpiderMonkey) API on Sanderling's JavaScript engine, for Servo"
+publish = false
+
+[workspace]
+
+[lib]
+# The bindgen comments contain C++.
+doctest = false
+
+[features]
+default = ["jit", "libz-sys", "intl"]
+intl = ["j8/intl"]
+# Accepted because Servo passes them on; no effect here.
+crown = []
+debugmozjs = []
+jit = []
+jitspew = []
+libz-rs = []
+libz-sys = []
+profilemozjs = []
+
+[dependencies]
+encoding_rs = "0.8.35"
+j8 = { path = "../..", features = ["whole", "cranelift", "held"] }
+j8framework = { path = "../../crates/j8framework" }
+libc = "0.2"
+log = "0.4"
+num-traits = "0.2"
+paragc = { path = "../../vendor/paragc" }

@@ -1,0 +1,31 @@
+[package]
+name = "j8framework"
+description = "j8 core framework layer: traits and common structs / enums"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+crossheap = ["paragc/crossheap"]
+# See `whole` of paragc
+whole = ["paragc/whole"]
+
+[dependencies]
+paragc.workspace = true
+j8macros.workspace = true
+j8lockfree.workspace = true
+j8pages.workspace = true
+j8taskqueue.workspace = true
+hashbrown.workspace = true
+rustc-hash.workspace = true
+ryu-js.workspace = true
+libm.workspace = true
+memchr.workspace = true
+num-bigint.workspace = true
+num-traits.workspace = true
+flate2.workspace = true
+
+[lints]
+workspace = true

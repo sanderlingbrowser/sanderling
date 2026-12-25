@@ -1,0 +1,4 @@
+[toolchain]
+# Our JavaScript engine needs this one. Servo 0.9.0 itself is built with 1.99.1.
+channel = "nightly-2026-12-17"
+components = ["clippy", "rustfmt"]

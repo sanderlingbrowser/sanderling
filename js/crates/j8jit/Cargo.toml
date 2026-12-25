@@ -1,0 +1,22 @@
+[package]
+name = "j8jit"
+description = "The JIT of j8: finds hot functions and loops, has them compiled, runs the machine code and goes back to the interpreter when a speculation fails"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+functable.workspace = true
+moremath = { workspace = true, features = ["std"] }
+j8bytecode.workspace = true
+j8codegen.workspace = true
+j8executor.workspace = true
+j8framework.workspace = true
+j8graph.workspace = true
+j8ir.workspace = true
+j8lockfree.workspace = true
+
+[lints]
+workspace = true

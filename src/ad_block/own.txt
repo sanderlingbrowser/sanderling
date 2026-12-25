@@ -1,0 +1,14 @@
+! Sanderling's own filters, for what the public lists do not cover. MIT, like the program.
+!
+! Yahoo tests for ad blockers and then replaces the page with a request to allow ads. The test is
+! in a script of its own. The page's data also has its text, and must run.
+yahoo.com##+js(rmnt, script, /^\W*(?:self\.__next_s\b|function\b).{0\,400}__benjiAdblockTimings/)
+! The ads in videos come from the site itself. See youtube.js.
+youtube.com,youtube-nocookie.com##+js(youtube)
+youtube.com,youtube-nocookie.com##.ad-showing video:style(opacity: 0 !important)
+! Boxes that stay empty.
+yahoo.com##.cls-ad-top-center
+yahoo.com##.cls-ad-rail
+yahoo.com##.ad-container
+! CNN keeps the place of the ad above its header free, also when the ad is hidden.
+cnn.com##.header__wrapper-outer:style(min-height: 0 !important)

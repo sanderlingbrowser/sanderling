@@ -1,0 +1,28 @@
+[package]
+name = "j8executor"
+description = "j8 bytecode executor"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+forget-code = []
+
+[dependencies]
+j8framework.workspace = true
+j8lockfree.workspace = true
+j8taskqueue.workspace = true
+j8bytecode.workspace = true
+j8compiler.workspace = true
+ryu-js.workspace = true
+num-bigint.workspace = true
+num-traits.workspace = true
+
+[dev-dependencies]
+j8platform.workspace = true
+j8builtins.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,60 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>waiting</title>
+<script>
+// Modules from 4 KB on compile on other threads. They must behave as if they did not.
+const padding = "// " + "ä€😀-".repeat(1000) + "\n";
+const file = (code) => new URL("data:text/javascript;charset=utf-8," + encodeURIComponent(padding + code)).href;
+const steps = [];
+const errors = [];
+addEventListener("error", (event) => {
+  errors.push([event.error?.constructor.name, event.filename, event.lineno]);
+});
+
+const addModule = (code) => new Promise((done) => {
+  const script = document.createElement("script");
+  script.type = "module";
+  script.src = file(code);
+  script.onload = () => done("load");
+  script.onerror = () => done("error");
+  document.documentElement.append(script);
+  addModule.last = script.src;
+});
+const check = (name, actual, expected) => {
+  if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+    throw new Error(`${name}: ${JSON.stringify(actual)} instead of ${JSON.stringify(expected)}`);
+  }
+};
+
+(async () => {
+  // Many at once run in the order of their imports, each once.
+  const leaves = Array.from({ length: 40 }, (_, i) =>
+    file(`steps.push(${i}); export const value = "${i} ä€😀"; export const url = import.meta.url;`));
+  const imports = leaves.map((url, i) => `import { value as v${i}, url as u${i} } from "${url}";`);
+  const shared = file(imports.join("\n") + `\nexport const values = [${leaves.map((_, i) => `v${i}`)}];
+    export const urls = [${leaves.map((_, i) => `u${i}`)}];`);
+  check("event", await addModule(`import { values, urls } from "${shared}";
+    import "${leaves[7]}"; steps.push("last"); window.values = values; window.urls = urls;`), "load");
+  check("steps", steps, [...leaves.keys(), "last"]);
+  check("values", window.values, leaves.map((_, i) => `${i} ä€😀`));
+  check("urls", window.urls, leaves);
+
+  // import() finds the same module again.
+  check("import", (await import(leaves[3])).value, "3 ä€😀");
+  check("runs", steps.length, leaves.length + 1);
+
+  // An error in the source says where it is, and stops only what needs the module.
+  const broken = file("\nlet = = 1;");
+  check("broken", await addModule(`import "${broken}"; steps.push("never");`), "load");
+  check("errors", errors, [["SyntaxError", broken, 3]]);
+  const reason = await import(broken).catch((error) => error);
+  check("reason", reason instanceof SyntaxError, true);
+  check("never", steps.includes("never"), false);
+
+  // An error while it runs has the right line too.
+  await addModule("\n\nnull.x;");
+  check("line", errors[1], ["TypeError", addModule.last, 4]);
+
+  document.title = "modules ready";
+})().catch((error) => { document.title = String(error); });
+</script>

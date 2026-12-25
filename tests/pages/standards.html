@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="en">
+<title>standards loading</title>
+<style>
+  #styles * { color: black; background-color: white; outline-color: black; }
+  #styles .a + .b { color: red; }
+  #styles .a ~ .c i { color: green; }
+  #styles b:nth-last-of-type(2) { background-color: blue; }
+  #styles :nth-child(odd) > i { background-color: lime; }
+  #styles :last-child { outline-color: red; }
+  #styles u:first-child i { outline-color: blue; }
+  #styles div:empty { color: gray; }
+  #styles p:only-child { color: purple; }
+</style>
+<div id="holder"></div>
+<object id="drawing" data="drawing.svg">fallback</object>
+<object id="page" data="page.html" type="text/html" width="200" height="100" name="inner"></object>
+<object id="picture" data="pixel.gif"></object>
+<object id="missing" data="nothing.html"><b>fallback</b><object id="nested" data="page.html"></object></object>
+<object id="unused" data="page.html"><object id="waiting" data="page.html"></object></object>
+<object id="pdf" data="document.pdf"><i>fallback</i></object>
+<object id="flash" data="nothing.swf" type="application/x-shockwave-flash"><i>fallback</i></object>
+<iframe id="frame" src="drawing.svg"></iframe>
+<!-- Nothing here plays these. The page must be done loading all the same. -->
+<video src="film.mp4" autoplay></video><audio><source src="sound.mp3"></audio>
+<script>
+  const problems = [];
+  const same = (what, value, expected) => {
+    if (String(value) !== String(expected)) problems.push(`${what}: ${value}, not ${expected}`);
+  };
+
+  const events = [];
+  for (const object of document.querySelectorAll("object")) {
+    object.addEventListener("load", () => events.push(object.id));
+    object.addEventListener("error", () => events.push(`${object.id} error`));
+  }
+
+  // Changes a tree at random. Its styles must be those of a copy that is styled from the start.
+  function styles() {
+    let seed = 1;
+    const random = (n) => {
+      seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+      return (seed >>> 8) % n;
+    };
+    const pick = (list) => list[random(list.length)];
+    const holder = document.getElementById("holder");
+    const outer = document.createElement("div");
+    outer.id = "styles";
+    const root = document.createElement("section");
+    outer.append(root);
+    holder.append(outer);
+    const read = (tree) => Array.from(tree.querySelectorAll("*"), (element) => {
+      const style = getComputedStyle(element);
+      return `${element.localName} ${style.color} ${style.backgroundColor} ${style.outlineColor}`;
+    });
+    for (let round = 0; round < 300; round++) {
+      const all = [root, ...root.querySelectorAll("*")];
+      const place = pick(all);
+      if (random(3) === 0 && place !== root) {
+        place.remove();
+      } else {
+        const element = document.createElement(pick(["div", "b", "i", "u", "p"]));
+        element.className = pick(["", "a", "b", "c", "a c"]);
+        if (random(4) === 0) element.append(document.createElement("i"));
+        if (random(5) === 0) element.append("text");
+        place.insertBefore(element, pick([null, ...place.childNodes]));
+      }
+      const changed = read(outer);
+      const copy = outer.cloneNode(true);
+      holder.replaceChildren(copy);
+      const fresh = read(copy);
+      const wrong = changed.findIndex((style, i) => style !== fresh[i]);
+      holder.replaceChildren(outer);
+      if (wrong >= 0) {
+        same(`styles after change ${round}`, changed[wrong], fresh[wrong]);
+        return;
+      }
+      // Only the styles before the next change matter, so that they are worked out by then.
+      read(outer);
+    }
+  }
+
+  function iterators() {
+    const tree = document.createElement("div");
+    tree.innerHTML = "<a></a><b><i></i></b><u></u>";
+    const [a, b, i, u] = tree.querySelectorAll("*");
+    const iterator = document.createNodeIterator(tree, NodeFilter.SHOW_ELEMENT);
+    for (let n = 0; n < 4; n++) iterator.nextNode();
+    same("iterator", iterator.referenceNode.localName, "i");
+    b.remove();
+    same("iterator after removal", iterator.referenceNode.localName, "a");
+    same("next after removal", iterator.nextNode().localName, "u");
+    u.remove();
+    same("previous after removal", iterator.previousNode().localName, "a");
+  }
+
+  function xml() {
+    const parse = (text) => new DOMParser().parseFromString(text, "application/xml");
+    const isError = (text) => parse(text).getElementsByTagName("parsererror").length > 0;
+    const good = [
+      "<a/>", "<a><b/>text</a>", "<?xml version='1.0'?>\n<!-- c --><a>&lt;&amp;&#65;</a>\n",
+      "<a><![CDATA[<b> & ]]></a>", "<a b='1' c=\"&lt;2>\"/>", "<x:a xmlns:x='urn:x'><x:b/></x:a>",
+      "<!DOCTYPE a [<!ELEMENT a (b)><!ENTITY e 'x'>]><a>text</a>", "<a ><b\n/></a >",
+      "<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Strict//EN' 'x'><html xmlns='http://www.w3.org/1999/xhtml'><p>&nbsp;</p></html>",
+      "<a><!-- <b> --><?target <b>?></a>", "<rss version='2.0'><item><b>1 > 0</b></item></rss>",
+      "<a>é\u{1F600}</a>",
+    ];
+    const bad = [
+      "", "text", "<a>", "<a><b></a></b>", "<a></b>", "<a/><b/>", "<a/>text", "<a b='1' b='2'/>",
+      "<a>1 < 2</a>", "<a", "<a></a", "<p>unclosed<br></p>",
+    ];
+    for (const text of good) same(`error for ${text}`, isError(text), false);
+    for (const text of bad) same(`error for ${text}`, isError(text), true);
+    same("CDATA", parse(good[3]).documentElement.textContent, "<b> & ");
+  }
+
+  const request = (url) => new Promise((resolve) => {
+    const xhr = new XMLHttpRequest();
+    xhr.onload = () => resolve(xhr.responseXML);
+    xhr.open("GET", url);
+    xhr.send();
+  });
+
+  function svg() {
+    const element = (name, attributes) => {
+      const element = document.createElementNS("http://www.w3.org/2000/svg", name);
+      for (const [key, value] of Object.entries(attributes)) element.setAttribute(key, value);
+      return element;
+    };
+    const rect = element("rect", { width: "50", height: "1in", x: "-3px" });
+    same("width", rect.width.baseVal.value, 50);
+    same("height", rect.height.baseVal.value, 96);
+    same("x", rect.x.animVal.value, -3);
+    same("y", rect.y.baseVal.value, 0);
+    rect.width.baseVal.value = 20;
+    same("changed width", rect.getAttribute("width"), "20");
+    rect.width.baseVal.valueAsString = "2cm";
+    same("unit", rect.width.baseVal.unitType, SVGLength.SVG_LENGTHTYPE_CM);
+    same("the same object", rect.width === rect.width, true);
+  }
+
+  function media() {
+    for (const [query, expected] of [
+      ["(min-color: 1)", true], ["(color)", true], ["(monochrome)", false], ["(grid: 0)", true],
+      ["(min-monochrome: 1)", false], ["(color-index: 0)", true], ["(color-gamut: srgb)", true],
+      ["(display-mode: browser)", true], ["(display-mode: standalone)", false],
+      ["(forced-colors: active)", false], ["(update: fast)", true],
+    ]) same(query, matchMedia(query).matches, expected);
+  }
+
+  function objects() {
+    const get = (id) => document.getElementById(id);
+    const size = (id) => {
+      const { width, height } = get(id).getBoundingClientRect();
+      return `${width} ${height}`;
+    };
+    const { drawing, page, missing, nested, unused, waiting, pdf, flash, frame } = window;
+    same("data", drawing.data, new URL("drawing.svg", location));
+    same("SVG document", drawing.contentDocument?.documentElement.localName, "svg");
+    same("getSVGDocument", drawing.getSVGDocument() === drawing.contentDocument, true);
+    same("frame's getSVGDocument", frame.getSVGDocument()?.documentElement.localName, "svg");
+    same("characters", frame.getSVGDocument().querySelector("text").getNumberOfChars(), 4);
+    same("size of a drawing", size("drawing"), "120 60");
+    same("size from attributes", size("page"), "200 100");
+    same("size of a picture", size("picture"), "1 1");
+    same("page", page.contentDocument?.title, "inner");
+    same("name", window.inner?.document?.title ?? get("page").contentWindow.document.title, "inner");
+    same("frameElement", page.contentWindow.frameElement === page, true);
+    same("hidden tree", drawing.shadowRoot, null);
+    same("missing", missing.contentDocument, null);
+    same("fallback", missing.querySelector("b").offsetWidth > 0, true);
+    same("nested", nested.contentDocument?.title, "inner");
+    same("unused fallback", unused.contentDocument?.title, "inner");
+    same("waiting", waiting.contentDocument, null);
+    same("PDF", pdf.firstChild.offsetWidth > 0, true);
+    same("Flash", flash.firstChild.offsetWidth > 0, true);
+    same("events", [...new Set(events)].sort(),
+      ["drawing", "missing error", "nested", "page", "pdf error", "picture", "unused"]);
+  }
+
+  // Elements that have their style already get the new one.
+  function shadowStyles() {
+    const host = document.createElement("div");
+    const shadow = host.attachShadow({ mode: "open" });
+    shadow.innerHTML = "<style>b { display: none }</style><b class=a>text</b>";
+    document.body.append(host);
+    const [first, text] = shadow.children;
+    const display = () => getComputedStyle(text).display;
+    same("style in a shadow tree", display(), "none");
+    first.textContent = ".a { display: flex }";
+    same("changed style in a shadow tree", display(), "flex");
+    const second = document.createElement("style");
+    second.textContent = "b.a { display: grid }";
+    shadow.append(second);
+    same("another style in a shadow tree", display(), "grid");
+    second.remove();
+    same("fewer styles in a shadow tree", display(), "flex");
+    host.remove();
+  }
+
+  async function changedObject() {
+    const object = document.getElementById("missing");
+    const loaded = new Promise((resolve) => object.addEventListener("load", resolve, { once: true }));
+    object.data = "page.html";
+    await loaded;
+    same("changed object", object.contentDocument.title, "inner");
+    same("hidden fallback", object.querySelector("b").offsetWidth, 0);
+    object.removeAttribute("data");
+    same("fallback again", object.querySelector("b").offsetWidth > 0, true);
+    object.append(document.createElement("hr"));
+    same("new fallback", object.lastChild.offsetHeight > 0, true);
+  }
+
+  addEventListener("load", async () => {
+    try {
+      styles();
+      shadowStyles();
+      iterators();
+      xml();
+      svg();
+      media();
+      objects();
+      await changedObject();
+      same("good XML", (await request("good.xml"))?.documentElement.textContent, "é");
+      same("XML with wrong bytes", await request("latin.xml"), null);
+    } catch (error) {
+      problems.push(String(error));
+    }
+    document.title = problems.length ? `standards: ${problems.slice(0, 5).join("; ")}` : "standards ready";
+    if (problems.length) console.log(problems.join("\n"));
+  });
+</script>
+</html>

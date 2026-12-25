@@ -1,0 +1,8 @@
+# The public keys whose signatures Sanderling accepts on updates, one on each line, as in the
+# second line of a file that `sanderling-release keygen` or `minisign -G` writes with the ending
+# .pub. The first is for everyday use and the second a spare that is kept somewhere else, for
+# replacing the first with an update.
+#
+# Without any, Sanderling does not look for updates. See updater/README.md.
+RWTMWmsIQPL9Mfx9vw11CpLWthoRkx77n+sC3lRo3nuMtxL8dCIdXtau
+RWTwp0YmLp9RMYV7KwdkjnyR7qfwbJ0XHpjRNwIlNsYcEiI7MLm0d6pV

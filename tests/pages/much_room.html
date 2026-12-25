@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<title>Room for many properties</title>
+<script>
+// Objects with few properties of a class whose last one had very many: they get as much room at first.
+class C {
+  constructor(n, k) {
+    this["s" + (k % 40)] = 0;
+    this.p1 = 1; this.p2 = 2; this.p3 = 3; this.p4 = 4; this.p5 = 5;
+    this.p6 = 6; this.p7 = 7; this.p8 = 8; this.p9 = 9;
+    for (let i = 10; i < n; i++) this["p" + i] = i;
+  }
+}
+const read = (o) => o.p9;
+const write = (o, v) => { o.p8 = v; };
+const add = (o, v) => { o.late = v; };
+const at = (o, k) => o[k];
+const put = (o, k, v) => { o[k] = v; };
+
+let wrong = 0;
+for (const shapes of [1, 40]) {
+  for (let i = 0; i < 6000; i++) {
+    if (i > 2000 && i % 2) new C(250, i % shapes);
+    const o = new C(10, i % shapes);
+    const a = read(o);
+    write(o, i);
+    add(o, i);
+    const b = at(o, "p7");
+    put(o, "p6", -i);
+    if (a !== 9 || b !== 7 || Object.values(o).join() !== [0, 1, 2, 3, 4, 5, -i, 7, i, 9, i].join()) wrong++;
+  }
+}
+document.title = `done, ${wrong} wrong`;
+</script>

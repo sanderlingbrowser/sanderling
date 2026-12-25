@@ -1,0 +1,1406 @@
+//! The top of the window: tabs, buttons and the address bar.
+
+use std::ops::Range;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use servo::WindowRenderingContext;
+use vello_cpu::Pixmap;
+use vello_cpu::kurbo::{BezPath, Point, Rect, RoundedRect, Vec2};
+use winit::window::Theme;
+
+use crate::canvas::{Canvas, Color};
+use crate::text::{Fonts, Line};
+use crate::text_field::TextField;
+
+/// Sizes are in pixels of a screen without scaling, up to where something is drawn.
+pub const BOOKMARKS_HEIGHT: f64 = 30.0;
+/// The height without the bookmarks. The tabs can also be at the side.
+pub const fn height(has_tabs: bool) -> f64 {
+    BAR_HEIGHT + if has_tabs { TABS_HEIGHT } else { 0.0 }
+}
+const TABS_HEIGHT: f64 = 36.0;
+const BAR_HEIGHT: f64 = 40.0;
+const MARGIN: f64 = 8.0;
+const WIDEST_TAB: f64 = 220.0;
+const NARROWEST_TAB: f64 = 44.0;
+const BUTTON: f64 = 32.0;
+const CLOSE: f64 = 20.0;
+const STAR: f64 = 24.0;
+/// The widest that the name of a bookmark gets.
+const WIDEST_NAME: f64 = 150.0;
+const BOOKMARK_PADDING: f64 = 8.0;
+/// The space between the icon of a bookmark and its name.
+const ICON_GAP: f64 = 6.0;
+const MORE: f64 = 26.0;
+pub const ICON: f64 = 16.0;
+pub const TEXT_SIZE: f64 = 13.0;
+const BOOKMARK_TEXT: f64 = 12.0;
+/// What the bar says without any bookmarks.
+const HINT: &str = "To keep a page here, click the star in the address bar. To import from Brave or Chrome, click here.";
+/// The same in a private window, which has no import.
+const PRIVATE_HINT: &str = "To keep a page here, click the star in the address bar.";
+
+pub struct Colors {
+    pub back: Color,
+    pub front: Color,
+    pub field: Color,
+    pub hover: Color,
+    pub text: Color,
+    pub faint: Color,
+    pub accent: Color,
+    pub selection: Color,
+}
+
+const LIGHT: Colors = Colors {
+    back: Color::from_rgb8(0xdf, 0xe1, 0xe6),
+    front: Color::from_rgb8(0xfa, 0xfa, 0xfc),
+    field: Color::from_rgb8(0xea, 0xec, 0xf0),
+    hover: Color::from_rgba8(0, 0, 0, 0x14),
+    text: Color::from_rgb8(0x1d, 0x1f, 0x25),
+    faint: Color::from_rgb8(0x6b, 0x70, 0x7b),
+    accent: Color::from_rgb8(0xd9, 0x48, 0x1c),
+    selection: Color::from_rgb8(0xf8, 0xc9, 0xb5),
+};
+
+const DARK: Colors = Colors {
+    back: Color::from_rgb8(0x17, 0x18, 0x1c),
+    front: Color::from_rgb8(0x2a, 0x2c, 0x33),
+    field: Color::from_rgb8(0x1b, 0x1c, 0x21),
+    hover: Color::from_rgba8(0xff, 0xff, 0xff, 0x1c),
+    text: Color::from_rgb8(0xe9, 0xea, 0xee),
+    faint: Color::from_rgb8(0x9a, 0x9e, 0xa9),
+    accent: Color::from_rgb8(0xff, 0x7a, 0x4a),
+    selection: Color::from_rgb8(0x7a, 0x3a, 0x22),
+};
+
+/// For private windows, whatever the system's theme is, so that nobody takes one for another.
+const PRIVATE: Colors = Colors {
+    back: Color::from_rgb8(0x1f, 0x14, 0x38),
+    front: Color::from_rgb8(0x35, 0x24, 0x5c),
+    field: Color::from_rgb8(0x25, 0x18, 0x43),
+    hover: Color::from_rgba8(0xff, 0xff, 0xff, 0x1c),
+    text: Color::from_rgb8(0xf0, 0xec, 0xf9),
+    faint: Color::from_rgb8(0xae, 0xa2, 0xca),
+    accent: Color::from_rgb8(0xb7, 0x9c, 0xff),
+    selection: Color::from_rgb8(0x5d, 0x43, 0x9c),
+};
+
+pub fn colors(theme: Theme) -> &'static Colors {
+    match theme {
+        _ if crate::private::is_private() => &PRIVATE,
+        Theme::Light => &LIGHT,
+        Theme::Dark => &DARK,
+    }
+}
+
+/// Something on the strip that can be clicked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Target {
+    Tab(usize),
+    CloseTab(usize),
+    NewTab,
+    Back,
+    Forward,
+    Reload,
+    Address,
+    /// The button of the ad blocker.
+    Shield,
+    /// Shows when there is something to do about updates.
+    Update,
+    Downloads,
+    Extension(usize),
+    /// The button at the right end, for everything else.
+    Menu,
+    Star,
+    /// By its place on the bar.
+    Bookmark(usize),
+    /// The button for those that do not fit.
+    MoreBookmarks,
+    OtherBookmarks,
+    /// The rest of the bar.
+    BookmarksBar,
+    /// Folds the list of tabs at the side.
+    SideToggle,
+    /// The edge of that list, for making it wider.
+    SideEdge,
+    /// The rest of it.
+    Side,
+}
+
+#[derive(Clone)]
+pub struct TabView {
+    pub title: String,
+    pub icon: Option<Arc<Pixmap>>,
+    pub is_loading: bool,
+    /// How far along the line under the address bar is, from 0 to 1.
+    pub progress: f64,
+}
+
+impl PartialEq for TabView {
+    fn eq(&self, other: &Self) -> bool {
+        let is_same_icon = match (&self.icon, &other.icon) {
+            (Some(one), Some(other)) => Arc::ptr_eq(one, other),
+            (None, None) => true,
+            _ => false,
+        };
+        is_same_icon && self.is_loading == other.is_loading && self.title == other.title
+    }
+}
+
+/// The button of an extension.
+pub struct ButtonView {
+    pub title: String,
+    pub icon: Option<Arc<Pixmap>>,
+    /// A few letters or digits over the icon.
+    pub badge: String,
+    pub badge_color: Option<Color>,
+    pub is_enabled: bool,
+}
+
+/// The button of the ad blocker.
+#[derive(Clone, Copy)]
+pub struct ShieldView {
+    /// Whether ads are blocked on this page.
+    pub is_on: bool,
+    /// How many requests of the page were blocked.
+    pub blocked: usize,
+    /// How many windows it may not open.
+    pub pop_ups: usize,
+}
+
+/// What the button for updates says.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum UpdateView {
+    /// A new version is in place and needs a restart.
+    Ready,
+    /// The same, and it closes a hole.
+    Urgent,
+    /// There has been no news for weeks.
+    Blocked,
+}
+
+impl UpdateView {
+    /// The label, and how wide the button is.
+    fn label(self) -> (&'static str, f64) {
+        match self {
+            Self::Ready => ("Update", 64.0),
+            Self::Urgent => ("Security update", 116.0),
+            Self::Blocked => ("No updates", 88.0),
+        }
+    }
+}
+
+/// The button for downloads.
+#[derive(Clone, Copy)]
+pub struct DownloadsView {
+    pub is_running: bool,
+    /// From 0 to 1, if that is known.
+    pub progress: Option<f64>,
+}
+
+/// All that the strip shows.
+pub struct View<'a> {
+    pub width: f64,
+    pub scale: f64,
+    pub theme: Theme,
+    pub tabs: &'a [TabView],
+    /// Whether the tabs are here, and not at the side.
+    pub has_tabs: bool,
+    pub active: usize,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    pub address: &'a TextField,
+    pub is_address_focused: bool,
+    pub shield: ShieldView,
+    pub update: Option<UpdateView>,
+    /// None until something has been downloaded.
+    pub downloads: Option<DownloadsView>,
+    /// The buttons of the extensions, in order.
+    pub extensions: &'a [ButtonView],
+    /// None if the bar does not show.
+    pub bookmarks: Option<&'a BookmarksView>,
+    /// Whether the page is a bookmark. None if it cannot be one.
+    pub is_bookmarked: Option<bool>,
+    /// Where a bookmark goes if the mouse lets go of it now.
+    pub drop: Option<DropPlace>,
+    pub hovered: Option<Target>,
+}
+
+/// A bookmark or a folder on the bar.
+pub struct BookmarkView {
+    name: Line,
+    pub icon: Option<Arc<Pixmap>>,
+    pub is_folder: bool,
+    width: f64,
+}
+
+impl BookmarkView {
+    pub fn new(
+        name: &str,
+        icon: Option<Arc<Pixmap>>,
+        is_folder: bool,
+        fonts: &mut Fonts,
+        scale: f64,
+    ) -> Self {
+        // More never fits.
+        let name: String = name.trim().chars().take(100).collect();
+        let name = fonts.line(&name, (BOOKMARK_TEXT * scale) as f32);
+        let text = (f64::from(name.width) / scale).min(WIDEST_NAME);
+        let gap = if text > 0.0 { ICON_GAP } else { 0.0 };
+        Self {
+            name,
+            icon,
+            is_folder,
+            width: (2.0 * BOOKMARK_PADDING + ICON + gap + text).ceil(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct BookmarksView {
+    /// Those that can fit on the widest window.
+    pub items: Vec<BookmarkView>,
+    /// Whether there are others.
+    pub has_more: bool,
+    /// The folder at the right end.
+    pub other: Option<BookmarkView>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DropPlace {
+    Before(usize),
+    Into(usize),
+    IntoOther,
+}
+
+/// What there is to place.
+#[derive(Default)]
+struct Parts<'a> {
+    width: f64,
+    /// None if they are at the side.
+    tabs: Option<usize>,
+    active: usize,
+    update: Option<UpdateView>,
+    has_downloads: bool,
+    extensions: usize,
+    has_star: bool,
+    bookmarks: Option<&'a BookmarksView>,
+}
+
+/// Where everything is.
+struct Layout {
+    /// The bottom of the address bar.
+    bottom: f64,
+    tabs: Vec<(usize, Rect)>,
+    new_tab: Option<Rect>,
+    back: Rect,
+    forward: Rect,
+    reload: Rect,
+    address: Rect,
+    star: Option<Rect>,
+    update: Option<Rect>,
+    shield: Rect,
+    downloads: Option<Rect>,
+    extensions: Vec<Rect>,
+    menu: Rect,
+    /// The bar with all the bookmarks.
+    bar: Option<Rect>,
+    bookmarks: Vec<Rect>,
+    more: Option<Rect>,
+    other: Option<Rect>,
+}
+
+impl Layout {
+    fn new(parts: &Parts) -> Self {
+        let &Parts {
+            width,
+            tabs,
+            active,
+            update,
+            has_downloads,
+            extensions,
+            ..
+        } = parts;
+        let has_tabs = tabs.is_some();
+        let tabs = tabs.unwrap_or(0);
+        let height = height(has_tabs);
+        let room = (width - 3.0 * MARGIN - BUTTON).max(NARROWEST_TAB);
+        let tab_width = (room / tabs.max(1) as f64).clamp(NARROWEST_TAB, WIDEST_TAB);
+        let shown = shown_tabs(tabs, active, (room / tab_width + 0.001) as usize);
+        let tabs: Vec<_> = shown
+            .enumerate()
+            .map(|(place, tab)| {
+                let left = MARGIN + place as f64 * tab_width;
+                let right = left + tab_width - 2.0;
+                (tab, Rect::new(left, 5.0, right, TABS_HEIGHT))
+            })
+            .collect();
+        let button = |left: f64, middle: f64| {
+            Rect::from_center_size((left + BUTTON / 2.0, middle), (BUTTON, BUTTON - 4.0))
+        };
+        let middle = height - BAR_HEIGHT / 2.0;
+        let after_tabs = tabs.last().map_or(MARGIN, |(_, tab)| tab.x1 + 4.0);
+        let menu_left = width - MARGIN - BUTTON;
+        let extensions_left = menu_left - extensions as f64 * BUTTON;
+        let downloads_left = extensions_left - if has_downloads { BUTTON } else { 0.0 };
+        let address_left = 1.5 * MARGIN + 3.0 * BUTTON;
+        let shield_left = downloads_left - BUTTON;
+        // On a narrow window the address matters more. The menu of the address bar has it too.
+        let update = update
+            .map(|update| update.label().1)
+            .filter(|label| shield_left - address_left - label > 160.0)
+            .map(|label| {
+                let left = shield_left - 4.0 - label;
+                Rect::new(left, middle - 12.0, left + label, middle + 12.0)
+            });
+        let address_end = update.map_or(shield_left, |update| update.x0 - 2.0);
+        let address_right = (address_end - MARGIN / 2.0).max(address_left + 1.0);
+        let address = Rect::new(address_left, middle - 15.0, address_right, middle + 15.0);
+        let has_star = parts.has_star && address.width() > 120.0;
+        let star = Point::new(address.x1 - 5.0 - STAR / 2.0, middle);
+
+        let bar = Rect::new(0.0, height, width, height + BOOKMARKS_HEIGHT);
+        let bookmark = |left: f64, width: f64| {
+            Rect::new(
+                left,
+                height + 1.0,
+                left + width,
+                height + BOOKMARKS_HEIGHT - 3.0,
+            )
+        };
+        let mut bookmarks = Vec::new();
+        let mut more = None;
+        let mut other = None;
+        if let Some(view) = parts.bookmarks {
+            let mut room = width - MARGIN;
+            if let Some(view) = &view.other {
+                room -= view.width;
+                other = Some(bookmark(room, view.width));
+            }
+            let all: f64 = view.items.iter().map(|item| item.width).sum();
+            let has_more = view.has_more || MARGIN + all > room;
+            if has_more {
+                room -= MORE;
+            }
+            let mut left = MARGIN;
+            for item in &view.items {
+                if left + item.width > room {
+                    break;
+                }
+                bookmarks.push(bookmark(left, item.width));
+                left += item.width;
+            }
+            more = has_more.then(|| bookmark(left, MORE));
+        }
+        Self {
+            bottom: height,
+            new_tab: has_tabs.then(|| button(after_tabs, (TABS_HEIGHT + 5.0) / 2.0)),
+            tabs,
+            back: button(MARGIN, middle),
+            forward: button(MARGIN + BUTTON, middle),
+            reload: button(MARGIN + 2.0 * BUTTON, middle),
+            address,
+            star: has_star.then(|| Rect::from_center_size(star, (STAR, STAR))),
+            update,
+            shield: button(shield_left, middle),
+            downloads: has_downloads.then(|| button(downloads_left, middle)),
+            extensions: (0..extensions)
+                .map(|index| button(extensions_left + index as f64 * BUTTON, middle))
+                .collect(),
+            menu: button(menu_left, middle),
+            bar: parts.bookmarks.map(|_| bar),
+            bookmarks,
+            more,
+            other,
+        }
+    }
+
+    fn at(&self, point: Point) -> Option<Target> {
+        let tab = self.tabs.iter().find(|(_, tab)| tab.contains(point));
+        if let Some((index, tab)) = tab {
+            return Some(match close_button(*tab) {
+                Some(close) if close.contains(point) => Target::CloseTab(*index),
+                _ => Target::Tab(*index),
+            });
+        }
+        let one = |place: Option<Rect>, target| place.map(|place| (place, target));
+        [
+            (self.back, Target::Back),
+            (self.forward, Target::Forward),
+            (self.reload, Target::Reload),
+        ]
+        .into_iter()
+        .chain(one(self.new_tab, Target::NewTab))
+        .chain(one(self.star, Target::Star))
+        .chain([
+            (self.address, Target::Address),
+            (self.shield, Target::Shield),
+            (self.menu, Target::Menu),
+        ])
+        .chain(one(self.update, Target::Update))
+        .chain(one(self.downloads, Target::Downloads))
+        .chain(
+            self.bookmarks
+                .iter()
+                .enumerate()
+                .map(|(index, place)| (*place, Target::Bookmark(index))),
+        )
+        .chain(one(self.more, Target::MoreBookmarks))
+        .chain(one(self.other, Target::OtherBookmarks))
+        .chain(
+            self.extensions
+                .iter()
+                .enumerate()
+                .map(|(index, place)| (*place, Target::Extension(index))),
+        )
+        // Last, because the others are on it.
+        .chain(one(self.bar, Target::BookmarksBar))
+        .find(|(place, _)| place.contains(point))
+        .map(|(_, target)| target)
+    }
+
+    fn text_area(&self) -> Rect {
+        let right = self
+            .star
+            .map_or(self.address.x1 - 12.0, |star| star.x0 - 4.0);
+        Rect::new(
+            self.address.x0 + 12.0,
+            self.address.y0,
+            right,
+            self.address.y1,
+        )
+    }
+
+    /// Where a bookmark goes when it is let go at a point.
+    fn drop(&self, view: &BookmarksView, point: Point) -> Option<DropPlace> {
+        // It does not have to be exactly on the bar.
+        if !self.bar?.inset((0.0, 8.0)).contains(point) {
+            return None;
+        }
+        if self.other.is_some_and(|other| other.contains(point)) {
+            return Some(DropPlace::IntoOther);
+        }
+        for (index, place) in self.bookmarks.iter().enumerate() {
+            let part = (point.x - place.x0) / place.width();
+            if part >= 1.0 {
+                continue;
+            }
+            return Some(match view.items[index].is_folder {
+                true if (0.25..0.75).contains(&part) => DropPlace::Into(index),
+                _ if part < 0.5 => DropPlace::Before(index),
+                _ => DropPlace::Before(index + 1),
+            });
+        }
+        Some(DropPlace::Before(self.bookmarks.len()))
+    }
+}
+
+/// The tabs that fit, with the active one among them.
+fn shown_tabs(tabs: usize, active: usize, room: usize) -> Range<usize> {
+    let room = room.max(1);
+    let first = active
+        .saturating_sub(room / 2)
+        .min(tabs.saturating_sub(room));
+    first..tabs.min(first + room)
+}
+
+/// Narrow tabs have none, so that they can still be clicked.
+pub fn close_button(tab: Rect) -> Option<Rect> {
+    (tab.width() > 80.0).then(|| {
+        Rect::from_center_size((tab.x1 - 6.0 - CLOSE / 2.0, tab.center().y), (CLOSE, CLOSE))
+    })
+}
+
+pub struct Strip {
+    canvas: Canvas,
+    address: Line,
+    /// How far a long address has moved to the left, to keep the cursor in sight.
+    address_offset: f64,
+}
+
+impl Strip {
+    pub fn new(window: Rc<WindowRenderingContext>) -> Self {
+        Self {
+            canvas: Canvas::new(window),
+            address: Line::default(),
+            address_offset: 0.0,
+        }
+    }
+
+    pub fn show(&self) {
+        self.canvas.show(0, 0);
+    }
+
+    /// The position in the address closest to a click, given the place of the click.
+    pub fn address_position(&self, view: &View, x: f64) -> usize {
+        let start = view.layout().text_area().x0 * view.scale - self.address_offset;
+        let x = x * view.scale - start;
+        self.address.position(x as f32, view.address.text().len())
+    }
+
+    pub fn draw(&mut self, fonts: &mut Fonts, view: &View) {
+        let colors = colors(view.theme);
+        let layout = view.layout();
+        let scale = view.scale;
+        let canvas = &mut self.canvas;
+        let side = |length: f64| (length * scale).round() as u32;
+        let bottom = layout.bar.map_or(layout.bottom, |bar| bar.y1);
+        canvas.begin(side(view.width), side(bottom));
+        let whole = Rect::new(0.0, 0.0, view.width, bottom);
+        canvas.fill(&scaled(whole, scale), colors.back);
+        let bar = Rect::new(0.0, layout.bottom - BAR_HEIGHT, view.width, bottom);
+        canvas.fill(&scaled(bar, scale), colors.front);
+
+        for (index, place) in &layout.tabs {
+            let look = TabLook {
+                is_active: *index == view.active,
+                is_hovered: matches!(view.hovered,
+                    Some(Target::Tab(hovered) | Target::CloseTab(hovered)) if hovered == *index),
+                is_close_hovered: view.hovered == Some(Target::CloseTab(*index)),
+                has_letter: false,
+            };
+            if let Some(color) = look.back(colors) {
+                let radii = (8.0 * scale, 8.0 * scale, 0.0, 0.0);
+                canvas.fill(&RoundedRect::from_rect(scaled(*place, scale), radii), color);
+            }
+            draw_tab(
+                canvas,
+                fonts,
+                colors,
+                &view.tabs[*index],
+                *place,
+                look,
+                scale,
+            );
+        }
+
+        let mut button = |place: Rect, target, icon: &[&[(f64, f64)]], is_on| {
+            if view.hovered == Some(target) && is_on {
+                canvas.fill(&rounded(place, 6.0, scale), colors.hover);
+            }
+            let color = if is_on { colors.text } else { colors.hover };
+            draw_lines(canvas, place.center(), icon, scale, color);
+        };
+        if let Some(place) = layout.new_tab {
+            button(place, Target::NewTab, PLUS, true);
+        }
+        button(layout.back, Target::Back, BACK, view.can_go_back);
+        button(
+            layout.forward,
+            Target::Forward,
+            FORWARD,
+            view.can_go_forward,
+        );
+        button(layout.reload, Target::Reload, RELOAD_ARROW, true);
+        let mut arc = BezPath::new();
+        let center = layout.reload.center();
+        for step in 0..=24 {
+            let angle = (-50.0 - f64::from(step) * 280.0 / 24.0).to_radians();
+            let point = Point::new(
+                (center.x + 5.5 * angle.cos()) * scale,
+                (center.y + 5.5 * angle.sin()) * scale,
+            );
+            match step {
+                0 => arc.move_to(point),
+                _ => arc.line_to(point),
+            }
+        }
+        canvas.stroke(&arc, 1.5 * scale, colors.text);
+
+        if view.hovered == Some(Target::Menu) {
+            canvas.fill(&rounded(layout.menu, 6.0, scale), colors.hover);
+        }
+        draw_lines(canvas, layout.menu.center(), LINES, scale, colors.text);
+
+        if view.hovered == Some(Target::Shield) {
+            canvas.fill(&rounded(layout.shield, 6.0, scale), colors.hover);
+        }
+        draw_shield(canvas, fonts, colors, view.shield, layout.shield, scale);
+
+        if let (Some(place), Some(update)) = (layout.update, view.update) {
+            draw_update(canvas, fonts, view, colors, update, place);
+        }
+
+        if let (Some(place), Some(downloads)) = (layout.downloads, view.downloads) {
+            if view.hovered == Some(Target::Downloads) {
+                canvas.fill(&rounded(place, 6.0, scale), colors.hover);
+            }
+            let center = place.center() - Vec2::new(0.0, 1.0);
+            draw_lines(canvas, center, SAVE, scale, colors.text);
+            // Under the arrow: a line that fills up, or a whole one when there is nothing to wait
+            // for or no telling how long it takes.
+            let progress = downloads.progress.filter(|_| downloads.is_running);
+            let line = Rect::new(
+                center.x - 7.0,
+                center.y + 6.5,
+                center.x + 7.0,
+                center.y + 8.5,
+            );
+            let whole = rounded(line, 1.0, scale);
+            if downloads.is_running {
+                canvas.fill(&whole, colors.faint.multiply_alpha(0.4));
+                let end = line.x0 + line.width() * progress.unwrap_or(1.0).clamp(0.1, 1.0);
+                let done = Rect::new(line.x0, line.y0, end, line.y1);
+                canvas.fill(&rounded(done, 1.0, scale), colors.accent);
+            } else {
+                canvas.fill(&whole, colors.text);
+            }
+        }
+
+        for (index, place) in layout.extensions.iter().enumerate() {
+            if view.hovered == Some(Target::Extension(index)) {
+                canvas.fill(&rounded(*place, 6.0, scale), colors.hover);
+            }
+            draw_extension(
+                canvas,
+                fonts,
+                colors,
+                &view.extensions[index],
+                *place,
+                scale,
+            );
+        }
+
+        if let Some(bookmarks) = view.bookmarks {
+            draw_bookmarks(canvas, fonts, view, bookmarks, colors, &layout);
+        }
+
+        // At the lower edge: how far the page has come.
+        let progress = view.tabs.get(view.active).map_or(0.0, |tab| tab.progress);
+        if progress > 0.0 {
+            let line = Rect::new(0.0, bottom - 2.0, view.width * progress, bottom);
+            canvas.fill(&scaled(line, scale), colors.accent);
+        }
+
+        self.draw_address(fonts, view, colors, &layout);
+        self.canvas.finish();
+    }
+
+    fn draw_address(&mut self, fonts: &mut Fonts, view: &View, colors: &Colors, layout: &Layout) {
+        let scale = view.scale;
+        let canvas = &mut self.canvas;
+        canvas.fill(&rounded(layout.address, 15.0, scale), colors.field);
+        if view.is_address_focused {
+            let border =
+                RoundedRect::from_rect(scaled(layout.address.inset(-0.75), scale), 14.0 * scale);
+            let path = vello_cpu::kurbo::Shape::to_path(&border, 0.1);
+            canvas.stroke(&path, 1.5 * scale, colors.accent);
+        }
+
+        if let (Some(place), Some(is_bookmarked)) = (layout.star, view.is_bookmarked) {
+            if view.hovered == Some(Target::Star) {
+                canvas.fill(&rounded(place, STAR / 2.0, scale), colors.hover);
+            }
+            let star = star(place.center(), scale);
+            if is_bookmarked {
+                canvas.fill(&star, colors.accent);
+                canvas.stroke(&star, 1.3 * scale, colors.accent);
+            } else {
+                canvas.stroke(&star, 1.3 * scale, colors.faint);
+            }
+        }
+
+        let field = view.address;
+        let composing = field.composing();
+        let cursor = field.cursor() + composing.len();
+        let mut text = field.text().to_owned();
+        text.insert_str(field.cursor(), composing);
+        let size = (TEXT_SIZE * scale) as f32;
+        let hint = (text.is_empty()).then(|| {
+            let hint = match crate::private::is_private() {
+                true => "Search or type an address (private window)",
+                false => "Search or type an address",
+            };
+            fonts.line(hint, size)
+        });
+        self.address = fonts.line(&text, size);
+
+        let area = scaled(layout.text_area(), scale);
+        let cursor_x = f64::from(self.address.x(cursor));
+        let most = (f64::from(self.address.width) + 2.0 - area.width()).max(0.0);
+        self.address_offset = if view.is_address_focused {
+            self.address_offset
+                .clamp((cursor_x + 2.0 - area.width()).max(0.0), cursor_x.max(0.0))
+                .min(most)
+        } else {
+            0.0
+        };
+
+        canvas.clip(area.inset((2.0, 0.0)));
+        let left = area.x0 - self.address_offset;
+        let (top, bottom) = (area.y0 + 6.0 * scale, area.y1 - 6.0 * scale);
+        let baseline = area.center().y + TEXT_SIZE * 0.36 * scale;
+        let selection = field.selection();
+        if view.is_address_focused && !selection.is_empty() && composing.is_empty() {
+            let (start, end) = (
+                f64::from(self.address.x(selection.start)),
+                f64::from(self.address.x(selection.end)),
+            );
+            let place = Rect::new(left + start.min(end), top, left + start.max(end), bottom);
+            canvas.fill(&place, colors.selection);
+        }
+        if let Some(hint) = hint {
+            canvas.text(&hint, size, (left, baseline), colors.faint);
+        }
+        canvas.text(&self.address, size, (left, baseline), colors.text);
+        if !composing.is_empty() {
+            let start = left + f64::from(self.address.x(field.cursor()));
+            let place = Rect::new(start, bottom - scale, left + cursor_x, bottom);
+            canvas.fill(&place, colors.text);
+        }
+        if view.is_address_focused && selection.is_empty() {
+            let x = (left + cursor_x).round();
+            canvas.fill(
+                &Rect::new(x, top, x + scale.round().max(1.0), bottom),
+                colors.text,
+            );
+        }
+        canvas.unclip();
+    }
+}
+
+impl View<'_> {
+    fn layout(&self) -> Layout {
+        Layout::new(&Parts {
+            width: self.width,
+            tabs: self.has_tabs.then_some(self.tabs.len()),
+            active: self.active,
+            update: self.update,
+            has_downloads: self.downloads.is_some(),
+            extensions: self.extensions.len(),
+            has_star: self.is_bookmarked.is_some(),
+            bookmarks: self.bookmarks,
+        })
+    }
+
+    pub fn at(&self, x: f64, y: f64) -> Option<Target> {
+        self.layout().at(Point::new(x, y))
+    }
+
+    /// The place in the row of tabs that is at `x`, or the closest one that shows.
+    pub fn tab_place(&self, x: f64) -> usize {
+        let tabs = self.layout().tabs;
+        let under = tabs.iter().find(|(_, place)| x < place.x1 + 2.0);
+        under.or(tabs.last()).map_or(0, |(index, _)| *index)
+    }
+
+    /// Where the address bar is, for the window of an input method.
+    pub fn address_area(&self) -> Rect {
+        self.layout().address
+    }
+
+    pub fn star_area(&self) -> Option<Rect> {
+        self.layout().star
+    }
+
+    /// Where a bookmark is, or one of the folders at the end of the bar.
+    pub fn bookmark_area(&self, target: Target) -> Option<Rect> {
+        let layout = self.layout();
+        match target {
+            Target::Bookmark(index) => layout.bookmarks.get(index).copied(),
+            Target::MoreBookmarks => layout.more,
+            Target::OtherBookmarks => layout.other,
+            _ => None,
+        }
+    }
+
+    /// How many bookmarks fit.
+    pub fn shown_bookmarks(&self) -> usize {
+        self.layout().bookmarks.len()
+    }
+
+    pub fn drop_at(&self, x: f64, y: f64) -> Option<DropPlace> {
+        self.layout().drop(self.bookmarks?, Point::new(x, y))
+    }
+
+    /// None if the button does not show.
+    pub fn update_area(&self) -> Option<Rect> {
+        self.layout().update
+    }
+
+    pub fn shield_area(&self) -> Rect {
+        self.layout().shield
+    }
+
+    pub fn menu_area(&self) -> Rect {
+        self.layout().menu
+    }
+
+    /// The right edge of the button for downloads.
+    pub fn downloads_right(&self) -> Option<f64> {
+        self.layout().downloads.map(|place| place.x1)
+    }
+
+    /// The right edge of an extension's button.
+    pub fn extension_right(&self, index: usize) -> Option<f64> {
+        self.layout().extensions.get(index).map(|place| place.x1)
+    }
+}
+
+/// How a tab is drawn, at the top or at the side.
+#[derive(Clone, Copy)]
+pub struct TabLook {
+    pub is_active: bool,
+    pub is_hovered: bool,
+    pub is_close_hovered: bool,
+    /// Whether a page without an icon gets the first letter of its title.
+    pub has_letter: bool,
+}
+
+impl TabLook {
+    /// The colour behind it.
+    pub fn back(self, colors: &Colors) -> Option<Color> {
+        match self {
+            Self {
+                is_active: true, ..
+            } => Some(colors.front),
+            Self {
+                is_hovered: true, ..
+            } => Some(colors.hover),
+            _ => None,
+        }
+    }
+}
+
+/// Draws what is on a tab.
+pub fn draw_tab(
+    canvas: &mut Canvas,
+    fonts: &mut Fonts,
+    colors: &Colors,
+    tab: &TabView,
+    place: Rect,
+    look: TabLook,
+    scale: f64,
+) {
+    let is_active = look.is_active;
+    let middle = place.center().y;
+    // In the middle if there is only room for the icon.
+    let icon_left = place.x0 + ((place.width() - ICON) / 2.0).min(10.0);
+    let icon = Rect::from_center_size((icon_left + ICON / 2.0, middle), (ICON, ICON));
+    let mut text_left = place.x0 + 12.0;
+    if tab.is_loading {
+        let dots = [-5.0, 0.0, 5.0].map(|x| (icon.center().x + x, middle));
+        for dot in dots {
+            let dot = Rect::from_center_size(dot, (3.0, 3.0));
+            canvas.fill(&rounded(dot, 1.5, scale), colors.accent);
+        }
+        text_left = icon.x1 + 8.0;
+    } else if let Some(image) = &tab.icon {
+        canvas.image(image, (icon.x0 * scale, icon.y0 * scale));
+        text_left = icon.x1 + 8.0;
+    } else if look.has_letter {
+        let letter = tab.title.chars().find(|letter| letter.is_alphanumeric());
+        let letter: String = letter.into_iter().flat_map(char::to_uppercase).collect();
+        canvas.fill(&rounded(icon.inset(1.0), 4.0, scale), colors.hover);
+        let size = (10.0 * scale) as f32;
+        let line = fonts.line(&letter, size);
+        let left = icon.center().x * scale - f64::from(line.width) / 2.0;
+        canvas.text(&line, size, (left, (middle + 3.6) * scale), colors.text);
+        text_left = icon.x1 + 8.0;
+    }
+
+    let close = close_button(place).filter(|_| is_active || look.is_hovered);
+    let text_right = close.map_or(place.x1 - 8.0, |close| close.x0 - 2.0);
+    if text_right > text_left {
+        let size = (12.0 * scale) as f32;
+        let line = fonts.line(&tab.title, size);
+        let area = Rect::new(text_left, place.y0, text_right, place.y1);
+        canvas.clip(scaled(area, scale));
+        let color = if is_active { colors.text } else { colors.faint };
+        let baseline = (middle + 4.5) * scale;
+        canvas.text(&line, size, (text_left * scale, baseline), color);
+        canvas.unclip();
+    }
+    if let Some(close) = close {
+        if look.is_close_hovered {
+            canvas.fill(&rounded(close, 5.0, scale), colors.hover);
+        }
+        draw_lines(canvas, close.center(), CROSS, scale, colors.text);
+    }
+}
+
+fn draw_bookmarks(
+    canvas: &mut Canvas,
+    fonts: &mut Fonts,
+    view: &View,
+    bookmarks: &BookmarksView,
+    colors: &Colors,
+    layout: &Layout,
+) {
+    let scale = view.scale;
+    let size = (BOOKMARK_TEXT * scale) as f32;
+    let baseline = layout.bottom + BOOKMARKS_HEIGHT / 2.0 - 1.0 + BOOKMARK_TEXT * 0.36;
+    let shown = layout.bookmarks.iter().zip(&bookmarks.items).enumerate();
+    let shown = shown.map(|(index, (place, item))| {
+        let target = Target::Bookmark(index);
+        (target, DropPlace::Into(index), *place, item)
+    });
+    let other = layout.other.zip(bookmarks.other.as_ref());
+    let other =
+        other.map(|(place, item)| (Target::OtherBookmarks, DropPlace::IntoOther, place, item));
+    for (target, drop, place, item) in shown.chain(other) {
+        if view.drop == Some(drop) {
+            canvas.fill(&rounded(place, 6.0, scale), colors.selection);
+        } else if view.hovered == Some(target) {
+            canvas.fill(&rounded(place, 6.0, scale), colors.hover);
+        }
+        let left = place.x0 + BOOKMARK_PADDING;
+        let icon = Point::new(left + ICON / 2.0, place.center().y);
+        draw_icon(
+            canvas,
+            icon,
+            item.icon.as_ref(),
+            item.is_folder,
+            scale,
+            colors,
+        );
+        let text = left + ICON + ICON_GAP;
+        if text < place.x1 {
+            let area = Rect::new(text, place.y0, place.x1 - BOOKMARK_PADDING + 2.0, place.y1);
+            canvas.clip(scaled(area, scale));
+            canvas.text(
+                &item.name,
+                size,
+                (text * scale, baseline * scale),
+                colors.text,
+            );
+            canvas.unclip();
+        }
+    }
+    if let Some(place) = layout.more {
+        if view.hovered == Some(Target::MoreBookmarks) {
+            canvas.fill(&rounded(place, 6.0, scale), colors.hover);
+        }
+        draw_lines(canvas, place.center(), CHEVRONS, scale, colors.text);
+    }
+    if let Some(DropPlace::Before(index)) = view.drop {
+        let left = match layout.bookmarks.get(index) {
+            Some(place) => place.x0,
+            None => layout.bookmarks.last().map_or(MARGIN, |place| place.x1),
+        };
+        let line = Rect::new(
+            left - 1.0,
+            layout.bottom + 3.0,
+            left + 1.0,
+            layout.bottom + 25.0,
+        );
+        canvas.fill(&rounded(line, 1.0, scale), colors.accent);
+    }
+    if bookmarks.items.is_empty() && bookmarks.other.is_none() {
+        let hint = match crate::private::is_private() {
+            true => PRIVATE_HINT,
+            false => HINT,
+        };
+        let hint = fonts.line(hint, size);
+        let place = ((MARGIN + 4.0) * scale, baseline * scale);
+        canvas.text(&hint, size, place, colors.faint);
+    }
+}
+
+/// The icon of a page or a folder around a point.
+pub fn draw_icon(
+    canvas: &mut Canvas,
+    center: Point,
+    icon: Option<&Arc<Pixmap>>,
+    is_folder: bool,
+    scale: f64,
+    colors: &Colors,
+) {
+    if let Some(icon) = icon {
+        let corner = center - Vec2::new(ICON / 2.0, ICON / 2.0);
+        canvas.image(icon, (corner.x * scale, corner.y * scale));
+    } else {
+        let lines = if is_folder { FOLDER } else { PAGE };
+        draw_lines(canvas, center, lines, scale, colors.faint);
+    }
+}
+
+/// A star around a point, which is in pixels of a screen without scaling.
+pub fn star(center: Point, scale: f64) -> BezPath {
+    let mut path = BezPath::new();
+    for corner in 0..10 {
+        let angle = (f64::from(corner) * 36.0 - 90.0).to_radians();
+        let radius = if corner % 2 == 0 { 7.0 } else { 3.1 };
+        let point = Point::new(
+            (center.x + radius * angle.cos()) * scale,
+            (center.y + 0.4 + radius * angle.sin()) * scale,
+        );
+        match corner {
+            0 => path.move_to(point),
+            _ => path.line_to(point),
+        }
+    }
+    path.close_path();
+    path
+}
+
+/// Draws a text box. `place` is with its border.
+pub fn draw_field(
+    canvas: &mut Canvas,
+    fonts: &mut Fonts,
+    field: &TextField,
+    place: Rect,
+    is_focused: bool,
+    scale: f64,
+    colors: &Colors,
+) {
+    let size = (TEXT_SIZE * scale) as f32;
+    let field = &*field.shown();
+    canvas.fill(&rounded(place, 6.0, scale), colors.field);
+    let line = fonts.line(field.text(), size);
+    let (area, left) = field_area(&line, field, place, is_focused, scale);
+    canvas.clip(area.inset((2.0, 0.0)));
+    let selection = field.selection();
+    let (start, end) = (line.x(selection.start), line.x(selection.end));
+    if is_focused && start != end {
+        let (start, end) = (f64::from(start.min(end)), f64::from(start.max(end)));
+        let selected = Rect::new(left + start, area.y0, left + end, area.y1);
+        canvas.fill(&selected, colors.selection);
+    }
+    let baseline = area.center().y + TEXT_SIZE * 0.36 * scale;
+    canvas.text(&line, size, (left, baseline), colors.text);
+    if is_focused {
+        let x = (left + f64::from(line.x(field.cursor()))).round();
+        let cursor = Rect::new(x, area.y0, x + scale.round().max(1.0), area.y1);
+        canvas.fill(&cursor, colors.text);
+    }
+    canvas.unclip();
+}
+
+/// The part of a text box with the text, and where the text starts, in pixels of the screen.
+fn field_area(
+    line: &Line,
+    field: &TextField,
+    place: Rect,
+    is_focused: bool,
+    scale: f64,
+) -> (Rect, f64) {
+    let area = scaled(place.inset((-8.0, -6.0)), scale);
+    let cursor = f64::from(line.x(field.cursor()));
+    let hidden = (cursor + 2.0 - area.width()).max(0.0);
+    (area, area.x0 - if is_focused { hidden } else { 0.0 })
+}
+
+/// The position in the text of a text box that is closest to a click.
+pub fn field_position(
+    fonts: &mut Fonts,
+    field: &TextField,
+    place: Rect,
+    is_focused: bool,
+    scale: f64,
+    x: f64,
+) -> usize {
+    let shown = field.shown();
+    let line = fonts.line(shown.text(), (TEXT_SIZE * scale) as f32);
+    let (_, left) = field_area(&line, &shown, place, is_focused, scale);
+    field.position_of_shown(line.position((x * scale - left) as f32, shown.text().len()))
+}
+
+fn draw_extension(
+    canvas: &mut Canvas,
+    fonts: &mut Fonts,
+    colors: &Colors,
+    button: &ButtonView,
+    place: Rect,
+    scale: f64,
+) {
+    let center = place.center();
+    if let Some(icon) = &button.icon {
+        let corner = Rect::from_center_size(center, (ICON, ICON));
+        canvas.image(icon, (corner.x0 * scale, corner.y0 * scale));
+    } else {
+        let shape = Rect::from_center_size(center, (18.0, 18.0));
+        canvas.fill(&rounded(shape, 5.0, scale), colors.faint);
+        let first: String = button.title.chars().take(1).collect();
+        let size = (11.0 * scale) as f32;
+        let letter = fonts.line(&first.to_uppercase(), size);
+        let x = center.x * scale - f64::from(letter.width) / 2.0;
+        canvas.text(&letter, size, (x, (center.y + 4.0) * scale), colors.front);
+    }
+    if !button.is_enabled {
+        // Lets the button's surroundings through.
+        let shape = Rect::from_center_size(center, (20.0, 20.0));
+        canvas.fill(&scaled(shape, scale), colors.front.with_alpha(0.6));
+    }
+
+    let back = button.badge_color.unwrap_or(colors.accent);
+    draw_badge(canvas, fonts, &button.badge, back, place, scale);
+}
+
+/// A shield, with a line through it while the ad blocker is off.
+fn draw_shield(
+    canvas: &mut Canvas,
+    fonts: &mut Fonts,
+    colors: &Colors,
+    shield: ShieldView,
+    place: Rect,
+    scale: f64,
+) {
+    let center = place.center();
+    let point = |x: f64, y: f64| Point::new((center.x + x) * scale, (center.y + y) * scale);
+    let mut path = BezPath::new();
+    path.move_to(point(0.0, -7.0));
+    path.quad_to(point(-2.5, -4.8), point(-6.0, -4.8));
+    path.curve_to(point(-6.0, 1.5), point(-4.0, 5.0), point(0.0, 7.0));
+    path.curve_to(point(4.0, 5.0), point(6.0, 1.5), point(6.0, -4.8));
+    path.quad_to(point(2.5, -4.8), point(0.0, -7.0));
+    path.close_path();
+    if shield.is_on {
+        canvas.stroke(&path, 1.5 * scale, colors.text);
+    } else {
+        canvas.stroke(&path, 1.5 * scale, colors.faint);
+        draw_lines(canvas, center, STROKE, scale, colors.faint);
+    }
+    // Pop-ups are blocked also where ads are not.
+    let count = shield.pop_ups + if shield.is_on { shield.blocked } else { 0 };
+    if count > 0 {
+        let count = match count {
+            count @ ..1000 => count.to_string(),
+            count => format!("{}k", count / 1000),
+        };
+        draw_badge(canvas, fonts, &count, colors.accent, place, scale);
+    }
+}
+
+fn draw_update(
+    canvas: &mut Canvas,
+    fonts: &mut Fonts,
+    view: &View,
+    colors: &Colors,
+    update: UpdateView,
+    place: Rect,
+) {
+    let scale = view.scale;
+    let shape = rounded(place, 12.0, scale);
+    let (back, text) = match update {
+        UpdateView::Ready => (colors.hover, colors.text),
+        UpdateView::Urgent => (URGENT, Color::WHITE),
+        UpdateView::Blocked => (colors.hover, colors.faint),
+    };
+    canvas.fill(&shape, back);
+    if view.hovered == Some(Target::Update) {
+        canvas.stroke(
+            &vello_cpu::kurbo::Shape::to_path(&shape, 0.1),
+            scale,
+            colors.accent,
+        );
+    }
+    let size = (BOOKMARK_TEXT * scale) as f32;
+    let line = fonts.line(update.label().0, size);
+    let x = place.center().x * scale - f64::from(line.width) / 2.0;
+    let baseline = (place.center().y + BOOKMARK_TEXT * 0.36) * scale;
+    canvas.text(&line, size, (x, baseline), text);
+}
+
+/// A few letters or digits over an icon.
+fn draw_badge(
+    canvas: &mut Canvas,
+    fonts: &mut Fonts,
+    text: &str,
+    back: Color,
+    place: Rect,
+    scale: f64,
+) {
+    // Chromium has room for about four letters too.
+    let text: String = text.chars().take(4).collect();
+    if text.is_empty() {
+        return;
+    }
+    let center = place.center();
+    let size = (9.0 * scale) as f32;
+    let line = fonts.line(&text, size);
+    let width = (f64::from(line.width) / scale + 5.0).max(12.0);
+    let right = (center.x + width / 2.0 + 4.0).min(place.x1);
+    let shape = Rect::new(right - width, center.y + 1.0, right, center.y + 13.0);
+    canvas.fill(&rounded(shape, 3.5, scale), back);
+    let [red, green, blue, _] = back.components;
+    let is_light = 0.3 * red + 0.59 * green + 0.11 * blue > 0.6;
+    let color = Color::from_rgb8(0xff, 0xff, 0xff);
+    let color = if is_light { Color::BLACK } else { color };
+    let x = shape.center().x * scale - f64::from(line.width) / 2.0;
+    canvas.text(&line, size, (x, (shape.y1 - 2.8) * scale), color);
+}
+
+/// Dark enough for white letters.
+const URGENT: Color = Color::from_rgb8(0xb3, 0x3a, 0x1e);
+
+const STROKE: &[&[(f64, f64)]] = &[&[(-7.0, 6.0), (7.0, -6.0)]];
+pub const PLUS: &[&[(f64, f64)]] = &[&[(-5.0, 0.0), (5.0, 0.0)], &[(0.0, -5.0), (0.0, 5.0)]];
+pub const CROSS: &[&[(f64, f64)]] = &[&[(-3.5, -3.5), (3.5, 3.5)], &[(-3.5, 3.5), (3.5, -3.5)]];
+const CHEVRONS: &[&[(f64, f64)]] = &[
+    &[(-5.0, -4.0), (-1.0, 0.0), (-5.0, 4.0)],
+    &[(1.0, -4.0), (5.0, 0.0), (1.0, 4.0)],
+];
+const FOLDER: &[&[(f64, f64)]] = &[&[
+    (-6.5, 5.0),
+    (-6.5, -5.0),
+    (-1.5, -5.0),
+    (0.5, -3.0),
+    (6.5, -3.0),
+    (6.5, 5.0),
+    (-6.5, 5.0),
+]];
+const PAGE: &[&[(f64, f64)]] = &[
+    &[
+        (-4.5, -6.0),
+        (1.5, -6.0),
+        (4.5, -3.0),
+        (4.5, 6.0),
+        (-4.5, 6.0),
+        (-4.5, -6.0),
+    ],
+    &[(1.5, -6.0), (1.5, -3.0), (4.5, -3.0)],
+];
+const BACK: &[&[(f64, f64)]] = &[
+    &[(5.5, 0.0), (-5.5, 0.0)],
+    &[(-1.0, -4.5), (-5.5, 0.0), (-1.0, 4.5)],
+];
+const FORWARD: &[&[(f64, f64)]] = &[
+    &[(-5.5, 0.0), (5.5, 0.0)],
+    &[(1.0, -4.5), (5.5, 0.0), (1.0, 4.5)],
+];
+const SAVE: &[&[(f64, f64)]] = &[
+    &[(0.0, -6.0), (0.0, 3.5)],
+    &[(-4.0, -0.5), (0.0, 3.5), (4.0, -0.5)],
+];
+const LINES: &[&[(f64, f64)]] = &[
+    &[(-6.0, -4.5), (6.0, -4.5)],
+    &[(-6.0, 0.0), (6.0, 0.0)],
+    &[(-6.0, 4.5), (6.0, 4.5)],
+];
+const RELOAD_ARROW: &[&[(f64, f64)]] = &[&[(4.8, -6.6), (4.4, -3.2), (1.0, -3.6)]];
+
+pub fn draw_lines(
+    canvas: &mut Canvas,
+    center: Point,
+    lines: &[&[(f64, f64)]],
+    scale: f64,
+    color: Color,
+) {
+    let mut path = BezPath::new();
+    for line in lines {
+        for (index, (x, y)) in line.iter().enumerate() {
+            let point = Point::new((center.x + x) * scale, (center.y + y) * scale);
+            match index {
+                0 => path.move_to(point),
+                _ => path.line_to(point),
+            }
+        }
+    }
+    canvas.stroke(&path, 1.5 * scale, color);
+}
+
+pub fn scaled(place: Rect, scale: f64) -> Rect {
+    place.scale_from_origin(scale)
+}
+
+pub fn rounded(place: Rect, radius: f64, scale: f64) -> RoundedRect {
+    RoundedRect::from_rect(scaled(place, scale), radius * scale)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn everything_can_be_clicked() {
+        for width in [500.0, 1280.0, 3840.0] {
+            let mut fonts = Fonts::new();
+            let mut bookmark =
+                |name| BookmarkView::new(name, None, name == "folder", &mut fonts, 1.0);
+            let bookmarks = BookmarksView {
+                items: vec![bookmark("one"), bookmark("folder"), bookmark("")],
+                has_more: true,
+                other: Some(bookmark("other")),
+            };
+            let layout = Layout::new(&Parts {
+                width,
+                tabs: Some(5),
+                active: 2,
+                update: Some(UpdateView::Urgent),
+                has_downloads: true,
+                extensions: 2,
+                has_star: true,
+                bookmarks: Some(&bookmarks),
+            });
+            let at = |place: Rect| layout.at(place.center()).unwrap();
+            for (index, place) in &layout.tabs {
+                assert_eq!(at(*place), Target::Tab(*index));
+                if let Some(close) = close_button(*place) {
+                    assert_eq!(at(close), Target::CloseTab(*index));
+                }
+            }
+            assert_eq!(layout.tabs.len(), 5);
+            assert_eq!(at(layout.new_tab.unwrap()), Target::NewTab);
+            assert_eq!(at(layout.back), Target::Back);
+            assert_eq!(at(layout.forward), Target::Forward);
+            assert_eq!(at(layout.reload), Target::Reload);
+            assert_eq!(at(layout.address), Target::Address);
+            assert_eq!(at(layout.shield), Target::Shield);
+            assert_eq!(at(layout.menu), Target::Menu);
+            assert_eq!(layout.update.is_some(), width > 500.0);
+            if let Some(update) = layout.update {
+                assert_eq!(at(update), Target::Update);
+            }
+            assert_eq!(at(layout.downloads.unwrap()), Target::Downloads);
+            assert_eq!(at(layout.extensions[1]), Target::Extension(1));
+            assert_eq!(at(layout.star.unwrap()), Target::Star);
+            assert_eq!(layout.bookmarks.len(), 3);
+            assert_eq!(at(layout.bookmarks[2]), Target::Bookmark(2));
+            assert_eq!(at(layout.more.unwrap()), Target::MoreBookmarks);
+            assert_eq!(at(layout.other.unwrap()), Target::OtherBookmarks);
+            let below = Point::new(layout.more.unwrap().x1 + 1.0, layout.bottom + 5.0);
+            assert_eq!(layout.at(below), Some(Target::BookmarksBar));
+            assert_eq!(layout.at(Point::new(width - 1.0, 10.0)), None);
+
+            let drop = |place: Rect, part: f64| {
+                let x = place.x0 + place.width() * part;
+                layout.drop(&bookmarks, Point::new(x, place.y0)).unwrap()
+            };
+            assert_eq!(drop(layout.bookmarks[0], 0.4), DropPlace::Before(0));
+            assert_eq!(drop(layout.bookmarks[0], 0.6), DropPlace::Before(1));
+            assert_eq!(drop(layout.bookmarks[1], 0.1), DropPlace::Before(1));
+            assert_eq!(drop(layout.bookmarks[1], 0.5), DropPlace::Into(1));
+            assert_eq!(drop(layout.more.unwrap(), 0.5), DropPlace::Before(3));
+            assert_eq!(drop(layout.other.unwrap(), 0.5), DropPlace::IntoOther);
+        }
+    }
+
+    #[test]
+    fn tabs_at_the_side() {
+        let layout = Layout::new(&Parts {
+            width: 800.0,
+            ..Parts::default()
+        });
+        assert_eq!(layout.bottom, BAR_HEIGHT);
+        assert_eq!(layout.at(layout.back.center()), Some(Target::Back));
+        assert!(layout.tabs.is_empty() && layout.new_tab.is_none());
+    }
+
+    #[test]
+    fn many_tabs() {
+        for active in [0, 50, 99] {
+            let layout = Layout::new(&Parts {
+                width: 800.0,
+                tabs: Some(100),
+                active,
+                ..Parts::default()
+            });
+            assert!(layout.tabs.iter().any(|(index, _)| *index == active));
+            assert!(layout.new_tab.unwrap().x1 <= 800.0);
+        }
+        assert_eq!(shown_tabs(3, 2, 10), 0..3);
+        assert_eq!(shown_tabs(10, 9, 4), 6..10);
+        // The smallest window there can be.
+        Layout::new(&Parts {
+            width: 1.0,
+            tabs: Some(1),
+            has_downloads: true,
+            extensions: 3,
+            has_star: true,
+            bookmarks: Some(&BookmarksView::default()),
+            ..Parts::default()
+        });
+    }
+}

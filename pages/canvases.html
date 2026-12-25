@@ -1,0 +1,14 @@
+<!doctype html>
+<!-- Asks for every kind of canvas. One that the browser does not have must be null, and not end the page. -->
+<title>canvases</title>
+<script>
+  const kinds = ["2d", "webgl", "experimental-webgl", "webgl2", "webgpu", "bitmaprenderer"];
+  const makers = [() => document.createElement("canvas"), () => new OffscreenCanvas(10, 10)];
+  const found = makers.map((make) => kinds.filter((kind) => {
+    try { return make().getContext(kind); } catch { return false; }
+  }));
+  // Later, so that a context that fails on another thread has had time to.
+  setTimeout(() => {
+    document.title = found.every((list) => list.includes("2d")) ? "canvases ready" : "no 2d canvas";
+  }, 0);
+</script>

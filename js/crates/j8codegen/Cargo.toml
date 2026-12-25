@@ -1,0 +1,21 @@
+[package]
+name = "j8codegen"
+description = "The graph of j8ir to machine code (x86-64, AArch64) through mliruno, and the executable memory it lies in"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+j8bytecode.workspace = true
+j8framework.workspace = true
+j8ir.workspace = true
+mliruno.workspace = true
+libc.workspace = true
+region.workspace = true
+clear-cache.workspace = true
+moremath.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<title>app loading</title>
+<style>
+  body { font: 14px sans-serif; margin: 0; }
+  #grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 8px; padding: 8px; }
+  .card { border: 1px solid #ddd; border-radius: 6px; padding: 8px; display: flex; flex-direction: column; }
+  .card.on { background: #eef; }
+  .card .row { display: flex; justify-content: space-between; }
+</style>
+<div id="grid"></div>
+<script>
+  const COUNT = 2000;
+  const grid = document.getElementById("grid");
+  const items = Array.from({ length: COUNT }, (_, id) => ({ id, score: (id * 7919) % COUNT }));
+
+  const draw = () => {
+    const cards = document.createDocumentFragment();
+    for (const { id, score } of items) {
+      const card = document.createElement("div");
+      card.className = "card";
+      card.innerHTML = `<strong>Item ${id}</strong><div class="row"><span>Score</span><span>${score}</span></div>`;
+      cards.append(card);
+    }
+    grid.replaceChildren(cards);
+  };
+
+  draw();
+  let height = grid.offsetHeight;
+  items.sort((a, b) => a.score - b.score);
+  draw();
+  height = Math.min(height, grid.offsetHeight);
+  // Changes every other card and asks for the layout again, as a busy page would.
+  for (let round = 0; round < 5; round++) {
+    grid.querySelectorAll(".card").forEach((card, i) => card.classList.toggle("on", i % 2 === round % 2));
+    height = Math.min(height, grid.offsetHeight);
+  }
+  const sorted = grid.firstChild.querySelector("strong").textContent === "Item 0";
+  if (sorted && grid.childElementCount === COUNT && height > 1000) document.title = "app ready";
+</script>

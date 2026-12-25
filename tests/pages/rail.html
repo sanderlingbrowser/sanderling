@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>rail running</title>
+<!-- A page of search results as Google lays it out: a bar at the left that does not move, and
+columns that leave room for it. Which columns there are depends on the width of the body, in
+container queries. Without them, the bar covers the start of everything. -->
+<style>
+    body { margin: 0; font: 16px sans-serif; position: relative; min-height: 100vh; overflow-x: clip;
+        container: results / inline-size; }
+    .bar { position: fixed; inset-inline-start: 0; inset-block-start: 0; inline-size: 64px;
+        block-size: 100%; background: #dde3ea; }
+    .columns { display: grid; column-gap: 2px;
+        grid-template-columns: minmax(0, 14px) repeat(12, minmax(23.5px, 1fr)) minmax(0, 14px); }
+    .columns > * { grid-column: 2 / -1; width: calc(0.02px + round(100% + 0.2px, 1px)); }
+    .search { box-sizing: border-box; max-width: 672px; height: 50px; margin: 10px 0; padding: 14px 20px;
+        border: 1px solid #bbb; border-radius: 25px; }
+    @container results (min-width: 360px) {
+        .columns { column-gap: 12px; grid-template-columns: 4px repeat(12, 1fr) 4px; }
+    }
+    @container results (min-width: 692px) {
+        .columns { column-gap: 20px;
+            grid-template-columns: minmax(0, 1fr) repeat(12, 36px) minmax(0, 1fr); }
+    }
+    @container results (min-width: 756px) {
+        .columns { grid-template-columns: minmax(64px, 1fr) repeat(12, 36px) minmax(0, 1fr); }
+    }
+    @container results (min-width: 500px) and (max-width: 755.98px) {
+        .with-bar .columns { grid-template-columns: 64px repeat(12, 1fr) 4px; }
+        @container results (min-width: 692px) {
+            .with-bar .columns { grid-template-columns: 64px repeat(12, minmax(30.6667px, 1fr)) 0; }
+        }
+    }
+    @container results (min-width: 800px) {
+        .columns { grid-template-columns:
+            minmax(64px, 1fr) repeat(12, minmax(12.6667px, 36px)) repeat(8, 20px) minmax(0, 1fr); }
+        @container results (min-width: 1076px) {
+            .columns { grid-template-columns:
+                minmax(64px, 1fr) repeat(12, 36px) repeat(8, minmax(20px, 36px)) minmax(0, 1fr); }
+        }
+    }
+    @container results (min-width: 1224px) {
+        .columns { grid-template-columns: minmax(84px, 1fr) repeat(20, 36px) minmax(0, 1fr); }
+    }
+    @container results (max-width: 499.98px) {
+        .bar { display: none; }
+    }
+</style>
+<body class="with-bar">
+<div class="bar"></div>
+<div class="columns"><div class="search">google news</div></div>
+<div class="columns"><div>AI Mode &nbsp; All &nbsp; News &nbsp; Videos &nbsp; Forums &nbsp; Images</div></div>
+<div class="columns"><div><h3>Google News</h3>Read full articles, watch videos and browse titles.</div></div>
+<script>
+    /** Where the search box starts and how wide it is, for each width of the body. */
+    function places() {
+        const search = document.querySelector('.search');
+        const list = [360, 499, 500, 640, 700, 760, 900, 975, 1024, 1100, 1250, 1800].map(width => {
+            document.body.style.width = width + 'px';
+            const { x, width: size } = search.getBoundingClientRect();
+            return [width, x, size].map(value => Math.round(value)).join(' ');
+        });
+        document.body.style.width = '';
+        return list.join(', ');
+    }
+
+    // The expected places are Chrome's. The page shows "rail ready" there too.
+    const found = places();
+    document.title = found === '360 16 344, 499 16 483, 500 76 424, 640 76 564, 700 84 616, '
+        + '760 84 672, 900 84 672, 975 84 672, 1024 84 672, 1100 84 672, 1250 104 672, 1800 350 672'
+        ? 'rail ready' : found;
+</script>

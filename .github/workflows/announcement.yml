@@ -1,0 +1,25 @@
+# Fails when the signed announcement of updates runs out soon. Browsers refuse it after that, and
+# only the owner of the key can sign a new one. See updater/README.md.
+name: Announcement
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 9 * * 1"
+
+permissions: {}
+
+jobs:
+  days:
+    # Only where Sanderling is published from.
+    if: github.repository == 'sanderlingbrowser/sanderling'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: |
+          curl -sSf --retry 5 --retry-all-errors -o preview.txt https://updates.sanderlingbrowser.com/v1/preview.txt
+          # The signature is in the first four lines.
+          expires=$(tail -n +5 preview.txt | jq -e .expires)
+          days=$(( (expires - $(date +%s)) / 86400 ))
+          echo "The announcement counts for $days more days."
+          [ "$days" -ge 30 ]

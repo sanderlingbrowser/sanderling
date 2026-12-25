@@ -1,0 +1,109 @@
+[package]
+name = "sanderling-media"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Plays video and sound for Sanderling"
+
+[dependencies]
+bytes = { version = "1", features = ["serde"] }
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+servo-base = "=0.9.0"
+servo-malloc-size-of = "=0.9.0"
+servo-media = "=0.9.0"
+servo-media-audio = "=0.9.0"
+servo-media-dummy = "=0.9.0"
+servo-media-player = "=0.9.0"
+servo-media-streams = "=0.9.0"
+servo-media-traits = "=0.9.0"
+servo-media-webrtc = "=0.9.0"
+symphonia = { version = "0.6", default-features = false, features = ["flac", "mp3", "ogg", "pcm", "vorbis", "wav"] }
+
+[dev-dependencies]
+servo-config = "=0.9.0"
+
+[target.'cfg(windows)'.dependencies]
+# Servo's own version.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Media",
+    "Win32_Media_Audio",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "bitflags",
+    "libc",
+    "objc2-core-audio",
+    "objc2-core-audio-types",
+    "objc2-core-foundation",
+    "AUComponent",
+    "AudioComponent",
+    "AudioConverter",
+    "AudioFormat",
+    "AudioOutputUnit",
+    "AudioUnitProperties",
+] }
+objc2-core-audio = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "AudioHardware",
+    "objc2-core-audio-types",
+] }
+objc2-core-audio-types = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "bitflags",
+    "CoreAudioBaseTypes",
+] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CFData",
+    "CFDictionary",
+    "CFNumber",
+    "CFString",
+] }
+objc2-core-media = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "bitflags",
+    "objc2-core-video",
+    "CMBlockBuffer",
+    "CMFormatDescription",
+    "CMSampleBuffer",
+    "CMTime",
+] }
+objc2-core-video = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "bitflags",
+    "CVBase",
+    "CVBuffer",
+    "CVImageBuffer",
+    "CVPixelBuffer",
+    "CVPixelFormatDescription",
+    "CVReturn",
+] }
+objc2-video-toolbox = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "bitflags",
+    "objc2-core-media",
+    "objc2-core-video",
+    "VTDecompressionProperties",
+    "VTDecompressionSession",
+    "VTErrors",
+    "VTUtilities",
+] }
+
+[target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
+# Uses the system's FFmpeg, PulseAudio and ALSA, as far as they are there.
+libloading = "0.8"

@@ -1,0 +1,324 @@
+//! What all windows of the browser share, and the list of them.
+
+use std::cell::{Cell, RefCell};
+use std::fs::File;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Instant;
+
+use sanderling::ad_block::AdBlocker;
+use sanderling::ad_block::lists::Folders;
+use sanderling::downloads::Downloads;
+use sanderling::extensions::{self, Extensions, TabPlace};
+use servo::{Servo, UserContentManager, WebView, WebViewId};
+use url::Url;
+use winit::dpi::{PhysicalPosition, PhysicalSize};
+
+use super::{Browser, pop_ups};
+use super::updating::{OpenTabs, Restart};
+use crate::address;
+use crate::history::{History, News};
+use crate::private;
+use crate::session::Saved;
+use crate::settings::Settings;
+use crate::tabs::Tabs;
+use crate::text_size::TextSize;
+use crate::updates::Updates;
+use crate::window::Window;
+
+/// How far a new window is from the one that it was opened from.
+const STEP: f64 = 30.0;
+/// How many closed windows can be opened again.
+const MOST_CLOSED: usize = 10;
+
+/// What all windows share. The engine ends when the last of them has closed.
+pub struct Shared {
+    pub servo: Servo,
+    pub extensions: Rc<Extensions>,
+    /// Scripts that every page gets. None without extensions.
+    pub content: Option<Rc<UserContentManager>>,
+    pub ad_blocker: Arc<AdBlocker>,
+    pub list_folders: Folders,
+    /// None while measuring, or on a system without a folder for them.
+    pub downloads: Option<Downloads>,
+    /// None while measuring.
+    pub history: Option<Rc<RefCell<History>>>,
+    /// None in private windows, while measuring, and if nobody updates this copy.
+    pub updates: Option<Updates>,
+    /// Keeps the files of this version while there are private windows.
+    pub _in_use: Option<File>,
+    /// Once this is there, all windows close.
+    pub restart: RefCell<Option<Restart>>,
+    pub text_size: Rc<TextSize>,
+    pub windows: Rc<Windows>,
+    /// What the windows have asked for since the last turn.
+    pub wishes: RefCell<Vec<Wish>>,
+    /// The windows that were closed while others stayed, and when, the latest last.
+    pub closed: RefCell<Vec<(Saved, Instant)>>,
+    /// The window that has changed the settings, and the one that has changed the bookmarks. The
+    /// others have not taken them over yet.
+    pub settings_from: Cell<Option<u64>>,
+    pub bookmarks_from: Cell<Option<u64>>,
+}
+
+pub enum Wish {
+    /// A window of the same kind as those of this process.
+    Window(Start),
+    Private(Option<Url>),
+    /// From a private window.
+    Normal(Option<Url>),
+    /// Into a new version, with the same tabs in the same windows.
+    Restart,
+}
+
+/// What a new window starts with.
+#[derive(Default)]
+pub struct Start {
+    /// None opens an empty tab, or what the settings say if it is the first window.
+    pub url: Option<Url>,
+    /// Tabs that come back.
+    pub saved: Option<Saved>,
+    /// Tabs from before a restart.
+    pub reopened: Option<OpenTabs>,
+    /// None for the first window.
+    pub from: Option<Origin>,
+}
+
+/// The window that a new one was opened from.
+pub struct Origin {
+    pub settings: Settings,
+    /// None where the system does not say.
+    pub position: Option<PhysicalPosition<i32>>,
+    pub size: Option<PhysicalSize<u32>>,
+    pub is_maximized: bool,
+}
+
+impl Origin {
+    /// Moves the place of the window that opens after `count` others.
+    pub fn step_on(&mut self, count: i32) {
+        if let Some(position) = &mut self.position {
+            let step = count * STEP as i32;
+            *position = PhysicalPosition::new(position.x + step, position.y + step);
+        }
+    }
+}
+
+/// What has happened in the shared parts since the last turn. Each window takes in all of it.
+#[derive(Default)]
+pub struct Changes {
+    pub has_new_buttons: bool,
+    /// Every window shows the notifications of extensions.
+    pub has_new_notices: bool,
+    pub has_blocked: bool,
+    pub has_update_news: bool,
+    pub has_new_downloads: bool,
+    /// Pages that have turned out to be downloads.
+    pub started_from: Vec<WebViewId>,
+    pub news: Vec<News>,
+}
+
+impl Shared {
+    pub fn take_changes(&self) -> Changes {
+        let downloads = self.downloads.as_ref();
+        Changes {
+            has_new_buttons: self.extensions.take_buttons_changed(),
+            has_new_notices: self.extensions.take_notifications_changed(),
+            has_blocked: self.ad_blocker.take_has_blocked(),
+            has_update_news: self.updates.as_ref().is_some_and(Updates::take_changed),
+            has_new_downloads: downloads.is_some_and(Downloads::take_changed),
+            started_from: downloads.map_or(Vec::new(), Downloads::take_started_from),
+            news: (self.history.as_ref()).map_or(Vec::new(), |history| history.borrow_mut().news()),
+        }
+    }
+
+    pub fn wish(&self, wish: Wish) {
+        self.wishes.borrow_mut().push(wish);
+    }
+
+    /// Keeps the tabs of a window that closes while others stay.
+    pub fn keep_closed(&self, saved: Saved) {
+        if saved.tabs.is_empty() {
+            return;
+        }
+        let mut closed = self.closed.borrow_mut();
+        if closed.len() == MOST_CLOSED {
+            closed.remove(0);
+        }
+        closed.push((saved, Instant::now()));
+    }
+
+    /// Call this when the last window closes, before its pages do.
+    pub fn close(&self) {
+        // Cookies too.
+        self.servo.network_manager().store_http_cache_to_disk();
+        if let Some(downloads) = &self.downloads {
+            downloads.close();
+        }
+        self.extensions.stop();
+    }
+}
+
+/// The open windows, as extensions see them.
+#[derive(Default)]
+pub struct Windows {
+    all: RefCell<Vec<(u64, Rc<Tabs>)>>,
+    last: Cell<u64>,
+    /// The window that was used last.
+    current: Cell<u64>,
+}
+
+impl Windows {
+    pub fn add(&self, tabs: Rc<Tabs>) -> u64 {
+        let id = self.last.get() + 1;
+        self.last.set(id);
+        self.current.set(id);
+        self.all.borrow_mut().push((id, tabs));
+        id
+    }
+
+    pub fn remove(&self, id: u64) {
+        let mut all = self.all.borrow_mut();
+        all.retain(|(other, _)| *other != id);
+        if self.current.get() == id {
+            self.current.set(all.last().map_or(0, |(id, _)| *id));
+        }
+    }
+
+    pub fn current(&self) -> u64 {
+        self.current.get()
+    }
+
+    pub fn set_current(&self, id: u64) {
+        self.current.set(id);
+    }
+
+    fn list(&self) -> Vec<(u64, Rc<Tabs>)> {
+        self.all.borrow().clone()
+    }
+
+    fn current_tabs(&self) -> Option<Rc<Tabs>> {
+        let current = self.current.get();
+        let all = self.all.borrow();
+        let found = all.iter().find(|(id, _)| *id == current);
+        Some(found?.1.clone())
+    }
+
+    fn with_tab(&self, tab: WebViewId) -> Option<(u64, Rc<Tabs>)> {
+        self.list().into_iter().find(|(_, tabs)| tabs.has(tab))
+    }
+}
+
+impl extensions::Tabs for Windows {
+    fn all(&self) -> Vec<WebView> {
+        let windows = self.list().into_iter();
+        windows.flat_map(|(_, tabs)| tabs.all()).collect()
+    }
+
+    fn active(&self) -> Option<WebViewId> {
+        self.current_tabs()?.active()
+    }
+
+    fn windows(&self) -> (Vec<u64>, u64) {
+        let ids = self.all.borrow().iter().map(|(id, _)| *id).collect();
+        (ids, self.current.get())
+    }
+
+    fn place(&self, tab: WebViewId) -> Option<TabPlace> {
+        let (window, tabs) = self.with_tab(tab)?;
+        Some(TabPlace {
+            window,
+            index: tabs.all().iter().position(|other| other.id() == tab)?,
+            is_active: tabs.active() == Some(tab),
+        })
+    }
+
+    fn asleep(&self, tab: WebViewId) -> Option<(Url, String)> {
+        self.with_tab(tab)?.1.asleep(tab)
+    }
+
+    fn open(&self, url: Url, active: bool) -> Result<WebView, String> {
+        let tabs = self.current_tabs().ok_or("There is no window.")?;
+        extensions::Tabs::open(&*tabs, url, active)
+    }
+
+    fn close(&self, tab: WebViewId) -> Result<(), String> {
+        let (_, tabs) = self.with_tab(tab).ok_or("There is no such tab.")?;
+        extensions::Tabs::close(&*tabs, tab)
+    }
+
+    /// In its window, which stays where it is.
+    fn activate(&self, tab: WebViewId) -> Result<(), String> {
+        let (_, tabs) = self.with_tab(tab).ok_or("There is no such tab.")?;
+        extensions::Tabs::activate(&*tabs, tab)
+    }
+
+    fn open_popup(&self, extension_id: &str) -> Result<(), String> {
+        let tabs = self.current_tabs().ok_or("There is no window.")?;
+        tabs.open_popup(extension_id)
+    }
+}
+
+impl Browser {
+    /// Opens a window, of the same kind as this one or a private one. None is an empty tab.
+    pub(super) fn open_window(&self, url: Option<Url>, is_private: bool) {
+        self.shared.wish(match (is_private, private::is_private()) {
+            (true, false) => Wish::Private(url),
+            (false, true) => Wish::Normal(url),
+            _ => Wish::Window(self.start(url, None)),
+        });
+    }
+
+    /// Brings back the tabs of a window that has closed.
+    pub(super) fn open_saved_window(&self, saved: Saved) {
+        self.shared
+            .wish(Wish::Window(self.start(None, Some(saved))));
+    }
+
+    /// What a window starts with that is opened from this one.
+    pub(super) fn start(&self, url: Option<Url>, saved: Option<Saved>) -> Start {
+        let window = &self.window;
+        let is_maximized = window.is_maximized();
+        // A window as large as the screen does not say how large others are to be.
+        let is_normal = !is_maximized && window.fullscreen().is_none();
+        Start {
+            url,
+            saved,
+            reopened: None,
+            from: Some(Origin {
+                settings: self.settings.clone(),
+                position: is_normal.then(|| next_position(window)).flatten(),
+                size: is_normal.then(|| window.inner_size()),
+                is_maximized,
+            }),
+        }
+    }
+
+    /// Takes over the settings that another window has changed.
+    pub(super) fn settings_changed(&mut self, settings: Settings) {
+        self.settings = settings;
+        address::set_search(self.settings.search.clone());
+        self.tabs.zoom.set(self.settings.zoom.unwrap_or(1.0));
+        pop_ups::choose(&self.tabs, &self.settings);
+        self.arrange_tabs();
+        self.redraw_strip();
+    }
+}
+
+/// A little to the right and below, or in the corner of the screen if there is no room.
+fn next_position(window: &Window) -> Option<PhysicalPosition<i32>> {
+    let step = (STEP * window.scale_factor()).round() as i32;
+    let position = window.outer_position().ok()?;
+    let size = window.outer_size();
+    let next = PhysicalPosition::new(position.x + step, position.y + step);
+    let Some(screen) = window.current_monitor() else {
+        return Some(next);
+    };
+    let (corner, room) = (screen.position(), screen.size());
+    let fits = next.x + size.width as i32 <= corner.x + room.width as i32
+        && next.y + size.height as i32 <= corner.y + room.height as i32;
+    Some(if fits {
+        next
+    } else {
+        PhysicalPosition::new(corner.x + step, corner.y + step)
+    })
+}

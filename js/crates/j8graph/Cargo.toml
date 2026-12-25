@@ -1,0 +1,17 @@
+[package]
+name = "j8graph"
+description = "Bytecode and its feedback to the graph of j8ir: control flow, liveness, inlining, speculation"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+j8bytecode.workspace = true
+j8executor.workspace = true
+j8framework.workspace = true
+j8ir.workspace = true
+
+[lints]
+workspace = true

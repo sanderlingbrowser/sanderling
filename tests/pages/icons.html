@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<title>Icons</title>
+<!-- Every svg is a square of 20 pixels. tests/icons.rs has the colours that their middles must have. -->
+<style>
+  :root { --c: rgb(0, 170, 0); }
+  body { margin: 0; display: flex; }
+  body > svg { width: 20px; height: 20px; }
+  .class { fill: rgb(0, 170, 0); }
+  .variable { fill: var(--c); }
+  .late .class { fill: rgb(255, 165, 0); }
+</style>
+<svg viewBox="0 0 10 10"><rect width="10" height="10" fill="#ff00ff" /></svg>
+<svg viewBox="0 0 10 10"><rect class="class" width="10" height="10" fill="red" /></svg>
+<svg viewBox="0 0 10 10"><rect class="variable" width="10" height="10" /></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10" @click="a" :class="b && c"><g fill="currentColor" style="color: blue"><rect width="10" height="10" /></g></svg>
+<svg style="color: rgb(128, 0, 128)"><use xlink:href="#icon" /></svg>
+<svg viewBox="0 0 10 10"><rect width="10" height="10" fill="url(#gradient)" /></svg>
+<svg id="late" viewBox="0 0 10 10"><g><rect class="class" width="10" height="10" /></g></svg>
+<svg viewBox="0 0 10 10"><rect width="10" height="10" fill="red" style="display: none" /></svg>
+<svg style="display: none">
+  <symbol id="icon" viewBox="0 0 10 10"><rect width="10" height="10" fill="currentColor" /></symbol>
+  <linearGradient id="gradient"><stop stop-color="teal" /></linearGradient>
+</svg>
+<script>
+  onload = () => requestAnimationFrame(() => setTimeout(() => {
+    document.getElementById("late").classList.add("late");
+    document.title = "changed";
+  }, 100));
+</script>

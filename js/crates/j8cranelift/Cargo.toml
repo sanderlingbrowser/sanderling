@@ -1,0 +1,24 @@
+[package]
+name = "j8cranelift"
+description = "Machine code for j8's WebAssembly and JavaScript, made by Cranelift on threads of its own"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+j8bytecode.workspace = true
+j8executor.workspace = true
+j8framework.workspace = true
+cranelift-codegen = { version = "0.139", default-features = false, features = ["std", "host-arch"] }
+cranelift-frontend = { version = "0.139", default-features = false, features = ["std"] }
+cranelift-native = { version = "0.139", default-features = false }
+region.workspace = true
+clear-cache.workspace = true
+sha2 = "0.10"
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true

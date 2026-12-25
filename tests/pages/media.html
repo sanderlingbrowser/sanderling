@@ -1,0 +1,438 @@
+<!DOCTYPE html><title>loading</title>
+<style>body { margin: 0 } video { display: block; width: 320px; height: 180px }</style>
+<body><script>
+let seen = [];
+const sleep = time => new Promise(done => setTimeout(done, time));
+
+function check(what, condition) {
+    if (!condition) throw new Error(what);
+}
+
+function near(what, value, expected, margin = 0.1) {
+    check(`${what}: ${value} instead of ${expected}`, Math.abs(value - expected) <= margin);
+}
+
+function next(target, name) {
+    return new Promise((done, fail) => {
+        const timer = setTimeout(() => fail(new Error(`no ${name}, seen: ${seen}`)), 8000);
+        target.addEventListener(name, event => { clearTimeout(timer); done(event) }, { once: true });
+    });
+}
+
+function element(name, settings) {
+    document.body.replaceChildren();
+    const own = seen = [];
+    const media = document.createElement(name);
+    for (const name of ['loadedmetadata', 'loadeddata', 'canplay', 'play', 'playing', 'waiting', 'pause',
+        'seeking', 'seeked', 'ended', 'error', 'durationchange', 'resize'])
+        media.addEventListener(name, () => own.push(name));
+    Object.assign(media, settings);
+    document.body.append(media);
+    return media;
+}
+
+/// The colours of the first three stripes, of what a canvas gets. Something moves in front of them,
+/// so it takes the middle of many values.
+function checkStripes(video) {
+    const canvas = document.createElement('canvas');
+    canvas.width = 320;
+    canvas.height = 180;
+    const context = canvas.getContext('2d');
+    context.drawImage(video, 0, 0, 320, 180);
+    for (const [x, expected] of [[20, [255, 0, 0]], [62, [0, 255, 0]], [135, [255, 255, 0]]]) {
+        const column = context.getImageData(x, 40, 1, 140).data;
+        for (let i = 0; i < 3; i++) {
+            const values = Array.from({ length: 140 }, (_, y) => column[y * 4 + i]);
+            values.sort((a, b) => a - b);
+            near(`colour ${i} at ${x}`, values[70], expected[i], 12);
+        }
+    }
+}
+
+async function append(buffer, data) {
+    const done = next(buffer, 'updateend');
+    buffer.appendBuffer(data);
+    check('it is updating', buffer.updating);
+    await done;
+}
+
+async function load(name) {
+    return new Uint8Array(await (await fetch(name)).arrayBuffer());
+}
+
+/// A media source that is attached to a new video.
+async function openSource(settings) {
+    const source = new MediaSource();
+    check('it starts closed', source.readyState === 'closed');
+    const video = element('video', settings);
+    const opened = next(source, 'sourceopen');
+    const url = URL.createObjectURL(source);
+    video.src = url;
+    await opened;
+    URL.revokeObjectURL(url);
+    check('it is open', source.readyState === 'open');
+    return [source, video];
+}
+
+const VIDEO = 'video/mp4; codecs="avc1.64001e"';
+const AUDIO = 'audio/mp4; codecs="mp4a.40.2"';
+
+const tests = {
+    async file(name) {
+        const video = element('video', { muted: true, autoplay: true, src: name });
+        await next(video, 'playing');
+        // Windows Server, as on GitHub's machines, comes without a decoder for VP9. The sound plays.
+        if (name.endsWith('.webm') && !MediaSource.isTypeSupported('video/webm; codecs="vp9"')) {
+            check('no pictures', video.videoWidth === 0);
+            await sleep(500);
+            check(`time: ${video.currentTime}`, video.currentTime > 0.1);
+            return;
+        }
+        check(`size ${video.videoWidth} ${video.videoHeight}`,
+            video.videoWidth === 320 && video.videoHeight === 180);
+        // Some files do not say it at their start.
+        if (video.duration === Infinity) await next(video, 'durationchange');
+        near('duration', video.duration, 6);
+        checkStripes(video);
+        const [start, at] = [video.currentTime, performance.now()];
+        await sleep(1000);
+        near('time that passed', video.currentTime - start, (performance.now() - at) / 1000, 0.2);
+        // A busy script gets the time of now, not what it was before. It stays while a script runs.
+        const wait = time => { const end = performance.now() + time; while (performance.now() < end); };
+        const [before, since] = [video.currentTime, performance.now()];
+        await sleep(1);
+        wait(400);
+        const after = video.currentTime;
+        near('time after a busy script', after - before, (performance.now() - since) / 1000, 0.1);
+        wait(50);
+        check('time within a script', video.currentTime === after);
+        const times = [];
+        for (let i = 0; i < 40; i++) {
+            times.push(video.currentTime);
+            await sleep(10);
+        }
+        check(`only forwards: ${times}`, times.every((time, i) => !i || time >= times[i - 1]));
+        check(`in small steps: ${times}`, new Set(times).size > 30);
+        const quality = video.getVideoPlaybackQuality();
+        check(`frames: ${quality.totalVideoFrames}`, quality.totalVideoFrames > 15);
+        check(`order: ${seen}`, seen.join().startsWith('durationchange,'));
+        check(`order: ${seen}`,
+            seen.filter(name => /loaded|play/.test(name)).join() ===
+            'loadedmetadata,loadeddata,canplay,play,playing');
+
+        video.pause();
+        await next(video, 'pause');
+        const paused = video.currentTime;
+        await sleep(200);
+        near('time while paused', video.currentTime, paused, 0.001);
+
+        video.currentTime = 5.5;
+        check('it is seeking', video.seeking);
+        await next(video, 'seeked');
+        near('time after seeking', video.currentTime, 5.5, 0.01);
+        checkStripes(video);
+        const ended = next(video, 'ended');
+        await video.play();
+        await ended;
+        check('it has ended', video.ended);
+        near('time at the end', video.currentTime, 6);
+
+        const again = next(video, 'playing');
+        await video.play();
+        await again;
+        await sleep(300);
+        check(`time after starting again: ${video.currentTime}`,
+            video.currentTime > 0.1 && video.currentTime < 1);
+    },
+
+    async sound(name) {
+        const audio = element('audio', { muted: true, src: name });
+        check(`${audio.canPlayType('audio/mpeg')}`, audio.canPlayType('audio/mpeg') === 'maybe');
+        const ended = next(audio, 'ended');
+        await audio.play();
+        await sleep(300);
+        check(`time: ${audio.currentTime}`, audio.currentTime > 0.1);
+        audio.playbackRate = 4;
+        await ended;
+        near('time at the end', audio.currentTime, audio.duration, 0.1);
+    },
+
+    async refusals() {
+        const audio = element('audio', { src: 'tone.mp3' });
+        const error = await audio.play().then(() => ({}), error => error);
+        check(`sound without the user: ${error}`, error.name === 'NotAllowedError');
+        check('it stays paused', audio.paused);
+        const video = element('video', { src: 'media.html' });
+        await next(video, 'error');
+        check(`code ${video.error.code}`, video.error.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED);
+        check('no such type', !MediaSource.isTypeSupported('video/x-matroska'));
+        check('no such codec', !MediaSource.isTypeSupported('video/mp4; codecs="ap4h"'));
+        check('type', MediaSource.isTypeSupported(VIDEO) && MediaSource.isTypeSupported(AUDIO));
+    },
+
+    /// On a site that people open to play something.
+    async soundWithoutClick() {
+        const audio = element('audio', { src: 'tone.mp3' });
+        await audio.play();
+        await sleep(300);
+        check(`time: ${audio.currentTime}`, audio.currentTime > 0.1);
+        element('audio', { src: 'tone.ogg', autoplay: true, onplaying: () => window.began = true });
+        await sleep(1000);
+        check('it begins by itself', window.began);
+        const context = new AudioContext();
+        await context.resume();
+        check(`context: ${context.state}`, context.state === 'running');
+        await context.close();
+    },
+
+    /// The same in a tab that nobody has looked at. It must not be refused, as YouTube does not
+    /// try again.
+    async soundWaits() {
+        window.audio = element('audio', { src: 'tone.mp3' });
+        window.promise = audio.play().then(() => 'plays', error => error.name);
+        const outcome = await Promise.race([promise, sleep(1000).then(() => 'waits')]);
+        check(`in a hidden tab it ${outcome}`, outcome === 'waits');
+        check(`time ${audio.currentTime}, ${audio.readyState}`, audio.currentTime === 0 && audio.readyState === 0);
+    },
+
+    async soundOnceShown() {
+        const outcome = await Promise.race([promise, sleep(5000).then(() => 'waits')]);
+        check(`once shown it ${outcome}`, outcome === 'plays');
+        await sleep(300);
+        check(`time: ${audio.currentTime}`, audio.currentTime > 0.1);
+    },
+
+    /// As YouTube does it: sound and pictures apart, and another quality in the middle.
+    async source() {
+        const [small, large, sound] =
+            await Promise.all(['video.frag.mp4', 'large.frag.mp4', 'audio.frag.mp4'].map(load));
+        const [source, video] = await openSource({ muted: true });
+        const pictures = source.addSourceBuffer(VIDEO);
+        const tones = source.addSourceBuffer(AUDIO);
+        check('two buffers', source.sourceBuffers.length === 2 && source.sourceBuffers[1] === tones);
+
+        const known = next(video, 'loadedmetadata');
+        await Promise.all([append(pictures, small.slice(0, 20000)), append(tones, sound)]);
+        await known;
+        source.duration = 6;
+        near('duration', video.duration, 6, 0.03);
+        await append(pictures, small.slice(20000));
+        near('end of what is there', pictures.buffered.end(0), 6);
+        await video.play();
+        await sleep(300);
+        check(`time: ${video.currentTime}`, video.currentTime > 0.1);
+        checkStripes(video);
+
+        let done = next(pictures, 'updateend');
+        pictures.remove(2.08, Infinity);
+        await done;
+        const end = pictures.buffered.end(0);
+        check(`end after removing: ${end}`, end >= 2 && end <= 2.09);
+        pictures.appendWindowStart = end;
+        const resized = next(video, 'resize');
+        await append(pictures, large);
+        const { buffered } = pictures;
+        check(`ranges: ${buffered.length}, ${buffered.end(0)} ${end}`, buffered.length === 1);
+        await resized;
+        check(`size ${video.videoWidth}`, video.videoWidth === 640);
+        checkStripes(video);
+
+        // Nothing there: it waits.
+        done = next(pictures, 'updateend');
+        pictures.remove(4, 6);
+        await done;
+        const waiting = next(video, 'waiting');
+        video.currentTime = 4.5;
+        await waiting;
+        check(`state: ${video.readyState}`, video.readyState <= 2 && video.seeking);
+        pictures.appendWindowStart = 4;
+        const playing = next(video, 'playing');
+        await append(pictures, large);
+        await playing;
+        near('time after waiting', video.currentTime, 4.5, 0.3);
+        const ended = next(video, 'ended');
+        source.endOfStream();
+        check('the source has ended', source.readyState === 'ended');
+        await ended;
+        near('time at the end', video.currentTime, 6);
+
+        done = next(source, 'sourceclose');
+        video.removeAttribute('src');
+        video.load();
+        await done;
+        check('it is closed', source.readyState === 'closed' && source.sourceBuffers.length === 0);
+    },
+
+    /// Jumps while it plays, to what is there and what is not, and calls `play` again as YouTube
+    /// does.
+    // It may take this many milliseconds until pictures come after a jump.
+    async jumps(patience) {
+        const [small, sound] = await Promise.all(['video.frag.mp4', 'audio.frag.mp4'].map(load));
+        const [source, video] = await openSource({ muted: true });
+        const pictures = source.addSourceBuffer(VIDEO);
+        const tones = source.addSourceBuffer(AUDIO);
+        await Promise.all([append(pictures, small), append(tones, sound)]);
+        const goesOn = async (what, from) => {
+            const end = performance.now() + patience;
+            await sleep(500);
+            while (video.currentTime <= from && performance.now() < end)
+                await sleep(50);
+            const time = video.currentTime;
+            await sleep(400);
+            check(`${what}: ${time} to ${video.currentTime}, paused: ${video.paused}`,
+                !video.paused && !video.seeking && time > from && video.currentTime > time + 0.2);
+        };
+        await video.play();
+        await video.play();
+        await goesOn('play twice', 0);
+        for (const [what, prepare] of [
+            ['jump', () => {}],
+            ['jump, then play', () => video.play()],
+            ['jump, then play when it goes on', () => next(video, 'seeked').then(() => video.play())],
+            ['pause, jump, play', () => { video.pause(); video.play() }],
+        ]) {
+            video.currentTime = 1;
+            prepare();
+            await goesOn(what, 1);
+        }
+        for (const [what, again] of [['jump to nothing', false], ['jump to nothing, then play', true]]) {
+            video.currentTime = 0;
+            await next(video, 'seeked');
+            const done = next(pictures, 'updateend');
+            pictures.remove(3, Infinity);
+            await done;
+            video.currentTime = 4;
+            await next(video, 'waiting');
+            if (again)
+                video.play();
+            const playing = next(video, 'playing');
+            await append(pictures, small);
+            await playing;
+            if (again)
+                video.play();
+            await goesOn(what, 4);
+        }
+        video.pause();
+        await sleep(200);
+        const stopped = video.currentTime;
+        await sleep(200);
+        check('it is paused', video.paused && video.currentTime === stopped);
+    },
+
+    async sourceErrors() {
+        const [source, video] = await openSource({ muted: true });
+        const buffer = source.addSourceBuffer(VIDEO);
+        buffer.appendBuffer(new Uint8Array(1000));
+        let error = null;
+        try { buffer.appendBuffer(new Uint8Array(10)) } catch (thrown) { error = thrown }
+        check(`appending twice: ${error}`, error && error.name === 'InvalidStateError');
+        const aborted = next(buffer, 'abort');
+        buffer.abort();
+        check('it is not updating any more', !buffer.updating);
+        await aborted;
+        const failed = Promise.all([next(buffer, 'error'), next(video, 'error')]);
+        buffer.appendBuffer(new Uint8Array([0, 0, 0, 3, 1, 1, 1, 1, 1]));
+        await failed;
+        check(`state: ${source.readyState}`, source.readyState === 'ended');
+    },
+
+    /// A page is done loading even if a script has not added anything yet, or if there is nothing
+    /// in a file but its start.
+    async pageLoad() {
+        window.start = (await load('absolute.mp4')).slice(0, 1290);
+        for (const source of ['new MediaSource()', 'new Blob([parent.start], { type: "video/mp4" })']) {
+            const frame = document.createElement('iframe');
+            frame.srcdoc = `<video id=video></video><script>
+                video.onerror = () => parent.failed = true;
+                video.src = URL.createObjectURL(${source});
+            <\/script>`;
+            window.failed = false;
+            const loaded = next(frame, 'load');
+            document.body.replaceChildren(frame);
+            await loaded;
+            check(`error of ${source}`, failed === source.includes('Blob'));
+        }
+    },
+
+    async webAudio() {
+        window.audio = new AudioContext({ sampleRate: 48000 });
+        await sleep(100);
+        check(`before a click: ${audio.state}`, audio.state === 'suspended' && audio.currentTime === 0);
+        const loaded = async name => (await load(name)).slice().buffer;
+        for (const [name, seconds] of [['tone.mp3', 4], ['tone.ogg', 4], ['tone.wav', 2], ['index-last.mp4', 6], ['both.webm', 6]]) {
+            const sound = await audio.decodeAudioData(await loaded(name));
+            near(`${name} is as long`, sound.duration, seconds, 0.02);
+            check(`${name} rate ${sound.sampleRate}`, sound.sampleRate === 48000);
+            check(`${name} is heard`, sound.getChannelData(0).some(value => Math.abs(value) > 0.05));
+            window.tone = sound;
+        }
+        const error = await audio.decodeAudioData(new ArrayBuffer(1000)).then(() => null, error => error);
+        check('nonsense is refused', error);
+        const offline = new OfflineAudioContext(1, 48000, 48000);
+        const node = new AudioBufferSourceNode(offline, { buffer: tone });
+        node.connect(offline.destination);
+        node.start();
+        const result = (await offline.startRendering()).getChannelData(0);
+        const source = tone.getChannelData(0);
+        check('played as decoded', [500, 20000, 47000].every(at => Math.abs(result[at] - source[at]) < 0.001));
+    },
+
+    async webAudioAfterClick() {
+        const node = new OscillatorNode(audio, { frequency: 440 });
+        const quiet = new GainNode(audio, { gain: 0.001 });
+        node.connect(quiet).connect(audio.destination);
+        const ended = next(node, 'ended');
+        const running = next(audio, 'statechange');
+        node.start();
+        await running;
+        check(`after a click: ${audio.state}`, audio.state === 'running');
+        const [time, clock] = [audio.currentTime, performance.now()];
+        await sleep(1000);
+        near('its clock', audio.currentTime - time, (performance.now() - clock) / 1000, window.clockMargin ?? 0.08);
+        node.stop();
+        await ended;
+        await audio.suspend();
+        const stopped = audio.currentTime;
+        await sleep(200);
+        check('it stands still', audio.currentTime === stopped && audio.state === 'suspended');
+        await audio.resume();
+        await sleep(200);
+        check('it goes on', audio.currentTime > stopped);
+        await audio.suspend();
+        // Changes its mind while the device starts.
+        const resumed = audio.resume();
+        await audio.suspend();
+        await resumed;
+        const before = audio.currentTime;
+        await sleep(200);
+        check(`it stays silent: ${audio.state}`, audio.currentTime === before && audio.state === 'suspended');
+        await audio.close();
+        check(`closed: ${audio.state}`, audio.state === 'closed');
+    },
+};
+
+tests.seeThrough = async () => {
+    document.body.style.background = 'rgb(0, 0, 255)';
+    const video = element('video', { muted: true, autoplay: true, src: 'alpha.webm' });
+    await next(video, 'ended');
+    const canvas = document.createElement('canvas');
+    canvas.width = 128;
+    const context = canvas.getContext('2d');
+    context.drawImage(video, 0, 0);
+    for (const [x, ...expected] of [[16, 255, 0, 0, 255], [48, 255, 0, 0, 128], [100, 0, 0, 0, 0]]) {
+        const color = context.getImageData(x, 30, 1, 1).data;
+        expected.forEach((value, i) => near(`colour ${i} at ${x}: ${color}`, color[i], value, 12));
+    }
+};
+
+async function run(name, ...values) {
+    try {
+        await tests[name](...values);
+        document.title = 'passed';
+    } catch (error) {
+        document.title = `failed: ${error} ${error.stack}`;
+    }
+}
+// Only now everything above is there.
+document.title = 'media';
+</script>

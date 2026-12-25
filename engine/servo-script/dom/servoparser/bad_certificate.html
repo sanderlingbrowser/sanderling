@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html id="sanderling-failed">
+<head>
+<meta charset="utf-8">
+<title>Certificate error</title>
+<style>
+  body { max-width: 36em; margin: 12vh auto 0; padding: 0 24px; font: 16px/1.5 system-ui, sans-serif; color: #222; background: #fff; }
+  h1 { font-size: 24px; line-height: 1.3; overflow-wrap: anywhere; }
+  button { font: inherit; padding: 6px 16px; margin: 8px 8px 0 0; }
+  @media (prefers-color-scheme: dark) { body { color: #ddd; background: #202124; } }
+</style>
+</head>
+<body>
+  <h1>This may not be <span id="site">the site</span></h1>
+  <p>${reason}</p>
+  <p id="risk">Somebody on the way could be posing as the site to get at passwords, messages or cards. Go on only if you know why this happens, as with a router or a server of your own.</p>
+  <button id="leave">Go back</button>
+  <button id="allow" hidden>Go on until the browser closes</button>
+  <script>
+    document.getElementById("site").textContent = location.host;
+    document.getElementById("leave").onclick = () => history.back();
+    // Empty if the site has asked browsers never to go on, and in a page around this one, which
+    // could trick people into clicking.
+    const secret = "${secret}";
+    if (!secret) {
+      document.getElementById("risk").textContent =
+        "Somebody on the way could be posing as the site to get at passwords, messages or cards. The browser does not go on here.";
+    } else if (window === top) {
+      const allow = document.getElementById("allow");
+      allow.hidden = false;
+      allow.onclick = async () => {
+        try {
+          await fetch("chrome:allowcert?" + secret, { method: "POST", mode: "no-cors" });
+          location.reload();
+        } catch {
+          allow.hidden = true;
+          document.getElementById("risk").textContent =
+            "That did not work. Load the page again first.";
+        }
+      };
+    }
+  </script>
+</body>
+</html>

@@ -1,0 +1,5 @@
+Each folder in here with a manifest.json is loaded as an extension when the
+browser starts. Unpack an extension into a folder of its own, then restart the
+browser. Many extensions do not work yet.
+
+Extensions can read and change every page you open. Only add ones you trust.

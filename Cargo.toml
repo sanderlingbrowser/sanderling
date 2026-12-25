@@ -1,0 +1,223 @@
+[package]
+name = "sanderling"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+default-run = "sanderling"
+
+[features]
+default = ["webgl"]
+# Maps, games and 3D pages. Costs nothing before a page asks for it.
+webgl = ["servo/webgl"]
+# For trying updates with throwaway keys. See updater/README.md.
+test-updates = ["sanderling-updater/test-updates"]
+
+[dependencies]
+arboard = { version = "3", default-features = false }
+base64 = "0.22"
+bytes = "1"
+# Servo's own version, for what it calls when it saves a file.
+content-security-policy = "0.9"
+# Servo's own version, for cookies from another browser.
+cookie = "0.18"
+euclid = "0.22"
+# For PDF files.
+flate2 = "1"
+getrandom = "0.3"
+gleam = "0.15"
+glow = "0.17"
+harfrust = "0.15"
+http = "1"
+# Takes accents off letters. The version that `url` uses.
+icu_normalizer = "2"
+# For the icons of extensions, with the formats that Servo has anyway.
+image = { version = "0.25", default-features = false, features = ["ico", "jpeg", "png", "webp"] }
+# The JavaScript engine, as Servo names it.
+js = { package = "mozjs", version = "=0.28.0", default-features = false }
+memchr = "2"
+memmap2 = "0.9"
+mime_guess = "2"
+percent-encoding = "2"
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+regex = "1"
+# The system's own windows for choosing files.
+rfd = "0.18"
+pollster = "1"
+# Servo's own version. Reads the icons of another browser's bookmarks.
+rusqlite = { version = "0.38", features = ["bundled"] }
+rustc-hash = "2"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+# Only what a page needs. Developer tools, WebGPU and WebXR are left out until they are wanted, to
+# keep memory down. For WebGL see the features.
+servo = { version = "=0.9.0", default-features = false, features = [
+    "aws-lc-rs",
+    # Not `bundled`: that builds an old FreeType into the program for Linux, with a hole that
+    # web fonts can reach (CVE-2026-23865). Distributions fix theirs.
+    "baked-in-resources",
+    "clipboard",
+    # `crypto.subtle`, which many sites and password managers use.
+    "subtlecrypto",
+    "harfrust",
+    "js_jit",
+    # Pages in processes of their own, which the sandbox needs.
+    "multiprocess",
+] }
+# Servo's global allocator. mimalloc makes pages load faster than the system's.
+servo-allocator = { version = "=0.9.0", features = ["use-mimalloc"] }
+# The network part of the engine, so that extension pages can read from other sites.
+servo-net = "=0.9.0"
+servo-net-traits = "=0.9.0"
+sanderling-passkeys = { path = "passkeys" }
+sanderling-updater = { path = "updater" }
+sha2 = "0.10"
+# Servo's own version, for what pages draw on and for `declare_surfman!` in main.rs.
+stylo_static_prefs = "0.25"
+surfman = "0.14"
+sys-locale = "0.3"
+tokio = { version = "1", default-features = false, features = ["sync", "time"] }
+unicode-bidi = "0.3"
+unicode-segmentation = "1"
+url = "2"
+# Draws the tabs and the address bar. Servo draws canvases with it too.
+vello_cpu = "0.2"
+winit = "0.30.13"
+
+[target.'cfg(unix)'.dependencies]
+# Signals, and taking standard output for an agent alone.
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+sanderling-sandbox = { path = "sandbox" }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Printing",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_Xps",
+    "Win32_Media",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Servo's own version. Encrypts cookies.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+libc = "0.2"
+# The versions that winit uses.
+objc2 = "0.5"
+objc2-app-kit = { version = "0.2", features = [
+    "NSApplication",
+    "NSMenu",
+    "NSMenuItem",
+    "NSResponder",
+    "NSScreen",
+    "NSView",
+    "NSWindow",
+    "NSWorkspace",
+] }
+objc2-foundation = { version = "0.2", features = ["NSArray", "NSGeometry", "NSString", "NSURL"] }
+security-framework = "3"
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+# Servo's own version. Finds the fonts for the browser's interface.
+fontconfig_sys = { package = "yeslogic-fontconfig-sys", version = "6" }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+# For tests/channels.rs.
+ipc-channel = "0.23.2"
+# For tests/media.rs.
+log = "0.4"
+sanderling-media = { path = "media" }
+# For tests/images.rs.
+servo-pixels = "=0.9.0"
+# For tests/crash.rs.
+servo-script-bindings = "=0.9.0"
+
+[workspace]
+members = ["media", "passkeys", "updater", "updater/release", "webgl", "webgl/picture", "webgl/shader"]
+
+[patch.crates-io]
+# surfman 0.14.0, changed so that it does not flash a window on the main monitor at startup,
+# so that it works with Windows drivers that cannot share textures with Direct3D, and so that
+# WebGL works on Windows.
+surfman = { path = "vendor/surfman" }
+# freetype-sys 0.23.0 without its copy of FreeType: Linux uses the system's.
+freetype-sys = { path = "vendor/freetype-sys" }
+# Servo 0.9.0, changed for extensions and speed. See engine/README.md.
+servo = { path = "engine/servo" }
+servo-allocator = { path = "engine/servo-allocator" }
+servo-base = { path = "engine/servo-base" }
+servo-constellation = { path = "engine/servo-constellation" }
+servo-constellation-traits = { path = "engine/servo-constellation-traits" }
+servo-embedder-traits = { path = "engine/servo-embedder-traits" }
+servo-fonts = { path = "engine/servo-fonts" }
+servo-fonts-traits = { path = "engine/servo-fonts-traits" }
+servo-layout = { path = "engine/servo-layout" }
+servo-layout-api = { path = "engine/servo-layout-api" }
+servo-media-player = { path = "engine/servo-media-player" }
+servo-media-audio = { path = "engine/servo-media-audio" }
+servo-net = { path = "engine/servo-net" }
+servo-canvas = { path = "engine/servo-canvas" }
+servo-canvas-traits = { path = "engine/servo-canvas-traits" }
+servo-net-traits = { path = "engine/servo-net-traits" }
+servo-paint = { path = "engine/servo-paint" }
+webrender = { path = "engine/webrender" }
+servo-paint-api = { path = "engine/servo-paint-api" }
+servo-pixels = { path = "engine/servo-pixels" }
+servo-script = { path = "engine/servo-script" }
+servo-script-bindings = { path = "engine/servo-script-bindings" }
+servo-storage = { path = "engine/servo-storage" }
+servo-storage-traits = { path = "engine/servo-storage-traits" }
+# 0.7.0 with two holes in its C++ code closed, CVE-2026-5732 and CVE-2026-109781.
+fontsan = { path = "engine/fontsan" }
+servo-url = { path = "engine/servo-url" }
+# Our own JavaScript engine in place of SpiderMonkey, behind the same programming interface.
+mozjs = { path = "js/servo/mozjs" }
+# The channels between processes, changed so that pages can run in a sandbox on Windows.
+ipc-channel = { path = "engine/ipc-channel" }
+servo-webgl = { path = "engine/servo-webgl" }
+# The WebP decoder, changed for speed.
+image-webp = { path = "engine/image-webp" }
+stylo = { path = "engine/stylo" }
+stylo_atoms = { path = "engine/stylo_atoms" }
+
+[profile.release]
+debug = false
+strip = "symbols"
+
+# For the zip that people download. On Linux it loaded a page full of scripts in 263 ms instead
+# of 303, and one that is hard to lay out in 1605 instead of 1718 (medians of 15).
+[profile.preview]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
+
+# Slow to build. For numbers that are meant to be compared with other browsers.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+panic = "unwind"

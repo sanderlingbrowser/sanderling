@@ -1,0 +1,425 @@
+[package]
+name = "j8"
+description = "j8: V8 rewritten in Rust. The root package re-exports the binding macros #[j8::class] / #[j8::object] / #[j8::function] and, by feature, the executor, built-ins, platform, JIT and the other j8 crates"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+autotests = false
+repository.workspace = true
+readme = "README.md"
+# Publish only the library: the tests/test262 submodule has over fifty thousand files, too many for crates.io
+include = ["/src", "/tests/binding.rs", "/tests/runtime.rs", "/tests/bindings_more.rs", "/tests/event_loop.rs", "/tests/terminate.rs", "/tests/heap_limit.rs", "/tests/gc_safepoint.rs", "/tests/gc_eval_safepoint.rs", "/tests/jit_typeof.rs", "/tests/jit_lazy.rs", "/tests/jit_stack.rs", "/tests/regexp_fast.rs", "/tests/json_fast.rs", "/tests/jit_callbacks.rs", "/tests/jit_args.rs", "/tests/jit_intrinsics.rs", "/tests/jit_mod.rs", "/tests/jit_regexp.rs", "/tests/string_fast.rs", "/tests/stack.rs", "/tests/debugger.rs", "/tests/top_level_await.rs", "/tests/native_stack.rs", "/README.md", "/README.zh-CN.md", "/EMBEDDING.md", "/LICENSE"]
+
+[lib]
+name = "j8"
+path = "src/lib.rs"
+
+[dependencies]
+j8framework.workspace = true
+j8binding.workspace = true
+j8macros.workspace = true
+j8bytecode = { workspace = true, optional = true }
+j8executor = { workspace = true, optional = true }
+j8jit = { workspace = true, optional = true }
+j8cranelift = { workspace = true, optional = true }
+j8builtins = { workspace = true, optional = true }
+j8platform = { workspace = true, optional = true }
+j8taskqueue = { workspace = true, optional = true }
+# Always used (the runtime's async queue); the `lockfree` feature only re-exports it
+j8lockfree.workspace = true
+j8compiler = { workspace = true, optional = true }
+j8napi = { workspace = true, optional = true }
+
+# The root package re-exports by feature; every sub-crate is also published on crates.io and can be depended on directly
+[features]
+default = ["runtime"]
+# Everything to run JS: executor + built-ins + standard platform
+runtime = ["executor", "builtins", "platform"]
+# j8::bytecode: the instruction set shared by JS and WebAssembly (Discussion #153), text assembler / printer
+bytecode = ["dep:j8bytecode"]
+# j8::compiler: JS ⇒ bytecode (oxc parses)
+compiler = ["dep:j8compiler", "bytecode"]
+# For tests: every function called after its script has compiled is parsed again
+forget-trees = ["compiler", "j8compiler/forget-trees"]
+# For tests: functions are compiled again for each task that calls them
+forget-code = ["compiler", "j8executor/forget-code"]
+# For tests: programs whose names raise no doubt about early errors get the full check too, and short ones are shared out over threads as well
+check-twice = ["compiler", "j8compiler/check-twice"]
+# j8::executor: the bytecode executor, implements Engine
+executor = ["dep:j8executor", "compiler"]
+# j8::builtins: built-in objects (the Intrinsics implementation)
+builtins = ["dep:j8builtins"]
+# Intl (ECMA-402) on top of ICU4X compiled data: Collator, NumberFormat, DateTimeFormat and the toLocale* methods
+intl = ["builtins", "j8builtins/intl"]
+# j8::platform: the standard-library Platform
+platform = ["dep:j8platform"]
+# The collector runs beneath native functions, in a program whose allocator is mimalloc
+held = ["platform", "j8platform/held"]
+# j8::taskqueue: lock-free dataflow task queue
+taskqueue = ["dep:j8taskqueue"]
+# j8::lockfree: lock-free building blocks
+lockfree = []
+# j8::cranelift: machine code for WebAssembly only, by Cranelift
+cranelift = ["executor", "dep:j8cranelift"]
+# j8::jit: the speculative JIT, bytecode ⇒ machine code (x86-64 Unix and Windows, AArch64 Linux)
+jit = ["executor", "dep:j8jit"]
+# j8::Json<T>: Rust values crossing as JSON-shaped data through serde
+json = ["j8binding/json"]
+# j8::napi: Node-API (the C interface native addons link against)
+napi = ["dep:j8napi"]
+full = ["runtime", "taskqueue", "lockfree", "jit", "json", "napi", "intl"]
+# Cross-process JS objects (Linux only): a paragc cross-heap as the old generation, objects shared by signature
+crossheap = ["j8framework/crossheap"]
+# Full collections only, for smaller values and plain writes: right for an embedder whose own objects point into the heap unseen (`Executor::unseen_writes`)
+whole = ["j8framework/whole"]
+
+[dev-dependencies]
+paragc.workspace = true
+j8executor.workspace = true
+j8builtins = { workspace = true, features = ["intl"] }
+j8platform.workspace = true
+j8bytecode.workspace = true
+j8compiler.workspace = true
+j8jit.workspace = true
+j8cranelift.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+mimalloc = "0.1.52"
+wast = "263"
+
+# test262 conformance (`harness = false`): `cargo test --release --test test262`
+[[test]]
+name = "test262"
+path = "tests/test262.rs"
+harness = false
+
+# WebAssembly spec testsuite (WebAssembly 3.0 core, `harness = false`): `cargo test --release --test wasmspec`
+[[test]]
+name = "wasmspec"
+path = "tests/wasmspec.rs"
+harness = false
+
+[[test]]
+name = "wasmjsapi"
+path = "tests/wasmjsapi.rs"
+harness = false
+
+# every j8 crate at the workspace version, required exactly (`=X.Y.Z`) by the others
+[[test]]
+name = "versions"
+path = "tests/versions.rs"
+
+[[test]]
+name = "binding"
+path = "tests/binding.rs"
+
+[[test]]
+name = "runtime"
+path = "tests/runtime.rs"
+
+[[test]]
+name = "bindings_more"
+path = "tests/bindings_more.rs"
+
+[[test]]
+name = "event_loop"
+path = "tests/event_loop.rs"
+
+[[test]]
+name = "top_level_await"
+path = "tests/top_level_await.rs"
+
+[[test]]
+name = "terminate"
+path = "tests/terminate.rs"
+
+[[test]]
+name = "interrupt"
+path = "tests/interrupt.rs"
+
+[[test]]
+name = "heap_limit"
+path = "tests/heap_limit.rs"
+
+[[test]]
+name = "big_objects"
+path = "tests/big_objects.rs"
+
+[[test]]
+name = "text_memory"
+path = "tests/text_memory.rs"
+
+[[test]]
+name = "buffer_memory"
+path = "tests/buffer_memory.rs"
+
+[[test]]
+name = "reclaim"
+path = "tests/reclaim.rs"
+
+[[test]]
+name = "crossheap"
+path = "tests/crossheap.rs"
+required-features = ["crossheap"]
+
+[[test]]
+name = "semantics"
+path = "tests/semantics.rs"
+
+[[test]]
+name = "code_gc"
+path = "tests/code_gc.rs"
+
+[[test]]
+name = "jit_typeof"
+path = "tests/jit_typeof.rs"
+required-features = ["jit"]
+
+[[test]]
+name = "globals"
+path = "tests/globals.rs"
+required-features = ["jit"]
+
+[[test]]
+name = "wasm_stop"
+path = "tests/wasm_stop.rs"
+required-features = ["jit"]
+
+[[test]]
+name = "meter"
+path = "tests/meter.rs"
+required-features = ["jit"]
+
+[[test]]
+name = "extreme"
+path = "tests/extreme.rs"
+required-features = ["jit"]
+
+[[test]]
+name = "jit_background"
+path = "tests/jit_background.rs"
+required-features = ["jit"]
+
+[[test]]
+name = "jit_top_level"
+path = "tests/jit_top_level.rs"
+required-features = ["jit"]
+
+[[test]]
+name = "jit_lazy"
+path = "tests/jit_lazy.rs"
+required-features = ["jit"]
+
+[[test]]
+name = "jit_stack"
+path = "tests/jit_stack.rs"
+required-features = ["jit"]
+
+[[test]]
+name = "native_stack"
+path = "tests/native_stack.rs"
+
+[[test]]
+name = "gc_safepoint"
+path = "tests/gc_safepoint.rs"
+
+[[test]]
+name = "gc_eval_safepoint"
+path = "tests/gc_eval_safepoint.rs"
+
+[[test]]
+name = "regexp_fast"
+path = "tests/regexp_fast.rs"
+
+[[test]]
+name = "json_fast"
+path = "tests/json_fast.rs"
+
+[[test]]
+name = "jit_callbacks"
+path = "tests/jit_callbacks.rs"
+required-features = ["jit"]
+
+[[test]]
+name = "jit_args"
+path = "tests/jit_args.rs"
+required-features = ["jit"]
+
+[[test]]
+name = "jit_intrinsics"
+path = "tests/jit_intrinsics.rs"
+required-features = ["jit"]
+
+[[test]]
+name = "jit_regexp"
+path = "tests/jit_regexp.rs"
+required-features = ["jit"]
+
+[[test]]
+name = "string_fast"
+path = "tests/string_fast.rs"
+
+[[test]]
+name = "stack"
+path = "tests/stack.rs"
+
+[[test]]
+name = "debugger"
+path = "tests/debugger.rs"
+
+
+[[test]]
+name = "jit_mod"
+path = "tests/jit_mod.rs"
+required-features = ["jit"]
+
+[[test]]
+name = "param_tdz"
+path = "tests/param_tdz.rs"
+
+[[test]]
+name = "references"
+path = "tests/references.rs"
+
+[lints]
+workspace = true
+
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# The JIT reads the old bytecode: out of the build until it is ported to the new instruction set (branch 0.7)
+
+
+[workspace.package]
+version = "0.7.1"
+edition = "2024"
+license = "BSD-3-Clause"
+repository = "https://github.com/0x00-Community/j8"
+
+[workspace.dependencies]
+j8framework = { version = "=0.7.1", path = "crates/j8framework" }
+j8platform = { version = "=0.7.1", path = "crates/j8platform" }
+j8builtins = { version = "=0.7.1", path = "crates/j8builtins" }
+j8bytecode = { version = "=0.7.1", path = "crates/j8bytecode" }
+j8executor = { version = "=0.7.1", path = "crates/j8executor" }
+j8compiler = { version = "=0.7.1", path = "crates/j8compiler" }
+j8jit = { version = "=0.7.1", path = "crates/j8jit" }
+j8cranelift = { version = "=0.7.1", path = "crates/j8cranelift" }
+j8ir = { version = "=0.7.1", path = "crates/j8ir" }
+j8graph = { version = "=0.7.1", path = "crates/j8graph" }
+j8codegen = { version = "=0.7.1", path = "crates/j8codegen" }
+mliruno = { version = "=0.3.22", default-features = false, features = ["dialect-aarch64", "dialect-x86"] }
+libc = "0.2"
+flate2 = "1.1"
+region = "3"
+clear-cache = "0.1"
+dunce = "1"
+j8macros = { version = "=0.7.1", path = "crates/j8macros" }
+j8binding = { version = "=0.7.1", path = "crates/j8binding" }
+j8napi = { version = "=0.7.1", path = "crates/j8napi" }
+moremath = { version = "=0.2.14", default-features = false }
+libm = "0.2"
+memchr = { version = "2", default-features = false }
+paragc = { version = "0.7.5", path = "vendor/paragc" }
+functable = { version = "=0.3.1", default-features = false }
+j8lockfree = { version = "=0.7.1", path = "crates/j8lockfree" }
+j8pages = { version = "=0.7.1", path = "crates/j8pages" }
+j8taskqueue = { version = "=0.7.1", path = "crates/j8taskqueue" }
+hashbrown = { version = "0.17", default-features = false }
+rustc-hash = { version = "2", default-features = false }
+ryu-js = { version = "1", default-features = false }
+num-bigint = { version = "0.4", default-features = false }
+num-traits = { version = "0.2", default-features = false, features = ["libm"] }
+regress = { version = "0.12", path = "vendor/regress", default-features = false, features = ["alloc", "utf16", "prohibit-unsafe"] }
+regex = { version = "1", default-features = false, features = ["std", "perf"] }
+oxc_allocator = "0.158"
+oxc_ast = "0.158"
+oxc_ast_visit = "0.158"
+# With `Parser::parse_with` and `parse_piece` added
+oxc_parser = { version = "0.158", path = "vendor/oxc_parser" }
+oxc_span = "0.158"
+oxc_str = "0.158"
+oxc_semantic = "0.158"
+oxc_syntax = "0.158"
+icu_locale = { version = "~2.4", default-features = false, features = ["compiled_data"] }
+icu_locale_core = { version = "~2.4", default-features = false, features = ["alloc"] }
+icu_decimal = { version = "~2.4", default-features = false, features = ["compiled_data", "unstable"] }
+icu_datetime = { version = "~2.4", default-features = false, features = ["compiled_data", "unstable"] }
+icu_calendar = { version = "~2.4", default-features = false, features = ["compiled_data"] }
+icu_time = { version = "~2.4", default-features = false, features = ["compiled_data"] }
+icu_collator = { version = "~2.4", default-features = false, features = ["compiled_data"] }
+icu_casemap = { version = "~2.4", default-features = false, features = ["compiled_data"] }
+icu_plurals = { version = "~2.4", default-features = false, features = ["compiled_data", "unstable"] }
+icu_list = { version = "~2.4", default-features = false, features = ["compiled_data", "alloc"] }
+icu_segmenter = { version = "~2.4", default-features = false, features = ["compiled_data", "auto"] }
+icu_experimental = { version = "~0.7", default-features = false, features = ["compiled_data"] }
+icu_provider = { version = "~2.4", default-features = false, features = ["sync"] }
+fixed_decimal = { version = "~0.7", default-features = false, features = ["ryu"] }
+writeable = { version = "~0.6", default-features = false }
+jiff = { version = "~1.0", default-features = false, features = ["std", "tzdb-bundle-always"] }
+wasmparser = { version = "0.263", default-features = false, features = ["std", "validate", "features", "simd", "hash-collections"] }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+doc_markdown = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+# Source files carry no comments: safety contracts are documented in the guides
+missing_safety_doc = "allow"
+must_use_candidate = "allow"
+# JS numeric semantics are exact comparisons by definition
+float_cmp = "allow"
+# Short names like a / f / x / y are conventional in built-in functions
+many_single_char_names = "allow"
+# Paired names like args / argc are conventional
+similar_names = "allow"
+# When both branches have bodies, match reads better than if let ... else
+single_match_else = "allow"
+# An instruction set is one long match: arms are listed per instruction, equal or not, and helpers take the parts of an instruction
+too_many_lines = "allow"
+too_many_arguments = "allow"
+match_same_arms = "allow"
+# Encoders and number conversions cut and reinterpret on purpose
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+# One signature for a family of functions (natives, lowering steps, helpers by name), whether or not each one needs all of it
+unnecessary_wraps = "allow"
+needless_pass_by_value = "allow"
+unused_self = "allow"
+try_from_instead_of_from_str = "allow"
+# A matter of taste
+items_after_statements = "allow"
+assigning_clones = "allow"
+struct_excessive_bools = "allow"
+struct_field_names = "allow"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# Matching in a debug build takes minutes on the texts of tests/big_objects.rs
+[profile.dev.package.regex-automata]
+opt-level = 2
+debug = false
+
+[[test]]
+name = "jobs_safe"
+path = "tests/jobs_safe.rs"
+
+[[test]]
+name = "weak"
+path = "tests/weak.rs"
+
+[[test]]
+name = "collections"
+path = "tests/collections.rs"
+
+[[test]]
+name = "lazy"
+path = "tests/lazy.rs"

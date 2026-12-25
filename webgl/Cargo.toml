@@ -1,0 +1,27 @@
+[package]
+name = "sanderling-webgl"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "OpenGL ES 3.0, as WebGL needs it, drawn with wgpu."
+
+[dependencies]
+bytemuck = "1"
+# For its constants and the types of its handles. Nothing here calls OpenGL.
+glow = "0.17"
+half = "2"
+log = "0.4"
+naga = "31"
+pollster = "0.4"
+rustc-hash = "2"
+sanderling-picture = { path = "picture" }
+sanderling-shader = { path = "shader" }
+wgpu = { version = "31", default-features = false, features = ["std", "naga-ir", "wgsl"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+ash = "0.38"
+wgpu = { version = "31", default-features = false, features = ["vulkan"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "31", default-features = false, features = ["metal"] }

@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<title>started</title>
+<script>
+// Objects of the page whose finalizers have to do with others, which may be collected with them.
+const documents = [];
+
+/** An array of style sheets that the page keeps, while its document has no other use. */
+const arrays = Array.from({ length: 20 }, () =>
+    document.implementation.createHTMLDocument("").adoptedStyleSheets);
+
+function makeGarbage() {
+    for (let i = 0; i < 400; i++) {
+        const other = document.implementation.createHTMLDocument("");
+        if (i % 100 == 0) documents.push(new WeakRef(other));
+        other.adoptedStyleSheets;
+        document.createElement("div").attachShadow({ mode: "open" }).adoptedStyleSheets;
+    }
+    const gl = document.createElement("canvas").getContext("webgl2");
+    if (!gl) return;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+    for (let i = 0; i < 50; i++) {
+        gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+        gl.bindRenderbuffer(gl.RENDERBUFFER, gl.createRenderbuffer());
+    }
+}
+
+/** What an array does with a sheet that was made for another document. */
+function add(array) {
+    try {
+        array.push(new CSSStyleSheet());
+        return "accepted";
+    } catch (error) {
+        return error.name;
+    }
+}
+
+let rounds = 0;
+function next() {
+    makeGarbage();
+    const collected = documents.filter((one) => !one.deref()).length;
+    if (++rounds < 12 || (collected < 20 && rounds < 200)) return setTimeout(next, 0);
+    const answers = [...new Set(arrays.map(add))];
+    document.title = `${collected >= 20 ? "collected" : "kept"}, ${answers}, ${add(document.adoptedStyleSheets)}`;
+}
+setTimeout(next, 0);
+</script>

@@ -1,0 +1,28 @@
+{
+  // Used by tests/extensions.rs.
+  "manifest_version": 3,
+  "name": "__MSG_name__",
+  "version": "1.0",
+  "default_locale": "en",
+  "permissions": ["storage", "alarms", "offscreen"],
+  "host_permissions": ["http://127.0.0.1/*", "http://plain.example/*"],
+  "background": { "service_worker": "background/worker.js" },
+  "action": { "default_popup": "page.html" },
+  "commands": { "do-it": { "suggested_key": { "default": "Alt+Shift+Y" }, "description": "Do it" } },
+  "web_accessible_resources": [{ "resources": ["accessible/*"], "matches": ["http://127.0.0.1/*"] }],
+  "sandbox": { "pages": ["sandboxed.html"] },
+  "content_scripts": [
+    { "matches": ["http://127.0.0.1/*"], "exclude_matches": ["*://*/excluded*", "*://*/unreachable"],
+      "js": ["start.js"], "css": ["style.css"], "run_at": "document_start" },
+    { "matches": ["http://127.0.0.1/*"], "exclude_matches": ["*://*/excluded*", "*://*/unreachable"],
+      "js": ["check.js"], "run_at": "document_idle" },
+    { "matches": ["http://127.0.0.1/*"], "exclude_matches": ["*://*/excluded*", "*://*/unreachable"],
+      "js": ["main.js"], "world": "MAIN", "run_at": "document_end" },
+    { "matches": ["http://127.0.0.1/in-frame*"], "all_frames": true, "js": ["frame.js"], "run_at": "document_end" },
+    { "matches": ["http://127.0.0.1/frames*"], "all_frames": true, "match_about_blank": true,
+      "js": ["about.js"], "css": ["about.css"], "run_at": "document_start" },
+    { "matches": ["http://127.0.0.1/*"], "all_frames": true, "match_origin_as_fallback": true, "js": ["origin.js"] },
+    { "matches": ["http://127.0.0.1/frames*"], "all_frames": true, "js": ["neither.js"] },
+    { "matches": ["http://127.0.0.1/unreachable"], "js": ["early.js"], "world": "MAIN", "run_at": "document_start" }
+  ]
+}

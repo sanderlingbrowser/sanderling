@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta name="viewport" content="width=device-width">
+<title>article loading</title>
+<style>
+  body { font: 18px/1.6 serif; margin: 2rem auto; max-width: 42rem; padding: 0 1rem; }
+  h2 { font-family: sans-serif; }
+  p:first-of-type::first-letter { font-size: 3em; float: left; line-height: 1; }
+  blockquote { border-left: 4px solid #ccc; margin-left: 0; padding-left: 1rem; }
+</style>
+<main></main>
+<script>
+  // The words are the same on every run, so that runs can be compared.
+  const words = "a browser reads a page in pieces and draws each one as soon as it can while the rest is still on its way from the server".split(" ");
+  let seed = 7;
+  const next = (limit) => (seed = (seed * 48271) % 2147483647) % limit;
+  const sentence = () => {
+    const text = Array.from({ length: 8 + next(12) }, () => words[next(words.length)]).join(" ");
+    return text[0].toUpperCase() + text.slice(1) + ". ";
+  };
+  const main = document.querySelector("main");
+  for (let section = 1; section <= 60; section++) {
+    const add = (tag, text) => {
+      const element = document.createElement(tag);
+      element.textContent = text;
+      main.append(element);
+    };
+    add("h2", "Section " + section);
+    for (let i = 0; i < 5; i++) add("p", Array.from({ length: 6 }, sentence).join(""));
+    add("blockquote", sentence());
+  }
+  if (document.body.offsetHeight > 10000) document.title = "article ready";
+</script>
