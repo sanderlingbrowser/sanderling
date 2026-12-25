@@ -26,12 +26,12 @@ Most new browsers are Chromium with a different coat of paint. Sanderling is not
 
 ```mermaid
 flowchart LR
-  page(["A web page"]) --> servo["<b>Servo</b><br>layout and style, on all cores"]
-  servo --> js["<b>Our JavaScript engine</b><br>Rust, machine code"]
-  servo --> gl["<b>Our WebGL</b><br>Rust, wgpu"]
-  servo --> net["<b>Our ad blocker</b><br>inside the network code"]
-  ext(["Your Chromium<br>extensions"]) --> js
-  js --> screen(["Your screen"])
+  page(["The web"]) --> net["<b>Our ad blocker</b><br>drops ads and trackers"]
+  net --> servo["<b>Servo</b><br>layout and style"]
+  servo <--> js["<b>Our JavaScript engine</b><br>machine code, in Rust"]
+  ext(["Your Chromium extensions"]) <--> js
+  js --> gl["<b>Our WebGL</b><br>3D, in Rust"]
+  servo --> screen(["Your screen"])
   gl --> screen
 ```
 
@@ -64,15 +64,16 @@ Sanderling runs extensions made for Chrome, unmodified. That takes background wo
 
 No extension is included. You add the ones you want, and many we have not tried yet will not work.
 
-## Everything else
+## Features
 
 ✅ works in our test builds · 🧪 being tested · 🔨 not there yet
 
 | | Feature | |
 |:-:|---|---|
-| | **Engines** | |
+| | **What sets it apart** | |
 | 🧪 | Our own JavaScript engine | Runs real sites. Still slower than Firefox's engine on some heavy pages |
 | 🧪 | Our own WebGL | Runs full 3D scenes |
+| ✅ | Chromium extensions, unmodified | With popups, background workers and request blocking |
 | 🧪 | A sandbox for web pages | Pages get processes of their own, locked down on Windows first |
 | | **Privacy** | |
 | ✅ | Ad and tracker blocking | On from the start, with EasyList and EasyPrivacy. One click allows a site |
@@ -80,22 +81,21 @@ No extension is included. You add the ones you want, and many we have not tried 
 | ✅ | Local network guard | Websites cannot reach your router, printer or other devices at home |
 | ✅ | History that stays yours | On your computer, searchable from the address bar by title, address or description |
 | | **Every day** | |
-| ✅ | Chromium extensions | See above |
 | ✅ | Tabs at the top or at the side | Drag them, shrink the list to icons, Ctrl+Tab to the last one you used |
 | ✅ | Sleeping tabs | Unused tabs give their memory back |
 | ✅ | Video and sound | YouTube included |
 | ✅ | Moving in | Brings bookmarks, history and settings from Chrome or Brave, and sign-ins if you want |
 | ✅ | Printing and PDF | With a preview of the sheets |
-| ✅ | Downloads, uploads, search on the page, tabs back after a crash | |
-| 🔨 | Protected video, such as Netflix | |
-| 🔨 | Developer tools | |
+| ✅ | The basics | Bookmarks, downloads, uploads, search on the page, zoom, your tabs back after a crash |
+| 🔨 | Protected video | Netflix and others need a licensed decoder |
+| 🔨 | Developer tools | Not started |
 | | **For AI agents** | |
 | ✅ | A browser your agent can drive | An [MCP](https://modelcontextprotocol.io/) server is built in: pages as text, clicks, forms, screenshots. No port is opened, and the agent never sees your tabs or cookies |
 | | **Systems** | |
-| ✅ | Windows 10 and 11 | |
-| 🧪 | macOS, on Apple silicon | |
+| ✅ | Windows 10 and 11 | Where we test the most |
+| 🧪 | macOS | On Apple silicon |
 | 🧪 | Linux | Packages for Ubuntu, Debian and Fedora |
-| 🧪 | Installer and signed automatic updates | |
+| 🧪 | Installer and automatic updates | Every update is signed |
 
 ## Can I try it?
 
