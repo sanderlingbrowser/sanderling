@@ -310,7 +310,15 @@ mod tests {
         #[cfg(windows)]
         let mut stream = {
             let name = fs::read_to_string(data.join(system::PLACE)).unwrap();
-            fs::OpenOptions::new().write(true).open(name).unwrap()
+            let started = Instant::now();
+            loop {
+                match fs::OpenOptions::new().write(true).open(&name) {
+                    Ok(stream) => break stream,
+                    // Between two that connect, the pipe is busy for a moment.
+                    Err(error) => assert!(started.elapsed() < LONGEST_WAIT, "{error}"),
+                }
+                thread::sleep(BETWEEN_TRIES);
+            }
         };
         stream.write_all(text.as_bytes()).unwrap();
     }

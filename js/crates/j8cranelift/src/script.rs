@@ -3458,6 +3458,8 @@ impl<'a> Script<'a> {
         self.open();
         let view = self.native(self.find, helper, pc, Some(word));
         self.close();
+        // The helper may have given the place of another array's view to this one.
+        self.forget_views();
         self.b.ins().brif(view, found, &[BlockArg::Value(view)], other, &[]);
         self.b.switch_to_block(found);
         if let Some([last, view]) = kept {
@@ -4130,8 +4132,17 @@ impl<'a> Script<'a> {
             self.b.ins().jump(apart, &[BlockArg::Value(pc)]);
         }
         self.b.switch_to_block(inner.end);
-        self.marks.over.push((inner.end, offset(win * 8), offset(ret * 8)));
+        // A function that is merged itself has registers that nobody looks after unless it runs: a collection in it must not meet what an earlier call left in
+        // those of the window, where all that was to be written since is of no use now. Beyond them nobody looks before the next call.
+        let above = self.inner.map_or(win, |outer| outer.top.max(win));
+        self.marks.over.push((inner.end, offset(above * 8), offset(ret * 8)));
         self.find_window();
+        if (win..above).contains(&ret) {
+            self.fill(win, ret);
+            self.fill(ret + 1, above);
+        } else {
+            self.fill(win, above);
+        }
         self.restore(returned.unwrap_or_default());
         // What was in the window is of no use to anybody.
         self.known.retain(|&r, _| r < win || r == ret);
@@ -4623,8 +4634,17 @@ impl<'a> Script<'a> {
         let made = self.load(F64, self.window, r * 8);
         let word = self.b.ins().bitcast(I64, MemFlagsData::new(), made);
         let number = self.b.ins().icmp_imm_s(IntCC::UnsignedLessThan, word, ValueBits::BOXED_MIN.cast_signed());
-        let after = self.after();
+        if self.inner.is_some() {
+            let after = self.after();
+            self.b.ins().brif(number, done, &[BlockArg::Value(made)], after, &[]);
+            return;
+        }
+        // A call that machine code made by itself does not say in the frame where that goes on.
+        let after = self.cold();
         self.b.ins().brif(number, done, &[BlockArg::Value(made)], after, &[]);
+        self.b.switch_to_block(after);
+        let pc = self.b.ins().iconst(I32, i64::try_from(self.pc + 1).unwrap_or(0));
+        self.b.ins().jump(self.stray, &[BlockArg::Value(pc)]);
     }
 
     /// Calls `callee` if it is that function, the window has a string and one of its units is asked for, and all of them are ASCII; goes to
