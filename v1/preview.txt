@@ -1,0 +1,19 @@
+untrusted comment: signature from rsign secret key
+RUTMWmsIQPL9MeASJABXlWoGuk6dPCV4OcIuKtaVr90pK45r8RleesJpCFqiP3c4QYc8S7B4mxJc7wY8WkS5Nd6iypM4FY7tQgo=
+trusted comment: timestamp:1798272133
+9nlX4AxlPcFgv3FaifmPO8VzPaXVKKW8PSTjnz71TsV+abm870ZKOvYt/z3cYtPdifWDrN3CVOY/bcc0Rgi0BQ==
+{
+  "product": "sanderling",
+  "channel": "preview",
+  "version": "0.1.0-preview.2",
+  "is_urgent": true,
+  "oldest_safe": "0.1.0-preview.2",
+  "expires": 1806048133,
+  "packages": {
+    "windows-x64": {
+      "url": "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.2/sanderling-0.1.0-preview.2-windows-x64.tar.zst",
+      "size": 39799588,
+      "sha256": "ec23e6826204716d895b289309482a1af19208c00409c2d43e89e803224a994f"
+    }
+  }
+}
