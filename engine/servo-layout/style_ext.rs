@@ -357,8 +357,12 @@ pub(crate) trait ComputedValuesExt {
     fn effective_overflow(&self, fragment_flags: FragmentFlags) -> AxesOverflow;
     fn used_transform_style(&self, fragment_flags: FragmentFlags) -> ComputedTransformStyle;
     fn establishes_block_formatting_context(&self, fragment_flags: FragmentFlags) -> bool;
+    // Sanderling: superseded on hot paths by `BoxStyleFlags`, retained for reference.
+    #[expect(dead_code)]
     fn establishes_stacking_context(&self, fragment_flags: FragmentFlags) -> bool;
     fn establishes_scroll_container(&self, fragment_flags: FragmentFlags) -> bool;
+    // Sanderling: superseded on hot paths by `BoxStyleFlags`, retained for reference.
+    #[expect(dead_code)]
     fn establishes_or_extends_3d_rendering_context(&self, fragment_flags: FragmentFlags) -> bool;
     fn establishes_containing_block_for_absolute_descendants(
         &self,

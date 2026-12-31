@@ -130,7 +130,7 @@ use smallvec::SmallVec;
 use std::{mem, u8, u32};
 use std::ops::Range;
 use crate::picture_textures::PictureCacheTextureHandle;
-use crate::util::{MaxRect, Recycler, ScaleOffset};
+use crate::util::{MaxRect, PointHelpers, RectHelpers, Recycler, ScaleOffset, VectorHelpers};
 use crate::tile_cache::{SliceDebugInfo, TileDebugInfo, DirtyTileDebugInfo, CompositorClipDebugInfo};
 use crate::tile_cache::{SliceId, TileCacheInstance, TileSurface, NativeSurface};
 use crate::tile_cache::{BackdropKind, BackdropSurface};
@@ -1596,7 +1596,8 @@ pub fn get_relative_scale_offset(
     // Compositors expect things to be aligned on device pixels. Logic at a higher level ensures that is
     // true, but floating point inaccuracy can sometimes result in small differences, so remove
     // them here.
-    scale_offset.offset = scale_offset.offset.round();
+    // Sanderling: inline SSE2 rounding avoiding MSVCRT `roundf` -> `_fd_int`.
+    scale_offset.offset = scale_offset.offset.fast_round();
 
     scale_offset
 }
@@ -1626,8 +1627,8 @@ fn prepare_tiled_picture_surface(
     let world_clip_rect = map_pic_to_world
         .map(&tile_cache.local_clip_rect)
         .expect("bug: unable to map clip rect")
-        .round();
-    let device_clip_rect = (world_clip_rect * frame_context.global_device_pixel_scale).round();
+        .fast_round();
+    let device_clip_rect = (world_clip_rect * frame_context.global_device_pixel_scale).fast_round();
 
     for (sub_slice_index, sub_slice) in tile_cache.sub_slices.iter_mut().enumerate() {
         for tile in sub_slice.tiles.values_mut() {
@@ -1778,9 +1779,9 @@ fn prepare_tiled_picture_surface(
             // Update the world/device dirty rect
             let world_dirty_rect = map_pic_to_world.map(&tile.cached_surface.local_dirty_rect).expect("bug");
 
-            let device_rect = (tile.world_tile_rect * frame_context.global_device_pixel_scale).round();
+            let device_rect = (tile.world_tile_rect * frame_context.global_device_pixel_scale).fast_round();
             tile.device_dirty_rect = (world_dirty_rect * frame_context.global_device_pixel_scale)
-                .round_out()
+                .fast_round_out()
                 .intersection(&device_rect)
                 .unwrap_or_else(DeviceRect::zero);
 
@@ -1870,7 +1871,7 @@ fn prepare_tiled_picture_surface(
                     //           with both local / screen raster modes, but this involves a lot of
                     //           changes to render task and picture code.
                     let content_origin_f = tile.cached_surface.local_rect.min.cast_unit() * device_pixel_scale;
-                    let content_origin = content_origin_f.round();
+                    let content_origin = content_origin_f.fast_round();
                     // TODO: these asserts used to have a threshold of 0.01 but failed intermittently the
                     // gfx/layers/apz/test/mochitest/test_group_double_tap_zoom-2.html test on android.
                     // moving the rectangles in space mapping conversion code to the Box2D representaton
@@ -1947,11 +1948,11 @@ fn prepare_tiled_picture_surface(
                                 MAX_BLUR_RADIUS * BLUR_SAMPLE_SCALE,
                                 MAX_BLUR_RADIUS * BLUR_SAMPLE_SCALE,
                             )
-                            .round_out()
+                            .fast_round_out()
                             .to_i32();
 
                         let content_device_rect = (local_content_rect.cast_unit() * device_pixel_scale)
-                            .round_out()
+                            .fast_round_out()
                             .to_i32();
 
                         let content_device_rect = content_device_rect
@@ -1963,7 +1964,7 @@ fn prepare_tiled_picture_surface(
 
                         let inner_offset = content_origin + scissor_rect.min.to_vector().to_f32();
                         let outer_offset = content_device_rect.min.to_f32();
-                        let sub_rect_offset = (inner_offset - outer_offset).round().to_i32();
+                        let sub_rect_offset = (inner_offset - outer_offset).fast_round().to_i32();
 
                         let render_task_id = frame_state.rg_builder.add().init(
                             RenderTask::new_dynamic(
@@ -2155,7 +2156,7 @@ fn prepare_tiled_picture_surface(
                 // Calculate the device_rect for the backdrop, which is just the backdrop_rect
                 // converted into world space and scaled to device pixels.
                 let world_backdrop_rect = map_pic_to_world.map(&backdrop_rect).expect("bug: unable to map backdrop rect");
-                let device_rect = (world_backdrop_rect * frame_context.global_device_pixel_scale).round();
+                let device_rect = (world_backdrop_rect * frame_context.global_device_pixel_scale).fast_round();
 
                 // If we already have a backdrop surface, update the device rect. Otherwise, create
                 // a backdrop surface.

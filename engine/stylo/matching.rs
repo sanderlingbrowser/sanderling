@@ -712,6 +712,23 @@ trait PrivateMatchMethods: TElement {
         use crate::animation::{AnimationSetKey, AnimationState};
         use crate::properties::longhands::animation_fill_mode::computed_value::single_value::T as AnimationFillMode;
 
+        // Sanderling: If this element has never animated and uses the default UI style
+        // struct (no animation-* or transition-* properties), it cannot have or start
+        // any CSS animations, transitions, or scripted animations.
+        if !self.may_have_animations()
+            && std::ptr::eq(
+                new_values.get_ui(),
+                context
+                    .shared
+                    .stylist
+                    .device()
+                    .default_computed_values()
+                    .get_ui(),
+            )
+        {
+            return false;
+        }
+
         // We need to call this before accessing the `ElementAnimationSet` from the
         // map because this call will do a RwLock::read().
         let needs_animations_update = self.needs_animations_update(

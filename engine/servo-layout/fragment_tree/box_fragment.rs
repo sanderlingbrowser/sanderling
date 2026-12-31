@@ -3,12 +3,14 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use app_units::{Au, MAX_AU, MIN_AU};
 use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
-use euclid::Rect;
+use bitflags::bitflags;
+use euclid::{Box2D, Rect};
 use itertools::Itertools;
+use layout_api::AxesOverflow;
 use malloc_size_of_derive::MallocSizeOf;
 use once_cell::race::OnceBox;
 use servo_arc::Arc as ServoArc;
@@ -17,11 +19,27 @@ use servo_base::print_tree::PrintTree;
 use servo_geometry::f32_rect_to_au_rect;
 use style::Zero;
 use style::computed_values::border_collapse::T as BorderCollapse;
+use style::computed_values::isolation::T as ComputedIsolation;
+use style::computed_values::mix_blend_mode::T as ComputedMixBlendMode;
 use style::computed_values::overflow_x::T as ComputedOverflow;
+use style::computed_values::pointer_events::T as PointerEvents;
+use style::computed_values::position::T as ComputedPosition;
+use style::computed_values::transform_style::T as ComputedTransformStyle;
+use style::computed_values::visibility::T as Visibility;
 use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
+use style::servo::selector_parser::PseudoElement;
+use style::values::computed::TextDecorationLine;
+use style::values::computed::basic_shape::ClipPath;
+use style::values::computed::image::Image as ComputedImageLayer;
+use style::values::generics::box_::Perspective;
+use style::values::generics::transform::{GenericRotate, GenericScale, GenericTranslate};
+use style::values::specified::{WillChangeBits, box_ as stylo};
 
-use super::{BaseFragment, BaseFragmentInfo, CollapsedBlockMargins, Fragment, FragmentFlags};
+use super::{
+    BaseFragment, BaseFragmentInfo, CollapsedBlockMargins, Fragment, FragmentFlags, FragmentParent,
+    SyncPhysicalPointAu,
+};
 use crate::SharedStyle;
 use crate::display_list::{ClipId, ToWebRender};
 use crate::formatting_contexts::Baselines;
@@ -31,9 +49,41 @@ use crate::geom::{
     AuOrAuto, LogicalSides, LogicalVec2, PhysicalPoint, PhysicalRect, PhysicalSides,
     SyncPhysicalRectAu,
 };
-use crate::style_ext::{ComputedValuesExt, PaddingBorderMargin};
+use crate::style_ext::{ComputedValuesExt, OverflowDirection, PaddingBorderMargin};
 use crate::table::SpecificTableGridInfo;
 use crate::taffy::SpecificTaffyGridInfo;
+
+bitflags! {
+    /// Sanderling: lazily cached style/layout predicates for a [`BoxFragment`] packed into a
+    /// single [`AtomicU32`]. Avoids repeated [`AtomicRefCell`] borrows and Stylo struct lookups
+    /// across stacking context tree construction, paint traversal, and display list building.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(crate) struct BoxStyleFlags: u32 {
+        const IS_ABS_POS                  = 1 << 0;
+        const IS_FIXED_POS                = 1 << 1;
+        const ESTABLISHES_SC              = 1 << 2;
+        const IS_STACKING_CONTAINER       = 1 << 3;
+        const HAS_EFFECTIVE_TRANSFORM     = 1 << 4;
+        const HAS_PERSPECTIVE             = 1 << 5;
+        const EXTENDS_3D                  = 1 << 6;
+        const CB_FOR_ALL                  = 1 << 7;
+        const CB_FOR_ABS                  = 1 << 8;
+        const HAS_NON_VIS_OVERFLOW        = 1 << 9;
+        const SCROLLS_VIA_INPUT           = 1 << 10;
+        const IS_INLINE_BOX               = 1 << 11;
+        const IS_ATOMIC_INLINE            = 1 << 12;
+        const HAS_TEXT_DECORATION         = 1 << 13;
+        const HAS_OUTLINE                 = 1 << 14;
+        const IS_VISIBLE                  = 1 << 15;
+        const HAS_SELF_PAINT              = 1 << 16;
+        const HAS_OPACITY_LT_1            = 1 << 17;
+        const HAS_MIX_BLEND_MODE          = 1 << 18;
+        const IN_TOP_LAYER                = 1 << 19;
+        const HAS_COLLAPSED_TABLE_BORDERS = 1 << 20;
+        const ESTABLISHES_SCROLL_CONTAINER = 1 << 21;
+        const VALID                       = 1 << 31;
+    }
+}
 
 /// Describes how a [`BoxFragment`] paints its background.
 #[derive(Clone, MallocSizeOf)]
@@ -63,7 +113,7 @@ pub(crate) enum SpecificLayoutInfo {
     TableWrapper,
 }
 
-#[derive(Clone, MallocSizeOf)]
+#[derive(Clone, Copy, MallocSizeOf)]
 pub(crate) struct BlockLevelLayoutInfo {
     /// When the `clear` property is not set to `none`, it may introduce clearance.
     /// Clearance is some extra spacing that is added above the top margin,
@@ -177,14 +227,29 @@ pub(crate) struct BoxFragment {
     pub base: BaseFragment,
 
     /// The style for this [`BoxFragment`].
-    pub style: SharedStyle,
+    /// Sanderling: stored inline rather than behind an extra `Arc` (`SharedStyle`).
+    pub style: AtomicRefCell<ServoArc<ComputedValues>>,
+
+    /// Sanderling: lazily populated [`BoxStyleFlags`] bitmask (`0` until computed or after
+    /// `Fragment::repair_style`).
+    cached_style_flags: AtomicU32,
 
     pub children: Vec<Fragment>,
 
-    /// The cumulative content rect of this [`BoxFragment`]'s parent in coordinates
-    /// relative to the initial containing block, but not taking into account any
-    /// transforms.
-    pub cumulative_parent_content_rect: SyncPhysicalRectAu,
+    /// Sanderling: the cumulative content origin of this [`BoxFragment`]'s parent in
+    /// coordinates relative to the initial containing block, ignoring transforms.
+    /// Populated lazily on demand in O(depth) or pre-warmed during `StackingContextTree`
+    /// construction, memoized by [`Self::cumulative_origin_generation`].
+    cumulative_parent_content_origin: SyncPhysicalPointAu,
+
+    /// Sanderling: the `LayoutThread::layout_generation` for which
+    /// [`Self::cumulative_parent_content_origin`] is valid (`0` = uncomputed).
+    #[ignore_malloc_size_of = "Primitive atomic"]
+    cumulative_origin_generation: AtomicU64,
+
+    /// Sanderling: weak link to this fragment's parent in the `FragmentTree`
+    /// (`FragmentParent::None` for root fragments).
+    parent: AtomicRefCell<FragmentParent>,
 
     /// The physical padding, border, and margin of this [`BoxFragment`].
     sides: PhysicalBoxSides,
@@ -254,9 +319,12 @@ impl BoxFragment {
 
         Self {
             base: BaseFragment::new(base_fragment_info, content_rect),
-            style: style.into(),
+            style: AtomicRefCell::new(style),
+            cached_style_flags: AtomicU32::new(0),
             children,
-            cumulative_parent_content_rect: Default::default(),
+            cumulative_parent_content_origin: Default::default(),
+            cumulative_origin_generation: AtomicU64::new(0),
+            parent: AtomicRefCell::new(FragmentParent::None),
             sides,
             baselines: Baselines::default(),
             scrollable_overflow: Default::default(),
@@ -266,6 +334,326 @@ impl BoxFragment {
             block_level_layout_info: None,
             spatial_tree_node: Default::default(),
         }
+    }
+
+    /// Sanderling: wrap this [`BoxFragment`] in an [`Arc`] and wire weak parent
+    /// back-pointers on all direct child fragments for O(depth) lazy origin resolution.
+    /// Lazily downgrades `arc` only when a child actually participates in parent links,
+    /// avoiding atomic weak-count traffic on inline boxes containing only text fragments.
+    pub(crate) fn into_arc(self) -> Arc<Self> {
+        let arc = Arc::new(self);
+        if !arc.children.is_empty() {
+            let mut parent: Option<FragmentParent> = None;
+            for child in &arc.children {
+                if child.needs_parent_link() {
+                    let parent =
+                        parent.get_or_insert_with(|| FragmentParent::Box(Arc::downgrade(&arc)));
+                    child.set_parent(parent);
+                }
+            }
+        }
+        arc
+    }
+
+    #[inline]
+    pub(crate) fn parent(&self) -> FragmentParent {
+        self.parent.borrow().clone()
+    }
+
+    #[inline]
+    pub(crate) fn set_parent(&self, parent: FragmentParent) {
+        *self.parent.borrow_mut() = parent;
+    }
+
+    #[inline]
+    pub(crate) fn invalidate_style_flags(&self) {
+        self.cached_style_flags.store(0, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn ensure_style_flags(&self) -> BoxStyleFlags {
+        let raw = self.cached_style_flags.load(Ordering::Relaxed);
+        if raw & BoxStyleFlags::VALID.bits() != 0 {
+            return BoxStyleFlags::from_bits_retain(raw);
+        }
+        self.compute_and_cache_style_flags(&self.style())
+    }
+
+    #[inline]
+    pub(crate) fn ensure_style_flags_with_style(&self, style: &ComputedValues) -> BoxStyleFlags {
+        let raw = self.cached_style_flags.load(Ordering::Relaxed);
+        if raw & BoxStyleFlags::VALID.bits() != 0 {
+            return BoxStyleFlags::from_bits_retain(raw);
+        }
+        self.compute_and_cache_style_flags(style)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compute_and_cache_style_flags(&self, style: &ComputedValues) -> BoxStyleFlags {
+        let flags = self.base.flags;
+        let is_root = flags.contains(FragmentFlags::IS_ROOT_ELEMENT);
+        let box_style = style.get_box();
+        let position = box_style.position;
+        let display = box_style.display;
+
+        let is_inline_box = (display.is_inline_flow() &&
+            !flags.intersects(
+                FragmentFlags::IS_REPLACED |
+                    FragmentFlags::IS_WIDGET |
+                    FragmentFlags::IS_FLEX_OR_GRID_ITEM,
+            )) ||
+            matches!(style.pseudo(), Some(PseudoElement::FirstLetter));
+
+        let is_atomic_inline = display.outside() == stylo::DisplayOutside::Inline &&
+            !is_inline_box &&
+            !flags.intersects(FragmentFlags::IS_FLEX_OR_GRID_ITEM);
+
+        let is_transformable = !is_inline_box;
+        let has_transform_style = !box_style.transform.0.is_empty() ||
+            box_style.scale != GenericScale::None ||
+            box_style.rotate != GenericRotate::None ||
+            box_style.translate != GenericTranslate::None;
+        let has_perspective_style = box_style.perspective != Perspective::None;
+        let has_transform_or_perspective_style = has_transform_style || has_perspective_style;
+
+        let overflow = if flags.contains(FragmentFlags::PROPAGATED_OVERFLOW_TO_VIEWPORT) {
+            AxesOverflow::default()
+        } else {
+            let mut overflow = AxesOverflow {
+                x: box_style.overflow_x,
+                y: box_style.overflow_y,
+            };
+            if flags.contains(FragmentFlags::IS_REPLACED) {
+                if overflow.x != ComputedOverflow::Visible {
+                    overflow.x = ComputedOverflow::Clip;
+                }
+                if overflow.y != ComputedOverflow::Visible {
+                    overflow.y = ComputedOverflow::Clip;
+                }
+                overflow
+            } else {
+                let ignores_overflow = match display.inside() {
+                    stylo::DisplayInside::Flow => is_inline_box,
+                    stylo::DisplayInside::Table => {
+                        !matches!(style.pseudo(), Some(PseudoElement::ServoTableGrid)) ||
+                            matches!(
+                                overflow.x,
+                                ComputedOverflow::Auto | ComputedOverflow::Scroll
+                            ) ||
+                            matches!(
+                                overflow.y,
+                                ComputedOverflow::Auto | ComputedOverflow::Scroll
+                            )
+                    },
+                    stylo::DisplayInside::TableColumn |
+                    stylo::DisplayInside::TableColumnGroup |
+                    stylo::DisplayInside::TableRow |
+                    stylo::DisplayInside::TableRowGroup |
+                    stylo::DisplayInside::TableHeaderGroup |
+                    stylo::DisplayInside::TableFooterGroup => true,
+                    _ => false,
+                };
+                if ignores_overflow {
+                    AxesOverflow::default()
+                } else {
+                    overflow
+                }
+            }
+        };
+
+        let has_non_vis_overflow =
+            overflow.x != ComputedOverflow::Visible || overflow.y != ComputedOverflow::Visible;
+        let establishes_scroll_container = overflow.establishes_scroll_container();
+        let scrolls_via_input = matches!(
+            overflow.x,
+            ComputedOverflow::Scroll | ComputedOverflow::Auto
+        ) || matches!(
+            overflow.y,
+            ComputedOverflow::Scroll | ComputedOverflow::Auto
+        );
+
+        let effects = style.get_effects();
+        let has_opacity_lt_1 = effects.opacity != 1.0;
+        let has_filter = !effects.filter.0.is_empty();
+        let has_backdrop_filter = !effects.backdrop_filter.0.is_empty();
+        let has_mix_blend_mode = effects.mix_blend_mode != ComputedMixBlendMode::Normal;
+        let has_box_shadow = !effects.box_shadow.0.is_empty();
+
+        let svg = style.get_svg();
+        let has_clip_path = svg.clip_path != ClipPath::None;
+        let has_mask = svg
+            .mask_image
+            .0
+            .iter()
+            .any(|image| *image != ComputedImageLayer::None);
+
+        let used_preserve_3d = box_style.transform_style == ComputedTransformStyle::Preserve3d &&
+            matches!(overflow.x, ComputedOverflow::Visible | ComputedOverflow::Clip) &&
+            matches!(overflow.y, ComputedOverflow::Visible | ComputedOverflow::Clip) &&
+            effects.opacity >= 1.0 &&
+            !has_filter &&
+            effects.clip.is_auto() &&
+            !has_clip_path &&
+            !has_mask &&
+            box_style.isolation != ComputedIsolation::Isolate &&
+            !has_mix_blend_mode;
+
+        let extends_3d = is_transformable && used_preserve_3d;
+
+        let will_change_bits = style.get_will_change().bits;
+        let z_index_applies = position != ComputedPosition::Static ||
+            flags.contains(FragmentFlags::IS_FLEX_OR_GRID_ITEM);
+        let in_top_layer = style.in_top_layer();
+
+        let transform_cb_or_sc = is_transformable &&
+            (has_transform_or_perspective_style ||
+                used_preserve_3d ||
+                will_change_bits
+                    .intersects(WillChangeBits::TRANSFORM | WillChangeBits::PERSPECTIVE));
+
+        let establishes_sc = will_change_bits
+            .intersects(WillChangeBits::STACKING_CONTEXT_UNCONDITIONAL | WillChangeBits::OPACITY) ||
+            (z_index_applies &&
+                (!style.get_position().z_index.is_auto() ||
+                    will_change_bits.intersects(WillChangeBits::Z_INDEX))) ||
+            matches!(position, ComputedPosition::Fixed | ComputedPosition::Sticky) ||
+            transform_cb_or_sc ||
+            has_opacity_lt_1 ||
+            has_filter ||
+            (has_backdrop_filter && !is_root) ||
+            has_mix_blend_mode ||
+            has_clip_path ||
+            has_mask ||
+            box_style.isolation == ComputedIsolation::Isolate ||
+            is_root ||
+            in_top_layer;
+
+        let is_stacking_container = !establishes_sc && position != ComputedPosition::Static;
+
+        let cb_for_all = transform_cb_or_sc ||
+            (!is_root &&
+                (has_filter ||
+                    has_backdrop_filter ||
+                    will_change_bits.intersects(WillChangeBits::FIXPOS_CB_NON_SVG))) ||
+            flags.contains(FragmentFlags::IS_REPLACED);
+
+        let cb_for_abs = cb_for_all ||
+            will_change_bits.intersects(WillChangeBits::POSITION) ||
+            position != ComputedPosition::Static;
+
+        let has_text_decoration = *style.get_text_decoration_line() != TextDecorationLine::NONE;
+
+        let outline = style.get_outline();
+        let has_outline =
+            !outline.outline_style.none_or_hidden() && !outline.outline_width.0.is_zero();
+
+        let is_visible = style.get_inherited_box().visibility == Visibility::Visible;
+
+        let (has_collapsed_table_borders, has_any_collapsed_borders) =
+            match self.specific_layout_info().as_deref() {
+                Some(SpecificLayoutInfo::TableGridWithCollapsedBorders(_)) => (true, true),
+                Some(SpecificLayoutInfo::TableCellWithCollapsedBorders) => (false, true),
+                Some(SpecificLayoutInfo::TableWrapper) => (
+                    false,
+                    style.get_inherited_table().border_collapse == BorderCollapse::Collapse,
+                ),
+                _ => (false, false),
+            };
+
+        let has_self_paint = if flags.contains(FragmentFlags::DO_NOT_PAINT) {
+            false
+        } else {
+            let has_non_root_bg = !is_root &&
+                match &self.background_mode {
+                    BackgroundMode::None => false,
+                    BackgroundMode::Extra(extra) if !extra.is_empty() => true,
+                    BackgroundMode::Normal | BackgroundMode::Extra(_) => {
+                        let bg = style.get_background();
+                        style.resolve_color(&bg.background_color).alpha > 0.0 ||
+                            bg.background_image
+                                .0
+                                .iter()
+                                .any(|layer| !matches!(layer, ComputedImageLayer::None))
+                    },
+                };
+            (has_backdrop_filter && !is_root) ||
+                has_non_root_bg ||
+                has_box_shadow ||
+                (!has_any_collapsed_borders && self.sides.border != PhysicalSides::zero()) ||
+                (scrolls_via_input &&
+                    style.get_inherited_ui().pointer_events != PointerEvents::None)
+        };
+
+        let mut sf = BoxStyleFlags::VALID;
+        if position == ComputedPosition::Absolute {
+            sf.insert(BoxStyleFlags::IS_ABS_POS);
+        } else if position == ComputedPosition::Fixed {
+            sf.insert(BoxStyleFlags::IS_FIXED_POS);
+        }
+        if establishes_sc {
+            sf.insert(BoxStyleFlags::ESTABLISHES_SC);
+        }
+        if is_stacking_container {
+            sf.insert(BoxStyleFlags::IS_STACKING_CONTAINER);
+        }
+        if is_transformable && has_transform_style {
+            sf.insert(BoxStyleFlags::HAS_EFFECTIVE_TRANSFORM);
+        }
+        if is_transformable && has_perspective_style {
+            sf.insert(BoxStyleFlags::HAS_PERSPECTIVE);
+        }
+        if extends_3d {
+            sf.insert(BoxStyleFlags::EXTENDS_3D);
+        }
+        if cb_for_all {
+            sf.insert(BoxStyleFlags::CB_FOR_ALL);
+        }
+        if cb_for_abs {
+            sf.insert(BoxStyleFlags::CB_FOR_ABS);
+        }
+        if has_non_vis_overflow {
+            sf.insert(BoxStyleFlags::HAS_NON_VIS_OVERFLOW);
+        }
+        if scrolls_via_input {
+            sf.insert(BoxStyleFlags::SCROLLS_VIA_INPUT);
+        }
+        if establishes_scroll_container {
+            sf.insert(BoxStyleFlags::ESTABLISHES_SCROLL_CONTAINER);
+        }
+        if is_inline_box {
+            sf.insert(BoxStyleFlags::IS_INLINE_BOX);
+        }
+        if is_atomic_inline {
+            sf.insert(BoxStyleFlags::IS_ATOMIC_INLINE);
+        }
+        if has_text_decoration {
+            sf.insert(BoxStyleFlags::HAS_TEXT_DECORATION);
+        }
+        if has_outline {
+            sf.insert(BoxStyleFlags::HAS_OUTLINE);
+        }
+        if is_visible {
+            sf.insert(BoxStyleFlags::IS_VISIBLE);
+        }
+        if has_self_paint {
+            sf.insert(BoxStyleFlags::HAS_SELF_PAINT);
+        }
+        if has_opacity_lt_1 {
+            sf.insert(BoxStyleFlags::HAS_OPACITY_LT_1);
+        }
+        if has_mix_blend_mode {
+            sf.insert(BoxStyleFlags::HAS_MIX_BLEND_MODE);
+        }
+        if in_top_layer {
+            sf.insert(BoxStyleFlags::IN_TOP_LAYER);
+        }
+        if has_collapsed_table_borders {
+            sf.insert(BoxStyleFlags::HAS_COLLAPSED_TABLE_BORDERS);
+        }
+
+        self.cached_style_flags.store(sf.bits(), Ordering::Relaxed);
+        sf
     }
 
     pub(crate) fn with_baselines(mut self, baselines: Baselines) -> Self {
@@ -319,6 +707,7 @@ impl BoxFragment {
     }
 
     pub(crate) fn add_extra_background(&mut self, extra_background: ExtraBackground) {
+        self.invalidate_style_flags();
         match self.background_mode {
             BackgroundMode::Extra(ref mut backgrounds) => backgrounds.push(extra_background),
             _ => self.background_mode = BackgroundMode::Extra(vec![extra_background]),
@@ -326,6 +715,7 @@ impl BoxFragment {
     }
 
     pub(crate) fn set_does_not_paint_background(&mut self) {
+        self.invalidate_style_flags();
         self.background_mode = BackgroundMode::None;
     }
 
@@ -404,8 +794,57 @@ impl BoxFragment {
     }
 
     #[inline]
-    pub(crate) fn set_cumulative_content_rect(&self, content_rect: &PhysicalRect<Au>) {
-        self.cumulative_parent_content_rect.set(*content_rect);
+    pub(crate) fn cumulative_origin_generation(&self) -> u64 {
+        self.cumulative_origin_generation.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn cached_cumulative_parent_content_origin(&self) -> PhysicalPoint<Au> {
+        self.cumulative_parent_content_origin.get()
+    }
+
+    #[inline]
+    pub(crate) fn set_cumulative_parent_content_origin(
+        &self,
+        origin: PhysicalPoint<Au>,
+        generation: u64,
+    ) {
+        self.cumulative_parent_content_origin.set(origin);
+        self.cumulative_origin_generation
+            .store(generation, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn ensure_cumulative_parent_origin(&self, generation: u64) -> PhysicalPoint<Au> {
+        if self.cumulative_origin_generation.load(Ordering::Acquire) == generation {
+            return self.cumulative_parent_content_origin.get();
+        }
+        self.compute_cumulative_parent_origin(generation)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compute_cumulative_parent_origin(&self, generation: u64) -> PhysicalPoint<Au> {
+        let parent = self.parent.borrow().clone();
+        let origin = match parent {
+            FragmentParent::None => PhysicalPoint::zero(),
+            FragmentParent::Box(weak_parent) => match weak_parent.upgrade() {
+                Some(parent_box) => {
+                    let parent_origin = parent_box.ensure_cumulative_parent_origin(generation);
+                    parent_origin + parent_box.content_rect().origin.to_vector()
+                },
+                None => PhysicalPoint::zero(),
+            },
+            FragmentParent::Positioning(weak_parent) => match weak_parent.upgrade() {
+                Some(parent_pos) => {
+                    let parent_origin = parent_pos.ensure_cumulative_parent_origin(generation);
+                    parent_origin + parent_pos.base.rect().origin.to_vector()
+                },
+                None => PhysicalPoint::zero(),
+            },
+        };
+        self.set_cumulative_parent_content_origin(origin, generation);
+        origin
     }
 
     pub(crate) fn offset_by_cumulative_content_offset(
@@ -413,8 +852,30 @@ impl BoxFragment {
         rect: &PhysicalRect<Au>,
         cumulative_content_rect_calculation: CumulativeContentRectCalculation<'_>,
     ) -> PhysicalRect<Au> {
-        cumulative_content_rect_calculation.ensure();
-        rect.translate(self.cumulative_parent_content_rect.origin().to_vector())
+        let origin = match cumulative_content_rect_calculation {
+            CumulativeContentRectCalculation::Lazy { layout_thread } => {
+                self.ensure_cumulative_parent_origin(layout_thread.layout_generation())
+            },
+            CumulativeContentRectCalculation::AlreadyDoneWithStackingContextTree => {
+                self.cumulative_parent_content_origin.get()
+            },
+        };
+        rect.translate(origin.to_vector())
+    }
+
+    /// Sanderling: fast-path `scrollable_overflow_for_parent` for untransformed leaf boxes
+    /// without borrowing `self.style`.
+    pub(crate) fn scrollable_overflow_for_parent(self: &Arc<Self>) -> PhysicalRect<Au> {
+        let sf = self.ensure_style_flags();
+        if self.children.is_empty() &&
+            !self.base.flags.contains(FragmentFlags::IS_COLLAPSED) &&
+            !sf.intersects(
+                BoxStyleFlags::HAS_EFFECTIVE_TRANSFORM | BoxStyleFlags::HAS_PERSPECTIVE,
+            )
+        {
+            return self.border_rect();
+        }
+        self.with_style().scrollable_overflow_for_parent()
     }
 
     pub(crate) fn cumulative_content_box_rect(
@@ -542,14 +1003,6 @@ impl BoxFragment {
         )
     }
 
-    /// Whether or not this is the [`BoxFragment`] for a table grid with collapsed borders.
-    pub(crate) fn is_table_grid_with_collapsed_borders(&self) -> bool {
-        matches!(
-            self.specific_layout_info().as_deref(),
-            Some(SpecificLayoutInfo::TableGridWithCollapsedBorders(_))
-        )
-    }
-
     pub(crate) fn spatial_tree_node(&self) -> Option<ScrollTreeNodeId> {
         self.spatial_tree_node.get()
     }
@@ -615,6 +1068,43 @@ impl<'a> BoxFragmentWithStyle<'a> {
         &self.style
     }
 
+    /// Build the reachable-overflow clipping box for `clipping_rect` and `scrolling_direction`
+    /// once so it can be reused across all child fragments.
+    #[inline]
+    fn unreachable_scrollable_overflow_clipping_box(
+        scrolling_direction: &OverflowDirection,
+        clipping_rect: PhysicalRect<Au>,
+    ) -> Box2D<Au, style_traits::CSSPixel> {
+        let mut clipping_box = clipping_rect.to_box2d();
+        if scrolling_direction.rightward {
+            clipping_box.max.x = MAX_AU;
+        } else {
+            clipping_box.min.x = MIN_AU;
+        }
+
+        if scrolling_direction.downward {
+            clipping_box.max.y = MAX_AU;
+        } else {
+            clipping_box.min.y = MIN_AU;
+        }
+        clipping_box
+    }
+
+    #[inline]
+    fn clip_to_reachable_box(
+        scrollable_overflow_from_child: PhysicalRect<Au>,
+        clipping_box: &Box2D<Au, style_traits::CSSPixel>,
+    ) -> PhysicalRect<Au> {
+        let scrollable_overflow_box = scrollable_overflow_from_child
+            .to_box2d()
+            .intersection_unchecked(clipping_box);
+
+        match scrollable_overflow_box.is_negative() {
+            false => scrollable_overflow_box.to_rect(),
+            true => Rect::zero(),
+        }
+    }
+
     /// Return the clipped scrollable overflow based on its scroll origin, determined by
     /// overflow direction. Return [`None`] if the scrollable overflow from child is wholly
     /// unreachable. For an element, the clip rect is the padding rect and for viewport,
@@ -633,33 +1123,16 @@ impl<'a> BoxFragmentWithStyle<'a> {
         // > scrollport. This scroll position, the scroll origin position, usually, but not
         // > always, coincides with the initial scroll position.
         let scrolling_direction = self.style().overflow_direction();
-        let mut clipping_box = clipping_rect.to_box2d();
-        if scrolling_direction.rightward {
-            clipping_box.max.x = MAX_AU;
-        } else {
-            clipping_box.min.x = MIN_AU;
-        }
-
-        if scrolling_direction.downward {
-            clipping_box.max.y = MAX_AU;
-        } else {
-            clipping_box.min.y = MIN_AU;
-        }
-
-        let scrollable_overflow_box = scrollable_overflow_from_child
-            .to_box2d()
-            .intersection_unchecked(&clipping_box);
-
-        match scrollable_overflow_box.is_negative() {
-            false => scrollable_overflow_box.to_rect(),
-            true => Rect::zero(),
-        }
+        let clipping_box =
+            Self::unreachable_scrollable_overflow_clipping_box(&scrolling_direction, clipping_rect);
+        Self::clip_to_reachable_box(scrollable_overflow_from_child, &clipping_box)
     }
 
     pub(crate) fn scrollable_overflow_for_parent(&self) -> PhysicalRect<Au> {
         let style = self.style();
+        let sf = self.ensure_style_flags_with_style(style);
         let mut overflow = self.border_rect();
-        if !style.establishes_scroll_container(self.base.flags) {
+        if !sf.contains(BoxStyleFlags::ESTABLISHES_SCROLL_CONTAINER) {
             // https://www.w3.org/TR/css-overflow-3/#scrollable
             // Only include the scrollable overflow of a child box if it has overflow: visible.
             let scrollable_overflow = self.scrollable_overflow();
@@ -668,19 +1141,27 @@ impl<'a> BoxFragmentWithStyle<'a> {
                 overflow.max_y().max(scrollable_overflow.max_y()),
             );
 
-            let overflow_style = style.effective_overflow(self.base.flags);
-            if overflow_style.y == ComputedOverflow::Visible {
+            if !sf.contains(BoxStyleFlags::HAS_NON_VIS_OVERFLOW) {
+                // Sanderling: fast path when both axes are `overflow: visible`.
                 overflow.origin.y = overflow.origin.y.min(scrollable_overflow.origin.y);
                 overflow.size.height = bottom_right.y - overflow.origin.y;
-            }
-
-            if overflow_style.x == ComputedOverflow::Visible {
                 overflow.origin.x = overflow.origin.x.min(scrollable_overflow.origin.x);
                 overflow.size.width = bottom_right.x - overflow.origin.x;
+            } else {
+                let overflow_style = style.effective_overflow(self.base.flags);
+                if overflow_style.y == ComputedOverflow::Visible {
+                    overflow.origin.y = overflow.origin.y.min(scrollable_overflow.origin.y);
+                    overflow.size.height = bottom_right.y - overflow.origin.y;
+                }
+
+                if overflow_style.x == ComputedOverflow::Visible {
+                    overflow.origin.x = overflow.origin.x.min(scrollable_overflow.origin.x);
+                    overflow.size.width = bottom_right.x - overflow.origin.x;
+                }
             }
         }
 
-        if !style.has_effective_transform_or_perspective(self.base.flags) {
+        if !sf.intersects(BoxStyleFlags::HAS_EFFECTIVE_TRANSFORM | BoxStyleFlags::HAS_PERSPECTIVE) {
             return overflow;
         }
 
@@ -729,7 +1210,16 @@ impl<'a> BoxFragmentWithStyle<'a> {
         }
 
         let physical_padding_rect = self.padding_rect();
+        // Sanderling: leaf early-return avoids computing overflow direction & child folds.
+        if self.children.is_empty() {
+            return physical_padding_rect;
+        }
         let content_origin = self.base.rect().origin.to_vector();
+        let scrolling_direction = self.style().overflow_direction();
+        let clipping_box = Self::unreachable_scrollable_overflow_clipping_box(
+            &scrolling_direction,
+            physical_padding_rect,
+        );
 
         // > The scrollable overflow area is the union of:
         // > * The scroll container’s own padding box.
@@ -766,11 +1256,8 @@ impl<'a> BoxFragmentWithStyle<'a> {
                     // scrollable overflow area from the rectangle, but also clips it.
                     // This makes the resulting value more like the "scroll area" rather
                     // than the "scrollable overflow."
-                    let scrollable_overflow_from_child = self
-                        .clip_wholly_unreachable_scrollable_overflow(
-                            scrollable_overflow_from_child,
-                            physical_padding_rect,
-                        );
+                    let scrollable_overflow_from_child =
+                        Self::clip_to_reachable_box(scrollable_overflow_from_child, &clipping_box);
 
                     acc.union(&scrollable_overflow_from_child)
                 });
@@ -787,9 +1274,10 @@ impl<'a> BoxFragmentWithStyle<'a> {
         //
         // TODO: For input elements, we also disable the padding in the inline direction, as we
         // do not have a way to scroll the textual input element in inline direction yet.
-        let should_include_additional_padding =
-            self.style().establishes_scroll_container(self.base.flags) &&
-                !self.base.flags.intersects(FragmentFlags::IS_INPUT_ELEMENT);
+        let sf = self.ensure_style_flags_with_style(self.style());
+        let should_include_additional_padding = sf
+            .contains(BoxStyleFlags::ESTABLISHES_SCROLL_CONTAINER) &&
+            !self.base.flags.intersects(FragmentFlags::IS_INPUT_ELEMENT);
 
         if should_include_additional_padding {
             scrollable_overflow = self
@@ -809,27 +1297,13 @@ impl<'a> BoxFragmentWithStyle<'a> {
                     // Applying padding could also cause the rectangle to overflow to
                     // the wholly unreachable scrollable overflow, clipping the overflow
                     // here prevents this.
-                    let padding_contribution = self.clip_wholly_unreachable_scrollable_overflow(
-                        padding_contribution,
-                        physical_padding_rect,
-                    );
+                    let padding_contribution =
+                        Self::clip_to_reachable_box(padding_contribution, &clipping_box);
 
                     acc.union(&padding_contribution)
                 });
         }
         scrollable_overflow
-    }
-
-    /// Whether this is a non-replaced inline-level box whose inner display type is `flow`.
-    /// <https://drafts.csswg.org/css-display-3/#inline-box>
-    pub(crate) fn is_inline_box(&self) -> bool {
-        self.style().is_inline_box(self.base.flags)
-    }
-
-    /// Whether this is an atomic inline-level box.
-    /// <https://drafts.csswg.org/css-display-3/#atomic-inline>
-    pub(crate) fn is_atomic_inline_level(&self) -> bool {
-        self.style().is_atomic_inline_level(self.base.flags)
     }
 
     pub(crate) fn has_collapsed_borders(&self) -> bool {
@@ -841,12 +1315,5 @@ impl<'a> BoxFragmentWithStyle<'a> {
             },
             _ => false,
         }
-    }
-
-    /// Whether or not this [`BoxFragment`] has outlines.
-    pub(crate) fn has_outline(&self) -> bool {
-        let style = self.style();
-        let outline = style.get_outline();
-        !outline.outline_style.none_or_hidden() && !outline.outline_width.0.is_zero()
     }
 }

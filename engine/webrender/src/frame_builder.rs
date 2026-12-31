@@ -41,7 +41,7 @@ use crate::surface::SurfaceBuilder;
 use crate::transform::{TransformPalette, TransformData};
 use std::sync::Arc;
 use std::{f32, mem};
-use crate::util::{MaxRect, VecHelper, Preallocator};
+use crate::util::{MaxRect, Preallocator, RectHelpers, VecHelper};
 use crate::visibility::{update_prim_visibility, FrameVisibilityState, FrameVisibilityContext};
 use crate::internal_types::{FrameVec, FrameMemory};
 
@@ -711,7 +711,8 @@ impl FrameBuilder {
         let global_device_pixel_scale = DevicePixelScale::new(1.0);
 
         let output_size = scene.output_rect.size();
-        let screen_world_rect = (scene.output_rect.to_f32() / global_device_pixel_scale).round_out();
+        // Sanderling: inline SSE2 round_out avoiding MSVCRT `_fd_int`.
+        let screen_world_rect = (scene.output_rect.to_f32() / global_device_pixel_scale).fast_round_out();
 
         let mut composite_state = CompositeState::new(
             scene.config.compositor_kind,
@@ -1080,7 +1081,7 @@ impl FrameBuilder {
                         let world_backdrop_rect = map_local_to_world
                             .map(&backdrop_rect)
                             .expect("bug: unable to map backdrop rect");
-                        let device_backdrop_rect = (world_backdrop_rect * frame_context.global_device_pixel_scale).round();
+                        let device_backdrop_rect = (world_backdrop_rect * frame_context.global_device_pixel_scale).fast_round();
 
                         if device_backdrop_rect.contains_box(&rounded_clip_rect) {
                             // Save compositor clip for checking against subsequent slices
@@ -1121,7 +1122,7 @@ impl FrameBuilder {
                     let world_clip_rect = map_local_to_world
                         .map(&tile_cache.local_clip_rect)
                         .expect("bug: unable to map clip rect");
-                    let device_clip_rect = (world_clip_rect * ctx.global_device_pixel_scale).round();
+                    let device_clip_rect = (world_clip_rect * ctx.global_device_pixel_scale).fast_round();
 
                     composite_state.push_surface(
                         tile_cache,

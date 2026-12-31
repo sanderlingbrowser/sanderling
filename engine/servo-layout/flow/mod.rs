@@ -5,8 +5,6 @@
 
 //! Flow layout, also known as block-and-inline layout.
 
-use std::sync::Arc;
-
 use app_units::{Au, MAX_AU};
 use inline::InlineFormattingContext;
 use layout_api::{LayoutNode, TextAreaSize};
@@ -40,13 +38,14 @@ use crate::flow::same_formatting_context_block::SameFormattingContextBlock;
 use crate::formatting_contexts::{Baselines, IndependentFormattingContext};
 use crate::fragment_tree::{
     BaseFragmentInfo, BlockLevelLayoutInfo, BoxFragment, CollapsedBlockMargins, CollapsedMargin,
-    Fragment, FragmentAndLogicalRect, FragmentChildren, FragmentFlags, PhysicalBoxSides,
-    PositioningFragment, WithLogicalRect,
+    Fragment, FragmentAndLogicalRect, FragmentChildren, FragmentFlags, LayoutRootFragment,
+    PhysicalBoxSides, PositioningFragment, WithLogicalRect,
 };
 use crate::geom::{
     AuOrAuto, LogicalRect, LogicalSides, LogicalSides1D, LogicalVec2, PhysicalPoint, PhysicalRect,
 };
 use crate::layout_box_base::{IndependentFormattingContextLayoutResult, LayoutBoxBase};
+use crate::layout_root::{InFlowBlockSizePolicy, InFlowLayoutRootInputs, LayoutRootInputs};
 use crate::positioned::{
     AbsolutelyPositionedBox, PositioningContext, PositioningContextLength, StaticPositionRect,
 };
@@ -451,7 +450,7 @@ impl OutsideMarker {
                 PhysicalBoxSides::zero(),
                 layout.specific_layout_info,
             )
-            .into(),
+            .into_arc(),
         );
         WithLogicalRect::new(fragment, content_rect)
     }
@@ -1248,7 +1247,7 @@ impl BlockLevelBox {
     ) -> FragmentAndLogicalRect {
         let fragment = match self {
             BlockLevelBox::SameFormattingContextBlock(same_formatting_context_block) => {
-                same_formatting_context_block
+                let (fragment, is_in_flow_layout_root) = same_formatting_context_block
                     .layout_in_flow_non_replaced_block_level_cached(
                         layout_context,
                         positioning_context,
@@ -1257,26 +1256,54 @@ impl BlockLevelBox {
                         collapsible_with_parent_start_margin,
                         ignore_block_margins_for_stretch,
                         has_inline_parent,
-                    )
-                    .map_fragment(Fragment::Box)
+                    );
+                fragment.map_fragment(|box_fragment| {
+                    if is_in_flow_layout_root {
+                        Fragment::LayoutRoot(LayoutRootFragment::new_in_flow(box_fragment))
+                    } else {
+                        Fragment::Box(box_fragment)
+                    }
+                })
             },
-            BlockLevelBox::Independent(independent) => positioning_context
-                .layout_maybe_position_relative_fragment(
+            BlockLevelBox::Independent(independent) => {
+                let pc_len_before = positioning_context.len();
+                let mut in_flow_root_inputs = None;
+                let fragment = positioning_context.layout_maybe_position_relative_fragment(
                     layout_context,
                     containing_block,
                     &independent.base,
                     |positioning_context| {
-                        independent.layout_in_flow_block_level(
-                            layout_context,
-                            positioning_context,
-                            containing_block,
-                            sequential_layout_state,
-                            ignore_block_margins_for_stretch,
-                            has_inline_parent,
-                        )
+                        let (fragment, root_inputs) = independent
+                            .layout_in_flow_block_level_with_root_inputs(
+                                layout_context,
+                                positioning_context,
+                                containing_block,
+                                sequential_layout_state,
+                                ignore_block_margins_for_stretch,
+                                has_inline_parent,
+                            );
+                        in_flow_root_inputs = root_inputs;
+                        fragment
                     },
-                )
-                .map_fragment(|fragment| Fragment::Box(Arc::new(fragment))),
+                );
+                // Sanderling: wrap eligible in-flow block-level IFCs (with no escaping
+                // abspos/fixed descendants) as `Fragment::LayoutRoot`.
+                let is_in_flow_layout_root =
+                    in_flow_root_inputs.is_some() && positioning_context.len() == pc_len_before;
+                *independent.layout_root_layout_inputs.borrow_mut() = if is_in_flow_layout_root {
+                    in_flow_root_inputs.map(|inputs| Box::new(LayoutRootInputs::InFlow(inputs)))
+                } else {
+                    None
+                };
+                fragment.map_fragment(|fragment| {
+                    let box_fragment = fragment.into_arc();
+                    if is_in_flow_layout_root {
+                        Fragment::LayoutRoot(LayoutRootFragment::new_in_flow(box_fragment))
+                    } else {
+                        Fragment::Box(box_fragment)
+                    }
+                })
+            },
             BlockLevelBox::OutOfFlowAbsolutelyPositionedBox(box_) => {
                 // The static position of zero here is incorrect, however we do not know
                 // the correct positioning until later, in place_block_level_fragment, and
@@ -1307,7 +1334,7 @@ impl BlockLevelBox {
             },
             BlockLevelBox::OutOfFlowFloatBox(float_box) => float_box
                 .layout(layout_context, positioning_context, containing_block)
-                .map_fragment(|fragment| Fragment::Float(Arc::new(fragment))),
+                .map_fragment(|fragment| Fragment::Float(fragment.into_arc())),
             BlockLevelBox::OutsideMarker(outside_marker) => {
                 outside_marker.layout(layout_context, containing_block, positioning_context)
             },
@@ -1354,15 +1381,39 @@ impl IndependentFormattingContext {
         ignore_block_margins_for_stretch: LogicalSides1D<bool>,
         has_inline_parent: bool,
     ) -> WithLogicalRect<BoxFragment> {
+        *self.layout_root_layout_inputs.borrow_mut() = None;
+        self.layout_in_flow_block_level_with_root_inputs(
+            layout_context,
+            positioning_context,
+            containing_block,
+            sequential_layout_state,
+            ignore_block_margins_for_stretch,
+            has_inline_parent,
+        )
+        .0
+    }
+
+    fn layout_in_flow_block_level_with_root_inputs(
+        &self,
+        layout_context: &LayoutContext,
+        positioning_context: &mut PositioningContext,
+        containing_block: &ContainingBlock,
+        sequential_layout_state: Option<&mut SequentialLayoutState>,
+        ignore_block_margins_for_stretch: LogicalSides1D<bool>,
+        has_inline_parent: bool,
+    ) -> (WithLogicalRect<BoxFragment>, Option<InFlowLayoutRootInputs>) {
         if let Some(sequential_layout_state) = sequential_layout_state {
-            return self.layout_in_flow_block_level_sequentially(
-                layout_context,
-                positioning_context,
-                containing_block,
-                sequential_layout_state,
-                ignore_block_margins_for_stretch,
-                has_inline_parent,
-                self,
+            return (
+                self.layout_in_flow_block_level_sequentially(
+                    layout_context,
+                    positioning_context,
+                    containing_block,
+                    sequential_layout_state,
+                    ignore_block_margins_for_stretch,
+                    has_inline_parent,
+                    self,
+                ),
+                None,
             );
         }
 
@@ -1392,6 +1443,10 @@ impl IndependentFormattingContext {
             has_inline_parent,
         );
 
+        let ratio_dependent_block_size = compute_ratio_dependent_block_size(
+            preferred_aspect_ratio,
+            containing_block_for_children.inline_size(),
+        );
         let lazy_block_size = LazySize::new(
             &block_sizes,
             LogicalAxis::Block,
@@ -1399,10 +1454,7 @@ impl IndependentFormattingContext {
             Au::zero,
             block_stretch_size,
             layout_style.is_table(),
-            compute_ratio_dependent_block_size(
-                preferred_aspect_ratio,
-                containing_block_for_children.inline_size(),
-            ),
+            ratio_dependent_block_size,
         );
 
         let layout = self.layout(
@@ -1418,6 +1470,7 @@ impl IndependentFormattingContext {
             .content_inline_size_for_table
             .unwrap_or(containing_block_for_children.inline_size());
         let block_size = lazy_block_size.resolve(|| layout.content_block_size);
+        drop(lazy_block_size);
 
         let ResolvedMargins {
             margin,
@@ -1446,6 +1499,10 @@ impl IndependentFormattingContext {
                 FragmentFlags::SIZE_DEPENDS_ON_BLOCK_CONSTRAINTS_AND_CAN_BE_CHILD_OF_FLEX_ITEM,
             );
         }
+        let flags = base_fragment_info.flags;
+        let layout_baselines = layout.baselines;
+        let layout_content_block_size = layout.content_block_size;
+        let layout_depends_on_block_constraints = layout.depends_on_block_constraints;
         let fragment = BoxFragment::new(
             base_fragment_info,
             self.base.style.clone(),
@@ -1454,9 +1511,50 @@ impl IndependentFormattingContext {
             PhysicalBoxSides::from_pbm(&pbm, margin, containing_block_writing_mode),
             layout.specific_layout_info,
         )
-        .with_baselines(layout.baselines)
+        .with_baselines(layout_baselines)
         .with_block_level_layout_info(block_margins_collapsed_with_children, None);
-        WithLogicalRect::new(fragment, content_rect)
+
+        // Sanderling: skip grid containers here (avoids deep-cloning `containing_block.style`),
+        // trivial single-node leaves (`subtree_size() < 2`), and boxes backed off after
+        // repeated speculative failures (`layout_root_failures() >= 2`).
+        let root_inputs = (!has_inline_parent &&
+            !self.is_grid() &&
+            self.base.subtree_size() >= 2 &&
+            self.base.layout_root_failures() < 2 &&
+            self.can_be_in_flow_layout_root())
+        .then(|| {
+            let style = &self.base.style;
+            InFlowLayoutRootInputs {
+                containing_block_for_children_size: containing_block_for_children.size,
+                containing_block_size: containing_block.size.clone(),
+                containing_block_style: None,
+                preferred_aspect_ratio,
+                block_size_policy: InFlowBlockSizePolicy::Deferred {
+                    sizes: block_sizes,
+                    automatic_size: automatic_block_size,
+                    stretch_size: block_stretch_size,
+                    ratio_dependent_block_size,
+                    old_content_block_size: layout_content_block_size,
+                    must_match_raw_content_block_size: false,
+                },
+                establishes_cb_for_abs: style
+                    .establishes_containing_block_for_absolute_descendants(flags),
+                establishes_cb_for_all: style
+                    .establishes_containing_block_for_all_descendants(flags),
+                establishes_scroll_container: style.establishes_scroll_container(flags),
+                writing_mode: style.writing_mode,
+                store_baselines_on_fragment: true,
+                old_content_size: LogicalVec2 {
+                    inline: inline_size,
+                    block: block_size,
+                },
+                old_baselines: layout_baselines,
+                old_depends_on_block_constraints: layout_depends_on_block_constraints,
+                old_cached_inline_content_size: None,
+            }
+        });
+
+        (WithLogicalRect::new(fragment, content_rect), root_inputs)
     }
 
     /// Lay out a normal in flow non-replaced block that establishes an independent
@@ -2418,7 +2516,7 @@ impl<'container> PlacementState<'container> {
                     block_margins_collapsed_with_children: fragment_block_margins,
                 } = *box_fragment
                     .block_level_layout_info
-                    .clone()
+                    .as_deref()
                     .expect("A block-level fragment should have a BlockLevelLayoutInfo.");
                 let mut fragment_block_size = LogicalVec2::from_physical_size(
                     &box_fragment.border_rect().size,

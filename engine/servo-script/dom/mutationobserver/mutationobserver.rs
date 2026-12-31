@@ -114,7 +114,7 @@ impl MutationObserver {
         F: FnOnce() -> Mutation<'a>,
     {
         // Sanderling: for undo, see `edit_history.rs`.
-        let document = target.owner_doc();
+        let document = target.owner_doc_unrooted(cx.no_gc());
         if document.edit_history().borrow().is_recording() {
             document.edit_history().borrow_mut().note(target, &attr_type);
         }

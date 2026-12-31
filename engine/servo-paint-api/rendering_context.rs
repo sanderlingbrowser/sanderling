@@ -9,6 +9,7 @@ use std::cell::{Cell, RefCell, RefMut};
 use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use dpi::PhysicalSize;
 use embedder_traits::RefreshDriver;
@@ -79,6 +80,16 @@ pub trait RenderingContext {
     }
 }
 
+/// Sanderling: monotonically increasing non-zero IDs for `SurfmanRenderingContext`.
+static NEXT_SURFMAN_CONTEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// Sanderling: ID of the `SurfmanRenderingContext` currently bound on this thread
+    /// (`0` if none or unknown), used to elide redundant `wglMakeCurrent` /
+    /// `eglMakeCurrent` / `CGLSetCurrentContext` calls.
+    static CURRENT_SURFMAN_CONTEXT_ID: Cell<u64> = const { Cell::new(0) };
+}
+
 /// A rendering context that uses the Surfman library to create and manage
 /// the OpenGL context and surface. This struct provides the default implementation
 /// of the `RenderingContext` trait, handling the creation, management, and destruction
@@ -88,6 +99,8 @@ pub trait RenderingContext {
 /// to interact with the Surfman library, including creating surfaces, binding surfaces,
 /// resizing surfaces, presenting rendered frames, and managing the OpenGL context state.
 struct SurfmanRenderingContext {
+    /// Sanderling: unique non-zero identifier for thread-local current-context tracking.
+    id: u64,
     gleam_gl: Rc<dyn Gl>,
     glow_gl: Arc<glow::Context>,
     device: RefCell<Device>,
@@ -97,6 +110,7 @@ struct SurfmanRenderingContext {
 
 impl Drop for SurfmanRenderingContext {
     fn drop(&mut self) {
+        Self::clear_current_if_matching(self.id);
         let device = &mut self.device.borrow_mut();
         let context = &mut self.context.borrow_mut();
         let _ = device.destroy_context(context);
@@ -104,6 +118,20 @@ impl Drop for SurfmanRenderingContext {
 }
 
 impl SurfmanRenderingContext {
+    #[inline]
+    fn clear_current() {
+        CURRENT_SURFMAN_CONTEXT_ID.with(|current| current.set(0));
+    }
+
+    #[inline]
+    fn clear_current_if_matching(id: u64) {
+        CURRENT_SURFMAN_CONTEXT_ID.with(|current| {
+            if current.get() == id {
+                current.set(0);
+            }
+        });
+    }
+
     fn new(
         connection: &Connection,
         adapter: &Adapter,
@@ -128,12 +156,16 @@ impl SurfmanRenderingContext {
                 print_diagnostics_information_on_context_creation_failure(&device, gl_api, version)
             })?;
 
+        let id = NEXT_SURFMAN_CONTEXT_ID.fetch_add(1, Ordering::Relaxed);
+
         // `glow::Context::from_loader_function` immediately queries `GL_VERSION`, so the
         // context must be current.
         if let Err(error) = device.make_context_current(&context) {
+            Self::clear_current();
             let _ = device.destroy_context(&mut context);
             return Err(error);
         }
+        CURRENT_SURFMAN_CONTEXT_ID.with(|current| current.set(id));
 
         #[expect(unsafe_code)]
         let gleam_gl = {
@@ -155,6 +187,7 @@ impl SurfmanRenderingContext {
         };
 
         Ok(SurfmanRenderingContext {
+            id,
             gleam_gl,
             glow_gl: Arc::new(glow_gl),
             device: RefCell::new(device),
@@ -164,12 +197,17 @@ impl SurfmanRenderingContext {
     }
 
     fn create_surface(&self, surface_type: SurfaceType<NativeWidget>) -> Result<Surface, Error> {
+        // Sanderling: surface creation may temporarily switch the current GL context inside surfman.
+        Self::clear_current();
         let device = &mut self.device.borrow_mut();
         let context = &self.context.borrow();
         device.create_surface(context, SurfaceAccess::GPUOnly, surface_type)
     }
 
     fn bind_surface(&self, surface: Surface) -> Result<(), Error> {
+        // Sanderling: binding a surface can change the underlying DC / EGLSurface, so force
+        // the next `make_current()` to bind the updated surface.
+        Self::clear_current_if_matching(self.id);
         let device = &self.device.borrow();
         let context = &mut self.context.borrow_mut();
         device
@@ -193,6 +231,7 @@ impl SurfmanRenderingContext {
             return Err(Error::Failed);
         }
 
+        Self::clear_current_if_matching(self.id);
         let size = Size2D::new(size.width as i32, size.height as i32);
         self.device
             .borrow()
@@ -230,9 +269,24 @@ impl SurfmanRenderingContext {
     }
 
     fn make_current(&self) -> Result<(), Error> {
+        // Sanderling: elide redundant `wglMakeCurrent` / `eglMakeCurrent` /
+        // `CGLSetCurrentContext` kernel calls when this context is already current on
+        // this thread.
+        if CURRENT_SURFMAN_CONTEXT_ID.with(|current| current.get()) == self.id {
+            return Ok(());
+        }
         let device = &self.device.borrow();
-        let context = &mut self.context.borrow();
-        device.make_context_current(context)
+        let context = &self.context.borrow();
+        match device.make_context_current(context) {
+            Ok(()) => {
+                CURRENT_SURFMAN_CONTEXT_ID.with(|current| current.set(self.id));
+                Ok(())
+            },
+            Err(error) => {
+                Self::clear_current();
+                Err(error)
+            },
+        }
     }
 
     fn get_proc_address(&self, name: &str) -> *const c_void {
@@ -302,6 +356,7 @@ impl SoftwareRenderingContext {
 
 impl Drop for SoftwareRenderingContext {
     fn drop(&mut self) {
+        SurfmanRenderingContext::clear_current_if_matching(self.surfman_rendering_info.id);
         let device = &mut self.surfman_rendering_info.device.borrow_mut();
         let context = &mut self.surfman_rendering_info.context.borrow_mut();
         let _ = self.swap_chain.destroy(device, context);
@@ -333,6 +388,7 @@ impl RenderingContext for SoftwareRenderingContext {
 
         self.size.set(size);
 
+        SurfmanRenderingContext::clear_current_if_matching(self.surfman_rendering_info.id);
         let device = &mut self.surfman_rendering_info.device.borrow_mut();
         let context = &mut self.surfman_rendering_info.context.borrow_mut();
         let size = Size2D::new(size.width as i32, size.height as i32);
@@ -343,9 +399,13 @@ impl RenderingContext for SoftwareRenderingContext {
     fn present(&self) {
         let device = &mut self.surfman_rendering_info.device.borrow_mut();
         let context = &mut self.surfman_rendering_info.context.borrow_mut();
-        let _ = self
+        if self
             .swap_chain
-            .swap_buffers(device, context, PreserveBuffer::No);
+            .swap_buffers(device, context, PreserveBuffer::No)
+            .is_err()
+        {
+            SurfmanRenderingContext::clear_current_if_matching(self.surfman_rendering_info.id);
+        }
     }
 
     fn make_current(&self) -> Result<(), Error> {
@@ -452,6 +512,7 @@ impl WindowRenderingContext {
     ///
     /// TODO: This should be removed once `WebView`s can replace their `RenderingContext`s.
     pub fn take_window(&self) -> Result<(), Error> {
+        SurfmanRenderingContext::clear_current();
         let device = self.surfman_context.device.borrow_mut();
         let mut context = self.surfman_context.context.borrow_mut();
         let mut surface = device.unbind_surface_from_context(&mut context)?.unwrap();
@@ -468,6 +529,7 @@ impl WindowRenderingContext {
         window_handle: WindowHandle,
         size: PhysicalSize<u32>,
     ) -> Result<(), Error> {
+        SurfmanRenderingContext::clear_current();
         let device = self.surfman_context.device.borrow_mut();
         let mut context = self.surfman_context.context.borrow_mut();
 
@@ -490,10 +552,14 @@ impl WindowRenderingContext {
                 err
             })?;
         device.make_context_current(&context)?;
+        CURRENT_SURFMAN_CONTEXT_ID.with(|current| current.set(self.surfman_context.id));
         Ok(())
     }
 
     pub fn surfman_details(&self) -> (RefMut<'_, Device>, RefMut<'_, Context>) {
+        // Sanderling: caller has direct access to surfman Device/Context and may switch
+        // or unbind the thread's current GL context.
+        SurfmanRenderingContext::clear_current();
         (
             self.surfman_context.device.borrow_mut(),
             self.surfman_context.context.borrow_mut(),

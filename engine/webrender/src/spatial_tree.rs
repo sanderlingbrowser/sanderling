@@ -134,6 +134,7 @@ pub trait SpatialNodeContainer {
     /// Get the common information for a given spatial node
     fn get_node_info(&self, index: SpatialNodeIndex) -> SpatialNodeInfo;
 
+    #[inline]
     fn get_snapping_info(
         &self,
         parent_index: Option<SpatialNodeIndex>
@@ -170,6 +171,7 @@ pub struct SceneSpatialTree {
 }
 
 impl SpatialNodeContainer for SceneSpatialTree {
+    #[inline]
     fn get_node_info(&self, index: SpatialNodeIndex) -> SpatialNodeInfo {
         let node = &self.spatial_nodes[index.0 as usize];
 
@@ -357,6 +359,7 @@ impl SceneSpatialTree {
     }
 
     /// The root reference frame, which is the true root of the SpatialTree.
+    #[inline]
     pub fn root_reference_frame_index(&self) -> SpatialNodeIndex {
         self.root_reference_frame_index
     }
@@ -656,6 +659,7 @@ enum TransformScroll {
 }
 
 impl SpatialNodeContainer for SpatialTree {
+    #[inline]
     fn get_node_info(&self, index: SpatialNodeIndex) -> SpatialNodeInfo {
         let node = self.get_spatial_node(index);
 
@@ -972,6 +976,7 @@ impl SpatialTree {
     }
 
     /// The root reference frame, which is the true root of the SpatialTree.
+    #[inline]
     pub fn root_reference_frame_index(&self) -> SpatialNodeIndex {
         self.root_reference_frame_index
     }
@@ -1270,7 +1275,9 @@ fn calculate_snapping_transform(
                 }
             }
         }
-        _ => ScaleOffset::identity(),
+        // Sanderling: scroll/sticky frames have an identity local snapping transform, so
+        // return `parent_scale_offset` directly instead of multiplying by identity.
+        _ => return Some(parent_scale_offset),
     };
 
     Some(scale_offset.then(&parent_scale_offset))

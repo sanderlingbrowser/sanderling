@@ -9,44 +9,177 @@ use layout_api::{
     DangerousStyleElement, DangerousStyleNode, LayoutDamage, LayoutElement, LayoutNode,
 };
 use script::layout_dom::ServoLayoutNode;
-use style::context::{SharedStyleContext, StyleContext};
+use style::context::{QuirksMode, SequentialStyleScratch, SharedStyleContext, StyleContext};
 use style::data::ElementData;
 use style::dom::{NodeInfo, TElement, TNode};
+use style::invalidation::element::restyle_hints::RestyleHint;
 use style::properties::ComputedValues;
 use style::selector_parser::RestyleDamage;
-use style::traversal::{DomTraversal, recalc_style_at};
+use style::traversal::{
+    DomTraversal, SingleElementRestyleResult, recalc_style_at,
+    restyle_single_style_attribute_element,
+};
+use style::traversal_flags::TraversalFlags;
 
 use crate::BoxTree;
 use crate::container_queries::{children_await_layout, has_to_await_layout, note_containers};
 use crate::context::LayoutContext;
 use crate::dom::{DOMLayoutData, NodeExt};
+use crate::layout_box_base::LayoutBoxBase;
 use crate::layout_root::LayoutRoot;
 
 pub struct RecalcStyle<'a> {
     context: &'a LayoutContext<'a>,
+    /// Sanderling: when true, layout is deferred for this pass, so skip cloning old styles
+    /// and fade tracking.
+    is_style_only: bool,
+}
+
+/// Sanderling: Outcome of [`RecalcStyle::try_restyle_single_style_attribute`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SingleStyleAttrResult {
+    /// Element was not eligible for the single-element inline-style fast path.
+    NotEligible,
+    /// Element was restyled completely and no children require traversal.
+    Done,
+    /// Element was restyled and affected direct children were marked for traversal.
+    NeedsChildTraversal,
 }
 
 impl<'a> RecalcStyle<'a> {
-    pub(crate) fn new(context: &'a LayoutContext<'a>) -> Self {
-        RecalcStyle { context }
+    pub(crate) fn new(context: &'a LayoutContext<'a>, is_style_only: bool) -> Self {
+        RecalcStyle {
+            context,
+            is_style_only,
+        }
     }
 
-    pub(crate) fn context(&self) -> &LayoutContext<'a> {
+    /// Sanderling: Attempts to restyle a single already-styled non-SVG, non-root element
+    /// whose only pending hint is `RestyleHint::RESTYLE_STYLE_ATTRIBUTE`, bypassing
+    /// `pre_traverse`, `driver::traverse_dom`, `VecDeque`, and O(depth) ancestor walks.
+    pub(crate) fn try_restyle_single_style_attribute<'dom, E>(
+        &self,
+        element: E,
+        scratch: &mut SequentialStyleScratch,
+    ) -> SingleStyleAttrResult
+    where
+        E: DangerousStyleElement<'dom> + TElement,
+        E::ConcreteNode: 'dom + DangerousStyleNode<'dom>,
+    {
+        let shared = &self.context.style_context;
+        if shared.traversal_flags.for_animation_only() ||
+            shared
+                .traversal_flags
+                .contains(TraversalFlags::ForCSSRuleChanges)
+        {
+            return SingleStyleAttrResult::NotEligible;
+        }
+        if element.is_root() ||
+            element.is_svg_element() ||
+            element.has_dirty_descendants() ||
+            element.has_snapshot() ||
+            !element.matches_user_and_content_rules() ||
+            (shared.stylist.quirks_mode() == QuirksMode::Quirks &&
+                element.is_html_document_body_element())
+        {
+            return SingleStyleAttrResult::NotEligible;
+        }
+
+        let layout_element = element.layout_element();
+        if layout_element.style_data().is_none() {
+            return SingleStyleAttrResult::NotEligible;
+        }
+        layout_element.ensure_presentational_hints();
+
+        let Some(mut element_data) = element.mutate_data() else {
+            return SingleStyleAttrResult::NotEligible;
+        };
+        if !element_data.has_styles() ||
+            element_data.hint.bits() != RestyleHint::RESTYLE_STYLE_ATTRIBUTE.bits() ||
+            !element_data.styles.pseudos.is_empty() ||
+            element_data.styles.is_display_none()
+        {
+            return SingleStyleAttrResult::NotEligible;
+        }
+        let primary = element_data.styles.primary();
+        if !primary.used_container_type().is_empty() || !primary.get_container_name().is_none() {
+            return SingleStyleAttrResult::NotEligible;
+        }
+
+        let old_styles = (!self.is_style_only && element_data.damage.is_empty())
+            .then(|| element_data.styles.clone());
+
+        let outcome =
+            restyle_single_style_attribute_element(self, element, &mut element_data, scratch);
+
         self.context
+            .numbering
+            .note_element(&element_data.styles, element_data.damage);
+
+        if element_data
+            .styles
+            .get_primary()
+            .is_some_and(|style| !style.used_container_type().is_empty())
+        {
+            self.context.has_containers.store(true, Ordering::Relaxed);
+        }
+
+        note_containers(
+            element,
+            element_data.styles.get_primary().map(|style| &**style),
+        );
+
+        if !self.is_style_only {
+            let is_moving = element_data.damage == RestyleDamage::RECALCULATE_OVERFLOW;
+            if let Some(old_styles) = &old_styles &&
+                (is_moving || element_data.damage == RestyleDamage::REPAINT)
+            {
+                self.context.fades.add_if_fading(
+                    element.as_node().opaque(),
+                    old_styles,
+                    &element_data.styles,
+                    is_moving,
+                );
+            }
+        }
+
+        match outcome {
+            SingleElementRestyleResult::Done => SingleStyleAttrResult::Done,
+            SingleElementRestyleResult::NeedsChildTraversal => {
+                SingleStyleAttrResult::NeedsChildTraversal
+            },
+        }
     }
 }
 
 /// Whether an element of an inline SVG may have to be drawn in another way after a style change.
-fn svg_looks_different(old: &ComputedValues, new: &ComputedValues) -> bool {
+/// Sanderling: for the outer `<svg>` element (`is_root_svg`), layout/WebRender handles its box,
+/// effects, transforms, visibility, display, and sizing; only inherited properties affecting
+/// serialized SVG children require re-serialization. For inner SVG elements, check only `width`
+/// and `height` from `get_position()` instead of all layout-only position properties.
+fn svg_looks_different(old: &ComputedValues, new: &ComputedValues, is_root_svg: bool) -> bool {
     if std::ptr::eq(old, new) {
         return false;
     }
-    let (old_box, new_box) = (old.get_box(), new.get_box());
+    let (old_text, new_text) = (old.get_inherited_text(), new.get_inherited_text());
     let (old_font, new_font) = (old.get_font(), new.get_font());
-    old.get_inherited_svg() != new.get_inherited_svg() ||
-        old.get_svg() != new.get_svg() ||
+    if old.get_inherited_svg() != new.get_inherited_svg() ||
+        old_text.color != new_text.color ||
+        old_text.letter_spacing != new_text.letter_spacing ||
+        old_font.font_size != new_font.font_size ||
+        old_font.font_family != new_font.font_family ||
+        old_font.font_weight != new_font.font_weight ||
+        old_font.font_style != new_font.font_style
+    {
+        return true;
+    }
+    if is_root_svg {
+        return false;
+    }
+    let (old_box, new_box) = (old.get_box(), new.get_box());
+    let (old_pos, new_pos) = (old.get_position(), new.get_position());
+    old.get_svg() != new.get_svg() ||
         old.get_effects() != new.get_effects() ||
-        old.get_inherited_text().color != new.get_inherited_text().color ||
         old.get_inherited_box().visibility != new.get_inherited_box().visibility ||
         old_box.display != new_box.display ||
         old_box.transform != new_box.transform ||
@@ -55,11 +188,8 @@ fn svg_looks_different(old: &ComputedValues, new: &ComputedValues) -> bool {
         old_box.scale != new_box.scale ||
         old_box.transform_origin != new_box.transform_origin ||
         old_box.transform_box != new_box.transform_box ||
-        old_font.font_size != new_font.font_size ||
-        old_font.font_family != new_font.font_family ||
-        old_font.font_weight != new_font.font_weight ||
-        old_font.font_style != new_font.font_style ||
-        old.get_position() != new.get_position()
+        old_pos.width != new_pos.width ||
+        old_pos.height != new_pos.height
 }
 
 /// Whether HTML can be in this element of a drawing, see `foreign_objects`.
@@ -98,12 +228,62 @@ where
 
         let layout_element = dangerous_style_element.layout_element();
         let had_style_data = layout_element.style_data().is_some();
-        layout_element.initialize_style_and_layout_data::<DOMLayoutData>();
+        // Sanderling: style_data and layout_data are always initialized and cleared together,
+        // so skip the redundant initialization check on already-styled elements.
+        if !had_style_data {
+            layout_element.initialize_style_and_layout_data::<DOMLayoutData>();
+        }
         layout_element.ensure_presentational_hints();
 
         let mut element_data = dangerous_style_element.mutate_data().unwrap();
         if !had_style_data {
             element_data.damage = RestyleDamage::reconstruct();
+        }
+
+        // Sanderling: avoid cloning styles and running fade/container/SVG diff checks on
+        // passthrough elements whose own style is not recomputed.
+        let will_restyle = !had_style_data || element_data.restyle_kind(context.shared).is_some();
+        if !will_restyle {
+            recalc_style_at(
+                self,
+                context,
+                dangerous_style_element,
+                &mut element_data,
+                note_child,
+            );
+            if !element_data.damage.is_empty() {
+                self.context
+                    .numbering
+                    .note_element(&element_data.styles, element_data.damage);
+                let is_in_svg = dangerous_style_element.is_svg_element() &&
+                    dangerous_style_element
+                        .traversal_parent()
+                        .is_some_and(|parent| parent.is_svg_element());
+                if is_in_svg {
+                    element_data.damage = RestyleDamage::empty();
+                    drop(element_data);
+                    let mut root = None;
+                    let mut ancestor = Some(dangerous_style_element);
+                    while let Some(element) = ancestor.filter(|element| element.is_svg_element()) {
+                        if **element.local_name() == *"svg" {
+                            root = Some(element);
+                        }
+                        ancestor = element.traversal_parent();
+                    }
+                    if let Some(root) = root {
+                        self.context
+                            .image_resolver
+                            .queue_svg_for_serialization(root.as_node().opaque());
+                        if may_move_foreign_objects(dangerous_style_element) &&
+                            has_foreign_objects(root)
+                        {
+                            dangerous_style_element.mutate_data().unwrap().damage =
+                                RestyleDamage::reconstruct();
+                        }
+                    }
+                }
+            }
+            return;
         }
 
         // Sanderling: an inline SVG is drawn from a copy that has its elements' styles in it.
@@ -117,8 +297,12 @@ where
             .then(|| element_data.styles.get_primary().cloned())
             .flatten();
 
-        // Sanderling: see `fades`.
-        let old_styles = (had_style_data && element_data.damage.is_empty() && !is_in_svg)
+        // Sanderling: see `fades`. Skip cloning old styles on style-only flushes since layout
+        // is deferred and fades are not passed on.
+        let old_styles = (!self.is_style_only &&
+            had_style_data &&
+            element_data.damage.is_empty() &&
+            !is_in_svg)
             .then(|| element_data.styles.clone());
 
         recalc_style_at(
@@ -146,16 +330,18 @@ where
             element_data.styles.get_primary().map(|style| &**style),
         );
 
-        let is_moving = element_data.damage == RestyleDamage::RECALCULATE_OVERFLOW;
-        if let Some(old_styles) = &old_styles &&
-            (is_moving || element_data.damage == RestyleDamage::REPAINT)
-        {
-            self.context.fades.add_if_fading(
-                node.opaque(),
-                old_styles,
-                &element_data.styles,
-                is_moving,
-            );
+        if !self.is_style_only {
+            let is_moving = element_data.damage == RestyleDamage::RECALCULATE_OVERFLOW;
+            if let Some(old_styles) = &old_styles &&
+                (is_moving || element_data.damage == RestyleDamage::REPAINT)
+            {
+                self.context.fades.add_if_fading(
+                    node.opaque(),
+                    old_styles,
+                    &element_data.styles,
+                    is_moving,
+                );
+            }
         }
 
         // Sanderling: whether elements in a drawing have only now come into sight, or are gone.
@@ -171,7 +357,7 @@ where
                 element_data
                     .styles
                     .get_primary()
-                    .is_some_and(|new_style| svg_looks_different(&old_style, new_style))
+                    .is_some_and(|new_style| svg_looks_different(&old_style, new_style, !is_in_svg))
             });
         // These have no boxes. All that a change needs is a new image of the outer element.
         if is_in_svg {
@@ -229,14 +415,18 @@ pub(crate) fn compute_damage_and_rebuild_box_tree<'dom>(
     root_node: ServoLayoutNode<'dom>,
     damage_from_environment: LayoutDamage,
     layout_roots: &mut Vec<LayoutRoot<'dom>>,
+    external_sct_events: &mut usize,
 ) -> LayoutDamage {
     // First process damage below the dirty root, returning the damage that
     // should be propagated upward into the clean part of the tree.
+    let mut preserved_ics_above_layout_root = Vec::new();
     let layout_damage = compute_damage_and_rebuild_box_tree_below_dirty_root(
         layout_context,
         dirty_root,
         damage_from_environment,
         layout_roots,
+        &mut preserved_ics_above_layout_root,
+        external_sct_events,
     );
 
     // If there was no box tree at all at this point, a full box tree / fragment
@@ -254,6 +444,7 @@ pub(crate) fn compute_damage_and_rebuild_box_tree<'dom>(
         dirty_root,
         layout_damage,
         layout_roots,
+        external_sct_events,
     );
 
     // We could not find a place in the middle of the tree to run box tree reconstruction,
@@ -272,6 +463,7 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_above_dirty_root<'dom>(
     dirty_root: ServoLayoutNode<'dom>,
     layout_damage: LayoutDamage,
     layout_roots: &mut Vec<LayoutRoot<'dom>>,
+    external_sct_events: &mut usize,
 ) -> LayoutDamage {
     // Cases where propagating damage up the tree is necessary:
     //
@@ -285,8 +477,12 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_above_dirty_root<'dom>(
     // In every other case, just return early.
     let needs_fragment_tree_rebuild = layout_damage.contains(LayoutDamage::Relayout);
     let needs_overflow_recalculation = layout_damage.contains(LayoutDamage::RecalculateOverflow);
-    if !needs_fragment_tree_rebuild && !needs_overflow_recalculation {
-        assert!(!layout_damage.contains(LayoutDamage::DescendantCollectedAsLayoutRoot));
+    let has_collected_layout_root =
+        layout_damage.contains(LayoutDamage::DescendantCollectedAsLayoutRoot);
+    if !needs_fragment_tree_rebuild &&
+        !needs_overflow_recalculation &&
+        !has_collected_layout_root
+    {
         return layout_damage;
     }
 
@@ -302,9 +498,11 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_above_dirty_root<'dom>(
             // any existing layout roots, but they may isolate upward flowing fragment
             // tree damage.
             incoming_layout_root_count: layout_roots.len(),
+            incoming_preserved_ics_count: 0,
         };
 
-        damage_for_parent = damage_set.apply_damage(layout_context, layout_roots);
+        damage_for_parent =
+            damage_set.apply_damage(layout_context, layout_roots, None, external_sct_events);
         maybe_parent_node = unsafe { parent_node.dangerous_flat_tree_parent() };
     }
 
@@ -316,6 +514,8 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
     node: ServoLayoutNode<'dom>,
     damage_from_parent: LayoutDamage,
     layout_roots: &mut Vec<LayoutRoot<'dom>>,
+    preserved_ics_above_layout_root: &mut Vec<ServoLayoutNode<'dom>>,
+    external_sct_events: &mut usize,
 ) -> LayoutDamage {
     // Don't do any kind of damage propagation or box tree construction for non-Element
     // nodes, such as text and comments.
@@ -331,17 +531,28 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
         )
     };
 
+    // Sanderling: unconditionally consume `has_dirty_layout_descendants` before `||` so the
+    // deferred layout bit is always cleared even when `has_dirty_descendants()` is also true.
+    let had_dirty_layout_descendants = element
+        .style_data()
+        .is_some_and(|data| data.take_dirty_layout_descendants());
     let has_dirty_descendants;
     #[expect(unsafe_code)]
     unsafe {
         let dangerous_style_element = element.dangerous_style_element();
-        has_dirty_descendants = dangerous_style_element.has_dirty_descendants();
+        has_dirty_descendants =
+            dangerous_style_element.has_dirty_descendants() || had_dirty_layout_descendants;
         dangerous_style_element.unset_dirty_descendants();
     };
 
     if is_display_none {
         if !element_damage.is_empty() {
             layout_context.fades.note_damage(node.opaque());
+        }
+        if element_damage.contains(LayoutDamage::RebuildStackingContextTree) &&
+            !element_damage.contains(LayoutDamage::Relayout)
+        {
+            *external_sct_events += 1;
         }
         node.unset_all_boxes();
         return element_damage | damage_from_parent;
@@ -361,6 +572,7 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
         on_element: element_damage,
         from_children: LayoutDamage::empty(),
         incoming_layout_root_count: layout_roots.len(),
+        incoming_preserved_ics_count: preserved_ics_above_layout_root.len(),
     };
 
     // Depending on the incoming damage, it can be isolated, meaning that some damage
@@ -373,11 +585,18 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
         has_dirty_descendants,
         damage_for_children,
         layout_roots,
+        preserved_ics_above_layout_root,
+        external_sct_events,
     );
 
     // Apply the calculated damage to this element (perhaps triggering box tree layout),
     // and propagate resulting damage to ancestors.
-    damage_set.apply_damage(layout_context, layout_roots)
+    damage_set.apply_damage(
+        layout_context,
+        layout_roots,
+        Some(preserved_ics_above_layout_root),
+        external_sct_events,
+    )
 }
 
 enum BoxDamageAction<'a> {
@@ -402,6 +621,7 @@ pub(crate) struct ElementDamageSet<'a> {
     pub on_element: LayoutDamage,
     pub from_children: LayoutDamage,
     pub incoming_layout_root_count: usize,
+    pub incoming_preserved_ics_count: usize,
 }
 
 impl<'a> ElementDamageSet<'a> {
@@ -442,6 +662,8 @@ impl<'a> ElementDamageSet<'a> {
         has_dirty_descendants: bool,
         damage_for_children: LayoutDamage,
         layout_roots: &mut Vec<LayoutRoot<'a>>,
+        preserved_ics_above_layout_root: &mut Vec<ServoLayoutNode<'a>>,
+        external_sct_events: &mut usize,
     ) {
         // Propagate damage into children, but only if:
         //  1. There is a descendant that was dirty / possibly restyled.
@@ -462,6 +684,8 @@ impl<'a> ElementDamageSet<'a> {
                         child,
                         damage_for_children,
                         layout_roots,
+                        preserved_ics_above_layout_root,
+                        external_sct_events,
                     );
                 }
             }
@@ -471,9 +695,11 @@ impl<'a> ElementDamageSet<'a> {
     /// Given the damage from this element, the parent, and children, determine what action to
     /// take for this element's boxes and return the damage that should be propagated to parents.
     fn apply_damage(
-        self,
+        mut self,
         layout_context: &LayoutContext<'_>,
         layout_roots: &mut Vec<LayoutRoot<'a>>,
+        preserved_ics_above_layout_root: Option<&mut Vec<ServoLayoutNode<'a>>>,
+        external_sct_events: &mut usize,
     ) -> LayoutDamage {
         let only_layout_mode_damage =
             (self.from_parent | self.on_element | self.from_children).only_layout_modes();
@@ -484,8 +710,9 @@ impl<'a> ElementDamageSet<'a> {
         };
 
         // This removes any dirty layout roots from descendants.
+        let incoming_layout_root_count = self.incoming_layout_root_count;
         let discard_any_descendant_layout_roots = |layout_roots: &mut Vec<LayoutRoot>| {
-            layout_roots.truncate(self.incoming_layout_root_count);
+            layout_roots.truncate(incoming_layout_root_count);
         };
 
         let action = self.box_damage_action();
@@ -493,14 +720,56 @@ impl<'a> ElementDamageSet<'a> {
         let damage_for_parent = match action {
             BoxDamageAction::TryRebuild => {
                 discard_any_descendant_layout_roots(layout_roots);
+                if let Some(preserved) = preserved_ics_above_layout_root {
+                    preserved.truncate(self.incoming_preserved_ics_count);
+                }
+
+                // Sanderling: if this node is a valid `LayoutRoot` whose own outer style/box did
+                // not change (only its children/contents need rebuilding), rebuild its internal
+                // box tree while preserving its `Fragment::LayoutRoot` handle and collect it as a
+                // `LayoutRoot` instead of propagating `Relayout` to the entire page.
+                let layout_root_for_rebuild = if !self.from_parent.contains(LayoutDamage::Relayout) &&
+                    let Ok(layout_root) = LayoutRoot::try_from(self.node) &&
+                    layout_root.supports_in_place_rebuild() &&
+                    layout_root.can_collect_with_element_damage(self.on_element)
+                {
+                    layout_root.prepare_for_in_place_rebuild()
+                } else {
+                    None
+                };
 
                 if self
                     .node
                     .rebuild_box_tree_from_independent_formatting_context(layout_context)
                 {
-                    // In this case, we have rebuilt the box tree from this point and we do not
-                    // have to propagate rebuild box tree damage up the tree any further.
-                    LayoutDamage::Relayout | LayoutDamage::RecomputeInlineContentSizes
+                    if let Some((layout_root, saved_fragment)) = layout_root_for_rebuild {
+                        if self
+                            .on_element
+                            .contains(LayoutDamage::RebuildStackingContextTree)
+                        {
+                            *external_sct_events += 1;
+                        }
+                        layout_root.restore_after_in_place_rebuild(saved_fragment);
+                        let isolates_overflow =
+                            !self.on_element.contains(LayoutDamage::RecalculateOverflow) &&
+                                layout_root.isolates_scrollable_overflow();
+                        layout_roots.push(layout_root);
+                        // Sanderling: do not propagate `RecomputeInlineContentSizes` up through
+                        // clean ancestors — `InFlowLayoutRootInputs::layout` verifies
+                        // `old_cached_inline_content_size` unchanged (and fallback/discard paths
+                        // forget ancestor caches). Omit `RecalculateOverflow` when this in-flow
+                        // scroll container isolates child overflow from ancestors.
+                        let overflow_damage = if isolates_overflow {
+                            LayoutDamage::RebuildStackingContextTree
+                        } else {
+                            LayoutDamage::RecalculateOverflow
+                        };
+                        overflow_damage | LayoutDamage::DescendantCollectedAsLayoutRoot
+                    } else {
+                        // In this case, we have rebuilt the box tree from this point and we do not
+                        // have to propagate rebuild box tree damage up the tree any further.
+                        LayoutDamage::Relayout | LayoutDamage::RecomputeInlineContentSizes
+                    }
                 } else {
                     // A descendant needs to be rebuilt, but couldn't be rebuilt here,
                     // because this node was an not a rebuild-compatible independent
@@ -517,6 +786,9 @@ impl<'a> ElementDamageSet<'a> {
                 // boxes for the node and ensure that the appropriate rebuild-type damage
                 // propagates up the tree.
                 discard_any_descendant_layout_roots(layout_roots);
+                if let Some(preserved) = preserved_ics_above_layout_root {
+                    preserved.truncate(self.incoming_preserved_ics_count);
+                }
                 invalidate_for_rebuild()
             },
             BoxDamageAction::InvalidateFragmentTreeBelowLayoutRoot => {
@@ -524,6 +796,23 @@ impl<'a> ElementDamageSet<'a> {
                 // to run fragment tree layout in this subtree due to an ancestor, this node, or a
                 // descendant changing style. In that case, we ask the `LayoutBoxBase` to clear
                 // any cached information that cannot be used.
+                // Sanderling: if descendant `LayoutRoot`s are discarded here, forget any
+                // inline-content-size caches preserved above them and propagate
+                // `RecomputeInlineContentSizes`.
+                if layout_roots.len() > self.incoming_layout_root_count {
+                    for root in &layout_roots[self.incoming_layout_root_count..] {
+                        root.forget_box_tree_ancestors_up_to(self.node);
+                    }
+                    if let Some(preserved) = preserved_ics_above_layout_root {
+                        for node in preserved.drain(self.incoming_preserved_ics_count..) {
+                            node.with_layout_box_base_including_pseudos(
+                                LayoutBoxBase::forget_layout,
+                            );
+                        }
+                    }
+                    self.from_children
+                        .insert(LayoutDamage::RecomputeInlineContentSizes);
+                }
                 discard_any_descendant_layout_roots(layout_roots);
 
                 let mut damage_for_parent =
@@ -557,32 +846,90 @@ impl<'a> ElementDamageSet<'a> {
                 // and should never be a collected layout root.
                 debug_assert!(!self.from_parent.contains(LayoutDamage::Relayout));
 
+                // Sanderling: snapshot the previously cached inline content size before
+                // `invalidate_caches` clears it so in-flow layout roots can verify it unchanged.
+                layout_root.snapshot_inline_content_size();
+
+                // Sanderling: if this outer `LayoutRoot` subsumes descendant `LayoutRoot`s,
+                // forget preserved inline-content-size caches on intermediate nodes between
+                // them and this root, and ensure this root clears its own cached inline size.
+                if layout_roots.len() > self.incoming_layout_root_count {
+                    for root in &layout_roots[self.incoming_layout_root_count..] {
+                        root.forget_box_tree_ancestors_up_to(self.node);
+                    }
+                    if let Some(preserved) = preserved_ics_above_layout_root {
+                        for node in preserved.drain(self.incoming_preserved_ics_count..) {
+                            node.with_layout_box_base_including_pseudos(
+                                LayoutBoxBase::forget_layout,
+                            );
+                        }
+                    }
+                    self.from_children
+                        .insert(LayoutDamage::RecomputeInlineContentSizes);
+                }
+
                 // This removes any dirty layout roots from descendants and then adds this
                 // node as a dirty layout root. As this node itself as a dirty layout
                 // root, it subsumes all dirty descendant layout roots.
+                if self
+                    .on_element
+                    .contains(LayoutDamage::RebuildStackingContextTree)
+                {
+                    *external_sct_events += 1;
+                }
                 discard_any_descendant_layout_roots(layout_roots);
+                let isolates_overflow =
+                    !self.on_element.contains(LayoutDamage::RecalculateOverflow) &&
+                        layout_root.isolates_scrollable_overflow();
                 layout_roots.push(layout_root);
 
                 self.node.with_layout_box_base_including_pseudos(|base| {
                     base.invalidate_caches(&self);
+                    base.clear_scrollable_overflow_all_on_fragments();
                     base.mark_fragments_as_descendants_changed();
                 });
-                LayoutDamage::RecalculateOverflow |
-                    LayoutDamage::DescendantCollectedAsLayoutRoot |
-                    LayoutDamage::RecomputeInlineContentSizes
+                let overflow_damage = if isolates_overflow {
+                    LayoutDamage::RebuildStackingContextTree
+                } else {
+                    LayoutDamage::RecalculateOverflow
+                };
+                overflow_damage | LayoutDamage::DescendantCollectedAsLayoutRoot
             },
             BoxDamageAction::InvalidateFragmentTreeAboveLayoutRoot => {
                 // Damage propagation works exactly the same at the point the layout root is collected
                 // and above it. Layout caches are invalidated and damage is adjusted, maybe limited
                 // inline content size recalculation.
-                let mut damage_for_parent = LayoutDamage::RecalculateOverflow |
-                    LayoutDamage::DescendantCollectedAsLayoutRoot;
+                if self
+                    .on_element
+                    .contains(LayoutDamage::RebuildStackingContextTree)
+                {
+                    *external_sct_events += 1;
+                }
+                let needs_overflow = (self.on_element | self.from_children)
+                    .contains(LayoutDamage::RecalculateOverflow);
+                let mut damage_for_parent = if needs_overflow {
+                    LayoutDamage::RecalculateOverflow
+                } else {
+                    LayoutDamage::RebuildStackingContextTree
+                } | LayoutDamage::DescendantCollectedAsLayoutRoot;
 
+                let preserved_ics = self.on_element.is_empty() &&
+                    !self
+                        .from_children
+                        .contains(LayoutDamage::RecomputeInlineContentSizes);
                 let mut inline_size_depends_on_content = false;
                 self.node.with_layout_box_base_including_pseudos(|base| {
                     inline_size_depends_on_content |= base.invalidate_caches(&self);
+                    if needs_overflow {
+                        // Sanderling: clear ancestor scrollable overflow so in-place layout root
+                        // updates recompute parent scrollable overflow on demand.
+                        base.clear_scrollable_overflow_all_on_fragments();
+                    }
                     base.mark_fragments_as_descendants_changed();
                 });
+                if preserved_ics && let Some(preserved) = preserved_ics_above_layout_root {
+                    preserved.push(self.node);
+                }
                 self.adjust_inline_content_size_damage(
                     &mut damage_for_parent,
                     inline_size_depends_on_content,
@@ -594,12 +941,26 @@ impl<'a> ElementDamageSet<'a> {
                 // In this case the node's fragments are preserved, but it or one of its descendants
                 // had scrollable overflow damage, which means that scrollable overflow should be
                 // cleared. This causes it to be recalculated the next time it's queried.
+                if self
+                    .on_element
+                    .contains(LayoutDamage::RebuildStackingContextTree)
+                {
+                    *external_sct_events += 1;
+                }
                 self.node.with_layout_box_base_including_pseudos(|base| {
                     base.clear_scrollable_overflow_all_on_fragments();
                 });
                 only_layout_mode_damage
             },
-            BoxDamageAction::None => only_layout_mode_damage,
+            BoxDamageAction::None => {
+                if self
+                    .on_element
+                    .contains(LayoutDamage::RebuildStackingContextTree)
+                {
+                    *external_sct_events += 1;
+                }
+                only_layout_mode_damage
+            },
         };
 
         // If this element's boxes are preserved and its style has changed, whether or not
@@ -630,7 +991,8 @@ impl<'a> ElementDamageSet<'a> {
 
         if element_and_children_damage.contains(LayoutDamage::Relayout) &&
             !self.from_parent.contains(LayoutDamage::Relayout) &&
-            let Ok(layout_root) = LayoutRoot::try_from(self.node)
+            let Ok(layout_root) = LayoutRoot::try_from(self.node) &&
+            layout_root.can_collect_with_element_damage(self.on_element)
         {
             return BoxDamageAction::CollectLayoutRoot(layout_root);
         }

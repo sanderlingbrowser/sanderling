@@ -400,9 +400,16 @@ impl AnimationManager {
     ///  - Collect pending events for any animations that changed state.
     ///  - Root any nodes with newly animating images
     ///  - Schedule an image update for newly animating images
-    pub(crate) fn do_post_reflow_update(&self, window: &Window, now: f64) {
+    pub(crate) fn do_post_reflow_update(
+        &self,
+        window: &Window,
+        now: f64,
+        layout_was_deferred: bool,
+    ) {
         let mut sets = self.sets.sets.write();
-        {
+        // Sanderling: skip box-existence cancellation when layout was deferred by a style-only
+        // flush, since newly inserted or newly shown elements have not built layout boxes yet.
+        if !layout_was_deferred {
             let rooted_nodes = self.rooted_animation_nodes.borrow();
             for (key, set) in sets.iter_mut() {
                 if rooted_nodes
@@ -435,15 +442,17 @@ impl AnimationManager {
         self.update_running_animations_presence(window, have_running_animations);
 
         // Cancel animations for any images that are no longer rendering.
-        self.rooted_image_nodes
-            .borrow_mut()
-            .retain(|opaque_node, node| {
-                if node.is_being_rendered(None) {
-                    return true;
-                }
-                self.animating_images.write().remove(opaque_node.0);
-                false
-            });
+        if !layout_was_deferred {
+            self.rooted_image_nodes
+                .borrow_mut()
+                .retain(|opaque_node, node| {
+                    if node.is_being_rendered(None) {
+                        return true;
+                    }
+                    self.animating_images.write().remove(opaque_node.0);
+                    false
+                });
+        }
 
         if self.animating_images().write().clear_dirty() {
             self.root_nodes_with_newly_animating_images();

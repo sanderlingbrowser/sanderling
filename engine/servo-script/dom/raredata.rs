@@ -20,6 +20,7 @@ use crate::dom::customelementregistry::{
     CustomElementDefinition, CustomElementReaction, CustomElementRegistry, CustomElementState,
 };
 use crate::dom::domtokenlist::DOMTokenList;
+use crate::dom::html::htmlcollection::HTMLCollection;
 use crate::dom::html::htmlelement::{HTMLElement, PopoverState};
 use crate::dom::html::htmlslotelement::SlottableData;
 use crate::dom::html::internals::elementinternals::ElementInternals;
@@ -50,6 +51,9 @@ pub(crate) struct NodeRareData {
 
     /// The live list of children return by .childNodes.
     pub(crate) child_list: MutNullableDom<NodeList>,
+
+    /// Sanderling: the live list of element children returned by `.children`.
+    pub(crate) children_collection: MutNullableDom<HTMLCollection>,
 
     /// Whether this node represents a certain implemented pseudo-element.
     /// An implemented pseudo-element is a real element within a UA shadow tree

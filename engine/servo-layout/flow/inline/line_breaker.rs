@@ -5,31 +5,102 @@
 use std::ops::Range;
 
 use icu_segmenter::LineSegmenter;
-use icu_segmenter::options::LineBreakOptions;
+use icu_segmenter::options::{LineBreakOptions, LineBreakStrictness, LineBreakWordOption};
 use servo_base::text::Utf8CodeUnits;
+use smallvec::SmallVec;
 
 pub(crate) struct LineBreaker {
-    linebreaks: Vec<Utf8CodeUnits>,
+    linebreaks: SmallVec<[Utf8CodeUnits; 8]>,
     current_linebreak_offset: usize,
     /// Whether or not the line breaker should include a break at this starting index.
     additional_break_at_start: Option<Utf8CodeUnits>,
 }
 
+/// Sanderling: UAX #14 exact line-breaking fast path for pure-ASCII strings under
+/// `word_option == Normal` and `strictness != Anywhere`. Handles `[A-Za-z0-9_]` words,
+/// spaces `' '`, numeric infix `. , :` between ASCII digits (LB25: `NU IS × NU`), and
+/// clause/sentence punctuation `. , : ; ! ?` appearing strictly between a word byte and
+/// a space or end-of-string (LB13 + LB7 + LB18 + LB3). Under these rules break
+/// opportunities occur exclusively after a space run before a word byte, plus at
+/// end-of-string. Returns `None` for any other byte or context to fall back to ICU.
+#[inline]
+fn try_ascii_fast_linebreaks(bytes: &[u8]) -> Option<SmallVec<[Utf8CodeUnits; 8]>> {
+    let mut linebreaks = SmallVec::new();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut prev_was_space = false;
+    let mut prev_was_word = false;
+    let mut prev_was_digit = false;
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_alphanumeric() || b == b'_' {
+            if prev_was_space {
+                linebreaks.push(Utf8CodeUnits(i as u32));
+            }
+            prev_was_space = false;
+            prev_was_word = true;
+            prev_was_digit = b.is_ascii_digit();
+        } else if b == b' ' {
+            prev_was_space = true;
+            prev_was_word = false;
+            prev_was_digit = false;
+        } else if matches!(b, b'.' | b',' | b':' | b';' | b'!' | b'?') &&
+            ((prev_was_word && (i + 1 == len || bytes[i + 1] == b' ')) ||
+                (matches!(b, b'.' | b',' | b':') &&
+                    prev_was_digit &&
+                    i + 1 < len &&
+                    bytes[i + 1].is_ascii_digit()))
+        {
+            prev_was_space = false;
+            prev_was_word = false;
+            prev_was_digit = false;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    linebreaks.push(Utf8CodeUnits(len as u32));
+    Some(linebreaks)
+}
+
 impl LineBreaker {
     pub(crate) fn new(string: &str, options: LineBreakOptions<'_>) -> Self {
-        let line_segmenter = LineSegmenter::new_auto(options);
-        Self {
+        let linebreaks = if string.is_empty() {
+            SmallVec::new()
+        } else if string.is_ascii() {
+            let allow_ascii_fast_path =
+                options.strictness != Some(LineBreakStrictness::Anywhere) &&
+                    matches!(options.word_option, None | Some(LineBreakWordOption::Normal));
+            if allow_ascii_fast_path &&
+                let Some(fast) = try_ascii_fast_linebreaks(string.as_bytes())
+            {
+                fast
+            } else {
+                // Sanderling: pure-ASCII strings never contain Southeast Asian complex scripts,
+                // so use the `const fn` non-complex segmenter and Latin-1 byte iterator to avoid
+                // LSTM model setup and UTF-8 decoding overhead.
+                LineSegmenter::new_for_non_complex_scripts(options)
+                    .segment_latin1(string.as_bytes())
+                    .skip(1)
+                    .map(|offset| Utf8CodeUnits(offset as u32))
+                    .collect()
+            }
+        } else {
+            let line_segmenter = LineSegmenter::new_auto(options);
             // From https://docs.rs/icu_segmenter/1.5.0/icu_segmenter/struct.LineSegmenter.html
             // > For consistency with the grapheme, word, and sentence segmenters, there is always a
             // > breakpoint returned at index 0, but this breakpoint is not a meaningful line break
             // > opportunity.
             //
             // Skip this first line break opportunity, as it isn't interesting to us.
-            linebreaks: line_segmenter
+            line_segmenter
                 .segment_str(string)
                 .skip(1)
                 .map(|offset| Utf8CodeUnits(offset as u32))
-                .collect(),
+                .collect()
+        };
+        Self {
+            linebreaks,
             current_linebreak_offset: 0,
             additional_break_at_start: None,
         }
@@ -94,7 +165,10 @@ mod test {
     #[test]
     fn test_linebreaker_ranges() {
         let linebreaker = LineBreaker::new("abc def", LineBreakOptions::default());
-        assert_eq!(linebreaker.linebreaks, [Utf8CodeUnits(4), Utf8CodeUnits(7)]);
+        assert_eq!(
+            linebreaker.linebreaks.as_slice(),
+            &[Utf8CodeUnits(4), Utf8CodeUnits(7)]
+        );
         assert_eq!(
             linebreaks_in_range_after_current_offset(&linebreaker, 0..5),
             0..1
@@ -107,8 +181,8 @@ mod test {
 
         let linebreaker = LineBreaker::new("abc d def", LineBreakOptions::default());
         assert_eq!(
-            linebreaker.linebreaks,
-            [Utf8CodeUnits(4), Utf8CodeUnits(6), Utf8CodeUnits(9)]
+            linebreaker.linebreaks.as_slice(),
+            &[Utf8CodeUnits(4), Utf8CodeUnits(6), Utf8CodeUnits(9)]
         );
         assert_eq!(
             linebreaks_in_range_after_current_offset(&linebreaker, 0..5),
@@ -147,8 +221,8 @@ mod test {
     fn test_linebreaker_stateful_advance() {
         let mut linebreaker = LineBreaker::new("abc d def", LineBreakOptions::default());
         assert_eq!(
-            linebreaker.linebreaks,
-            [Utf8CodeUnits(4), Utf8CodeUnits(6), Utf8CodeUnits(9)]
+            linebreaker.linebreaks.as_slice(),
+            &[Utf8CodeUnits(4), Utf8CodeUnits(6), Utf8CodeUnits(9)]
         );
         assert!(
             advance_to_linebreaks_in_range(&mut linebreaker, 0..7) ==
@@ -174,5 +248,75 @@ mod test {
             advance_to_linebreaks_in_range(&mut linebreaker, 2..0);
         })
         .expect_err("Reversed range should cause an assertion failure.");
+    }
+
+    #[test]
+    fn test_ascii_fast_path_matches_icu() {
+        let cases = [
+            "",
+            "Item",
+            "Home",
+            "123",
+            "42.5",
+            "1,000,000",
+            "12:30:00",
+            "1.2.3",
+            "Buy milk",
+            "3 items left",
+            "Hello, world!",
+            "Are you sure?",
+            "News, Politics, Sports.",
+            "   abc",
+            "abc   ",
+            "   ",
+            "  abc   def  ",
+            "foo:123",
+            "Hello !",
+            "Hello..",
+            "foo-bar",
+            "foo/bar",
+            "a_b_c 123_456",
+        ];
+        for options in [
+            LineBreakOptions::default(),
+            {
+                let mut o = LineBreakOptions::default();
+                o.strictness = Some(LineBreakStrictness::Normal);
+                o.word_option = Some(LineBreakWordOption::Normal);
+                o
+            },
+            {
+                let mut o = LineBreakOptions::default();
+                o.strictness = Some(LineBreakStrictness::Loose);
+                o.word_option = Some(LineBreakWordOption::Normal);
+                o
+            },
+            {
+                let mut o = LineBreakOptions::default();
+                o.strictness = Some(LineBreakStrictness::Strict);
+                o.word_option = Some(LineBreakWordOption::BreakAll);
+                o
+            },
+            {
+                let mut o = LineBreakOptions::default();
+                o.strictness = Some(LineBreakStrictness::Anywhere);
+                o.word_option = Some(LineBreakWordOption::Normal);
+                o
+            },
+        ] {
+            for s in cases {
+                let expected: Vec<Utf8CodeUnits> = LineSegmenter::new_auto(options)
+                    .segment_str(s)
+                    .skip(1)
+                    .map(|offset| Utf8CodeUnits(offset as u32))
+                    .collect();
+                let actual = LineBreaker::new(s, options);
+                assert_eq!(
+                    actual.linebreaks.as_slice(),
+                    expected.as_slice(),
+                    "mismatch for {s:?} with {options:?}"
+                );
+            }
+        }
     }
 }

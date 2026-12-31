@@ -1403,7 +1403,8 @@ impl HTMLFormElement {
             {
                 // Step: 5.11.2 Let dir be the string "ltr" if the directionality of the element is 'ltr',
                 // and "rtl" otherwise (i.e., when the directionality of the element is 'rtl').
-                let dir = DOMString::from(child_element.directionality());
+                // Sanderling: `directionality()` returns `&'static str`, avoiding heap allocation.
+                let dir = DOMString::from_static(child_element.directionality());
 
                 // Step: 5.11.3 Create an entry with dirname and dir, and append it to entry list.
                 data_set.push(FormDatum {

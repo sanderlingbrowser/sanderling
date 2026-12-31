@@ -145,7 +145,7 @@ impl ForeignObjects {
                     svg_style.writing_mode,
                     LogicalVec2::from_physical_size(&size, svg_style.writing_mode),
                 );
-                let fragment = Fragment::Box(fragment.into());
+                let fragment = Fragment::Box(fragment.into_arc());
                 let context = object.context.borrow();
                 context.base.set_fragment(fragment.clone());
                 FragmentAndLogicalRect::new(fragment, rect)

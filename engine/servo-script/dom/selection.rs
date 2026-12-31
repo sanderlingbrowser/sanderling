@@ -15,6 +15,7 @@ use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::ShadowRootBinding::ShadowRootMethods;
 use script_bindings::dom::UnrootedDom;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
+use smallvec::SmallVec;
 use servo_base::text::{
     AssumeUnder4GB, RangeAny, Utf16CodeUnits, Utf32CodeUnits, Utf32CodeUnitsOrNodeOffset,
 };
@@ -36,6 +37,7 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::comparator::compare_dom_positions;
 use crate::dom::document::Document;
 use crate::dom::eventtarget::EventTarget;
+use crate::dom::html::htmlslotelement::HTMLSlotElement;
 use crate::dom::iterators::{PrePostIteration, UnrootedFollowingFlatTreeNodesTraversal};
 use crate::dom::range::Range;
 use crate::dom::selection_range::{RootedSelectionBoundary, SelectionBoundary, SelectionRange};
@@ -307,38 +309,78 @@ impl Selection {
         self.document.clear_command_overrides();
     }
 
-    fn iter_nodes_with_overlaps_document_selection_flag<'no_gc>(
+    /// Sanderling: collect all flat-tree nodes with `OVERLAPS_DOCUMENT_SELECTION` set.
+    /// Fast-exits with an empty set (zero traversal / allocation) when the root Document
+    /// does not have the flag set, and otherwise traverses flagged subtrees directly without
+    /// `UnrootedFollowingFlatTreeNodesTraversal` or per-sibling `assigned_slot()` lookups.
+    fn collect_nodes_with_overlaps_document_selection_flag<'no_gc>(
         &self,
         no_gc: &'no_gc NoGC,
-    ) -> impl Iterator<Item = UnrootedDom<'no_gc, Node>> {
-        let mut traversal = self
-            .document
-            .upcast::<Node>()
-            .following_flat_tree_nodes_unrooted(no_gc);
-        let mut next = traversal.next();
-        std::iter::from_fn(move || {
-            while let Some(node) = next.take() {
-                match node {
-                    PrePostIteration::Enter(node) => {
-                        if node.get_flag(NodeFlags::OVERLAPS_DOCUMENT_SELECTION) {
-                            next = traversal.next();
-                            return Some(node);
-                        } else {
-                            // This relies on flags being set consistently: this node
-                            // with the flag unset claims that no part of it overlaps selection,
-                            // which implies that none of its descendant either have any part
-                            // of them overlapping selection, meaning none of them have the flag
-                            next = traversal.next_skipping_subtree();
+    ) -> FxHashSet<UnrootedDom<'no_gc, Node>> {
+        let root = self.document.upcast::<Node>();
+        if !root.get_flag(NodeFlags::OVERLAPS_DOCUMENT_SELECTION) {
+            return FxHashSet::default();
+        }
+
+        let mut flagged = FxHashSet::default();
+        let root = UnrootedDom::from_ref(root, no_gc);
+        flagged.insert(root.clone());
+        let mut stack: SmallVec<[UnrootedDom<'no_gc, Node>; 16]> = SmallVec::new();
+        stack.push(root);
+
+        while let Some(node) = stack.pop() {
+            if let Some(element) = node.downcast::<Element>() {
+                if let Some(shadow_root) = element.shadow_root_unrooted(no_gc) {
+                    let mut child = shadow_root
+                        .upcast::<Node>()
+                        .get_first_child_unrooted(no_gc);
+                    while let Some(c) = child {
+                        child = c.get_next_sibling_unrooted(no_gc);
+                        if c.get_flag(NodeFlags::OVERLAPS_DOCUMENT_SELECTION) &&
+                            flagged.insert(c.clone()) &&
+                            (c.is::<Element>() || c.get_first_child_unrooted(no_gc).is_some())
+                        {
+                            stack.push(c);
                         }
-                    },
-                    PrePostIteration::Leave(_) => next = traversal.next(),
+                    }
+                    continue;
+                }
+                if let Some(slot) = element.downcast::<HTMLSlotElement>() &&
+                    slot.has_assigned_nodes()
+                {
+                    for slottable in slot.assigned_nodes().iter() {
+                        let c = slottable.0.as_unrooted(no_gc);
+                        if c.get_flag(NodeFlags::OVERLAPS_DOCUMENT_SELECTION) &&
+                            flagged.insert(c.clone()) &&
+                            (c.is::<Element>() || c.get_first_child_unrooted(no_gc).is_some())
+                        {
+                            stack.push(c);
+                        }
+                    }
+                    continue;
                 }
             }
-            None
-        })
+
+            let mut child = node.get_first_child_unrooted(no_gc);
+            while let Some(c) = child {
+                child = c.get_next_sibling_unrooted(no_gc);
+                if c.get_flag(NodeFlags::OVERLAPS_DOCUMENT_SELECTION) &&
+                    flagged.insert(c.clone()) &&
+                    (c.is::<Element>() || c.get_first_child_unrooted(no_gc).is_some())
+                {
+                    stack.push(c);
+                }
+            }
+        }
+
+        flagged
     }
 
     fn set_visible_range(&self, no_gc: &NoGC, flat_tree_selection: Option<FlatTreeSelection>) {
+        // Sanderling: avoid mutably borrowing `visible_range` when clearing an already-empty range.
+        if flat_tree_selection.is_none() && self.visible_range.borrow().is_none() {
+            return;
+        }
         *self.visible_range.safe_borrow_mut(no_gc) = flat_tree_selection.map(|selection| {
             SelectionRange::new(
                 SelectionBoundary::new(&selection.start.container, selection.start.offset),
@@ -359,10 +401,19 @@ impl Selection {
                 .is_some_and(|range| self.should_paint_caret(range, no_gc)),
         );
 
-        let previously_flagged_nodes = self
-            .iter_nodes_with_overlaps_document_selection_flag(no_gc)
-            .collect();
+        let previously_flagged_nodes =
+            self.collect_nodes_with_overlaps_document_selection_flag(no_gc);
         let mut flat_tree_selection = FlatTreeSelection::from_selection_if_renderable(no_gc, self);
+
+        // Sanderling: fast-exit when no nodes were previously flagged and there is no
+        // renderable flat-tree selection, skipping `VisibleSelectionFlagUpdate`.
+        if previously_flagged_nodes.is_empty() && flat_tree_selection.is_none() {
+            if self.caret_place.replace(None).is_some() {
+                self.document.window().layout().set_caret_place(None);
+            }
+            self.set_visible_range(no_gc, None);
+            return;
+        }
 
         // Sanderling: Layout can paint a caret in a text or beside an element.
         let mut caret_place = None;
@@ -1531,9 +1582,10 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
     /// <https://w3c.github.io/selection-api/#dom-selection-stringifier>
     fn Stringifier(&self, cx: &mut JSContext) -> DOMString {
         // Flush all layout before stringifying so that rendered text is up-to-date.
+        // Sanderling: stringification reads rendered text from layout boxes.
         self.document
             .window()
-            .layout_reflow(cx, QueryMsg::StyleQuery);
+            .layout_reflow(cx, QueryMsg::BoxTreeQuery);
 
         // > The stringification must return the string, which is the concatenation of the
         // > rendered text if there is a range associated with this.

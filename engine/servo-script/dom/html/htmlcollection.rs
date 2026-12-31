@@ -15,6 +15,7 @@ use style::context::QuirksMode;
 use style::str::split_html_space_chars;
 use stylo_atoms::Atom;
 
+use crate::dom::ChildrenMutation;
 use crate::dom::bindings::codegen::Bindings::HTMLCollectionBinding::HTMLCollectionMethods;
 use crate::dom::bindings::domname::namespace_from_domstring;
 use crate::dom::bindings::inheritance::Castable;
@@ -76,6 +77,9 @@ enum CollectionKind {
     Filter(Box<dyn CollectionFilter>),
     /// Provide elements directly via a custom iterator.
     Source(Box<dyn CollectionSource>),
+    /// Sanderling: direct element children of `root`, maintained directly by
+    /// `Node::children_changed` without walking descendants or global invalidation.
+    Children,
 }
 
 /// An optional `u32`, using `u32::MAX` to represent None.  It would be nicer
@@ -227,7 +231,19 @@ impl HTMLCollection {
         )
     }
 
+    fn invalidate_cache(&self) {
+        // Default values for the cache
+        self.cached_cursor_element.set(None);
+        self.cached_length.set(OptionU32::none());
+        self.cached_cursor_index.set(OptionU32::none());
+    }
+
     fn validate_cache(&self) {
+        if matches!(self.kind, CollectionKind::Children) {
+            // Sanderling: `CollectionKind::Children` is maintained directly by
+            // `Node::children_changed` via `HTMLCollection::children_changed`.
+            return;
+        }
         // Clear the cache if the root version is different from our cached version
         let cached_version = self.cached_version.get();
         let curr_version = self.root.inclusive_descendants_version();
@@ -240,10 +256,55 @@ impl HTMLCollection {
             {
                 return;
             }
-            // Default values for the cache
-            self.cached_cursor_element.set(None);
-            self.cached_length.set(OptionU32::none());
-            self.cached_cursor_index.set(OptionU32::none());
+            self.invalidate_cache();
+        }
+    }
+
+    /// Sanderling: incrementally update or invalidate the cache of a direct-child `.children`
+    /// collection when direct children of `self.root` mutate.
+    pub(crate) fn children_changed(&self, no_gc: &NoGC, mutation: &ChildrenMutation) {
+        debug_assert!(matches!(self.kind, CollectionKind::Children));
+        match mutation {
+            ChildrenMutation::Append { prev } => {
+                if prev.get_parent_node_unrooted(no_gc).as_deref() != Some(&self.root) {
+                    self.invalidate_cache();
+                    return;
+                }
+                if let Some(len) = self.cached_length.get().to_option() {
+                    let added = prev
+                        .following_siblings_unrooted(no_gc)
+                        .filter(|node| node.is::<Element>())
+                        .count() as u32;
+                    self.cached_length.set(OptionU32::some(len + added));
+                }
+                // Appending after the end leaves the cached cursor element and its index valid.
+            },
+            ChildrenMutation::Prepend { next } => {
+                let cached_len = self.cached_length.get().to_option();
+                let cached_idx = self.cached_cursor_index.get().to_option();
+                if cached_len.is_some() || cached_idx.is_some() {
+                    if next.get_parent_node_unrooted(no_gc).as_deref() != Some(&self.root) {
+                        self.invalidate_cache();
+                        return;
+                    }
+                    let added = next
+                        .preceding_siblings_unrooted(no_gc)
+                        .filter(|node| node.is::<Element>())
+                        .count() as u32;
+                    if let Some(len) = cached_len {
+                        self.cached_length.set(OptionU32::some(len + added));
+                    }
+                    if let Some(idx) = cached_idx {
+                        self.cached_cursor_index.set(OptionU32::some(idx + added));
+                    }
+                }
+            },
+            ChildrenMutation::Insert { .. } |
+            ChildrenMutation::Replace { .. } |
+            ChildrenMutation::ReplaceAll => {
+                self.invalidate_cache();
+            },
+            ChildrenMutation::ChangeText => {},
         }
     }
 
@@ -440,23 +501,17 @@ impl HTMLCollection {
         HTMLCollection::create(cx, window, root, Box::new(filter))
     }
 
-    pub(crate) fn children(
+    /// Sanderling: construct a direct-child `HTMLCollection` for `Node::children_collection`.
+    pub(crate) fn new_children(
         cx: &mut js::context::JSContext,
         window: &Window,
         root: &Node,
     ) -> DomRoot<HTMLCollection> {
-        #[derive(JSTraceable, MallocSizeOf)]
-        struct ChildFilter;
-        impl CollectionFilter for ChildFilter {
-            fn filter(&self, element: &Element, root: &Node) -> bool {
-                root.is_parent_of(element.upcast())
-            }
-
-            fn is_about_places(&self) -> bool {
-                true
-            }
-        }
-        HTMLCollection::create(cx, window, root, Box::new(ChildFilter))
+        reflect_dom_object(
+            cx,
+            Box::new(Self::new_inherited_with_kind(root, CollectionKind::Children)),
+            window,
+        )
     }
 
     /// Iterate forwards from a node, filtering by a [`CollectionFilter`].
@@ -516,6 +571,7 @@ impl HTMLCollection {
                 Box::new(self.filter_iter_after(no_gc, &self.root, filter.as_ref()))
             },
             CollectionKind::Source(source) => source.iter(no_gc, &self.root),
+            CollectionKind::Children => Box::new(self.root.child_elements_unrooted(no_gc)),
         }
     }
 
@@ -534,7 +590,12 @@ impl HTMLCollectionMethods<crate::DomTypeHolder> for HTMLCollection {
             cached_length
         } else {
             // Cache miss, calculate the length
-            let length = self.elements_iter(cx.no_gc()).count() as u32;
+            let length = match &self.kind {
+                CollectionKind::Children => {
+                    self.root.child_elements_unrooted(cx.no_gc()).count() as u32
+                },
+                _ => self.elements_iter(cx.no_gc()).count() as u32,
+            };
             self.cached_length.set(OptionU32::some(length));
             length
         }
@@ -543,6 +604,61 @@ impl HTMLCollectionMethods<crate::DomTypeHolder> for HTMLCollection {
     /// <https://dom.spec.whatwg.org/#dom-htmlcollection-item>
     fn Item(&self, cx: &JSContext, index: u32) -> Option<DomRoot<Element>> {
         self.validate_cache();
+
+        let cached_length = self.cached_length.get().to_option();
+        if cached_length.is_some_and(|len| index >= len) {
+            return None;
+        }
+
+        let no_gc = cx.no_gc();
+        if let CollectionKind::Children = self.kind {
+            let dist_from_start = index;
+            let dist_from_end = cached_length.map(|len| (len - 1) - index);
+            if let Some(cursor_el) = self.cached_cursor_element.get_unrooted(no_gc) &&
+                let Some(cached_index) = self.cached_cursor_index.get().to_option()
+            {
+                if cached_index == index {
+                    return Some(cursor_el.as_rooted());
+                }
+                let dist_from_cursor = index.abs_diff(cached_index);
+                if dist_from_cursor <= dist_from_start &&
+                    dist_from_end.is_none_or(|d| dist_from_cursor <= d)
+                {
+                    let node = UnrootedDom::upcast::<Node>(cursor_el);
+                    let found = if cached_index < index {
+                        let offset = index - (cached_index + 1);
+                        node.following_siblings_unrooted(no_gc)
+                            .filter_map(UnrootedDom::downcast::<Element>)
+                            .nth(offset as usize)
+                            .map(|el| el.as_rooted())
+                    } else {
+                        let offset = cached_index - (index + 1);
+                        node.preceding_siblings_unrooted(no_gc)
+                            .filter_map(UnrootedDom::downcast::<Element>)
+                            .nth(offset as usize)
+                            .map(|el| el.as_rooted())
+                    };
+                    return self.set_cached_cursor(index, found);
+                }
+            }
+
+            let found = if let Some(from_end) = dist_from_end &&
+                from_end < dist_from_start
+            {
+                self.root.get_last_child_unrooted(no_gc).and_then(|last| {
+                    last.inclusively_preceding_siblings_unrooted(no_gc)
+                        .filter_map(UnrootedDom::downcast::<Element>)
+                        .nth(from_end as usize)
+                        .map(|el| el.as_rooted())
+                })
+            } else {
+                self.root
+                    .child_elements_unrooted(no_gc)
+                    .nth(index as usize)
+                    .map(|el| el.as_rooted())
+            };
+            return self.set_cached_cursor(index, found);
+        }
 
         if let Some(element) = self.cached_cursor_element.get() {
             // Cache hit, the cursor element is set
@@ -561,7 +677,7 @@ impl HTMLCollectionMethods<crate::DomTypeHolder> for HTMLCollection {
                         let offset = index - (cached_index + 1);
                         self.set_cached_cursor(
                             index,
-                            self.filter_iter_after(cx.no_gc(), &node, filter.as_ref())
+                            self.filter_iter_after(no_gc, &node, filter.as_ref())
                                 .nth(offset as usize)
                                 .map(|node| node.as_rooted()),
                         )
@@ -570,7 +686,7 @@ impl HTMLCollectionMethods<crate::DomTypeHolder> for HTMLCollection {
                         let offset = cached_index - (index + 1);
                         self.set_cached_cursor(
                             index,
-                            self.filter_iter_before(cx.no_gc(), &node, filter.as_ref())
+                            self.filter_iter_before(no_gc, &node, filter.as_ref())
                                 .nth(offset as usize)
                                 .map(|node| node.as_rooted()),
                         )
@@ -582,7 +698,7 @@ impl HTMLCollectionMethods<crate::DomTypeHolder> for HTMLCollection {
         // Cache miss or source-based collection: iterate from the beginning.
         self.set_cached_cursor(
             index,
-            self.elements_iter(cx.no_gc())
+            self.elements_iter(no_gc)
                 .nth(index as usize)
                 .map(|node| node.as_rooted()),
         )

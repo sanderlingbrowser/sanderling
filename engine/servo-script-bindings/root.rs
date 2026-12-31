@@ -28,6 +28,18 @@ pub struct Root<T: StableTraceObject> {
     value: T,
     /// List that ensures correct dynamic root ordering
     root_list: *const RootCollection,
+    /// Sanderling: O(1) slot index inside `RootCollection::slots`.
+    slot: u32,
+}
+
+/// Sanderling: hoisted out of generic `Root<T>::new` so it does not monomorphize per DOM type.
+#[inline]
+unsafe fn add_to_root_list(object: *const dyn JSTraceable) -> (*const RootCollection, u32) {
+    assert_in_script();
+    STACK_ROOTS.with(|root_list| {
+        let slot = unsafe { root_list.root(object) };
+        (root_list as *const _, slot)
+    })
 }
 
 impl<T> Root<T>
@@ -39,17 +51,14 @@ where
     ///
     /// # Safety
     /// It must not outlive its associated `RootCollection`.
+    #[inline]
     pub unsafe fn new(value: T) -> Self {
-        unsafe fn add_to_root_list(object: *const dyn JSTraceable) -> *const RootCollection {
-            assert_in_script();
-            STACK_ROOTS.with(|root_list| {
-                unsafe { root_list.root(object) };
-                root_list as *const _
-            })
+        let (root_list, slot) = unsafe { add_to_root_list(value.stable_trace_object()) };
+        Root {
+            value,
+            root_list,
+            slot,
         }
-
-        let root_list = unsafe { add_to_root_list(value.stable_trace_object()) };
-        Root { value, root_list }
     }
 }
 
@@ -73,6 +82,7 @@ unsafe impl<T> StableTraceObject for Dom<T>
 where
     T: DomObject,
 {
+    #[inline]
     fn stable_trace_object(&self) -> *const dyn JSTraceable {
         self.reflector()
     }
@@ -112,6 +122,7 @@ where
 {
     type Target = <T as Deref>::Target;
 
+    #[inline]
     fn deref(&self) -> &Self::Target {
         assert_in_script();
         &self.value
@@ -122,9 +133,10 @@ impl<T> Drop for Root<T>
 where
     T: StableTraceObject,
 {
+    #[inline]
     fn drop(&mut self) {
         unsafe {
-            (*self.root_list).unroot(self.value.stable_trace_object());
+            (*self.root_list).unroot(self.slot, self.value.stable_trace_object());
         }
     }
 }
@@ -288,12 +300,24 @@ where
     ///
     /// # Safety
     /// obj must point to a valid, non-null JS object.
+    #[inline]
     pub unsafe fn reflect_with(self, obj: *mut JSObject) -> DomRoot<T> {
         let ptr = self.as_ptr();
-        drop(self);
-        let root = DomRoot::from_ref(unsafe { &*ptr });
-        unsafe { root.init_reflector::<T>(obj) };
-        root
+        let root_list = self.root_list;
+        let slot = self.slot;
+        let old_trace = self.value.stable_trace_object();
+        // SAFETY: `self` remains rooted while initializing the reflector.
+        unsafe { (&*ptr).init_reflector::<T>(obj) };
+        let new_trace: *const dyn JSTraceable = unsafe { (&*ptr).reflector() };
+        // Sanderling: replace the `MaybeUnreflectedDom` stack-root entry in-place in O(1)
+        // using its recorded slot index instead of popping and re-pushing via TLS.
+        unsafe { (*root_list).replace_root(slot, old_trace, new_trace) };
+        mem::forget(self);
+        Root {
+            value: Dom::from_ref(unsafe { &*ptr }),
+            root_list,
+            slot,
+        }
     }
 }
 
@@ -302,21 +326,37 @@ pub type DomRoot<T> = Root<Dom<T>>;
 
 impl<T: Castable> DomRoot<T> {
     /// Cast a DOM object root upwards to one of the interfaces it derives from.
+    #[inline]
     pub fn upcast<U>(root: DomRoot<T>) -> DomRoot<U>
     where
         U: Castable,
         T: DerivedFrom<U>,
     {
-        unsafe { mem::transmute::<DomRoot<T>, DomRoot<U>>(root) }
+        let root = mem::ManuallyDrop::new(root);
+        Root {
+            value: Dom {
+                ptr: root.value.ptr.cast::<U>(),
+            },
+            root_list: root.root_list,
+            slot: root.slot,
+        }
     }
 
     /// Cast a DOM object root downwards to one of the interfaces it might implement.
+    #[inline]
     pub fn downcast<U>(root: DomRoot<T>) -> Option<DomRoot<U>>
     where
         U: DerivedFrom<T>,
     {
         if root.is::<U>() {
-            Some(unsafe { mem::transmute::<DomRoot<T>, DomRoot<U>>(root) })
+            let root = mem::ManuallyDrop::new(root);
+            Some(Root {
+                value: Dom {
+                    ptr: root.value.ptr.cast::<U>(),
+                },
+                root_list: root.root_list,
+                slot: root.slot,
+            })
         } else {
             None
         }
@@ -325,6 +365,7 @@ impl<T: Castable> DomRoot<T> {
 
 impl<T: DomObject> DomRoot<T> {
     /// Generate a new root from a reference
+    #[inline]
     pub fn from_ref(unrooted: &T) -> DomRoot<T> {
         unsafe { DomRoot::new(Dom::from_ref(unrooted)) }
     }
@@ -390,6 +431,14 @@ where
     }
 }
 
+/// Sanderling: O(1) indexed slot storage with LIFO fast path and freelist for non-LIFO drops
+/// (such as FIFO `Vec<DomRoot<T>>` drops). `Option<NonNull<dyn JSTraceable>>` uses niche
+/// optimization and stays 16 bytes, matching `*const dyn JSTraceable`.
+struct RootSlots {
+    slots: Vec<Option<ptr::NonNull<dyn JSTraceable>>>,
+    free: Vec<u32>,
+}
+
 /// A rooting mechanism for reflectors on the stack.
 /// LIFO is not required.
 ///
@@ -397,46 +446,179 @@ where
 ///
 /// [cstack]: https://developer.mozilla.org/en-US/docs/Mozilla/Projects/SpiderMonkey/Internals/GC/Exact_Stack_Rooting
 pub struct RootCollection {
-    roots: UnsafeCell<Vec<*const dyn JSTraceable>>,
+    roots: UnsafeCell<RootSlots>,
 }
 
 impl RootCollection {
     /// Create an empty collection of roots
     #[expect(clippy::new_without_default)]
     pub fn new() -> RootCollection {
+        const {
+            assert!(
+                mem::size_of::<Option<ptr::NonNull<dyn JSTraceable>>>()
+                    == mem::size_of::<*const dyn JSTraceable>()
+            );
+        }
         RootCollection {
-            roots: UnsafeCell::new(Vec::with_capacity(256)),
+            roots: UnsafeCell::new(RootSlots {
+                slots: Vec::with_capacity(256),
+                free: Vec::new(),
+            }),
         }
     }
 
-    /// Starts tracking a trace object.
-    unsafe fn root(&self, object: *const dyn JSTraceable) {
+    /// Starts tracking a trace object and returns its O(1) slot index.
+    #[inline]
+    unsafe fn root(&self, object: *const dyn JSTraceable) -> u32 {
         assert_in_script();
-        unsafe { (*self.roots.get()).push(object) };
+        debug_assert!(!(object as *const ()).is_null());
+        // SAFETY: `StableTraceObject` implementations always return non-null pointers.
+        let ptr = unsafe { ptr::NonNull::new_unchecked(object.cast_mut()) };
+        let inner = unsafe { &mut *self.roots.get() };
+        // Sanderling: O(1) LIFO fast path when no freelist holes exist and capacity is available;
+        // reuses freelist slots inline in O(1), keeping `Vec` growth cold.
+        if inner.free.is_empty() {
+            let len = inner.slots.len();
+            if len < inner.slots.capacity() {
+                debug_assert!(len <= u32::MAX as usize);
+                // SAFETY: `len < inner.slots.capacity()`, so `as_mut_ptr().add(len)` is valid
+                // for writes and `len + 1 <= inner.slots.capacity()`.
+                unsafe {
+                    inner.slots.as_mut_ptr().add(len).write(Some(ptr));
+                    inner.slots.set_len(len + 1);
+                }
+                return len as u32;
+            }
+            return Self::root_grow(inner, ptr);
+        }
+        // SAFETY: `inner.free` is non-empty, and every freelist index is in bounds of `slots`.
+        let idx = unsafe { inner.free.pop().unwrap_unchecked() };
+        debug_assert!(inner.slots[idx as usize].is_none());
+        unsafe { *inner.slots.get_unchecked_mut(idx as usize) = Some(ptr) };
+        idx
     }
 
-    /// Stops tracking a trace object, asserting if it isn't found.
-    unsafe fn unroot(&self, object: *const dyn JSTraceable) {
+    #[cold]
+    #[inline(never)]
+    fn root_grow(inner: &mut RootSlots, ptr: ptr::NonNull<dyn JSTraceable>) -> u32 {
+        let idx = inner.slots.len();
+        assert!(
+            idx <= u32::MAX as usize,
+            "RootCollection exceeded u32::MAX slots"
+        );
+        inner.slots.push(Some(ptr));
+        idx as u32
+    }
+
+    /// Sanderling: replaces an existing tracked trace object in-place in O(1) by slot index.
+    #[inline]
+    unsafe fn replace_root(
+        &self,
+        slot: u32,
+        _old_object: *const dyn JSTraceable,
+        new_object: *const dyn JSTraceable,
+    ) {
         assert_in_script();
-        let roots = unsafe { &mut *self.roots.get() };
-        match roots
-            .iter()
-            .rposition(|r| std::ptr::addr_eq(*r as *const (), object as *const ()))
-        {
-            Some(idx) => {
-                // Partial inlining of `Vec::swap_remove` to avoid having to read and return the value since
-                // we don't care about it, doing less work in our case.
-                // SAFETY: the copy source and destination are derived from valid positions in the vector.
+        debug_assert!(!(new_object as *const ()).is_null());
+        let inner = unsafe { &mut *self.roots.get() };
+        let idx = slot as usize;
+        debug_assert!(idx < inner.slots.len(), "Root slot out of bounds");
+        debug_assert!(
+            inner.slots[idx].is_some_and(|p| ptr::addr_eq(
+                p.as_ptr() as *const (),
+                _old_object as *const ()
+            )),
+            "Can't replace a root that was never rooted!"
+        );
+        // SAFETY: `new_object` is non-null and `idx` is this live root's valid slot.
+        let ptr = unsafe { ptr::NonNull::new_unchecked(new_object.cast_mut()) };
+        unsafe { *inner.slots.get_unchecked_mut(idx) = Some(ptr) };
+    }
+
+    /// Stops tracking a trace object at its O(1) slot index.
+    #[inline]
+    unsafe fn unroot(&self, slot: u32, _object: *const dyn JSTraceable) {
+        assert_in_script();
+        let inner = unsafe { &mut *self.roots.get() };
+        let idx = slot as usize;
+        let len = inner.slots.len();
+        debug_assert!(idx < len, "Root slot out of bounds");
+        debug_assert!(
+            inner.slots[idx].is_some_and(|p| ptr::addr_eq(
+                p.as_ptr() as *const (),
+                _object as *const ()
+            )),
+            "Can't remove a root that was never rooted!"
+        );
+        // Sanderling: LIFO fast path pops the top slot without touching the freelist.
+        if idx + 1 == len {
+            // SAFETY: `idx < len`, so `idx == len - 1` is a valid new length.
+            unsafe { inner.slots.set_len(idx) };
+            if !inner.free.is_empty() && inner.free.len() == idx {
+                Self::clear_empty(inner);
+            }
+            return;
+        }
+        Self::unroot_non_lifo(inner, slot);
+    }
+
+    #[inline(never)]
+    fn unroot_non_lifo(inner: &mut RootSlots, slot: u32) {
+        let idx = slot as usize;
+        // SAFETY: caller verified `idx < inner.slots.len()` and `idx + 1 != inner.slots.len()`.
+        unsafe { *inner.slots.get_unchecked_mut(idx) = None };
+        let free_len = inner.free.len();
+        // Sanderling: if clearing this slot leaves zero live roots, reset both vectors so
+        // holes never accumulate across turns.
+        if free_len + 1 == inner.slots.len() {
+            Self::clear_empty_non_lifo(inner);
+            return;
+        }
+        if free_len < inner.free.capacity() {
+            // SAFETY: `free_len < inner.free.capacity()`.
+            unsafe {
+                inner.free.as_mut_ptr().add(free_len).write(slot);
+                inner.free.set_len(free_len + 1);
+            }
+        } else {
+            Self::push_free_slow(&mut inner.free, slot);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clear_empty(inner: &mut RootSlots) {
+        debug_assert_eq!(inner.free.len(), inner.slots.len());
+        inner.slots.clear();
+        inner.free.clear();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clear_empty_non_lifo(inner: &mut RootSlots) {
+        debug_assert_eq!(inner.free.len() + 1, inner.slots.len());
+        inner.slots.clear();
+        inner.free.clear();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_free_slow(free: &mut Vec<u32>, slot: u32) {
+        free.push(slot);
+    }
+
+    /// Traces all live stack roots in this collection.
+    ///
+    /// # Safety
+    /// `tracer` must point to a valid, non-null JS tracer object.
+    unsafe fn trace(&self, tracer: *mut JSTracer) {
+        let inner = unsafe { &*self.roots.get() };
+        for slot in &inner.slots {
+            if let Some(root) = *slot {
                 unsafe {
-                    let len = roots.len() - 1;
-                    if len != idx {
-                        let base_ptr = roots.as_mut_ptr();
-                        ptr::copy_nonoverlapping(base_ptr.add(len), base_ptr.add(idx), 1);
-                    }
-                    roots.set_len(len);
+                    (*root.as_ptr()).trace(tracer);
                 }
-            },
-            None => panic!("Can't remove a root that was never rooted!"),
+            }
         }
     }
 }
@@ -450,12 +632,7 @@ thread_local!(static STACK_ROOTS: RootCollection =  RootCollection::new());
 pub unsafe fn trace_roots(tracer: *mut JSTracer) {
     trace!("tracing stack roots");
     STACK_ROOTS.with(|collection| {
-        let collection = unsafe { &*collection.roots.get() };
-        for root in collection {
-            unsafe {
-                (**root).trace(tracer);
-            }
-        }
+        unsafe { collection.trace(tracer) };
     });
 }
 

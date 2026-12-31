@@ -28,18 +28,24 @@ pub(crate) struct RealmData {
 
 thread_local! {
     static REALMS: RefCell<Realms> =
-        const { RefCell::new(Realms { known: Vec::new(), last: 0 }) };
+        const { RefCell::new(Realms { known: Vec::new(), live: Vec::new(), last: 0 }) };
 }
 
 /// The realms of this thread, by the number that marks their objects.
 struct Realms {
     known: Vec<Known>,
+    /// Sanderling: dense list of currently live realms so `ClearKeptObjects` and `all_realms`
+    /// never scan dead iframe slots.
+    live: Vec<*mut RealmData>,
     last: usize,
 }
 
 struct Known {
     /// Null once the realm is gone, which some of its objects may outlive.
     realm: *const RealmData,
+    /// Sanderling: index into `Realms::live` while alive (`u32::MAX` when dead); fits in tail
+    /// padding so `size_of::<Known>()` remains 16 bytes.
+    live_index: u32,
     walls: bool,
     /// There was another realm with the number before.
     again: bool,
@@ -49,7 +55,7 @@ impl Realms {
     /// A number for a new realm. One is only used again when there are no new ones, and then the
     /// one unused for longest, so that no object is left from its last use.
     fn claim(&mut self, walls: bool) -> u16 {
-        let known = Known { realm: ptr::null(), walls, again: false };
+        let known = Known { realm: ptr::null(), live_index: u32::MAX, walls, again: false };
         let n = self.known.len();
         if u16::try_from(n).is_ok() {
             self.known.push(known);
@@ -144,7 +150,15 @@ impl RealmData {
             }
         });
         a.mc.set_owner(outer);
-        REALMS.with(|r| r.borrow_mut().known[usize::from(owner)].realm = Rc::as_ptr(&realm));
+        REALMS.with(|r| {
+            let mut r = r.borrow_mut();
+            let ptr = Rc::as_ptr(&realm);
+            let live_index = r.live.len() as u32;
+            r.live.push(ptr.cast_mut());
+            let entry = &mut r.known[usize::from(owner)];
+            entry.realm = ptr;
+            entry.live_index = live_index;
+        });
         realm
     }
 
@@ -185,16 +199,37 @@ impl RealmData {
 
 /// Every realm that is alive.
 pub(crate) fn all_realms() -> Vec<*mut RealmData> {
+    // Sanderling: clone only the dense `live` list instead of scanning dead slots in `known`.
+    REALMS.with(|r| r.borrow().live.clone())
+}
+
+/// Sanderling: visits every live realm without allocating a `Vec`. The callback must not
+/// create or drop realms (which would borrow `REALMS` mutably).
+#[inline]
+pub(crate) fn for_each_realm(mut f: impl FnMut(*mut RealmData)) {
     REALMS.with(|r| {
         let r = r.borrow();
-        r.known.iter().map(|k| k.realm.cast_mut()).filter(|p| !p.is_null()).collect()
-    })
+        for &realm in &r.live {
+            f(realm);
+        }
+    });
 }
 
 impl Drop for RealmData {
     fn drop(&mut self) {
         let _ = REALMS.try_with(|r| {
-            r.borrow_mut().known[usize::from(self.owner)].realm = ptr::null();
+            let mut r = r.borrow_mut();
+            let entry = &mut r.known[usize::from(self.owner)];
+            entry.realm = ptr::null();
+            let idx = entry.live_index as usize;
+            entry.live_index = u32::MAX;
+            if idx < r.live.len() {
+                r.live.swap_remove(idx);
+                if let Some(&moved) = r.live.get(idx) {
+                    let moved_owner = unsafe { (*moved).owner };
+                    r.known[usize::from(moved_owner)].live_index = idx as u32;
+                }
+            }
         });
         let principals = self.principals.get();
         if !principals.is_null() {
@@ -205,10 +240,12 @@ impl Drop for RealmData {
 
 impl Cx {
     /// The current realm.
+    #[inline]
     pub fn realm(&self) -> Rc<RealmData> {
         self.realms.borrow().last().expect("the first realm is never left").clone()
     }
 
+    #[inline]
     fn switch(&self, realm: &RealmData) {
         let a = self.scope();
         a.context = realm.context();
@@ -217,13 +254,36 @@ impl Cx {
 
     pub fn enter(&self, realm: Rc<RealmData>) {
         self.switch(&realm);
-        self.realms.borrow_mut().push(realm);
+        let raw = realm.as_raw();
+        let mut realms = self.realms.borrow_mut();
+        realms.push(realm);
+        let new_depth = self.realms.entered_depth.get() + 1;
+        self.realms.entered_depth.set(new_depth);
+        self.realms.current_entered.set(raw);
+        debug_assert_eq!(realms.len(), new_depth as usize + 1);
     }
 
     pub fn leave(&self) {
-        let mut realms = self.realms.borrow_mut();
-        realms.pop();
-        self.switch(realms.last().expect("the first realm is never left"));
+        // Sanderling: drop the popped `Rc<RealmData>` outside the `RefCell` borrow guard.
+        let popped = {
+            let mut realms = self.realms.borrow_mut();
+            let popped = realms.pop();
+            let new_depth = self
+                .realms
+                .entered_depth
+                .get()
+                .checked_sub(1)
+                .expect("the first realm is never left");
+            self.realms.entered_depth.set(new_depth);
+            let top = realms.last().expect("the first realm is never left");
+            self.realms
+                .current_entered
+                .set(if new_depth == 0 { ptr::null_mut() } else { top.as_raw() });
+            debug_assert_eq!(realms.len(), new_depth as usize + 1);
+            self.switch(top);
+            popped
+        };
+        drop(popped);
     }
 
     /// The compartment of the current realm.
@@ -233,19 +293,34 @@ impl Cx {
     }
 
     /// Whether the embedder made the current realm.
+    #[inline]
     pub fn is_entered(&self) -> bool {
-        self.realms.borrow().len() >= 2
+        // Sanderling: O(1) `Cell<u32>` load avoids `RefCell::borrow()` on every WebIDL call.
+        self.realms.entered_depth.get() > 0
     }
 
     /// The current realm, if the embedder made it.
-    fn entered(&self) -> *mut root::JS::Realm {
-        let realms = self.realms.borrow();
-        if realms.len() < 2 { ptr::null_mut() } else { realms[realms.len() - 1].as_raw() }
+    #[inline]
+    pub(crate) fn entered(&self) -> *mut root::JS::Realm {
+        // Sanderling: cached top entered realm pointer avoids `RefCell::borrow()`.
+        self.realms.current_entered.get()
     }
 }
 
 /// The realm of `obj`, or the current one if that is gone.
 pub(crate) unsafe fn object_realm(obj: *mut root::JSObject) -> Rc<RealmData> {
+    // Sanderling: fast path via owner table when `obj` is not a tagged finalizing pointer and
+    // its owner id was never reused — avoids host-data deref and native_global borrow.
+    if (obj as usize & 1) == 0 {
+        let owner = usize::from(object_owner(obj));
+        let realm = REALMS.with(|r| {
+            let known = &r.borrow().known[owner];
+            if !known.realm.is_null() && !known.again { known.realm } else { ptr::null() }
+        });
+        if !realm.is_null() {
+            return RealmData::held(realm);
+        }
+    }
     if let Some(data) = object_data(obj) {
         return data.realm.clone();
     }
@@ -266,11 +341,21 @@ pub(crate) unsafe fn owner_realm(owner: u16) -> Option<Rc<RealmData>> {
 /// Whether a function of the realm with the number `owner` that the current one calls runs there. Not across a wall, which functions only pass in
 /// wrappers, and not if the number was that of another realm before, whose objects are not to get into this one.
 pub(crate) fn can_enter(owner: u16) -> bool {
-    let is_there = REALMS.with(|r| {
-        let known = &r.borrow().known[usize::from(owner)];
-        !known.realm.is_null() && !known.again
-    });
-    is_there && compartment(owner) == current().compartment()
+    let current_owner = current().scope().mc.owner();
+    // Sanderling: single REALMS TLS borrow computes both liveness and compartment equality.
+    REALMS.with(|r| {
+        let known = &r.borrow().known;
+        let target = &known[usize::from(owner)];
+        if target.realm.is_null() || target.again {
+            return false;
+        }
+        if owner == current_owner {
+            return true;
+        }
+        let target_comp = if target.walls { owner } else { 0 };
+        let current_comp = if known[usize::from(current_owner)].walls { current_owner } else { 0 };
+        target_comp == current_comp
+    })
 }
 
 pub(crate) unsafe fn JS_NewRealmOptions() -> *mut root::JS::RealmOptions {
@@ -310,13 +395,17 @@ pub(crate) unsafe fn JS_NewGlobalObject(
         realm.principals.set(principals);
     }
     let global = realm.global();
-    let ours = a.own_property_keys(global).unwrap_or_default().into_iter().filter_map(|k| match k {
-        PropertyKey::String(name) => Some(name.source_text()),
-        PropertyKey::Symbol(_) => None,
-    });
+    // Sanderling: binary-search sorted STANDARD directly on `as_str()` without allocating a
+    // `String` + `Vec<String>` for all ~70 standard global properties.
+    debug_assert!(STANDARD.windows(2).all(|w| w[0] < w[1]));
     // The engine brings some of what embedders define: `console`, timers and the like.
-    for name in ours.filter(|n| !STANDARD.contains(&n.as_str())).collect::<Vec<_>>() {
-        global.remove(a.mc, &name);
+    for key in a.own_property_keys(global).unwrap_or_default() {
+        if let PropertyKey::String(name) = key {
+            let s = name.get().as_str();
+            if STANDARD.binary_search(&s).is_err() {
+                global.remove(a.mc, s);
+            }
+        }
     }
     if !(*ContextOptionsRef(cx)).wasm_() {
         global.remove(a.mc, "WebAssembly");
@@ -348,13 +437,29 @@ pub(crate) unsafe fn EnterRealm(
 ) -> *mut root::JS::Realm {
     let cx = Cx::from_raw(cx);
     let old = cx.entered();
-    cx.enter(object_realm(target));
+    // Sanderling: fast path when `target` is already in the current entered realm — avoids
+    // `object_realm` lookup, `Rc::clone`, `Vec::push`, and redundant `switch`.
+    if !old.is_null() {
+        let a = cx.scope();
+        if target == from_object(a.context.global) ||
+            ((target as usize & 1) == 0 && object_owner(target) == a.mc.owner())
+        {
+            debug_assert_eq!(old, object_realm(target).as_raw());
+            return old;
+        }
+    }
+    let realm = object_realm(target);
+    if old != realm.as_raw() {
+        cx.enter(realm);
+    }
     old
 }
 
 pub(crate) unsafe fn LeaveRealm(cx: *mut root::JSContext, oldRealm: *mut root::JS::Realm) {
     let cx = Cx::from_raw(cx);
-    cx.leave();
+    if cx.entered() != oldRealm {
+        cx.leave();
+    }
     debug_assert_eq!(cx.entered(), oldRealm);
 }
 

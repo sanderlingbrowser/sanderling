@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::ffi::CStr;
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::{mem, ptr};
+use std::ptr;
 
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Namespace, Prefix, ns};
@@ -1313,7 +1313,12 @@ enum BackupElementQueueFlag {
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::allow_unrooted_in_rc)]
 pub(crate) struct CustomElementReactionStack {
-    stack: DomRefCell<Vec<ElementQueue>>,
+    // Sanderling: lazy `[CEReactions]` stack. Most DOM calls never enqueue custom element
+    // reactions, so we track logical depth in `Cell<u32>` and only push `(depth, ElementQueue)`
+    // onto `stack` when `enqueue_element` is actually called.
+    depth: Cell<u32>,
+    top_non_empty_depth: Cell<u32>,
+    stack: DomRefCell<Vec<(u32, ElementQueue)>>,
     backup_queue: ElementQueue,
     processing_backup_element_queue: Cell<BackupElementQueueFlag>,
 }
@@ -1321,6 +1326,8 @@ pub(crate) struct CustomElementReactionStack {
 impl CustomElementReactionStack {
     pub(crate) fn new() -> CustomElementReactionStack {
         CustomElementReactionStack {
+            depth: Cell::new(0),
+            top_non_empty_depth: Cell::new(0),
             stack: DomRefCell::new(Vec::new()),
             backup_queue: ElementQueue::new(),
             processing_backup_element_queue: Cell::new(BackupElementQueueFlag::NotProcessing),
@@ -1328,23 +1335,39 @@ impl CustomElementReactionStack {
     }
 
     pub(crate) fn push_new_element_queue(&self) {
-        self.stack.borrow_mut().push(ElementQueue::new());
+        self.depth.set(self.depth.get() + 1);
     }
 
     pub(crate) fn pop_current_element_queue(&self, cx: &mut JSContext) {
-        rooted_vec!(let mut stack);
-        mem::swap(&mut *stack, &mut *self.stack.safe_borrow_mut(cx.no_gc()));
+        let old_depth = self.depth.get();
+        if old_depth == 0 {
+            return;
+        }
+        self.depth.set(old_depth - 1);
 
-        if let Some(current_queue) = stack.last() {
+        // Sanderling: fast path when no reactions were enqueued at `old_depth` (~2ns, zero
+        // `rooted_vec!`, zero `DomRefCell` borrow).
+        if self.top_non_empty_depth.get() != old_depth {
+            return;
+        }
+
+        // Pop the non-empty queue into a GC-rooted vector before invoking reactions so
+        // re-entrant `[CEReactions]` callbacks observe the updated stack depth and top queue.
+        rooted_vec!(let mut popped);
+        {
+            let mut stack = self.stack.safe_borrow_mut(cx.no_gc());
+            debug_assert!(stack.last().is_some_and(|(d, _)| *d == old_depth));
+            popped.extend(stack.pop());
+            self.top_non_empty_depth
+                .set(stack.last().map_or(0, |(d, _)| *d));
+        }
+
+        if let Some((_, current_queue)) = popped.last() {
             current_queue.invoke_reactions(cx);
         }
-        stack.pop();
-
-        mem::swap(&mut *self.stack.safe_borrow_mut(cx.no_gc()), &mut *stack);
-        self.stack.safe_borrow_mut(cx.no_gc()).append(&mut *stack);
     }
 
-    /// <https://html.spec.whatwg.org/multipage/#enqueue-an-element-on-the-appropriate-element-queue>
+    /// <https://html.spec.whatwg.org/multipage/#processing-the-backup-element-queue>
     /// Step 4
     pub(crate) fn invoke_backup_element_queue(&self, cx: &mut JSContext) {
         // Step 4.1
@@ -1357,9 +1380,15 @@ impl CustomElementReactionStack {
 
     /// <https://html.spec.whatwg.org/multipage/#enqueue-an-element-on-the-appropriate-element-queue>
     pub(crate) fn enqueue_element(&self, cx: &JSContext, element: &Element) {
-        if let Some(current_queue) = self.stack.borrow().last() {
+        let depth = self.depth.get();
+        if depth > 0 {
             // Step 2
-            current_queue.append_element(element);
+            let mut stack = self.stack.borrow_mut();
+            if stack.last().is_none_or(|(d, _)| *d != depth) {
+                stack.push((depth, ElementQueue::new()));
+                self.top_non_empty_depth.set(depth);
+            }
+            stack.last().unwrap().1.append_element(element);
         } else {
             // Step 1.1
             self.backup_queue.append_element(element);

@@ -361,15 +361,16 @@ where
             }
 
             // Collect rules from :host::part() and such
-            let hash_target = collector.rule_hash_target;
-            if !hash_target.has_part_attr() {
-                return;
-            }
-
+            // Sanderling: Check part_rules before scanning element attributes for `part`.
             let part_rules = match cascade_data.part_rules(collector.pseudo_elements) {
                 Some(p) => p,
                 None => return,
             };
+
+            let hash_target = collector.rule_hash_target;
+            if !hash_target.has_part_attr() {
+                return;
+            }
 
             hash_target.each_part(|part| {
                 if let Some(part_rules) = part_rules.get(&part.0) {
@@ -421,14 +422,16 @@ where
     }
 
     fn collect_part_rules_from_outer_trees(&mut self) {
-        if !self.rule_hash_target.has_part_attr() {
-            return;
-        }
-
+        // Sanderling: Check containing_shadow and stylist.any_part_rule() before
+        // scanning element attributes for `part`.
         let mut inner_shadow = match self.rule_hash_target.containing_shadow() {
             Some(s) => s,
             None => return,
         };
+
+        if !self.stylist.any_part_rule() || !self.rule_hash_target.has_part_attr() {
+            return;
+        }
 
         let mut shadow_cascade_order = ShadowCascadeOrder::for_innermost_containing_tree();
 

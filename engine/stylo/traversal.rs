@@ -4,14 +4,21 @@
 
 //! Traversing the DOM tree; the bloom filter.
 
-use crate::context::{ElementCascadeInputs, SharedStyleContext, StyleContext};
-use crate::data::{ElementData, ElementStyles, RestyleKind};
+use crate::computed_value_flags::ComputedValueFlags;
+use crate::context::{
+    ElementCascadeInputs, QuirksMode, SequentialStyleScratch, SharedStyleContext, StyleContext,
+    ThreadLocalStyleContext,
+};
+use crate::data::{EagerPseudoStyles, ElementData, ElementStyles, RestyleKind};
 use crate::dom::{OpaqueNode, TElement, TNode};
 use crate::invalidation::element::restyle_hints::RestyleHint;
 use crate::matching::MatchMethods;
 use crate::selector_parser::PseudoElement;
 use crate::sharing::StyleSharingTarget;
-use crate::style_resolver::{PseudoElementResolution, StyleResolverForElement};
+use crate::style_resolver::{
+    PrimaryStyle, PseudoElementResolution, ResolvedElementStyles, ResolvedStyle,
+    StyleResolverForElement,
+};
 use crate::stylist::RuleInclusion;
 use crate::traversal_flags::TraversalFlags;
 use hashbrown::HashMap;
@@ -567,14 +574,41 @@ where
             let mut cascade_inputs = ElementCascadeInputs::new_from_element_data(data);
             important_rules_changed = element.replace_rules(flags, context, &mut cascade_inputs);
 
-            let mut resolver = StyleResolverForElement::new(
-                element,
-                context,
-                RuleInclusion::All,
-                PseudoElementResolution::IfApplicable,
-            );
+            // Sanderling: Try inline-style CoW delta cascade when the element's ONLY pending
+            // hint is `RESTYLE_STYLE_ATTRIBUTE` (guaranteeing its parent style is unchanged)
+            // and it has no eager pseudo-elements.
+            if data.hint.bits() == RestyleHint::RESTYLE_STYLE_ATTRIBUTE.bits()
+                && data.styles.pseudos.is_empty()
+                && !context
+                    .shared
+                    .traversal_flags
+                    .contains(TraversalFlags::ForCSSRuleChanges)
+                && !context.shared.traversal_flags.for_animation_only()
+                && let Some(old_primary) = data.styles.primary.as_deref()
+                && let Some(delta_style) = crate::style_resolver::try_delta_cascade_primary(
+                    element,
+                    context,
+                    old_primary,
+                    &cascade_inputs.primary,
+                )
+            {
+                ResolvedElementStyles {
+                    primary: PrimaryStyle {
+                        style: ResolvedStyle(delta_style),
+                        reused_via_rule_node: false,
+                    },
+                    pseudos: EagerPseudoStyles::default(),
+                }
+            } else {
+                let mut resolver = StyleResolverForElement::new(
+                    element,
+                    context,
+                    RuleInclusion::All,
+                    PseudoElementResolution::IfApplicable,
+                );
 
-            resolver.cascade_styles_with_default_parents(cascade_inputs)
+                resolver.cascade_styles_with_default_parents(cascade_inputs)
+            }
         },
         CascadeOnly => {
             // Skipping full matching, load cascade inputs from previous values.
@@ -620,7 +654,201 @@ where
         },
     };
 
-    element.finish_restyle(context, data, new_styles, important_rules_changed)
+    // Sanderling: Detect mutations to Device root font-relative metrics or quirks-mode
+    // body text color inside `finish_restyle` and immediately bump `style_cache_epoch`
+    // + clear persistent caches so subsequent nodes never observe stale cached values.
+    let had_styles = data.has_styles();
+    let is_root = element.is_root();
+    let is_quirks_body = context.shared.stylist.quirks_mode() == QuirksMode::Quirks
+        && element.is_html_document_body_element();
+    let old_body_color = if is_quirks_body {
+        data.styles
+            .primary
+            .as_ref()
+            .map(|s| *s.get_inherited_text().get_color())
+    } else {
+        None
+    };
+
+    let child_restyle_hint =
+        element.finish_restyle(context, data, new_styles, important_rules_changed);
+
+    let invalidate_device_caches = (is_root
+        && (!had_styles
+            || child_restyle_hint
+                .contains(RestyleHint::RESTYLE_IF_AFFECTED_BY_WM_OR_ANCESTOR_FONT)))
+        || (is_quirks_body
+            && data
+                .styles
+                .primary
+                .as_ref()
+                .map(|s| *s.get_inherited_text().get_color())
+                != old_body_color);
+    if invalidate_device_caches {
+        let new_epoch = context.shared.stylist.bump_style_cache_epoch();
+        context.thread_local.rule_cache.sync_epoch(new_epoch);
+        if let Some(ref mut mpc) = context.thread_local.mpc {
+            mpc.sync_epoch(new_epoch);
+        }
+    }
+
+    child_restyle_hint
+}
+
+/// Sanderling: Outcome of [`restyle_single_style_attribute_element`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SingleElementRestyleResult {
+    /// Styling completed on the single element; no children require traversal.
+    Done,
+    /// The element has been restyled and affected direct children have been marked;
+    /// the caller must fall back to `driver::traverse_dom_with_scratch` for children.
+    NeedsChildTraversal,
+}
+
+/// Sanderling: Single-element inline-style restyle fast path.
+///
+/// Restyles a single already-styled element whose only pending hint is
+/// `RestyleHint::RESTYLE_STYLE_ATTRIBUTE` (no snapshots, no dirty descendants, no eager
+/// pseudo-elements, non-root), reusing `scratch`'s persistent `RuleCache` and `PersistentMpc`
+/// while bypassing `pre_traverse`, `driver::traverse_dom`, `VecDeque`, and O(depth) ancestor
+/// walks.
+#[allow(unsafe_code)]
+pub fn restyle_single_style_attribute_element<E, D>(
+    traversal: &D,
+    element: E,
+    data: &mut ElementData,
+    scratch: &mut SequentialStyleScratch,
+) -> SingleElementRestyleResult
+where
+    E: TElement,
+    D: DomTraversal<E>,
+{
+    let shared = traversal.shared_context();
+    let flags = shared.traversal_flags;
+    debug_assert!(data.has_styles());
+    debug_assert_eq!(data.hint.bits(), RestyleHint::RESTYLE_STYLE_ATTRIBUTE.bits());
+    debug_assert!(data.styles.pseudos.is_empty());
+    debug_assert!(!element.is_root());
+    debug_assert!(!element.has_dirty_descendants());
+    debug_assert!(!element.has_snapshot());
+    debug_assert!(element.matches_user_and_content_rules());
+    debug_assert!(!flags.for_animation_only());
+
+    scratch.sync_epoch(shared.stylist.style_cache_epoch());
+
+    struct ScratchGuard<'a, E: TElement> {
+        tlc: ThreadLocalStyleContext<E>,
+        scratch: &'a mut SequentialStyleScratch,
+    }
+    impl<E: TElement> Drop for ScratchGuard<'_, E> {
+        fn drop(&mut self) {
+            self.tlc.restore_into_scratch(self.scratch);
+        }
+    }
+
+    let tlc = ThreadLocalStyleContext::with_scratch(scratch);
+    let mut guard = ScratchGuard { tlc, scratch };
+    // Avoid the O(depth) ancestor walk in release builds because neither StyleBloom nor
+    // StyleSharingCache is populated on this single-element path.
+    if cfg!(debug_assertions) {
+        guard.tlc.current_dom_depth = element.as_node().depth();
+    }
+
+    let child_restyle_hint = {
+        let mut context = StyleContext {
+            shared,
+            thread_local: &mut guard.tlc,
+        };
+        context.thread_local.statistics.elements_traversed += 1;
+
+        let child_hint = compute_style(
+            &mut context,
+            element,
+            data,
+            RestyleKind::CascadeWithReplacements(RestyleHint::RESTYLE_STYLE_ATTRIBUTE),
+        );
+
+        if data.styles.is_display_none() {
+            unsafe {
+                clear_descendant_data(element);
+            }
+        }
+
+        notify_paint_worklet(&context, data);
+        child_hint
+    };
+
+    let propagated_hint = data.hint.propagate(&flags) | child_restyle_hint;
+    clear_state_after_traversing(element, data, flags);
+
+    if propagated_hint.is_empty()
+        || data.styles.is_display_none()
+        || traversal.leaves_out_children(element, data)
+    {
+        return SingleElementRestyleResult::Done;
+    }
+
+    // Sanderling: For reset-only changes (e.g. transform, opacity, width, height, left, top,
+    // background-color), children only need recascading if a direct child explicitly inherits
+    // a reset property or is unstyled/dirty. Check in-place without enqueueing a traversal
+    // when no child needs work.
+    if propagated_hint.bits() == RestyleHint::RECASCADE_SELF_IF_INHERIT_RESET_STYLE.bits() {
+        let mut any_child_needs_work = false;
+        for child_node in element.traversal_children() {
+            let Some(child) = child_node.as_element() else {
+                continue;
+            };
+            let child_needs_work = match child.borrow_data() {
+                Some(child_data) if child_data.has_styles() => {
+                    child_data
+                        .styles
+                        .primary()
+                        .flags
+                        .contains(ComputedValueFlags::INHERITS_RESET_STYLE)
+                        || child.has_dirty_descendants()
+                        || !child_data.hint.is_empty()
+                        || !child_data.damage.is_empty()
+                },
+                _ => true,
+            };
+            if child_needs_work {
+                any_child_needs_work = true;
+                break;
+            }
+        }
+        if !any_child_needs_work {
+            return SingleElementRestyleResult::Done;
+        }
+    }
+
+    // Propagate `propagated_hint` to direct element children and mark `element` as having
+    // dirty descendants so `traverse_dom_with_scratch` visits only affected children without
+    // re-styling `element` itself (`data.hint` is now empty).
+    let mut any_child_needs_traversal = false;
+    for child_node in element.traversal_children() {
+        let Some(child) = child_node.as_element() else {
+            continue;
+        };
+        let mut child_data = child.mutate_data();
+        let child_data = child_data.as_deref_mut();
+        if let Some(child_data) = child_data {
+            child_data.hint.insert(propagated_hint);
+            if D::element_needs_traversal(child, flags, Some(&*child_data)) {
+                any_child_needs_traversal = true;
+            }
+        } else if D::element_needs_traversal(child, flags, None) {
+            any_child_needs_traversal = true;
+        }
+    }
+
+    if any_child_needs_traversal {
+        unsafe {
+            element.set_dirty_descendants();
+        }
+        SingleElementRestyleResult::NeedsChildTraversal
+    } else {
+        SingleElementRestyleResult::Done
+    }
 }
 
 #[cfg(feature = "servo")]
@@ -631,12 +859,32 @@ where
     use crate::values::generics::image::Image;
     use style_traits::ToCss;
 
+    // Sanderling: Skip touching the Background struct completely when no CSS Paint
+    // Worklets are registered (true on virtually all pages and Speedometer).
+    if context.shared.registered_speculative_painters.is_empty() {
+        return;
+    }
+
     // We speculatively evaluate any paint worklets during styling.
     // This allows us to run paint worklets in parallel with style and layout.
     // Note that this is wasted effort if the size of the node has
     // changed, but in may cases it won't have.
     if let Some(ref values) = data.styles.primary {
-        for image in &values.get_background().background_image.0 {
+        // Sanderling: Elements sharing the default Background struct cannot have a
+        // PaintWorklet background-image; skip scanning the background_image list.
+        let background = values.get_background();
+        if std::ptr::eq(
+            background,
+            context
+                .shared
+                .stylist
+                .device()
+                .default_computed_values()
+                .get_background(),
+        ) {
+            return;
+        }
+        for image in &background.background_image.0 {
             let (name, arguments) = match *image {
                 Image::PaintWorklet(ref worklet) => (&worklet.name, &worklet.arguments),
                 _ => continue,

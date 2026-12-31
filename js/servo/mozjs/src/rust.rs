@@ -990,9 +990,67 @@ pub unsafe fn set_shared_objects(
     crate::engine::set_shared_objects(data, shared)
 }
 
+/// Sanderling: result of a single fused DOM-object class and private-slot lookup.
+#[derive(Clone, Copy)]
+pub enum DomObjectKind {
+    /// Plain DOM object (`JSCLASS_IS_DOMJSCLASS`): `clasp` is its `JSClass`, `private` is
+    /// the raw pointer stored in reserved slot 0 (or null if undefined).
+    Plain {
+        clasp: *const JSClass,
+        private: *const c_void,
+    },
+    /// DOM proxy object (`JSCLASS_IS_PROXY` + `IsProxyHandlerFamily`): `extra` is
+    /// `GetProxyHandlerExtra(obj)` (possibly null), `private` is proxy reserved slot 0.
+    Proxy {
+        extra: *const c_void,
+        private: *const c_void,
+    },
+    /// Cross-compartment / security wrapper (`IsWrapper`).
+    Wrapper,
+    /// Any other non-DOM, non-wrapper JS object.
+    Other,
+}
+
+/// Sanderling: fused lookup of DOM object class/proxy metadata and reserved slot 0 private pointer.
+#[inline]
+pub unsafe fn get_dom_object_kind(obj: *mut JSObject) -> DomObjectKind {
+    crate::engine::dom_object_kind(obj)
+}
+
+/// Sanderling: fast check that `obj` belongs to `cx`'s current entered realm and is not
+/// the realm's global object (`Window`), so wrapping and outerization are no-ops.
+#[inline]
+pub unsafe fn is_same_realm_non_global(
+    cx: &crate::context::JSContext,
+    obj: *mut JSObject,
+) -> bool {
+    crate::engine::is_same_realm_non_global(cx.raw_cx_no_gc(), obj)
+}
+
+/// Sanderling: fast check that `global` is already the global object of `cx`'s current entered realm.
+#[inline]
+pub unsafe fn is_current_global(
+    cx: &crate::context::JSContext,
+    global: *mut JSObject,
+) -> bool {
+    crate::engine::is_current_global(cx.raw_cx_no_gc(), global)
+}
+
+/// Sanderling: whether cross-compartment wrap callbacks (e.g. isolated worlds) are installed on `cx`.
+#[inline]
+pub fn has_wrap_callbacks(cx: &crate::context::JSContext) -> bool {
+    unsafe { crate::engine::has_wrap_callbacks(cx.raw_cx_no_gc()) }
+}
+
 #[inline]
 pub unsafe fn get_object_class(obj: *mut JSObject) -> *const JSClass {
     crate::engine::object_class(obj)
+}
+
+/// Sanderling: whether `obj` already has a JS wrapper object (as opposed to an unexposed shell).
+#[inline]
+pub unsafe fn object_has_js_wrapper(obj: *mut JSObject) -> bool {
+    crate::engine::object_has_js_wrapper(obj)
 }
 
 #[inline]
@@ -1040,7 +1098,18 @@ pub unsafe fn try_to_outerize_object(mut rval: MutableHandleObject) {
 }
 
 #[inline]
-pub unsafe fn maybe_wrap_object(cx: &mut crate::context::JSContext, mut obj: MutableHandleObject) {
+pub unsafe fn maybe_wrap_object(cx: &mut crate::context::JSContext, obj: MutableHandleObject) {
+    // Sanderling: same-realm non-global fast path avoids TLS REALMS lookup and outerization.
+    let raw = *obj;
+    if !raw.is_null() && crate::engine::is_same_realm_non_global(cx.raw_cx_no_gc(), raw) {
+        return;
+    }
+    maybe_wrap_object_slow(cx, obj);
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn maybe_wrap_object_slow(cx: &mut crate::context::JSContext, mut obj: MutableHandleObject) {
     if get_object_realm(*obj) != get_context_realm(cx.raw_cx()) {
         assert!(JS_WrapObject(cx, obj.reborrow()));
     }
@@ -1053,6 +1122,19 @@ pub unsafe fn maybe_wrap_object_value(
     rval: MutableHandleValue,
 ) {
     assert!(rval.is_object());
+    // Sanderling: same-realm non-global fast path avoids TLS REALMS lookup and outerization.
+    if crate::engine::is_same_realm_non_global(cx.raw_cx_no_gc(), rval.to_object()) {
+        return;
+    }
+    maybe_wrap_object_value_slow(cx, rval);
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn maybe_wrap_object_value_slow(
+    cx: &mut crate::context::JSContext,
+    rval: MutableHandleValue,
+) {
     let obj = rval.to_object();
     let realm = get_object_realm(obj);
     if realm != get_context_realm(cx.raw_cx()) {
@@ -1075,9 +1157,9 @@ pub fn maybe_wrap_object_or_null_value(
 
 #[inline]
 pub fn maybe_wrap_value(cx: &mut crate::context::JSContext, rval: MutableHandleValue) {
-    if rval.is_string() {
-        assert!(unsafe { JS_WrapValue(cx, rval) });
-    } else if rval.is_object() {
+    // Sanderling: in J8, strings need no compartment wrapping (`JS_WrapValue` is a no-op
+    // for non-objects); only objects need realm wrapping / Window outerization.
+    if rval.is_object() {
         unsafe { maybe_wrap_object_value(cx, rval) };
     }
 }

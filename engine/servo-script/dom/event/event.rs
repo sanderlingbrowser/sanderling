@@ -10,13 +10,12 @@ use bitflags::bitflags;
 use devtools_traits::{TimelineMarker, TimelineMarkerType};
 use dom_struct::dom_struct;
 use embedder_traits::InputEventResult;
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use keyboard_types::{Key, NamedKey};
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::PointerEventBinding::PointerEventMethods;
 use script_bindings::domstring::TracedDOMString;
-use script_bindings::match_domstring_ascii;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
 use script_bindings::traits::DomEventTrait;
 use servo_base::cross_process_instant::CrossProcessInstant;
@@ -37,11 +36,13 @@ use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
-use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
+use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom, UnrootedDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::document::Document;
 use crate::dom::element::Element;
-use crate::dom::eventtarget::{EventListeners, EventTarget, ListenerPhase};
+use crate::dom::eventtarget::{
+    EventListeners, EventTarget, HAS_BUBBLING_LISTENER, HAS_CAPTURING_LISTENER, ListenerPhase,
+};
 use crate::dom::focusevent::FocusEvent;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::form_controls::htmlinputelement::InputActivationState;
@@ -56,8 +57,9 @@ use crate::dom::window::Window;
 use crate::tasks::task::TaskOnce;
 
 /// Number of event path segments stored inline.
-/// TODO: confirm with benchmarks/real pages this is a good size?
-const EVENT_PATH_INLINE_CAPACITY: usize = 8;
+/// Sanderling: 16 segments cover typical app DOM depths (Window -> Document -> html -> body ->
+/// ~12 nested elements) without spilling `Event::path` to a separate heap allocation.
+const EVENT_PATH_INLINE_CAPACITY: usize = 16;
 
 /// <https://dom.spec.whatwg.org/#concept-event>
 #[dom_struct]
@@ -310,7 +312,7 @@ impl Event {
     fn dispatch_inner(
         &self,
         cx: &mut JSContext,
-        target: &EventTarget,
+        original_target: &EventTarget,
         legacy_target_override: bool,
         legacy_output_did_listeners_throw: Option<&Cell<bool>>,
     ) -> bool {
@@ -320,35 +322,45 @@ impl Event {
         // > the following activation notification steps before dispatching the event:
         if self.is_an_activation_triggering_input_event() {
             // TODO: it is not quite clear what does the spec mean by in a `Document`. https://github.com/whatwg/html/issues/12126
-            if let Some(document) = target.downcast::<Node>().map(|node| node.owner_doc()) {
+            if let Some(document) = original_target
+                .downcast::<Node>()
+                .map(|node| node.owner_doc())
+            {
                 UserActivation::handle_user_activation_notification(&document);
             }
             // From <https://w3c.github.io/event-timing/#set-event-timing-entry-duration>:
             // Step 6.4. Set window’s has dispatched input event to true.
             // Note: Spec refers use of interactionId for this,
             // HTML "activation triggering input event" is a close approximation
-            if let Some(window) = target.global().downcast::<Window>() {
+            if let Some(window) = original_target.global().downcast::<Window>() {
                 window.mark_has_dispatched_input_event();
             }
         }
 
-        let mut target = DomRoot::from_ref(target);
-
-        // Save the original dispatch target. Keyboard default actions need the
-        // element the event was originally fired on, not the retargeted host.
-        let original_target = target.clone();
+        let mut target = DomRoot::from_ref(original_target);
 
         // Step 1. Set event’s dispatch flag.
         self.set_flags(EventFlags::Dispatch);
+
+        // Sanderling: snapshot event type and legacy fallback type once per dispatch instead of
+        // cloning `Atom` repeatedly across ancestors and invoke phases.
+        let event_type = self.type_();
+        let legacy_type = if self.is_trusted.get() {
+            legacy_event_type(&event_type)
+        } else {
+            None
+        };
 
         // From <https://www.w3.org/TR/largest-contentful-paint/#sec-modifications-DOM>
         // > Right after step 1, we add the following step:
         // > > If target’s relevant global object is a Window object, event’s
         // > > type is scroll and its isTrusted is true, set target’s relevant
         // > > global object’s has dispatched scroll event to true.
-        if let Some(window) = target.global().downcast::<Window>() &&
-            self.type_() == *"scroll" &&
-            self.is_trusted.get()
+        // Sanderling: check `is_trusted` and `event_type` before `target.global()` to avoid a
+        // TLS realm lookup + `DomRoot<GlobalScope>` on 99.99% of events.
+        if self.is_trusted.get() &&
+            event_type == *"scroll" &&
+            let Some(window) = target.global().downcast::<Window>()
         {
             window.mark_has_dispatched_scroll_event();
         }
@@ -356,14 +368,14 @@ impl Event {
         // Step 2. Let targetOverride be target, if legacy target override flag is not given,
         // and target’s associated Document otherwise.
         let target_override_document; // upcasted EventTarget's lifetime depends on this
-        let target_override = if legacy_target_override {
+        let target_override: &EventTarget = if legacy_target_override {
             target_override_document = target
                 .downcast::<Window>()
                 .expect("legacy_target_override must be true only when target is a Window")
                 .Document();
-            DomRoot::from_ref(target_override_document.upcast::<EventTarget>())
+            target_override_document.upcast::<EventTarget>()
         } else {
-            target.clone()
+            &target
         };
 
         // Step 3. Let activationTarget be null.
@@ -396,16 +408,12 @@ impl Event {
 
             // Step 6.3. Append to an event path with event, target, targetOverride, relatedTarget,
             // touchTargets, and false.
-            self.append_to_path(
-                &target,
-                Some(target_override.upcast::<EventTarget>()),
-                related_target.as_deref(),
-                false,
-            );
+            let mut path_phase_mask = target.listener_phase_mask();
+            self.append_to_path(&target, Some(target_override), related_target.as_deref(), false);
 
             // Step 6.4. Let isActivationEvent be true, if event is a MouseEvent object and event’s
             // type attribute is "click"; otherwise false.
-            let is_activation_event = self.is::<MouseEvent>() && self.type_() == atom!("click");
+            let is_activation_event = self.is::<MouseEvent>() && event_type == atom!("click");
 
             // Step 6.5. If isActivationEvent is true and target has activation behavior,
             // then set activationTarget to target.
@@ -416,154 +424,161 @@ impl Event {
                 activation_target = Some(DomRoot::from_ref(element));
             }
 
-            // Step 6.6. Let slottable be target, if target is a slottable and is assigned, and null otherwise.
-            let mut slottable = if target
-                .downcast::<Node>()
-                .and_then(Node::assigned_slot)
-                .is_some()
+            // Sanderling: track whether any segment after index 0 retargeted across a shadow
+            // boundary so light-DOM events skip `target_indices` allocation and backward scans.
+            let mut has_shadow_retargeting = false;
             {
-                Some(target.clone())
-            } else {
-                None
-            };
+                let no_gc = cx.no_gc();
 
-            // Step 6.7. Let slot-in-closed-tree be false
-            let mut slot_in_closed_tree = false;
-
-            // Step 6.8. Let parent be the result of invoking target’s get the parent with event.
-            let mut parent_or_none = target.get_the_parent(self);
-            let mut done = false;
-
-            let target_root_of = |target: &EventTarget| {
-                target
+                // Step 6.6. Let slottable be target, if target is a slottable and is assigned, and null otherwise.
+                let mut slottable = target
                     .downcast::<Node>()
-                    .map(|node| node.GetRootNode(&GetRootNodeOptions::empty()))
-            };
-            let mut target_root = target_root_of(&target);
+                    .and_then(|node| node.assigned_slot_unrooted(no_gc))
+                    .is_some();
 
-            // Step 6.9. While parent is non-null:
-            while let Some(parent) = parent_or_none.clone() {
-                // Step 6.9.1. If slottable is non-null:
-                if slottable.is_some() {
-                    // Step 6.9.1.1. Assert: parent is a slot.
-                    let slot = parent
-                        .downcast::<HTMLSlotElement>()
-                        .expect("parent of slottable is not a slot");
+                // Step 6.7. Let slot-in-closed-tree be false
+                let mut slot_in_closed_tree = false;
 
-                    // Step 6.9.1.2. Set slottable to null.
-                    slottable = None;
+                // Step 6.8. Let parent be the result of invoking target’s get the parent with event.
+                let mut parent_or_none = target.get_the_parent_unrooted(no_gc, self, &event_type);
+                let mut done = false;
 
-                    // Step 6.9.1.3. If parent’s root is a shadow root whose mode is "closed",
-                    // then set slot-in-closed-tree to true.
-                    if slot
-                        .containing_shadow_root()
-                        .is_some_and(|root| root.Mode() == ShadowRootMode::Closed)
-                    {
-                        slot_in_closed_tree = true;
+                enum TargetRoot {
+                    None,
+                    Document,
+                    Other(DomRoot<Node>),
+                }
+                let target_root_of = |target: &EventTarget| match target.downcast::<Node>() {
+                    // Sanderling: O(1) root for connected light-DOM nodes (no ancestor walk or `DomRoot`).
+                    Some(node) if node.is_in_a_document_tree() => TargetRoot::Document,
+                    Some(node) => TargetRoot::Other(node.GetRootNode(&GetRootNodeOptions::empty())),
+                    None => TargetRoot::None,
+                };
+                let mut target_root = target_root_of(&target);
+
+                // Step 6.9. While parent is non-null:
+                while let Some(parent) = parent_or_none.take() {
+                    // Step 6.9.1. If slottable is non-null:
+                    if slottable {
+                        // Step 6.9.1.1. Assert: parent is a slot.
+                        let slot = parent
+                            .downcast::<HTMLSlotElement>()
+                            .expect("parent of slottable is not a slot");
+
+                        // Step 6.9.1.2. Set slottable to null.
+                        slottable = false;
+
+                        // Step 6.9.1.3. If parent’s root is a shadow root whose mode is "closed",
+                        // then set slot-in-closed-tree to true.
+                        if slot
+                            .containing_shadow_root()
+                            .is_some_and(|root| root.Mode() == ShadowRootMode::Closed)
+                        {
+                            slot_in_closed_tree = true;
+                        }
                     }
-                }
 
-                // Step 6.9.2. If parent is a slottable and is assigned, then set slottable to parent.
-                if parent
-                    .downcast::<Node>()
-                    .and_then(Node::assigned_slot)
-                    .is_some()
-                {
-                    slottable = Some(parent.clone());
-                }
+                    // Step 6.9.2. If parent is a slottable and is assigned, then set slottable to parent.
+                    if parent
+                        .downcast::<Node>()
+                        .and_then(|node| node.assigned_slot_unrooted(no_gc))
+                        .is_some()
+                    {
+                        slottable = true;
+                    }
 
-                // Step 6.9.3. Let relatedTarget be the result of retargeting event’s relatedTarget against parent.
-                let related_target = event_related_target
-                    .as_ref()
-                    .map(|related_target| related_target.retarget(&parent));
+                    // Step 6.9.3. Let relatedTarget be the result of retargeting event’s relatedTarget against parent.
+                    let related_target = event_related_target
+                        .as_ref()
+                        .map(|related_target| related_target.retarget(&**parent));
 
-                // Step 6.9.4. Let touchTargets be a new list.
-                // TODO
+                    // Step 6.9.4. Let touchTargets be a new list.
+                    // TODO
 
-                // Step 6.9.5. For each touchTarget of event’s touch target list, append the result of retargeting
-                // touchTarget against parent to touchTargets.
-                // TODO
+                    // Step 6.9.5. For each touchTarget of event’s touch target list, append the result of retargeting
+                    // touchTarget against parent to touchTargets.
+                    // TODO
 
-                // Step 6.9.6. If parent is a Window object, or parent is a node and target’s root is a
-                // shadow-including inclusive ancestor of parent:
-                let root_is_shadow_inclusive_ancestor =
-                    match (parent.downcast::<Node>(), target_root.as_ref()) {
-                        (Some(parent_node), Some(root)) => {
+                    // Step 6.9.6. If parent is a Window object, or parent is a node and target’s root is a
+                    // shadow-including inclusive ancestor of parent:
+                    let root_is_shadow_inclusive_ancestor =
+                        match (parent.downcast::<Node>(), &target_root) {
                             // Fast path: when `target` is a connected node outside any shadow
                             // tree, its root is the Document. Every node reached by walking up
                             // from `target` shares that document, so the Document is always a
-                            // shadow-including inclusive ancestor of `parent`. This avoids an
-                            // O(depth) ancestor walk here, which otherwise makes building the
-                            // path O(depth^2).
-                            root.is::<Document>() ||
+                            // shadow-including inclusive ancestor of `parent`.
+                            (Some(_), TargetRoot::Document) => true,
+                            (Some(parent_node), TargetRoot::Other(root)) => {
                                 root.is_shadow_including_inclusive_ancestor_of(parent_node)
-                        },
-                        _ => false,
-                    };
-                if parent.is::<Window>() || root_is_shadow_inclusive_ancestor {
-                    // Step 6.9.6.1. If isActivationEvent is true, event’s bubbles attribute is true, activationTarget
-                    // is null, and parent has activation behavior, then set activationTarget to parent.
-                    if is_activation_event &&
-                        activation_target.is_none() &&
-                        self.bubbles.get() &&
-                        let Some(element) = parent.downcast::<Element>() &&
-                        element.as_maybe_activatable().is_some()
-                    {
-                        activation_target = Some(DomRoot::from_ref(element));
+                            },
+                            _ => false,
+                        };
+                    if parent.is::<Window>() || root_is_shadow_inclusive_ancestor {
+                        // Step 6.9.6.1. If isActivationEvent is true, event’s bubbles attribute is true, activationTarget
+                        // is null, and parent has activation behavior, then set activationTarget to parent.
+                        if is_activation_event &&
+                            activation_target.is_none() &&
+                            self.bubbles.get() &&
+                            let Some(element) = parent.downcast::<Element>() &&
+                            element.as_maybe_activatable().is_some()
+                        {
+                            activation_target = Some(DomRoot::from_ref(element));
+                        }
+
+                        // Step 6.9.6.2. Append to an event path with event, parent, null, relatedTarget, touchTargets,
+                        // and slot-in-closed-tree.
+                        path_phase_mask |= parent.listener_phase_mask();
+                        self.append_to_path(
+                            &**parent,
+                            None,
+                            related_target.as_deref(),
+                            slot_in_closed_tree,
+                        );
+                    }
+                    // Step 6.9.7. Otherwise, if parent is relatedTarget, then set parent to null.
+                    else if related_target.as_deref() == Some(&**parent) {
+                        // NOTE: This causes some lifetime shenanigans. Instead of making things complicated,
+                        // we just remember to treat parent as null later
+                        done = true;
+                    }
+                    // Step 6.9.8. Otherwise:
+                    else {
+                        // Step 6.9.8.1. Set target to parent.
+                        target = DomRoot::from_ref(&**parent);
+                        // `target` changed, so its cached root node is stale.
+                        target_root = target_root_of(&target);
+                        has_shadow_retargeting = true;
+
+                        // Step 6.9.8.2. If isActivationEvent is true, activationTarget is null, and target has
+                        // activation behavior, then set activationTarget to target.
+                        if is_activation_event &&
+                            activation_target.is_none() &&
+                            let Some(element) = parent.downcast::<Element>() &&
+                            element.as_maybe_activatable().is_some()
+                        {
+                            activation_target = Some(DomRoot::from_ref(element));
+                        }
+
+                        // Step 6.9.8.3. Append to an event path with event, parent, target, relatedTarget,
+                        // touchTargets, and slot-in-closed-tree.
+                        path_phase_mask |= parent.listener_phase_mask();
+                        self.append_to_path(
+                            &**parent,
+                            Some(&target),
+                            related_target.as_deref(),
+                            slot_in_closed_tree,
+                        );
                     }
 
-                    // Step 6.9.6.2. Append to an event path with event, parent, null, relatedTarget, touchTargets,
-                    // and slot-in-closed-tree.
-                    self.append_to_path(
-                        &parent,
-                        None,
-                        related_target.as_deref(),
-                        slot_in_closed_tree,
-                    );
-                }
-                // Step 6.9.7. Otherwise, if parent is relatedTarget, then set parent to null.
-                else if Some(&parent) == related_target.as_ref() {
-                    // NOTE: This causes some lifetime shenanigans. Instead of making things complicated,
-                    // we just remember to treat parent as null later
-                    done = true;
-                }
-                // Step 6.9.8. Otherwise:
-                else {
-                    // Step 6.9.8.1. Set target to parent.
-                    target = parent.clone();
-                    // `target` changed, so its cached root node is stale.
-                    target_root = target_root_of(&target);
-
-                    // Step 6.9.8.2. If isActivationEvent is true, activationTarget is null, and target has
-                    // activation behavior, then set activationTarget to target.
-                    if is_activation_event &&
-                        activation_target.is_none() &&
-                        let Some(element) = parent.downcast::<Element>() &&
-                        element.as_maybe_activatable().is_some()
-                    {
-                        activation_target = Some(DomRoot::from_ref(element));
+                    // Step 6.9.9. If parent is non-null, then set parent to the result of invoking parent’s
+                    // get the parent with event
+                    if !done {
+                        parent_or_none = parent.get_the_parent_unrooted(no_gc, self, &event_type);
                     }
 
-                    // Step 6.9.8.3. Append to an event path with event, parent, target, relatedTarget,
-                    // touchTargets, and slot-in-closed-tree.
-                    self.append_to_path(
-                        &parent,
-                        Some(&target),
-                        related_target.as_deref(),
-                        slot_in_closed_tree,
-                    );
+                    // Step 6.9.10. Set slot-in-closed-tree to false.
+                    slot_in_closed_tree = false;
                 }
-
-                // Step 6.9.9. If parent is non-null, then set parent to the result of invoking parent’s
-                // get the parent with event
-                if !done {
-                    parent_or_none = parent.get_the_parent(self);
-                } else {
-                    parent_or_none = None;
-                }
-
-                // Step 6.9.10. Set slot-in-closed-tree to false.
-                slot_in_closed_tree = false;
             }
 
             // Step 6.10. Let clearTargetsStruct be the last struct in event’s path whose shadow-adjusted target
@@ -572,14 +587,16 @@ impl Event {
             // clearTargetsStruct’s relatedTarget, or an EventTarget object in clearTargetsStruct’s
             // touch target list is a node and its root is a shadow root; otherwise false.
             // TODO: Handle touch target list
-            clear_targets = self
-                .path
-                .borrow()
-                .iter()
-                .rev()
-                .find(|segment| segment.shadow_adjusted_target.is_some())
-                // This is "clearTargetsStruct"
-                .is_some_and(|clear_targets| {
+            clear_targets = {
+                let path = self.path.borrow();
+                let clear_targets_struct = if !has_shadow_retargeting {
+                    path.first()
+                } else {
+                    path.iter()
+                        .rev()
+                        .find(|segment| segment.shadow_adjusted_target.is_some())
+                };
+                clear_targets_struct.is_some_and(|clear_targets| {
                     clear_targets
                         .shadow_adjusted_target
                         .as_ref()
@@ -590,7 +607,8 @@ impl Event {
                             .as_ref()
                             .and_then(|target| target.downcast::<Node>())
                             .is_some_and(Node::is_in_a_shadow_tree)
-                });
+                })
+            };
 
             // Step 6.12. If activationTarget is non-null and activationTarget has legacy-pre-activation behavior,
             // then run activationTarget’s legacy-pre-activation behavior.
@@ -604,83 +622,128 @@ impl Event {
                     .and_then(|activatable| activatable.legacy_pre_activation_behavior(cx));
             }
 
-            #[cfg(not(feature = "devtools"))]
-            let timeline_window: Option<DomRoot<Window>> = None;
-            #[cfg(feature = "devtools")]
-            let timeline_window = DomRoot::downcast::<Window>(target.global())
-                .filter(|window| window.need_emit_timeline_marker(TimelineMarkerType::DOMEvent));
+            let any_capture_listener = (path_phase_mask & HAS_CAPTURING_LISTENER) != 0;
+            let any_bubble_listener = (path_phase_mask & HAS_BUBBLING_LISTENER) != 0;
 
-            // Precompute, for each segment, the index of the segment whose shadow-adjusted
-            // target applies to it (its own, or the nearest preceding one that is non-null).
-            // "invoke" uses this to set event.target so resolving it once here turns invoke's
-            // per-segment backward scan which made dispatch O(path^2) into O(path). Indices
-            // keep this free of unrooted GC pointers: the targets stay reachable through the
-            // traced `self.path`.
-            let target_indices: SmallVec<[usize; EVENT_PATH_INLINE_CAPACITY]> = {
+            // Sanderling: fast path when no target on the path has any registered listener at all.
+            // Preserve the exact final `event.target` and `event.related_target` that Step 6.14
+            // would set (required by post-dispatch default actions and `event.target` readers).
+            if !any_capture_listener && !any_bubble_listener && legacy_type.is_none() {
                 let path = self.path.borrow();
-                let mut current = 0;
-                let mut indices = SmallVec::with_capacity(path.len());
+                if !path.is_empty() {
+                    let (last_idx, target_idx) = if !has_shadow_retargeting {
+                        (if self.bubbles.get() { path.len() - 1 } else { 0 }, 0)
+                    } else {
+                        let last_idx = if self.bubbles.get() {
+                            path.len() - 1
+                        } else {
+                            path.iter()
+                                .rposition(|segment| segment.shadow_adjusted_target.is_some())
+                                .unwrap_or(0)
+                        };
+                        let target_idx = path[..=last_idx]
+                            .iter()
+                            .rposition(|segment| segment.shadow_adjusted_target.is_some())
+                            .unwrap_or(0);
+                        (last_idx, target_idx)
+                    };
+                    self.target
+                        .set(path[target_idx].shadow_adjusted_target.as_deref());
+                    self.related_target
+                        .set(path[last_idx].related_target.as_deref());
+                }
+            } else {
+                #[cfg(not(feature = "devtools"))]
+                let timeline_window: Option<DomRoot<Window>> = None;
+                #[cfg(feature = "devtools")]
+                let timeline_window = DomRoot::downcast::<Window>(target.global())
+                    .filter(|window| window.need_emit_timeline_marker(TimelineMarkerType::DOMEvent));
+
+                let path = self.path.borrow();
+                // Precompute, for each segment, the index of the segment whose shadow-adjusted
+                // target applies to it (its own, or the nearest preceding one that is non-null).
+                // Sanderling: when no shadow retargeting occurred, index 0 applies to every segment
+                // so we skip constructing `target_indices` completely.
+                let target_indices: Option<SmallVec<[usize; 32]>> = has_shadow_retargeting.then(|| {
+                    let mut current = 0;
+                    let mut indices = SmallVec::with_capacity(path.len());
+                    for (index, segment) in path.iter().enumerate() {
+                        if segment.shadow_adjusted_target.is_some() {
+                            current = index;
+                        }
+                        indices.push(current);
+                    }
+                    indices
+                });
+
+                // Step 6.13. For each struct in event’s path, in reverse order:
+                // Sanderling: skip the entire capture walk when no ancestor has a capture listener.
+                if any_capture_listener || legacy_type.is_some() {
+                    for (index, segment) in path.iter().enumerate().rev() {
+                        // Step 6.13.1. If struct’s shadow-adjusted target is non-null, then set event’s
+                        // eventPhase attribute to AT_TARGET.
+                        if segment.shadow_adjusted_target.is_some() {
+                            self.phase.set(EventPhase::AtTarget);
+                        }
+                        // Step 6.13.2. Otherwise, set event’s eventPhase attribute to CAPTURING_PHASE.
+                        else {
+                            self.phase.set(EventPhase::Capturing);
+                        }
+
+                        let target_idx = target_indices
+                            .as_ref()
+                            .map_or(0, |indices| indices[index]);
+
+                        // Step 6.13.3. Invoke with struct, event, "capturing", and legacyOutputDidListenersThrowFlag if given.
+                        invoke(
+                            cx,
+                            segment,
+                            path[target_idx].shadow_adjusted_target.as_deref(),
+                            self,
+                            &event_type,
+                            legacy_type.as_ref(),
+                            ListenerPhase::Capturing,
+                            timeline_window.as_deref(),
+                            legacy_output_did_listeners_throw,
+                        )
+                    }
+                }
+
+                // Step 6.14. For each struct in event’s path:
                 for (index, segment) in path.iter().enumerate() {
+                    // Step 6.14.1. If struct’s shadow-adjusted target is non-null, then set event’s
+                    // eventPhase attribute to AT_TARGET.
                     if segment.shadow_adjusted_target.is_some() {
-                        current = index;
+                        self.phase.set(EventPhase::AtTarget);
                     }
-                    indices.push(current);
-                }
-                indices
-            };
+                    // Step 6.14.2. Otherwise:
+                    else {
+                        // Step 6.14.2.1. If event’s bubbles attribute is false, then continue.
+                        if !self.bubbles.get() {
+                            continue;
+                        }
 
-            // Step 6.13. For each struct in event’s path, in reverse order:
-            for (index, segment) in self.path.borrow().iter().enumerate().rev() {
-                // Step 6.13.1. If struct’s shadow-adjusted target is non-null, then set event’s
-                // eventPhase attribute to AT_TARGET.
-                if segment.shadow_adjusted_target.is_some() {
-                    self.phase.set(EventPhase::AtTarget);
-                }
-                // Step 6.13.2. Otherwise, set event’s eventPhase attribute to CAPTURING_PHASE.
-                else {
-                    self.phase.set(EventPhase::Capturing);
-                }
-
-                // Step 6.13.3. Invoke with struct, event, "capturing", and legacyOutputDidListenersThrowFlag if given.
-                invoke(
-                    cx,
-                    segment,
-                    target_indices[index],
-                    self,
-                    ListenerPhase::Capturing,
-                    timeline_window.as_deref(),
-                    legacy_output_did_listeners_throw,
-                )
-            }
-
-            // Step 6.14. For each struct in event’s path:
-            for (index, segment) in self.path.borrow().iter().enumerate() {
-                // Step 6.14.1. If struct’s shadow-adjusted target is non-null, then set event’s
-                // eventPhase attribute to AT_TARGET.
-                if segment.shadow_adjusted_target.is_some() {
-                    self.phase.set(EventPhase::AtTarget);
-                }
-                // Step 6.14.2. Otherwise:
-                else {
-                    // Step 6.14.2.1. If event’s bubbles attribute is false, then continue.
-                    if !self.bubbles.get() {
-                        continue;
+                        // Step 6.14.2.2. Set event’s eventPhase attribute to BUBBLING_PHASE.
+                        self.phase.set(EventPhase::Bubbling);
                     }
 
-                    // Step 6.14.2.2. Set event’s eventPhase attribute to BUBBLING_PHASE.
-                    self.phase.set(EventPhase::Bubbling);
-                }
+                    let target_idx = target_indices
+                        .as_ref()
+                        .map_or(0, |indices| indices[index]);
 
-                // Step 6.14.3. Invoke with struct, event, "bubbling", and legacyOutputDidListenersThrowFlag if given.
-                invoke(
-                    cx,
-                    segment,
-                    target_indices[index],
-                    self,
-                    ListenerPhase::Bubbling,
-                    timeline_window.as_deref(),
-                    legacy_output_did_listeners_throw,
-                );
+                    // Step 6.14.3. Invoke with struct, event, "bubbling", and legacyOutputDidListenersThrowFlag if given.
+                    invoke(
+                        cx,
+                        segment,
+                        path[target_idx].shadow_adjusted_target.as_deref(),
+                        self,
+                        &event_type,
+                        legacy_type.as_ref(),
+                        ListenerPhase::Bubbling,
+                        timeline_window.as_deref(),
+                        legacy_output_did_listeners_throw,
+                    );
+                }
             }
         }
 
@@ -827,20 +890,33 @@ impl Event {
         }
 
         // > and whose type is one of:
-        let event_type = self.Type();
-        match_domstring_ascii!(event_type,
+        // Sanderling: match the `Atom` string slice directly without allocating a `DOMString`.
+        let event_type = self.type_.borrow();
+        match &**event_type {
             // > - "keydown", provided the key is neither the Esc key nor a shortcut key reserved by the user agent;
-            "keydown" => self.downcast::<KeyboardEvent>().expect("`Event` with type `keydown` should be a `KeyboardEvent` interface").key() != Key::Named(NamedKey::Escape),
+            "keydown" => {
+                self.downcast::<KeyboardEvent>()
+                    .expect("`Event` with type `keydown` should be a `KeyboardEvent` interface")
+                    .key() != Key::Named(NamedKey::Escape)
+            },
             // > - "mousedown";
             "mousedown" => true,
             // > - "pointerdown", provided the event's pointerType is "mouse";
-            "pointerdown" => self.downcast::<PointerEvent>().expect("`Event` with type `pointerdown` should be a `PointerEvent` interface").PointerType().eq("mouse"),
+            "pointerdown" => self
+                .downcast::<PointerEvent>()
+                .expect("`Event` with type `pointerdown` should be a `PointerEvent` interface")
+                .PointerType()
+                .eq("mouse"),
             // > - "pointerup", provided the event's pointerType is not "mouse"; or
-            "pointerup" => !self.downcast::<PointerEvent>().expect("`Event` with type `pointerup` should be a `PointerEvent` interface").PointerType().eq("mouse"),
+            "pointerup" => !self
+                .downcast::<PointerEvent>()
+                .expect("`Event` with type `pointerup` should be a `PointerEvent` interface")
+                .PointerType()
+                .eq("mouse"),
             // > - "touchend".
             "touchend" => true,
             _ => false,
-        )
+        }
     }
 
     /// <https://dom.spec.whatwg.org/#firing-events>
@@ -960,14 +1036,35 @@ impl EventMethods<crate::DomTypeHolder> for Event {
         self.target.get()
     }
 
+    /// Sanderling: zero-root companion for `Event.target` JS bindings.
+    #[inline]
+    fn GetTargetUnrooted<'a>(&self, no_gc: &'a NoGC) -> Option<UnrootedDom<'a, EventTarget>> {
+        self.target.get_unrooted(no_gc)
+    }
+
     /// <https://dom.spec.whatwg.org/#dom-event-srcelement>
     fn GetSrcElement(&self) -> Option<DomRoot<EventTarget>> {
         self.target.get()
     }
 
+    /// Sanderling: zero-root companion for `Event.srcElement` JS bindings.
+    #[inline]
+    fn GetSrcElementUnrooted<'a>(&self, no_gc: &'a NoGC) -> Option<UnrootedDom<'a, EventTarget>> {
+        self.target.get_unrooted(no_gc)
+    }
+
     /// <https://dom.spec.whatwg.org/#dom-event-currenttarget>
     fn GetCurrentTarget(&self) -> Option<DomRoot<EventTarget>> {
         self.current_target.get()
+    }
+
+    /// Sanderling: zero-root companion for `Event.currentTarget` JS bindings.
+    #[inline]
+    fn GetCurrentTargetUnrooted<'a>(
+        &self,
+        no_gc: &'a NoGC,
+    ) -> Option<UnrootedDom<'a, EventTarget>> {
+        self.current_target.get_unrooted(no_gc)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-event-composedpath>
@@ -1342,23 +1439,35 @@ impl TaskOnce for SimpleEventTask {
     }
 }
 
+/// Sanderling: returns the legacy webkit-prefixed event name for trusted animation/transition
+/// events (DOM spec invoke Step 9.2), computed once per dispatch.
+fn legacy_event_type(event_type: &Atom) -> Option<Atom> {
+    Some(match *event_type {
+        atom!("animationend") => atom!("webkitAnimationEnd"),
+        atom!("animationiteration") => atom!("webkitAnimationIteration"),
+        atom!("animationstart") => atom!("webkitAnimationStart"),
+        atom!("transitionend") => atom!("webkitTransitionEnd"),
+        atom!("transitionrun") => atom!("webkitTransitionRun"),
+        _ => return None,
+    })
+}
+
 /// <https://dom.spec.whatwg.org/#concept-event-listener-invoke>
+#[expect(clippy::too_many_arguments)]
 fn invoke(
     cx: &mut JSContext,
     segment: &EventPathSegment,
-    resolved_target_index: usize,
+    resolved_target: Option<&EventTarget>,
     event: &Event,
+    event_type: &Atom,
+    legacy_type: Option<&Atom>,
     phase: ListenerPhase,
     timeline_window: Option<&Window>,
     legacy_output_did_listeners_throw: Option<&Cell<bool>>,
 ) {
     // Step 1. Set event’s target to the shadow-adjusted target of the last struct in event’s path,
     // that is either struct or preceding struct, whose shadow-adjusted target is non-null.
-    event.target.set(
-        event.path.borrow()[resolved_target_index]
-            .shadow_adjusted_target
-            .as_deref(),
-    );
+    event.target.set(resolved_target);
 
     // Step 2. Set event’s relatedTarget to struct’s relatedTarget.
     event.related_target.set(segment.related_target.as_deref());
@@ -1370,11 +1479,53 @@ fn invoke(
         return;
     }
 
+    // Sanderling: O(1) bitmask fast-reject before pushing a GC root or touching `handlers`.
+    let phase_bit = match phase {
+        ListenerPhase::Capturing => HAS_CAPTURING_LISTENER,
+        ListenerPhase::Bubbling => HAS_BUBBLING_LISTENER,
+    };
+    if (segment.invocation_target.listener_phase_mask() & phase_bit) == 0 {
+        return;
+    }
+
+    // Sanderling: fused phase check + single hash lookup returning cloned listeners only when
+    // at least one active listener matches `event_type` and `phase`.
+    rooted!(&in(cx) let listeners = segment.invocation_target.get_listeners_for_phase(event_type, phase));
+    let Some(ref listeners) = *listeners else {
+        let Some(legacy_type) = legacy_type else {
+            return;
+        };
+        if segment.invocation_target.has_listeners_for(event_type) {
+            return;
+        }
+        rooted!(&in(cx) let legacy_listeners = segment
+            .invocation_target
+            .get_listeners_for_phase(legacy_type, phase));
+        let Some(ref legacy_listeners) = *legacy_listeners else {
+            return;
+        };
+        event.current_target.set(Some(&segment.invocation_target));
+        // Sanderling: `listeners` only has those for the original type. As published, listeners for
+        // the old names were never called, and pop-ups that wait for one before they go stayed,
+        // invisible, and took all clicks.
+        *event.type_.borrow_mut() = legacy_type.clone();
+        inner_invoke(
+            cx,
+            event,
+            &segment.invocation_target,
+            legacy_type,
+            legacy_listeners,
+            phase,
+            segment.invocation_target_in_shadow_tree,
+            timeline_window,
+            legacy_output_did_listeners_throw,
+        );
+        *event.type_.borrow_mut() = event_type.clone();
+        return;
+    };
+
     // Step 5. Initialize event’s currentTarget attribute to struct’s invocation target.
     event.current_target.set(Some(&segment.invocation_target));
-
-    // Step 6. Let listeners be a clone of event’s currentTarget attribute value’s event listener list.
-    rooted!(&in(cx) let listeners = segment.invocation_target.get_listeners_for(&event.type_()));
 
     // Step 7. Let invocationTargetInShadowTree be struct’s invocation-target-in-shadow-tree.
     let invocation_target_in_shadow_tree = segment.invocation_target_in_shadow_tree;
@@ -1384,7 +1535,9 @@ fn invoke(
     let found = inner_invoke(
         cx,
         event,
-        &listeners,
+        &segment.invocation_target,
+        event_type,
+        listeners,
         phase,
         invocation_target_in_shadow_tree,
         timeline_window,
@@ -1392,48 +1545,40 @@ fn invoke(
     );
 
     // Step 9. If found is false and event’s isTrusted attribute is true:
-    if !found && event.is_trusted.get() {
-        // Step 9.1 Let originalEventType be event’s type attribute value.
-        let original_type = event.type_();
+    if !found && let Some(legacy_type) = legacy_type {
+        rooted!(&in(cx) let legacy_listeners = segment
+            .invocation_target
+            .get_listeners_for_phase(legacy_type, phase));
+        if let Some(ref legacy_listeners) = *legacy_listeners {
+            *event.type_.borrow_mut() = legacy_type.clone();
 
-        // Step 9.2 If event’s type attribute value is a match for any of the strings in the first column
-        // in the following table, set event’s type attribute value to the string in the second column on
-        // the same row as the matching string, and return otherwise.
-        let legacy_type = match event.type_() {
-            atom!("animationend") => atom!("webkitAnimationEnd"),
-            atom!("animationiteration") => atom!("webkitAnimationIteration"),
-            atom!("animationstart") => atom!("webkitAnimationStart"),
-            atom!("transitionend") => atom!("webkitTransitionEnd"),
-            atom!("transitionrun") => atom!("webkitTransitionRun"),
-            _ => return,
-        };
-        // Sanderling: `listeners` only has those for the original type. As published, listeners for
-        // the old names were never called, and pop-ups that wait for one before they go stayed,
-        // invisible, and took all clicks.
-        rooted!(&in(cx) let listeners = segment.invocation_target.get_listeners_for(&legacy_type));
-        *event.type_.borrow_mut() = legacy_type;
+            // Step 9.3 Inner invoke with event, listeners, phase, invocationTargetInShadowTree,
+            // and legacyOutputDidListenersThrowFlag if given.
+            inner_invoke(
+                cx,
+                event,
+                &segment.invocation_target,
+                legacy_type,
+                legacy_listeners,
+                phase,
+                invocation_target_in_shadow_tree,
+                timeline_window,
+                legacy_output_did_listeners_throw,
+            );
 
-        // Step 9.3 Inner invoke with event, listeners, phase, invocationTargetInShadowTree,
-        // and legacyOutputDidListenersThrowFlag if given.
-        inner_invoke(
-            cx,
-            event,
-            &listeners,
-            phase,
-            invocation_target_in_shadow_tree,
-            timeline_window,
-            legacy_output_did_listeners_throw,
-        );
-
-        // Step 9.4 Set event’s type attribute value to originalEventType.
-        *event.type_.borrow_mut() = original_type;
+            // Step 9.4 Set event’s type attribute value to originalEventType.
+            *event.type_.borrow_mut() = event_type.clone();
+        }
     }
 }
 
 /// <https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke>
+#[expect(clippy::too_many_arguments)]
 fn inner_invoke(
     cx: &mut JSContext,
     event: &Event,
+    event_target: &EventTarget,
+    event_type: &Atom,
     listeners: &EventListeners,
     phase: ListenerPhase,
     invocation_target_in_shadow_tree: bool,
@@ -1445,7 +1590,13 @@ fn inner_invoke(
 
     // Step 2. For each listener in listeners, whose removed is false:
     for listener in listeners.iter() {
-        if listener.borrow().removed() {
+        // Sanderling: snapshot all listener metadata flags in one `RefCell::borrow` instead of
+        // borrowing `listener` five separate times per invocation.
+        let (removed, entry_phase, once, passive) = {
+            let entry = listener.borrow();
+            (entry.removed(), entry.phase(), entry.once(), entry.passive())
+        };
+        if removed {
             continue;
         }
 
@@ -1456,23 +1607,19 @@ fn inner_invoke(
 
         // Step 2.3 If phase is "capturing" and listener’s capture is false, then continue.
         // Step 2.4 If phase is "bubbling" and listener’s capture is true, then continue.
-        if listener.borrow().phase() != phase {
+        if entry_phase != phase {
             continue;
         }
 
-        let event_target = event
-            .GetCurrentTarget()
-            .expect("event target was initialized as part of \"invoke\"");
-
         // Step 2.5 If listener’s once is true, then remove an event listener given event’s currentTarget
         // attribute value and listener.
-        if listener.borrow().once() {
-            event_target.remove_listener(&event.type_(), listener);
+        if once {
+            event_target.remove_listener(event_type, listener);
         }
 
         rooted!(&in(cx) let compiled_listener = listener
             .borrow()
-            .get_compiled_listener(cx, &event_target, &event.type_())
+            .get_compiled_listener(cx, event_target, event_type)
         );
         let Some(compiled_listener) = &*compiled_listener else {
             continue;
@@ -1481,21 +1628,18 @@ fn inner_invoke(
         // Step 2.6 Let global be listener callback’s associated realm’s global object.
         let global = compiled_listener.associated_global();
 
-        // Step 2.7 Let currentEvent be undefined.
-        let mut current_event = None;
-        // Step 2.8 If global is a Window object:
-        if let Some(window) = global.downcast::<Window>() {
-            // Step 2.8.1 Set currentEvent to global’s current event.
-            current_event = window.current_event();
-
-            // Step 2.8.2 If invocationTargetInShadowTree is false, then set global’s current event to event.
+        // Step 2.7-2.8 If global is a Window object, save its current event and (when not in a
+        // shadow tree) set it to `event` in a single `set_current_event` call.
+        let current_event = global.downcast::<Window>().and_then(|window| {
             if !invocation_target_in_shadow_tree {
-                current_event = window.set_current_event(Some(event))
+                window.set_current_event(Some(event))
+            } else {
+                window.current_event()
             }
-        }
+        });
 
         // Step 2.9 If listener’s passive is true, then set event's in passive listener flag.
-        event.set_in_passive_listener(event_target.is_passive(listener));
+        event.set_in_passive_listener(passive);
 
         // Step 2.10 If global is a Window object, then record timing info for event listener
         // given event and listener.
@@ -1507,7 +1651,7 @@ fn inner_invoke(
         #[cfg(feature = "devtools")]
         let marker = TimelineMarker::start("DOMEvent".to_owned());
         if compiled_listener
-            .call_or_handle_event(cx, &event_target, event, ExceptionHandling::Report)
+            .call_or_handle_event(cx, event_target, event, ExceptionHandling::Report)
             .is_err() &&
             let Some(flag) = legacy_output_did_listeners_throw
         {

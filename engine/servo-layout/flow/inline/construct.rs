@@ -12,6 +12,8 @@ use icu_properties::CodePointMapData;
 use icu_properties::props::BidiClass;
 use layout_api::LayoutNode;
 use servo_base::text::{AssumeUnder4GB, RangeAny, Utf8CodeUnits, Utf32CodeUnits};
+use smallvec::{SmallVec, smallvec};
+use style::computed_values::_webkit_text_security::T as WebKitTextSecurity;
 use style::computed_values::direction::T as Direction;
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
 use style::dom::NodeInfo;
@@ -42,11 +44,11 @@ pub(crate) struct InlineFormattingContextBuilder {
     /// inline box stack, and importantly, one for every `display: contents` element that we are
     /// currently processing. Normally `display: contents` elements don't affect the structure of
     /// the [`InlineFormattingContext`], but the styles they provide do style their children.
-    pub shared_inline_styles_stack: Vec<SharedInlineStyles>,
+    pub shared_inline_styles_stack: SmallVec<[SharedInlineStyles; 2]>,
 
     /// The collection of text strings that make up this [`InlineFormattingContext`] under
     /// construction.
-    pub text_segments: Vec<String>,
+    pub text_segments: SmallVec<[String; 1]>,
 
     /// A slot used to share the full text string of the [`InlineFormattingContext`] this
     /// builder will ultimately build.
@@ -93,7 +95,7 @@ pub(crate) struct InlineFormattingContextBuilder {
     /// container root (see `handle_inline_level_element`).
     ///
     /// When an inline box ends, it's removed from this stack.
-    inline_box_stack: Vec<InlineBoxIdentifier>,
+    inline_box_stack: SmallVec<[InlineBoxIdentifier; 2]>,
 
     /// Whether this [`InlineFormattingContextBuilder`] is empty for the purposes of ignoring
     /// during box tree construction. An IFC is empty if it only contains TextRuns with
@@ -143,7 +145,7 @@ impl InlineFormattingContextBuilder {
             // For the purposes of `text-transform: capitalize` the start of the IFC is a word boundary.
             on_word_boundary: true,
             is_empty: true,
-            shared_inline_styles_stack: vec![SharedInlineStyles::from_info_and_context(
+            shared_inline_styles_stack: smallvec![SharedInlineStyles::from_info_and_context(
                 info, context,
             )],
             has_right_to_left_content,
@@ -417,48 +419,173 @@ impl InlineFormattingContextBuilder {
         let mut offset_map = self.offset_map.borrow_mut();
         let original_size_before = offset_map.total_original_size();
 
-        let bidi_class_map = CodePointMapData::<BidiClass>::new();
         let white_space_collapse = info.style.get_white_space_collapse();
-        let mut character_count = Utf32CodeUnits(0);
-        let mut new_text = String::with_capacity(text.len());
-        for iteration in TextTransformationIterator::new(
-            &text,
-            &info.style,
-            self.last_inline_box_ended_with_collapsible_white_space,
-            self.on_word_boundary,
-        ) {
-            offset_map.push_iteration(&iteration);
-            for &character in iteration.characters() {
-                character_count.0 += 1;
+        let text_str: &str = &text;
+        let can_use_ascii_fast_path = text_str.is_ascii() &&
+            matches!(
+                info.style.get__webkit_text_security(),
+                WebKitTextSecurity::None
+            ) &&
+            info.style.get_text_transform().is_none();
 
-                // If this character has a strong right-to-left class the new inline formatting context will
-                // need to be BiDi-aware. This match is derived from the list of strong right-to-left classes
-                // at https://www.unicode.org/reports/tr44/#Bidi_Class_Values.
-                self.has_right_to_left_content = self.has_right_to_left_content ||
-                    matches!(
-                        bidi_class_map.get(character),
-                        BidiClass::RightToLeft |
-                            BidiClass::ArabicLetter |
-                            BidiClass::RightToLeftEmbedding |
-                            BidiClass::RightToLeftIsolate |
-                            BidiClass::RightToLeftOverride
-                    );
-
-                self.is_empty = self.is_empty &&
-                    match white_space_collapse {
-                        WhiteSpaceCollapse::Collapse => Self::is_document_white_space(character),
-                        WhiteSpaceCollapse::PreserveBreaks => {
-                            Self::is_document_white_space(character) && character != '\n'
-                        },
-                        WhiteSpaceCollapse::Preserve | WhiteSpaceCollapse::BreakSpaces => false,
-                        // preserve-spaces is pref-gated (layout.css.white-space-collapse.preserve-spaces.enabled)
-                        // which Servo does not enable, so it is never parsed.
-                        WhiteSpaceCollapse::PreserveSpaces => unreachable!(),
-                    };
-
-                new_text.push(character)
+        let (new_text, character_count) = if can_use_ascii_fast_path &&
+            *white_space_collapse == WhiteSpaceCollapse::Collapse
+        {
+            // Sanderling: pure-ASCII fast path for `white-space-collapse: collapse` without
+            // `text-transform` or `-webkit-text-security`. Avoids `Box<dyn Iterator>`,
+            // `ArrayVec`, per-character `OffsetMap` updates, and ICU `BidiClass` trie lookups
+            // (no ASCII code point has a strong RTL bidi class).
+            let bytes = text_str.as_bytes();
+            let mut needs_collapse = false;
+            let mut prev_space = self.last_inline_box_ended_with_collapsible_white_space;
+            let mut has_non_space = false;
+            for &b in bytes {
+                if b == b' ' {
+                    if prev_space {
+                        needs_collapse = true;
+                        break;
+                    }
+                    prev_space = true;
+                } else if b.is_ascii_whitespace() {
+                    needs_collapse = true;
+                    break;
+                } else {
+                    prev_space = false;
+                    has_non_space = true;
+                }
             }
-        }
+
+            if !needs_collapse {
+                let len = Utf32CodeUnits(bytes.len() as u32);
+                if len.0 > 0 {
+                    offset_map.push_range(len, len);
+                }
+                if has_non_space {
+                    self.is_empty = false;
+                }
+                (text_str.to_owned(), len)
+            } else {
+                let mut out = String::with_capacity(bytes.len());
+                let mut trimming_leading = self.last_inline_box_ended_with_collapsible_white_space;
+                let mut following_newline = false;
+                let mut collected: u32 = 0;
+                let mut i = 0;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if b.is_ascii_whitespace() {
+                        if b == b'\n' {
+                            let total = Utf32CodeUnits(collected + 1);
+                            collected = 0;
+                            if !following_newline && !trimming_leading {
+                                out.push(' ');
+                                offset_map.push_range(total, Utf32CodeUnits(1));
+                            } else {
+                                offset_map.push_range(total, Utf32CodeUnits(0));
+                            }
+                            following_newline = true;
+                        } else {
+                            collected += 1;
+                        }
+                        i += 1;
+                    } else {
+                        if collected > 0 {
+                            let total = Utf32CodeUnits(collected);
+                            collected = 0;
+                            if !following_newline && !trimming_leading {
+                                out.push(' ');
+                                offset_map.push_range(total, Utf32CodeUnits(1));
+                            } else {
+                                offset_map.push_range(total, Utf32CodeUnits(0));
+                            }
+                        }
+                        trimming_leading = false;
+                        following_newline = false;
+                        let run_start = i;
+                        i += 1;
+                        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        let run_len = Utf32CodeUnits((i - run_start) as u32);
+                        out.push_str(&text_str[run_start..i]);
+                        offset_map.push_range(run_len, run_len);
+                        self.is_empty = false;
+                    }
+                }
+                if collected > 0 {
+                    let total = Utf32CodeUnits(collected);
+                    if !following_newline && !trimming_leading {
+                        out.push(' ');
+                        offset_map.push_range(total, Utf32CodeUnits(1));
+                    } else {
+                        offset_map.push_range(total, Utf32CodeUnits(0));
+                    }
+                }
+                let len = Utf32CodeUnits(out.len() as u32);
+                (out, len)
+            }
+        } else if can_use_ascii_fast_path &&
+            matches!(
+                *white_space_collapse,
+                WhiteSpaceCollapse::Preserve | WhiteSpaceCollapse::BreakSpaces
+            ) &&
+            !text_str.as_bytes().contains(&b'\r')
+        {
+            // Sanderling: pure-ASCII 1-to-1 fast path for preserved whitespace without `\r`
+            // (common in `white-space: pre-wrap` code/rich-text editors).
+            let len = Utf32CodeUnits(text_str.len() as u32);
+            if len.0 > 0 {
+                offset_map.push_range(len, len);
+                self.is_empty = false;
+            }
+            (text_str.to_owned(), len)
+        } else {
+            let bidi_class_map = CodePointMapData::<BidiClass>::new();
+            let mut character_count = Utf32CodeUnits(0);
+            let mut new_text = String::with_capacity(text.len());
+            for iteration in TextTransformationIterator::new(
+                text_str,
+                &info.style,
+                self.last_inline_box_ended_with_collapsible_white_space,
+                self.on_word_boundary,
+            ) {
+                offset_map.push_iteration(&iteration);
+                for &character in iteration.characters() {
+                    character_count.0 += 1;
+
+                    // If this character has a strong right-to-left class the new inline formatting context will
+                    // need to be BiDi-aware. This match is derived from the list of strong right-to-left classes
+                    // at https://www.unicode.org/reports/tr44/#Bidi_Class_Values.
+                    // Sanderling: ASCII characters never have strong RTL bidi classes; skip the
+                    // ICU `BidiClass` trie lookup whenever already RTL or ASCII.
+                    if !self.has_right_to_left_content && !character.is_ascii() {
+                        self.has_right_to_left_content = matches!(
+                            bidi_class_map.get(character),
+                            BidiClass::RightToLeft |
+                                BidiClass::ArabicLetter |
+                                BidiClass::RightToLeftEmbedding |
+                                BidiClass::RightToLeftIsolate |
+                                BidiClass::RightToLeftOverride
+                        );
+                    }
+
+                    self.is_empty = self.is_empty &&
+                        match white_space_collapse {
+                            WhiteSpaceCollapse::Collapse => Self::is_document_white_space(character),
+                            WhiteSpaceCollapse::PreserveBreaks => {
+                                Self::is_document_white_space(character) && character != '\n'
+                            },
+                            WhiteSpaceCollapse::Preserve | WhiteSpaceCollapse::BreakSpaces => false,
+                            // preserve-spaces is pref-gated (layout.css.white-space-collapse.preserve-spaces.enabled)
+                            // which Servo does not enable, so it is never parsed.
+                            WhiteSpaceCollapse::PreserveSpaces => unreachable!(),
+                        };
+
+                    new_text.push(character)
+                }
+            }
+            (new_text, character_count)
+        };
+        drop(offset_map);
 
         let needs_caret_placeholder = info.node.text_node_needs_caret_placeholder();
         self.is_empty &= !needs_caret_placeholder;
@@ -493,6 +620,7 @@ impl InlineFormattingContextBuilder {
                 character_range_in_ifc_text: new_character_range,
                 original_offset: original_size_before,
                 selection: AtomicRefCell::new(selection),
+                has_selection: selection.is_some().into(),
                 needs_caret_placeholder,
                 paints_caret: info.node.text_node_paints_caret().into(),
                 offset_map: self.offset_map.clone(),

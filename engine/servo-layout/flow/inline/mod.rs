@@ -105,6 +105,7 @@ use malloc_size_of_derive::MallocSizeOf;
 use script::layout_dom::ServoLayoutNode;
 use servo_arc::Arc as ServoArc;
 use servo_base::text::{Utf8CodeUnits, Utf32CodeUnits};
+use smallvec::SmallVec;
 use style::Zero;
 use style::computed_values::line_break::T as LineBreak;
 use style::computed_values::overflow_wrap::T as OverflowWrap;
@@ -373,13 +374,16 @@ impl InlineItem {
         }
     }
 
+    #[inline]
     pub(crate) fn downgrade(&self) -> WeakInlineItem {
         match self {
-            Self::StartInlineBox(inline_box) => {
-                WeakInlineItem::StartInlineBox(inline_box.downgrade())
+            // Sanderling: `InlineItem::downgrade` is only called by `BoxSlot::set` to pass to
+            // `InlineItem::attached_to_tree`, which is a no-op for `StartInlineBox`,
+            // `EndInlineBox`, and `TextRun`. Returning `WeakInlineItem::Unused` avoids an atomic
+            // weak-count increment and immediate decrement on every inline element in the DOM.
+            Self::StartInlineBox(..) | Self::EndInlineBox(..) | Self::TextRun(..) => {
+                WeakInlineItem::Unused
             },
-            Self::EndInlineBox(inline_box) => WeakInlineItem::EndInlineBox(inline_box.downgrade()),
-            Self::TextRun(text_run) => WeakInlineItem::TextRun(text_run.downgrade()),
             Self::OutOfFlowAbsolutelyPositionedBox(positioned_box, offset_in_text) => {
                 WeakInlineItem::OutOfFlowAbsolutelyPositionedBox(
                     positioned_box.downgrade(),
@@ -399,9 +403,10 @@ impl InlineItem {
 
 #[derive(Clone, Debug, MallocSizeOf)]
 pub(crate) enum WeakInlineItem {
+    /// Sanderling: sentinel returned by `InlineItem::downgrade` for items whose
+    /// `attached_to_tree` ignores the weak parent reference.
+    Unused,
     StartInlineBox(WeakRefCell<InlineBox>),
-    EndInlineBox(WeakRefCell<InlineBox>),
-    TextRun(WeakRefCell<TextRun>),
     OutOfFlowAbsolutelyPositionedBox(
         WeakRefCell<AbsolutelyPositionedBox>,
         Utf8CodeUnits, /* offset_in_text */
@@ -416,11 +421,11 @@ pub(crate) enum WeakInlineItem {
 }
 
 impl WeakInlineItem {
+    #[inline]
     pub(crate) fn upgrade(&self) -> Option<InlineItem> {
         Some(match self {
+            Self::Unused => return None,
             Self::StartInlineBox(inline_box) => InlineItem::StartInlineBox(inline_box.upgrade()?),
-            Self::EndInlineBox(inline_box) => InlineItem::EndInlineBox(inline_box.upgrade()?),
-            Self::TextRun(text_run) => InlineItem::TextRun(text_run.upgrade()?),
             Self::OutOfFlowAbsolutelyPositionedBox(positioned_box, offset_in_text) => {
                 InlineItem::OutOfFlowAbsolutelyPositionedBox(
                     positioned_box.upgrade()?,
@@ -833,6 +838,21 @@ struct UnbreakableSegmentUnderConstruction {
     trailing_removable_white_space: Au,
 }
 
+/// Sanderling: push a [`LineItem`] onto `items`, coalescing consecutive compatible
+/// [`LineItem::TextRun`] entries so a single line emits fewer `TextFragment`s.
+fn push_line_item_coalescing(items: &mut Vec<LineItem>, mut line_item: LineItem) {
+    if let (
+        Some(LineItem::TextRun(prev_inline_box, prev_text)),
+        LineItem::TextRun(next_inline_box, next_text),
+    ) = (items.last_mut(), &mut line_item) &&
+        *prev_inline_box == *next_inline_box &&
+        prev_text.try_merge(next_text)
+    {
+        return;
+    }
+    items.push(line_item);
+}
+
 impl UnbreakableSegmentUnderConstruction {
     fn new() -> Self {
         Self {
@@ -863,7 +883,7 @@ impl UnbreakableSegmentUnderConstruction {
 
     /// Push a single line item to this segment.
     fn push_line_item(&mut self, line_item: LineItem) {
-        self.line_items.push(line_item);
+        push_line_item_coalescing(&mut self.line_items, line_item);
     }
 
     /// Trim whitespace from the beginning of this UnbreakbleSegmentUnderConstruction.
@@ -2228,7 +2248,11 @@ impl InlineFormattingContextLayout<'_> {
             "Committing a segment should not add items to it"
         );
         // Return the emptied buffer to the segment so that its allocation is reused.
-        self.current_line.line_items.append(&mut segment_items);
+        // Sanderling: coalesce consecutive compatible TextRunLineItems across segments on the
+        // same line so each line produces fewer TextFragments and WebRender text items.
+        for item in segment_items.drain(..) {
+            push_line_item_coalescing(&mut self.current_line.line_items, item);
+        }
         self.current_line_segment.line_items = segment_items;
         self.current_line.has_content |= self.current_line_segment.has_content;
 
@@ -2257,8 +2281,19 @@ impl InlineFormattingContext {
         is_single_line_text_input: bool,
         starting_bidi_level: Level,
     ) -> Self {
-        // This is to prevent a double borrow.
-        let text_content: String = builder.text_segments.into_iter().collect();
+        // Sanderling: move single text segment directly without reallocating/copying `String`.
+        let text_content: String = match builder.text_segments.len() {
+            0 => String::new(),
+            1 => builder.text_segments.pop().unwrap(),
+            _ => {
+                let total_len: usize = builder.text_segments.iter().map(String::len).sum();
+                let mut combined = String::with_capacity(total_len);
+                for segment in builder.text_segments {
+                    combined.push_str(&segment);
+                }
+                combined
+            },
+        };
 
         let bidi_levels = BidiLevels {
             info: builder
@@ -2271,15 +2306,12 @@ impl InlineFormattingContext {
             .last()
             .expect("Should have at least one SharedInlineStyle for the root of an IFC")
             .clone();
-        let (word_break, line_break, lang) = {
-            let styles = shared_inline_styles.style.borrow();
-            let text_style = styles.get_inherited_text();
-            (
-                text_style.word_break,
-                text_style.line_break,
-                styles.get_font()._x_lang.clone(),
-            )
+        let root_style = shared_inline_styles.style.borrow().clone();
+        let (word_break, line_break) = {
+            let text_style = root_style.get_inherited_text();
+            (text_style.word_break, text_style.line_break)
         };
+        let root_font_style = root_style.get_font();
 
         let mut options = LineBreakOptions::default();
 
@@ -2303,8 +2335,27 @@ impl InlineFormattingContext {
 
         // Enable Chinese/Japanese line breaking behavior when this inline formatting context
         // has a Japanese or Chinese language set.
-        let content_locale = LanguageIdentifier::try_from_locale_bytes(lang.0.as_bytes()).ok();
+        // Sanderling: `content_locale` has no effect on pure-ASCII text or empty language tags,
+        // so skip `LanguageIdentifier` parsing on the common ASCII/default-lang path.
+        let content_locale = (!text_content.is_ascii() && !root_font_style._x_lang.0.is_empty())
+            .then(|| {
+                LanguageIdentifier::try_from_locale_bytes(root_font_style._x_lang.0.as_bytes()).ok()
+            })
+            .flatten();
         options.content_locale = content_locale.as_ref();
+
+        // Sanderling: resolve the root `FontGroup` and `default_font` once and reuse them for
+        // `TextRun`s and `InlineBox`es that inherit the same `Arc<Font>` pointer.
+        let root_font_group = layout_context
+            .font_context
+            .font_group(root_style.clone_font());
+        let default_font = root_font_group.first(&layout_context.font_context);
+        if default_font.is_none() {
+            log::warn!(
+                "Could not find font for style: {:?}",
+                root_style.clone_font()
+            );
+        }
 
         let mut shaping_queue = ShapingQueue::new(&text_content, options);
         for item in &mut builder.inline_items {
@@ -2315,6 +2366,8 @@ impl InlineFormattingContext {
                         &text_content,
                         layout_context,
                         &bidi_levels,
+                        root_font_style,
+                        &root_font_group,
                     );
                     for entry in shaping_queue_entries.into_iter() {
                         shaping_queue.push(entry);
@@ -2322,7 +2375,11 @@ impl InlineFormattingContext {
                 },
                 InlineItem::StartInlineBox(inline_box) => {
                     let inline_box = &mut *inline_box.borrow_mut();
-                    if let Some(font) = get_font_for_first_font_for_style(
+                    if std::ptr::eq(inline_box.base.style.get_font(), root_font_style) {
+                        if let Some(font) = &default_font {
+                            inline_box.default_font = Some(font.clone());
+                        }
+                    } else if let Some(font) = get_font_for_first_font_for_style(
                         &inline_box.base.style,
                         &layout_context.font_context,
                     ) {
@@ -2349,11 +2406,7 @@ impl InlineFormattingContext {
         }
 
         shaping_queue.flush();
-
-        let default_font = get_font_for_first_font_for_style(
-            &shared_inline_styles.style.borrow(),
-            &layout_context.font_context,
-        );
+        drop(shaping_queue);
 
         let has_right_to_left_content = bidi_levels.info.as_ref().is_some_and(BidiInfo::has_rtl);
         builder
@@ -2586,7 +2639,13 @@ impl InlineFormattingContext {
             .map(|item| match item {
                 InlineItem::StartInlineBox(..) => 1,
                 InlineItem::EndInlineBox(..) => 0,
-                InlineItem::TextRun(..) => 1,
+                // Sanderling: weight text runs by character length so multi-line paragraphs
+                // reflect their real line-breaking work instead of reporting 1.
+                InlineItem::TextRun(run) => {
+                    let run = run.borrow();
+                    let range = &run.run_data.character_range_in_ifc_text;
+                    1 + usize::from(range.end.saturating_sub(range.start)) / 32
+                },
                 InlineItem::OutOfFlowAbsolutelyPositionedBox(absolutely_positioned_box, _) => {
                     absolutely_positioned_box
                         .borrow()
@@ -2674,35 +2733,133 @@ impl InlineFormattingContext {
     }
 
     pub(crate) fn attached_to_tree(&self, layout_box: WeakLayoutBox) {
-        let mut parent_box_stack = Vec::new();
-        let current_parent_box = |parent_box_stack: &[WeakLayoutBox]| {
-            parent_box_stack.last().unwrap_or(&layout_box).clone()
-        };
-        for inline_item in &self.inline_items {
-            match inline_item {
+        let len = self.inline_items.len();
+        if len == 0 {
+            return;
+        }
+        // Sanderling: fast path for single-item IFCs (the common text-only case) moves
+        // `layout_box` directly with zero `WeakLayoutBox::clone` / `drop` atomic RMWs.
+        if len == 1 {
+            match &self.inline_items[0] {
                 InlineItem::StartInlineBox(inline_box) => {
-                    inline_box
-                        .borrow_mut()
-                        .base
-                        .parent_box
-                        .replace(current_parent_box(&parent_box_stack));
+                    inline_box.borrow_mut().base.parent_box.replace(layout_box);
+                },
+                InlineItem::EndInlineBox(..) => {},
+                InlineItem::TextRun(text_run) => {
+                    text_run.borrow_mut().parent_box.replace(layout_box);
+                },
+                other => other.with_base_mut(|base| {
+                    base.parent_box.replace(layout_box);
+                }),
+            }
+            return;
+        }
+
+        // Sanderling: use SmallVec to avoid heap allocation for shallow inline-box nesting,
+        // skip `downgrade()` + stack push/pop for empty or single-leaf inline boxes, and move
+        // `WeakLayoutBox` on final items to minimize `WeakLayoutBox::clone` atomics.
+        let mut parent_box_stack: SmallVec<[WeakLayoutBox; 4]> = SmallVec::new();
+        let mut layout_box = Some(layout_box);
+        let take_or_clone_parent = |parent_box_stack: &[WeakLayoutBox],
+                                    layout_box: &mut Option<WeakLayoutBox>,
+                                    ends_items: bool|
+         -> WeakLayoutBox {
+            if let Some(top) = parent_box_stack.last() {
+                top.clone()
+            } else if ends_items {
+                layout_box.take().expect("layout_box only moved at end")
+            } else {
+                layout_box.as_ref().expect("layout_box present").clone()
+            }
+        };
+
+        let mut i = 0;
+        while i < len {
+            match &self.inline_items[i] {
+                InlineItem::StartInlineBox(inline_box) => {
+                    if matches!(self.inline_items.get(i + 1), Some(InlineItem::EndInlineBox(..))) {
+                        let parent = take_or_clone_parent(
+                            &parent_box_stack,
+                            &mut layout_box,
+                            i + 2 == len,
+                        );
+                        inline_box.borrow_mut().base.parent_box.replace(parent);
+                        i += 2;
+                        continue;
+                    }
+                    if matches!(self.inline_items.get(i + 2), Some(InlineItem::EndInlineBox(..))) &&
+                        !matches!(
+                            self.inline_items[i + 1],
+                            InlineItem::StartInlineBox(..) | InlineItem::EndInlineBox(..)
+                        )
+                    {
+                        let parent = take_or_clone_parent(
+                            &parent_box_stack,
+                            &mut layout_box,
+                            i + 3 == len,
+                        );
+                        inline_box.borrow_mut().base.parent_box.replace(parent);
+                        let child_parent = WeakLayoutBox::InlineLevel(
+                            WeakInlineItem::StartInlineBox(inline_box.downgrade()),
+                        );
+                        match &self.inline_items[i + 1] {
+                            InlineItem::TextRun(text_run) => {
+                                text_run.borrow_mut().parent_box.replace(child_parent);
+                            },
+                            other => other.with_base_mut(|base| {
+                                base.parent_box.replace(child_parent);
+                            }),
+                        }
+                        i += 3;
+                        continue;
+                    }
+                    let parent = take_or_clone_parent(&parent_box_stack, &mut layout_box, false);
+                    inline_box.borrow_mut().base.parent_box.replace(parent);
                     parent_box_stack.push(WeakLayoutBox::InlineLevel(
                         WeakInlineItem::StartInlineBox(inline_box.downgrade()),
                     ));
+                    i += 1;
                 },
                 InlineItem::EndInlineBox(..) => {
                     parent_box_stack.pop();
+                    i += 1;
                 },
                 InlineItem::TextRun(text_run) => {
-                    text_run
-                        .borrow_mut()
-                        .parent_box
-                        .replace(current_parent_box(&parent_box_stack));
+                    let parent = if matches!(
+                        self.inline_items.get(i + 1),
+                        Some(InlineItem::EndInlineBox(..))
+                    ) {
+                        if let Some(top) = parent_box_stack.pop() {
+                            i += 1;
+                            top
+                        } else {
+                            take_or_clone_parent(&parent_box_stack, &mut layout_box, i + 1 == len)
+                        }
+                    } else {
+                        take_or_clone_parent(&parent_box_stack, &mut layout_box, i + 1 == len)
+                    };
+                    text_run.borrow_mut().parent_box.replace(parent);
+                    i += 1;
                 },
-                _ => inline_item.with_base_mut(|base| {
-                    base.parent_box
-                        .replace(current_parent_box(&parent_box_stack));
-                }),
+                other => {
+                    let parent = if matches!(
+                        self.inline_items.get(i + 1),
+                        Some(InlineItem::EndInlineBox(..))
+                    ) {
+                        if let Some(top) = parent_box_stack.pop() {
+                            i += 1;
+                            top
+                        } else {
+                            take_or_clone_parent(&parent_box_stack, &mut layout_box, i + 1 == len)
+                        }
+                    } else {
+                        take_or_clone_parent(&parent_box_stack, &mut layout_box, i + 1 == len)
+                    };
+                    other.with_base_mut(|base| {
+                        base.parent_box.replace(parent);
+                    });
+                    i += 1;
+                },
             }
         }
     }
@@ -3091,7 +3248,7 @@ impl IndependentFormattingContext {
             SegmentContentFlags::Contentful | SegmentContentFlags::IncorporateTrailingWhiteSpace,
         );
 
-        let fragment = Arc::new(fragment);
+        let fragment = fragment.into_arc();
         self.base.set_fragment(Fragment::Box(fragment.clone()));
 
         layout.push_line_item_to_unbreakable_segment(LineItem::Atomic(
@@ -3175,7 +3332,7 @@ impl FloatBox {
                 layout.positioning_context,
                 layout.placement_state.containing_block,
             )
-            .map_fragment(Arc::new);
+            .map_fragment(|fragment| fragment.into_arc());
         let new_len = layout.positioning_context.len();
 
         self.contents

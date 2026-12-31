@@ -5,10 +5,11 @@
 use std::collections::VecDeque;
 
 use html5ever::local_name;
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use script_bindings::codegen::GenericBindings::ShadowRootBinding::ShadowRootMethods;
 use script_bindings::inheritance::Castable;
 use script_bindings::root::{Dom, DomRoot};
+use style::computed_values::visibility::T as Visibility;
 
 use crate::dom::document::focus::{FocusableArea, FocusableAreaKind};
 use crate::dom::iterators::ShadowIncluding;
@@ -367,14 +368,20 @@ impl Node {
         // >    return.
         //
         // This step is checked first as an optimization, to avoid a style and layout flush.
+        // Sanderling: also short-circuit when this document already has focus on `self` and
+        // `self` is demonstrably still connected, enabled, non-inert, and rendered without a
+        // reflow (e.g. repeated `.focus()` inside an iframe before Constellation focus roundtrip
+        // or in cross-process/unfocused frames).
         let document = self.owner_document();
         let focus_handler = document.focus_handler();
         if fallback_target.is_none() &&
+            focus_handler.has_focus() &&
             matches!(
                 &*focus_handler.focused_area(),
                 FocusableArea::Node { node, .. } if **node == *self
             ) &&
-            focus_handler.definitely_has_top_level_focus()
+            (focus_handler.definitely_has_top_level_focus() ||
+                self.is_already_focused_and_rendered_without_reflow(cx.no_gc(), &document))
         {
             return false;
         }
@@ -410,6 +417,29 @@ impl Node {
         // the HTML focus specification.
         focus_handler.focus(cx, focusable_area, focus_trigger);
         true
+    }
+
+    /// Sanderling: checks without triggering a style/layout reflow whether a node that is already
+    /// this document's focused area is still connected, enabled, non-inert, and visible.
+    fn is_already_focused_and_rendered_without_reflow(
+        &self,
+        no_gc: &NoGC,
+        document: &Document,
+    ) -> bool {
+        if !self.is_connected() || document.has_global_restyle_reason() {
+            return false;
+        }
+        let Some(element) = self.downcast::<Element>() else {
+            return false;
+        };
+        if element.is_actually_disabled() || self.is_inert_without_reflow() {
+            return false;
+        }
+        let is_visible = element.style_without_reflow().is_some_and(|style| {
+            !style.get_display().is_none() &&
+                style.get_inherited_box().visibility == Visibility::Visible
+        });
+        is_visible && !document.has_attr_restyle_on_inclusive_ancestors(no_gc, self)
     }
 
     /// If this node is a focus navigation scope owner, return the corresponding

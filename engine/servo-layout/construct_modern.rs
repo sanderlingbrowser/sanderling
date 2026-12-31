@@ -295,9 +295,11 @@ impl<'a, 'dom> ModernContainerBuilder<'a, 'dom> {
 
         let jobs = std::mem::take(&mut self.jobs);
         let mut children: Vec<_> = if self.context.should_parallelize(jobs.iter().len()) {
-            jobs.into_par_iter()
-                .filter_map(|job| job.finish(&self))
-                .collect()
+            self.context.in_rayon_pool(|| {
+                jobs.into_par_iter()
+                    .filter_map(|job| job.finish(&self))
+                    .collect()
+            })
         } else {
             jobs.into_iter()
                 .filter_map(|job| job.finish(&self))

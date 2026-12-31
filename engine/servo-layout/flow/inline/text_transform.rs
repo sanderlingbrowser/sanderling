@@ -21,6 +21,7 @@ use malloc_size_of_derive::MallocSizeOf;
 #[cfg(test)]
 use servo_base::text::AssumeUnder4GB;
 use servo_base::text::Utf32CodeUnits;
+use smallvec::SmallVec;
 use style::computed_values::_webkit_text_security::T as WebKitTextSecurity;
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
 use style::properties::ComputedValues;
@@ -517,7 +518,8 @@ struct OffsetMapKnownPosition {
 #[derive(Default, MallocSizeOf)]
 pub struct OffsetMap {
     /// Not including `IMPLICIT_KNOWN_POSITION_AT_START`
-    known_positions: Vec<OffsetMapKnownPosition>,
+    /// Sanderling: inline up to 2 entries to avoid a heap `Vec` allocation on plain 1-to-1 IFCs.
+    known_positions: SmallVec<[OffsetMapKnownPosition; 2]>,
     /// `Default` initializes to `false`
     last_range_maps_one_to_one: bool,
 }

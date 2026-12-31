@@ -127,7 +127,9 @@ impl Hash for StylesheetContentsPtr {
     }
 }
 
-type StyleSheetContentList = Vec<StylesheetContentsPtr>;
+/// Sanderling: Store up to 4 stylesheet pointers inline so `CascadeDataCache::lookup`
+/// avoids heap-allocating probe keys for typical UA/shadow-root stylesheet collections.
+type StyleSheetContentList = SmallVec<[StylesheetContentsPtr; 4]>;
 
 /// The @position-try rules that have changed.
 #[derive(Default, Debug, MallocSizeOf)]
@@ -211,7 +213,9 @@ impl CascadeDataDifference {
 /// A key in the cascade data cache.
 #[derive(Debug, Hash, Default, PartialEq, Eq)]
 struct CascadeDataCacheKey {
-    media_query_results: Vec<MediaListKey>,
+    /// Sanderling: Inline up to 8 effective media-list keys to avoid heap allocation
+    /// during `CascadeDataCache::lookup`.
+    media_query_results: SmallVec<[MediaListKey; 8]>,
     contents: StyleSheetContentList,
 }
 
@@ -657,6 +661,18 @@ pub struct Stylist {
     #[cfg_attr(feature = "servo", ignore_malloc_size_of = "XXX: how to handle this?")]
     author_data_cache: CascadeDataCache<CascadeData>,
 
+    /// Sanderling: Cached summary of eager pseudo-elements present across `author_data_cache`.
+    author_data_cache_present_eager_pseudos: u8,
+
+    /// Sanderling: Whether any entry in `author_data_cache` has `::selection` rules.
+    author_data_cache_has_selection_rules: bool,
+
+    /// Sanderling: Whether any entry in `author_data_cache` has `::part()` rules.
+    author_data_cache_has_part_rules: bool,
+
+    /// Sanderling: Whether any entry in `author_data_cache` has relative (`:has()`) selectors.
+    author_data_cache_has_relative_selectors: bool,
+
     /// If true, the quirks-mode stylesheet is applied.
     #[cfg_attr(feature = "servo", ignore_malloc_size_of = "defined in selectors")]
     quirks_mode: QuirksMode,
@@ -685,6 +701,13 @@ pub struct Stylist {
 
     /// The total number of times the stylist has been rebuilt.
     num_rebuilds: usize,
+
+    /// Sanderling: Monotonically increasing epoch bumped whenever stylesheet rules,
+    /// shadow stylesheets, quirks mode, custom property registrations, or device root
+    /// metrics change. Persistent cross-reflow style caches (`PersistentMpc` / `RuleCache`)
+    /// clear themselves whenever their stored epoch differs from this value.
+    #[cfg_attr(feature = "servo", ignore_malloc_size_of = "AtomicU64")]
+    style_cache_epoch: std::sync::atomic::AtomicU64,
 }
 
 /// What cascade levels to include when styling elements.
@@ -902,6 +925,10 @@ impl Stylist {
             quirks_mode,
             stylesheets: StylistStylesheetSet::new(),
             author_data_cache: CascadeDataCache::new(),
+            author_data_cache_present_eager_pseudos: 0,
+            author_data_cache_has_selection_rules: false,
+            author_data_cache_has_part_rules: false,
+            author_data_cache_has_relative_selectors: false,
             cascade_data: Default::default(),
             author_styles_enabled: AuthorStylesEnabled::Yes,
             rule_tree: RuleTree::new(),
@@ -909,6 +936,7 @@ impl Stylist {
             initial_values_for_custom_properties: Default::default(),
             initial_values_for_custom_properties_flags: Default::default(),
             num_rebuilds: 0,
+            style_cache_epoch: std::sync::atomic::AtomicU64::new(1),
         }
     }
 
@@ -934,6 +962,150 @@ impl Stylist {
     /// bound.
     pub fn remove_unique_author_data_cache_entries(&mut self) {
         self.author_data_cache.take_unused();
+        self.refresh_author_data_cache_flags();
+    }
+
+    fn refresh_author_data_cache_flags(&mut self) {
+        let mut present_eager_pseudos = 0;
+        let mut has_selection_rules = false;
+        let mut has_part_rules = false;
+        let mut has_relative_selectors = false;
+        for data in self.author_data_cache.entries.values() {
+            present_eager_pseudos |= data.present_eager_pseudos;
+            has_selection_rules |= data.has_selection_rules;
+            has_part_rules |= data.any_part_rule();
+            has_relative_selectors |= data.additional_relative_selector_invalidation_map.used;
+        }
+        self.author_data_cache_present_eager_pseudos = present_eager_pseudos;
+        self.author_data_cache_has_selection_rules = has_selection_rules;
+        self.author_data_cache_has_part_rules = has_part_rules;
+        self.author_data_cache_has_relative_selectors = has_relative_selectors;
+    }
+
+    /// Sanderling: Returns whether any author, user, or shadow stylesheet has `::selection` rules.
+    #[inline]
+    pub fn has_author_or_user_selection_rules(&self) -> bool {
+        self.cascade_data.author.has_selection_rules
+            || self.cascade_data.user.has_selection_rules
+            || self.author_data_cache_has_selection_rules
+    }
+
+    /// Sanderling: Returns whether the user-agent stylesheet has `::selection` rules.
+    #[inline]
+    pub fn has_ua_selection_rules(&self) -> bool {
+        self.cascade_data.user_agent.cascade_data.has_selection_rules
+    }
+
+    /// Sanderling: Returns whether any document or shadow stylesheet contains relative (`:has()`)
+    /// selectors.
+    #[inline]
+    pub fn has_any_relative_selectors(&self) -> bool {
+        self.cascade_data
+            .user_agent
+            .cascade_data
+            .additional_relative_selector_invalidation_map
+            .used
+            || self
+                .cascade_data
+                .user
+                .additional_relative_selector_invalidation_map
+                .used
+            || self
+                .cascade_data
+                .author
+                .additional_relative_selector_invalidation_map
+                .used
+            || self.author_data_cache_has_relative_selectors
+    }
+
+    /// Sanderling: Returns whether any document or shadow stylesheet contains `::part()` rules.
+    #[inline]
+    pub fn any_part_rule(&self) -> bool {
+        self.cascade_data.author.any_part_rule()
+            || self.cascade_data.user.any_part_rule()
+            || self.cascade_data.user_agent.cascade_data.any_part_rule()
+            || self.author_data_cache_has_part_rules
+    }
+
+    /// Sanderling: Returns whether any stylesheet in the document or cached shadow roots may
+    /// depend on an attribute selector, `:host-context([attr])`, or container `attr()` query
+    /// referencing `local_name`.
+    #[inline]
+    pub fn may_depend_on_attribute(&self, local_name: &LocalName) -> bool {
+        if self.num_rebuilds == 0 {
+            return true;
+        }
+        let data_depends = |data: &CascadeData| {
+            data.might_have_attribute_dependency(local_name)
+                || data.host_context_dependencies.attributes.contains(local_name)
+        };
+        if data_depends(&self.cascade_data.author)
+            || data_depends(&self.cascade_data.user_agent.cascade_data)
+            || data_depends(&self.cascade_data.user)
+        {
+            return true;
+        }
+        if !self.author_data_cache.entries.is_empty() {
+            for data in self.author_data_cache.entries.values() {
+                if data_depends(data) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Sanderling: Returns the current persistent style cache invalidation epoch.
+    #[inline]
+    pub fn style_cache_epoch(&self) -> u64 {
+        self.style_cache_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Sanderling: Bumps the persistent style cache invalidation epoch, invalidating
+    /// cross-reflow `PersistentMpc` and `RuleCache` entries on next lookup/sync.
+    #[inline]
+    pub fn bump_style_cache_epoch(&self) -> u64 {
+        self.style_cache_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    /// Sanderling: Returns a bitmask indexed by `PseudoElement::eager_index()` of eager
+    /// pseudo-elements that have at least one rule in any cascade data applicable to `element`.
+    #[inline]
+    pub fn eager_pseudo_mask_for<E: TElement>(&self, element: E) -> u8 {
+        const _: () = assert!(crate::selector_parser::EAGER_PSEUDO_COUNT <= 8);
+        let mut mask = self.cascade_data.user_agent.cascade_data.present_eager_pseudos
+            | self.cascade_data.user.present_eager_pseudos;
+        if self.author_styles_enabled == AuthorStylesEnabled::No {
+            return mask;
+        }
+        mask |= self.cascade_data.author.present_eager_pseudos;
+        if self.author_data_cache_present_eager_pseudos & !mask == 0 {
+            return mask;
+        }
+        let target = element.ultimate_originating_element();
+        if let Some(shadow) = target.shadow_root()
+            && let Some(data) = shadow.style_data()
+        {
+            mask |= data.present_eager_pseudos;
+        }
+        let mut shadow = target.containing_shadow();
+        while let Some(s) = shadow {
+            if let Some(data) = s.style_data() {
+                mask |= data.present_eager_pseudos;
+            }
+            shadow = s.host().containing_shadow();
+        }
+        let mut slot = target.assigned_slot();
+        while let Some(s) = slot {
+            if let Some(data) = s.containing_shadow().and_then(|sh| sh.style_data()) {
+                mask |= data.present_eager_pseudos;
+            }
+            slot = s.assigned_slot();
+        }
+        mask
     }
 
     /// Returns the custom property registration for this property's name.
@@ -1007,6 +1179,7 @@ impl Stylist {
         }
         self.initial_values_for_custom_properties_flags = initial_values_flags;
         self.initial_values_for_custom_properties = initial_values;
+        self.bump_style_cache_epoch();
     }
 
     /// Rebuilds (if needed) the CascadeData given a sheet collection.
@@ -1020,14 +1193,19 @@ impl Stylist {
     where
         S: StylesheetInDocument + PartialEq + 'static,
     {
-        self.author_data_cache.lookup(
+        let result = self.author_data_cache.lookup(
             &self.device,
             self.quirks_mode,
             collection,
             guard,
             old_data,
             difference,
-        )
+        );
+        if matches!(result, Ok(Some(_))) {
+            self.refresh_author_data_cache_flags();
+            self.bump_style_cache_epoch();
+        }
+        result
     }
 
     /// Iterate over the extra data in origin order.
@@ -1097,6 +1275,7 @@ impl Stylist {
         }
 
         self.num_rebuilds += 1;
+        self.bump_style_cache_epoch();
 
         let cascade_data = &self.cascade_data;
         let (flusher, mut invalidations) = self.stylesheets.flush(&self.device, guards, |origin| {
@@ -1130,7 +1309,10 @@ impl Stylist {
 
     /// Sets whether author style is enabled or not.
     pub fn set_author_styles_enabled(&mut self, enabled: AuthorStylesEnabled) {
-        self.author_styles_enabled = enabled;
+        if self.author_styles_enabled != enabled {
+            self.author_styles_enabled = enabled;
+            self.bump_style_cache_epoch();
+        }
     }
 
     /// Returns whether we've recorded any stylesheet change so far.
@@ -1687,6 +1869,7 @@ impl Stylist {
     /// into account.
     pub fn set_device(&mut self, device: Device, guards: &StylesheetGuards) -> OriginSet {
         self.device = device;
+        self.bump_style_cache_epoch();
         self.media_features_change_changed_style(guards, &self.device)
     }
 
@@ -1737,6 +1920,7 @@ impl Stylist {
             return;
         }
         self.quirks_mode = quirks_mode;
+        self.bump_style_cache_epoch();
         self.force_stylesheet_origins_dirty(OriginSet::all());
     }
 
@@ -3573,6 +3757,13 @@ pub struct CascadeData {
 
     /// The total number of declarations.
     num_declarations: usize,
+
+    /// Sanderling: Bitmask of eager pseudo-elements (indexed by `PseudoElement::eager_index()`)
+    /// that have at least one rule in this `CascadeData`.
+    present_eager_pseudos: u8,
+
+    /// Sanderling: Whether this `CascadeData` contains any `::selection` rules.
+    has_selection_rules: bool,
 }
 
 static IMPLICIT_SCOPE: LazyLock<SelectorList<SelectorImpl>> = LazyLock::new(|| {
@@ -3638,6 +3829,8 @@ impl CascadeData {
             rules_source_order: 0,
             num_selectors: 0,
             num_declarations: 0,
+            present_eager_pseudos: 0,
+            has_selection_rules: false,
         }
     }
 
@@ -3859,6 +4052,12 @@ impl CascadeData {
         self.part_rules.is_some()
     }
 
+    /// Sanderling: Whether any `::selection` rules exist in this cascade data.
+    #[inline]
+    pub fn has_selection_rules(&self) -> bool {
+        self.has_selection_rules
+    }
+
     #[inline]
     fn layer_order_for(&self, id: LayerId) -> LayerOrder {
         self.layers.layer_by_id[id.0 as usize].order
@@ -4002,7 +4201,7 @@ impl CascadeData {
         device: &Device,
         stylesheet: &S,
         guard: &SharedRwLockReadGuard,
-        results: &mut Vec<MediaListKey>,
+        results: &mut SmallVec<[MediaListKey; 8]>,
         contents_list: &mut StyleSheetContentList,
         custom_media_map: &mut CustomMediaMap,
     ) where
@@ -4024,9 +4223,7 @@ impl CascadeData {
             Arc::from_raw_addrefed(contents)
         }));
 
-        let mut iter = stylesheet
-            .contents(guard)
-            .effective_rules(device, custom_media_map, guard);
+        let mut iter = contents.effective_rules(device, custom_media_map, guard);
         while let Some(rule) = iter.next() {
             match *rule {
                 CssRule::CustomMedia(ref custom_media) => {
@@ -4059,8 +4256,25 @@ impl CascadeData {
         mut precomputed_pseudo_element_decls: Option<&mut PrecomputedPseudoElementDeclarations>,
         quirks_mode: QuirksMode,
         mut collected_scope_dependencies: Option<&mut Vec<Dependency>>,
+        origin: Origin,
     ) -> Result<(), AllocErr> {
-        self.num_declarations += declarations.read_with(guard).len();
+        let decl_len = declarations.read_with(guard).len();
+        self.num_declarations += decl_len;
+        // Sanderling: UA rules with zero declarations (e.g. pref-disabled properties)
+        // cannot affect computed style or be mutated via CSSOM; skip inserting them into
+        // SelectorMap, revalidation selectors, and invalidation maps.
+        if origin == Origin::UserAgent && decl_len == 0 {
+            if let Some(ref mut replaced_selectors) = replaced_selectors {
+                for selector in selectors.slice() {
+                    let selector = match ancestor_selectors {
+                        Some(s) => selector.replace_parent_selector(s),
+                        None => selector.clone(),
+                    };
+                    replaced_selectors.push(selector);
+                }
+            }
+            return Ok(());
+        }
         for selector in selectors.slice() {
             self.num_selectors += 1;
 
@@ -4085,6 +4299,15 @@ impl CascadeData {
                     .any(|p| p.is_unknown_webkit_pseudo_element())
                 {
                     continue;
+                }
+            }
+
+            // Sanderling: Track which eager pseudos and ::selection rules exist in this CascadeData.
+            for &pseudo in &pseudo_elements {
+                if pseudo.is_eager() {
+                    self.present_eager_pseudos |= 1u8 << pseudo.eager_index();
+                } else if pseudo.is_selection() {
+                    self.has_selection_rules = true;
                 }
             }
 
@@ -4230,6 +4453,7 @@ impl CascadeData {
         quirks_mode: QuirksMode,
         stylesheet: &S,
         sheet_index: usize,
+        origin: Origin,
         guard: &SharedRwLockReadGuard,
         rebuild_kind: SheetRebuildKind,
         containing_rule_state: &mut ContainingRuleState,
@@ -4269,6 +4493,7 @@ impl CascadeData {
                         precomputed_pseudo_element_decls.as_deref_mut(),
                         quirks_mode,
                         inner_dependencies.as_mut(),
+                        origin,
                     )?;
                     if let Some(mut scope_dependencies) = inner_dependencies {
                         containing_rule_state
@@ -4309,6 +4534,7 @@ impl CascadeData {
                             precomputed_pseudo_element_decls.as_deref_mut(),
                             quirks_mode,
                             inner_dependencies.as_mut(),
+                            origin,
                         )?;
                         if let Some(mut scope_dependencies) = inner_dependencies {
                             containing_rule_state
@@ -4651,6 +4877,7 @@ impl CascadeData {
                     quirks_mode,
                     stylesheet,
                     sheet_index,
+                    origin,
                     guard,
                     rebuild_kind,
                     containing_rule_state,
@@ -4747,6 +4974,7 @@ impl CascadeData {
             quirks_mode,
             stylesheet,
             sheet_index,
+            contents.origin,
             guard,
             rebuild_kind,
             &mut state,
@@ -4946,6 +5174,8 @@ impl CascadeData {
         self.rules_source_order = 0;
         self.num_selectors = 0;
         self.num_declarations = 0;
+        self.present_eager_pseudos = 0;
+        self.has_selection_rules = false;
     }
 
     fn clear_invalidation_data(&mut self) {

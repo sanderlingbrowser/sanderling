@@ -532,6 +532,7 @@ impl Paint {
 
         match msg {
             PaintMessage::CollectMemoryReport(sender) => {
+                self.flush_pending_display_list_transactions();
                 self.collect_memory_report(sender);
             },
             PaintMessage::ChangeRunningAnimationsState(
@@ -608,15 +609,15 @@ impl Paint {
             PaintMessage::SendDisplayList {
                 webview_id,
                 display_list_descriptor,
-                display_list_info_receiver,
-                display_list_data_receiver,
+                display_list_info,
+                display_list_data,
             } => {
                 if let Some(mut painter) = self.maybe_painter_mut(self.painter_of(webview_id)) {
                     painter.handle_new_display_list(
                         webview_id,
                         display_list_descriptor,
-                        display_list_info_receiver,
-                        display_list_data_receiver,
+                        display_list_info,
+                        display_list_data,
                     );
                 }
             },
@@ -944,12 +945,22 @@ impl Paint {
             }
         }
 
+        // Sanderling: flush any deferred `SendDisplayList` transactions that did not
+        // coalesce with a `GenerateFrame` in this message batch.
+        self.flush_pending_display_list_transactions();
+
         for (painter_id, repaint_needed) in saw_webrender_frame_ready_for_painter.iter() {
             if let Some(mut painter) = self.maybe_painter_mut(*painter_id) {
                 painter.generate_late_frame();
                 painter.finish_releasing_memory();
                 painter.handle_new_webrender_frame_ready(*repaint_needed);
             }
+        }
+    }
+
+    fn flush_pending_display_list_transactions(&self) {
+        for painter in &self.painters {
+            painter.borrow_mut().flush_pending_display_list_transaction();
         }
     }
 

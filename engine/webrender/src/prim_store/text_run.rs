@@ -14,7 +14,8 @@ use crate::prim_store::PrimitiveScratchBuffer;
 use crate::prim_store::{PrimitiveStore, PrimKeyCommonData, PrimTemplateCommonData};
 use crate::renderer::{GpuBufferAddress, GpuBufferBuilderF, MAX_VERTEX_TEXTURE_WIDTH};
 use crate::resource_cache::ResourceCache;
-use crate::util::MatrixHelpers;
+use crate::space::{fast_ceil_f32, fast_round_f32};
+use crate::util::{fast_point_to_au, MatrixHelpers, PointHelpers};
 use crate::prim_store::{InternablePrimitive, PrimitiveKind, LayoutPointAu};
 use crate::spatial_tree::{SpatialTree, SpatialNodeIndex};
 use std::ops;
@@ -57,7 +58,8 @@ impl TextRunKey {
             .map(|glyph| {
                 GlyphInstanceAu {
                     index: glyph.index,
-                    point: glyph.point.to_au(),
+                    // Sanderling: inline SSE2 `to_au` avoiding MSVCRT `roundf` -> `_fd_int` per glyph.
+                    point: fast_point_to_au(glyph.point),
                 }
             })
             .collect();
@@ -320,7 +322,8 @@ impl TextRunTemplate {
         // Round that to the nearest 100th of a scale factor to remove this error while
         // still allowing reasonably accurate scale factors when a pinch-zoom is stopped
         // at a fractional amount.
-        let quantized_scale = (dps * raster_scale_input * 100.0).round() / 100.0;
+        // Sanderling: inline SSE2 round avoiding MSVCRT `roundf` -> `_fd_int`.
+        let quantized_scale = fast_round_f32(dps * raster_scale_input * 100.0) / 100.0;
         let mut device_font_size = font_size * quantized_scale;
 
         // Check there is a valid transform that doesn't exceed the font size limit.
@@ -453,7 +456,7 @@ impl TextRunTemplate {
 
                 // Round the scale up to the nearest power of 2, but don't exceed 8.
                 let scale = scale_factors.0.max(scale_factors.1).min(8.0).max(1.0);
-                let rounded_up = 2.0f32.powf(scale.log2().ceil());
+                let rounded_up = 2.0f32.powf(fast_ceil_f32(scale.log2()));
 
                 RasterSpace::Local(rounded_up / device_pixel_scale.0)
             }
@@ -556,7 +559,8 @@ impl TextRunTemplate {
             scratch.frame.glyph_keys.extend(self.glyphs.iter().map(|src| {
                 let pos = local_rect.min + src.point.to_vector();
                 let raster_pos = DevicePoint::new(pos.x * glyph_raster_scale, pos.y * glyph_raster_scale);
-                let snapped = (raster_pos + snap_bias).floor();
+                // Sanderling: inline SSE2 floor avoiding MSVCRT `floorf` -> `_fd_int` per glyph.
+                let snapped = (raster_pos + snap_bias).fast_floor();
                 glyph_offsets.push(snapped.to_vector());
                 GlyphKey::new(src.index, raster_pos, subpx_dir)
             }))
@@ -576,7 +580,7 @@ impl TextRunTemplate {
             // the external-scroll-offset / fractional-scroll artifacts the old
             // path had. Mirrors the old `snapped_reference_frame_relative_offset`.
             let reference_device = reference_world * dps;
-            let snap_shift = reference_device.round() - reference_device;
+            let snap_shift = reference_device.fast_round() - reference_device;
             glyph_offsets.reserve(self.glyphs.len());
 
             scratch.frame.glyph_keys.extend(self.glyphs.iter().map(|src| {
@@ -590,7 +594,8 @@ impl TextRunTemplate {
                 // Snap the per-glyph device position to the grid and store it
                 // relative to the unsnapped anchor; the shader re-adds the
                 // unsnapped anchor, recovering this snapped position.
-                let snapped = (device_pen + snap_bias).floor();
+                // Sanderling: inline SSE2 floor avoiding MSVCRT `floorf` -> `_fd_int` per glyph.
+                let snapped = (device_pen + snap_bias).fast_floor();
                 glyph_offsets.push(snapped - anchor_device);
 
                 // Subpixel offset comes from the fractional part of `device_pen`

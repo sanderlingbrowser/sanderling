@@ -20,8 +20,8 @@ use crate::font_metrics::FontMetricsOrientation;
 use crate::properties::{
     CASCADE_PROPERTY, CSSWideKeyword, ComputedValues, DeclarationImportanceIterator, LonghandId,
     LonghandIdSet, NonCustomPropertyId, PrioritaryPropertyId, PrioritaryPropertyIdSet,
-    PropertyDeclaration, PropertyDeclarationId, PropertyFlags, PropertyIdRef,
-    ShorthandsWithPropertyReferencesCache, StyleBuilder, property_counts,
+    PropertyDeclaration, PropertyDeclarationBlock, PropertyDeclarationId, PropertyFlags,
+    PropertyIdRef, ShorthandsWithPropertyReferencesCache, StyleBuilder, property_counts,
 };
 use crate::properties::{CustomDeclaration, CustomDeclarationValue, UnparsedValue};
 use crate::properties_and_values::rule::Descriptors as PropertyDescriptors;
@@ -452,6 +452,227 @@ where
     }
 
     context.builder.build()
+}
+
+/// Sanderling: Longhands that have no `StyleAdjuster` fixups, no prioritary dependencies,
+/// no logical-property mapping, and no cross-property fixups in `finished_applying_properties`
+/// beyond simple bitflags, making them safe for inline-style CoW delta cascading.
+#[inline]
+fn is_delta_cascade_safe_longhand(id: LonghandId) -> bool {
+    matches!(
+        id,
+        LonghandId::Opacity
+            | LonghandId::Transform
+            | LonghandId::TransformOrigin
+            | LonghandId::Translate
+            | LonghandId::Rotate
+            | LonghandId::Scale
+            | LonghandId::Top
+            | LonghandId::Right
+            | LonghandId::Bottom
+            | LonghandId::Left
+            | LonghandId::Width
+            | LonghandId::Height
+            | LonghandId::MinWidth
+            | LonghandId::MinHeight
+            | LonghandId::MaxWidth
+            | LonghandId::MaxHeight
+            | LonghandId::MarginTop
+            | LonghandId::MarginRight
+            | LonghandId::MarginBottom
+            | LonghandId::MarginLeft
+            | LonghandId::PaddingTop
+            | LonghandId::PaddingRight
+            | LonghandId::PaddingBottom
+            | LonghandId::PaddingLeft
+            | LonghandId::ZIndex
+            | LonghandId::Visibility
+            | LonghandId::Color
+            | LonghandId::BackgroundColor
+    )
+}
+
+/// Sanderling: Attempts a fast copy-on-write delta cascade when only an element's inline
+/// `style` attribute changed by 1–4 simple, non-prioritary, non-variable, non-`!important`,
+/// non-wide-keyword longhands and no higher-priority rule (`!important`, animation, etc.)
+/// sits above `StyleAttribute` in the rule tree.
+///
+/// Derives directly from `old_style` via `StyleBuilder::for_derived_style`, mutating only
+/// the 1–4 touched `StyleStruct`s instead of re-iterating all matched stylesheet rules.
+/// Returns `None` on any unsupported case so the caller falls back cleanly to a full cascade.
+pub fn try_delta_cascade_style_attribute<E>(
+    stylist: &Stylist,
+    old_style: &ComputedValues,
+    new_rules: &StrongRuleNode,
+    guards: &StylesheetGuards,
+    parent_style: &ComputedValues,
+    element: E,
+    tree_counting_caches: &mut TreeCountingCaches,
+) -> Option<Arc<ComputedValues>>
+where
+    E: TElement,
+{
+    let device = stylist.device();
+    if device.forced_colors().is_active() {
+        return None;
+    }
+    if old_style.visited_style().is_some()
+        || parent_style.visited_style().is_some()
+        || old_style.attribute_references.is_some()
+        || !old_style.effective_zoom.is_one()
+        || !parent_style.effective_zoom.is_one()
+    {
+        return None;
+    }
+
+    let style_attr_normal_priority = CascadePriority::new(
+        CascadeLevel::same_tree_author_normal(),
+        LayerOrder::style_attribute(),
+        RuleCascadeFlags::empty(),
+    );
+    // Guarantee `new_rules` ends at StyleAttributeNormal, proving zero `!important`,
+    // animation, transition, SMIL, or position-fallback rules override the inline style.
+    if new_rules.cascade_priority() != style_attr_normal_priority {
+        return None;
+    }
+
+    let old_rules = old_style.rules.as_ref()?;
+    // If `old_rules == new_rules`, the declaration block may have been mutated in place
+    // so we cannot diff old vs new declarations reliably; fall back to full cascade.
+    if old_rules == new_rules {
+        return None;
+    }
+
+    let new_pdb = new_rules.style_source()?.read(guards.author);
+    if new_pdb.any_important() || new_pdb.declarations().len() > 16 {
+        return None;
+    }
+
+    let old_pdb: Option<&PropertyDeclarationBlock> = if old_rules.cascade_priority()
+        == style_attr_normal_priority
+        && old_rules.parent() == new_rules.parent()
+    {
+        Some(old_rules.style_source()?.read(guards.author))
+    } else if new_rules.parent() == Some(old_rules) {
+        None
+    } else {
+        return None;
+    };
+
+    if let Some(old_pdb) = old_pdb {
+        if old_pdb.any_important() || old_pdb.declarations().len() > 16 {
+            return None;
+        }
+        // Every previously declared inline property must still be present in `new_pdb`;
+        // removing a property requires falling back to underlying stylesheet rules.
+        for (old_decl, old_imp) in old_pdb.declaration_importance_iter() {
+            if old_imp.important() || !new_pdb.contains(old_decl.id()) {
+                return None;
+            }
+        }
+    }
+
+    let mut changed = SmallVec::<[(LonghandId, &PropertyDeclaration); 4]>::new();
+    let mut changed_opacity = false;
+    for (decl, importance) in new_pdb.declaration_importance_iter() {
+        if importance.important() {
+            return None;
+        }
+        // Reject any logical longhand anywhere in `new_pdb` to avoid physical/logical
+        // source-order precedence interactions.
+        if let PropertyDeclarationId::Longhand(id) = decl.id()
+            && id.is_logical()
+        {
+            return None;
+        }
+        if let Some(old_pdb) = old_pdb
+            && old_pdb.get(decl.id()) == Some((decl, importance))
+        {
+            continue;
+        }
+        // Reject custom properties, `var()`/`attr()`/`env()`, and CSS-wide keywords.
+        if matches!(
+            *decl,
+            PropertyDeclaration::Custom(..)
+                | PropertyDeclaration::WithVariables(..)
+                | PropertyDeclaration::CSSWideKeyword(..)
+        ) {
+            return None;
+        }
+        let id = decl.id().as_longhand()?;
+        if !is_delta_cascade_safe_longhand(id) {
+            return None;
+        }
+        if id == LonghandId::Opacity {
+            if old_style
+                .flags
+                .contains(ComputedValueFlags::IS_IN_OPACITY_ZERO_SUBTREE)
+            {
+                return None;
+            }
+            changed_opacity = true;
+        }
+        if changed.len() == 4 {
+            return None;
+        }
+        changed.push((id, decl));
+    }
+
+    if changed.is_empty() {
+        return None;
+    }
+
+    let container_size_query =
+        ContainerSizeQuery::for_option_element(Some(element), Some(parent_style), false);
+    let originating_element = element.ultimate_originating_element();
+    let element_context: &dyn ElementContext = &originating_element;
+    let mut rule_cache_conditions = RuleCacheConditions::default();
+
+    let mut context = computed::Context::new(
+        StyleBuilder::for_derived_style(device, Some(stylist), old_style, Some(parent_style)),
+        stylist.quirks_mode(),
+        &mut rule_cache_conditions,
+        container_size_query,
+        RuleCascadeFlags::empty(),
+        element_context,
+        tree_counting_caches,
+    );
+    context.builder.rules = Some(new_rules.clone());
+    context.scope = CascadeLevel::same_tree_author_normal();
+
+    for (id, decl) in changed {
+        debug_assert!(!id.is_logical());
+        unsafe {
+            (CASCADE_PROPERTY[id as usize])(decl, &mut context);
+        }
+        if id == LonghandId::Color {
+            context.builder.add_flags(
+                ComputedValueFlags::HAS_AUTHOR_OR_USER_SPECIFIED_TEXT_COLOR
+                    | ComputedValueFlags::USES_VISITED_DEPENDENT_PROPERTIES,
+            );
+        } else if id == LonghandId::BackgroundColor {
+            context.builder.add_flags(
+                ComputedValueFlags::HAS_AUTHOR_OR_USER_SPECIFIED_BORDER_BACKGROUND
+                    | ComputedValueFlags::USES_VISITED_DEPENDENT_PROPERTIES,
+            );
+        }
+    }
+
+    // Transitioning to `opacity: 0` needs `StyleAdjuster::set_bits` to set
+    // `IS_IN_OPACITY_ZERO_SUBTREE` and propagate it to descendants.
+    if changed_opacity && *context.builder.get_effects().get_opacity() == 0.0 {
+        return None;
+    }
+
+    if context
+        .builder
+        .flags()
+        .intersects(ComputedValueFlags::tree_counting_function_flags())
+    {
+        element.apply_selector_flags(ElementSelectorFlags::MAY_HAVE_TREE_COUNTING_FUNCTION);
+    }
+
+    Some(context.builder.build())
 }
 
 /// For ignored colors mode, we sometimes want to do something equivalent to

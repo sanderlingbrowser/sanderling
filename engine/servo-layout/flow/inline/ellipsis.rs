@@ -311,6 +311,7 @@ impl InlineFormattingContextLayout<'_> {
                     character_range_in_ifc_text: Utf32CodeUnits(0)..Utf32CodeUnits(0),
                     original_offset: Utf32CodeUnits(0),
                     selection: AtomicRefCell::new(None),
+                    has_selection: false.into(),
                     needs_caret_placeholder: false,
                     paints_caret: false.into(),
                     offset_map: Default::default(),

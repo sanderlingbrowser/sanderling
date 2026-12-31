@@ -2100,33 +2100,44 @@ impl HTMLElement {
     // https://html.spec.whatwg.org/multipage/#the-directionality.
     // returns Some if can infer direction by itself or from child nodes
     // returns None if requires to go up to parent
-    pub(crate) fn directionality(&self) -> Option<String> {
-        let element_direction = &self.Dir();
-
-        if element_direction == "ltr" {
-            return Some("ltr".to_owned());
-        }
-
-        if element_direction == "rtl" {
-            return Some("rtl".to_owned());
-        }
+    // Sanderling: read `dir` attribute without allocating Strings/DOMStrings and return `&'static str`.
+    pub(crate) fn directionality(&self) -> Option<&'static str> {
+        let is_auto = if let Some(dir) = self
+            .as_element()
+            .get_attribute_string_ref(&local_name!("dir"))
+        {
+            let value = dir.value();
+            if value.eq_ignore_ascii_case("ltr") {
+                return Some("ltr");
+            }
+            if value.eq_ignore_ascii_case("rtl") {
+                return Some("rtl");
+            }
+            value.eq_ignore_ascii_case("auto")
+        } else {
+            false
+        };
 
         if let Some(input) = self.downcast::<HTMLInputElement>() &&
             matches!(*input.input_type(), InputType::Tel(_))
         {
-            return Some("ltr".to_owned());
+            return Some("ltr");
         }
 
-        if element_direction == "auto" {
+        if is_auto {
             if let Some(directionality) = self
                 .downcast::<HTMLInputElement>()
                 .and_then(|input| input.auto_directionality())
             {
-                return Some(directionality);
+                return Some(if directionality == "rtl" { "rtl" } else { "ltr" });
             }
 
             if let Some(area) = self.downcast::<HTMLTextAreaElement>() {
-                return Some(area.auto_directionality());
+                return Some(if area.auto_directionality() == "rtl" {
+                    "rtl"
+                } else {
+                    "ltr"
+                });
             }
         }
 

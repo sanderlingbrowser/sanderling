@@ -11,6 +11,7 @@ use crate::device::Device;
 use crate::shared_lock::SharedRwLockReadGuard;
 use crate::stylesheets::{CustomMediaMap, DocumentRule, ImportRule, MediaRule};
 use crate::stylesheets::{NestedRuleIterationCondition, StylesheetContents, SupportsRule};
+use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 
 /// A key for a given media query result.
 ///
@@ -39,6 +40,7 @@ impl MediaListKey {
 pub trait ToMediaListKey: Sized {
     /// Get a `MediaListKey` for this item. This key needs to uniquely identify
     /// the item.
+    #[inline]
     fn to_media_list_key(&self) -> MediaListKey {
         MediaListKey(self as *const Self as usize)
     }
@@ -48,50 +50,163 @@ impl ToMediaListKey for StylesheetContents {}
 impl ToMediaListKey for ImportRule {}
 impl ToMediaListKey for MediaRule {}
 
+/// Sanderling: Maximum effective `MediaListKey` entries kept inline before spilling to
+/// a heap-allocated `FxHashSet`. Covers almost all stylesheets/iframes/shadow roots with
+/// zero heap allocation and cache-local linear scan instead of `hashbrown` probing.
+const INLINE_MEDIA_LIST_CAPACITY: usize = 16;
+
+#[derive(Clone, Debug)]
+enum EffectiveMediaQueryStorage {
+    Inline {
+        items: [MediaListKey; INLINE_MEDIA_LIST_CAPACITY],
+        len: u8,
+    },
+    Spilled(Box<FxHashSet<MediaListKey>>),
+}
+
 /// A struct that holds the result of a media query evaluation pass for the
 /// media queries that evaluated successfully.
-#[derive(Clone, Debug, MallocSizeOf, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct EffectiveMediaQueryResults {
-    /// The set of media lists that matched last time.
-    set: FxHashSet<MediaListKey>,
+    /// Sanderling: Compact inline storage for `<= 16` effective media lists, spilling to
+    /// `Box<FxHashSet<MediaListKey>>` only for stylesheets with many matching `@media` rules.
+    storage: EffectiveMediaQueryStorage,
 }
 
 impl Default for EffectiveMediaQueryResults {
+    #[inline]
     fn default() -> Self {
         Self::new()
     }
 }
 
+impl MallocSizeOf for EffectiveMediaQueryResults {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        match self.storage {
+            EffectiveMediaQueryStorage::Inline { .. } => 0,
+            EffectiveMediaQueryStorage::Spilled(ref set) => set.size_of(ops),
+        }
+    }
+}
+
+impl PartialEq for EffectiveMediaQueryResults {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len() != other.len() {
+            return false;
+        }
+        match (&self.storage, &other.storage) {
+            (
+                EffectiveMediaQueryStorage::Inline { items: a, len: la },
+                EffectiveMediaQueryStorage::Inline { items: b, len: lb },
+            ) => {
+                let b_slice = &b[..*lb as usize];
+                a[..*la as usize].iter().all(|k| b_slice.contains(k))
+            },
+            (
+                EffectiveMediaQueryStorage::Spilled(a),
+                EffectiveMediaQueryStorage::Spilled(b),
+            ) => a == b,
+            (
+                EffectiveMediaQueryStorage::Inline { items, len },
+                EffectiveMediaQueryStorage::Spilled(set),
+            )
+            | (
+                EffectiveMediaQueryStorage::Spilled(set),
+                EffectiveMediaQueryStorage::Inline { items, len },
+            ) => items[..*len as usize].iter().all(|k| set.contains(k)),
+        }
+    }
+}
+
 impl EffectiveMediaQueryResults {
     /// Trivially constructs an empty `EffectiveMediaQueryResults`.
+    #[inline]
     pub fn new() -> Self {
         Self {
-            set: FxHashSet::default(),
+            storage: EffectiveMediaQueryStorage::Inline {
+                items: [MediaListKey(0); INLINE_MEDIA_LIST_CAPACITY],
+                len: 0,
+            },
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self.storage {
+            EffectiveMediaQueryStorage::Inline { len, .. } => len as usize,
+            EffectiveMediaQueryStorage::Spilled(ref set) => set.len(),
         }
     }
 
     /// Resets the results, using an empty key.
+    #[inline]
     pub fn clear(&mut self) {
-        self.set.clear()
+        match self.storage {
+            EffectiveMediaQueryStorage::Inline { ref mut len, .. } => *len = 0,
+            EffectiveMediaQueryStorage::Spilled(ref mut set) => set.clear(),
+        }
     }
 
     /// Returns whether a given item was known to be effective when the results
     /// were cached.
+    #[inline]
     pub fn was_effective<T>(&self, item: &T) -> bool
     where
         T: ToMediaListKey,
     {
-        self.set.contains(&item.to_media_list_key())
+        let key = item.to_media_list_key();
+        match self.storage {
+            EffectiveMediaQueryStorage::Inline { ref items, len } => {
+                items[..len as usize].contains(&key)
+            },
+            EffectiveMediaQueryStorage::Spilled(ref set) => set.contains(&key),
+        }
     }
 
     /// Notices that an effective item has been seen, and caches it as matching.
+    #[inline]
     pub fn saw_effective<T>(&mut self, item: &T)
     where
         T: ToMediaListKey,
     {
         // NOTE(emilio): We can't assert that we don't cache the same item twice
         // because of stylesheet reusing... shrug.
-        self.set.insert(item.to_media_list_key());
+        let key = item.to_media_list_key();
+        match self.storage {
+            EffectiveMediaQueryStorage::Inline {
+                ref mut items,
+                ref mut len,
+            } => {
+                let count = *len as usize;
+                if items[..count].contains(&key) {
+                    return;
+                }
+                if count < INLINE_MEDIA_LIST_CAPACITY {
+                    items[count] = key;
+                    *len = (count + 1) as u8;
+                    return;
+                }
+            },
+            EffectiveMediaQueryStorage::Spilled(ref mut set) => {
+                set.insert(key);
+                return;
+            },
+        }
+        self.spill_and_insert(key);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn spill_and_insert(&mut self, key: MediaListKey) {
+        let mut set = FxHashSet::with_capacity_and_hasher(
+            INLINE_MEDIA_LIST_CAPACITY * 2,
+            Default::default(),
+        );
+        if let EffectiveMediaQueryStorage::Inline { ref items, len } = self.storage {
+            set.extend(items[..len as usize].iter().copied());
+        }
+        set.insert(key);
+        self.storage = EffectiveMediaQueryStorage::Spilled(Box::new(set));
     }
 }
 

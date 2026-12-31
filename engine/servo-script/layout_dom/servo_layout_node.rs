@@ -6,6 +6,7 @@
 #![deny(missing_docs)]
 
 use std::fmt;
+use std::sync::OnceLock;
 
 use atomic_refcell::AtomicRef;
 use layout_api::{
@@ -20,10 +21,13 @@ use servo_base::id::{BrowsingContextId, PipelineId};
 use servo_base::text::{RangeAny, Utf32CodeUnits};
 use servo_url::ServoUrl;
 use style;
+use style::color::AbsoluteColor;
 use style::context::SharedStyleContext;
 use style::dom::{LayoutIterator, NodeInfo};
-use style::properties::ComputedValues;
+use style::properties::{ComputedValues, StyleBuilder};
 use style::selector_parser::PseudoElement;
+use style::stylist::RuleInclusion;
+use style::values::computed::Color;
 
 use super::ServoLayoutElement;
 use crate::dom::bindings::root::LayoutDom;
@@ -213,13 +217,46 @@ impl<'dom> LayoutNode<'dom> for ServoLayoutNode<'dom> {
                 .selected_style(context);
         };
 
-        let selected_style = element
-            .element_data()
-            .styles
-            .pseudos
-            .get(&PseudoElement::Selection)
-            .cloned();
-        selected_style.unwrap_or_else(|| self.style(context))
+        // Sanderling: ::selection is lazily cascaded. When no author, user, or shadow
+        // stylesheet defines ::selection rules, reuse a cached UA default selection style
+        // matching servo.css's `*::selection { background: rgba(176, 214, 255, 1.0); }`.
+        if !context.stylist.has_author_or_user_selection_rules() {
+            if !context.stylist.has_ua_selection_rules() {
+                return self.style(context);
+            }
+            static UA_DEFAULT_SELECTION_STYLE: OnceLock<Arc<ComputedValues>> = OnceLock::new();
+            return UA_DEFAULT_SELECTION_STYLE
+                .get_or_init(|| {
+                    let mut builder = StyleBuilder::new(
+                        context.stylist.device(),
+                        None,
+                        None,
+                        Some(&PseudoElement::Selection),
+                        None,
+                        false,
+                    );
+                    builder.mutate_background().background_color =
+                        Color::Absolute(AbsoluteColor::srgb_legacy(176, 214, 255, 1.0));
+                    let style = builder.build();
+                    style.mark_as_intentionally_leaked();
+                    style
+                })
+                .clone();
+        }
+
+        let originating_style = element.element_data().styles.primary().clone();
+        context
+            .stylist
+            .lazily_compute_pseudo_element_style(
+                &context.guards,
+                unsafe { element.dangerous_style_element() },
+                &PseudoElement::Selection,
+                RuleInclusion::All,
+                &originating_style,
+                /* is_probe = */ true,
+                /* matching_func = */ None,
+            )
+            .unwrap_or_else(|| self.style(context))
     }
 
     fn initialize_layout_data<RequestedLayoutDataType: LayoutDataTrait>(&self) {

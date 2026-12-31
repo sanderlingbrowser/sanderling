@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::mem::replace;
 
 use crate::internal_types::FrameVec;
+use crate::space::{fast_ceil_f32, fast_floor_f32, fast_round_f32};
 
 // Matches the definition of SK_ScalarNearlyZero in Skia.
 const NEARLY_ZERO: f32 = 1.0 / 4096.0;
@@ -554,18 +555,55 @@ impl<Src, Dst> MatrixHelpers<Src, Dst> for Transform3D<f32, Src, Dst> {
     }
 }
 
+/// Sanderling: bit-exact replacement for `euclid::num::Round::round(f32)` (`(x + 0.5).floor()`),
+/// avoiding MSVCRT `floorf` -> `_fd_int` while preserving `euclid`'s half-towards-+inf
+/// tie-breaking (critical for exact parity with `Box2D::round()`, `Point2D::round()`, `quad.rs`).
+#[inline(always)]
+fn fast_euclid_round_f32(x: f32) -> f32 {
+    fast_floor_f32(x + 0.5)
+}
+
 pub trait PointHelpers<U>
 where
     Self: Sized,
 {
     fn snap(&self) -> Self;
+    fn fast_round(&self) -> Self;
+    fn fast_floor(&self) -> Self;
+    fn fast_ceil(&self) -> Self;
 }
 
 impl<U> PointHelpers<U> for Point2D<f32, U> {
+    #[inline(always)]
     fn snap(&self) -> Self {
+        // Sanderling: inline SSE2 `f32::round` avoiding MSVCRT `roundf` -> `_fd_int`.
         Point2D::new(
-            self.x.round(),
-            self.y.round(),
+            fast_round_f32(self.x),
+            fast_round_f32(self.y),
+        )
+    }
+
+    #[inline(always)]
+    fn fast_round(&self) -> Self {
+        Point2D::new(
+            fast_euclid_round_f32(self.x),
+            fast_euclid_round_f32(self.y),
+        )
+    }
+
+    #[inline(always)]
+    fn fast_floor(&self) -> Self {
+        Point2D::new(
+            fast_floor_f32(self.x),
+            fast_floor_f32(self.y),
+        )
+    }
+
+    #[inline(always)]
+    fn fast_ceil(&self) -> Self {
+        Point2D::new(
+            fast_ceil_f32(self.x),
+            fast_ceil_f32(self.y),
         )
     }
 }
@@ -575,13 +613,77 @@ where
     Self: Sized,
 {
     fn snap(&self) -> Self;
+    fn fast_round(&self) -> Self;
+    fn fast_floor(&self) -> Self;
+    fn fast_ceil(&self) -> Self;
 }
 
 impl<U> VectorHelpers<U> for Vector2D<f32, U> {
+    #[inline(always)]
     fn snap(&self) -> Self {
+        // Sanderling: inline SSE2 `f32::round` avoiding MSVCRT `roundf` -> `_fd_int`.
         Vector2D::new(
-            self.x.round(),
-            self.y.round(),
+            fast_round_f32(self.x),
+            fast_round_f32(self.y),
+        )
+    }
+
+    #[inline(always)]
+    fn fast_round(&self) -> Self {
+        Vector2D::new(
+            fast_euclid_round_f32(self.x),
+            fast_euclid_round_f32(self.y),
+        )
+    }
+
+    #[inline(always)]
+    fn fast_floor(&self) -> Self {
+        Vector2D::new(
+            fast_floor_f32(self.x),
+            fast_floor_f32(self.y),
+        )
+    }
+
+    #[inline(always)]
+    fn fast_ceil(&self) -> Self {
+        Vector2D::new(
+            fast_ceil_f32(self.x),
+            fast_ceil_f32(self.y),
+        )
+    }
+}
+
+pub trait SizeHelpers<U>
+where
+    Self: Sized,
+{
+    fn fast_round(&self) -> Self;
+    fn fast_floor(&self) -> Self;
+    fn fast_ceil(&self) -> Self;
+}
+
+impl<U> SizeHelpers<U> for Size2D<f32, U> {
+    #[inline(always)]
+    fn fast_round(&self) -> Self {
+        Size2D::new(
+            fast_euclid_round_f32(self.width),
+            fast_euclid_round_f32(self.height),
+        )
+    }
+
+    #[inline(always)]
+    fn fast_floor(&self) -> Self {
+        Size2D::new(
+            fast_floor_f32(self.width),
+            fast_floor_f32(self.height),
+        )
+    }
+
+    #[inline(always)]
+    fn fast_ceil(&self) -> Self {
+        Size2D::new(
+            fast_ceil_f32(self.width),
+            fast_ceil_f32(self.height),
         )
     }
 }
@@ -592,6 +694,9 @@ where
 {
     fn from_floats(x0: f32, y0: f32, x1: f32, y1: f32) -> Self;
     fn snap(&self) -> Self;
+    fn fast_round(&self) -> Self;
+    fn fast_round_out(&self) -> Self;
+    fn fast_round_in(&self) -> Self;
 }
 
 impl<U> RectHelpers<U> for Rect<f32, U> {
@@ -602,18 +707,35 @@ impl<U> RectHelpers<U> for Rect<f32, U> {
         )
     }
 
+    #[inline(always)]
     fn snap(&self) -> Self {
+        // Sanderling: inline SSE2 floor avoiding MSVCRT `floorf` -> `_fd_int`.
         let origin = Point2D::new(
-            (self.origin.x + 0.5).floor(),
-            (self.origin.y + 0.5).floor(),
+            fast_floor_f32(self.origin.x + 0.5),
+            fast_floor_f32(self.origin.y + 0.5),
         );
         Rect::new(
             origin,
             Size2D::new(
-                (self.origin.x + self.size.width + 0.5).floor() - origin.x,
-                (self.origin.y + self.size.height + 0.5).floor() - origin.y,
+                fast_floor_f32(self.origin.x + self.size.width + 0.5) - origin.x,
+                fast_floor_f32(self.origin.y + self.size.height + 0.5) - origin.y,
             ),
         )
+    }
+
+    #[inline(always)]
+    fn fast_round(&self) -> Self {
+        self.to_box2d().fast_round().to_rect()
+    }
+
+    #[inline(always)]
+    fn fast_round_out(&self) -> Self {
+        self.to_box2d().fast_round_out().to_rect()
+    }
+
+    #[inline(always)]
+    fn fast_round_in(&self) -> Self {
+        self.to_box2d().fast_round_in().to_rect()
     }
 }
 
@@ -625,9 +747,80 @@ impl<U> RectHelpers<U> for Box2D<f32, U> {
         }
     }
 
+    #[inline(always)]
     fn snap(&self) -> Self {
-        self.round()
+        // Sanderling: inline SSE2 rounding avoiding MSVCRT `roundf` -> `_fd_int`.
+        self.fast_round()
     }
+
+    #[inline(always)]
+    fn fast_round(&self) -> Self {
+        Box2D {
+            min: self.min.fast_round(),
+            max: self.max.fast_round(),
+        }
+    }
+
+    #[inline(always)]
+    fn fast_round_out(&self) -> Self {
+        Box2D {
+            min: self.min.fast_floor(),
+            max: self.max.fast_ceil(),
+        }
+    }
+
+    #[inline(always)]
+    fn fast_round_in(&self) -> Self {
+        Box2D {
+            min: self.min.fast_ceil(),
+            max: self.max.fast_floor(),
+        }
+    }
+}
+
+/// Sanderling: bit-exact replacement for `Au::from_f32_px` avoiding MSVCRT `roundf` -> `_fd_int`.
+#[inline(always)]
+pub(crate) fn fast_au_from_f32_px(px: f32) -> Au {
+    const AU_PER_PX_F32: f32 = 60.0;
+    debug_assert_eq!(Au::from_px(1).0, 60);
+    let float = fast_round_f32(px * AU_PER_PX_F32);
+    Au::from_f64_au(float as f64)
+}
+
+/// Matches `webrender_api::units::MAX_AU_FLOAT` used by `AuHelpers::to_au`.
+const MAX_AU_FLOAT: f32 = 1.0e6;
+
+/// Sanderling: bit-exact replacement for `LayoutPoint::to_au()` avoiding MSVCRT `roundf` -> `_fd_int`.
+#[inline(always)]
+pub(crate) fn fast_point_to_au(point: LayoutPoint) -> LayoutPointAu {
+    let x = point.x.clamp(-MAX_AU_FLOAT, MAX_AU_FLOAT);
+    let y = point.y.clamp(-MAX_AU_FLOAT, MAX_AU_FLOAT);
+    LayoutPointAu::new(
+        fast_au_from_f32_px(x),
+        fast_au_from_f32_px(y),
+    )
+}
+
+/// Sanderling: bit-exact replacement for `LayoutSize::to_au()` avoiding MSVCRT `roundf` -> `_fd_int`.
+#[inline(always)]
+pub(crate) fn fast_size_to_au(size: LayoutSize) -> LayoutSizeAu {
+    let width = size.width.min(2.0 * MAX_AU_FLOAT);
+    let height = size.height.min(2.0 * MAX_AU_FLOAT);
+    LayoutSizeAu::new(
+        fast_au_from_f32_px(width),
+        fast_au_from_f32_px(height),
+    )
+}
+
+/// Sanderling: bit-exact replacement for `LayoutSideOffsets::to_au()` avoiding MSVCRT `roundf` -> `_fd_int`.
+#[inline(always)]
+pub(crate) fn fast_side_offsets_to_au(offsets: LayoutSideOffsets) -> LayoutSideOffsetsAu {
+    LayoutSideOffsetsAu::new(
+        fast_au_from_f32_px(offsets.top),
+        fast_au_from_f32_px(offsets.right),
+        fast_au_from_f32_px(offsets.bottom),
+        fast_au_from_f32_px(offsets.left),
+    )
 }
 
 pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
@@ -658,11 +851,13 @@ fn extract_inner_rect_impl<U>(
     // We enforce the offsets to be rounded to pixel boundaries
     // by `ceil`-ing and `floor`-ing them
 
-    let xl = (k * radii.top_left.width.max(radii.bottom_left.width)).ceil();
-    let xr = (rect.width() - k * radii.top_right.width.max(radii.bottom_right.width)).floor();
-    let yt = (k * radii.top_left.height.max(radii.top_right.height)).ceil();
-    let yb =
-        (rect.height() - k * radii.bottom_left.height.max(radii.bottom_right.height)).floor();
+    // Sanderling: inline SSE2 ceil/floor avoiding MSVCRT `ceilf`/`floorf` -> `_fd_int`.
+    let xl = fast_ceil_f32(k * radii.top_left.width.max(radii.bottom_left.width));
+    let xr = fast_floor_f32(rect.width() - k * radii.top_right.width.max(radii.bottom_right.width));
+    let yt = fast_ceil_f32(k * radii.top_left.height.max(radii.top_right.height));
+    let yb = fast_floor_f32(
+        rect.height() - k * radii.bottom_left.height.max(radii.bottom_right.height),
+    );
 
     if xl <= xr && yt <= yb {
         Some(Box2D::from_origin_and_size(
@@ -1539,16 +1734,18 @@ pub fn clamp_to_scale_factor(val: f32, round_down: bool) -> f32 {
     // If power is within 1e-5 of an integer, round to nearest to
     // prevent floating point errors, otherwise round up to the
     // next integer value.
-    let power = if (power - power.round()).abs() < 1e-5 {
-        power.round()
+    // Sanderling: inline SSE2 round/floor/ceil avoiding MSVCRT `_fd_int`.
+    let rounded = fast_round_f32(power);
+    let power = if (power - rounded).abs() < 1e-5 {
+        rounded
     } else if inverse != round_down {
         // Use floor when we are either inverted or rounding down, but
         // not both.
-        power.floor()
+        fast_floor_f32(power)
     } else {
         // Otherwise, ceil when we are not inverted and not rounding
         // down, or we are inverted and rounding down.
-        power.ceil()
+        fast_ceil_f32(power)
     };
 
     let scale = SCALE_RESOLUTION.powf(power);

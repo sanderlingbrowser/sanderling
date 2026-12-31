@@ -147,7 +147,8 @@ impl HostRoots {
         for realm in cx.realms.borrow().iter() {
             realm.trace(trc);
         }
-        for frame in cx.frames.borrow().iter() {
+        // Sanderling: read-only slice view of `FrameStack` (`UnsafeCell<Vec<Frame>>`) during GC.
+        for frame in cx.frames_slice() {
             for i in 0..frame.len {
                 Tracer::value(trc, frame.vp.add(i));
             }
@@ -223,6 +224,8 @@ impl Cx {
         self.roots.tracers.borrow_mut().clear();
         self.roots.places.borrow_mut().clear();
         self.roots.names.clear();
+        // Sanderling: keep cached realm state consistent right before `JS_DestroyContext` clears `realms`.
+        self.realms.reset_entered();
     }
 
     /// Collects now, unless code of the engine's own is on the stack.

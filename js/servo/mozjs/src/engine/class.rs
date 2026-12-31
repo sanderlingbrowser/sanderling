@@ -307,6 +307,19 @@ pub(crate) unsafe fn is_shell(obj: *mut root::JSObject) -> bool {
     *obj.cast_const().cast::<usize>() & IS_SHELL != 0
 }
 
+/// Sanderling: whether `obj` already has a JS engine wrapper object (as opposed to an
+/// unexposed `Shell` that script has never observed).
+#[inline]
+pub(crate) unsafe fn object_has_js_wrapper(obj: *mut root::JSObject) -> bool {
+    if obj.is_null() {
+        return false;
+    }
+    if obj as usize & 1 != 0 {
+        return true;
+    }
+    !is_shell(obj) || (AnyShell(obj).head() & HAS_OBJECT) != 0
+}
+
 /// The object of the engine's for `obj`, which may be a shell.
 #[inline]
 pub(crate) unsafe fn out_of_shell(obj: *mut root::JSObject) -> *mut root::JSObject {
@@ -315,6 +328,117 @@ pub(crate) unsafe fn out_of_shell(obj: *mut root::JSObject) -> *mut root::JSObje
     }
     let shell = AnyShell(obj);
     if shell.head() & HAS_OBJECT != 0 { (*shell.start()).object.get() } else { shell.make_object() }
+}
+
+/// Sanderling: extract reserved slot 0 of a `Shell` directly (all `Shell`s have >= 1 slot).
+#[inline]
+unsafe fn shell_slot0_private(shell: AnyShell) -> *const c_void {
+    debug_assert!(slot_count(shell.class()) >= 1);
+    let val = (*shell.start().add(1).cast::<Cell<JSVal>>()).get();
+    if val.is_undefined() { ptr::null() } else { val.to_private() }
+}
+
+#[inline]
+unsafe fn class_object_dom_kind(
+    obj: *mut root::JSObject,
+    data: &ClassObject,
+) -> crate::rust::DomObjectKind {
+    let clasp = data.clasp;
+    let flags = (*clasp).flags;
+    if flags & root::JSCLASS_IS_DOMJSCLASS != 0 {
+        let val = data.slots.first().map_or(UNDEFINED_VALUE, Cell::get);
+        let private = if val.is_undefined() { ptr::null() } else { val.to_private() };
+        return crate::rust::DomObjectKind::Plain { clasp, private };
+    }
+    if data.proxy.is_some() {
+        if flags & root::JSCLASS_IS_PROXY != 0 && IsProxyHandlerFamily(obj) {
+            let extra = GetProxyHandlerExtra(obj);
+            let val = data.slots.first().map_or(UNDEFINED_VALUE, Cell::get);
+            let private = if val.is_undefined() { ptr::null() } else { val.to_private() };
+            return crate::rust::DomObjectKind::Proxy { extra, private };
+        }
+        if IsWrapper(obj) {
+            return crate::rust::DomObjectKind::Wrapper;
+        }
+    }
+    crate::rust::DomObjectKind::Other
+}
+
+/// Sanderling: fused lookup of DOM class / proxy info and reserved slot 0 private pointer
+/// in a single `AnyShell` / `ClassObject` check.
+#[inline]
+pub(crate) unsafe fn dom_object_kind(obj: *mut root::JSObject) -> crate::rust::DomObjectKind {
+    debug_assert!(!obj.is_null());
+    if obj as usize & 1 != 0 {
+        let data: &ClassObject = &*obj.cast::<u8>().wrapping_sub(1).cast();
+        return class_object_dom_kind(obj, data);
+    }
+    if is_shell(obj) {
+        let shell = AnyShell(obj);
+        let clasp = shell.class();
+        if (*clasp).flags & root::JSCLASS_IS_DOMJSCLASS != 0 {
+            return crate::rust::DomObjectKind::Plain {
+                clasp,
+                private: shell_slot0_private(shell),
+            };
+        }
+        return crate::rust::DomObjectKind::Other;
+    }
+    let object: Object = f::gc_from_raw(obj.cast());
+    let obj_ref = object.get();
+    if let Some(p) = obj_ref.hosted() {
+        let shell = p.cast::<Inside>().as_ref().0;
+        let clasp = shell.class();
+        if (*clasp).flags & root::JSCLASS_IS_DOMJSCLASS != 0 {
+            return crate::rust::DomObjectKind::Plain {
+                clasp,
+                private: shell_slot0_private(shell),
+            };
+        }
+        return crate::rust::DomObjectKind::Other;
+    }
+    let Some(host) = obj_ref.peek_host() else {
+        return crate::rust::DomObjectKind::Other;
+    };
+    let data: &ClassObject = &*host.address().cast();
+    class_object_dom_kind(obj, data)
+}
+
+/// Sanderling: fast check that `obj` belongs to `cx`'s current entered realm and is not
+/// the realm's global object (`Window`), so wrapping/outerization is a no-op.
+#[inline]
+pub(crate) unsafe fn is_same_realm_non_global(
+    cx: *mut root::JSContext,
+    obj: *mut root::JSObject,
+) -> bool {
+    let cx_ref = Cx::from_raw(cx);
+    if !cx_ref.is_entered() || (obj as usize & 1) != 0 {
+        return false;
+    }
+    let a = cx_ref.scope();
+    let current_owner = a.mc.owner();
+    let same = if is_shell(obj) {
+        // A `Shell` is never a global object (`JS_NewGlobalObject` always allocates a `ClassObject`).
+        AnyShell(obj).owner() == current_owner
+    } else {
+        let object: Object = f::gc_from_raw(obj.cast());
+        object.get().owner() == current_owner && obj != from_object(a.context.global)
+    };
+    debug_assert!(!same || {
+        let realm = GetObjectRealmOrNull(obj);
+        realm == GetCurrentRealmOrNull(cx) && !is_global_of(realm, obj)
+    });
+    same
+}
+
+/// Sanderling: fast check that `global` is already the global object of `cx`'s current entered realm.
+#[inline]
+pub(crate) unsafe fn is_current_global(
+    cx: *mut root::JSContext,
+    global: *mut root::JSObject,
+) -> bool {
+    let cx_ref = Cx::from_raw(cx);
+    cx_ref.is_entered() && from_object(cx_ref.scope().context.global) == global
 }
 
 /// `Object::owner` of `obj`, which stays in its shell.

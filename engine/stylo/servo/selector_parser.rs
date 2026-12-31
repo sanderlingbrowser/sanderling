@@ -22,6 +22,9 @@ use crate::{Atom, CaseSensitivityExt, LocalName, Namespace, Prefix};
 use cssparser::{Parser as CssParser, ToCss, match_ignore_ascii_case, serialize_identifier};
 use dom::{DocumentState, ElementState};
 use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
+/// Sanderling: re-exported so `servo-script` can reuse `SelectorCaches` across
+/// back-to-back `querySelector` / `querySelectorAll` calls.
+pub use selectors::context::SelectorCaches;
 use selectors::parser::SelectorParseErrorKind;
 use std::fmt;
 use std::mem;
@@ -40,13 +43,14 @@ pub enum PseudoElement {
     // Eager pseudos. Keep these first so that eager_index() works.
     After = 0,
     Before,
-    Selection,
     // Make sure the UA sheet has the !important rules some of the
     // APPLIES_TO_PLACEHOLDER properties expect!
     FirstLetter,
     FirstLine,
 
     // Non-eager pseudos.
+    // Sanderling: ::selection is lazily cascaded instead of eagerly computed on every element.
+    Selection,
     Backdrop,
     DetailsContent,
     Marker,
@@ -119,7 +123,7 @@ impl ::selectors::parser::PseudoElement for PseudoElement {
 }
 
 /// The number of eager pseudo-elements. Keep this in sync with cascade_type.
-pub const EAGER_PSEUDO_COUNT: usize = 5;
+pub const EAGER_PSEUDO_COUNT: usize = 4;
 
 impl PseudoElement {
     /// Gets the canonical index of this eagerly-cascaded pseudo-element.
@@ -248,9 +252,9 @@ impl PseudoElement {
             PseudoElement::After
             | PseudoElement::Before
             | PseudoElement::FirstLetter
-            | PseudoElement::FirstLine
-            | PseudoElement::Selection => PseudoElementCascadeType::Eager,
-            PseudoElement::Backdrop
+            | PseudoElement::FirstLine => PseudoElementCascadeType::Eager,
+            PseudoElement::Selection
+            | PseudoElement::Backdrop
             | PseudoElement::ColorSwatch
             | PseudoElement::FileSelectorButton
             | PseudoElement::Marker
@@ -845,6 +849,15 @@ impl DerefMut for SnapshotMap {
 pub struct ServoElementSnapshot {
     /// The stored state of the element.
     pub state: Option<ElementState>,
+    /// Sanderling: stored old `id` attribute value (in the null namespace), captured
+    /// separately so `id`/`class` mutations do not have to clone unrelated attributes.
+    pub old_id: Option<Atom>,
+    /// Sanderling: stored old `class` attribute value (in the null namespace), captured
+    /// separately for O(1) `has_class`/`each_class` lookups without scanning `attrs`.
+    pub old_class: Option<AttrValue>,
+    /// Sanderling: whether an attribute snapshot has been captured (`old_id`, `old_class`,
+    /// and any stylesheet-relevant `attrs`).
+    pub has_attrs_snapshot: bool,
     /// The set of stored attributes and its values.
     pub attrs: Option<Vec<(AttrIdentifier, AttrValue)>>,
     /// The set of changed attributes and its values.
@@ -915,10 +928,13 @@ impl ElementSnapshot for ServoElementSnapshot {
     }
 
     fn has_attrs(&self) -> bool {
-        self.attrs.is_some()
+        self.has_attrs_snapshot || self.attrs.is_some()
     }
 
     fn id_attr(&self) -> Option<&Atom> {
+        if self.has_attrs_snapshot {
+            return self.old_id.as_ref().filter(|atom| !atom.is_empty());
+        }
         self.get_attr(&ns!(), &local_name!("id"))
             .map(|v| v.as_atom())
     }
@@ -937,19 +953,28 @@ impl ElementSnapshot for ServoElementSnapshot {
     }
 
     fn has_class(&self, name: &AtomIdent, case_sensitivity: CaseSensitivity) -> bool {
-        self.get_attr(&ns!(), &local_name!("class"))
-            .map_or(false, |v| {
-                v.as_tokens()
-                    .iter()
-                    .any(|atom| case_sensitivity.eq_atom(atom, name))
-            })
+        let class_attr = if self.has_attrs_snapshot {
+            self.old_class.as_ref()
+        } else {
+            self.get_attr(&ns!(), &local_name!("class"))
+        };
+        class_attr.map_or(false, |v| {
+            v.as_tokens()
+                .iter()
+                .any(|atom| case_sensitivity.eq_atom(atom, name))
+        })
     }
 
     fn each_class<F>(&self, mut callback: F)
     where
         F: FnMut(&AtomIdent),
     {
-        if let Some(v) = self.get_attr(&ns!(), &local_name!("class")) {
+        let class_attr = if self.has_attrs_snapshot {
+            self.old_class.as_ref()
+        } else {
+            self.get_attr(&ns!(), &local_name!("class"))
+        };
+        if let Some(v) = class_attr {
             for class in v.as_tokens() {
                 callback(AtomIdent::cast(class));
             }
@@ -991,10 +1016,43 @@ impl ServoElementSnapshot {
         operation: &AttrSelectorOperation<&AtomString>,
     ) -> bool {
         match *ns {
-            NamespaceConstraint::Specific(ref ns) => self
-                .get_attr(ns, local_name)
-                .map_or(false, |value| value.eval_selector(operation)),
+            NamespaceConstraint::Specific(ns) => {
+                if self.has_attrs_snapshot && *ns == ns!() {
+                    if *local_name == local_name!("id") {
+                        return self
+                            .old_id
+                            .as_ref()
+                            .is_some_and(|atom| operation.eval_str(atom));
+                    }
+                    if *local_name == local_name!("class") {
+                        return self
+                            .old_class
+                            .as_ref()
+                            .is_some_and(|value| value.eval_selector(operation));
+                    }
+                }
+                self.get_attr(ns, local_name)
+                    .map_or(false, |value| value.eval_selector(operation))
+            },
             NamespaceConstraint::Any => {
+                if self.has_attrs_snapshot {
+                    if *local_name == local_name!("id")
+                        && self
+                            .old_id
+                            .as_ref()
+                            .is_some_and(|atom| operation.eval_str(atom))
+                    {
+                        return true;
+                    }
+                    if *local_name == local_name!("class")
+                        && self
+                            .old_class
+                            .as_ref()
+                            .is_some_and(|value| value.eval_selector(operation))
+                    {
+                        return true;
+                    }
+                }
                 self.any_attr_ignore_ns(local_name, |value| value.eval_selector(operation))
             },
         }

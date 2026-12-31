@@ -29,7 +29,8 @@ use crate::foreign_objects::ForeignObjects;
 use crate::fragment_tree::{BaseFragmentInfo, FragmentFlags};
 use crate::geom::LogicalVec2;
 use crate::layout_box_base::{IndependentFormattingContextLayoutResult, LayoutBoxBase};
-use crate::positioned::{LayoutRootLayoutInputs, PositioningContext};
+use crate::layout_root::LayoutRootInputs;
+use crate::positioned::PositioningContext;
 use crate::replaced::ReplacedContents;
 use crate::sizing::{
     self, ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, LazySize,
@@ -54,7 +55,7 @@ pub(crate) struct IndependentFormattingContext {
     pub propagated_data: PropagatedBoxTreeData,
     /// If this [`IndependentFormattingContext`] was a layout root, this stores the data
     /// necessary to lay it out again.
-    pub layout_root_layout_inputs: AtomicRefCell<Option<Box<LayoutRootLayoutInputs>>>,
+    pub layout_root_layout_inputs: AtomicRefCell<Option<Box<LayoutRootInputs>>>,
 }
 
 #[derive(Debug, MallocSizeOf)]
@@ -99,7 +100,7 @@ impl IndependentFormattingContextContents {
 
 /// The baselines of a layout or a [`crate::fragment_tree::BoxFragment`]. Some layout
 /// uses the first and some layout uses the last.
-#[derive(Clone, Copy, Default, MallocSizeOf)]
+#[derive(Clone, Copy, Default, Eq, MallocSizeOf, PartialEq)]
 pub(crate) struct Baselines {
     pub first: Option<Au>,
     pub last: Option<Au>,
@@ -497,6 +498,38 @@ impl IndependentFormattingContext {
             &self.contents,
             IndependentFormattingContextContents::Grid(_)
         )
+    }
+
+    /// Sanderling: whether this [`IndependentFormattingContext`] is eligible to be wrapped
+    /// as an in-flow `Fragment::LayoutRoot` for speculative in-place re-layout.
+    pub(crate) fn can_be_in_flow_layout_root(&self) -> bool {
+        let is_eligible_contents = match &self.contents {
+            IndependentFormattingContextContents::Flow(bfc) => bfc.textarea_size.is_none(),
+            IndependentFormattingContextContents::Flex(_) => true,
+            IndependentFormattingContextContents::Grid(_) => {
+                let axes = crate::taffy::subgrid::subgridded_axes(&self.base.style);
+                !axes.width && !axes.height
+            },
+            IndependentFormattingContextContents::Replaced(..) |
+            IndependentFormattingContextContents::Table(_) => false,
+        };
+        if !is_eligible_contents {
+            return false;
+        }
+        if self.base.base_fragment_info.is_anonymous() {
+            return false;
+        }
+        if self.base.base_fragment_info.flags.intersects(
+            FragmentFlags::IS_ROOT_ELEMENT |
+                FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT |
+                FragmentFlags::IS_REPLACED |
+                FragmentFlags::IS_WIDGET |
+                FragmentFlags::DO_NOT_PAINT,
+        ) {
+            return false;
+        }
+        let style = &self.base.style;
+        !style.in_top_layer() && !style.get_box().position.is_absolutely_positioned()
     }
 
     #[servo_tracing::instrument(

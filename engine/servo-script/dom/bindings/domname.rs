@@ -19,13 +19,15 @@ fn is_valid_namespace_prefix(p: &str) -> bool {
     // A string is a valid namespace prefix if its length
     // is at least 1 and it does not contain ASCII whitespace,
     // U+0000 NULL, U+002F (/), or U+003E (>).
-
-    if p.is_empty() {
+    // Sanderling: scan UTF-8 bytes directly; ASCII bytes never occur inside multi-byte sequences.
+    let bytes = p.as_bytes();
+    if bytes.is_empty() {
         return false;
     }
 
-    !p.chars()
-        .any(|c| c.is_ascii_whitespace() || matches!(c, '\u{0000}' | '\u{002F}' | '\u{003E}'))
+    !bytes
+        .iter()
+        .any(|&b| b.is_ascii_whitespace() || matches!(b, 0x00 | b'/' | b'>'))
 }
 
 /// <https://dom.spec.whatwg.org/#valid-attribute-local-name>
@@ -33,61 +35,50 @@ pub(crate) fn is_valid_attribute_local_name(name: &str) -> bool {
     // A string is a valid attribute local name if its length
     // is at least 1 and it does not contain ASCII whitespace,
     // U+0000 NULL, U+002F (/), U+003D (=), or U+003E (>).
-
-    if name.is_empty() {
+    // Sanderling: scan UTF-8 bytes directly; ASCII bytes never occur inside multi-byte sequences.
+    let bytes = name.as_bytes();
+    if bytes.is_empty() {
         return false;
     }
 
-    !name.chars().any(|c| {
-        c.is_ascii_whitespace() || matches!(c, '\u{0000}' | '\u{002F}' | '\u{003D}' | '\u{003E}')
-    })
+    !bytes
+        .iter()
+        .any(|&b| b.is_ascii_whitespace() || matches!(b, 0x00 | b'/' | b'=' | b'>'))
 }
 
 /// <https://dom.spec.whatwg.org/#valid-element-local-name>
 pub(crate) fn is_valid_element_local_name(name: &str) -> bool {
     // Step 1. If name’s length is 0, then return false.
-    if name.is_empty() {
+    // Sanderling: scan UTF-8 bytes directly instead of decoding Unicode scalar values.
+    // In valid UTF-8, code points in U+0080..=U+10FFFF consist exclusively of bytes >= 0x80,
+    // and ASCII code points consist exclusively of single bytes <= 0x7F.
+    let bytes = name.as_bytes();
+    if bytes.is_empty() {
         return false;
     }
 
-    let mut iter = name.chars();
-
-    // SAFETY: we have already checked that the &str is not empty
-    let c0 = iter.next().unwrap();
+    let b0 = bytes[0];
 
     // Step 2. If name’s 0th code point is an ASCII alpha, then:
-    if c0.is_ascii_alphabetic() {
-        for c in iter {
-            // Step 2.1 If name contains ASCII whitespace,
-            // U+0000 NULL, U+002F (/), or U+003E (>), then return false.
-            // Changed for Sanderling: nor U+003C (<), as before 2025. Acid3 asks for this.
-            if c.is_ascii_whitespace() ||
-                matches!(c, '\u{0000}' | '\u{002F}' | '\u{003C}' | '\u{003E}')
-            {
-                return false;
-            }
-        }
-        true
+    if b0.is_ascii_alphabetic() {
+        // Step 2.1 If name contains ASCII whitespace,
+        // U+0000 NULL, U+002F (/), or U+003E (>), then return false.
+        // Changed for Sanderling: nor U+003C (<), as before 2025. Acid3 asks for this.
+        !bytes[1..]
+            .iter()
+            .any(|&b| b.is_ascii_whitespace() || matches!(b, 0x00 | b'/' | b'<' | b'>'))
     }
     // Step 3. If name’s 0th code point is not U+003A (:), U+005F (_),
     // or in the range U+0080 to U+10FFFF, inclusive, then return false.
-    else if matches!(c0, '\u{003A}' | '\u{005F}' | '\u{0080}'..='\u{10FFF}') {
-        for c in iter {
-            // Step 4. If name’s subsequent code points,
-            // if any, are not ASCII alphas, ASCII digits,
-            // U+002D (-), U+002E (.), U+003A (:), U+005F (_),
-            // or in the range U+0080 to U+10FFFF, inclusive,
-            // then return false.
-            if !c.is_ascii_alphanumeric() &&
-                !matches!(
-                    c,
-                    '\u{002D}' | '\u{002E}' | '\u{003A}' | '\u{005F}' | '\u{0080}'..='\u{10FFF}'
-                )
-            {
-                return false;
-            }
-        }
-        true
+    else if matches!(b0, b':' | b'_' | 0x80..=0xFF) {
+        // Step 4. If name’s subsequent code points,
+        // if any, are not ASCII alphas, ASCII digits,
+        // U+002D (-), U+002E (.), U+003A (:), U+005F (_),
+        // or in the range U+0080 to U+10FFFF, inclusive,
+        // then return false.
+        !bytes[1..].iter().any(|&b| {
+            b < 0x80 && !b.is_ascii_alphanumeric() && !matches!(b, b'-' | b'.' | b':' | b'_')
+        })
     } else {
         false
     }
@@ -99,8 +90,9 @@ pub(crate) fn is_valid_doctype_name(name: &DOMString) -> bool {
     // ASCII whitespace, U+0000 NULL, or U+003E (>).
     !name
         .str()
-        .chars()
-        .any(|c| c.is_ascii_whitespace() || matches!(c, '\u{0000}' | '\u{003E}'))
+        .as_bytes()
+        .iter()
+        .any(|&b| b.is_ascii_whitespace() || matches!(b, 0x00 | b'>'))
 }
 
 /// <https://html.spec.whatwg.org/multipage/#custom-data-attribute>

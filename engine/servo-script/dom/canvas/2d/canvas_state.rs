@@ -4,6 +4,7 @@
 
 #![cfg_attr(crown, allow(crown::jscontext_first_arg))]
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt;
@@ -24,6 +25,7 @@ use js::context::{JSContext, NoGC};
 use net_traits::image_cache::{ImageCache, ImageResponse};
 use net_traits::request::CorsSettings;
 use pixels::{Snapshot, SnapshotAlphaMode, SnapshotPixelFormat};
+use rustc_hash::FxHashMap;
 use script_bindings::cell::DomRefCell;
 use servo_arc::Arc as ServoArc;
 use servo_base::generic_channel::GenericBufferedSender;
@@ -207,6 +209,58 @@ impl CanvasContextState {
     }
 }
 
+/// Sanderling: alignment- and baseline-independent text metrics cached per `(FontGroup, text)`
+/// inside [`MeasureTextCache`].
+#[derive(Clone, Copy)]
+struct CachedTextMeasurement {
+    total_advance: f32,
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+    ascent: f64,
+    descent: f64,
+    hanging_baseline: f64,
+    alphabetic_baseline: f64,
+    ideographic_baseline: f64,
+}
+
+/// Sanderling: bounded cache for short `measureText()` queries keyed by `FontGroup` pointer.
+/// Holding a strong `Arc<FontGroup>` prevents pointer ABA reuse while `FontContext` clearing
+/// `resolved_font_groups` on web-font changes automatically invalidates stale entries.
+#[derive(Default)]
+struct MeasureTextCache {
+    by_group: FxHashMap<usize, (Arc<FontGroup>, FxHashMap<String, CachedTextMeasurement>)>,
+    total_entries: usize,
+}
+
+impl MeasureTextCache {
+    const MAX_ENTRIES: usize = 256;
+    const MAX_GROUPS: usize = 16;
+    const MAX_TEXT_LEN: usize = 64;
+
+    fn get(&self, group_ptr: usize, text: &str) -> Option<CachedTextMeasurement> {
+        self.by_group.get(&group_ptr)?.1.get(text).copied()
+    }
+
+    fn insert(&mut self, group: Arc<FontGroup>, text: &str, measurement: CachedTextMeasurement) {
+        let group_ptr = Arc::as_ptr(&group) as usize;
+        if self.total_entries >= Self::MAX_ENTRIES ||
+            (!self.by_group.contains_key(&group_ptr) && self.by_group.len() >= Self::MAX_GROUPS)
+        {
+            self.by_group.clear();
+            self.total_entries = 0;
+        }
+        let (_, entries) = self
+            .by_group
+            .entry(group_ptr)
+            .or_insert_with(|| (group, FxHashMap::default()));
+        if entries.insert(text.to_owned(), measurement).is_none() {
+            self.total_entries += 1;
+        }
+    }
+}
+
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 #[derive(JSTraceable, MallocSizeOf)]
 pub(super) struct CanvasState {
@@ -235,6 +289,14 @@ pub(super) struct CanvasState {
     /// Sanderling: the colors that were set last, see [`Self::parse_color`].
     #[no_trace]
     known_colors: DomRefCell<VecDeque<(String, AbsoluteColor)>>,
+    /// Sanderling: bounded LRU of recently resolved absolute `ctx.font` values.
+    #[ignore_malloc_size_of = "Small bounded cache of ServoArc<Font>"]
+    #[no_trace]
+    known_fonts: DomRefCell<VecDeque<(String, bool, ServoArc<Font>)>>,
+    /// Sanderling: bounded cache of short `measureText()` measurements.
+    #[ignore_malloc_size_of = "Small bounded cache of text metrics"]
+    #[no_trace]
+    measure_text_cache: DomRefCell<MeasureTextCache>,
     /// Buffered sender for batching canvas commands.
     #[no_trace]
     pub(super) buffered_sender: GenericBufferedSender<CanvasMsg, CanvasCommand>,
@@ -322,6 +384,8 @@ impl CanvasState {
             origin,
             current_default_path: DomRefCell::new(Path::new()),
             known_colors: Default::default(),
+            known_fonts: Default::default(),
+            measure_text_cache: Default::default(),
             buffered_sender: GenericBufferedSender::new(
                 canvas_thread_sender,
                 Box::new(move |cmds| (canvas_id, CanvasCommand::ProcessBatchMessages(cmds))),
@@ -411,7 +475,8 @@ impl CanvasState {
     /// <https://html.spec.whatwg.org/multipage/#reset-the-rendering-context-to-its-default-state>
     fn reset_to_initial_state(&self) {
         // Step 2. Empty the list of subpaths in context's current default path.
-        *self.current_default_path.borrow_mut() = Path::new();
+        // Sanderling: clear in place to keep the backing `BezPath` capacity.
+        self.current_default_path.borrow_mut().clear();
 
         // Step 3. Clear the context's drawing state stack.
         self.saved_states.borrow_mut().clear();
@@ -1735,7 +1800,8 @@ impl CanvasState {
         // Max width is not provided for `measureText()`.
 
         // > Step 2: Replace all ASCII whitespace in text with U+0020 SPACE characters.
-        let text = replace_ascii_whitespace(&text.str());
+        let text_str = text.str();
+        let text = replace_ascii_whitespace(&text_str);
 
         // > Step 3: Let font be the current font of target, as given by that object's font
         // > attribute.
@@ -1751,71 +1817,106 @@ impl CanvasState {
         let font_context = &global.font_context();
         let font_style = self.font_style();
         let font_group = font_context.font_group(font_style);
-        let Some(font) = font_group.first(font_context) else {
-            warn!("Could not measure canvas text, because there was no first font.");
-            return TextMetrics::new(global, cx, 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.);
+        let group_ptr = Arc::as_ptr(&font_group) as usize;
+
+        // Sanderling: reuse alignment/baseline-independent metrics for repeated short labels
+        // (e.g. chart axis ticks and legends) without re-shaping on every frame.
+        let cached = if text.len() <= MeasureTextCache::MAX_TEXT_LEN {
+            self.measure_text_cache.borrow().get(group_ptr, &text)
+        } else {
+            None
         };
-        let ascent = font.metrics().ascent.to_f64_px();
-        let descent = font.metrics().descent.to_f64_px();
-        let runs = self.build_unshaped_text_runs(font_context, &text, &font_group);
+        let measurement = if let Some(cached) = cached {
+            cached
+        } else {
+            let Some(font) = font_group.first(font_context) else {
+                warn!("Could not measure canvas text, because there was no first font.");
+                return TextMetrics::new(global, cx, 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.);
+            };
+            let ascent = font.metrics().ascent.to_f64_px();
+            let descent = font.metrics().descent.to_f64_px();
+            let runs = self.build_unshaped_text_runs(font_context, &text, &font_group);
 
-        let mut total_advance = 0.0;
-        let shaped_runs: Vec<_> = runs
-            .into_iter()
-            .filter_map(|unshaped_text_run| {
-                let text_run = unshaped_text_run.into_shaped_text_run(total_advance)?;
-                total_advance += text_run.advance;
-                Some(text_run)
-            })
-            .collect();
+            let mut total_advance = 0.0;
+            let shaped_runs: Vec<_> = runs
+                .into_iter()
+                .filter_map(|unshaped_text_run| {
+                    let text_run = unshaped_text_run.into_shaped_text_run(total_advance)?;
+                    total_advance += text_run.advance;
+                    Some(text_run)
+                })
+                .collect();
 
-        let bounding_box = shaped_runs
-            .iter()
-            .map(|text_run| text_run.bounds)
-            .reduce(|a, b| a.union(&b))
-            .unwrap_or_default();
+            let bounding_box = shaped_runs
+                .iter()
+                .map(|text_run| text_run.bounds)
+                .reduce(|a, b| a.union(&b))
+                .unwrap_or_default();
 
-        let baseline = font.baseline().unwrap_or_else(|| FontBaseline {
-            hanging_baseline: (ascent * HANGING_BASELINE_DEFAULT) as f32,
-            ideographic_baseline: (-descent * IDEOGRAPHIC_BASELINE_DEFAULT) as f32,
-            alphabetic_baseline: 0.,
-        });
-        let ideographic_baseline = baseline.ideographic_baseline as f64;
-        let alphabetic_baseline = baseline.alphabetic_baseline as f64;
-        let hanging_baseline = baseline.hanging_baseline as f64;
+            let baseline = font.baseline().unwrap_or_else(|| FontBaseline {
+                hanging_baseline: (ascent * HANGING_BASELINE_DEFAULT) as f32,
+                ideographic_baseline: (-descent * IDEOGRAPHIC_BASELINE_DEFAULT) as f32,
+                alphabetic_baseline: 0.,
+            });
 
-        let state = self.state.borrow();
-        let anchor_x = match state.text_align {
-            CanvasTextAlign::End => total_advance,
-            CanvasTextAlign::Center => total_advance / 2.,
-            CanvasTextAlign::Right => total_advance,
+            let measurement = CachedTextMeasurement {
+                total_advance,
+                min_x: bounding_box.min_x(),
+                max_x: bounding_box.max_x(),
+                min_y: bounding_box.min_y(),
+                max_y: bounding_box.max_y(),
+                ascent,
+                descent,
+                hanging_baseline: baseline.hanging_baseline as f64,
+                alphabetic_baseline: baseline.alphabetic_baseline as f64,
+                ideographic_baseline: baseline.ideographic_baseline as f64,
+            };
+
+            if text.len() <= MeasureTextCache::MAX_TEXT_LEN &&
+                font_context.web_fonts_still_loading() == 0
+            {
+                self.measure_text_cache
+                    .borrow_mut()
+                    .insert(font_group, &text, measurement);
+            }
+            measurement
+        };
+
+        let (text_align, text_baseline) = {
+            let state = self.state.borrow();
+            (state.text_align, state.text_baseline)
+        };
+        let anchor_x = match text_align {
+            CanvasTextAlign::End => measurement.total_advance,
+            CanvasTextAlign::Center => measurement.total_advance / 2.,
+            CanvasTextAlign::Right => measurement.total_advance,
             _ => 0.,
         } as f64;
-        let anchor_y = match state.text_baseline {
-            CanvasTextBaseline::Top => ascent,
-            CanvasTextBaseline::Hanging => hanging_baseline,
-            CanvasTextBaseline::Ideographic => ideographic_baseline,
-            CanvasTextBaseline::Middle => (ascent - descent) / 2.,
-            CanvasTextBaseline::Alphabetic => alphabetic_baseline,
-            CanvasTextBaseline::Bottom => -descent,
+        let anchor_y = match text_baseline {
+            CanvasTextBaseline::Top => measurement.ascent,
+            CanvasTextBaseline::Hanging => measurement.hanging_baseline,
+            CanvasTextBaseline::Ideographic => measurement.ideographic_baseline,
+            CanvasTextBaseline::Middle => (measurement.ascent - measurement.descent) / 2.,
+            CanvasTextBaseline::Alphabetic => measurement.alphabetic_baseline,
+            CanvasTextBaseline::Bottom => -measurement.descent,
         };
 
         TextMetrics::new(
             global,
             cx,
-            total_advance as f64,
-            anchor_x - bounding_box.min_x(),
-            bounding_box.max_x() - anchor_x,
+            measurement.total_advance as f64,
+            anchor_x - measurement.min_x,
+            measurement.max_x - anchor_x,
             // Sanderling: first the font's box, then that of the text.
-            ascent - anchor_y,
-            descent + anchor_y,
-            bounding_box.max_y() - anchor_y,
-            anchor_y - bounding_box.min_y(),
-            ascent - anchor_y,
-            descent + anchor_y,
-            hanging_baseline - anchor_y,
-            alphabetic_baseline - anchor_y,
-            ideographic_baseline - anchor_y,
+            measurement.ascent - anchor_y,
+            measurement.descent + anchor_y,
+            measurement.max_y - anchor_y,
+            anchor_y - measurement.min_y,
+            measurement.ascent - anchor_y,
+            measurement.descent + anchor_y,
+            measurement.hanging_baseline - anchor_y,
+            measurement.alphabetic_baseline - anchor_y,
+            measurement.ideographic_baseline - anchor_y,
         )
     }
 
@@ -1827,6 +1928,34 @@ impl CanvasState {
         canvas: Option<&HTMLCanvasElement>,
         value: DOMString,
     ) {
+        // Sanderling: cache recently resolved absolute `ctx.font` strings (like `"12px sans-serif"`)
+        // to avoid triggering `resolved_font_style_query` / `layout_reflow` on repeated sets.
+        const MOST_KNOWN_FONTS: usize = 32;
+        let is_connected = canvas.is_some_and(|canvas| canvas.upcast::<Node>().is_connected());
+        {
+            let text = value.str();
+            let mut known = self.known_fonts.borrow_mut();
+            if let Some(pos) = known
+                .iter()
+                .position(|(k, conn, _)| *conn == is_connected && *k == *text)
+            {
+                let font_style = if pos == 0 {
+                    known[0].2.clone()
+                } else {
+                    let entry = known.remove(pos).unwrap();
+                    let font_style = entry.2.clone();
+                    known.push_front(entry);
+                    font_style
+                };
+                self.state.borrow_mut().font_style = Some(font_style);
+                return;
+            }
+        }
+
+        let cacheable_text = {
+            let text = value.str();
+            is_cacheable_absolute_font(&text).then(|| text.to_string())
+        };
         let resolved_font_style = match canvas {
             Some(canvas) => {
                 let node = canvas.upcast::<Node>();
@@ -1840,6 +1969,12 @@ impl CanvasState {
         let Some(font_style) = resolved_font_style else {
             return;
         };
+
+        if let Some(text) = cacheable_text {
+            let mut known = self.known_fonts.borrow_mut();
+            known.truncate(MOST_KNOWN_FONTS - 1);
+            known.push_front((text, is_connected, font_style.clone()));
+        }
 
         self.state.borrow_mut().font_style = Some(font_style);
     }
@@ -2260,11 +2395,25 @@ impl CanvasState {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-beginpath>
     pub(super) fn begin_path(&self) {
-        *self.current_default_path.borrow_mut() = Path::new();
+        // Sanderling: clear in place to reuse the backing `BezPath` allocation across draws.
+        self.current_default_path.borrow_mut().clear();
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fill>
     pub(super) fn fill(&self, fill_rule: CanvasFillRule) {
+        // Sanderling: send a compact circle-only `Path` (zero `BezPath` clone/allocation) when
+        // filling a single full circle with nonzero fill rule and no shadow.
+        let simple_circle = if matches!(fill_rule, CanvasFillRule::Nonzero) &&
+            !self.state.borrow().shadow_options().need_to_draw_shadow()
+        {
+            self.current_default_path.borrow().simple_circle()
+        } else {
+            None
+        };
+        if let Some((center, radius)) = simple_circle {
+            self.fill_(Path::from_simple_circle(center, radius), fill_rule);
+            return;
+        }
         let path = self.current_default_path.borrow().clone();
         self.fill_(path, fill_rule);
     }
@@ -2284,6 +2433,17 @@ impl CanvasState {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-stroke>
     pub(super) fn stroke(&self) {
+        // Sanderling: send a compact circle-only `Path` (zero `BezPath` clone/allocation) when
+        // stroking a single full circle without a shadow.
+        let simple_circle = if !self.state.borrow().shadow_options().need_to_draw_shadow() {
+            self.current_default_path.borrow().simple_circle()
+        } else {
+            None
+        };
+        if let Some((center, radius)) = simple_circle {
+            self.stroke_(Path::from_simple_circle(center, radius));
+            return;
+        }
         let path = self.current_default_path.borrow().clone();
         self.stroke_(path);
     }
@@ -2999,13 +3159,70 @@ impl Convert<FillRule> for CanvasFillRule {
     }
 }
 
-fn replace_ascii_whitespace(text: &str) -> String {
-    text.chars()
-        .map(|c| match c {
-            ' ' | '\t' | '\n' | '\r' | '\x0C' => '\x20',
-            _ => c,
-        })
-        .collect()
+/// Sanderling: returns true when a CSS `font` shorthand specifies an absolute `px`/`pt` font size,
+/// no relative keywords or CSS functions, and a non-empty font-family tail, so its computed `Font`
+/// does not depend on inherited `<canvas>` styles.
+fn is_cacheable_absolute_font(s: &str) -> bool {
+    if s.is_empty() || s.len() > 256 || s.contains('(') {
+        return false;
+    }
+    let mut tokens = s.split_ascii_whitespace();
+    while let Some(token) = tokens.next() {
+        let size_part = token.split_once('/').map_or(token, |(size, _)| size);
+        let bytes = size_part.as_bytes();
+        if bytes.len() > 2 &&
+            (bytes[bytes.len() - 2..].eq_ignore_ascii_case(b"px") ||
+                bytes[bytes.len() - 2..].eq_ignore_ascii_case(b"pt"))
+        {
+            let num_str = &size_part[..bytes.len() - 2];
+            if num_str
+                .parse::<f32>()
+                .is_ok_and(|val| val.is_finite() && val >= 0.0)
+            {
+                let Some(next) = tokens.next() else {
+                    return false;
+                };
+                if next == "/" {
+                    return tokens.next().is_some() && tokens.next().is_some();
+                }
+                if next.starts_with('/') {
+                    return tokens.next().is_some();
+                }
+                return true;
+            }
+            return false;
+        }
+        let is_allowed_prefix = token.eq_ignore_ascii_case("normal") ||
+            token.eq_ignore_ascii_case("italic") ||
+            token.eq_ignore_ascii_case("oblique") ||
+            token.eq_ignore_ascii_case("small-caps") ||
+            token.eq_ignore_ascii_case("bold") ||
+            token
+                .parse::<f32>()
+                .is_ok_and(|w| w.is_finite() && (1.0..=1000.0).contains(&w));
+        if !is_allowed_prefix {
+            return false;
+        }
+    }
+    false
+}
+
+/// Sanderling: borrow `&str` directly when no non-space ASCII whitespace needs normalizing.
+fn replace_ascii_whitespace(text: &str) -> Cow<'_, str> {
+    if !text
+        .bytes()
+        .any(|b| matches!(b, b'\t' | b'\n' | b'\r' | 0x0C))
+    {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(
+        text.chars()
+            .map(|c| match c {
+                ' ' | '\t' | '\n' | '\r' | '\x0C' => '\x20',
+                _ => c,
+            })
+            .collect(),
+    )
 }
 
 /// Same as stylo's private LARGER_FONT_SIZE_RATIO (style/values/specified/font.rs),

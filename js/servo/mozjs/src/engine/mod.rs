@@ -88,9 +88,9 @@ pub(crate) struct Cx {
     platform: *mut HostPlatform,
     /// Entered realms, innermost last. The first is used outside any other, and is never left: it
     /// has no SpiderMonkey global.
-    pub realms: RefCell<Vec<std::rc::Rc<RealmData>>>,
+    pub realms: RealmStack,
     /// Arguments of the native calls being made: the collector updates them in place.
-    pub frames: RefCell<Vec<Frame>>,
+    pub frames: FrameStack,
     /// The properties whose resolve hooks are running, innermost last.
     pub resolving: RefCell<Vec<(*const ClassObject, PropertyKey)>>,
     /// Set while a script is stopped for good, so that nothing catches it.
@@ -109,6 +109,61 @@ pub(crate) struct Cx {
     pub collect_after_script: Cell<bool>,
     pub warning_reporter: Cell<root::JS::WarningReporter>,
     pub destroy_principals: Cell<root::JSDestroyPrincipalsOp>,
+}
+
+/// Sanderling: stack of entered realms paired with cached `entered_depth` and `current_entered`
+/// cells so `Cx::is_entered()` and `Cx::entered()` avoid `RefCell::borrow()` on every WebIDL call.
+pub(crate) struct RealmStack {
+    stack: RefCell<Vec<std::rc::Rc<RealmData>>>,
+    /// Number of embedder realms currently entered via `Cx::enter` (0 when only the initial
+    /// non-entered base realm is present).
+    pub entered_depth: Cell<u32>,
+    /// Raw pointer to the innermost entered realm, or null when `entered_depth == 0`.
+    pub current_entered: Cell<*mut root::JS::Realm>,
+}
+
+impl Default for RealmStack {
+    fn default() -> Self {
+        Self {
+            stack: RefCell::new(Vec::with_capacity(8)),
+            entered_depth: Cell::new(0),
+            current_entered: Cell::new(ptr::null_mut()),
+        }
+    }
+}
+
+impl RealmStack {
+    #[inline]
+    pub fn borrow(&self) -> std::cell::Ref<'_, Vec<std::rc::Rc<RealmData>>> {
+        self.stack.borrow()
+    }
+
+    #[inline]
+    pub fn borrow_mut(&self) -> std::cell::RefMut<'_, Vec<std::rc::Rc<RealmData>>> {
+        self.stack.borrow_mut()
+    }
+
+    #[inline]
+    pub fn reset_entered(&self) {
+        self.entered_depth.set(0);
+        self.current_entered.set(ptr::null_mut());
+    }
+}
+
+/// Sanderling: single-threaded native call frame stack backed by `UnsafeCell` to eliminate
+/// two `RefCell::borrow_mut()` calls on every WebIDL/native invocation.
+pub(crate) struct FrameStack(UnsafeCell<Vec<Frame>>);
+
+impl Default for FrameStack {
+    fn default() -> Self {
+        Self(UnsafeCell::new(Vec::with_capacity(16)))
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn push_frame_slow(frames: &mut Vec<Frame>, frame: Frame) {
+    frames.push(frame);
 }
 
 /// The arguments of a native call (SpiderMonkey's `vp` array).
@@ -173,6 +228,43 @@ impl Cx {
             Some(_) => f::Error::Exception,
             None => f::Error::Terminated,
         }
+    }
+
+    /// Sanderling: pushes a native call frame without `RefCell` borrow-flag overhead.
+    ///
+    /// # Safety
+    /// Must not be called concurrently with another borrow of `self.frames` (such as GC tracing).
+    #[inline]
+    pub(crate) unsafe fn push_frame(&self, frame: Frame) {
+        let frames = &mut *self.frames.0.get();
+        let len = frames.len();
+        if len < frames.capacity() {
+            frames.as_mut_ptr().add(len).write(frame);
+            frames.set_len(len + 1);
+        } else {
+            push_frame_slow(frames, frame);
+        }
+    }
+
+    /// Sanderling: pops the top native call frame without `RefCell` borrow-flag overhead.
+    ///
+    /// # Safety
+    /// `self.frames` must be non-empty and must not be concurrently borrowed.
+    #[inline]
+    pub(crate) unsafe fn pop_frame(&self) {
+        let frames = &mut *self.frames.0.get();
+        let len = frames.len();
+        debug_assert!(len > 0, "pop_frame on empty frame stack");
+        frames.set_len(len - 1);
+    }
+
+    /// Sanderling: read-only slice view of active native call frames for stop-the-world GC tracing.
+    ///
+    /// # Safety
+    /// Must not be called while `push_frame` or `pop_frame` is mutating `self.frames`.
+    #[inline]
+    pub(crate) unsafe fn frames_slice(&self) -> &[Frame] {
+        (*self.frames.0.get()).as_slice()
     }
 }
 

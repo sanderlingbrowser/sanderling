@@ -12,17 +12,20 @@ use js::context::JSContext;
 use js::jsapi::{Heap, IsCallable, JSObject};
 use js::jsval::{JSVal, NullValue, ObjectValue, UndefinedValue};
 use js::rust::wrappers2::{EnterRealm, JS_WrapObject, LeaveRealm};
-use js::rust::{HandleObject, MutableHandleValue};
+use js::rust::{
+    HandleObject, MutableHandleValue, has_wrap_callbacks, is_current_global,
+    is_same_realm_non_global,
+};
 
 use crate::codegen::GenericBindings::WindowBinding::Window_Binding::WindowMethods;
 use crate::error::{Error, Fallible};
 use crate::interfaces::{DocumentHelpers, DomHelpers, GlobalScopeHelpers};
-use crate::js::JS_GetProperty;
+use crate::js::{JS_GetProperty, JS_IsExceptionPending};
 use crate::permanent_root::PermanentRoot;
 use crate::realms::enter_auto_realm;
 use crate::reflector::DomObject;
 use crate::root::Dom;
-use crate::settings_stack::{run_a_callback, run_a_script};
+use crate::settings_stack::run_a_script_and_callback;
 use crate::{DomTypes, cformat};
 
 pub trait ThisReflector {
@@ -329,12 +332,21 @@ pub(crate) fn wrap_call_this_value<T: ThisReflector>(
     p: &T,
     mut rval: MutableHandleValue,
 ) -> bool {
-    rooted!(&in(cx) let mut obj = p.jsobject());
+    let raw = p.jsobject();
 
-    if obj.is_null() {
+    if raw.is_null() {
         rval.set(NullValue());
         return true;
     }
+
+    // Sanderling: fast path when `p` is already a non-global object in `cx`'s current realm
+    // and no wrap callbacks (e.g. isolated worlds) are active, avoiding rooting and `JS_WrapObject`.
+    if !has_wrap_callbacks(cx) && unsafe { is_same_realm_non_global(cx, raw) } {
+        rval.set(ObjectValue(raw));
+        return true;
+    }
+
+    rooted!(&in(cx) let mut obj = raw);
 
     unsafe {
         if !JS_WrapObject(cx, obj.handle_mut()) {
@@ -344,6 +356,14 @@ pub(crate) fn wrap_call_this_value<T: ThisReflector>(
 
     rval.set(ObjectValue(*obj));
     true
+}
+
+#[cold]
+#[inline(never)]
+fn report_pending_exception_cold<D: DomTypes>(cx: &mut JSContext, global: &D::GlobalScope) {
+    let mut realm = enter_auto_realm::<D>(cx, global);
+    let cx = &mut realm.current_realm();
+    <D as DomHelpers<D>>::report_pending_exception(cx);
 }
 
 /// A function wrapper that performs whatever setup we need to safely make a call.
@@ -360,31 +380,57 @@ pub(crate) fn call_setup<D: DomTypes, T: HasCallbackHolder<D = D>, R>(
         window.Document().ensure_safe_to_run_script_or_layout();
     }
 
+    let callback_obj = callback.callback();
+    let incumbent = callback.callback_holder().incumbent.as_deref();
+
+    // Sanderling: fast path when `cx` is already entered in the callback's and incumbent's
+    // shared realm (99%+ of DOM callbacks). Skips `GlobalScope::from_object` (TLS realm lookup
+    // + `DomRoot` GC rooting), `EnterRealm`/`LeaveRealm`, and `enter_auto_realm` when no
+    // exception is pending.
+    if let Some(incumbent_global) = incumbent &&
+        unsafe {
+            is_current_global(cx, incumbent_global.reflector().get_jsobject().get()) &&
+                is_same_realm_non_global(cx, callback_obj)
+        }
+    {
+        return run_a_script_and_callback::<D, R>(
+            cx,
+            incumbent_global,
+            Some(incumbent_global),
+            move |cx| {
+                let result = f(cx);
+                if handling == ExceptionHandling::Report && JS_IsExceptionPending(cx) {
+                    report_pending_exception_cold::<D>(cx, incumbent_global);
+                }
+                result
+            },
+        );
+    }
+
     // The global for reporting exceptions. This is the global object of the
     // (possibly wrapped) callback object.
-    let global = unsafe { D::GlobalScope::from_object(callback.callback()) };
-    let global = &global;
+    let global = unsafe { D::GlobalScope::from_object(callback_obj) };
+    let global = &*global;
 
-    // Step 8: Prepare to run script with relevant settings.
-    run_a_script::<D, R, _>(cx, global, move |cx| {
-        let actual_callback = || {
-            let old_realm = unsafe { EnterRealm(cx, callback.callback()) };
-            let result = f(cx);
+    // Step 8-9: Prepare to run script with relevant settings (and optional stored callback settings).
+    run_a_script_and_callback::<D, R>(cx, global, incumbent, move |cx| {
+        let same_realm = unsafe { is_current_global(cx, global.reflector().get_jsobject().get()) };
+        let old_realm = if same_realm {
+            None
+        } else {
+            Some(unsafe { EnterRealm(cx, callback_obj) })
+        };
+        let result = f(cx);
+        let has_pending_exception =
+            handling == ExceptionHandling::Report && JS_IsExceptionPending(cx);
+        if let Some(old_realm) = old_realm {
             unsafe {
                 LeaveRealm(cx, old_realm);
             }
-            if handling == ExceptionHandling::Report {
-                let mut realm = enter_auto_realm::<D>(cx, &**global);
-                let cx = &mut realm.current_realm();
-                <D as DomHelpers<D>>::report_pending_exception(cx);
-            }
-            result
-        };
-        if let Some(incumbent_global) = callback.callback_holder().incumbent.as_deref() {
-            // Step 9: Prepare to run a callback with stored settings.
-            run_a_callback::<D, R>(incumbent_global, actual_callback)
-        } else {
-            actual_callback()
         }
+        if has_pending_exception {
+            report_pending_exception_cold::<D>(cx, global);
+        }
+        result
     }) // Step 14.2: Clean up after running script with relevant settings.
 }

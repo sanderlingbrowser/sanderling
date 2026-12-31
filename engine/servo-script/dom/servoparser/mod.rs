@@ -43,6 +43,7 @@ use servo_base::id::{PipelineId, WebViewId};
 use servo_config::pref;
 use servo_constellation_traits::TargetSnapshotParams;
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
+use smallvec::SmallVec;
 use style::context::QuirksMode as ServoQuirksMode;
 use tendril::stream::LossyDecoder;
 use tendril::{ByteTendril, TendrilSink};
@@ -74,7 +75,7 @@ use crate::dom::document::{
 use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::documenttype::DocumentType;
 use crate::dom::domstringlist::DOMStringList;
-use crate::dom::element::create::create_element;
+use crate::dom::element::create::{create_element, create_native_html_element};
 use crate::dom::element::{CustomElementCreationMode, Element, ElementCreator};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::document_metadata::processingoptions::{
@@ -85,7 +86,7 @@ use crate::dom::html::htmlimageelement::HTMLImageElement;
 use crate::dom::html::htmlscriptelement::{HTMLScriptElement, ScriptResult};
 use crate::dom::html::htmltemplateelement::HTMLTemplateElement;
 use crate::dom::iterators::ShadowIncluding;
-use crate::dom::node::Node;
+use crate::dom::node::{ChildrenMutation, Node};
 use crate::dom::node::virtualmethods::vtable_for;
 use crate::dom::performance::performanceentry::PerformanceEntry;
 use crate::dom::performance::performancenavigationtiming::PerformanceNavigationTiming;
@@ -157,12 +158,17 @@ pub(crate) struct ServoParser {
     script_created_parser: bool,
     /// Whether the document is only a place to parse a fragment in.
     is_for_fragment: bool,
+    /// Sanderling: encoding hint for lazy `prefetch_decoder` initialization.
+    #[no_trace]
+    prefetch_encoding: &'static Encoding,
     /// A decoder exclusively for input to the prefetch tokenizer.
     ///
     /// Unlike the actual decoder, this one takes a best guess at the encoding and starts
     /// decoding immediately.
+    /// Sanderling: initialized lazily only if fast UTF-8 prefetch scanning falls back.
+    #[ignore_malloc_size_of = "Defined in tendril"]
     #[no_trace]
-    prefetch_decoder: RefCell<LossyDecoder<NetworkSink>>,
+    prefetch_decoder: RefCell<Option<LossyDecoder<NetworkSink>>>,
     /// We do a quick-and-dirty parse of the input looking for resources to prefetch.
     // TODO: if we had speculative parsing, we could do this when speculatively
     // building the DOM. https://github.com/servo/servo/pull/19203
@@ -361,6 +367,17 @@ impl ServoParser {
         let Some(html) = simple_html::read(&input) else {
             return false;
         };
+        // Sanderling: HTML5 fragment parsing Step 11 initializes the form element pointer from
+        // the nearest inclusive `<form>` ancestor of `context`, causing inner `<form>` tags to
+        // be ignored. Bail to `html5ever` in that case.
+        if html.has_form &&
+            context
+                .upcast::<Node>()
+                .inclusive_ancestors(ShadowIncluding::No)
+                .any(|node| node.is::<HTMLFormElement>())
+        {
+            return false;
+        }
         Self::append_simple_html(cx, html, document, target, ParsingAlgorithm::Fragment);
         true
     }
@@ -375,37 +392,97 @@ impl ServoParser {
         input: &DOMString,
         url: &ServoUrl,
     ) -> bool {
-        let input = input.str();
-        // What comes before the first element decides where the body starts.
-        if document.has_browsing_context() || !input.starts_with('<') {
+        if document.has_browsing_context() {
             return false;
         }
-        let Some(html) = simple_html::read(&input) else {
+        let input = input.str();
+        // Sanderling: HTML5 "initial" / "before html" / "before head" insertion modes ignore
+        // leading ASCII whitespace (HT, LF, FF, CR, SP), so trim it before matching doctype
+        // or the first tag.
+        let mut rest = input.trim_ascii_start();
+        let has_doctype = if rest
+            .as_bytes()
+            .get(..15)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"<!doctype html>"))
+        {
+            // Sanderling: HTML5 "before html" ignores ASCII whitespace after `<!DOCTYPE html>`.
+            rest = rest[15..].trim_ascii_start();
+            true
+        } else {
+            false
+        };
+
+        // Sanderling: unwrap explicit `<body>...</body>` (used by TipTap's `elementFromString`
+        // and similar `DOMParser` wrappers) directly into HTML5 "in body" mode. Do not trim
+        // after `</body>`: HTML5 "after body" inserts trailing ASCII whitespace into `<body>`,
+        // so any trailing content cleanly falls back to `html5ever`.
+        let body_input = if rest
+            .as_bytes()
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"<body>")) &&
+            rest.len() >= 13 &&
+            rest.as_bytes()[rest.len() - 7..].eq_ignore_ascii_case(b"</body>")
+        {
+            &rest[6..rest.len() - 7]
+        } else {
+            // What comes before the first element decides where the body starts.
+            // Sanderling: leading comments attach to `Document` in HTML5 "initial"/"before html"
+            // mode, not `<body>`.
+            if !rest.starts_with('<') || rest.starts_with("<!--") {
+                return false;
+            }
+            rest
+        };
+        let Some(html) = simple_html::read(body_input) else {
             return false;
         };
 
-        // There is no doctype. The first element implies those around it.
-        document.set_quirks_mode(ServoQuirksMode::Quirks);
-        let reaction_stack = document.custom_element_reaction_stack();
-        let mut append = |cx: &mut JSContext, name, parent: &Node| {
-            let element = create_element_for_token(
+        if has_doctype {
+            document.set_quirks_mode(ServoQuirksMode::NoQuirks);
+            let doctype =
+                DocumentType::new(cx, DOMString::from_static("html"), None, None, document);
+            Node::insert(
+                cx,
+                doctype.upcast(),
+                document.upcast(),
+                None,
+                SuppressObserver::Unsuppressed,
+            );
+        } else {
+            // There is no doctype. The first element implies those around it.
+            document.set_quirks_mode(ServoQuirksMode::Quirks);
+        }
+        // Sanderling: built-in `html`/`head`/`body` with no attributes never match custom
+        // element definitions or need reset, so create them directly.
+        let make = |cx: &mut JSContext, name| {
+            let element = create_native_html_element(
                 cx,
                 QualName::new(None, ns!(html), name),
-                vec![],
+                None,
                 document,
                 ElementCreator::ParserCreated(1),
-                ParsingAlgorithm::Normal,
-                &reaction_stack,
-                false,
+                None,
             );
-            let element = DomRoot::upcast::<Node>(element);
-            Node::insert(cx, &element, parent, None, SuppressObserver::Unsuppressed);
-            element
+            element.set_initial_custom_element_state_to_uncustomized();
+            DomRoot::upcast::<Node>(element)
         };
-        let root = append(cx, local_name!("html"), document.upcast());
-        append(cx, local_name!("head"), &root);
-        let body = append(cx, local_name!("body"), &root);
-        Self::append_simple_html(cx, html, document, &body, ParsingAlgorithm::Normal);
+        let root = make(cx, local_name!("html"));
+        Node::insert(
+            cx,
+            &root,
+            document.upcast(),
+            None,
+            SuppressObserver::Unsuppressed,
+        );
+        let head = make(cx, local_name!("head"));
+        Node::insert(cx, &head, &root, None, SuppressObserver::Unsuppressed);
+        // Sanderling: populate `<body>` while detached so `append_simple_html` uses the fast
+        // detached path, then attach `<body>` to `<html>` in a single `Node::insert`.
+        let body = make(cx, local_name!("body"));
+        if !html.steps.is_empty() {
+            Self::append_simple_html(cx, html, document, &body, ParsingAlgorithm::Fragment);
+        }
+        Node::insert(cx, &body, &root, None, SuppressObserver::Unsuppressed);
 
         // As in `finish`.
         document.update_the_current_document_readiness(cx, DocumentReadyState::Interactive);
@@ -422,9 +499,104 @@ impl ServoParser {
         target: &Node,
         parsing_algorithm: ParsingAlgorithm,
     ) {
-        let reaction_stack = document.custom_element_reaction_stack();
         let mut attributes = html.attributes.into_iter();
         let mut parent = DomRoot::from_ref(target);
+        // Sanderling: maintain an inline parent stack instead of calling `GetParentNode()` on
+        // every `Step::Close` or heap-allocating for shallow trees.
+        let mut parents: SmallVec<[DomRoot<Node>; 16]> = SmallVec::new();
+        // Sanderling: for detached fragment parsing (`innerHTML`), link freshly created built-in
+        // HTML nodes directly without per-node script blockers, duplicate-attr scans, custom
+        // element lookups, or ancestor walks.
+        let fast_detached = parsing_algorithm == ParsingAlgorithm::Fragment &&
+            !target.is_connected() &&
+            !target.is_in_a_document_tree() &&
+            !target.is_in_a_shadow_tree();
+        if fast_detached {
+            document.add_script_and_layout_blocker();
+            for step in html.steps {
+                match step {
+                    simple_html::Step::Open {
+                        name,
+                        attributes: range,
+                    } => {
+                        // Sanderling: `simple_html` only emits built-in HTML tags without `is`, so
+                        // bypass custom element registry lookup and call `create_native_html_element`
+                        // directly. Among resettable tags `simple_html` emits (`<input>`, `<output>`),
+                        // only `<input>` needs a parser-time reset (`<output>` has no children yet).
+                        let is_input = name == local_name!("input");
+                        let mut needs_input_reset = false;
+                        let element = create_native_html_element(
+                            cx,
+                            QualName::new(None, ns!(html), name),
+                            None,
+                            document,
+                            ElementCreator::ParserCreated(1),
+                            None,
+                        );
+                        element.set_initial_custom_element_state_to_uncustomized();
+                        if !range.is_empty() {
+                            element.attrs().reserve_exact(range.len());
+                            for (attr_name, value) in attributes.by_ref().take(range.len()) {
+                                if is_input &&
+                                    (matches!(attr_name, "value" | "checked") ||
+                                        (attr_name == "type" &&
+                                            !value.eq_ignore_ascii_case("checkbox") &&
+                                            !value.eq_ignore_ascii_case("text")))
+                                {
+                                    needs_input_reset = true;
+                                }
+                                element.set_attribute_from_simple_parser(
+                                    cx,
+                                    simple_attr_local_name(attr_name),
+                                    DOMString::from(value),
+                                );
+                            }
+                        }
+                        if is_input && needs_input_reset {
+                            element.reset(cx);
+                        }
+                        let node = DomRoot::upcast::<Node>(element);
+                        parent.append_detached_parser_child(cx, &node);
+                        parents.push(parent);
+                        parent = node;
+                    },
+                    simple_html::Step::Text(text) => {
+                        let text = Text::new(cx, DOMString::from(text), document);
+                        parent.append_detached_parser_child(cx, text.upcast());
+                    },
+                    simple_html::Step::Comment(text) => {
+                        let comment = Comment::new(cx, DOMString::from(text), document, None);
+                        parent.append_detached_parser_child(cx, comment.upcast());
+                    },
+                    simple_html::Step::Close => {
+                        let closed = parent;
+                        parent = parents.pop().expect("Closes match opens");
+                        if let Some(child_elem) = closed.downcast::<Element>() {
+                            // Sanderling: `fieldset` tracks `first_legend`, `details` syncs its
+                            // UA shadow tree slots, and `meter` updates its state in
+                            // `children_changed`, which `append_detached_parser_child` skips per
+                            // child. Run it once after all children are attached.
+                            if matches!(
+                                *child_elem.local_name(),
+                                local_name!("fieldset") |
+                                    local_name!("details") |
+                                    local_name!("meter")
+                            ) {
+                                vtable_for(&closed)
+                                    .children_changed(cx, &ChildrenMutation::ReplaceAll);
+                            }
+                            if let Some(parent_elem) = parent.downcast::<Element>() {
+                                parent_elem.merge_child_subtree_filter(child_elem.subtree_filter());
+                            }
+                        }
+                    },
+                }
+            }
+            document.remove_script_and_layout_blocker(cx);
+            return;
+        }
+
+        let reaction_stack = document.custom_element_reaction_stack();
         for step in html.steps {
             match step {
                 simple_html::Step::Open {
@@ -436,14 +608,14 @@ impl ServoParser {
                         .take(range.len())
                         .map(|(name, value)| {
                             ElementAttribute::new(
-                                QualName::new(None, ns!(), LocalName::from(name)),
-                                DOMString::from(value.into_owned()),
+                                QualName::new(None, ns!(), simple_attr_local_name(name)),
+                                DOMString::from(value),
                             )
                         })
                         .collect();
                     let element = create_element_for_token(
                         cx,
-                        QualName::new(None, ns!(html), LocalName::from(name)),
+                        QualName::new(None, ns!(html), name),
                         attributes,
                         document,
                         ElementCreator::ParserCreated(1),
@@ -453,10 +625,11 @@ impl ServoParser {
                     );
                     let element = DomRoot::upcast::<Node>(element);
                     Node::insert(cx, &element, &parent, None, SuppressObserver::Unsuppressed);
+                    parents.push(parent);
                     parent = element;
                 },
                 simple_html::Step::Text(text) => {
-                    let text = Text::new(cx, DOMString::from(text.into_owned()), document);
+                    let text = Text::new(cx, DOMString::from(text), document);
                     Node::insert(
                         cx,
                         text.upcast(),
@@ -465,8 +638,18 @@ impl ServoParser {
                         SuppressObserver::Unsuppressed,
                     );
                 },
+                simple_html::Step::Comment(text) => {
+                    let comment = Comment::new(cx, DOMString::from(text), document, None);
+                    Node::insert(
+                        cx,
+                        comment.upcast(),
+                        &parent,
+                        None,
+                        SuppressObserver::Unsuppressed,
+                    );
+                },
                 simple_html::Step::Close => {
-                    parent = parent.GetParentNode().expect("Closes match opens");
+                    parent = parents.pop().expect("Closes match opens");
                 },
             }
         }
@@ -709,10 +892,8 @@ impl ServoParser {
             stopped: Default::default(),
             script_created_parser: kind == ParserKind::ScriptCreated,
             is_for_fragment: kind == ParserKind::Fragment,
-            prefetch_decoder: RefCell::new(LossyDecoder::new_encoding_rs(
-                encoding_hint_from_content_type.unwrap_or(UTF_8),
-                Default::default(),
-            )),
+            prefetch_encoding: encoding_hint_from_content_type.unwrap_or(UTF_8),
+            prefetch_decoder: RefCell::new(None),
             prefetch_tokenizer: prefetch::Tokenizer::new(document),
             prefetch_input: BufferQueue::default(),
             #[cfg(feature = "devtools")]
@@ -772,18 +953,31 @@ impl ServoParser {
             self.push_tendril_input_chunk(decoded_chunk);
         }
 
-        if self.should_prefetch() {
+        if self.should_prefetch() && !chunk.is_empty() {
             // Push the chunk into the prefetch input stream,
             // which is tokenized eagerly, to scan for resources
             // to prefetch. If the user script uses `document.write()`
             // to overwrite the network input, this prefetching may
             // have been wasted, but in most cases it won't.
-            let mut prefetch_decoder = self.prefetch_decoder.borrow_mut();
-            prefetch_decoder.process(ByteTendril::from(chunk));
+            // Sanderling: fast-scan UTF-8 chunks in Data state so non-prefetchable HTML skips
+            // both `LossyDecoder` and `html5ever::Tokenizer`.
+            let fallback_offset = if self.prefetch_encoding == UTF_8 {
+                self.prefetch_tokenizer
+                    .feed_utf8_bytes_fast(chunk, &self.prefetch_input)
+            } else {
+                Some(0)
+            };
+            if let Some(offset) = fallback_offset {
+                let mut prefetch_decoder = self.prefetch_decoder.borrow_mut();
+                let decoder = prefetch_decoder.get_or_insert_with(|| {
+                    LossyDecoder::new_encoding_rs(self.prefetch_encoding, Default::default())
+                });
+                decoder.process(ByteTendril::from(&chunk[offset..]));
 
-            self.prefetch_input
-                .push_back(mem::take(&mut prefetch_decoder.inner_sink_mut().output));
-            self.prefetch_tokenizer.feed(&self.prefetch_input);
+                self.prefetch_input
+                    .push_back(mem::take(&mut decoder.inner_sink_mut().output));
+                self.prefetch_tokenizer.feed(&self.prefetch_input);
+            }
         }
     }
 
@@ -2436,6 +2630,84 @@ impl TreeSink for Sink {
         };
 
         option.maybe_clone_an_option_into_selectedcontent(cx)
+    }
+}
+
+/// Sanderling: maps common HTML attribute names to pre-interned static `web_atoms`
+/// without hashing or probing the dynamic string cache.
+#[inline]
+fn simple_attr_local_name(attr_name: &str) -> LocalName {
+    match attr_name {
+        "class" => local_name!("class"),
+        "id" => local_name!("id"),
+        "type" => local_name!("type"),
+        "value" => local_name!("value"),
+        "href" => local_name!("href"),
+        "src" => local_name!("src"),
+        "style" => local_name!("style"),
+        "title" => local_name!("title"),
+        "name" => local_name!("name"),
+        "alt" => local_name!("alt"),
+        "for" => local_name!("for"),
+        "checked" => local_name!("checked"),
+        "disabled" => local_name!("disabled"),
+        "placeholder" => local_name!("placeholder"),
+        "target" => local_name!("target"),
+        "rel" => local_name!("rel"),
+        "role" => local_name!("role"),
+        "tabindex" => local_name!("tabindex"),
+        "width" => local_name!("width"),
+        "height" => local_name!("height"),
+        "action" => local_name!("action"),
+        "method" => local_name!("method"),
+        "open" => local_name!("open"),
+        "srcset" => local_name!("srcset"),
+        "media" => local_name!("media"),
+        "sizes" => local_name!("sizes"),
+        "aria-label" => local_name!("aria-label"),
+        "aria-hidden" => local_name!("aria-hidden"),
+        "aria-expanded" => local_name!("aria-expanded"),
+        "aria-selected" => local_name!("aria-selected"),
+        "aria-checked" => local_name!("aria-checked"),
+        "aria-controls" => local_name!("aria-controls"),
+        "aria-labelledby" => local_name!("aria-labelledby"),
+        "aria-describedby" => local_name!("aria-describedby"),
+        "aria-current" => local_name!("aria-current"),
+        "aria-disabled" => local_name!("aria-disabled"),
+        "aria-pressed" => local_name!("aria-pressed"),
+        "aria-haspopup" => local_name!("aria-haspopup"),
+        "aria-live" => local_name!("aria-live"),
+        "contenteditable" => local_name!("contenteditable"),
+        "draggable" => local_name!("draggable"),
+        "spellcheck" => local_name!("spellcheck"),
+        "autocomplete" => local_name!("autocomplete"),
+        "autofocus" => local_name!("autofocus"),
+        "loading" => local_name!("loading"),
+        "decoding" => local_name!("decoding"),
+        "colspan" => local_name!("colspan"),
+        "rowspan" => local_name!("rowspan"),
+        "dir" => local_name!("dir"),
+        "lang" => local_name!("lang"),
+        "hidden" => local_name!("hidden"),
+        "readonly" => local_name!("readonly"),
+        "required" => local_name!("required"),
+        "min" => local_name!("min"),
+        "max" => local_name!("max"),
+        "step" => local_name!("step"),
+        "start" => local_name!("start"),
+        "datetime" => local_name!("datetime"),
+        "download" => local_name!("download"),
+        "inert" => local_name!("inert"),
+        "translate" => local_name!("translate"),
+        "crossorigin" => local_name!("crossorigin"),
+        "referrerpolicy" => local_name!("referrerpolicy"),
+        "controls" => local_name!("controls"),
+        "muted" => local_name!("muted"),
+        "loop" => local_name!("loop"),
+        "autoplay" => local_name!("autoplay"),
+        "preload" => local_name!("preload"),
+        "poster" => local_name!("poster"),
+        _ => LocalName::from(attr_name),
     }
 }
 

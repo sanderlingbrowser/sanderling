@@ -11,7 +11,9 @@ use app_units::Au;
 use atomic_refcell::AtomicRefCell;
 use font_types::Tag;
 use fonts::font_feature_values::ResolvedFontVariantAlternates;
-use fonts::{FontContext, FontRef, ShapedText, ShapedTextSlice, ShapingFlags, ShapingOptions};
+use fonts::{
+    FontContext, FontGroup, FontRef, ShapedText, ShapedTextSlice, ShapingFlags, ShapingOptions,
+};
 use icu_locale_core::LanguageIdentifier;
 use icu_properties::props::{EnumeratedProperty, LineBreak};
 use log::warn;
@@ -28,6 +30,7 @@ use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
 use style::computed_values::word_break::T as WordBreak;
 use style::font_face::FontLanguageOverride;
 use style::properties::ComputedValues;
+use style::properties::style_structs::Font as FontStyleStruct;
 use style::values::computed::{
     FontFeatureSettings, FontVariantEastAsian, FontVariantLigatures, FontVariantNumeric,
 };
@@ -396,6 +399,9 @@ pub(crate) struct SharedTextRunData {
     /// selection.
     // TODO: make this more compact with a pair of `AtomicUsize`?
     pub selection: AtomicRefCell<Option<RangeAny<Utf32CodeUnits>>>,
+    /// Sanderling: lock-free fast-path flag indicating whether `selection` is `Some(_)`,
+    /// avoiding an `AtomicRefCell::borrow()` on every unselected `TextFragment` during paint.
+    pub has_selection: AtomicBool,
     /// Whether a caret should be painted when the selection is an empty range (start == end)
     pub paints_caret: AtomicBool,
     /// Whether a caret placeholder should be added for empty text runs or for empty
@@ -407,6 +413,24 @@ pub(crate) struct SharedTextRunData {
 }
 
 impl SharedTextRunData {
+    /// Sanderling: lock-free fast path for `selection` — avoids `AtomicRefCell::borrow()`
+    /// on every unselected `TextFragment` during display list construction.
+    #[inline]
+    pub(crate) fn selection(&self) -> Option<RangeAny<Utf32CodeUnits>> {
+        if !self.has_selection.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        *self.selection.borrow()
+    }
+
+    #[inline]
+    pub(crate) fn set_selection(&self, new_range: Option<RangeAny<Utf32CodeUnits>>) {
+        let is_some = new_range.is_some();
+        *self.selection.borrow_mut() = new_range;
+        self.has_selection
+            .store(is_some, std::sync::atomic::Ordering::Release);
+    }
+
     /// Map a range in the originating `TextRun`'s DOM node text into the range in the
     /// `TextRun`'s layout transformed (by white space collapse and `text-transform`)
     /// text.
@@ -523,6 +547,8 @@ impl TextRun {
         formatting_context_text: &str,
         layout_context: &LayoutContext,
         bidi_levels: &BidiLevels,
+        root_font_style: &FontStyleStruct,
+        root_font_group: &FontGroup,
     ) -> SmallVec<[ShapingQueueEntry; 1]> {
         let parent_style = self.inline_styles().style.borrow().clone();
         let items = self.segment_text_by_font(
@@ -530,6 +556,8 @@ impl TextRun {
             formatting_context_text,
             bidi_levels,
             &parent_style,
+            root_font_style,
+            root_font_group,
         );
 
         // If a previous box tree layout seeded this [`TextRun`] with old shaping results, use those
@@ -560,26 +588,41 @@ impl TextRun {
         formatting_context_text: &str,
         bidi_levels: &BidiLevels,
         parent_style: &ServoArc<ComputedValues>,
+        root_font_style: &FontStyleStruct,
+        root_font_group: &FontGroup,
     ) -> Vec<TextRunItem> {
-        let font_style = parent_style.clone_font();
-        let language = font_style._x_lang.0.clone();
+        // Sanderling: reuse the IFC root `FontGroup` whenever this run inherits the same
+        // `Arc<Font>` pointer, avoiding a redundant `RwLock::read` + `FontStyleStruct` hash.
+        let font_style = parent_style.get_font();
+        let owned_font_group;
+        let font_group: &FontGroup = if std::ptr::eq(font_style, root_font_style) {
+            root_font_group
+        } else {
+            owned_font_group = layout_context
+                .font_context
+                .font_group(parent_style.clone_font());
+            &owned_font_group
+        };
+
+        let language = &font_style._x_lang.0;
         let language_override = Some(font_style.font_language_override)
             .filter(|language_override| *language_override != FontLanguageOverride::normal())
             .map(|language_override| Tag::from_u32(language_override.0));
-        let language_for_fallback = LanguageIdentifier::try_from_locale_bytes(language.as_bytes())
-            .unwrap_or(LanguageIdentifier::UNKNOWN)
-            .language;
+        let language_for_fallback = if language.is_empty() {
+            LanguageIdentifier::UNKNOWN.language
+        } else {
+            LanguageIdentifier::try_from_locale_bytes(language.as_bytes())
+                .unwrap_or(LanguageIdentifier::UNKNOWN)
+                .language
+        };
 
         let font_size = font_style.font_size.computed_size().into();
         let kerning = font_style.font_kerning;
         let ligatures = font_style.font_variant_ligatures;
         let numeric = font_style.font_variant_numeric;
         let east_asian = font_style.font_variant_east_asian;
-        let feature_settings = font_style.font_feature_settings.clone();
         let position = font_style.font_variant_position;
-        let alternates = font_style.font_variant_alternates.clone();
 
-        let font_group = layout_context.font_context.font_group(font_style);
         let inherited_text_style = parent_style.get_inherited_text();
         let word_spacing = Some(inherited_text_style.word_spacing.to_used_value(font_size));
         let letter_spacing = inherited_text_style
@@ -593,8 +636,10 @@ impl TextRun {
         };
         let text_rendering = inherited_text_style.text_rendering;
 
+        let text_run_text =
+            &formatting_context_text[Utf8CodeUnits::to_usize_range(&self.text_range)];
         let mut current: Option<TextRunSegment> = None;
-        let mut results = Vec::new();
+        let mut results = Vec::with_capacity(usize::from(!text_run_text.is_empty()));
         let finish_current_segment =
             |current: &mut Option<TextRunSegment>, results: &mut Vec<TextRunItem>| {
                 if let Some(current) = current.take() {
@@ -602,8 +647,6 @@ impl TextRun {
                 }
             };
 
-        let text_run_text =
-            &formatting_context_text[Utf8CodeUnits::to_usize_range(&self.text_range)];
         let char_iterator = TwoCharsAtATimeIterator::new(text_run_text.chars());
 
         // The next bytes index of the character within the entire inline formatting context's text.
@@ -657,6 +700,17 @@ impl TextRun {
                     bidi_levels.level(current_byte_index.into()),
                 )
             } else {
+                // Sanderling: avoid Unicode script table binary search for ASCII code points
+                // (`A-Z`/`a-z` are always `Script::Latin`, all other ASCII is `Script::Common`).
+                let script = if character.is_ascii() {
+                    if character.is_ascii_alphabetic() {
+                        Script::Latin
+                    } else {
+                        Script::Common
+                    }
+                } else {
+                    Script::from(character)
+                };
                 (
                     font_group.find_by_codepoint(
                         &layout_context.font_context,
@@ -664,7 +718,7 @@ impl TextRun {
                         next_character,
                         language_for_fallback,
                     ),
-                    Script::from(character),
+                    script,
                     bidi_levels.level(current_byte_index.into()),
                 )
             };
@@ -689,7 +743,7 @@ impl TextRun {
                 .font_context
                 .resolve_font_variant_alternate_identifiers_for(
                     &font,
-                    &alternates,
+                    &font_style.font_variant_alternates,
                     layout_context.style_context.stylist,
                 );
             let info = FontAndScriptInfo {
@@ -706,7 +760,7 @@ impl TextRun {
                     ligatures,
                     numeric,
                     east_asian,
-                    feature_settings: feature_settings.clone(),
+                    feature_settings: font_style.font_feature_settings.clone(),
                     alternates,
                     position,
                 }),
@@ -847,6 +901,11 @@ fn is_cursive_script(script: Script) -> bool {
 /// character are not rendered at all, so it doesn't matter what font we use to render them. They
 /// should just be added to the current segment.
 fn character_cannot_change_font(character: char) -> bool {
+    // Sanderling: printable ASCII (`0x20..=0x7E`) never has control/NBSP/CM/GL/ZW/WJ/ZWJ
+    // classes; fast-path avoids ICU `LineBreak::for_char` trie lookup on every ASCII char.
+    if character.is_ascii() {
+        return character.is_ascii_control();
+    }
     if character.is_control() {
         return true;
     }

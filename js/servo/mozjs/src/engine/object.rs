@@ -52,7 +52,11 @@ pub(crate) unsafe fn IsArrayObject(
     isArray: *mut bool,
 ) -> bool {
     let v = *value.ptr;
-    *isArray = v.is_object() && to_object(v.to_object()).get().is_array();
+    // Sanderling: avoid materializing an unexposed `Shell` (which is never an Array).
+    *isArray = v.is_object() && {
+        let obj = v.to_object();
+        !is_shell(obj) && f::gc_from_raw::<f::Object<'static>>(obj.cast()).get().is_array()
+    };
     true
 }
 
@@ -65,7 +69,8 @@ pub(crate) unsafe fn ObjectIsRegExp(
     obj: HandleObject,
     isRegExp: *mut bool,
 ) -> bool {
-    *isRegExp = kind(obj, |k| matches!(k, f::ObjectKind::RegExp(_)));
+    // Sanderling: unexposed `Shell`s are never RegExp objects.
+    *isRegExp = !is_shell(*obj.ptr) && kind(obj, |k| matches!(k, f::ObjectKind::RegExp(_)));
     true
 }
 
@@ -74,7 +79,8 @@ pub(crate) unsafe fn ObjectIsDate(
     obj: HandleObject,
     isDate: *mut bool,
 ) -> bool {
-    *isDate = kind(obj, |k| matches!(k, f::ObjectKind::Date(_)));
+    // Sanderling: unexposed `Shell`s are never Date objects.
+    *isDate = !is_shell(*obj.ptr) && kind(obj, |k| matches!(k, f::ObjectKind::Date(_)));
     true
 }
 
@@ -103,7 +109,12 @@ pub(crate) unsafe fn JS_TypeOfValue(
     v: Handle<JSVal>,
 ) -> root::JSType {
     use root::JSType as T;
-    match Cx::from_raw(cx).scope().type_of(to_value(*v.ptr)) {
+    let raw = *v.ptr;
+    // Sanderling: unexposed `Shell`s are non-callable objects; avoid materializing them.
+    if raw.is_object() && is_shell(raw.to_object()) {
+        return T::JSTYPE_OBJECT;
+    }
+    match Cx::from_raw(cx).scope().type_of(to_value(raw)) {
         "undefined" => T::JSTYPE_UNDEFINED,
         "function" => T::JSTYPE_FUNCTION,
         "string" => T::JSTYPE_STRING,

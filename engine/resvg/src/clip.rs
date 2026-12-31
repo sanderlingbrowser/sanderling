@@ -50,6 +50,11 @@ impl Rectangle {
         )
     }
 
+    /// Sanderling: whether all four edges lie on exact integer pixels (no quarter-pixel fading).
+    pub fn is_pixel_aligned(&self) -> bool {
+        (self.left | self.top | self.right | self.bottom) & 3 == 0
+    }
+
     /// Whether nothing of `bbox` can be clipped, also not the soft edges and hairlines that go up to
     /// a pixel beyond it.
     pub fn contains(&self, bbox: tiny_skia::NonZeroRect) -> bool {

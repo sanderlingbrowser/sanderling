@@ -101,6 +101,7 @@ impl GlyphEntry {
     /// glyphs, but this function does not take mapping into account.
     ///
     /// See <https://drafts.csswg.org/css-text/#word-separator>.
+    #[inline(always)]
     fn char_is_word_separator(&self) -> bool {
         self.has_flag(FLAG_CHAR_IS_WORD_SEPARATOR)
     }
@@ -110,6 +111,7 @@ impl GlyphEntry {
         self.value |= FLAG_CHAR_IS_WORD_SEPARATOR;
     }
 
+    #[inline(always)]
     fn detailed_glyph_index(&self) -> usize {
         self.value as usize
     }
@@ -150,6 +152,7 @@ pub enum GlyphInfo<'a> {
 }
 
 impl GlyphInfo<'_> {
+    #[inline]
     pub fn id(self) -> GlyphId {
         match self {
             GlyphInfo::Simple(entry) => entry.id(),
@@ -349,6 +352,7 @@ impl ShapedText {
     }
 
     /// Get the number of characters that were shaped to produce this [`ShapedText`].
+    #[inline]
     pub fn character_count(&self) -> Utf32CodeUnits {
         self.character_count
     }
@@ -451,10 +455,12 @@ impl ShapedText {
         detailed_glyph_index
     }
 
+    #[inline]
     pub fn glyphs(&self) -> impl DoubleEndedIterator<Item = GlyphInfo<'_>> + use<'_> {
         self.glyph_slice(0..self.glyphs.len())
     }
 
+    #[inline]
     fn glyph_slice(
         &self,
         glyph_range: Range<usize>,
@@ -595,7 +601,7 @@ pub struct ShapedTextSlice {
 
 impl ShapedTextSlice {
     /// Return the number of glyphs represented by this [`ShapedTextSlice`].
-    #[inline]
+    #[inline(always)]
     pub fn glyph_count(&self) -> usize {
         self.glyph_range.len()
     }
@@ -603,25 +609,26 @@ impl ShapedTextSlice {
     /// The number of characters that were consumed to produce this [`ShapedTextSlice`]. Some
     /// characters correspond to more than one glyph and some glyphs correspond to more than
     /// one character.
-    #[inline]
+    #[inline(always)]
     pub fn character_count(&self) -> Utf32CodeUnits {
         self.character_count
     }
 
     /// The total advance of the characters represented by this [`ShapedTextSlice`].
-    #[inline]
+    #[inline(always)]
     pub fn total_advance(&self) -> Au {
         self.total_advance
     }
 
     /// The number of word separators in this [`ShapedTextSlice`].
-    #[inline]
+    #[inline(always)]
     pub fn total_word_separators(&self) -> usize {
         self.total_word_separators
     }
 
     /// Whether or not this [`ShapedTextSlice`] has right-to-left text, which has implications about
     /// the order of the glyphs in the store.
+    #[inline(always)]
     pub fn is_rtl(&self) -> bool {
         self.shaped_text.is_rtl
     }
@@ -630,6 +637,10 @@ impl ShapedTextSlice {
     pub fn hanging_and_removable_word_separators(&self) -> usize {
         let discard_glyph_count =
             self.trailing_white_space.removable.count + self.trailing_white_space.hangable.count;
+        // Sanderling: fast-exit when there is no trailing whitespace or no word separators.
+        if discard_glyph_count == 0 || self.total_word_separators == 0 {
+            return 0;
+        }
         let iterator = if self.shaped_text.is_rtl {
             self.shaped_text
                 .glyph_slice(self.glyph_range.start..self.glyph_range.start + discard_glyph_count)
@@ -643,32 +654,40 @@ impl ShapedTextSlice {
     }
 
     /// Whether or not this [`ShapedTextSlice`] is composed of only removable characters.
+    // Sanderling: inline across crate boundaries (`servo-fonts` -> `servo-layout`); showed up at
+    // 2.17% self time on NewsSite-Nuxt as an out-of-line cross-crate call.
+    #[inline(always)]
     pub fn all_removable(&self) -> bool {
         self.trailing_white_space.removable.count >= self.glyph_count()
     }
 
     /// Whether or not this [`ShapedTextSlice`] has any non-hangable and non-removable glyphs.
+    #[inline(always)]
     pub fn has_non_hangable_non_removable_content(&self) -> bool {
         self.trailing_white_space.removable.count + self.trailing_white_space.hangable.count <
             self.glyph_count()
     }
 
     /// The advance of this [`ShapedTextSlice`] that is removable at the end of a line.
+    #[inline(always)]
     pub fn removable_advance(&self) -> Au {
         self.trailing_white_space.removable.advance
     }
 
     /// The advance of this [`ShapedTextSlice`] that is hangable at the end of a line.
+    #[inline(always)]
     pub fn hangable_advance(&self) -> Au {
         self.trailing_white_space.hangable.advance
     }
 
     /// Whether or not this [`ShapedTextSlice`] is entirely composed of white space.
+    #[inline(always)]
     pub fn all_white_space(&self) -> bool {
         self.all_white_space
     }
 
     /// An iterator over the glyphs represented by this [`ShapedTextSlice`].
+    #[inline]
     pub fn glyphs(&self) -> impl DoubleEndedIterator<Item = GlyphInfo<'_>> + use<'_> {
         self.shaped_text.glyph_slice(self.glyph_range.clone())
     }
@@ -747,9 +766,14 @@ impl ShapedTextSlice {
     /// Sanderling: the longest start of this text that takes no more than `max`, or `None` if
     /// nothing fits. With `keep_one`, the first character is kept in any case.
     pub fn shorter_than(&self, max: Au, keep_one: bool) -> Option<Arc<Self>> {
-        let mut advance = Au::zero();
-        let mut kept = 0;
-        let mut count = |glyphs: &mut dyn Iterator<Item = GlyphInfo<'_>>| {
+        // Sanderling: monomorphize glyph loop to avoid `&mut dyn Iterator` dispatch per glyph.
+        fn count_kept<'a>(
+            glyphs: impl Iterator<Item = GlyphInfo<'a>>,
+            max: Au,
+            keep_one: bool,
+        ) -> usize {
+            let mut advance = Au::zero();
+            let mut kept = 0;
             for glyph in glyphs {
                 advance += glyph.advance();
                 if advance > max && !(keep_one && kept == 0) {
@@ -757,12 +781,13 @@ impl ShapedTextSlice {
                 }
                 kept += 1;
             }
-        };
-        if self.is_rtl() {
-            count(&mut self.glyphs().rev());
-        } else {
-            count(&mut self.glyphs());
+            kept
         }
+        let kept = if self.is_rtl() {
+            count_kept(self.glyphs().rev(), max, keep_one)
+        } else {
+            count_kept(self.glyphs(), max, keep_one)
+        };
         if kept == 0 {
             return None;
         }
@@ -853,6 +878,88 @@ impl ShapedTextSlicer {
 
         let starting_removable_offset = desired_character_offset - trailing_white_space.removable;
         let starting_hangable_offset = starting_removable_offset - trailing_white_space.hangable;
+
+        if !self.shaped_text.is_rtl && self.shaped_text.detailed_glyphs.is_empty() {
+            // Sanderling: fast path for LTR simple-only glyph runs (1 char per glyph, no detailed
+            // entries). Avoids `Either` and `GlyphInfo` per-glyph branching, and reuses
+            // `ShapedText`'s cached totals in O(1) when slicing the entire run.
+            let remaining = self.shaped_text.glyphs.len() - self.current_glyph_offset;
+            let needed = (desired_character_offset.0 - original_character_offset.0) as usize;
+            let glyph_count = needed.min(remaining);
+            if glyph_count == 0 {
+                return None;
+            }
+
+            let new_glyph_offset = self.current_glyph_offset + glyph_count;
+            let glyph_range = self.current_glyph_offset..new_glyph_offset;
+            let entries = &self.shaped_text.glyphs[glyph_range.clone()];
+
+            let rem_start = (starting_removable_offset
+                .0
+                .saturating_sub(original_character_offset.0) as usize)
+                .min(glyph_count);
+            let hang_start = (starting_hangable_offset
+                .0
+                .saturating_sub(original_character_offset.0) as usize)
+                .min(rem_start);
+
+            let removable_glyph_count = glyph_count - rem_start;
+            let hangable_glyph_count = rem_start - hang_start;
+
+            let mut hangable_advance = Au::zero();
+            let mut removable_advance = Au::zero();
+            let (total_advance, total_word_separators) =
+                if self.current_glyph_offset == 0 && glyph_count == self.shaped_text.glyphs.len() {
+                    for entry in &entries[hang_start..rem_start] {
+                        hangable_advance += entry.advance();
+                    }
+                    for entry in &entries[rem_start..] {
+                        removable_advance += entry.advance();
+                    }
+                    (
+                        self.shaped_text.total_advance,
+                        self.shaped_text.total_word_separators,
+                    )
+                } else {
+                    let mut total_advance = Au::zero();
+                    let mut total_word_separators = 0usize;
+                    for entry in &entries[..hang_start] {
+                        total_advance += entry.advance();
+                        total_word_separators += entry.char_is_word_separator() as usize;
+                    }
+                    for entry in &entries[hang_start..rem_start] {
+                        let adv = entry.advance();
+                        hangable_advance += adv;
+                        total_advance += adv;
+                        total_word_separators += entry.char_is_word_separator() as usize;
+                    }
+                    for entry in &entries[rem_start..] {
+                        let adv = entry.advance();
+                        removable_advance += adv;
+                        total_advance += adv;
+                        total_word_separators += entry.char_is_word_separator() as usize;
+                    }
+                    (total_advance, total_word_separators)
+                };
+
+            let character_count = Utf32CodeUnits(glyph_count as u32);
+            self.current_glyph_offset = new_glyph_offset;
+            self.current_character_offset = original_character_offset + character_count;
+
+            return Some(Arc::new(ShapedTextSlice {
+                shaped_text: self.shaped_text.clone(),
+                glyph_range,
+                total_advance,
+                character_count,
+                total_word_separators,
+                trailing_white_space: TrailingWhiteSpace {
+                    hangable: GlyphCountAndAdvance::new(hangable_glyph_count, hangable_advance),
+                    removable: GlyphCountAndAdvance::new(removable_glyph_count, removable_advance),
+                },
+                all_white_space,
+            }));
+        }
+
         let mut hangable_glyph_count = 0;
         let mut hangable_advance = Au::zero();
         let mut removable_glyph_count = 0;

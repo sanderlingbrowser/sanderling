@@ -35,6 +35,7 @@ use crate::geom::{
     PhysicalPoint, PhysicalRect, PhysicalSize, PhysicalVec,
 };
 use crate::layout_box_base::{IndependentFormattingContextLayoutResult, LayoutBoxBase};
+use crate::layout_root::LayoutRootInputs;
 use crate::sizing::{
     ContentSizes, LazySize, Size, SizeConstraint, Sizes, TransferredInlineSize,
     compute_ratio_dependent_block_size,
@@ -639,14 +640,14 @@ impl HoistedAbsolutelyPositionedBox {
         *independent_formatting_context
             .layout_root_layout_inputs
             .borrow_mut() = is_layout_root.then(|| {
-            Box::new(LayoutRootLayoutInputs {
+            Box::new(LayoutRootInputs::AbsPos(LayoutRootLayoutInputs {
                 fully_adjusted_static_position_rect,
                 resolved_alignment: self.resolved_alignment,
                 containing_block_size: containing_block.size,
                 containing_block_style: containing_block.style.clone(),
                 containing_block_origin,
                 original_parent_writing_mode: self.original_parent_writing_mode,
-            })
+            }))
         });
 
         fragment
@@ -950,7 +951,7 @@ impl IndependentFormattingContext {
         // containing block for absolutes. We lay out any absolutely positioned children
         // here and pass the rest to `hoisted_absolutes_from_children.`
         positioning_context.layout_collected_children(layout_context, &mut new_box_fragment);
-        (new_box_fragment.into(), content_rect, positioning_context)
+        (new_box_fragment.into_arc(), content_rect, positioning_context)
     }
 }
 
@@ -1322,6 +1323,10 @@ impl LayoutRootLayoutInputs {
         context: &IndependentFormattingContext,
         shared_fragment: &ArcRefCell<HoistedSharedFragment>,
     ) -> Result<(), ()> {
+        let style = context.style();
+        if style.in_top_layer() || !style.get_box().position.is_absolutely_positioned() {
+            return Err(());
+        }
         let containing_block = DefiniteContainingBlock {
             size: self.containing_block_size,
             style: &self.containing_block_style,
@@ -1339,7 +1344,11 @@ impl LayoutRootLayoutInputs {
             return Err(());
         }
 
-        shared_fragment.borrow_mut().fragment = Some(Fragment::Box(box_fragment));
+        let mut shared = shared_fragment.borrow_mut();
+        if let Some(Fragment::Box(old_box)) = shared.fragment.as_ref() {
+            box_fragment.set_parent(old_box.parent());
+        }
+        shared.fragment = Some(Fragment::Box(box_fragment));
         Ok(())
     }
 }

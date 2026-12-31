@@ -1922,6 +1922,96 @@ def methodLength(method: IDLMethod) -> int:
     )
 
 
+# Sanderling: cache of per-interface `unrootedReturn` attribute lists loaded from `Bindings.conf`.
+_unrooted_return_attrs: dict[str, set[str]] | None = None
+
+
+def isUnrootedReturnGetter(descriptor: Descriptor, attr: IDLAttribute) -> bool:
+    """Sanderling: whether a non-static infallible DOM-interface getter exposes a companion
+    `Get*Unrooted(&self, no_gc: &NoGC) -> [Option<]UnrootedDom<'_, ...>[>]` trait method so
+    the generated JS binding skips temporary `DomRoot` stack rooting."""
+    global _unrooted_return_attrs
+    if _unrooted_return_attrs is None:
+        glbl: dict[str, Any] = {}
+        conf_path = os.path.join(os.path.dirname(__file__), "Bindings.conf")
+        with open(conf_path, "r", encoding="utf-8") as f:
+            exec(compile(f.read(), conf_path, "exec"), glbl)
+        mapping: dict[str, set[str]] = {}
+        for iface_name, entry in glbl["DOMInterfaces"].items():
+            entries = entry if isinstance(entry, list) else [entry]
+            attrs: set[str] = set()
+            for desc in entries:
+                attrs.update(desc.get("unrootedReturn", []))
+            if attrs:
+                mapping[iface_name] = attrs
+        _unrooted_return_attrs = mapping
+    if attr.isStatic():
+        return False
+    return attr.identifier.name in _unrooted_return_attrs.get(descriptor.name, ())
+
+
+def unrooted_return_type(descriptorProvider: DescriptorProvider, rettype: IDLType) -> str:
+    """Sanderling: Rust return type for a companion `Get*Unrooted` trait method."""
+    assert rettype.isGeckoInterface(), f"unrootedReturn requires a DOM interface type, got {rettype}"
+    ret_desc = descriptorProvider.getDescriptor(
+        # pyrefly: ignore  # missing-attribute
+        rettype.unroll().inner.identifier.name
+    )
+    assert ret_desc.returnType.startswith("DomRoot<"), (
+        f"unrootedReturn requires a DomRoot-backed DOM interface, got {ret_desc.returnType}"
+    )
+    result = f"crate::dom::UnrootedDom<'a, {ret_desc.concreteType}>"
+    if rettype.nullable():
+        result = f"Option<{result}>"
+    return result
+
+
+def useDirectNativeGetter(descriptor: Descriptor, attr: IDLAttribute) -> bool:
+    """Sanderling: whether a non-static getter can be registered directly as a JSNative,
+    bypassing `generic_getter`, `RUST_FUNCTION_VALUE_TO_JITINFO`, `rooted!(obj)`, and `CallJitGetterOp`."""
+    return (
+        not attr.isStatic()
+        and not descriptor.interface.isCallback()
+        and not descriptor.interface.isNamespace()
+        and not attr.type.isPromise()
+        and not attr.type.isObservableArray()
+        and not descriptor.hasDefaultToJSON
+        and not attr.getExtendedAttribute("CrossOriginReadable")
+        and not descriptor.interface.hasDescendantWithCrossOriginMembers
+        and not attr.legacyLenientThis
+    )
+
+
+def useDirectNativeSetter(descriptor: Descriptor, attr: IDLAttribute) -> bool:
+    """Sanderling: whether a non-static setter can be registered directly as a JSNative,
+    bypassing `generic_setter`, `RUST_FUNCTION_VALUE_TO_JITINFO`, `rooted!(obj)`, and `CallJitSetterOp`."""
+    return (
+        not attr.isStatic()
+        and not descriptor.interface.isCallback()
+        and not descriptor.interface.isNamespace()
+        and not attr.readonly
+        and not attr.type.isObservableArray()
+        and not attr.getExtendedAttribute("CrossOriginWritable")
+        and not descriptor.interface.hasDescendantWithCrossOriginMembers
+        and not attr.legacyLenientThis
+    )
+
+
+def useDirectNativeMethod(descriptor: Descriptor, method: IDLMethod) -> bool:
+    """Sanderling: whether a non-static method can be registered directly as a JSNative,
+    bypassing `generic_method`, `RUST_FUNCTION_VALUE_TO_JITINFO`, `rooted!(obj)`, and `CallJitMethodOp`."""
+    return (
+        not method.isStatic()
+        and not descriptor.interface.isCallback()
+        and not descriptor.interface.isNamespace()
+        and not method.isDefaultToJSON()
+        and not method.returnsPromise()
+        and not method.isMaplikeOrSetlikeOrIterableMethod()
+        and method.getExtendedAttribute("CrossOriginCallable") is None
+        and not descriptor.interface.hasDescendantWithCrossOriginMembers
+    )
+
+
 class MethodDefiner(PropertyDefiner):
     """
     A class for defining methods on a prototype object.
@@ -2059,6 +2149,7 @@ class MethodDefiner(PropertyDefiner):
                         "length": 0,
                         "flags": "JSPROP_ENUMERATE",
                         "condition": PropertyDefiner.getControllingCondition(stringifier, descriptor),
+                        "directNative": useDirectNativeMethod(descriptor, stringifier),
                     }
                 )
         self.unforgeable = unforgeable
@@ -2074,6 +2165,7 @@ class MethodDefiner(PropertyDefiner):
             "condition": PropertyDefiner.getControllingCondition(m, descriptor),
             "allowCrossOriginThis": m.getExtendedAttribute("CrossOriginCallable") is not None,
             "returnsPromise": m.returnsPromise(),
+            "directNative": not crossorigin and useDirectNativeMethod(descriptor, m),
         }
 
     def generateArray(self, array: list[dict[str, Any]], name: str) -> str:
@@ -2113,7 +2205,10 @@ class MethodDefiner(PropertyDefiner):
                     # a JSTypedMethodJitInfo here.  The compiler knows, though,
                     # so let it do the work.
                     jitinfo = f"Self::{identifier}_methodinfo as *const _ as *const JSJitInfo"
-                    accessor = f"Some(generic_method::<D, call_policies::{callPolicy}, {exceptionToRejection}>)"
+                    if m.get("directNative", False):
+                        accessor = f"Some({CGDictionary.makeMemberName(identifier)}::<D>)"
+                    else:
+                        accessor = f"Some(generic_method::<D, call_policies::{callPolicy}, {exceptionToRejection}>)"
                 else:
                     if m.get("returnsPromise", False):
                         jitinfo = f"Self::{m.get('nativeName', m['name'])}_methodinfo"
@@ -2240,8 +2335,11 @@ class AttrDefiner(PropertyDefiner):
                 else:
                     callPolicy = "Normal"
 
-                accessor = f"generic_getter::<D, call_policies::{callPolicy}, {exceptionToRejection}>"
                 internalName = self.descriptor.internalNameFor(attr.identifier.name)
+                if not self.crossorigin and useDirectNativeGetter(self.descriptor, attr):
+                    accessor = f"get_{internalName}::<D>"
+                else:
+                    accessor = f"generic_getter::<D, call_policies::{callPolicy}, {exceptionToRejection}>"
                 jitinfo = f"Self::{internalName}_getterinfo"
 
             return f"JSNativeWrapper {{ op: Some({accessor}), info: {jitinfo} }}"
@@ -2274,8 +2372,11 @@ class AttrDefiner(PropertyDefiner):
                 else:
                     callPolicy = "Normal"
 
-                accessor = f"generic_setter::<D, call_policies::{callPolicy}>"
                 internalName = self.descriptor.internalNameFor(attr.identifier.name)
+                if not self.crossorigin and useDirectNativeSetter(self.descriptor, attr):
+                    accessor = f"set_{internalName}::<D>"
+                else:
+                    accessor = f"generic_setter::<D, call_policies::{callPolicy}>"
                 jitinfo = f"Self::{internalName}_setterinfo"
 
             return f"JSNativeWrapper {{ op: Some({accessor}), info: {jitinfo} }}"
@@ -4901,24 +5002,54 @@ class CGSpecializedMethod(CGAbstractExternMethod):
 
     def __init__(self, descriptor: Descriptor, method: IDLMethod) -> None:
         self.method = method
+        self.directNative = useDirectNativeMethod(descriptor, method)
         name = method.identifier.name
-        args = [
-            Argument("*mut RawJSContext", "cx"),
-            Argument("RawHandleObject", "_obj"),
-            Argument("*mut libc::c_void", "this"),
-            Argument("*const JSJitMethodCallArgs", "args"),
-        ]
+        if self.directNative:
+            args = [
+                Argument("*mut RawJSContext", "cx"),
+                Argument("libc::c_uint", "argc"),
+                Argument("*mut JSVal", "vp"),
+            ]
+        else:
+            args = [
+                Argument("*mut RawJSContext", "cx"),
+                Argument("RawHandleObject", "_obj"),
+                Argument("*mut libc::c_void", "this"),
+                Argument("*const JSJitMethodCallArgs", "args"),
+            ]
         CGAbstractExternMethod.__init__(self, descriptor, name, "bool", args, templateArgs=["D: DomTypes"])
 
     def definition_body(self) -> CGThing:
         nativeName = CGSpecializedMethod.makeNativeName(self.descriptor, self.method)
+        if self.directNative:
+            pre = (
+                "let mut cx = JSContext::from_ptr(ptr::NonNull::new(cx).unwrap());\n"
+                "let cx = &mut cx;\n"
+                f"let Some(this) = crate::conversions::fast_this_from_vp_or_throw::<{self.descriptor.concreteType}>(\n"
+                f"    cx, vp, {self.descriptor.interface.inheritanceDepth()}usize, "
+                f"PrototypeList::ID::{self.descriptor.name} as u16\n"
+                ") else {\n"
+                "    return false;\n"
+                "};\n"
+                "if js::rust::has_wrap_callbacks(cx) {\n"
+                f"    if let Some(res) = crate::conversions::maybe_call_method_in_world(cx, argc, vp, self::{self.name}::<D>) {{\n"
+                "        return res;\n"
+                "    }\n"
+                "}\n"
+                "let this = &*this;\n"
+                "let args = CallArgs::from_vp(vp, argc);\n"
+            )
+        else:
+            pre = (
+                "let mut cx = JSContext::from_ptr(ptr::NonNull::new(cx).unwrap());\n"
+                "let cx = &mut cx;\n"
+                f"let this = &*(this as *const {self.descriptor.concreteType});\n"
+                "let args = &*args;\n"
+                "let argc = args.argc_;\n"
+            )
         return CGWrapper(
             CGMethodCall([], nativeName, self.method.isStatic(), self.descriptor, self.method),
-            pre="let mut cx = JSContext::from_ptr(ptr::NonNull::new(cx).unwrap());\n"
-            "let cx = &mut cx;\n"
-            f"let this = &*(this as *const {self.descriptor.concreteType});\n"
-            "let args = &*args;\n"
-            "let argc = args.argc_;\n",
+            pre=pre,
         )
 
     @staticmethod
@@ -5328,13 +5459,21 @@ class CGSpecializedGetter(CGAbstractExternMethod):
 
     def __init__(self, descriptor: Descriptor, attr: IDLAttribute) -> None:
         self.attr = attr
+        self.directNative = useDirectNativeGetter(descriptor, attr)
         name = f"get_{descriptor.internalNameFor(attr.identifier.name)}"
-        args = [
-            Argument("*mut RawJSContext", "cx"),
-            Argument("RawHandleObject", "_obj"),
-            Argument("*mut libc::c_void", "this"),
-            Argument("JSJitGetterCallArgs", "args"),
-        ]
+        if self.directNative:
+            args = [
+                Argument("*mut RawJSContext", "cx"),
+                Argument("libc::c_uint", "_argc"),
+                Argument("*mut JSVal", "vp"),
+            ]
+        else:
+            args = [
+                Argument("*mut RawJSContext", "cx"),
+                Argument("RawHandleObject", "_obj"),
+                Argument("*mut libc::c_void", "this"),
+                Argument("JSJitGetterCallArgs", "args"),
+            ]
         CGAbstractExternMethod.__init__(self, descriptor, name, "bool", args, templateArgs=["D: DomTypes"])
 
     def definition_body(self) -> CGThing:
@@ -5371,11 +5510,70 @@ true
 
         nativeName = CGSpecializedGetter.makeNativeName(self.descriptor, self.attr)
 
+        if self.directNative:
+            pre = (
+                "let mut cx = JSContext::from_ptr(ptr::NonNull::new(cx).unwrap());\n"
+                "let cx = &mut cx;\n"
+                f"let Some(this) = crate::conversions::fast_this_from_vp_or_throw::<{self.descriptor.concreteType}>(\n"
+                f"    cx, vp, {self.descriptor.interface.inheritanceDepth()}usize, "
+                f"PrototypeList::ID::{self.descriptor.name} as u16\n"
+                ") else {\n"
+                "    return false;\n"
+                "};\n"
+                "let this = &*this;\n"
+                "let args = JSJitGetterCallArgs { _base: RawMutableHandleValue::from_marked_location(vp) };\n"
+            )
+        else:
+            pre = (
+                "let mut cx = JSContext::from_ptr(ptr::NonNull::new(cx).unwrap());\n"
+                "let cx = &mut cx;\n"
+                f"let this = &*(this as *const {self.descriptor.concreteType});\n"
+            )
+
+        if isUnrootedReturnGetter(self.descriptor, self.attr):
+            assert self.attr.type.isGeckoInterface()
+            assert "infallible" in self.descriptor.getExtendedAttributes(self.attr, methodType=MethodType.Getter)
+            assert not self.attr.type.isObservableArray()
+            assert not self.attr.type.isPromise()
+            assert not returnTypeNeedsOutparam(self.attr.type)
+            unrooted_name = f"{nativeName}Unrooted"
+            if self.attr.type.nullable():
+                body = (
+                    "let mut rval = MutableHandleValue::from_raw(args.rval());\n"
+                    f"let is_object = match this.{unrooted_name}(cx.no_gc()) {{\n"
+                    "    Some(result) => {\n"
+                    "        let obj = crate::reflector::DomObject::reflector(&**result).get_jsobject().get();\n"
+                    "        assert!(!obj.is_null());\n"
+                    "        rval.set(ObjectValue(obj));\n"
+                    "        true\n"
+                    "    },\n"
+                    "    None => {\n"
+                    "        rval.set(NullValue());\n"
+                    "        false\n"
+                    "    },\n"
+                    "};\n"
+                    "if is_object {\n"
+                    "    unsafe { js::rust::maybe_wrap_object_value(cx, rval) };\n"
+                    "}\n"
+                    "return true;"
+                )
+            else:
+                body = (
+                    "let mut rval = MutableHandleValue::from_raw(args.rval());\n"
+                    "{\n"
+                    f"    let result = this.{unrooted_name}(cx.no_gc());\n"
+                    "    let obj = crate::reflector::DomObject::reflector(&**result).get_jsobject().get();\n"
+                    "    assert!(!obj.is_null());\n"
+                    "    rval.set(ObjectValue(obj));\n"
+                    "}\n"
+                    "unsafe { js::rust::maybe_wrap_object_value(cx, rval) };\n"
+                    "return true;"
+                )
+            return CGWrapper(CGGeneric(body), pre=pre)
+
         return CGWrapper(
             CGGetterCall([], self.attr.type, nativeName, self.descriptor, self.attr),
-            pre="let mut cx = JSContext::from_ptr(ptr::NonNull::new(cx).unwrap());\n"
-            "let cx = &mut cx;\n"
-            f"let this = &*(this as *const {self.descriptor.concreteType});\n",
+            pre=pre,
         )
 
     @staticmethod
@@ -5420,24 +5618,50 @@ class CGSpecializedSetter(CGAbstractExternMethod):
 
     def __init__(self, descriptor: Descriptor, attr: IDLAttribute) -> None:
         self.attr = attr
+        self.directNative = useDirectNativeSetter(descriptor, attr)
         name = f"set_{descriptor.internalNameFor(attr.identifier.name)}"
-        args = [
-            Argument("*mut RawJSContext", "cx"),
-            Argument("RawHandleObject", "obj"),
-            Argument("*mut libc::c_void", "this"),
-            Argument("JSJitSetterCallArgs", "args"),
-        ]
+        if self.directNative:
+            args = [
+                Argument("*mut RawJSContext", "cx"),
+                Argument("libc::c_uint", "argc"),
+                Argument("*mut JSVal", "vp"),
+            ]
+        else:
+            args = [
+                Argument("*mut RawJSContext", "cx"),
+                Argument("RawHandleObject", "obj"),
+                Argument("*mut libc::c_void", "this"),
+                Argument("JSJitSetterCallArgs", "args"),
+            ]
         CGAbstractExternMethod.__init__(self, descriptor, name, "bool", args, templateArgs=["D: DomTypes"])
 
     def definition_body(self) -> CGThing:
         nativeName = CGSpecializedSetter.makeNativeName(self.descriptor, self.attr)
-        return CGWrapper(
-            CGSetterCall([], self.attr.type, nativeName, self.descriptor, self.attr),
-            pre=(
+        if self.directNative:
+            pre = (
+                "let mut cx = JSContext::from_ptr(ptr::NonNull::new(cx).unwrap());\n"
+                "let cx = &mut cx;\n"
+                f"let Some(this) = crate::conversions::fast_this_from_vp_or_throw::<{self.descriptor.concreteType}>(\n"
+                f"    cx, vp, {self.descriptor.interface.inheritanceDepth()}usize, "
+                f"PrototypeList::ID::{self.descriptor.name} as u16\n"
+                ") else {\n"
+                "    return false;\n"
+                "};\n"
+                "*vp = UndefinedValue();\n"
+                "let this = &*this;\n"
+                "let mut undef = UndefinedValue();\n"
+                "let arg_ptr = if argc > 0 { vp.add(2) } else { &raw mut undef };\n"
+                "let args = JSJitSetterCallArgs { _base: RawMutableHandleValue::from_marked_location(arg_ptr) };\n"
+            )
+        else:
+            pre = (
                 "let mut cx = JSContext::from_ptr(ptr::NonNull::new(cx).unwrap());\n"
                 "let cx = &mut cx;\n"
                 f"let this = &*(this as *const {self.descriptor.concreteType});\n"
-            ),
+            )
+        return CGWrapper(
+            CGSetterCall([], self.attr.type, nativeName, self.descriptor, self.attr),
+            pre=pre,
         )
 
     @staticmethod
@@ -5551,7 +5775,7 @@ class CGMemberJITInfo(CGThing):
     def defineJitInfo(
         self,
         infoName: str,
-        opName: str,
+        opName: str | None,
         opType: str,
         infallible: bool,
         movable: bool,
@@ -5600,7 +5824,7 @@ class CGMemberJITInfo(CGThing):
                     ),
                 }
                 """,
-                opValue=f"Some({CGDictionary.makeMemberName(opName)}::<D>)",
+                opValue="None" if opName is None else f"Some({CGDictionary.makeMemberName(opName)}::<D>)",
                 name=self.descriptor.name,
                 depth=str(self.descriptor.interface.inheritanceDepth()),
                 opType=opType,
@@ -5649,9 +5873,11 @@ impl<D: DomTypes> BindingTables<D> {{
             assert isinstance(self.member, IDLAttribute)
             internalMemberName = self.descriptor.internalNameFor(self.member.identifier.name)
             getterinfo = f"{internalMemberName}_getterinfo"
-            getter = f"get_{internalMemberName}"
+            getter: str | None = f"get_{internalMemberName}"
             if self.member.type.isPromise():
                 getter = CGGetterPromiseWrapper.makeNativeName(self.descriptor, self.member)
+            elif useDirectNativeGetter(self.descriptor, self.member):
+                getter = None
             getterinfal = "infallible" in self.descriptor.getExtendedAttributes(
                 self.member, methodType=MethodType.Getter
             )
@@ -5693,7 +5919,9 @@ impl<D: DomTypes> BindingTables<D> {{
                 or self.member.getExtendedAttribute("LegacyLenientSetter")
             ):
                 setterinfo = f"{internalMemberName}_setterinfo"
-                setter = f"set_{internalMemberName}"
+                setter: str | None = (
+                    None if useDirectNativeSetter(self.descriptor, self.member) else f"set_{internalMemberName}"
+                )
                 # Setters are always fallible, since they have to do a typed unwrap.
                 result += self.defineJitInfo(
                     setterinfo,
@@ -5713,9 +5941,11 @@ impl<D: DomTypes> BindingTables<D> {{
         if self.member.isMethod():
             assert isinstance(self.member, IDLMethod)
             methodinfo = f"{self.member.identifier.name}_methodinfo"
-            method = f"{self.member.identifier.name}"
+            method: str | None = f"{self.member.identifier.name}"
             if self.member.returnsPromise():
                 method = CGMethodPromiseWrapper.makeNativeName(self.descriptor, self.member)
+            elif useDirectNativeMethod(self.descriptor, self.member):
+                method = None
 
             # Methods are infallible if they are infallible, have no arguments
             # to unwrap, and have a return type that's infallible to wrap up for
@@ -7900,6 +8130,17 @@ class CGInterfaceTrait(CGThing):
                         return_type(descriptor, m.type, infallible),
                         m.isStatic(),
                     )
+
+                    if isUnrootedReturnGetter(descriptor, m):
+                        assert infallible, (
+                            f"unrootedReturn getter {descriptor.name}.{m.identifier.name} must be infallible"
+                        )
+                        yield (
+                            f"{name}Unrooted<'a>",
+                            [("no_gc", "&'a NoGC")],
+                            unrooted_return_type(descriptorProvider, m.type),
+                            False,
+                        )
 
                     if not m.readonly:
                         name = CGSpecializedSetter.makeNativeName(descriptor, m)

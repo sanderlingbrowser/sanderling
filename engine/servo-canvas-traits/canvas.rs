@@ -22,7 +22,13 @@ use style::color::AbsoluteColor;
 use webrender_api::ImageKey;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct Path(pub BezPath);
+pub struct Path(
+    pub BezPath,
+    /// Sanderling: when the path consists solely of a single full circle (`arc` with sweep >= 2π
+    /// and positive radius on an empty path), stores `(center, radius)` so `fill()` / `stroke()`
+    /// can avoid cloning/serializing the cubic-Bezier `BezPath` and hit the circle fast path.
+    Option<(Point2D<f32>, f32)>,
+);
 
 impl MallocSizeOf for Path {
     fn size_of(&self, _ops: &mut malloc_size_of::MallocSizeOfOps) -> usize {
@@ -47,15 +53,36 @@ pub enum RangeError {
 
 impl Path {
     pub fn new() -> Self {
-        Self(BezPath::new())
+        Self(BezPath::new(), None)
+    }
+
+    /// Sanderling: builds a compact circle-only `Path` (empty `BezPath`, zero heap allocation)
+    /// for sending full-circle `FillPath` / `StrokePath` commands over IPC.
+    pub fn from_simple_circle(center: Point2D<f32>, radius: f32) -> Self {
+        Self(BezPath::new(), Some((center, radius)))
+    }
+
+    /// Sanderling: returns `(center, radius)` if this path is a single full circle.
+    #[inline]
+    pub fn simple_circle(&self) -> Option<(Point2D<f32>, f32)> {
+        self.1
+    }
+
+    /// Sanderling: clears path elements in place so `beginPath()` reuses the backing `BezPath`
+    /// allocation instead of allocating a fresh `Vec` on every path.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.0.truncate(0);
+        self.1 = None;
     }
 
     pub fn from_svg(s: &str) -> Self {
-        Self(BezPath::from_svg(s).unwrap_or_default())
+        Self(BezPath::from_svg(s).unwrap_or_default(), None)
     }
 
     pub fn transform(&mut self, transform: Transform2D<f64>) {
         self.0.apply_affine(transform.into());
+        self.1 = None;
     }
 
     /// <https://html.spec.whatwg.org/multipage/#ensure-there-is-a-subpath>
@@ -66,6 +93,7 @@ impl Path {
             // as its first (and only) point,
             // as if the moveTo() method had been called,
             // and must then unset the path's need new subpath flag.
+            self.1 = None;
             self.0.move_to((x, y));
         }
     }
@@ -79,6 +107,7 @@ impl Path {
         // Otherwise, it must mark the last subpath as closed,
         // create a new subpath whose first point is the same as the previous subpath's first point,
         // and finally add this new subpath to the path.
+        // Sanderling: closing a single full circle keeps `self.1` valid.
         self.0.close_path();
     }
 
@@ -90,6 +119,7 @@ impl Path {
         }
 
         // Step 2. Create a new subpath with the specified point as its first (and only) point.
+        self.1 = None;
         self.0.move_to((x, y));
     }
 
@@ -101,6 +131,7 @@ impl Path {
         }
 
         // Step 2. If the object's path has no subpaths, then ensure there is a subpath for (x, y).
+        self.1 = None;
         self.ensure_there_is_a_subpath(x, y);
 
         // Step 3. Otherwise, connect the last point in the subpath to the given point (x, y) using a straight line,
@@ -116,6 +147,7 @@ impl Path {
         }
 
         // Step 2. Ensure there is a subpath for (cpx, cpy).
+        self.1 = None;
         self.ensure_there_is_a_subpath(cpx, cpy);
 
         // 3. Connect the last point in the subpath to the given point (x, y)
@@ -138,6 +170,7 @@ impl Path {
         }
 
         // Step 2. Ensure there is a subpath for (cp1x, cp1y).
+        self.1 = None;
         self.ensure_there_is_a_subpath(cp1x, cp1y);
 
         // Step 3. Connect the last point in the subpath to the given point (x, y)
@@ -166,6 +199,7 @@ impl Path {
         }
 
         // Step 2. Ensure there is a subpath for (x1, y1).
+        self.1 = None;
         self.ensure_there_is_a_subpath(x1, y1);
 
         // Step 3. If either radius is negative, then throw an "IndexSizeError" DOMException.
@@ -251,6 +285,7 @@ impl Path {
         end_angle: f64,
         counterclockwise: bool,
     ) -> Result<(), IndexSizeError> {
+        let was_empty = self.0.elements().is_empty() && self.1.is_none();
         // ellipse() with both radii are equal and rotation is 0.
         self.ellipse(
             x,
@@ -261,7 +296,31 @@ impl Path {
             start_angle,
             end_angle,
             counterclockwise,
-        )
+        )?;
+        // Sanderling: tag single full circles (sweep >= 2π, r > 0) for the circle fast path.
+        if was_empty && !self.0.elements().is_empty() && radius > 0.0 {
+            let dir_sweep = if counterclockwise {
+                start_angle - end_angle
+            } else {
+                end_angle - start_angle
+            };
+            if dir_sweep >= std::f64::consts::TAU - 1e-9 {
+                let cx = x as f32;
+                let cy = y as f32;
+                let r = radius as f32;
+                if cx.is_finite() &&
+                    cy.is_finite() &&
+                    r.is_finite() &&
+                    r > 0.0 &&
+                    (cx as f64 - x).abs() <= 1e-3 &&
+                    (cy as f64 - y).abs() <= 1e-3 &&
+                    (r as f64 - radius).abs() <= 1e-3
+                {
+                    self.1 = Some((Point2D::new(cx, cy), r));
+                }
+            }
+        }
+        Ok(())
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -293,6 +352,8 @@ impl Path {
         if radius_x < 0.0 || radius_y < 0.0 {
             return Err(IndexSizeError);
         }
+
+        self.1 = None;
 
         let start = Angle::radians(start_angle);
         let end = Angle::radians(end_angle);
@@ -345,6 +406,7 @@ impl Path {
         // Step 2. Create a new subpath containing just the four points
         // (x, y), (x+w, y), (x+w, y+h), (x, y+h), in that order,
         // with those four points connected by straight lines.
+        self.1 = None;
         self.0.move_to((x, y));
         self.0.line_to((x + w, y));
         self.0.line_to((x + w, y + h));
@@ -498,6 +560,7 @@ impl Path {
         if counterclockwise {
             subpath.0 = subpath.0.reverse_subpaths();
         }
+        self.1 = None;
         self.0.extend(subpath.0.elements().iter().cloned());
 
         // Step 14. Create a new subpath with the original point (x, y) as the only point in the
@@ -564,6 +627,12 @@ impl Path {
     }
 
     pub fn bounding_box(&self) -> Rect<f64> {
+        if let Some((center, radius)) = self.1 {
+            let cx = center.x as f64;
+            let cy = center.y as f64;
+            let r = radius as f64;
+            return Rect::new(Point2D::new(cx - r, cy - r), Size2D::new(r * 2.0, r * 2.0));
+        }
         self.0.control_box().into()
     }
 }

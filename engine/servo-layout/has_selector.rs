@@ -351,13 +351,22 @@ fn invalidate_for_children(
 pub(crate) fn invalidate_before_restyle(
     stylist: &Stylist,
     root: Element<'_>,
+    document_has_shadow_roots: bool,
     elements_with_snapshot: &[ServoLayoutElement<'_>],
     snapshots: &SnapshotMap,
     restyle: &ReflowRequestRestyle,
 ) -> bool {
+    // Sanderling: ~2ns bypass when neither document stylesheets nor any shadow root can contain
+    // `:has()` relative selectors, or when no snapshots or parent mutations occurred.
+    if (!stylist.has_any_relative_selectors() && !document_has_shadow_roots) ||
+        (elements_with_snapshot.is_empty() && restyle.changed_parents.is_empty())
+    {
+        return false;
+    }
+
     AFFECTED.set(false);
     // Shadow trees have their own stylesheets, so this has to be asked for each element there.
-    let is_used_in_document = is_used(stylist, root);
+    let is_used_in_document = stylist.has_any_relative_selectors() && is_used(stylist, root);
     let is_used = |element: Element<'_>| {
         is_used_in_document || (element.containing_shadow().is_some() && is_used(stylist, element))
     };
@@ -367,6 +376,9 @@ pub(crate) fn invalidate_before_restyle(
         if is_used(element) {
             invalidate_for_snapshot(stylist, element, snapshots);
         }
+    }
+    if restyle.changed_parents.is_empty() {
+        return AFFECTED.replace(false);
     }
     let moved = restyle
         .moved_nodes
@@ -398,6 +410,11 @@ pub(crate) fn invalidate_before_removal(
         return false;
     };
     let element = unsafe { element.dangerous_style_element() };
+    // Sanderling: fast-path out when the document has no `:has()` selectors and the element
+    // is not in a shadow tree.
+    if !stylist.has_any_relative_selectors() && element.containing_shadow().is_none() {
+        return false;
+    }
     if !is_used(stylist, element) {
         return false;
     }

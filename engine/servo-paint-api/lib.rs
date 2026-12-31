@@ -35,7 +35,7 @@ use euclid::default::Size2D as UntypedSize2D;
 use profile_traits::mem::{OpaqueSender, ReportsChan};
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{
-    self, GenericCallback, GenericReceiver, GenericSender, GenericSharedMemory, SendError,
+    self, GenericCallback, GenericSender, GenericSharedMemory, SendError,
 };
 pub use webrender_api::ExternalImageSource;
 use webrender_api::units::{DevicePixel, LayoutVector2D, TexelRect};
@@ -158,15 +158,18 @@ pub enum PaintMessage {
     /// complete, with its pictures and fonts.
     VisibleAreaReport(WebViewId, PipelineId, VisibleArea),
     /// Inform WebRender of a new display list for the given pipeline.
+    /// Sanderling: inline `display_list_info` and `display_list_data` instead of creating
+    /// two throwaway one-shot channels per frame (`ipc-channel` already moves large payloads
+    /// through shared memory automatically).
     SendDisplayList {
         /// The [`WebViewId`] that this display list belongs to.
         webview_id: WebViewId,
         /// A descriptor of this display list used to construct this display list from raw data.
         display_list_descriptor: BuiltDisplayListDescriptor,
-        /// A [`GenericReceiver`] used to send the [`PaintDisplayListInfo`].
-        display_list_info_receiver: GenericReceiver<PaintDisplayListInfo>,
-        /// A [`GenericReceiver`] used to send the serialized  version of `DisplayListPayload.
-        display_list_data_receiver: GenericReceiver<SerializableDisplayListPayload>,
+        /// Paint-side metadata for this display list.
+        display_list_info: Box<PaintDisplayListInfo>,
+        /// The serialized version of `DisplayListPayload`.
+        display_list_data: SerializableDisplayListPayload,
     },
     /// Ask the renderer to generate a frame for the current set of display lists
     /// for the given `WebViewId`s that have been sent to the renderer.
@@ -366,8 +369,8 @@ impl CrossProcessPaintApi {
     }
 
     /// Inform WebRender of a new display list for the given pipeline.
-    /// We send the `PaintDisplayListInfo` and `DisplayListPayload` separately to not overwhelm
-    /// the ipc_channel (see <https://github.com/servo/servo/pull/36484>)
+    /// Sanderling: send the info and payload inline in a single message to avoid creating two
+    /// throwaway IPC channels (and Windows named pipes) on every frame.
     #[servo_tracing::instrument(skip_all)]
     pub fn send_display_list(
         &self,
@@ -376,30 +379,17 @@ impl CrossProcessPaintApi {
         list: BuiltDisplayList,
     ) {
         let (display_list_data, display_list_descriptor) = list.into_data();
-        let (display_list_data_sender, display_list_data_receiver) =
-            generic_channel::channel().unwrap();
-        let (display_list_info_sender, display_list_info_receiver) =
-            generic_channel::channel().unwrap();
-        if let Err(e) = self.0.send(PaintMessage::SendDisplayList {
-            webview_id,
-            display_list_descriptor,
-            display_list_info_receiver,
-            display_list_data_receiver,
-        }) {
-            warn!("Error sending display list: {}", e);
-        }
-
-        if let Err(error) = display_list_info_sender.send(display_list_info.clone()) {
-            warn!("Error sending display list info: {error}. Not sending the rest");
-            return;
-        }
         let display_list_data = SerializableDisplayListPayload {
             items_data: display_list_data.items_data,
             spatial_tree: display_list_data.spatial_tree,
         };
-
-        if let Err(error) = display_list_data_sender.send(display_list_data) {
-            warn!("Error sending display list: {error}");
+        if let Err(e) = self.0.send(PaintMessage::SendDisplayList {
+            webview_id,
+            display_list_descriptor,
+            display_list_info: Box::new(display_list_info.clone()),
+            display_list_data,
+        }) {
+            warn!("Error sending display list: {}", e);
         }
     }
 

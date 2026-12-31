@@ -101,6 +101,10 @@ pub(crate) struct LayoutContext<'a> {
     /// Whether or not parallel layout should be allowed for this layout.
     pub allow_parallel_layout: bool,
 
+    /// Sanderling: the style/layout Rayon pool, entered lazily only when a parallelizable batch
+    /// actually meets the parallelism threshold (avoiding unconditional cross-thread bounces).
+    pub rayon_pool: Option<&'a rayon::ThreadPool>,
+
     /// The minimum number of jobs that need to be larger than
     /// [`Self::parallelism_job_size_minimum`] in order to enable parallelism.
     pub parallelism_job_count_minimum: usize,
@@ -119,10 +123,37 @@ impl LayoutContext<'_> {
     }
 
     pub(crate) fn should_parallelize_layout(&self, jobs: impl Iterator<Item = usize>) -> bool {
-        self.allow_parallel_layout &&
-            jobs.filter(|job| *job >= self.parallelism_job_size_minimum)
-                .count() >=
-                self.parallelism_job_count_minimum
+        if !self.allow_parallel_layout {
+            return false;
+        }
+        // Sanderling: parallelize either when enough individual jobs meet the size minimum, or
+        // when there are many smaller siblings whose combined work meets the same total budget
+        // (such as hundreds of paragraphs or small flex/grid cards).
+        let mut qualifying_count = 0usize;
+        let mut total_jobs = 0usize;
+        let mut total_size = 0usize;
+        for job in jobs {
+            if job >= self.parallelism_job_size_minimum {
+                qualifying_count += 1;
+            }
+            total_jobs += 1;
+            total_size = total_size.saturating_add(job);
+        }
+        qualifying_count >= self.parallelism_job_count_minimum ||
+            (total_jobs >= self.parallelism_job_count_minimum.saturating_mul(2) &&
+                total_size >=
+                    self.parallelism_job_count_minimum
+                        .saturating_mul(self.parallelism_job_size_minimum))
+    }
+
+    /// Sanderling: run `f` inside the layout Rayon thread pool if we are not already on a pool
+    /// worker thread. Called only after `should_parallelize` / `should_parallelize_layout` is true.
+    #[inline]
+    pub(crate) fn in_rayon_pool<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
+        match self.rayon_pool {
+            Some(pool) if pool.current_thread_index().is_none() => pool.install(f),
+            _ => f(),
+        }
     }
 }
 

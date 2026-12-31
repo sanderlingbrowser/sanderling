@@ -10,14 +10,17 @@
 //! element below the mouse as the target of an event, not the whole drawing.
 
 use euclid::default::{Point2D as UntypedPoint2D, Rect as UntypedRect, Size2D as UntypedSize2D};
-use html5ever::LocalName;
+use html5ever::{LocalName, local_name};
 use js::context::JSContext;
 use kurbo::{Affine, BezPath, ParamCurve, ParamCurveArclen, ParamCurveNearest, Point, Rect, Shape};
 use style::computed_values::pointer_events::T as PointerEvents;
 use style::computed_values::visibility::T as Visibility;
-use style::properties::{ComputedValues, LonghandId, PropertyDeclarationId};
+use style::properties::ComputedValues;
 use style::servo_arc::Arc as ServoArc;
-use style::values::generics::svg::SVGPaintKind;
+use style::values::computed::length_percentage::Unpacked;
+use style::values::computed::{CSSPixelLength, FillRule, LengthPercentage};
+use style::values::generics::length::{GenericLengthPercentageOrAuto, GenericSize};
+use style::values::generics::svg::{GenericSVGLength, SVGPaintKind};
 use svgtypes::{PointsParser, TransformListParser, TransformListToken};
 
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
@@ -75,8 +78,8 @@ fn viewport_size(cx: &mut JSContext, svg: &SVGSVGElement) -> (f64, f64) {
             let outer = viewport_size(cx, &outer);
             let element = svg.upcast::<Element>();
             (
-                attribute_length(element, "width", outer.0).unwrap_or(outer.0),
-                attribute_length(element, "height", outer.1).unwrap_or(outer.1),
+                attribute_length(element, &local_name!("width"), outer.0).unwrap_or(outer.0),
+                attribute_length(element, &local_name!("height"), outer.1).unwrap_or(outer.1),
             )
         },
     }
@@ -98,50 +101,134 @@ fn parse_length(value: &str, percentage_basis: f64) -> Option<f64> {
     number.ok().filter(|number| number.is_finite())
 }
 
-fn attribute_length(element: &Element, name: &str, percentage_basis: f64) -> Option<f64> {
-    let value = element.get_attribute_string_value(&LocalName::from(name))?;
+fn attribute_length(element: &Element, name: &LocalName, percentage_basis: f64) -> Option<f64> {
+    let value = element.get_attribute_string_value(name)?;
     parse_length(&value, percentage_basis)
 }
 
+/// Sanderling: resolves a computed `LengthPercentage` directly into CSS pixels without
+/// `computed_value_to_string` allocation and re-parsing.
+#[inline]
+fn lp_to_f64(lp: &LengthPercentage, style: &ComputedValues, percentage_basis: f64) -> Option<f64> {
+    match lp.unpack() {
+        Unpacked::Length(len) => {
+            let px = style.effective_zoom.unzoom(len.px()) as f64;
+            px.is_finite().then_some(px)
+        },
+        Unpacked::Percentage(p) => {
+            let value = (p.0 as f64) * percentage_basis;
+            value.is_finite().then_some(value)
+        },
+        Unpacked::Calc(_) => {
+            let resolved = lp.resolve(CSSPixelLength::new(
+                style.effective_zoom.zoom(percentage_basis as f32),
+            ));
+            let px = style.effective_zoom.unzoom(resolved.px()) as f64;
+            px.is_finite().then_some(px)
+        },
+    }
+}
+
+#[inline]
+fn stroke_width_px(style: &ComputedValues, percentage_basis: f64) -> Option<f64> {
+    match &style.get_inherited_svg().stroke_width {
+        GenericSVGLength::LengthPercentage(l) => lp_to_f64(&l.0, style, percentage_basis),
+        GenericSVGLength::ContextValue => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum GeometryProp {
+    X,
+    Y,
+    Width,
+    Height,
+    Cx,
+    Cy,
+    R,
+    Rx,
+    Ry,
+}
+
 /// The value of a property that is also an attribute.
+/// Sanderling: reads Stylo's computed `svg`/`position` structs directly instead of serializing
+/// via `computed_value_to_string` and re-parsing.
 fn property_length(
     element: &Element,
     style: &Style,
-    (name, longhand): (&str, LonghandId),
+    prop: GeometryProp,
     percentage_basis: f64,
 ) -> Option<f64> {
     let Some(style) = style else {
-        return attribute_length(element, name, percentage_basis);
+        let attr = match prop {
+            GeometryProp::X => local_name!("x"),
+            GeometryProp::Y => local_name!("y"),
+            GeometryProp::Width => local_name!("width"),
+            GeometryProp::Height => local_name!("height"),
+            GeometryProp::Cx => local_name!("cx"),
+            GeometryProp::Cy => local_name!("cy"),
+            GeometryProp::R => local_name!("r"),
+            GeometryProp::Rx => local_name!("rx"),
+            GeometryProp::Ry => local_name!("ry"),
+        };
+        return attribute_length(element, &attr, percentage_basis);
     };
-    let value = style.computed_value_to_string(PropertyDeclarationId::Longhand(longhand));
-    parse_length(&value, percentage_basis)
+    match prop {
+        GeometryProp::X => lp_to_f64(&style.get_svg().x, style, percentage_basis),
+        GeometryProp::Y => lp_to_f64(&style.get_svg().y, style, percentage_basis),
+        GeometryProp::Width => match &style.get_position().width {
+            GenericSize::LengthPercentage(l) => lp_to_f64(&l.0, style, percentage_basis),
+            _ => None,
+        },
+        GeometryProp::Height => match &style.get_position().height {
+            GenericSize::LengthPercentage(l) => lp_to_f64(&l.0, style, percentage_basis),
+            _ => None,
+        },
+        GeometryProp::Cx => lp_to_f64(&style.get_svg().cx, style, percentage_basis),
+        GeometryProp::Cy => lp_to_f64(&style.get_svg().cy, style, percentage_basis),
+        GeometryProp::R => lp_to_f64(&style.get_svg().r.0, style, percentage_basis),
+        GeometryProp::Rx => match &style.get_svg().rx {
+            GenericLengthPercentageOrAuto::LengthPercentage(l) => {
+                lp_to_f64(&l.0, style, percentage_basis)
+            },
+            GenericLengthPercentageOrAuto::Auto => None,
+        },
+        GeometryProp::Ry => match &style.get_svg().ry {
+            GenericLengthPercentageOrAuto::LengthPercentage(l) => {
+                lp_to_f64(&l.0, style, percentage_basis)
+            },
+            GenericLengthPercentageOrAuto::Auto => None,
+        },
+    }
 }
 
 /// What a shape, or an image, looks like in its own units. Text and groups have none.
 fn outline(element: &Element, style: &Style, viewport: (f64, f64)) -> Option<BezPath> {
     let (width, height) = viewport;
     let diagonal = ((width * width + height * height) / 2.).sqrt();
-    let attribute = |name, basis| attribute_length(element, name, basis).unwrap_or(0.);
-    let property = |name, longhand, basis| property_length(element, style, (name, longhand), basis);
+    let attribute = |name: &str, basis| {
+        attribute_length(element, &LocalName::from(name), basis).unwrap_or(0.)
+    };
+    let property = |prop, basis| property_length(element, style, prop, basis);
     Some(match &**element.local_name() {
         "rect" | "image" | "foreignObject" => {
-            let x = property("x", LonghandId::X, width).unwrap_or(0.);
-            let y = property("y", LonghandId::Y, height).unwrap_or(0.);
-            let width = property("width", LonghandId::Width, width).unwrap_or(0.);
-            let height = property("height", LonghandId::Height, height).unwrap_or(0.);
+            let x = property(GeometryProp::X, width).unwrap_or(0.);
+            let y = property(GeometryProp::Y, height).unwrap_or(0.);
+            let width = property(GeometryProp::Width, width).unwrap_or(0.);
+            let height = property(GeometryProp::Height, height).unwrap_or(0.);
             Rect::new(x, y, x + width.max(0.), y + height.max(0.)).to_path(ACCURACY)
         },
         "circle" | "ellipse" => {
             let center = Point::new(
-                property("cx", LonghandId::Cx, width).unwrap_or(0.),
-                property("cy", LonghandId::Cy, height).unwrap_or(0.),
+                property(GeometryProp::Cx, width).unwrap_or(0.),
+                property(GeometryProp::Cy, height).unwrap_or(0.),
             );
             let radii = if &**element.local_name() == "circle" {
-                let radius = property("r", LonghandId::R, diagonal).unwrap_or(0.);
+                let radius = property(GeometryProp::R, diagonal).unwrap_or(0.);
                 (radius, radius)
             } else {
-                let rx = property("rx", LonghandId::Rx, width);
-                let ry = property("ry", LonghandId::Ry, height);
+                let rx = property(GeometryProp::Rx, width);
+                let ry = property(GeometryProp::Ry, height);
                 // `auto` means as much as the other.
                 (rx.or(ry).unwrap_or(0.), ry.or(rx).unwrap_or(0.))
             };
@@ -172,7 +259,7 @@ fn outline(element: &Element, style: &Style, viewport: (f64, f64)) -> Option<Bez
         },
         "path" => {
             let data = element
-                .get_attribute_string_value(&LocalName::from("d"))
+                .get_attribute_string_value(&local_name!("d"))
                 .unwrap_or_default();
             BezPath::from_svg(&data).unwrap_or_default()
         },
@@ -219,12 +306,18 @@ fn is_hidden(style: &Style) -> bool {
 /// <https://svgwg.org/svg2-draft/coords.html#BoundingBoxes>
 pub(crate) fn bounding_box(cx: &mut JSContext, element: &Element) -> Rect {
     // This also brings the styles up to date.
-    element.style(cx);
+    let style = element.style(cx);
+    bounding_box_with_style(cx, element, style)
+}
+
+/// Sanderling: computes the bounding box reusing an already-flushed `ComputedValues`,
+/// avoiding a second `element.style(cx)` reflow when called from `client_rect`.
+fn bounding_box_with_style(cx: &mut JSContext, element: &Element, style: Style) -> Rect {
     let viewport = match element.downcast::<SVGSVGElement>() {
         Some(svg) => viewport_size(cx, svg),
         None => viewport_around(cx, element),
     };
-    bounds(cx, element, viewport, 0).unwrap_or(Rect::ZERO)
+    bounds_with_style(cx, element, style, viewport, 0).unwrap_or(Rect::ZERO)
 }
 
 fn bounds(
@@ -233,10 +326,19 @@ fn bounds(
     viewport: (f64, f64),
     depth: usize,
 ) -> Option<Rect> {
+    bounds_with_style(cx, element, element.style_without_reflow(), viewport, depth)
+}
+
+fn bounds_with_style(
+    cx: &mut JSContext,
+    element: &Element,
+    style: Style,
+    viewport: (f64, f64),
+    depth: usize,
+) -> Option<Rect> {
     if depth > MAX_DEPTH {
         return None;
     }
-    let style = element.style_without_reflow();
     if let Some(outline) = outline(element, &style, viewport) {
         return (!outline.is_empty()).then(|| outline.bounding_box());
     }
@@ -248,7 +350,7 @@ fn bounds(
         },
         "use" => {
             let link = element
-                .get_attribute_string_value(&LocalName::from("href"))
+                .get_attribute_string_value(&local_name!("href"))
                 .or_else(|| element.get_attribute_string_value(&LocalName::from("xlink:href")))?;
             let id = DOMString::from(link.trim().strip_prefix('#')?);
             let target = element
@@ -256,8 +358,8 @@ fn bounds(
                 .GetElementById(cx, id)
                 .filter(|target| target.is_svg_element())?;
             let target_bounds = bounds(cx, &target, viewport, depth + 1)?;
-            let x = property_length(element, &style, ("x", LonghandId::X), viewport.0);
-            let y = property_length(element, &style, ("y", LonghandId::Y), viewport.1);
+            let x = property_length(element, &style, GeometryProp::X, viewport.0);
+            let y = property_length(element, &style, GeometryProp::Y, viewport.1);
             let transform = Affine::translate((x.unwrap_or(0.), y.unwrap_or(0.))) *
                 own_transform(cx, &target, viewport);
             Some(transform.transform_rect_bbox(target_bounds))
@@ -293,10 +395,10 @@ fn bounds(
 fn own_transform(cx: &mut JSContext, element: &Element, viewport: (f64, f64)) -> Affine {
     if let Some(svg) = element.downcast::<SVGSVGElement>() {
         let (x, y, width, height) = (
-            attribute_length(element, "x", viewport.0).unwrap_or(0.),
-            attribute_length(element, "y", viewport.1).unwrap_or(0.),
-            attribute_length(element, "width", viewport.0).unwrap_or(viewport.0),
-            attribute_length(element, "height", viewport.1).unwrap_or(viewport.1),
+            attribute_length(element, &local_name!("x"), viewport.0).unwrap_or(0.),
+            attribute_length(element, &local_name!("y"), viewport.1).unwrap_or(0.),
+            attribute_length(element, &local_name!("width"), viewport.0).unwrap_or(viewport.0),
+            attribute_length(element, &local_name!("height"), viewport.1).unwrap_or(viewport.1),
         );
         return Affine::translate((x, y)) * svg.view_box_transform(width, height);
     }
@@ -420,7 +522,15 @@ pub(crate) fn client_rect(cx: &mut JSContext, element: &Element) -> Option<Rect>
         .filter_map(DomRoot::downcast::<Element>)
         .take_while(|ancestor| ancestor.is_svg_element())
         .all(|ancestor| is_drawn(&ancestor) && !is_hidden(&ancestor.style_without_reflow()));
-    is_shown.then(|| matrix.transform_rect_bbox(bounding_box(cx, element)))
+    // Sanderling: `matrix()` already flushed style/layout, so reuse `style_without_reflow()`
+    // instead of triggering a second `element.style(cx)` reflow in `bounding_box()`.
+    is_shown.then(|| {
+        matrix.transform_rect_bbox(bounding_box_with_style(
+            cx,
+            element,
+            element.style_without_reflow(),
+        ))
+    })
 }
 
 /// The element of a drawing that is at a point of the page's visible part, for the target of
@@ -547,10 +657,8 @@ fn is_hit(
     if outline.is_empty() {
         return false;
     }
-    let width = style_values
-        .computed_value_to_string(PropertyDeclarationId::Longhand(LonghandId::StrokeWidth));
     let half_width = if stroke {
-        parse_length(&width, viewport.0).unwrap_or(1.).max(0.) / 2.
+        stroke_width_px(style_values, viewport.0).unwrap_or(1.).max(0.) / 2.
     } else {
         0.
     };
@@ -568,10 +676,9 @@ fn is_hit(
 }
 
 fn is_inside(outline: &BezPath, style: &Style, point: Point) -> bool {
-    let is_even_odd = style.as_ref().is_some_and(|style| {
-        let fill_rule = PropertyDeclarationId::Longhand(LonghandId::FillRule);
-        style.computed_value_to_string(fill_rule) == "evenodd"
-    });
+    let is_even_odd = style
+        .as_ref()
+        .is_some_and(|style| style.get_inherited_svg().fill_rule == FillRule::Evenodd);
     let winding = outline.winding(point);
     if is_even_odd {
         winding % 2 != 0
@@ -594,10 +701,9 @@ pub(crate) fn is_point_in_fill(cx: &mut JSContext, element: &Element, x: f64, y:
 
 pub(crate) fn is_point_in_stroke(cx: &mut JSContext, element: &Element, x: f64, y: f64) -> bool {
     let outline = outline_of(cx, element);
-    let width = element.style_without_reflow().and_then(|style| {
-        let stroke_width = PropertyDeclarationId::Longhand(LonghandId::StrokeWidth);
-        parse_length(&style.computed_value_to_string(stroke_width), 0.)
-    });
+    let width = element
+        .style_without_reflow()
+        .and_then(|style| stroke_width_px(&style, 0.));
     is_near(&outline, Point::new(x, y), width.unwrap_or(1.) / 2.)
 }
 

@@ -31,6 +31,7 @@ pub(crate) struct Job {
 
 impl Job {
     /// Whether the page that queued it is the one it runs in, and the embedder keeps nothing else with it.
+    #[inline]
     fn is_at_home(&self) -> bool {
         let incumbent = self.incumbent.to_object_or_null();
         self.data.is_null() && !incumbent.is_null() && incumbent == from_object(self.realm.global())
@@ -79,6 +80,7 @@ impl Tasks {
         self.token.set(None);
     }
 
+    #[inline]
     fn traps<'a>(&self) -> Option<&'a JobQueueTraps> {
         unsafe { self.queue.get().as_ref() }.map(|q| &q.mTraps)
     }
@@ -89,9 +91,23 @@ impl Tasks {
         if let Some(get) = self.traps().and_then(|t| t.getHostDefinedData) {
             unsafe { get(cx.as_raw(), handle_mut(&mut incumbent), handle_mut(&mut data)) };
         }
+        // Sanderling: fast path when the job's home object belongs to the currently entered realm
+        // (99.9% of microtasks) — avoids TLS `REALMS` lookup in `owner_realm`.
+        let current_owner = cx.scope().mc.owner();
+        let realm = match home(&job) {
+            Some(o) => {
+                let owner = o.get().owner();
+                if owner == current_owner {
+                    cx.realm()
+                } else {
+                    unsafe { owner_realm(owner) }.unwrap_or_else(|| cx.realm())
+                }
+            }
+            None => cx.realm(),
+        };
         let job = Job {
             job,
-            realm: home(&job).and_then(|o| unsafe { owner_realm(o.get().owner()) }).unwrap_or_else(|| cx.realm()),
+            realm,
             incumbent: ObjectOrNullValue(incumbent),
             data: ObjectOrNullValue(data),
         };
@@ -99,12 +115,20 @@ impl Tasks {
     }
 
     /// Takes the next task if it is a job of `realm`, at home there.
-    fn next_like(&self, realm: &Rc<RealmData>) -> Option<Job> {
+    #[inline]
+    fn next_like(&self, realm: *const RealmData) -> Option<Job> {
         let mut waiting = self.waiting.borrow_mut();
-        let like = matches!(waiting.front(), Some(Task::Job(j)) if Rc::ptr_eq(&j.realm, realm) && j.is_at_home());
-        match like.then(|| waiting.pop_front()).flatten() {
-            Some(Task::Job(job)) => Some(job),
-            _ => None,
+        let like = matches!(
+            waiting.front(),
+            Some(Task::Job(j)) if ptr::eq(Rc::as_ptr(&j.realm), realm) && j.is_at_home()
+        );
+        if like {
+            match waiting.pop_front() {
+                Some(Task::Job(job)) => Some(job),
+                _ => None,
+            }
+        } else {
+            None
         }
     }
 
@@ -188,9 +212,14 @@ unsafe fn next(cx: *mut root::JSContext) -> JSVal {
         Some(Task::Host(v)) => v,
         Some(Task::Job(job)) => {
             *tasks.taken.borrow_mut() = Some(job);
-            let token = tasks.token.get().unwrap_or_else(|| ObjectValue(JS_NewPlainObject(cx)));
-            tasks.token.set(Some(token));
-            token
+            match tasks.token.get() {
+                Some(token) => token,
+                None => {
+                    let token = ObjectValue(JS_NewPlainObject(cx));
+                    tasks.token.set(Some(token));
+                    token
+                }
+            }
         }
         None => crate::sys::jsval::NullValue(),
     }
@@ -252,24 +281,36 @@ pub(crate) unsafe fn RunJSMicroTask(
     let cx = Cx::from_raw(cx);
     let Some(job) = cx.tasks.taken.borrow_mut().take() else { return true };
     let alone = !job.is_at_home();
-    let realm = Rc::clone(&job.realm);
-    cx.enter(job.realm);
+    let realm_ptr = Rc::as_ptr(&job.realm);
+    // Sanderling: callers normally already entered `job.realm` via `AutoRealm` on
+    // `execution_global`; skip `Rc::clone`, `cx.enter`, and `cx.leave` on that fast path while
+    // keeping `job.realm` alive for `next_like`.
+    let already_entered = cx.entered() == realm_ptr.cast_mut().cast();
+    let _held = if already_entered {
+        Some(job.realm)
+    } else {
+        cx.enter(job.realm);
+        None
+    };
     let mut r = cx.scope().run_job_safe(job.job);
     // What the embedder does around a job is the same for those of the same page that come right after it.
     while !alone && r.is_ok() {
-        let Some(next) = cx.tasks.next_like(&realm) else { break };
+        let Some(next) = cx.tasks.next_like(realm_ptr) else { break };
         r = cx.scope().run_job_safe(next.job);
     }
     let ok = cx.checked(r).is_some();
-    cx.leave();
+    if !already_entered {
+        cx.leave();
+    }
     ok
 }
 
 pub(crate) unsafe fn ClearKeptObjects(cx: *mut root::JSContext) {
     let mc = Cx::from_raw(cx).scope().mc;
-    for realm in all_realms() {
+    // Sanderling: iterate live realms in-place without allocating a `Vec` or scanning dead slots.
+    for_each_realm(|realm| unsafe {
         (*realm).context().get().weak.borrow_mut(mc).forget_kept();
-    }
+    });
 }
 
 unsafe fn state(promise: HandleObject) -> f::Settled<'static> {

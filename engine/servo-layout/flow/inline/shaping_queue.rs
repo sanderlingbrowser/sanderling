@@ -9,6 +9,7 @@ use fonts::{ShapedText, ShapedTextSlice, ShapedTextSlicer, ShapingOptions, Trail
 use icu_properties::props::{EnumeratedProperty, GeneralCategory, LineBreak};
 use icu_segmenter::options::LineBreakOptions;
 use servo_base::text::{AssumeUnder4GB, Utf8CodeUnits, Utf32CodeUnits};
+use smallvec::SmallVec;
 use style::computed_values::text_wrap_mode::T as TextWrapMode;
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
 use style::computed_values::word_break::T as WordBreak;
@@ -76,6 +77,7 @@ impl ShapingQueueEntry {
 struct BatchSlicer<'a> {
     slicer: ShapedTextSlicer,
     text: &'a str,
+    text_is_ascii: bool,
     line_breaker: &'a mut LineBreaker,
     character_offset_origin: Utf32CodeUnits,
 }
@@ -101,9 +103,16 @@ impl BatchSlicer<'_> {
         let mut current_character_offset =
             segment.character_range.start - self.character_offset_origin;
 
-        let mut slices = Vec::with_capacity(linebreaks.len());
+        // Sanderling: `+ 1` accounts for the final segment slice, avoiding `0 -> 4` growth on
+        // single-word labels with zero internal line breaks.
+        let mut slices = Vec::with_capacity(linebreaks.len() + 1);
+        let text_is_ascii = self.text_is_ascii;
         let mut maybe_push_slice_and_update_character_offset = |slice_text: &str| {
-            current_character_offset += Utf32CodeUnits::length_of(AssumeUnder4GB, slice_text);
+            current_character_offset += if text_is_ascii {
+                Utf32CodeUnits(slice_text.len() as u32)
+            } else {
+                Utf32CodeUnits::length_of(AssumeUnder4GB, slice_text)
+            };
             let (trailing_white_space, all_white_space) =
                 trailing_white_space_of(slice_text, parent_style);
             if let Some(slice) = self.slicer.slice_until_character_offset(
@@ -255,6 +264,20 @@ fn trailing_white_space_of(
     text: &str,
     style: &ComputedValues,
 ) -> (TrailingWhiteSpace<Utf32CodeUnits>, bool) {
+    // Sanderling: O(1) fast path for any slice ending in a non-whitespace ASCII byte.
+    if let Some(&last_byte) = text.as_bytes().last() &&
+        last_byte.is_ascii() &&
+        !matches!(last_byte, b' ' | b'\t' | b'\n' | b'\r')
+    {
+        return (
+            TrailingWhiteSpace {
+                hangable: Utf32CodeUnits(0),
+                removable: Utf32CodeUnits(0),
+            },
+            false,
+        );
+    }
+
     let (anything_hangable, anything_removable) =
         match (style.get_white_space_collapse(), style.get_text_wrap_mode()) {
             (WhiteSpaceCollapse::BreakSpaces, _) |
@@ -307,13 +330,19 @@ fn trailing_white_space_of(
 ///
 /// Upon flushing, the [`ShapingQueue`] will shape any pending text and assign the
 /// resulting [`ShapedTextSlice`]s to the originating [`TextRun`]s.
-pub(crate) struct ShapingQueue<'a> {
+pub(crate) struct ShapingQueue<'text, 'opt> {
     /// The queue of items in the current batch that will be shaped together.
-    queue: Vec<ShapingQueueText>,
+    /// Sanderling: inline 1 item to avoid a heap `Vec` allocation on single-text-run IFCs.
+    queue: SmallVec<[ShapingQueueText; 1]>,
     /// The text that will be used for shaping.
-    text: &'a str,
+    text: &'text str,
+    /// Sanderling: cached `text.is_ascii()` for O(1) slice character counting.
+    text_is_ascii: bool,
+    /// Sanderling: lazily initializes `line_breaker` only when a text batch is actually flushed,
+    /// skipping line-breaker setup for IFCs with no text runs (e.g. image/atomic-only IFCs).
+    line_break_options: LineBreakOptions<'opt>,
     /// The line breaker that will be used to slice shaping results across on line break boundaries.
-    line_breaker: LineBreaker,
+    line_breaker: Option<LineBreaker>,
     /// The byte range of the text to shape in [`Self::text`] for the current batch.
     /// Only contiguous ranges can be shaped together.
     byte_range: Range<Utf8CodeUnits>,
@@ -325,12 +354,14 @@ pub(crate) struct ShapingQueue<'a> {
     resolved_script: Option<Script>,
 }
 
-impl<'a> ShapingQueue<'a> {
-    pub(crate) fn new(text: &'a str, line_break_options: LineBreakOptions<'_>) -> Self {
+impl<'text, 'opt> ShapingQueue<'text, 'opt> {
+    pub(crate) fn new(text: &'text str, line_break_options: LineBreakOptions<'opt>) -> Self {
         Self {
             queue: Default::default(),
             text,
-            line_breaker: LineBreaker::new(text, line_break_options),
+            text_is_ascii: text.is_ascii(),
+            line_break_options,
+            line_breaker: None,
             byte_range: Default::default(),
             character_range: Default::default(),
             resolved_script: None,
@@ -385,10 +416,15 @@ impl<'a> ShapingQueue<'a> {
             return;
         };
 
+        let line_breaker = self
+            .line_breaker
+            .get_or_insert_with(|| LineBreaker::new(self.text, self.line_break_options));
+
         let mut slicer = BatchSlicer {
             slicer: ShapedTextSlicer::new(shaped_text.clone()),
             text: self.text,
-            line_breaker: &mut self.line_breaker,
+            text_is_ascii: self.text_is_ascii,
+            line_breaker,
             character_offset_origin: self.character_range.start,
         };
 

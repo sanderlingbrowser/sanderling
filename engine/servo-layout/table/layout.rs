@@ -1685,7 +1685,7 @@ impl<'a> TableLayout<'a> {
                     original_positioning_context_length,
                 );
                 table_layout_fragments.push(FragmentAndLogicalRect::new(
-                    Fragment::Box(grid_fragment.into()),
+                    Fragment::Box(grid_fragment.into_arc()),
                     grid_fragment_rect,
                 ));
             } else {
@@ -1734,7 +1734,7 @@ impl<'a> TableLayout<'a> {
                     )
                     .block;
 
-                    let caption_fragment = Fragment::Box(caption_fragment.into());
+                    let caption_fragment = Fragment::Box(caption_fragment.into_arc());
                     positioning_context.adjust_static_position_of_hoisted_fragments(
                         &logical_caption_rect,
                         containing_block_for_logical_conversion.style.writing_mode,
@@ -2116,7 +2116,7 @@ impl<'a> TableLayout<'a> {
             })
         }
 
-        let fragment = Fragment::Box(fragment.into());
+        let fragment = Fragment::Box(fragment.into_arc());
         cell.context.base.set_fragment(fragment.clone());
         row_fragment_layout
             .fragments
@@ -2374,7 +2374,7 @@ impl<'a> RowFragmentLayout<'a> {
             parent_positioning_context.append(row_positioning_context);
         }
 
-        let fragment = Fragment::Box(row_fragment.into());
+        let fragment = Fragment::Box(row_fragment.into_arc());
         self.row.base.set_fragment(fragment.clone());
         FragmentAndLogicalRect::new(fragment, self.rect)
     }
@@ -2441,7 +2441,7 @@ impl RowGroupFragmentLayout {
             table_positioning_context.append(row_positioning_context);
         }
 
-        let fragment = Fragment::Box(row_group_fragment.into());
+        let fragment = Fragment::Box(row_group_fragment.into_arc());
         row_group.base.set_fragment(fragment.clone());
         FragmentAndLogicalRect::new(fragment, self.rect)
     }

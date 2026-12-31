@@ -83,7 +83,8 @@ static NEW_DEPOSIT: Condvar = Condvar::new();
 static LAST_LOOK: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// Channels are often made several at once, and each question to the browser takes time.
-const PIPES_AT_ONCE: usize = 8;
+/// Sanderling: larger batch reduces synchronous `MAKE_PIPES` roundtrips across the handle link.
+const PIPES_AT_ONCE: usize = 32;
 
 /// Pipes that the browser has made for this content process, and that are not in use yet.
 static SPARE_PIPES: Mutex<Vec<(WinHandle, WinHandle)>> = Mutex::new(Vec::new());

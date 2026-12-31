@@ -441,10 +441,9 @@ impl GenericLayoutDataTrait for DOMLayoutData {
             return false;
         }
         if let Some(LayoutBox::Text(text_run)) = &*inner.self_box.borrow() {
-            *text_run.borrow().run_data.selection.borrow_mut() = new_range;
-            text_run
-                .borrow()
-                .run_data
+            let run = text_run.borrow();
+            run.run_data.set_selection(new_range);
+            run.run_data
                 .paints_caret
                 .store(new_paints_caret, Ordering::Relaxed);
             true
@@ -504,7 +503,26 @@ impl From<ArcRefCell<Option<LayoutBox>>> for BoxSlot<'_> {
 /// A mutable reference to a `LayoutBox` stored in a DOM element.
 impl BoxSlot<'_> {
     pub(crate) fn set(self, layout_box: LayoutBox) {
-        layout_box.attached_to_tree(layout_box.downgrade());
+        // Sanderling: `attached_to_tree` is a no-op for `Text`, `DisplayContents`,
+        // `InlineLevel(StartInlineBox | EndInlineBox | TextRun)`, and
+        // `TableLevelBox(TrackGroup | Track)` — skip calling `downgrade()` + `attached_to_tree`
+        // to avoid unnecessary atomic refcount ops (`Arc::downgrade`/`Weak::drop` or
+        // `Arc::clone`/`Arc::drop`) during box-tree construction.
+        if !matches!(
+            layout_box,
+            LayoutBox::Text(..) |
+                LayoutBox::DisplayContents(..) |
+                LayoutBox::InlineLevel(
+                    InlineItem::StartInlineBox(..) |
+                        InlineItem::EndInlineBox(..) |
+                        InlineItem::TextRun(..)
+                ) |
+                LayoutBox::TableLevelBox(
+                    TableLevelBox::TrackGroup(..) | TableLevelBox::Track(..)
+                )
+        ) {
+            layout_box.attached_to_tree(layout_box.downgrade());
+        }
         *self.slot.borrow_mut() = Some(layout_box);
     }
 
@@ -1077,7 +1095,33 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
                 },
                 _ => false,
             },
-            LayoutBox::TaffyItemBox(..) => false,
+            // Sanderling: incrementally rebuild grid items instead of rebuilding the whole grid
+            // container whenever a descendant inside a grid item has box damage.
+            LayoutBox::TaffyItemBox(taffy_item_box) => {
+                let mut taffy_item_box = taffy_item_box.borrow_mut();
+                let taffy_item_box = &mut *taffy_item_box;
+                match &mut taffy_item_box.taffy_level_box {
+                    TaffyItemBoxInner::InFlowBox(independent_formatting_context) => {
+                        if info.style.get_box().position.is_absolutely_positioned() ||
+                            !taffy_item_box.style.order_equals(&info.style)
+                        {
+                            return false;
+                        }
+                        independent_formatting_context.rebuild(layout_context, &info);
+                    },
+                    TaffyItemBoxInner::OutOfFlowAbsolutelyPositionedBox(positioned_box) => {
+                        if !info.style.get_box().position.is_absolutely_positioned() {
+                            return false;
+                        }
+                        positioned_box
+                            .borrow_mut()
+                            .context
+                            .rebuild(layout_context, &info);
+                    },
+                }
+                taffy_item_box.style = info.style.clone();
+                true
+            },
             LayoutBox::Text(..) => unreachable!("An element should never be a text node"),
             // Sanderling: a `<foreignObject>`. It is built together with the `<svg>`.
             LayoutBox::Widget(..) => false,

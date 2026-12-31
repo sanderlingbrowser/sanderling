@@ -2,9 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use style::computed_values::position::T as ComputedPosition;
-
-use crate::fragment_tree::BoxFragment;
+use crate::fragment_tree::BoxStyleFlags;
 
 /// A data structure used to track the containing block when recursing
 /// through the Fragment tree. It tracks the three types of containing
@@ -50,13 +48,15 @@ pub(crate) struct ContainingBlockManager<'a, T> {
 }
 
 impl<'a, T> ContainingBlockManager<'a, T> {
-    pub(crate) fn containing_block_for_box(&self, fragment: &BoxFragment) -> &T {
-        match fragment.style().get_box().position {
-            ComputedPosition::Fixed => self.for_absolute_and_fixed_descendants,
-            ComputedPosition::Absolute => self
-                .for_absolute_descendants
-                .unwrap_or(self.for_absolute_and_fixed_descendants),
-            _ => self.for_non_absolute_descendants,
+    #[inline]
+    pub(crate) fn containing_block_for_box(&self, sf: BoxStyleFlags) -> &T {
+        if sf.contains(BoxStyleFlags::IS_FIXED_POS) {
+            self.for_absolute_and_fixed_descendants
+        } else if sf.contains(BoxStyleFlags::IS_ABS_POS) {
+            self.for_absolute_descendants
+                .unwrap_or(self.for_absolute_and_fixed_descendants)
+        } else {
+            self.for_non_absolute_descendants
         }
     }
 

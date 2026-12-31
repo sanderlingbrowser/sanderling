@@ -240,7 +240,9 @@ impl SelectorMap<Rule> {
 
         let quirks_mode = matching_context.quirks_mode();
 
-        if rule_hash_target.is_root() {
+        // Sanderling: Guard each bucket with `!is_empty()` to avoid scanning
+        // element root/ID/classes/attributes/state/namespace when the bucket is empty.
+        if !self.root.is_empty() && rule_hash_target.is_root() {
             SelectorMap::get_matching_rules(
                 element,
                 &self.root,
@@ -252,7 +254,8 @@ impl SelectorMap<Rule> {
             );
         }
 
-        if let Some(id) = rule_hash_target.id()
+        if !self.id_hash.is_empty()
+            && let Some(id) = rule_hash_target.id()
             && let Some(rules) = self.id_hash.get(id, quirks_mode)
         {
             SelectorMap::get_matching_rules(
@@ -266,35 +269,41 @@ impl SelectorMap<Rule> {
             )
         }
 
-        rule_hash_target.each_class(|class| {
-            if let Some(rules) = self.class_hash.get(class, quirks_mode) {
-                SelectorMap::get_matching_rules(
-                    element,
-                    rules,
-                    matching_rules_list,
-                    matching_context,
-                    cascade_level,
-                    cascade_data,
-                    stylist,
-                )
-            }
-        });
+        if !self.class_hash.is_empty() {
+            rule_hash_target.each_class(|class| {
+                if let Some(rules) = self.class_hash.get(class, quirks_mode) {
+                    SelectorMap::get_matching_rules(
+                        element,
+                        rules,
+                        matching_rules_list,
+                        matching_context,
+                        cascade_level,
+                        cascade_data,
+                        stylist,
+                    )
+                }
+            });
+        }
 
-        rule_hash_target.each_attr_name(|name| {
-            if let Some(rules) = self.attribute_hash.get(name) {
-                SelectorMap::get_matching_rules(
-                    element,
-                    rules,
-                    matching_rules_list,
-                    matching_context,
-                    cascade_level,
-                    cascade_data,
-                    stylist,
-                )
-            }
-        });
+        if !self.attribute_hash.is_empty() {
+            rule_hash_target.each_attr_name(|name| {
+                if let Some(rules) = self.attribute_hash.get(name) {
+                    SelectorMap::get_matching_rules(
+                        element,
+                        rules,
+                        matching_rules_list,
+                        matching_context,
+                        cascade_level,
+                        cascade_data,
+                        stylist,
+                    )
+                }
+            });
+        }
 
-        if let Some(rules) = self.local_name_hash.get(rule_hash_target.local_name()) {
+        if !self.local_name_hash.is_empty()
+            && let Some(rules) = self.local_name_hash.get(rule_hash_target.local_name())
+        {
             SelectorMap::get_matching_rules(
                 element,
                 rules,
@@ -306,9 +315,10 @@ impl SelectorMap<Rule> {
             )
         }
 
-        if rule_hash_target
-            .state()
-            .intersects(RARE_PSEUDO_CLASS_STATES)
+        if !self.rare_pseudo_classes.is_empty()
+            && rule_hash_target
+                .state()
+                .intersects(RARE_PSEUDO_CLASS_STATES)
         {
             SelectorMap::get_matching_rules(
                 element,
@@ -321,7 +331,9 @@ impl SelectorMap<Rule> {
             );
         }
 
-        if let Some(rules) = self.namespace_hash.get(rule_hash_target.namespace()) {
+        if !self.namespace_hash.is_empty()
+            && let Some(rules) = self.namespace_hash.get(rule_hash_target.namespace())
+        {
             SelectorMap::get_matching_rules(
                 element,
                 rules,
@@ -333,15 +345,17 @@ impl SelectorMap<Rule> {
             )
         }
 
-        SelectorMap::get_matching_rules(
-            element,
-            &self.other,
-            matching_rules_list,
-            matching_context,
-            cascade_level,
-            cascade_data,
-            stylist,
-        );
+        if !self.other.is_empty() {
+            SelectorMap::get_matching_rules(
+                element,
+                &self.other,
+                matching_rules_list,
+                matching_context,
+                cascade_level,
+                cascade_data,
+                stylist,
+            );
+        }
     }
 
     /// Adds rules in `rules` that match `element` to the `matching_rules` list.
@@ -527,6 +541,9 @@ impl<T: SelectorMapEntry> SelectorMap<T> {
         E: TElement,
         F: FnMut(&'a T) -> bool,
     {
+        if self.is_empty() {
+            return true;
+        }
         self.lookup_with_state(
             element,
             element.state(),
@@ -549,7 +566,13 @@ impl<T: SelectorMapEntry> SelectorMap<T> {
         E: TElement,
         F: FnMut(&'a T) -> bool,
     {
-        if element.is_root() {
+        if self.is_empty() {
+            return true;
+        }
+
+        // Sanderling: Guard each bucket with `!is_empty()` to avoid scanning
+        // element ID/classes/attributes/state/namespace when the bucket is empty.
+        if !self.root.is_empty() && element.is_root() {
             for entry in self.root.iter() {
                 if !f(entry) {
                     return false;
@@ -557,7 +580,8 @@ impl<T: SelectorMapEntry> SelectorMap<T> {
             }
         }
 
-        if let Some(id) = element.id()
+        if !self.id_hash.is_empty()
+            && let Some(id) = element.id()
             && let Some(v) = self.id_hash.get(id, quirks_mode)
         {
             for entry in v.iter() {
@@ -568,46 +592,52 @@ impl<T: SelectorMapEntry> SelectorMap<T> {
         }
 
         let mut done = false;
-        element.each_class(|class| {
-            if done {
-                return;
-            }
-            if let Some(v) = self.class_hash.get(class, quirks_mode) {
-                for entry in v.iter() {
-                    if !f(entry) {
-                        done = true;
-                        return;
+        if !self.class_hash.is_empty() {
+            element.each_class(|class| {
+                if done {
+                    return;
+                }
+                if let Some(v) = self.class_hash.get(class, quirks_mode) {
+                    for entry in v.iter() {
+                        if !f(entry) {
+                            done = true;
+                            return;
+                        }
                     }
                 }
-            }
-        });
+            });
 
-        if done {
-            return false;
+            if done {
+                return false;
+            }
         }
 
-        element.each_attr_name(|name| {
-            if done {
-                return;
-            }
-            if let Some(v) = self.attribute_hash.get(name) {
-                if let Some(ref mut relevant_attributes) = relevant_attributes {
-                    relevant_attributes.push(name.clone());
+        if !self.attribute_hash.is_empty() {
+            element.each_attr_name(|name| {
+                if done {
+                    return;
                 }
-                for entry in v.iter() {
-                    if !f(entry) {
-                        done = true;
-                        return;
+                if let Some(v) = self.attribute_hash.get(name) {
+                    if let Some(ref mut relevant_attributes) = relevant_attributes {
+                        relevant_attributes.push(name.clone());
+                    }
+                    for entry in v.iter() {
+                        if !f(entry) {
+                            done = true;
+                            return;
+                        }
                     }
                 }
-            }
-        });
+            });
 
-        if done {
-            return false;
+            if done {
+                return false;
+            }
         }
 
-        if let Some(v) = self.local_name_hash.get(element.local_name()) {
+        if !self.local_name_hash.is_empty()
+            && let Some(v) = self.local_name_hash.get(element.local_name())
+        {
             for entry in v.iter() {
                 if !f(entry) {
                     return false;
@@ -615,7 +645,9 @@ impl<T: SelectorMapEntry> SelectorMap<T> {
             }
         }
 
-        if let Some(v) = self.namespace_hash.get(element.namespace()) {
+        if !self.namespace_hash.is_empty()
+            && let Some(v) = self.namespace_hash.get(element.namespace())
+        {
             for entry in v.iter() {
                 if !f(entry) {
                     return false;
@@ -623,7 +655,9 @@ impl<T: SelectorMapEntry> SelectorMap<T> {
             }
         }
 
-        if element_state.intersects(RARE_PSEUDO_CLASS_STATES) {
+        if !self.rare_pseudo_classes.is_empty()
+            && element_state.intersects(RARE_PSEUDO_CLASS_STATES)
+        {
             for entry in self.rare_pseudo_classes.iter() {
                 if !f(entry) {
                     return false;

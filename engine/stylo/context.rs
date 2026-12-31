@@ -18,7 +18,7 @@ use crate::parallel::{STACK_SAFETY_MARGIN_KB, STYLE_THREAD_STACK_SIZE_KB};
 use crate::properties::ComputedValues;
 #[cfg(feature = "servo")]
 use crate::properties::PropertyId;
-use crate::rule_cache::RuleCache;
+use crate::rule_cache::{MpcEntry, ParallelMpcSlot, PersistentMpc, RuleCache};
 use crate::rule_tree::{RuleCascadeFlags, StrongRuleNode};
 use crate::selector_parser::{EAGER_PSEUDO_COUNT, SnapshotMap};
 use crate::shared_lock::StylesheetGuards;
@@ -156,6 +156,10 @@ pub struct SharedStyleContext<'a> {
     /// Paint worklets
     #[cfg(feature = "servo")]
     pub registered_speculative_painters: &'a dyn RegisteredSpeculativePainters,
+
+    /// Sanderling: Lock-free read-only slot for probing the document's persistent
+    /// Matched Properties Cache during parallel Rayon traversals.
+    pub parallel_mpc: ParallelMpcSlot,
 }
 
 impl<'a> SharedStyleContext<'a> {
@@ -609,6 +613,17 @@ pub struct TreeCountingCaches {
 }
 
 impl TreeCountingCaches {
+    /// Sanderling: Clears cached sibling indices and counts while retaining backing capacity.
+    #[inline]
+    pub fn clear(&mut self) {
+        if !self.sibling_index.is_empty() {
+            self.sibling_index.clear();
+        }
+        if !self.sibling_count.is_empty() {
+            self.sibling_count.clear();
+        }
+    }
+
     /// Look up the tree-counting function values for the given element. If the element and
     /// its parent node are not cached, the values are computed and stored.
     pub fn get_or_compute(&mut self, element_context: &dyn ElementContext) -> TreeCountingResult {
@@ -632,6 +647,42 @@ impl TreeCountingCaches {
     }
 }
 
+/// Sanderling: Reusable `'static` per-document styling scratch state persisted across
+/// reflows on `LayoutThread` (holding the persistent cross-reflow `RuleCache`, Tier 1
+/// `PersistentMpc`, and reusable `TreeCountingCaches`).
+#[derive(Default)]
+pub struct SequentialStyleScratch {
+    /// Persistent Tier 2 reset-property rule cache across reflows.
+    pub rule_cache: RuleCache,
+    /// Persistent Tier 1 full-style Matched Properties Cache across reflows.
+    pub mpc: PersistentMpc,
+    /// Reusable tree-counting caches (cleared before each traversal while retaining capacity).
+    pub tree_counting_caches: TreeCountingCaches,
+}
+
+impl SequentialStyleScratch {
+    /// Creates an empty `SequentialStyleScratch`.
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Ensures both persistent caches match `epoch`, clearing stale entries if needed.
+    #[inline]
+    pub fn sync_epoch(&mut self, epoch: u64) {
+        self.rule_cache.sync_epoch(epoch);
+        self.mpc.sync_epoch(epoch);
+    }
+
+    /// Clears both persistent style caches (e.g. immediately prior to rule-tree GC so cached
+    /// `StrongRuleNode`s do not pin otherwise-dead rule nodes).
+    #[inline]
+    pub fn clear_caches(&mut self) {
+        self.rule_cache.clear();
+        self.mpc.clear();
+    }
+}
+
 /// A thread-local style context.
 ///
 /// This context contains data that needs to be used during restyling, but is
@@ -642,6 +693,13 @@ pub struct ThreadLocalStyleContext<E: TElement> {
     pub sharing_cache: StyleSharingCache<E>,
     /// A cache from matched properties to elements that match those.
     pub rule_cache: RuleCache,
+    /// Sanderling: Optional Tier 1 persistent cross-reflow Matched Properties Cache owned
+    /// exclusively during sequential traversals for zero-lock reads and writes.
+    pub mpc: Option<PersistentMpc>,
+    /// Sanderling: Zero-contention per-worker buffer of newly cascaded primary styles
+    /// recorded during parallel Rayon traversals and merged into `SequentialStyleScratch::mpc`
+    /// once `with_pool_in_place_scope` joins. Lazily allocated (remains empty sequentially).
+    pub mpc_pending: Vec<MpcEntry>,
     /// The bloom filter used to fast-reject selector-matching.
     pub bloom_filter: StyleBloom<E>,
     /// The DOM depth of the element we're currently styling.
@@ -677,6 +735,8 @@ impl<E: TElement> ThreadLocalStyleContext<E> {
         ThreadLocalStyleContext {
             sharing_cache: StyleSharingCache::new(),
             rule_cache: RuleCache::new(),
+            mpc: None,
+            mpc_pending: Vec::new(),
             bloom_filter: StyleBloom::new(),
             current_dom_depth: 0,
             tasks: SequentialTaskList(Vec::new()),
@@ -687,6 +747,39 @@ impl<E: TElement> ThreadLocalStyleContext<E> {
             selector_caches: SelectorCaches::default(),
             tree_counting_caches: TreeCountingCaches::default(),
         }
+    }
+
+    /// Sanderling: Creates a `ThreadLocalStyleContext` seeded by moving reusable persistent
+    /// caches (`rule_cache`, `mpc`, `tree_counting_caches`) out of `scratch` in O(1).
+    /// Callers must call [`Self::restore_into_scratch`] when finished to persist them.
+    pub fn with_scratch(scratch: &mut SequentialStyleScratch) -> Self {
+        scratch.tree_counting_caches.clear();
+        ThreadLocalStyleContext {
+            sharing_cache: StyleSharingCache::new(),
+            rule_cache: std::mem::take(&mut scratch.rule_cache),
+            mpc: Some(std::mem::take(&mut scratch.mpc)),
+            mpc_pending: Vec::new(),
+            bloom_filter: StyleBloom::new(),
+            current_dom_depth: 0,
+            tasks: SequentialTaskList(Vec::new()),
+            statistics: PerThreadTraversalStatistics::default(),
+            stack_limit_checker: StackLimitChecker::new(
+                (STYLE_THREAD_STACK_SIZE_KB - STACK_SAFETY_MARGIN_KB) * 1024,
+            ),
+            selector_caches: SelectorCaches::default(),
+            tree_counting_caches: std::mem::take(&mut scratch.tree_counting_caches),
+        }
+    }
+
+    /// Sanderling: Moves the persistent caches back into `scratch` in O(1).
+    #[inline]
+    pub fn restore_into_scratch(&mut self, scratch: &mut SequentialStyleScratch) {
+        scratch.rule_cache = std::mem::take(&mut self.rule_cache);
+        if let Some(mpc) = self.mpc.take() {
+            scratch.mpc = mpc;
+        }
+        self.tree_counting_caches.clear();
+        scratch.tree_counting_caches = std::mem::take(&mut self.tree_counting_caches);
     }
 }
 
@@ -713,4 +806,10 @@ pub trait RegisteredSpeculativePainter: SpeculativePainter {
 pub trait RegisteredSpeculativePainters: Sync {
     /// Look up a speculative painter
     fn get(&self, name: &Atom) -> Option<&dyn RegisteredSpeculativePainter>;
+
+    /// Sanderling: Returns whether no paint worklets are currently registered.
+    #[inline]
+    fn is_empty(&self) -> bool {
+        false
+    }
 }

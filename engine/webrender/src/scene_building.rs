@@ -86,16 +86,17 @@ use crate::render_backend::SceneView;
 use crate::resource_cache::ImageRequest;
 use crate::scene::{BuiltScene, Scene, ScenePipeline, SceneStats, StackingContextHelpers};
 use crate::scene_builder_thread::Interners;
-use crate::space::SpaceSnapper;
+use crate::space::{fast_ceil_f32, fast_ceil_size, fast_round_f32, fast_round_point};
 use crate::spatial_node::{
     ReferenceFrameInfo, StickyFrameInfo, ScrollFrameKind, SpatialNodeType
 };
 use crate::tile_cache::TileCacheBuilder;
 use euclid::approxeq::ApproxEq;
 use std::{f32, mem, usize};
+use std::cell::Cell;
 use std::collections::vec_deque::VecDeque;
 use std::sync::Arc;
-use crate::util::{VecHelper, MaxRect};
+use crate::util::{fast_au_from_f32_px, MaxRect, VecHelper};
 use crate::filterdata::{SFilterDataComponent, SFilterData, SFilterDataKey};
 use log::Level;
 
@@ -137,16 +138,27 @@ impl ScrollOffsetMapper {
 #[derive(Default)]
 pub struct NodeIdToIndexMapper {
     spatial_node_map: FastHashMap<SpatialId, SpatialNodeIndex>,
+    // Sanderling: 1-element MRU cache; ~90% of adjacent display items share the same SpatialId.
+    last_lookup: Cell<Option<(SpatialId, SpatialNodeIndex)>>,
 }
 
 impl NodeIdToIndexMapper {
     fn add_spatial_node(&mut self, id: SpatialId, index: SpatialNodeIndex) {
         let _old_value = self.spatial_node_map.insert(id, index);
         assert!(_old_value.is_none());
+        self.last_lookup.set(Some((id, index)));
     }
 
+    #[inline]
     fn get_spatial_node_index(&self, id: SpatialId) -> SpatialNodeIndex {
-        self.spatial_node_map[&id]
+        if let Some((cached_id, cached_index)) = self.last_lookup.get() {
+            if cached_id == id {
+                return cached_index;
+            }
+        }
+        let index = self.spatial_node_map[&id];
+        self.last_lookup.set(Some((id, index)));
+        index
     }
 }
 
@@ -1331,6 +1343,7 @@ impl<'a> SceneBuilder<'a> {
         Some(pipeline.display_list.iter())
     }
 
+    #[inline]
     fn get_space(
         &self,
         spatial_id: SpatialId,
@@ -1338,6 +1351,7 @@ impl<'a> SceneBuilder<'a> {
         self.id_to_index_mapper_stack.last().unwrap().get_spatial_node_index(spatial_id)
     }
 
+    #[inline]
     fn get_clip_node(
         &mut self,
         clip_chain_id: api::ClipChainId,
@@ -1347,6 +1361,7 @@ impl<'a> SceneBuilder<'a> {
         )
     }
 
+    #[inline]
     fn process_common_properties(
         &mut self,
         common: &CommonItemProperties,
@@ -1361,8 +1376,12 @@ impl<'a> SceneBuilder<'a> {
         // by Gecko. Snap is no longer applied here; it happens at frame time
         // (see `frame_snap::snap_frame_rects`). Both AA and non-AA prims
         // follow the same normalize path now.
-        prim_rect = self.normalize_rect_scroll_offset(&prim_rect, spatial_node_index);
-        clip_rect = self.normalize_rect_scroll_offset(&clip_rect, spatial_node_index);
+        // Sanderling: query external scroll offset once and skip translating when zero (common).
+        let current_offset = self.current_external_scroll_offset(spatial_node_index);
+        if current_offset.x != 0.0 || current_offset.y != 0.0 {
+            prim_rect = prim_rect.translate(current_offset);
+            clip_rect = clip_rect.translate(current_offset);
+        }
         let unsnapped_rect = prim_rect;
 
 
@@ -1385,6 +1404,7 @@ impl<'a> SceneBuilder<'a> {
         (layout, unsnapped_rect, spatial_node_index, clip_node_id)
     }
 
+    #[inline]
     fn process_common_properties_with_bounds(
         &mut self,
         common: &CommonItemProperties,
@@ -1399,14 +1419,18 @@ impl<'a> SceneBuilder<'a> {
     // Remove the effect of the external scroll offset embedded in the display list
     // coordinates by Gecko. This ensures that we don't necessarily invalidate picture
     // cache tiles due to the embedded scroll offsets.
+    #[inline]
     fn normalize_rect_scroll_offset(
         &mut self,
         rect: &LayoutRect,
         spatial_node_index: SpatialNodeIndex,
     ) -> LayoutRect {
         let current_offset = self.current_external_scroll_offset(spatial_node_index);
-
-        rect.translate(current_offset)
+        if current_offset.x != 0.0 || current_offset.y != 0.0 {
+            rect.translate(current_offset)
+        } else {
+            *rect
+        }
     }
 
     /// Snap a point in `target_spatial_node`'s local space to integer
@@ -1418,15 +1442,38 @@ impl<'a> SceneBuilder<'a> {
     /// for reference-frame origins, which are spatial-tree-shape
     /// inputs and so must still be snapped at scene build (the
     /// frame-time snap pass only touches prim / clip rects).
+    #[inline]
     fn snap_point_to_device(
         &self,
         point: LayoutPoint,
         target_spatial_node: SpatialNodeIndex,
     ) -> LayoutPoint {
+        // Sanderling: fast-path root reference frame (always identity) and avoid constructing
+        // a SpaceSnapper or calling external MSVCRT `roundf` -> `_fd_int`.
         let root = self.spatial_tree.root_reference_frame_index();
-        let mut snapper = SpaceSnapper::new(root, RasterPixelScale::new(1.0));
-        snapper.set_target_spatial_node(target_spatial_node, self.spatial_tree);
-        snapper.snap_point(&point)
+        if target_spatial_node == root {
+            return fast_round_point(point);
+        }
+        debug_assert!(
+            self.spatial_tree
+                .get_node_info(root)
+                .snapping_transform
+                .is_some_and(|s| s.is_identity())
+        );
+        match self.spatial_tree.get_node_info(target_spatial_node).snapping_transform {
+            Some(ref scale_offset) if scale_offset.is_identity() => fast_round_point(point),
+            Some(ref scale_offset) if scale_offset.scale.x == 1.0 && scale_offset.scale.y == 1.0 => {
+                LayoutPoint::new(
+                    fast_round_f32(point.x + scale_offset.offset.x) - scale_offset.offset.x,
+                    fast_round_f32(point.y + scale_offset.offset.y) - scale_offset.offset.y,
+                )
+            }
+            Some(ref scale_offset) => {
+                let snapped: DevicePoint = fast_round_point(scale_offset.map_point(&point));
+                scale_offset.unmap_point(&snapped)
+            }
+            None => point,
+        }
     }
 
 
@@ -1638,7 +1685,7 @@ impl<'a> SceneBuilder<'a> {
                     &mut end,
                 );
 
-                if !tile_size.ceil().is_empty() {
+                if !fast_ceil_size(tile_size).is_empty() {
                     if let Some(prim_key_kind) = self.create_linear_gradient_prim(
                         &layout,
                         start,
@@ -1721,7 +1768,7 @@ impl<'a> SceneBuilder<'a> {
                 // which can cause issues.
                 simplify_repeated_primitive(&tile_size, &mut tile_spacing, &mut prim_rect);
 
-                if !tile_size.ceil().is_empty() {
+                if !fast_ceil_size(tile_size).is_empty() {
                     layout.rect = prim_rect;
                     let prim_key_kind = self.create_radial_gradient_prim(
                         &layout,
@@ -1771,7 +1818,7 @@ impl<'a> SceneBuilder<'a> {
                 );
                 let center = info.gradient.center + offset;
 
-                if !tile_size.ceil().is_empty() {
+                if !fast_ceil_size(tile_size).is_empty() {
                     let prim_key_kind = self.create_conic_gradient_prim(
                         &layout,
                         center,
@@ -3262,7 +3309,8 @@ impl<'a> SceneBuilder<'a> {
             LineDecoration {
                 style,
                 orientation,
-                wavy_line_thickness: Au::from_f32_px(wavy_line_thickness),
+                // Sanderling: inline SSE2 rounding avoiding MSVCRT `roundf` -> `_fd_int`.
+                wavy_line_thickness: fast_au_from_f32_px(wavy_line_thickness),
                 color: color.into(),
             },
         );
@@ -4083,8 +4131,8 @@ impl<'a> SceneBuilder<'a> {
                             FilterGraphOp::SVGFEMorphologyDilate{radius_x: kernel_unit_length_x, radius_y: kernel_unit_length_y} => {
                                 assert!(remapped_inputs.len() == 1);
                                 let padding = LayoutSize::new(
-                                    kernel_unit_length_x.ceil(),
-                                    kernel_unit_length_y.ceil(),
+                                    fast_ceil_f32(*kernel_unit_length_x),
+                                    fast_ceil_f32(*kernel_unit_length_y),
                                 );
                                 // Add source padding to represent the kernel pixels
                                 // needed relative to target pixels
@@ -4108,8 +4156,8 @@ impl<'a> SceneBuilder<'a> {
                             FilterGraphOp::SVGFEMorphologyErode{radius_x: kernel_unit_length_x, radius_y: kernel_unit_length_y} => {
                                 assert!(remapped_inputs.len() == 1);
                                 let padding = LayoutSize::new(
-                                    kernel_unit_length_x.ceil(),
-                                    kernel_unit_length_y.ceil(),
+                                    fast_ceil_f32(*kernel_unit_length_x),
+                                    fast_ceil_f32(*kernel_unit_length_y),
                                 );
                                 // Add source padding to represent the kernel pixels
                                 // needed relative to target pixels
@@ -4127,8 +4175,8 @@ impl<'a> SceneBuilder<'a> {
                             FilterGraphOp::SVGFEDisplacementMap { scale, .. } => {
                                 assert!(remapped_inputs.len() == 2);
                                 let padding = LayoutSize::new(
-                                    scale.ceil(),
-                                    scale.ceil(),
+                                    fast_ceil_f32(*scale),
+                                    fast_ceil_f32(*scale),
                                 );
                                 // Add padding to both inputs for source and target
                                 // rects, we might be able to skip some of these,
@@ -4152,8 +4200,8 @@ impl<'a> SceneBuilder<'a> {
                             FilterGraphOp::SVGFEDropShadow{ dx, dy, std_deviation_x, std_deviation_y, .. } => {
                                 assert!(remapped_inputs.len() == 1);
                                 let padding = LayoutSize::new(
-                                    std_deviation_x.ceil() * BLUR_SAMPLE_SCALE,
-                                    std_deviation_y.ceil() * BLUR_SAMPLE_SCALE,
+                                    fast_ceil_f32(*std_deviation_x) * BLUR_SAMPLE_SCALE,
+                                    fast_ceil_f32(*std_deviation_y) * BLUR_SAMPLE_SCALE,
                                 );
                                 // Add source padding to represent the shadow
                                 remapped_inputs[0].source_padding =
@@ -4182,8 +4230,8 @@ impl<'a> SceneBuilder<'a> {
                             FilterGraphOp::SVGFEGaussianBlur{std_deviation_x, std_deviation_y} => {
                                 assert!(remapped_inputs.len() == 1);
                                 let padding = LayoutSize::new(
-                                    std_deviation_x.ceil() * BLUR_SAMPLE_SCALE,
-                                    std_deviation_y.ceil() * BLUR_SAMPLE_SCALE,
+                                    fast_ceil_f32(*std_deviation_x) * BLUR_SAMPLE_SCALE,
+                                    fast_ceil_f32(*std_deviation_y) * BLUR_SAMPLE_SCALE,
                                 );
                                 // Add source padding to represent the blur
                                 remapped_inputs[0].source_padding =

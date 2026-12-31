@@ -265,13 +265,35 @@ impl<T: Default> DomRefCell<T> {
 }
 
 unsafe impl<T: CustomTraceable> CustomTraceable for DomRefCell<T> {
+    #[inline]
     unsafe fn trace(&self, trc: *mut JSTracer) {
-        unsafe { (*self).borrow().trace(trc) }
+        assert_in_script();
+        // Sanderling: read-only unguarded borrow avoids incrementing/decrementing the `RefCell`
+        // borrow counter (dirtying cachelines across the DOM heap) on every GC pass.
+        // SAFETY: GC tracing runs stop-the-world on the script thread and only reads traced
+        // fields; it never mutably borrows any `DomRefCell`.
+        unsafe {
+            self.value
+                .try_borrow_unguarded()
+                .expect("cell is mutably borrowed")
+                .trace(trc)
+        }
     }
 }
 
 unsafe impl<T: js::gc::Traceable> js::gc::Traceable for DomRefCell<T> {
+    #[inline]
     unsafe fn trace(&self, trc: *mut JSTracer) {
-        unsafe { (*self).borrow().trace(trc) };
+        assert_in_script();
+        // Sanderling: read-only unguarded borrow avoids incrementing/decrementing the `RefCell`
+        // borrow counter (dirtying cachelines across the DOM heap) on every GC pass.
+        // SAFETY: GC tracing runs stop-the-world on the script thread and only reads traced
+        // fields; it never mutably borrows any `DomRefCell`.
+        unsafe {
+            self.value
+                .try_borrow_unguarded()
+                .expect("cell is mutably borrowed")
+                .trace(trc);
+        }
     }
 }

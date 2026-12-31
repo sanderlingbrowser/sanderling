@@ -575,6 +575,11 @@ pub struct ScriptThread {
 
     /// Whether the network is considered to be online as reported by the embedder.
     online: Cell<bool>,
+
+    /// Sanderling: true while [`Self::perform_a_microtask_checkpoint`] is already draining so
+    /// re-entrant calls from `run_a_script` exit immediately without borrowing `documents`,
+    /// rooting every `GlobalScope`, or allocating `globals`.
+    performing_microtask_checkpoint: Cell<bool>,
 }
 
 struct BHMExitSignal {
@@ -1313,6 +1318,7 @@ impl ScriptThread {
                     #[cfg(feature = "devtools")]
                     devtools_state: Default::default(),
                     online: state.online.into(),
+                    performing_microtask_checkpoint: Cell::new(false),
                 }
             }),
             cx,
@@ -1816,7 +1822,9 @@ impl ScriptThread {
         // steps per doc in docs. Currently `<iframe>` resizing depends on a parent being able to
         // queue resize events on a child and have those run in the same call to this method, so
         // that needs to be sorted out to fix this.
-        let mut webviews_generating_frames = FxHashSet::default();
+        // Sanderling: track frame-generating webviews in a `Vec` directly (usually 0-1 entries)
+        // to avoid an `FxHashSet` allocation and `.into_iter().collect()` copy per frame.
+        let mut webviews_generating_frames = Vec::new();
         for pipeline_id in documents_in_order.iter() {
             let Some(document) = self.documents.borrow().find_document(*pipeline_id) else {
                 continue;
@@ -1952,7 +1960,10 @@ impl ScriptThread {
             // > Step 22: For each doc of docs, update the rendering or user interface of
             // > doc and its node navigable to reflect the current state.
             if document.update_the_rendering(cx).0.needs_frame() {
-                webviews_generating_frames.insert(document.webview_id());
+                let webview_id = document.webview_id();
+                if !webviews_generating_frames.contains(&webview_id) {
+                    webviews_generating_frames.push(webview_id);
+                }
             }
             document.load_lazy_images_in_view(cx);
 
@@ -1962,8 +1973,7 @@ impl ScriptThread {
 
         let should_generate_frame = !webviews_generating_frames.is_empty();
         if should_generate_frame {
-            self.paint_api
-                .generate_frame(webviews_generating_frames.into_iter().collect());
+            self.paint_api.generate_frame(webviews_generating_frames);
         }
 
         // Perform a microtask checkpoint as the specifications says that *update the rendering*
@@ -1983,26 +1993,31 @@ impl ScriptThread {
         no_gc: &NoGC,
         built_any_display_lists: bool,
     ) {
-        let needs_rendering_update = self
-            .documents
-            .borrow()
-            .iter()
-            .any(|(_, document)| document.needs_rendering_update(no_gc));
-        let running_animations = self.documents.borrow().iter().any(|(_, document)| {
-            document.is_fully_active() &&
+        // Sanderling: fuse all three document scans into a single `self.documents` borrow/pass.
+        let mut needs_rendering_update = false;
+        let mut running_animations = false;
+        // Changed for Sanderling: the first layout is due a moment after the parser reaches the
+        // `<body>`, also if nothing else happens until then.
+        let mut first_layout_delay: Option<Duration> = None;
+        for (_, document) in self.documents.borrow().iter() {
+            if !needs_rendering_update && document.needs_rendering_update(no_gc) {
+                needs_rendering_update = true;
+            }
+            if !running_animations &&
+                document.is_fully_active() &&
                 !document.window().throttled() &&
                 (document.animation_manager().running_animation_count() != 0 ||
                     document.has_active_request_animation_frame_callbacks())
-        });
-
-        // Changed for Sanderling: the first layout is due a moment after the parser reaches the
-        // `<body>`, also if nothing else happens until then.
-        let first_layout_delay = self
-            .documents
-            .borrow()
-            .iter()
-            .filter_map(|(_, document)| document.window().time_until_first_layout())
-            .min();
+            {
+                running_animations = true;
+            }
+            if let Some(delay) = document.window().time_until_first_layout() {
+                first_layout_delay = Some(match first_layout_delay {
+                    Some(current) => current.min(delay),
+                    None => delay,
+                });
+            }
+        }
         if let Some(delay) = first_layout_delay {
             self.schedule_update_the_rendering_timer_if_necessary(delay);
         }
@@ -5870,8 +5885,22 @@ impl ScriptThread {
     }
 
     pub(crate) fn perform_a_microtask_checkpoint(&self, cx: &mut JSContext) {
+        // Sanderling: every microtask run inside `job_queue_microtask_checkpoint` exits via
+        // `run_a_script`, which re-enters here while draining is already true. Return early
+        // before borrowing `documents`, rooting every `GlobalScope`, and allocating `globals`.
+        if self.performing_microtask_checkpoint.get() {
+            return;
+        }
         // Only perform the checkpoint if we're not shutting down.
         if self.can_continue_running_inner() {
+            struct Guard<'a>(&'a Cell<bool>);
+            impl Drop for Guard<'_> {
+                fn drop(&mut self) {
+                    self.0.set(false);
+                }
+            }
+            self.performing_microtask_checkpoint.set(true);
+            let _guard = Guard(&self.performing_microtask_checkpoint);
             let globals = self
                 .documents
                 .borrow()

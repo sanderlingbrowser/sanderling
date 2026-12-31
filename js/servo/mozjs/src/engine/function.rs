@@ -25,6 +25,196 @@ fn constructing() -> JSVal {
     MagicValue(root::JSWhyMagic::JS_IS_CONSTRUCTING as u32)
 }
 
+type NativeFn = unsafe extern "C" fn(*mut root::JSContext, c_uint, *mut JSVal) -> bool;
+
+/// Sanderling: whether cross-compartment wrap callbacks (isolated worlds) are installed on `cx`.
+#[inline]
+pub(crate) unsafe fn has_wrap_callbacks(cx: *mut root::JSContext) -> bool {
+    !Cx::from_raw(cx).options.wrap.get().is_null()
+}
+
+#[inline]
+fn is_mozjs_native_fn(f: f::ClosureFn) -> bool {
+    let addr = f as usize;
+    addr == call_native as f::ClosureFn as usize
+        || addr == call_native_getter as f::ClosureFn as usize
+        || addr == call_native_setter as f::ClosureFn as usize
+        || addr == call_native_method as f::ClosureFn as usize
+}
+
+#[inline(always)]
+fn native_fn_of(callee: Object) -> NativeFn {
+    let native = if let Some((_, [native, _])) = callee.get().host_closure() {
+        from_value(native)
+    } else {
+        native_fn_slow(callee)
+    };
+    unsafe { std::mem::transmute(native.to_private()) }
+}
+
+/// Sanderling: normalizes `document.all` before exposing `this` to a native callback.
+#[inline(always)]
+fn native_this(a: &Scope, this: Value) -> JSVal {
+    // Natives know nothing of `document.all`, only of the object behind it.
+    a.document_all(this).map_or_else(|| from_value(this), |all| from_value(all.into()))
+}
+
+#[cold]
+#[inline(never)]
+fn native_fn_slow(callee: Object) -> JSVal {
+    let state = callee.get().borrow();
+    let f::ObjectKind::NativeClosure(c) = &state.kind else { unreachable!("a native function") };
+    from_value(c.slots[NATIVE])
+}
+
+#[cold]
+#[inline(never)]
+fn enter_callee_realm(cx: &Cx, callee: Object) {
+    cx.enter(unsafe { object_realm(from_object(callee)) });
+}
+
+#[cold]
+#[inline(never)]
+fn leave_callee_realm(cx: &Cx) {
+    cx.leave();
+}
+
+/// Sanderling: shared fast invocation core for native calls with stack-framed `vp`.
+#[inline(always)]
+fn invoke_native<'scope>(
+    a: &Scope,
+    callee: Object,
+    native: NativeFn,
+    argc: c_uint,
+    vp: &mut [JSVal],
+) -> Result<f::Value<'scope>, f::Error> {
+    let cx = current();
+    let frame = Frame { vp: vp.as_mut_ptr(), len: vp.len() };
+    // A function runs in its own realm, which most often is the one it is called from.
+    let elsewhere = callee.get().owner() != a.mc.owner() || !cx.is_entered();
+    #[cfg(debug_assertions)]
+    let depth = cx.realms.borrow().len();
+    #[cfg(debug_assertions)]
+    debug_assert_eq!(cx.realms.entered_depth.get() as usize + 1, depth);
+    if elsewhere {
+        enter_callee_realm(cx, callee);
+    }
+    // Sanderling: push/pop directly on `UnsafeCell<Vec<Frame>>` to avoid two `RefCell`
+    // borrow-flag writes on every WebIDL/native call.
+    unsafe { cx.push_frame(frame) };
+    let ok = unsafe { native(cx.as_raw(), argc, frame.vp) };
+    unsafe { cx.pop_frame() };
+    if elsewhere {
+        leave_callee_realm(cx);
+    }
+    #[cfg(debug_assertions)]
+    debug_assert_eq!(cx.realms.borrow().len(), depth, "a native left a realm entered");
+    if ok {
+        // Read through the pointer the native and the collector wrote to.
+        Ok(unsafe { std::mem::transmute::<Value, f::Value<'scope>>(to_value(*frame.vp)) })
+    } else {
+        Err(cx.failure())
+    }
+}
+
+/// Sanderling: specialized fast dispatch for non-constructor DOM `JSJitInfo_OpType::Getter`
+/// functions (skips `construct`/`new_target`, `Vec` fallback, and 8-slot `vp` initialization).
+fn call_native_getter<'scope>(
+    a: &mut f::Scope<'scope, '_>,
+    callee: f::JsObject<'scope>,
+    this: f::Value<'scope>,
+    _args: &[f::Value<'scope>],
+) -> Result<f::Value<'scope>, f::Error> {
+    let (a, callee, this) = unsafe {
+        (
+            &mut *ptr::from_mut(a).cast::<Scope>(),
+            f::gc_from_raw::<f::Object<'static>>(callee.as_ptr().cast()),
+            std::mem::transmute::<f::Value<'scope>, Value>(this),
+        )
+    };
+    let native = native_fn_of(callee);
+    let this = native_this(a, this);
+    let mut vp = [from_value(callee.into()), this];
+    invoke_native(a, callee, native, 0, &mut vp)
+}
+
+/// Sanderling: specialized fast dispatch for non-constructor DOM `JSJitInfo_OpType::Setter`
+/// functions (skips `construct`/`new_target`, `Vec` fallback, and uses a fixed 3-slot `vp`).
+fn call_native_setter<'scope>(
+    a: &mut f::Scope<'scope, '_>,
+    callee: f::JsObject<'scope>,
+    this: f::Value<'scope>,
+    args: &[f::Value<'scope>],
+) -> Result<f::Value<'scope>, f::Error> {
+    let (a, callee, this, args) = unsafe {
+        (
+            &mut *ptr::from_mut(a).cast::<Scope>(),
+            f::gc_from_raw::<f::Object<'static>>(callee.as_ptr().cast()),
+            std::mem::transmute::<f::Value<'scope>, Value>(this),
+            std::slice::from_raw_parts(args.as_ptr().cast::<Value>(), args.len()),
+        )
+    };
+    let native = native_fn_of(callee);
+    let this = native_this(a, this);
+    let (arg0, argc) = match args.first() {
+        Some(&v) => (from_value(v), 1),
+        None => (UNDEFINED_VALUE, 0),
+    };
+    let mut vp = [from_value(callee.into()), this, arg0];
+    invoke_native(a, callee, native, argc, &mut vp)
+}
+
+/// Sanderling: specialized fast dispatch for non-constructor native functions/methods
+/// (skips `construct`/`new_target` and keeps the `> 6` arguments `Vec` allocation cold).
+fn call_native_method<'scope>(
+    a: &mut f::Scope<'scope, '_>,
+    callee: f::JsObject<'scope>,
+    this: f::Value<'scope>,
+    args: &[f::Value<'scope>],
+) -> Result<f::Value<'scope>, f::Error> {
+    let (a, callee, this, args) = unsafe {
+        (
+            &mut *ptr::from_mut(a).cast::<Scope>(),
+            f::gc_from_raw::<f::Object<'static>>(callee.as_ptr().cast()),
+            std::mem::transmute::<f::Value<'scope>, Value>(this),
+            std::slice::from_raw_parts(args.as_ptr().cast::<Value>(), args.len()),
+        )
+    };
+    let native = native_fn_of(callee);
+    let this = native_this(a, this);
+    if args.len() <= 6 {
+        // Sanderling: avoid zero/undefined-filling unused stack slots past `2 + args.len()`.
+        let mut few = [std::mem::MaybeUninit::<JSVal>::uninit(); 8];
+        few[0].write(from_value(callee.into()));
+        few[1].write(this);
+        for (to, &from) in few[2..2 + args.len()].iter_mut().zip(args) {
+            to.write(from_value(from));
+        }
+        let vp = unsafe {
+            std::slice::from_raw_parts_mut(few.as_mut_ptr().cast::<JSVal>(), 2 + args.len())
+        };
+        invoke_native(a, callee, native, args.len() as c_uint, vp)
+    } else {
+        call_native_method_many(a, callee, native, this, args)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn call_native_method_many<'scope>(
+    a: &Scope,
+    callee: Object,
+    native: NativeFn,
+    this: JSVal,
+    args: &[Value],
+) -> Result<f::Value<'scope>, f::Error> {
+    let mut many = Vec::with_capacity(2 + args.len());
+    many.push(from_value(callee.into()));
+    many.push(this);
+    many.extend(args.iter().map(|&v| from_value(v)));
+    invoke_native(a, callee, native, args.len() as c_uint, &mut many)
+}
+
 fn call_native<'scope>(
     a: &mut f::Scope<'scope, '_>,
     callee: f::JsObject<'scope>,
@@ -41,7 +231,6 @@ fn call_native<'scope>(
             std::slice::from_raw_parts(args.as_ptr().cast::<Value>(), args.len()),
         )
     };
-    let cx = current();
     let new_target = a.new_target;
     let construct = !matches!(new_target.kind(), f::ValueKind::Undefined);
     let native = if let (false, Some((_, [native, _]))) = (construct, callee.get().host_closure()) {
@@ -51,14 +240,8 @@ fn call_native<'scope>(
         let f::ObjectKind::NativeClosure(c) = &state.kind else { unreachable!("a native function") };
         from_value(c.slots[if construct && c.slots.len() > CONSTRUCT { CONSTRUCT } else { NATIVE }])
     };
-    let native: unsafe extern "C" fn(*mut root::JSContext, c_uint, *mut JSVal) -> bool =
-        unsafe { std::mem::transmute(native.to_private()) };
-    let this = if construct {
-        constructing()
-    } else {
-        // Natives know nothing of `document.all`, only of the object behind it.
-        a.document_all(this).map_or_else(|| from_value(this), |all| from_value(all.into()))
-    };
+    let native: NativeFn = unsafe { std::mem::transmute(native.to_private()) };
+    let this = if construct { constructing() } else { native_this(a, this) };
     // Most calls have few arguments, for which it is not worth to ask for memory.
     let count = 2 + args.len() + usize::from(construct);
     let (mut few, mut many) = ([UNDEFINED_VALUE; 8], Vec::new());
@@ -76,26 +259,7 @@ fn call_native<'scope>(
     if construct {
         vp[count - 1] = from_value(new_target);
     }
-    let frame = Frame { vp: vp.as_mut_ptr(), len: count };
-    // A function runs in its own realm, which most often is the one it is called from.
-    let elsewhere = callee.get().owner() != a.mc.owner() || !cx.is_entered();
-    let depth = cx.realms.borrow().len();
-    if elsewhere {
-        cx.enter(unsafe { object_realm(from_object(callee)) });
-    }
-    cx.frames.borrow_mut().push(frame);
-    let ok = unsafe { native(cx.as_raw(), args.len() as c_uint, frame.vp) };
-    cx.frames.borrow_mut().pop();
-    if elsewhere {
-        cx.leave();
-    }
-    debug_assert_eq!(cx.realms.borrow().len(), depth, "a native left a realm entered");
-    if ok {
-        // Read through the pointer the native and the collector wrote to.
-        Ok(unsafe { std::mem::transmute::<Value, f::Value<'scope>>(to_value(*frame.vp)) })
-    } else {
-        Err(cx.failure())
-    }
+    invoke_native(a, callee, native, args.len() as c_uint, vp)
 }
 
 /// The parts of a native function that is made.
@@ -116,12 +280,23 @@ impl NewNative<'_> {
         slots[JITINFO] = to_value(PrivateValue(self.info.cast()));
         slots[GLOBAL] = a.context.global.into();
         // What depends on nothing is a getter that is marked as constant in the interface.
-        let constant = unsafe { self.info.as_ref() }.is_some_and(|info| {
+        let info_ref = unsafe { self.info.as_ref() };
+        let constant = info_ref.is_some_and(|info| {
             info.type_() == root::JSJitInfo_OpType::Getter as u32
                 && info.aliasSet_() == root::JSJitInfo_AliasSet::AliasNone as u32
         });
+        // Sanderling: choose a specialized ClosureFn for non-constructor getters/setters/methods.
+        let f: f::ClosureFn = if self.constructor {
+            call_native
+        } else {
+            match info_ref.map(|info| info.type_()) {
+                Some(t) if t == root::JSJitInfo_OpType::Getter as u32 => call_native_getter,
+                Some(t) if t == root::JSJitInfo_OpType::Setter as u32 => call_native_setter,
+                _ => call_native_method,
+            }
+        };
         let kind = f::ObjectKind::NativeClosure(f::NativeClosure {
-            f: call_native,
+            f,
             slots,
             constructor: self.constructor,
             constant,
@@ -160,7 +335,7 @@ fn with_native<R>(obj: *mut root::JSObject, f: impl FnOnce(&f::NativeClosure<'st
     let object = to_object(obj).get();
     let state = object.borrow();
     match &state.kind {
-        f::ObjectKind::NativeClosure(c) if c.f as usize == call_native as f::ClosureFn as usize => Some(f(c)),
+        f::ObjectKind::NativeClosure(c) if is_mozjs_native_fn(c.f) => Some(f(c)),
         _ => None,
     }
 }
@@ -172,11 +347,16 @@ pub(crate) fn native_global(obj: *mut root::JSObject) -> Option<*mut root::JSObj
 
 pub(crate) unsafe fn RUST_FUNCTION_VALUE_TO_JITINFO(v: JSVal) -> *const root::JSJitInfo {
     // This is asked at each call.
-    let kept = to_object(v.to_object()).get().host_closure();
-    if let Some((_, [_, info])) = kept.filter(|(f, _)| *f as usize == call_native as f::ClosureFn as usize) {
+    let obj = v.to_object();
+    let kept = if !is_shell(obj) {
+        f::gc_from_raw::<f::Object<'static>>(obj.cast()).get().host_closure()
+    } else {
+        None
+    };
+    if let Some((_, [_, info])) = kept.filter(|(f, _)| is_mozjs_native_fn(*f)) {
         return from_value(info).to_private().cast();
     }
-    with_native(v.to_object(), |c| from_value(c.slots[JITINFO]).to_private().cast()).unwrap_or(ptr::null())
+    with_native(obj, |c| from_value(c.slots[JITINFO]).to_private().cast()).unwrap_or(ptr::null())
 }
 
 /// The reserved slots are handed out by address, so they are read into a place of their own.
@@ -291,6 +471,31 @@ pub(crate) unsafe fn arguments<'a>(args: *const root::JS::HandleValueArray) -> s
     to_values(std::slice::from_raw_parts((*args).elements_, (*args).length_))
 }
 
+/// Sanderling: converts `HandleValueArray` into a `&[Value]` using an inline `[Value; 4]` stack
+/// buffer for `argc <= 4` (avoiding heap `Vec` allocation for `EventListener::HandleEvent`,
+/// `requestAnimationFrame`, and Promise reactions even when an argument is an unexposed shell),
+/// falling back to `to_values` only for `argc > 4`.
+#[inline]
+unsafe fn with_arguments<R>(
+    args: *const root::JS::HandleValueArray,
+    f: impl FnOnce(&[Value]) -> R,
+) -> R {
+    let len = (*args).length_;
+    if len == 0 {
+        return f(&[]);
+    }
+    let elements = (*args).elements_;
+    if len <= 4 {
+        let mut stack = [Value::Undefined; 4];
+        for (dst, &src) in stack[..len].iter_mut().zip(std::slice::from_raw_parts(elements, len)) {
+            *dst = to_value(src);
+        }
+        return f(&stack[..len]);
+    }
+    let many = to_values(std::slice::from_raw_parts(elements, len));
+    f(&many)
+}
+
 pub(crate) unsafe fn Call(
     cx: *mut root::JSContext,
     thisv: root::JS::Handle<JSVal>,
@@ -299,7 +504,9 @@ pub(crate) unsafe fn Call(
     rval: root::JS::MutableHandle<JSVal>,
 ) -> bool {
     let cx = Cx::from_raw(cx);
-    let r = cx.scope().call_safe(to_value(*fun.ptr), to_value(*thisv.ptr), &arguments(args));
+    let fun = to_value(*fun.ptr);
+    let this = to_value(*thisv.ptr);
+    let r = with_arguments(args, |argv| cx.scope().call_safe(fun, this, argv));
     let done = cx.checked(r);
     if let Some(v) = done {
         *rval.ptr = from_value(v);
@@ -343,7 +550,8 @@ pub(crate) unsafe fn Construct(
 ) -> bool {
     let cx = Cx::from_raw(cx);
     let target = to_object(*newTarget.ptr).into();
-    let r = cx.scope().construct(to_value(*fun.ptr), &arguments(args), target);
+    let fun = to_value(*fun.ptr);
+    let r = with_arguments(args, |argv| cx.scope().construct(fun, argv, target));
     match cx.checked(r) {
         Some(v) => {
             *objp.ptr = from_value(v).to_object();

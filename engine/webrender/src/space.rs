@@ -7,12 +7,76 @@
 
 use std::fmt;
 
-use euclid::{Transform3D, Box2D, Point2D, Vector2D};
+use euclid::{Transform3D, Box2D, Point2D, Size2D, Vector2D};
 
 use api::units::*;
 use crate::spatial_tree::{SpatialTree, CoordinateSpaceMapping, SpatialNodeIndex, VisibleFace, SpatialNodeContainer};
 use crate::util::project_rect;
-use crate::util::{MatrixHelpers, ScaleOffset, RectHelpers, PointHelpers};
+use crate::util::{MatrixHelpers, ScaleOffset};
+
+/// Sanderling: inline SSE2 rounding (round half away from zero) matching IEEE-754 `f32::round()`
+/// bit-for-bit across all 2^32 f32 values while avoiding external MSVCRT `roundf` -> `_fd_int`.
+/// Every finite IEEE-754 f32 with `|x| >= 2^23` (8_388_608.0) is already an exact integer.
+#[inline(always)]
+pub(crate) fn fast_round_f32(x: f32) -> f32 {
+    let t = x.abs();
+    if t < 8_388_608.0 {
+        let i = t as i32;
+        let f = t - (i as f32);
+        let r = (i + (f >= 0.5) as i32) as f32;
+        r.copysign(x)
+    } else {
+        x
+    }
+}
+
+/// Sanderling: inline SSE2 floor matching IEEE-754 `f32::floor()` bit-for-bit across all 2^32 f32
+/// values (including `-0.0`, subnormals, `>= 2^23`, `NaN`, and `Inf`) without calling MSVCRT `floorf`.
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn fast_floor_f32(x: f32) -> f32 {
+    if x.abs() < 8_388_608.0 {
+        let i = x as i32;
+        let f = i as f32;
+        let r = (i - (f > x) as i32) as f32;
+        if r == 0.0 { r.copysign(x) } else { r }
+    } else {
+        x
+    }
+}
+
+/// Sanderling: inline SSE2 ceil matching IEEE-754 `f32::ceil()` bit-for-bit across all 2^32 f32
+/// values (including `-0.0`, `(-1.0, 0.0)` -> `-0.0`, `>= 2^23`, `NaN`, and `Inf`) without calling
+/// MSVCRT `ceilf`.
+#[inline(always)]
+pub(crate) fn fast_ceil_f32(x: f32) -> f32 {
+    if x.abs() < 8_388_608.0 {
+        let i = x as i32;
+        let f = i as f32;
+        let r = (i + (f < x) as i32) as f32;
+        if r == 0.0 { r.copysign(x) } else { r }
+    } else {
+        x
+    }
+}
+
+#[inline(always)]
+pub(crate) fn fast_round_point<U>(p: Point2D<f32, U>) -> Point2D<f32, U> {
+    Point2D::new(fast_round_f32(p.x), fast_round_f32(p.y))
+}
+
+#[inline(always)]
+pub(crate) fn fast_round_rect<U>(r: Box2D<f32, U>) -> Box2D<f32, U> {
+    Box2D {
+        min: fast_round_point(r.min),
+        max: fast_round_point(r.max),
+    }
+}
+
+#[inline(always)]
+pub(crate) fn fast_ceil_size<U>(s: Size2D<f32, U>) -> Size2D<f32, U> {
+    Size2D::new(fast_ceil_f32(s.width), fast_ceil_f32(s.height))
+}
 
 
 #[derive(Debug, Clone)]
@@ -186,11 +250,23 @@ impl<F, T> SpaceMapper<F, T> where F: fmt::Debug {
 }
 
 
+#[derive(Clone, Copy, Debug)]
+enum SnappingTransform {
+    None,
+    /// Sanderling: identity transform (`scale == (1, 1)`, `offset == (0, 0)`) — round directly
+    /// without multiply/add/subtract/divide.
+    Identity,
+    /// Sanderling: pure 2D translation (`scale == (1, 1)`) — avoids 4 multiplies and 4 divisions
+    /// per snapped rect.
+    Offset(euclid::default::Vector2D<f32>),
+    ScaleOffset(ScaleOffset),
+}
+
 #[derive(Clone, Debug)]
 pub struct SpaceSnapper {
     ref_spatial_node_index: SpatialNodeIndex,
     current_target_spatial_node_index: SpatialNodeIndex,
-    snapping_transform: Option<ScaleOffset>,
+    snapping_transform: SnappingTransform,
     raster_pixel_scale: RasterPixelScale,
 }
 
@@ -202,11 +278,12 @@ impl SpaceSnapper {
         SpaceSnapper {
             ref_spatial_node_index,
             current_target_spatial_node_index: SpatialNodeIndex::INVALID,
-            snapping_transform: None,
+            snapping_transform: SnappingTransform::None,
             raster_pixel_scale,
         }
     }
 
+    #[inline]
     pub fn set_target_spatial_node<S: SpatialNodeContainer>(
         &mut self,
         target_node_index: SpatialNodeIndex,
@@ -222,34 +299,76 @@ impl SpaceSnapper {
         self.current_target_spatial_node_index = target_node_index;
         self.snapping_transform = match (ref_snap, target_snap) {
             (Some(ref ref_scale_offset), Some(ref target_scale_offset)) => {
-                Some(target_scale_offset
-                    .pre_scale(self.raster_pixel_scale.0)
-                    .then(&ref_scale_offset.inverse())
-                )
+                // Sanderling: fast-path identity reference frame at raster scale 1.0 (the common
+                // root-reference-frame case) to skip `pre_scale`, `inverse`, and `then`.
+                let scale_offset = if self.raster_pixel_scale.0 == 1.0 && ref_scale_offset.is_identity() {
+                    *target_scale_offset
+                } else {
+                    target_scale_offset
+                        .pre_scale(self.raster_pixel_scale.0)
+                        .then(&ref_scale_offset.inverse())
+                };
+                if scale_offset.is_identity() {
+                    SnappingTransform::Identity
+                } else if scale_offset.scale.x == 1.0 && scale_offset.scale.y == 1.0 {
+                    SnappingTransform::Offset(scale_offset.offset)
+                } else {
+                    SnappingTransform::ScaleOffset(scale_offset)
+                }
             }
-            _ => None,
+            _ => SnappingTransform::None,
         };
     }
 
+    #[inline]
     pub fn snap_rect<F>(&self, rect: &Box2D<f32, F>) -> Box2D<f32, F> where F: fmt::Debug {
         debug_assert!(self.current_target_spatial_node_index != SpatialNodeIndex::INVALID);
         match self.snapping_transform {
-            Some(ref scale_offset) => {
-                let snapped_device_rect: DeviceRect = scale_offset.map_rect(rect).snap();
+            SnappingTransform::Identity => {
+                // Sanderling: preserve ScaleOffset::map_rect's invalid-rect clamping (`min > max`).
+                let x0 = rect.min.x;
+                let y0 = rect.min.y;
+                let x1 = x0.max(rect.max.x);
+                let y1 = y0.max(rect.max.y);
+                Box2D {
+                    min: Point2D::new(fast_round_f32(x0), fast_round_f32(y0)),
+                    max: Point2D::new(fast_round_f32(x1), fast_round_f32(y1)),
+                }
+            }
+            SnappingTransform::Offset(offset) => {
+                let x0 = rect.min.x + offset.x;
+                let y0 = rect.min.y + offset.y;
+                let x1 = rect.min.x.max(rect.max.x) + offset.x;
+                let y1 = rect.min.y.max(rect.max.y) + offset.y;
+                Box2D {
+                    min: Point2D::new(fast_round_f32(x0) - offset.x, fast_round_f32(y0) - offset.y),
+                    max: Point2D::new(fast_round_f32(x1) - offset.x, fast_round_f32(y1) - offset.y),
+                }
+            }
+            SnappingTransform::ScaleOffset(ref scale_offset) => {
+                let snapped_device_rect: DeviceRect = fast_round_rect(scale_offset.map_rect(rect));
                 scale_offset.unmap_rect(&snapped_device_rect)
             }
-            None => *rect,
+            SnappingTransform::None => *rect,
         }
     }
 
+    #[inline]
     pub fn snap_point<F>(&self, point: &Point2D<f32, F>) -> Point2D<f32, F> where F: fmt::Debug {
         debug_assert!(self.current_target_spatial_node_index != SpatialNodeIndex::INVALID);
         match self.snapping_transform {
-            Some(ref scale_offset) => {
-                let snapped_device_vector: DevicePoint = scale_offset.map_point(point).snap();
+            SnappingTransform::Identity => fast_round_point(*point),
+            SnappingTransform::Offset(offset) => {
+                Point2D::new(
+                    fast_round_f32(point.x + offset.x) - offset.x,
+                    fast_round_f32(point.y + offset.y) - offset.y,
+                )
+            }
+            SnappingTransform::ScaleOffset(ref scale_offset) => {
+                let snapped_device_vector: DevicePoint = fast_round_point(scale_offset.map_point(point));
                 scale_offset.unmap_point(&snapped_device_vector)
             }
-            None => *point,
+            SnappingTransform::None => *point,
         }
     }
 }

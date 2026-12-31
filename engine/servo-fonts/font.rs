@@ -2,10 +2,9 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::collections::HashMap;
-use std::hash::Hash;
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::ops::Deref;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::{iter, str};
 
@@ -15,8 +14,8 @@ use bitflags::bitflags;
 use euclid::default::Rect;
 use euclid::num::Zero;
 use font_types::{BigEndian, NameId};
-use fonts_traits::tag::{CBDT, COLR, ITAL, SBIX, SLNT, WDTH, WGHT};
-use fonts_traits::{FontDescriptor, SkrifaFont};
+use fonts_traits::tag::{CBDT, CLIG, COLR, ITAL, LIGA, SBIX, SLNT, WDTH, WGHT};
+use fonts_traits::{FontDescriptor, FontFaceRuleInfo, SkrifaFont};
 use hashlink::LruCache;
 use icu_locale_core::subtags::Language;
 use icu_properties::props::{EnumeratedProperty, GeneralCategory};
@@ -26,8 +25,16 @@ use parking_lot::RwLock;
 use read_fonts::TableProvider;
 use read_fonts::collections::int_set::Domain;
 use read_fonts::model::glyph::outline::{DrawMemory, DrawOptions, PathSink};
-use read_fonts::types::Tag;
-use rustc_hash::FxHashMap;
+use read_fonts::tables::gpos::{
+    CursivePos, PairPos, PositionSubtables, ValueFormat, ValueRecord,
+};
+use read_fonts::tables::gsub::{LigatureSubst, ReverseChainSingleSubst, SubstitutionSubtables};
+use read_fonts::tables::kern::SubtableKind as KernSubtableKind;
+use read_fonts::tables::layout::{
+    ChainedSequenceContext, FeatureList, LookupFlag, ScriptList, SequenceContext,
+};
+use read_fonts::types::{GlyphId as RfGlyphId, GlyphId16, Tag};
+use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::{Deserialize, Serialize};
 use servo_base::id::PainterId;
 use servo_base::text::{UnicodeBlock, UnicodeBlockMethod};
@@ -59,7 +66,8 @@ use crate::platform::font_list::fallback_font_families;
 use crate::{
     EmojiPresentationPreference, FallbackFontSelectionOptions, FontContext, FontData,
     FontDataAndIndex, FontDataError, FontIdentifier, FontTemplateRef, FontTemplateRefMethods,
-    GlyphId, LocalFontIdentifier, ShapedText, Shaper, compute_used_font_features,
+    GlyphId, GlyphShapingResult, LocalFontIdentifier, ShapedGlyph, ShapedText, Shaper,
+    compute_used_font_features,
 };
 
 pub const LAST_RESORT_GLYPH_ADVANCE: FractionalPixel = 10.0;
@@ -72,7 +80,23 @@ const MAXIMUM_SHAPE_CACHE_STRING_BYTE_LENGTH: usize = 4096;
 
 /// The maximum number of entries to keep in the shape cache. Before changing this
 /// value you should ensure that the change does not regress Speedometer.
-const MAXIMUM_SHAPE_CACHE_ENTRIES: usize = 4096;
+/// Sanderling: increased to 8192 to hold both whole-run and word-level shaping entries
+/// on long documents (e.g. Editor-TipTap) without thrashing common words.
+const MAXIMUM_SHAPE_CACHE_ENTRIES: usize = 8192;
+
+/// Sanderling: Minimum run length (in bytes) to attempt word-level shaping cache splitting.
+const MIN_WORD_SPLIT_BYTE_LENGTH: usize = 48;
+
+/// Sanderling: Maximum byte length of an individual word chunk stored in the shaping cache.
+const MAX_WORD_CACHE_BYTE_LENGTH: usize = 128;
+
+/// Sanderling: Sentinel values for the lock-free Latin-1 `glyph_index` cache on [`Font`].
+const LATIN1_GLYPH_UNCACHED: u32 = u32::MAX;
+const LATIN1_GLYPH_MISSING: u32 = u32::MAX - 1;
+
+/// Sanderling: Sentinel value for the lock-free low-glyph `glyph_h_advance` cache on [`Font`].
+/// Uses the all-ones NaN bit pattern (`u64::MAX`), which no valid finite advance produces.
+const LOW_GLYPH_ADVANCE_UNCACHED: u64 = u64::MAX;
 
 // PlatformFont encapsulates access to the platform's font API,
 // e.g. quartz, FreeType. It provides access to metrics and tables
@@ -263,38 +287,18 @@ impl FontMetrics {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct CachedShapeData {
     glyph_advances: FxHashMap<GlyphId, FractionalPixel>,
     glyph_bounds: FxHashMap<GlyphId, Rect<f32>>,
     glyph_indices: FxHashMap<char, Option<GlyphId>>,
-    shaped_text: LruCache<ShapeCacheEntry, Arc<ShapedText>>,
-}
-
-impl Default for CachedShapeData {
-    fn default() -> Self {
-        Self {
-            glyph_advances: Default::default(),
-            glyph_bounds: Default::default(),
-            glyph_indices: Default::default(),
-            shaped_text: LruCache::new(MAXIMUM_SHAPE_CACHE_ENTRIES),
-        }
-    }
 }
 
 impl malloc_size_of::MallocSizeOf for CachedShapeData {
     fn size_of(&self, ops: &mut malloc_size_of::MallocSizeOfOps) -> usize {
-        // Estimate the size of the shaped text cache. This will be smaller, because
-        // LruCache has some overhead, but we are mainly interested in the actual data.
-        let shaped_text_size = self
-            .shaped_text
-            .iter()
-            .map(|(key, value)| key.size_of(ops) + (*value).size_of(ops))
-            .sum::<usize>();
         self.glyph_advances.size_of(ops) +
             self.glyph_bounds.size_of(ops) +
-            self.glyph_indices.size_of(ops) +
-            shaped_text_size
+            self.glyph_indices.size_of(ops)
     }
 }
 
@@ -318,6 +322,17 @@ pub struct Font {
 
     shaper: OnceLock<Shaper>,
     cached_shape_data: RwLock<CachedShapeData>,
+    /// Sanderling: Dedicated shaped-text LRU cache using `FxBuildHasher` so read-locked
+    /// cache hits do not contend with glyph metric writes or other Rayon readers.
+    shaped_text_cache: RwLock<LruCache<ShapeCacheEntry, Arc<ShapedText>, FxBuildHasher>>,
+    /// Sanderling: Lock-free cache for ASCII and Latin-1 `glyph_index` lookups (`codepoint < 256`).
+    latin1_glyphs: [AtomicU32; 256],
+    /// Sanderling: Lock-free cache for low glyph ID `glyph_h_advance` lookups (`glyph_id < 256`),
+    /// stored as `f64::to_bits`.
+    low_glyph_advances: [AtomicU64; 256],
+    /// Sanderling: Cached OpenType/kern space-barrier analysis telling `shape_text` whether
+    /// LTR Latin runs can be split after `' '` into cached words with 100% bit-exact results.
+    space_split_policy: OnceLock<SpaceSplitPolicy>,
     font_instance_key: RwLock<FxHashMap<PainterId, FontInstanceKey>>,
 
     /// If this is a synthesized small caps font, then this font reference is for
@@ -358,9 +373,18 @@ impl malloc_size_of::MallocSizeOf for Font {
         // This skips the template, because they are already stored in the template cache.
 
         let metrics_size = self.metrics.get().map_or(0, |metrics| metrics.size_of(ops));
+        // Estimate the size of the shaped text cache. This will be smaller, because
+        // LruCache has some overhead, but we are mainly interested in the actual data.
+        let shaped_text_size = self
+            .shaped_text_cache
+            .read()
+            .iter()
+            .map(|(key, value)| key.size_of(ops) + (*value).size_of(ops))
+            .sum::<usize>();
         metrics_size +
             self.descriptor.size_of(ops) +
             self.cached_shape_data.read().size_of(ops) +
+            shaped_text_size +
             self.font_instance_key
                 .read()
                 .values()
@@ -432,6 +456,13 @@ impl Font {
             _original_skrifa_font: original_skrifa_font,
             shaper: OnceLock::new(),
             cached_shape_data: Default::default(),
+            shaped_text_cache: RwLock::new(LruCache::with_hasher(
+                MAXIMUM_SHAPE_CACHE_ENTRIES,
+                FxBuildHasher,
+            )),
+            latin1_glyphs: [const { AtomicU32::new(LATIN1_GLYPH_UNCACHED) }; 256],
+            low_glyph_advances: [const { AtomicU64::new(LOW_GLYPH_ADVANCE_UNCACHED) }; 256],
+            space_split_policy: OnceLock::new(),
             font_instance_key: Default::default(),
             synthesized_small_caps,
             has_color_bitmap_or_colr_table: OnceLock::new(),
@@ -553,7 +584,16 @@ pub struct ShapingOptions {
 }
 
 impl ShapingOptions {
+    #[inline]
     pub(crate) fn letter_spacing_for_character(&self, character: char) -> Au {
+        // Sanderling: Avoid the ICU `GeneralCategory` lookup when `letter-spacing` is 0
+        // (the overwhelmingly common case) or for ASCII (no ASCII char is in `Cf`).
+        if self.letter_spacing == Au::zero() {
+            return Au::zero();
+        }
+        if character.is_ascii() {
+            return self.letter_spacing;
+        }
         // https://drafts.csswg.org/css-text/#letter-spacing-property
         // Letter spacing ignores invisible zero-width formatting characters (such as those from the Unicode Cf category).
         // Spacing must be added as if those characters did not exist in the document.
@@ -565,7 +605,7 @@ impl ShapingOptions {
 }
 
 /// An entry in the shape cache.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct ShapeCacheEntry {
     text: String,
     letter_spacing: Au,
@@ -577,30 +617,1034 @@ struct ShapeCacheEntry {
     flags: ShapingFlags,
 }
 
+/// Sanderling: Borrowed lookup view matching [`ShapeCacheEntry`] for zero-allocation
+/// read-locked lookups via `LruCache::raw_entry().from_hash(...)`.
+#[derive(Eq, Hash, PartialEq)]
+struct ShapeCacheLookup<'a> {
+    text: &'a str,
+    letter_spacing: Au,
+    word_spacing: Au,
+    script: Script,
+    language: &'a Atom,
+    language_override: Option<Tag>,
+    font_features: &'a [(Tag, u32)],
+    flags: ShapingFlags,
+}
+
+impl ShapeCacheEntry {
+    #[inline]
+    fn as_lookup(&self) -> ShapeCacheLookup<'_> {
+        ShapeCacheLookup {
+            text: &self.text,
+            letter_spacing: self.letter_spacing,
+            word_spacing: self.word_spacing,
+            script: self.script,
+            language: &self.language,
+            language_override: self.language_override,
+            font_features: &self.font_features,
+            flags: self.flags,
+        }
+    }
+}
+
+// Sanderling: Delegate `Hash` through `as_lookup()` so `ShapeCacheEntry` and
+// `ShapeCacheLookup` are guaranteed to hash identically.
+impl Hash for ShapeCacheEntry {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_lookup().hash(state);
+    }
+}
+
+/// Sanderling: Returns true when `compute_used_font_features` would only emit the default
+/// `(LIGA, 1)` and `(CLIG, 1)` features, letting us skip its temporary `FxHashMap` allocation.
+#[inline]
+fn has_default_font_features(
+    options: &ShapingOptions,
+    font_face_rule: Option<&FontFaceRuleInfo>,
+) -> bool {
+    options.ligatures == FontVariantLigatures::NORMAL &&
+        options.numeric == FontVariantNumeric::NORMAL &&
+        options.east_asian == FontVariantEastAsian::NORMAL &&
+        options.position == FontVariantPosition::Normal &&
+        !options.alternates.historical_forms &&
+        options.alternates.stylistic.is_none() &&
+        options.alternates.styleset.is_empty() &&
+        options.alternates.character_variant.is_empty() &&
+        options.alternates.swash.is_none() &&
+        options.alternates.ornaments.is_none() &&
+        options.alternates.annotation.is_none() &&
+        !options
+            .flags
+            .contains(ShapingFlags::DISABLE_KERNING_SHAPING_FLAG) &&
+        options.feature_settings.0.is_empty() &&
+        font_face_rule
+            .and_then(|rule| rule.descriptors.font_feature_settings.as_ref())
+            .is_none_or(|settings| settings.0.is_empty())
+}
+
+/// Sanderling: Per-font policy describing whether LTR Latin text runs can be split right
+/// after ASCII space `' '` into independently-shaped cached words without altering a single
+/// glyph ID, advance, or offset.
+#[derive(Clone, Copy)]
+enum SpaceSplitPolicy {
+    Never,
+    /// Bit `c` is `0` iff codepoint `c < 256` is safe to start a new word right after `' '`
+    /// (not a mark/control/ignorable, and has zero kerning adjustment after the space glyph).
+    Allowed { unsafe_after_space: [u64; 4] },
+}
+
+impl SpaceSplitPolicy {
+    /// Initial mask where only safe, non-mark, non-ignorable Latin-1 printable codepoints
+    /// (`0x21..=0x7E`, `0xA1..=0xBF` minus spacing accents/soft-hyphen, and `0xC0..=0xFF`)
+    /// have their bit cleared (`0`).
+    fn base_unsafe_mask() -> [u64; 4] {
+        let mut mask = [!0u64; 4];
+        for cp in 0x21u8..=0x7Eu8 {
+            mask[(cp >> 6) as usize] &= !(1u64 << (cp & 63));
+        }
+        for cp in 0xA1u8..=0xBFu8 {
+            if !matches!(cp, 0xA8 | 0xAD | 0xAF | 0xB4 | 0xB8) {
+                mask[(cp >> 6) as usize] &= !(1u64 << (cp & 63));
+            }
+        }
+        for cp in 0xC0u8..=0xFFu8 {
+            mask[(cp >> 6) as usize] &= !(1u64 << (cp & 63));
+        }
+        mask
+    }
+
+    #[inline]
+    fn is_safe_after_space(mask: &[u64; 4], bytes: &[u8], next_idx: usize) -> bool {
+        let b1 = bytes[next_idx];
+        let cp = if b1 < 0x80 {
+            b1
+        } else if b1 == 0xC2 && next_idx + 1 < bytes.len() {
+            bytes[next_idx + 1]
+        } else if b1 == 0xC3 && next_idx + 1 < bytes.len() {
+            bytes[next_idx + 1].wrapping_add(0x40)
+        } else {
+            return false;
+        };
+        (mask[(cp >> 6) as usize] & (1u64 << (cp & 63))) == 0
+    }
+}
+
+/// Sanderling: Default-enabled OpenType features for LTR Latin shaping in HarfRust.
+fn is_default_latin_ot_feature(tag: Tag) -> bool {
+    matches!(
+        &tag.to_be_bytes(),
+        b"abvm"
+            | b"blwm"
+            | b"calt"
+            | b"ccmp"
+            | b"clig"
+            | b"curs"
+            | b"dist"
+            | b"dnom"
+            | b"frac"
+            | b"Harf"
+            | b"HARF"
+            | b"Buzz"
+            | b"BUZZ"
+            | b"kern"
+            | b"liga"
+            | b"locl"
+            | b"ltra"
+            | b"ltrm"
+            | b"mark"
+            | b"mkmk"
+            | b"numr"
+            | b"rclt"
+            | b"rlig"
+            | b"rvrn"
+    )
+}
+
+/// Sanderling: Collects lookup indices reachable from `latn`/`DFLT`/`dflt` default features.
+/// Returns `None` if tables cannot be read or if `rand` (index-dependent) is present.
+fn collect_latin_default_lookups(
+    script_list: &ScriptList<'_>,
+    feature_list: &FeatureList<'_>,
+    lookup_count: usize,
+) -> Option<Vec<bool>> {
+    let mut used = vec![false; lookup_count];
+    let feature_records = feature_list.feature_records();
+    let feature_data = feature_list.offset_data();
+    let mut mark_feature = |feat_idx: u16, required: bool| -> Option<()> {
+        let rec = feature_records.get(feat_idx as usize)?;
+        let tag = rec.feature_tag();
+        if tag == Tag::new(b"rand") {
+            return None;
+        }
+        if !required && !is_default_latin_ot_feature(tag) {
+            return Some(());
+        }
+        let feature = rec.feature(feature_data).ok()?;
+        for lookup_idx in feature.lookup_list_indices() {
+            if let Some(slot) = used.get_mut(lookup_idx.get() as usize) {
+                *slot = true;
+            }
+        }
+        Some(())
+    };
+
+    let mut visit_lang_sys = |lang_sys: read_fonts::tables::layout::LangSys<'_>| -> Option<()> {
+        let req = lang_sys.required_feature_index();
+        if req != 0xFFFF {
+            mark_feature(req, true)?;
+        }
+        for feat_idx in lang_sys.feature_indices() {
+            mark_feature(feat_idx.get(), false)?;
+        }
+        Some(())
+    };
+
+    for script_tag in [Tag::new(b"latn"), Tag::new(b"DFLT"), Tag::new(b"dflt")] {
+        let Some(script_idx) = script_list.index_for_tag(script_tag) else {
+            continue;
+        };
+        let script = script_list.get(script_idx).ok()?.element;
+        if let Some(default_lang_sys) = script.default_lang_sys() {
+            visit_lang_sys(default_lang_sys.ok()?)?;
+        }
+        let script_data = script.offset_data();
+        for lang_rec in script.lang_sys_records() {
+            visit_lang_sys(lang_rec.lang_sys(script_data).ok()?)?;
+        }
+    }
+
+    Some(used)
+}
+
+#[inline]
+fn value_record_is_non_zero(rec: &ValueRecord<'_>) -> bool {
+    rec.x_placement().unwrap_or(0) != 0 ||
+        rec.y_placement().unwrap_or(0) != 0 ||
+        rec.x_advance().unwrap_or(0) != 0 ||
+        rec.y_advance().unwrap_or(0) != 0 ||
+        rec.format().intersects(ValueFormat::ANY_DEVICE_OR_VARIDX)
+}
+
+fn seq_context_touches_space(ctx: &SequenceContext<'_>, space_gid: RfGlyphId) -> bool {
+    let Ok(space_gid16) = u16::try_from(space_gid.to_u32()).map(GlyphId16::new) else {
+        return true;
+    };
+    match ctx {
+        SequenceContext::Format1(f1) => {
+            let Ok(cov) = f1.coverage() else {
+                return true;
+            };
+            if cov.get(space_gid).is_some() {
+                return true;
+            }
+            for rule_set in f1.seq_rule_sets().iter().flatten() {
+                let Ok(rule_set) = rule_set else {
+                    return true;
+                };
+                for rule in rule_set.seq_rules().iter() {
+                    let Ok(rule) = rule else {
+                        return true;
+                    };
+                    if rule.input_sequence().iter().any(|g| g.get() == space_gid16) {
+                        return true;
+                    }
+                }
+            }
+            false
+        },
+        SequenceContext::Format2(f2) => {
+            let (Ok(cov), Ok(class_def)) = (f2.coverage(), f2.class_def()) else {
+                return true;
+            };
+            if cov.get(space_gid).is_some() {
+                return true;
+            }
+            let space_class = class_def.get(space_gid) as u16;
+            for rule_set in f2.class_seq_rule_sets().iter().flatten() {
+                let Ok(rule_set) = rule_set else {
+                    return true;
+                };
+                for rule in rule_set.class_seq_rules().iter() {
+                    let Ok(rule) = rule else {
+                        return true;
+                    };
+                    if rule.input_sequence().iter().any(|c| c.get() == space_class) {
+                        return true;
+                    }
+                }
+            }
+            false
+        },
+        SequenceContext::Format3(f3) => f3
+            .coverages()
+            .iter()
+            .any(|cov| cov.map_or(true, |c| c.get(space_gid).is_some())),
+        _ => true,
+    }
+}
+
+fn chained_seq_context_touches_space(
+    ctx: &ChainedSequenceContext<'_>,
+    space_gid: RfGlyphId,
+) -> bool {
+    let Ok(space_gid16) = u16::try_from(space_gid.to_u32()).map(GlyphId16::new) else {
+        return true;
+    };
+    match ctx {
+        ChainedSequenceContext::Format1(f1) => {
+            let Ok(cov) = f1.coverage() else {
+                return true;
+            };
+            if cov.get(space_gid).is_some() {
+                return true;
+            }
+            for rule_set in f1.chained_seq_rule_sets().iter().flatten() {
+                let Ok(rule_set) = rule_set else {
+                    return true;
+                };
+                for rule in rule_set.chained_seq_rules().iter() {
+                    let Ok(rule) = rule else {
+                        return true;
+                    };
+                    if rule.backtrack_sequence().iter().any(|g| g.get() == space_gid16) ||
+                        rule.input_sequence().iter().any(|g| g.get() == space_gid16) ||
+                        rule.lookahead_sequence().iter().any(|g| g.get() == space_gid16)
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        },
+        ChainedSequenceContext::Format2(f2) => {
+            let (Ok(cov), Ok(bt_def), Ok(in_def), Ok(la_def)) = (
+                f2.coverage(),
+                f2.backtrack_class_def(),
+                f2.input_class_def(),
+                f2.lookahead_class_def(),
+            ) else {
+                return true;
+            };
+            if cov.get(space_gid).is_some() {
+                return true;
+            }
+            let space_bt = bt_def.get(space_gid) as u16;
+            let space_in = in_def.get(space_gid) as u16;
+            let space_la = la_def.get(space_gid) as u16;
+            for rule_set in f2.chained_class_seq_rule_sets().iter().flatten() {
+                let Ok(rule_set) = rule_set else {
+                    return true;
+                };
+                for rule in rule_set.chained_class_seq_rules().iter() {
+                    let Ok(rule) = rule else {
+                        return true;
+                    };
+                    if rule.backtrack_sequence().iter().any(|c| c.get() == space_bt) ||
+                        rule.input_sequence().iter().any(|c| c.get() == space_in) ||
+                        rule.lookahead_sequence().iter().any(|c| c.get() == space_la)
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        },
+        ChainedSequenceContext::Format3(f3) => {
+            f3.backtrack_coverages()
+                .iter()
+                .any(|cov| cov.map_or(true, |c| c.get(space_gid).is_some())) ||
+                f3.input_coverages()
+                    .iter()
+                    .any(|cov| cov.map_or(true, |c| c.get(space_gid).is_some())) ||
+                f3.lookahead_coverages()
+                    .iter()
+                    .any(|cov| cov.map_or(true, |c| c.get(space_gid).is_some()))
+        },
+        _ => true,
+    }
+}
+
+/// Sanderling: Adapter presenting a slice of already-shaped LTR word chunks as a single
+/// [`GlyphShapingResult`] so `ShapedText::with_shaped_glyph_data` can reconstruct exact
+/// ligature/multi-glyph clusters when any chunk has non-1:1 glyphs.
+struct ChunkedGlyphShapingResult<'a> {
+    chunks: &'a [&'a str],
+    shaped: &'a [Arc<ShapedText>],
+    total_glyphs: usize,
+}
+
+impl GlyphShapingResult for ChunkedGlyphShapingResult<'_> {
+    fn len(&self) -> usize {
+        self.total_glyphs
+    }
+
+    fn is_rtl(&self) -> bool {
+        false
+    }
+
+    fn iter(&self) -> impl Iterator<Item = ShapedGlyph> {
+        let mut chunk_byte_offset = 0usize;
+        self.chunks
+            .iter()
+            .zip(self.shaped.iter())
+            .flat_map(move |(&chunk_str, shaped_chunk)| {
+                let base_offset = chunk_byte_offset;
+                chunk_byte_offset += chunk_str.len();
+                let mut char_indices = chunk_str.char_indices();
+                let mut prev_byte_offset = base_offset;
+                let chunk_end = chunk_str.len();
+                shaped_chunk.glyphs().map(move |glyph| {
+                    let cc = glyph.character_count().0 as usize;
+                    let string_byte_offset = if cc == 0 {
+                        prev_byte_offset
+                    } else {
+                        let rel = char_indices.next().map_or(chunk_end, |(idx, _)| idx);
+                        for _ in 1..cc {
+                            char_indices.next();
+                        }
+                        prev_byte_offset = base_offset + rel;
+                        prev_byte_offset
+                    };
+                    ShapedGlyph {
+                        glyph_id: glyph.id(),
+                        string_byte_offset,
+                        advance: glyph.advance(),
+                        offset: glyph.offset(),
+                    }
+                })
+            })
+    }
+}
+
+/// Sanderling: Assemble independently-shaped LTR word chunks into one [`ShapedText`].
+/// Uses a direct `add_glyph` loop for the 99% 1:1 case and falls back to
+/// `ShapedText::with_shaped_glyph_data` with zero spacing when ligatures or multi-glyph
+/// clusters are present.
+fn assemble_shaped_chunks(
+    text: &str,
+    options: &ShapingOptions,
+    chunks: &[&str],
+    shaped: &[Arc<ShapedText>],
+) -> ShapedText {
+    let total_glyphs: usize = shaped.iter().map(|s| s.glyph_count()).sum();
+    let all_counts_match = chunks.iter().zip(shaped.iter()).all(|(chunk_str, s)| {
+        let count = s.glyph_count();
+        count == s.character_count().0 as usize &&
+            (!chunk_str.is_ascii() || count == chunk_str.len())
+    });
+
+    if all_counts_match {
+        let mut store = ShapedText::new(total_glyphs, false);
+        let mut ok = true;
+        'outer: for (&chunk_str, shaped_chunk) in chunks.iter().zip(shaped.iter()) {
+            if chunk_str.is_ascii() {
+                for (&byte, glyph) in chunk_str.as_bytes().iter().zip(shaped_chunk.glyphs()) {
+                    if glyph.character_count().0 != 1 {
+                        ok = false;
+                        break 'outer;
+                    }
+                    let sg = ShapedGlyph {
+                        glyph_id: glyph.id(),
+                        string_byte_offset: 0,
+                        advance: glyph.advance(),
+                        offset: glyph.offset(),
+                    };
+                    store.add_glyph(byte as char, &sg);
+                }
+            } else {
+                for (ch, glyph) in chunk_str.chars().zip(shaped_chunk.glyphs()) {
+                    if glyph.character_count().0 != 1 {
+                        ok = false;
+                        break 'outer;
+                    }
+                    let sg = ShapedGlyph {
+                        glyph_id: glyph.id(),
+                        string_byte_offset: 0,
+                        advance: glyph.advance(),
+                        offset: glyph.offset(),
+                    };
+                    store.add_glyph(ch, &sg);
+                }
+            }
+        }
+        if ok {
+            return store;
+        }
+    }
+
+    // Fallback for chunks containing ligatures (e.g. `fi`/`fl`) or multi-glyph clusters:
+    // spacing was already applied when each chunk was shaped, so replay with zero spacing.
+    let mut zero_spacing = options.clone();
+    zero_spacing.letter_spacing = Au::zero();
+    zero_spacing.word_spacing = Au::zero();
+    let adapter = ChunkedGlyphShapingResult {
+        chunks,
+        shaped,
+        total_glyphs,
+    };
+    ShapedText::with_shaped_glyph_data(text, &zero_spacing, &adapter)
+}
+
 impl Font {
+    /// Sanderling: Inspects the font's `kern`, `GPOS`, `GSUB`, `GDEF`, and AAT tables once
+    /// to determine which Latin-1 characters can safely begin a new word right after `' '`.
+    fn space_split_policy(&self) -> SpaceSplitPolicy {
+        *self
+            .space_split_policy
+            .get_or_init(|| self.compute_space_split_policy())
+    }
+
+    fn compute_space_split_policy(&self) -> SpaceSplitPolicy {
+        let Some(space_gid_u32) = self.glyph_index(' ') else {
+            return SpaceSplitPolicy::Never;
+        };
+        let Ok(space_gid16_raw) = u16::try_from(space_gid_u32) else {
+            return SpaceSplitPolicy::Never;
+        };
+        let space_gid = RfGlyphId::new(space_gid_u32);
+        let space_gid16 = GlyphId16::new(space_gid16_raw);
+        let tables = self.skrifa_font().tables();
+
+        // AAT state machines can span space arbitrarily; keep them on the unsplit path.
+        if tables.morx().is_ok() || tables.mort().is_ok() || tables.kerx().is_ok() {
+            return SpaceSplitPolicy::Never;
+        }
+
+        let mut unsafe_after_space = SpaceSplitPolicy::base_unsafe_mask();
+
+        // Precompute Latin-1 glyph IDs for the candidate characters (at most 185 codepoints).
+        let mut candidate_gids = [0u32; 256];
+        for cp in 0u8..=255u8 {
+            if (unsafe_after_space[(cp >> 6) as usize] & (1u64 << (cp & 63))) == 0 {
+                candidate_gids[cp as usize] = self.glyph_index(cp as char).unwrap_or(0);
+            }
+        }
+
+        // Exclude any glyph classified as a Mark (class 3) in GDEF.
+        if let Ok(gdef) = tables.gdef() &&
+            let Some(Ok(class_def)) = gdef.glyph_class_def()
+        {
+            if class_def.get(space_gid) == 3 {
+                return SpaceSplitPolicy::Never;
+            }
+            for cp in 0u8..=255u8 {
+                if (unsafe_after_space[(cp >> 6) as usize] & (1u64 << (cp & 63))) == 0 &&
+                    class_def.get(RfGlyphId::new(candidate_gids[cp as usize])) == 3
+                {
+                    unsafe_after_space[(cp >> 6) as usize] |= 1u64 << (cp & 63);
+                }
+            }
+        }
+
+        // Check legacy horizontal `kern` subtables for `(space_gid, right)` pairs.
+        if let Ok(kern) = tables.kern() {
+            for subtable in kern.subtables() {
+                let Ok(subtable) = subtable else {
+                    return SpaceSplitPolicy::Never;
+                };
+                if !subtable.is_horizontal() {
+                    continue;
+                }
+                match subtable.kind() {
+                    Ok(KernSubtableKind::Format0(f0)) => {
+                        let pairs = f0.pairs();
+                        let start = pairs.partition_point(|p| p.left() < space_gid16);
+                        if start < pairs.len() && pairs[start].left() == space_gid16 {
+                            let end = start +
+                                pairs[start..].partition_point(|p| p.left() == space_gid16);
+                            let space_pairs = &pairs[start..end];
+                            for cp in 0u8..=255u8 {
+                                if (unsafe_after_space[(cp >> 6) as usize] & (1u64 << (cp & 63))) !=
+                                    0
+                                {
+                                    continue;
+                                }
+                                let Ok(gid16) = u16::try_from(candidate_gids[cp as usize]) else {
+                                    unsafe_after_space[(cp >> 6) as usize] |= 1u64 << (cp & 63);
+                                    continue;
+                                };
+                                let gid16 = GlyphId16::new(gid16);
+                                if let Ok(idx) =
+                                    space_pairs.binary_search_by_key(&gid16, |p| p.right()) &&
+                                    space_pairs[idx].value() != 0
+                                {
+                                    unsafe_after_space[(cp >> 6) as usize] |= 1u64 << (cp & 63);
+                                }
+                            }
+                        }
+                    },
+                    _ => return SpaceSplitPolicy::Never,
+                }
+            }
+        }
+
+        let has_variations = !self.variations().is_empty();
+
+        // Check `GPOS` default Latin lookups for space kerning / cursive / contextual rules.
+        if let Ok(gpos) = tables.gpos() {
+            if has_variations && gpos.feature_variations().is_some() {
+                return SpaceSplitPolicy::Never;
+            }
+            let (Ok(script_list), Ok(feature_list), Ok(lookup_list)) =
+                (gpos.script_list(), gpos.feature_list(), gpos.lookup_list())
+            else {
+                return SpaceSplitPolicy::Never;
+            };
+            let Some(used) = collect_latin_default_lookups(
+                &script_list,
+                &feature_list,
+                lookup_list.lookup_count() as usize,
+            ) else {
+                return SpaceSplitPolicy::Never;
+            };
+            let lookups = lookup_list.lookups();
+            for (idx, is_used) in used.into_iter().enumerate() {
+                if !is_used {
+                    continue;
+                }
+                let Ok(lookup) = lookups.get(idx) else {
+                    return SpaceSplitPolicy::Never;
+                };
+                if lookup.lookup_flag().contains(LookupFlag::IGNORE_BASE_GLYPHS) {
+                    return SpaceSplitPolicy::Never;
+                }
+                let Ok(subtables) = lookup.subtables() else {
+                    return SpaceSplitPolicy::Never;
+                };
+                match subtables {
+                    PositionSubtables::Single(_) |
+                    PositionSubtables::MarkToBase(_) |
+                    PositionSubtables::MarkToLig(_) |
+                    PositionSubtables::MarkToMark(_) |
+                    PositionSubtables::EmptyExtension => {},
+                    PositionSubtables::Pair(pair_subtables) => {
+                        for subtable in pair_subtables.iter() {
+                            let Ok(subtable) = subtable else {
+                                return SpaceSplitPolicy::Never;
+                            };
+                            match subtable {
+                                PairPos::Format1(p1) => {
+                                    let Ok(cov) = p1.coverage() else {
+                                        return SpaceSplitPolicy::Never;
+                                    };
+                                    if let Some(cov_idx) = cov.get(space_gid) {
+                                        let Ok(pair_set) = p1.pair_sets().get(cov_idx as usize)
+                                        else {
+                                            return SpaceSplitPolicy::Never;
+                                        };
+                                        for cp in 0u8..=255u8 {
+                                            if (unsafe_after_space[(cp >> 6) as usize] &
+                                                (1u64 << (cp & 63))) !=
+                                                0
+                                            {
+                                                continue;
+                                            }
+                                            let Ok(gid16) =
+                                                u16::try_from(candidate_gids[cp as usize])
+                                            else {
+                                                unsafe_after_space[(cp >> 6) as usize] |=
+                                                    1u64 << (cp & 63);
+                                                continue;
+                                            };
+                                            if let Some(rec) = pair_set
+                                                .find_pair_value_record(GlyphId16::new(gid16)) &&
+                                                (value_record_is_non_zero(rec.value_record1()) ||
+                                                    value_record_is_non_zero(rec.value_record2()))
+                                            {
+                                                unsafe_after_space[(cp >> 6) as usize] |=
+                                                    1u64 << (cp & 63);
+                                            }
+                                        }
+                                    }
+                                },
+                                PairPos::Format2(p2) => {
+                                    let Ok(cov) = p2.coverage() else {
+                                        return SpaceSplitPolicy::Never;
+                                    };
+                                    if cov.get(space_gid).is_some() {
+                                        let (Ok(cd1), Ok(cd2)) = (p2.class_def1(), p2.class_def2())
+                                        else {
+                                            return SpaceSplitPolicy::Never;
+                                        };
+                                        let c1 = cd1.get(space_gid) as u16;
+                                        let records = p2.class_value_records();
+                                        for cp in 0u8..=255u8 {
+                                            if (unsafe_after_space[(cp >> 6) as usize] &
+                                                (1u64 << (cp & 63))) !=
+                                                0
+                                            {
+                                                continue;
+                                            }
+                                            let c2 = cd2
+                                                .get(RfGlyphId::new(candidate_gids[cp as usize]))
+                                                as u16;
+                                            if let Some([r1, r2]) = records.get(c1, c2) &&
+                                                (value_record_is_non_zero(&r1) ||
+                                                    value_record_is_non_zero(&r2))
+                                            {
+                                                unsafe_after_space[(cp >> 6) as usize] |=
+                                                    1u64 << (cp & 63);
+                                            }
+                                        }
+                                    }
+                                },
+                                _ => return SpaceSplitPolicy::Never,
+                            }
+                        }
+                    },
+                    PositionSubtables::Cursive(cursive_subtables) => {
+                        for subtable in cursive_subtables.iter() {
+                            let Ok(subtable) = subtable else {
+                                return SpaceSplitPolicy::Never;
+                            };
+                            match subtable {
+                                CursivePos::Format1(c1) => {
+                                    if c1
+                                        .coverage()
+                                        .map_or(true, |cov| cov.get(space_gid).is_some())
+                                    {
+                                        return SpaceSplitPolicy::Never;
+                                    }
+                                },
+                                _ => return SpaceSplitPolicy::Never,
+                            }
+                        }
+                    },
+                    PositionSubtables::Contextual(ctx_subtables) => {
+                        for subtable in ctx_subtables.iter() {
+                            let Ok(subtable) = subtable else {
+                                return SpaceSplitPolicy::Never;
+                            };
+                            if seq_context_touches_space(&subtable, space_gid) {
+                                return SpaceSplitPolicy::Never;
+                            }
+                        }
+                    },
+                    PositionSubtables::ChainContextual(ctx_subtables) => {
+                        for subtable in ctx_subtables.iter() {
+                            let Ok(subtable) = subtable else {
+                                return SpaceSplitPolicy::Never;
+                            };
+                            if chained_seq_context_touches_space(&subtable, space_gid) {
+                                return SpaceSplitPolicy::Never;
+                            }
+                        }
+                    },
+                }
+            }
+        }
+
+        // Check `GSUB` default Latin lookups for ligatures or contextual rules involving space.
+        if let Ok(gsub) = tables.gsub() {
+            if has_variations && gsub.feature_variations().is_some() {
+                return SpaceSplitPolicy::Never;
+            }
+            let (Ok(script_list), Ok(feature_list), Ok(lookup_list)) =
+                (gsub.script_list(), gsub.feature_list(), gsub.lookup_list())
+            else {
+                return SpaceSplitPolicy::Never;
+            };
+            let Some(used) = collect_latin_default_lookups(
+                &script_list,
+                &feature_list,
+                lookup_list.lookup_count() as usize,
+            ) else {
+                return SpaceSplitPolicy::Never;
+            };
+            let lookups = lookup_list.lookups();
+            for (idx, is_used) in used.into_iter().enumerate() {
+                if !is_used {
+                    continue;
+                }
+                let Ok(lookup) = lookups.get(idx) else {
+                    return SpaceSplitPolicy::Never;
+                };
+                if lookup.lookup_flag().contains(LookupFlag::IGNORE_BASE_GLYPHS) {
+                    return SpaceSplitPolicy::Never;
+                }
+                let Ok(subtables) = lookup.subtables() else {
+                    return SpaceSplitPolicy::Never;
+                };
+                match subtables {
+                    SubstitutionSubtables::Single(_) |
+                    SubstitutionSubtables::Multiple(_) |
+                    SubstitutionSubtables::Alternate(_) |
+                    SubstitutionSubtables::EmptyExtension => {},
+                    SubstitutionSubtables::Ligature(lig_subtables) => {
+                        for subtable in lig_subtables.iter() {
+                            let Ok(subtable) = subtable else {
+                                return SpaceSplitPolicy::Never;
+                            };
+                            match subtable {
+                                LigatureSubst::Format1(l1) => {
+                                    if l1
+                                        .coverage()
+                                        .map_or(true, |cov| cov.get(space_gid).is_some())
+                                    {
+                                        return SpaceSplitPolicy::Never;
+                                    }
+                                    for lig_set in l1.ligature_sets().iter() {
+                                        let Ok(lig_set) = lig_set else {
+                                            return SpaceSplitPolicy::Never;
+                                        };
+                                        for lig in lig_set.ligatures().iter() {
+                                            let Ok(lig) = lig else {
+                                                return SpaceSplitPolicy::Never;
+                                            };
+                                            if lig
+                                                .component_glyph_ids()
+                                                .iter()
+                                                .any(|g| g.get() == space_gid16)
+                                            {
+                                                return SpaceSplitPolicy::Never;
+                                            }
+                                        }
+                                    }
+                                },
+                                _ => return SpaceSplitPolicy::Never,
+                            }
+                        }
+                    },
+                    SubstitutionSubtables::Contextual(ctx_subtables) => {
+                        for subtable in ctx_subtables.iter() {
+                            let Ok(subtable) = subtable else {
+                                return SpaceSplitPolicy::Never;
+                            };
+                            if seq_context_touches_space(&subtable, space_gid) {
+                                return SpaceSplitPolicy::Never;
+                            }
+                        }
+                    },
+                    SubstitutionSubtables::ChainContextual(ctx_subtables) => {
+                        for subtable in ctx_subtables.iter() {
+                            let Ok(subtable) = subtable else {
+                                return SpaceSplitPolicy::Never;
+                            };
+                            if chained_seq_context_touches_space(&subtable, space_gid) {
+                                return SpaceSplitPolicy::Never;
+                            }
+                        }
+                    },
+                    SubstitutionSubtables::Reverse(rev_subtables) => {
+                        for subtable in rev_subtables.iter() {
+                            let Ok(subtable) = subtable else {
+                                return SpaceSplitPolicy::Never;
+                            };
+                            match subtable {
+                                ReverseChainSingleSubst::Format1(r1) => {
+                                    if r1
+                                        .coverage()
+                                        .map_or(true, |cov| cov.get(space_gid).is_some()) ||
+                                        r1.backtrack_coverages().iter().any(|cov| {
+                                            cov.map_or(true, |c| c.get(space_gid).is_some())
+                                        }) ||
+                                        r1.lookahead_coverages().iter().any(|cov| {
+                                            cov.map_or(true, |c| c.get(space_gid).is_some())
+                                        })
+                                    {
+                                        return SpaceSplitPolicy::Never;
+                                    }
+                                },
+                                _ => return SpaceSplitPolicy::Never,
+                            }
+                        }
+                    },
+                }
+            }
+        }
+
+        SpaceSplitPolicy::Allowed { unsafe_after_space }
+    }
+
+    /// Sanderling: Splits long LTR Latin runs at safe `' '` boundaries, looks up all word
+    /// chunks under a single read lock, shapes only unique missing words, assembles the
+    /// combined [`ShapedText`], and caches newly shaped words under a single write lock.
+    fn shape_text_by_words(
+        &self,
+        text: &str,
+        options: &ShapingOptions,
+        font_features: &[(Tag, u32)],
+        cache_whole: bool,
+    ) -> Option<Arc<ShapedText>> {
+        let SpaceSplitPolicy::Allowed { unsafe_after_space } = self.space_split_policy() else {
+            return None;
+        };
+
+        let bytes = text.as_bytes();
+        let mut chunks: SmallVec<[&str; 32]> = SmallVec::new();
+        let mut start = 0usize;
+        let mut i = 0usize;
+        while i + 1 < bytes.len() {
+            if bytes[i] == b' ' &&
+                SpaceSplitPolicy::is_safe_after_space(&unsafe_after_space, bytes, i + 1)
+            {
+                chunks.push(&text[start..i + 1]);
+                start = i + 1;
+            }
+            i += 1;
+        }
+        if chunks.is_empty() {
+            return None;
+        }
+        if start < bytes.len() {
+            chunks.push(&text[start..]);
+        }
+
+        let mut resolved: Vec<Option<Arc<ShapedText>>> = Vec::with_capacity(chunks.len());
+        let mut any_missing = false;
+        {
+            let cache = self.shaped_text_cache.read();
+            for &chunk in &chunks {
+                if chunk.len() <= MAX_WORD_CACHE_BYTE_LENGTH {
+                    let lookup = ShapeCacheLookup {
+                        text: chunk,
+                        letter_spacing: options.letter_spacing,
+                        word_spacing: options.word_spacing,
+                        script: options.script,
+                        language: &options.language,
+                        language_override: options.language_override,
+                        font_features,
+                        flags: options.flags,
+                    };
+                    let hash = FxBuildHasher.hash_one(&lookup);
+                    if let Some((_, shaped)) = cache
+                        .raw_entry()
+                        .from_hash(hash, |entry| entry.as_lookup() == lookup)
+                    {
+                        resolved.push(Some(shaped.clone()));
+                        continue;
+                    }
+                }
+                any_missing = true;
+                resolved.push(None);
+            }
+        }
+
+        let mut to_cache: Vec<(&str, Arc<ShapedText>)> = Vec::new();
+        if any_missing {
+            let shaper = self.shaper.get_or_init(|| Shaper::new(self));
+            let mut newly_shaped: FxHashMap<&str, Arc<ShapedText>> = FxHashMap::default();
+            for (&chunk, slot) in chunks.iter().zip(resolved.iter_mut()) {
+                if slot.is_some() {
+                    continue;
+                }
+                if chunk.len() <= MAX_WORD_CACHE_BYTE_LENGTH {
+                    if let Some(existing) = newly_shaped.get(chunk) {
+                        *slot = Some(existing.clone());
+                        continue;
+                    }
+                    let shaped = Arc::new(shaper.shape_text(self, chunk, options, font_features));
+                    newly_shaped.insert(chunk, shaped.clone());
+                    to_cache.push((chunk, shaped.clone()));
+                    *slot = Some(shaped);
+                } else {
+                    *slot = Some(Arc::new(shaper.shape_text(
+                        self,
+                        chunk,
+                        options,
+                        font_features,
+                    )));
+                }
+            }
+        }
+
+        let shaped_chunks: Vec<Arc<ShapedText>> = resolved
+            .into_iter()
+            .map(|slot| slot.expect("all word chunks resolved"))
+            .collect();
+        let assembled = Arc::new(assemble_shaped_chunks(text, options, &chunks, &shaped_chunks));
+
+        if !to_cache.is_empty() || cache_whole {
+            let features_boxed: Box<[(Tag, u32)]> = font_features.into();
+            let mut cache = self.shaped_text_cache.write();
+            for (word, word_shaped) in to_cache {
+                let entry = ShapeCacheEntry {
+                    text: word.to_owned(),
+                    letter_spacing: options.letter_spacing,
+                    word_spacing: options.word_spacing,
+                    script: options.script,
+                    language: options.language.clone(),
+                    language_override: options.language_override,
+                    font_features: features_boxed.clone(),
+                    flags: options.flags,
+                };
+                cache.insert(entry, word_shaped);
+            }
+            if cache_whole {
+                let entry = ShapeCacheEntry {
+                    text: text.to_owned(),
+                    letter_spacing: options.letter_spacing,
+                    word_spacing: options.word_spacing,
+                    script: options.script,
+                    language: options.language.clone(),
+                    language_override: options.language_override,
+                    font_features: features_boxed,
+                    flags: options.flags,
+                };
+                cache.insert(entry, assembled.clone());
+            }
+        }
+
+        Some(assembled)
+    }
+
     #[servo_tracing::instrument(name = "Font::shape_text", skip_all)]
     pub fn shape_text(&self, text: &str, options: &ShapingOptions) -> Arc<ShapedText> {
-        let font_features: Box<[(Tag, u32)]> =
-            compute_used_font_features(options, self.template.borrow().font_face_rule.as_deref())
-                .collect();
+        // Sanderling: Keep small feature lists on the stack and skip the temporary `FxHashMap`
+        // in `compute_used_font_features` when no non-default features are active.
+        let (is_default_features, font_features): (bool, SmallVec<[(Tag, u32); 8]>) = {
+            let template = self.template.borrow();
+            let font_face_rule = template.font_face_rule.as_deref();
+            if has_default_font_features(options, font_face_rule) {
+                (true, SmallVec::from_slice(&[(LIGA, 1), (CLIG, 1)]))
+            } else {
+                (
+                    false,
+                    compute_used_font_features(options, font_face_rule).collect(),
+                )
+            }
+        };
 
-        let mut lookup_key = None;
-        if text.len() <= MAXIMUM_SHAPE_CACHE_STRING_BYTE_LENGTH {
-            let key = ShapeCacheEntry {
-                text: text.to_owned(),
+        let cacheable = text.len() <= MAXIMUM_SHAPE_CACHE_STRING_BYTE_LENGTH;
+        if cacheable {
+            let lookup = ShapeCacheLookup {
+                text,
                 letter_spacing: options.letter_spacing,
                 word_spacing: options.word_spacing,
                 script: options.script,
-                language: options.language.clone(),
+                language: &options.language,
                 language_override: options.language_override,
+                font_features: &font_features,
                 flags: options.flags,
-                font_features: font_features.clone(),
             };
+            let hash = FxBuildHasher.hash_one(&lookup);
 
-            if let Some(shaped_text) = self.cached_shape_data.write().shaped_text.get(&key) {
+            // Sanderling: Zero-allocation read-locked lookup via `raw_entry().from_hash(...)`
+            // eliminates per-hit allocations and write-lock contention across Rayon threads.
+            let cache = self.shaped_text_cache.read();
+            if let Some((_, shaped_text)) = cache
+                .raw_entry()
+                .from_hash(hash, |entry| entry.as_lookup() == lookup)
+            {
                 return shaped_text.clone();
             }
-            lookup_key = Some(key);
+        }
+
+        // Sanderling: For multi-word LTR Latin runs (including >4096 B paragraphs that bypass
+        // whole-string caching), shape and cache at safe `' '` word boundaries so repeated
+        // words hit the shaping cache even on first-pass renders.
+        if text.len() > MIN_WORD_SPLIT_BYTE_LENGTH &&
+            is_default_features &&
+            !options.flags.contains(ShapingFlags::RTL_FLAG) &&
+            matches!(
+                options.script,
+                Script::Latin | Script::Common | Script::Inherited
+            ) &&
+            let Some(shaped_text) =
+                self.shape_text_by_words(text, options, &font_features, cacheable)
+        {
+            return shaped_text;
         }
 
         let shaped_text = Arc::new(self.shaper.get_or_init(|| Shaper::new(self)).shape_text(
@@ -610,9 +1654,20 @@ impl Font {
             &font_features,
         ));
 
-        if let Some(lookup_key) = lookup_key {
-            let mut cache = self.cached_shape_data.write();
-            cache.shaped_text.insert(lookup_key, shaped_text.clone());
+        if cacheable {
+            let entry = ShapeCacheEntry {
+                text: text.to_owned(),
+                letter_spacing: options.letter_spacing,
+                word_spacing: options.word_spacing,
+                script: options.script,
+                language: options.language.clone(),
+                language_override: options.language_override,
+                font_features: font_features.into_boxed_slice(),
+                flags: options.flags,
+            };
+            self.shaped_text_cache
+                .write()
+                .insert(entry, shaped_text.clone());
         }
 
         shaped_text
@@ -636,14 +1691,8 @@ impl Font {
     }
 
     #[inline]
-    pub fn glyph_index(&self, codepoint: char) -> Option<GlyphId> {
-        {
-            let cache = self.cached_shape_data.read();
-            if let Some(glyph) = cache.glyph_indices.get(&codepoint) {
-                return *glyph;
-            }
-        }
-        let codepoint = match self.descriptor.variant {
+    fn resolve_variant_codepoint(&self, codepoint: char) -> char {
+        match self.descriptor.variant {
             font_variant_caps::T::SmallCaps => codepoint.to_ascii_uppercase(),
             font_variant_caps::T::Normal => codepoint,
             // The other values are behind `layout.css.font-variant-caps.all-values.enabled`
@@ -653,7 +1702,38 @@ impl Font {
             font_variant_caps::T::AllPetiteCaps |
             font_variant_caps::T::Unicase |
             font_variant_caps::T::TitlingCaps => unreachable!(),
-        };
+        }
+    }
+
+    #[inline]
+    pub fn glyph_index(&self, codepoint: char) -> Option<GlyphId> {
+        // Sanderling: Lock-free fast path for ASCII and Latin-1 codepoints (`< 256`).
+        if let Some(slot) = self.latin1_glyphs.get(codepoint as usize) {
+            let cached = slot.load(Ordering::Relaxed);
+            if cached != LATIN1_GLYPH_UNCACHED {
+                return (cached != LATIN1_GLYPH_MISSING).then_some(cached);
+            }
+
+            let resolved_codepoint = self.resolve_variant_codepoint(codepoint);
+            let glyph_index = self.handle.glyph_index(resolved_codepoint);
+            let encoded = match glyph_index {
+                Some(glyph) if glyph < LATIN1_GLYPH_MISSING => glyph,
+                None => LATIN1_GLYPH_MISSING,
+                Some(_) => LATIN1_GLYPH_UNCACHED,
+            };
+            if encoded != LATIN1_GLYPH_UNCACHED {
+                slot.store(encoded, Ordering::Relaxed);
+            }
+            return glyph_index;
+        }
+
+        {
+            let cache = self.cached_shape_data.read();
+            if let Some(glyph) = cache.glyph_indices.get(&codepoint) {
+                return *glyph;
+            }
+        }
+        let codepoint = self.resolve_variant_codepoint(codepoint);
         let glyph_index = self.handle.glyph_index(codepoint);
 
         let mut cache = self.cached_shape_data.write();
@@ -665,7 +1745,26 @@ impl Font {
         self.glyph_index(codepoint).is_some()
     }
 
+    #[inline]
     pub fn glyph_h_advance(&self, glyph_id: GlyphId) -> FractionalPixel {
+        // Sanderling: Lock-free fast path for low glyph IDs (covers ASCII and common glyphs).
+        if let Some(slot) = self.low_glyph_advances.get(glyph_id as usize) {
+            let cached = slot.load(Ordering::Relaxed);
+            if cached != LOW_GLYPH_ADVANCE_UNCACHED {
+                return f64::from_bits(cached);
+            }
+
+            let new_width = self
+                .handle
+                .glyph_h_advance(glyph_id)
+                .unwrap_or(LAST_RESORT_GLYPH_ADVANCE as FractionalPixel);
+            let bits = new_width.to_bits();
+            if bits != LOW_GLYPH_ADVANCE_UNCACHED {
+                slot.store(bits, Ordering::Relaxed);
+            }
+            return new_width;
+        }
+
         {
             let cache = self.cached_shape_data.read();
             if let Some(width) = cache.glyph_advances.get(&glyph_id) {
@@ -891,13 +1990,20 @@ pub struct FontGroup {
     /// can grow indefinitely, but maybe in the future it should be an LRU cache.
     /// It's unclear if this is the right thing to do. Perhaps fallbacks should
     /// always be stored here as it's quite likely that they will be used again.
-    fallbacks: RwLock<HashMap<FallbackKey, FontRef>>,
-    /// Added for Sanderling: the font of most of the text, and the ASCII characters that are known
-    /// to be drawn with it, one bit for each. Fonts of a group never change once they are loaded.
+    fallbacks: RwLock<FxHashMap<FallbackKey, FontRef>>,
+    /// Sanderling: the primary font of the group, a 256-bit lock-free mask covering ASCII and
+    /// Latin-1 codepoints resolved to it, and a 32-slot direct-mapped lock-free cache for
+    /// frequent non-Latin-1 codepoints (e.g. typographic quotes/dashes). Fonts of a group
+    /// never change once they are loaded.
     #[ignore_malloc_size_of = "This measured in the FontContext font cache."]
-    ascii_font: OnceLock<FontRef>,
+    primary_font: OnceLock<FontRef>,
     #[ignore_malloc_size_of = "No allocation"]
-    ascii_characters: [AtomicU64; 2],
+    latin1_characters: [AtomicU64; 4],
+    #[ignore_malloc_size_of = "No allocation"]
+    extra_primary_characters: [AtomicU32; 32],
+    /// Sanderling: cached result of [`FontGroup::first`].
+    #[ignore_malloc_size_of = "This measured in the FontContext font cache."]
+    first_font: OnceLock<Option<FontRef>>,
 }
 
 impl FontGroup {
@@ -913,21 +2019,18 @@ impl FontGroup {
             descriptor,
             families,
             fallbacks: Default::default(),
-            ascii_font: Default::default(),
-            ascii_characters: Default::default(),
+            primary_font: Default::default(),
+            latin1_characters: Default::default(),
+            extra_primary_characters: [const { AtomicU32::new(0) }; 32],
+            first_font: Default::default(),
         }
-    }
-
-    /// Added for Sanderling: where `ascii_characters` has this character, and which bit it is.
-    fn ascii_bit(&self, character: char) -> Option<(&AtomicU64, u64)> {
-        let bits = self.ascii_characters.get(character as usize / 64)?;
-        Some((bits, 1 << (character as usize % 64)))
     }
 
     /// Finds the first font, or else the first fallback font, which contains a glyph for
     /// `codepoint`. If no such font is found, returns the first available font or fallback font
     /// (which will cause a "glyph not found" character to be rendered). If no font at all can be
     /// found, returns None.
+    #[inline]
     pub fn find_by_codepoint(
         &self,
         font_context: &FontContext,
@@ -938,21 +2041,46 @@ impl FontGroup {
         // Tab characters are converted into spaces when rendering.
         // TODO: We should not render a tab character. Instead they should be converted into tab stops
         // based upon the width of a space character in inline formatting contexts.
-        let codepoint = match codepoint {
-            '\t' => ' ',
-            _ => codepoint,
-        };
+        let codepoint = if codepoint == '\t' { ' ' } else { codepoint };
 
-        // An ASCII character can only become an emoji because of what follows it.
-        let ascii_bit = self
-            .ascii_bit(codepoint)
-            .filter(|_| next_codepoint.is_none_or(|next| next.is_ascii()));
-        if let Some((bits, bit)) = ascii_bit &&
-            bits.load(Ordering::Acquire) & bit != 0
-        {
-            return self.ascii_font.get().cloned();
+        // Sanderling: O(1) lock-free fast path outlined from the cold fallback search so
+        // callers avoid large prologues/register spills. `next_codepoint` only affects
+        // presentation preference when it is VS15 (U+FE0E) or VS16 (U+FE0F).
+        let next_is_selector = matches!(next_codepoint, Some('\u{FE0E}' | '\u{FE0F}'));
+        if !next_is_selector {
+            let cp = codepoint as u32;
+            if cp < 256 {
+                let bits = &self.latin1_characters[(cp >> 6) as usize];
+                if bits.load(Ordering::Acquire) & (1u64 << (cp & 63)) != 0 {
+                    return self.primary_font.get().cloned();
+                }
+            } else {
+                let slot = ((cp ^ (cp >> 5)) & 31) as usize;
+                if self.extra_primary_characters[slot].load(Ordering::Acquire) == cp {
+                    return self.primary_font.get().cloned();
+                }
+            }
         }
 
+        self.find_by_codepoint_slow(
+            font_context,
+            codepoint,
+            next_codepoint,
+            language,
+            next_is_selector,
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn find_by_codepoint_slow(
+        &self,
+        font_context: &FontContext,
+        codepoint: char,
+        next_codepoint: Option<char>,
+        language: Language,
+        next_is_selector: bool,
+    ) -> Option<FontRef> {
         let options = FallbackFontSelectionOptions::new(codepoint, next_codepoint, language);
 
         let should_look_for_small_caps = self.descriptor.variant == font_variant_caps::T::SmallCaps &&
@@ -979,7 +2107,7 @@ impl FontGroup {
         };
 
         let char_in_template =
-            |template: FontTemplateRef| template.char_in_unicode_range(options.character);
+            |template: &FontTemplateRef| template.char_in_unicode_range(options.character);
 
         if let Some(font) = self.find(
             font_context,
@@ -987,18 +2115,25 @@ impl FontGroup {
             &font_has_glyph_and_presentation,
             Some(options.character),
         ) {
-            if let Some((bits, bit)) = ascii_bit &&
+            if !next_is_selector &&
                 !should_look_for_small_caps &&
-                self.ascii_font.get_or_init(|| font.clone()) == &font
+                self.primary_font.get_or_init(|| font.clone()) == &font
             {
-                bits.fetch_or(bit, Ordering::Release);
+                let cp = codepoint as u32;
+                if cp < 256 {
+                    let bits = &self.latin1_characters[(cp >> 6) as usize];
+                    bits.fetch_or(1u64 << (cp & 63), Ordering::Release);
+                } else {
+                    let slot = ((cp ^ (cp >> 5)) & 31) as usize;
+                    self.extra_primary_characters[slot].store(cp, Ordering::Release);
+                }
             }
             return font_or_synthesized_small_caps(font);
         }
 
         let fallback_key = FallbackKey::new(&options);
         if let Some(fallback) = self.fallbacks.read().get(&fallback_key) &&
-            char_in_template(fallback.template.clone()) &&
+            char_in_template(&fallback.template) &&
             font_has_glyph_and_presentation(fallback)
         {
             return font_or_synthesized_small_caps(fallback.clone());
@@ -1036,7 +2171,16 @@ impl FontGroup {
     }
 
     /// Find the first available font in the group, or the first available fallback font.
+    #[inline]
     pub fn first(&self, font_context: &FontContext) -> Option<FontRef> {
+        self.first_font
+            .get_or_init(|| self.first_uncached(font_context))
+            .clone()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn first_uncached(&self, font_context: &FontContext) -> Option<FontRef> {
         // From https://drafts.csswg.org/css-fonts/#first-available-font:
         // > The first available font, used for example in the definition of font-relative lengths
         // > such as ex or in the definition of the line-height property, is defined to be the first
@@ -1044,7 +2188,7 @@ impl FontGroup {
         // > font families in the font-family list (or a user agent’s default font if none are
         // > available).
         // > Note: it does not matter whether that font actually has a glyph for the space character.
-        let space_in_template = |template: FontTemplateRef| template.char_in_unicode_range(' ');
+        let space_in_template = |template: &FontTemplateRef| template.char_in_unicode_range(' ');
         let font_predicate = |_: &FontRef| true;
         self.find(font_context, &space_in_template, &font_predicate, None)
             .or_else(|| {
@@ -1065,7 +2209,7 @@ impl FontGroup {
     fn find(
         &self,
         font_context: &FontContext,
-        template_predicate: &impl Fn(FontTemplateRef) -> bool,
+        template_predicate: &impl Fn(&FontTemplateRef) -> bool,
         font_predicate: &impl Fn(&FontRef) -> bool,
         text: Option<char>,
     ) -> Option<FontRef> {
@@ -1095,7 +2239,7 @@ impl FontGroup {
         &self,
         font_context: &FontContext,
         options: FallbackFontSelectionOptions,
-        template_predicate: &impl Fn(FontTemplateRef) -> bool,
+        template_predicate: &impl Fn(&FontTemplateRef) -> bool,
         font_predicate: &impl Fn(&FontRef) -> bool,
     ) -> Option<FontRef> {
         iter::once(FontFamilyDescriptor::default())
@@ -1149,28 +2293,23 @@ impl From<FontTemplateRef> for FontGroupFamilyTemplate {
 }
 
 impl FontGroupFamilyTemplate {
-    fn font(
-        &self,
-        font_context: &FontContext,
-        font_descriptor: &FontDescriptor,
-    ) -> Option<FontRef> {
-        self.font
-            .get_or_init(|| font_context.font(self.template.clone(), font_descriptor))
-            .clone()
-    }
-
     fn font_if_matches(
         &self,
         font_context: &FontContext,
         font_descriptor: &FontDescriptor,
-        template_predicate: &impl Fn(FontTemplateRef) -> bool,
+        template_predicate: &impl Fn(&FontTemplateRef) -> bool,
         font_predicate: &impl Fn(&FontRef) -> bool,
     ) -> Option<FontRef> {
-        if !template_predicate(self.template.clone()) {
+        if !template_predicate(&self.template) {
             return None;
         }
-        self.font(font_context, font_descriptor)
-            .filter(font_predicate)
+        // Sanderling: test `font_predicate` before cloning `FontRef` to avoid unnecessary
+        // atomic refcount traffic on non-matching templates.
+        self.font
+            .get_or_init(|| font_context.font(self.template.clone(), font_descriptor))
+            .as_ref()
+            .filter(|font| font_predicate(font))
+            .cloned()
     }
 }
 

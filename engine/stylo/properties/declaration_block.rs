@@ -240,6 +240,11 @@ pub struct PropertyDeclarationBlock {
     /// Set when a declaration is shared across elements and needs to be copied, even when not in
     /// the rule tree, e.g. via the style attribute or the XUL prototype caches.
     pub immutable: AtomicBool,
+
+    /// Sanderling: whether this declaration block is referenced by a persistent cross-reflow
+    /// style cache (MPC / RuleCache) and therefore requires copy-on-write cloning before any
+    /// CSSOM mutation.
+    cached_immutable: AtomicBool,
 }
 
 impl to_shmem::ToShmem for PropertyDeclarationBlock {
@@ -249,12 +254,14 @@ impl to_shmem::ToShmem for PropertyDeclarationBlock {
         let declarations_importance = self.declarations_importance.to_shmem(builder)?;
         let property_ids = self.property_ids.to_shmem(builder)?;
         let immutable = AtomicBool::new(true);
+        let cached_immutable = AtomicBool::new(true);
 
         Ok(ManuallyDrop::new(Self {
             declarations: ManuallyDrop::into_inner(declarations),
             declarations_importance: ManuallyDrop::into_inner(declarations_importance),
             property_ids: ManuallyDrop::into_inner(property_ids),
             immutable,
+            cached_immutable,
         }))
     }
 }
@@ -266,6 +273,7 @@ impl Clone for PropertyDeclarationBlock {
             declarations_importance: self.declarations_importance.clone(),
             property_ids: self.property_ids.clone(),
             immutable: AtomicBool::new(false),
+            cached_immutable: AtomicBool::new(false),
         }
     }
 }
@@ -274,7 +282,7 @@ impl PartialEq for PropertyDeclarationBlock {
     fn eq(&self, other: &Self) -> bool {
         // property_ids must be equal if declarations are equal, so we don't
         // need to compare them explicitly.
-        // immutable doesn't matter for equality either.
+        // immutable / cached_immutable don't matter for equality either.
         self.declarations == other.declarations
             && self.declarations_importance == other.declarations_importance
     }
@@ -419,6 +427,7 @@ impl PropertyDeclarationBlock {
             declarations_importance: SmallBitVec::new(),
             property_ids: PropertyDeclarationIdSet::default(),
             immutable: AtomicBool::new(false),
+            cached_immutable: AtomicBool::new(false),
         }
     }
 
@@ -433,7 +442,29 @@ impl PropertyDeclarationBlock {
             declarations_importance: SmallBitVec::from_elem(1, importance.important()),
             property_ids,
             immutable: AtomicBool::new(false),
+            cached_immutable: AtomicBool::new(false),
         }
+    }
+
+    /// Sanderling: marks this declaration block as cached in a persistent cross-reflow style
+    /// cache (MPC / RuleCache), requiring copy-on-write cloning before any CSSOM mutation.
+    #[inline]
+    pub fn mark_cached_immutable(&self) {
+        if !self
+            .cached_immutable
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.cached_immutable
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Sanderling: returns whether this declaration block has been marked immutable by a
+    /// persistent cross-reflow style cache and must be cloned before CSSOM mutation.
+    #[inline]
+    pub fn is_cached_immutable(&self) -> bool {
+        self.cached_immutable
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The declarations in this block
@@ -714,6 +745,133 @@ impl PropertyDeclarationBlock {
 
         self.declarations.push(declaration);
         self.declarations_importance.push(importance.important());
+        true
+    }
+
+    /// Sanderling: returns whether applying [`Self::set_longhand_fast`] with `declaration` and
+    /// `importance` would modify this block.
+    ///
+    /// Used on immutable/cached blocks under a read lock to skip copy-on-write cloning on no-ops.
+    #[inline]
+    pub fn would_longhand_update_change(
+        &self,
+        declaration: &PropertyDeclaration,
+        importance: Importance,
+    ) -> bool {
+        let id = declaration.id();
+        if !self.property_ids.contains(id) {
+            return true;
+        }
+        let important = importance.important();
+        if let Some(longhand_id) = id.as_longhand()
+            && let Some(logical_group) = longhand_id.logical_group()
+        {
+            let mut needs_append = false;
+            for (pos, decl) in self.declarations.iter().enumerate().rev() {
+                let Some(existing_id) = decl.id().as_longhand() else {
+                    continue;
+                };
+                if existing_id == longhand_id {
+                    if needs_append {
+                        return true;
+                    }
+                    return decl != declaration || self.declarations_importance[pos] != important;
+                }
+                if !needs_append
+                    && existing_id.logical_group() == Some(logical_group)
+                    && existing_id.is_logical() != longhand_id.is_logical()
+                {
+                    needs_append = true;
+                }
+            }
+            unreachable!("Longhand present in property_ids should be found in declarations");
+        }
+        self.declarations
+            .iter()
+            .enumerate()
+            .find(|&(_, decl)| decl.id() == id)
+            .is_none_or(|(pos, decl)| {
+                decl != declaration || self.declarations_importance[pos] != important
+            })
+    }
+
+    /// Sanderling: fast single-declaration CSSOM update bypassing `SourcePropertyDeclaration`
+    /// and `SourcePropertyDeclarationUpdate`, preserving exact CSSOM serialization order
+    /// (including logical-property-group reordering as in `prepare_for_update` + `update`).
+    ///
+    /// Returns `true` if the block was modified, `false` if nothing changed.
+    #[inline]
+    pub fn set_longhand_fast(
+        &mut self,
+        declaration: PropertyDeclaration,
+        importance: Importance,
+    ) -> bool {
+        let important = importance.important();
+        if !self.property_ids.contains(declaration.id()) {
+            self.property_ids.insert(declaration.id());
+            self.declarations.push(declaration);
+            self.declarations_importance.push(important);
+            return true;
+        }
+
+        if let Some(longhand_id) = declaration.id().as_longhand()
+            && let Some(logical_group) = longhand_id.logical_group()
+        {
+            let mut needs_append = false;
+            let mut found_pos = None;
+            for (pos, decl) in self.declarations.iter().enumerate().rev() {
+                let Some(existing_id) = decl.id().as_longhand() else {
+                    continue;
+                };
+                if existing_id == longhand_id {
+                    if !needs_append
+                        && *decl == declaration
+                        && self.declarations_importance[pos] == important
+                    {
+                        return false;
+                    }
+                    found_pos = Some(pos);
+                    break;
+                }
+                if !needs_append
+                    && existing_id.logical_group() == Some(logical_group)
+                    && existing_id.is_logical() != longhand_id.is_logical()
+                {
+                    needs_append = true;
+                }
+            }
+            let pos = found_pos
+                .expect("Longhand present in property_ids should be found in declarations");
+            if needs_append {
+                self.declarations.remove(pos);
+                self.declarations_importance.remove(pos);
+                self.declarations.push(declaration);
+                self.declarations_importance.push(important);
+            } else {
+                self.declarations[pos] = declaration;
+                self.declarations_importance.set(pos, important);
+            }
+            return true;
+        }
+
+        if let Some(pos) = self
+            .declarations
+            .iter()
+            .position(|decl| decl.id() == declaration.id())
+        {
+            if self.declarations[pos] == declaration
+                && self.declarations_importance[pos] == important
+            {
+                return false;
+            }
+            self.declarations[pos] = declaration;
+            self.declarations_importance.set(pos, important);
+            return true;
+        }
+
+        self.property_ids.insert(declaration.id());
+        self.declarations.push(declaration);
+        self.declarations_importance.push(important);
         true
     }
 
@@ -1063,6 +1221,7 @@ impl PropertyDeclarationBlock {
             property_ids,
             declarations_importance: SmallBitVec::from_elem(len, false),
             immutable: AtomicBool::new(false),
+            cached_immutable: AtomicBool::new(false),
         }
     }
 

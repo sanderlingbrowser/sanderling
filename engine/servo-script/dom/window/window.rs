@@ -103,7 +103,7 @@ use storage_traits::StorageThreads;
 use storage_traits::webstorage_thread::WebStorageType;
 use style::dom::OpaqueNode;
 use style::error_reporting::{ContextualParseError, ParseErrorReporter};
-use style::properties::PropertyId;
+use style::properties::{LonghandId, PropertyId};
 use style::properties::style_structs::Font;
 use style::selector_parser::{PseudoElement, SelectorParser};
 use style::str::HTML_SPACE_CHARACTERS;
@@ -326,6 +326,9 @@ const IDLE_CALLBACK_DELAY: Duration = Duration::from_millis(4);
 /// How long it waits again while the user types.
 const IDLE_CALLBACK_PAUSE: Duration = Duration::from_millis(50);
 
+/// Sanderling: how long the embedder's `GetWindowRect` answer stays cached on `Window`.
+const CLIENT_WINDOW_CACHE_TTL: Duration = Duration::from_millis(250);
+
 #[dom_struct]
 pub(crate) struct Window {
     globalscope: GlobalScope,
@@ -409,6 +412,11 @@ pub(crate) struct Window {
     /// The [`ViewportDetails`] of this [`Window`]'s frame.
     #[no_trace]
     viewport_details: Cell<ViewportDetails>,
+
+    /// Sanderling: cached answer of `EmbedderMsg::GetWindowRect` and when it arrived.
+    #[no_trace]
+    #[ignore_malloc_size_of = "Holds nothing on the heap"]
+    client_window_cache: Cell<Option<(DeviceIndependentIntRect, Instant)>>,
 
     /// A handle for communicating messages to the bluetooth thread.
     #[no_trace]
@@ -555,6 +563,10 @@ pub(crate) struct Window {
 
     /// Added for Sanderling: see [`Window::report_visible_area`].
     first_rendering: Cell<Option<Instant>>,
+
+    /// Sanderling: set once [`VisibleArea::Complete`] has been reported so subsequent frames skip
+    /// visible-area checks and IPC reports.
+    reported_visible_area_complete: Cell<bool>,
 
     /// Added for Sanderling: `None` until only fonts or pictures were missing in a report, then
     /// whether nothing has waited for them yet. See `ScriptThread::wait_for_first_pictures`.
@@ -2524,6 +2536,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
 
         let dpr = self.device_pixel_ratio();
         let size = Size2D::new(width, height).to_f32() * dpr;
+        self.client_window_cache.set(None);
         self.send_to_embedder(EmbedderMsg::ResizeTo(self.webview_id(), size.to_i32()));
     }
 
@@ -2540,6 +2553,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         // TODO determine if this operation is allowed
         let dpr = self.device_pixel_ratio();
         let point = Point2D::new(x, y).to_f32() * dpr;
+        self.client_window_cache.set(None);
         let msg = EmbedderMsg::MoveTo(self.webview_id(), point.to_i32());
         self.send_to_embedder(msg);
     }
@@ -3010,11 +3024,21 @@ impl Window {
     }
 
     fn client_window(&self) -> DeviceIndependentIntRect {
+        // Sanderling: scripts read outerWidth/outerHeight/screenX/screenY back-to-back;
+        // cache briefly to avoid repeated synchronous IPC roundtrips to the embedder.
+        if let Some((rect, since)) = self.client_window_cache.get() &&
+            since.elapsed() < CLIENT_WINDOW_CACHE_TTL
+        {
+            return rect;
+        }
+
         let (sender, receiver) = generic_channel::channel().expect("Failed to create IPC channel!");
 
         self.send_to_embedder(EmbedderMsg::GetWindowRect(self.webview_id(), sender));
 
-        receiver.recv().unwrap_or_default()
+        let rect = receiver.recv().unwrap_or_default();
+        self.client_window_cache.set(Some((rect, Instant::now())));
+        rect
     }
 
     /// Prepares to tick animations and then does a reflow which also advances the
@@ -3081,7 +3105,11 @@ impl Window {
             selection.update_overlaps_document_selection_flags(cx.no_gc());
         }
 
-        document.make_late_shadow_trees(cx);
+        // Sanderling: only materialize late `<input>` UA shadow trees when the reflow needs box or
+        // fragment layout, not during pure style queries.
+        if reflow_goal_needs_layout(&reflow_goal) {
+            document.make_late_shadow_trees(cx);
+        }
         self.hide_what_is_new(cx.no_gc());
         let restyle_reason = document.restyle_reason(cx.no_gc());
         document.clear_restyle_reasons();
@@ -3224,7 +3252,12 @@ impl Window {
                 .handle_new_iframe_sizes_after_layout(cx, self, iframe_sizes);
         }
 
-        document.update_animations_post_reflow();
+        // Sanderling: when layout was deferred by a style-only flush, newly styled elements
+        // do not have boxes yet, so skip `!is_shown` animation cancellation until layout runs.
+        let layout_was_deferred = reflow_result
+            .reflow_phases_run
+            .contains(ReflowPhasesRun::DeferredLayout);
+        document.update_animations_post_reflow(layout_was_deferred);
 
         (
             reflow_result.reflow_phases_run,
@@ -3299,7 +3332,7 @@ impl Window {
     /// complete, so that it can show it all at once and not piece by piece. Call this after each
     /// rendering. The painter does not wait long, so neither does this look for long.
     pub(crate) fn report_visible_area(&self, no_gc: &NoGC) {
-        if !self.is_top_level() {
+        if !self.is_top_level() || self.reported_visible_area_complete.get() {
             return;
         }
         let Some(first_rendering) = self.first_rendering.get() else {
@@ -3316,6 +3349,9 @@ impl Window {
                     self.is_visible_area_filled()))
         {
             self.wants_first_pictures.set(Some(true));
+        }
+        if visible_area == VisibleArea::Complete {
+            self.reported_visible_area_complete.set(true);
         }
         self.paint_api()
             .report_visible_area(self.webview_id(), self.pipeline_id(), visible_area);
@@ -3365,6 +3401,10 @@ impl Window {
             .any(|image| is_visible(&image.node))
         {
             return VisibleArea::WithoutPictures;
+        }
+        // Sanderling: O(1) fast path when no connected `<img>` in this document is loading.
+        if document.loading_images_count() == 0 {
+            return VisibleArea::Complete;
         }
         let are_images_missing = document
             .upcast::<Node>()
@@ -3470,16 +3510,40 @@ impl Window {
             return;
         }
         parent_window.flush_ancestor_layouts_if_necessary(cx);
-        if parent_window
+        // Sanderling: also flush ancestor windows that have deferred layout damage from a
+        // style-only flush so descendant iframes observe updated sizes.
+        let parent_needs_flush = parent_window
             .document_unrooted(cx.no_gc())
             .restyle_reason(cx.no_gc())
-            .needs_restyle()
-        {
+            .needs_restyle() ||
+            parent_window.layout().has_pending_layout_damage();
+        if parent_needs_flush {
             parent_window.reflow(
                 cx,
                 ReflowGoal::LayoutQuery(QueryMsg::FlushForUpdateTheRenderingQuery),
             );
         }
+    }
+
+    /// Sanderling: returns `true` when no ancestor window has pending restyles or deferred layout
+    /// damage that could resize this iframe's viewport.
+    pub(crate) fn ancestor_layouts_are_clean(&self) -> bool {
+        let mut current = self.parent_info;
+        while let Some(parent_pipeline_id) = current {
+            let Some(parent_window) = ScriptThread::find_window(parent_pipeline_id) else {
+                break;
+            };
+            let parent_doc = parent_window.Document();
+            if parent_doc.is_safe_to_run_script_or_layout() && !parent_doc.is_render_blocked() {
+                if parent_doc.needs_restyle_any() ||
+                    parent_window.layout().has_pending_layout_damage()
+                {
+                    return false;
+                }
+            }
+            current = parent_window.parent_info;
+        }
+        true
     }
 
     /// Trigger a reflow that is required by certain queries.
@@ -3689,6 +3753,32 @@ impl Window {
             animations,
             document.current_animation_timeline_value(),
         ))
+    }
+
+    /// Sanderling: element-aware `getComputedStyle` query that skips full-document style reflow
+    /// when `property` does not depend on layout geometry and `element` plus its flat-tree
+    /// ancestors / preceding siblings are already styled and clean.
+    pub(crate) fn resolved_style_query_for_element(
+        &self,
+        element: &Element,
+        pseudo: Option<PseudoElement>,
+        property: PropertyId,
+    ) -> String {
+        let document = self.Document();
+        let can_skip = !resolved_style_property_needs_layout(&property) &&
+            document.can_skip_style_reflow_for_element(element);
+        if !can_skip {
+            self.layout_reflow_deprecated(QueryMsg::ResolvedStyleQuery(property.clone()));
+        }
+
+        let animations = document.animation_manager().sets();
+        self.layout.borrow().query_resolved_style(
+            element.upcast::<Node>().to_trusted_node_address(),
+            pseudo,
+            property,
+            animations,
+            document.current_animation_timeline_value(),
+        )
     }
 
     pub(crate) fn accesskit_node_query(
@@ -4025,6 +4115,8 @@ impl Window {
     /// triggering a reflow if any change occurred.
     pub(crate) fn set_viewport_details(&self, viewport_details: ViewportDetails) {
         self.viewport_details.set(viewport_details);
+        // Sanderling: viewport/scale changes invalidate the cached outer window rect.
+        self.client_window_cache.set(None);
         if !self.layout_mut().set_viewport_details(viewport_details) {
             return;
         }
@@ -4803,6 +4895,7 @@ impl Window {
             unhandled_resize_event: Default::default(),
             viewport_details_at_last_resize_steps: Cell::new(viewport_details),
             viewport_details: Cell::new(viewport_details),
+            client_window_cache: Cell::new(None),
             layout_blocker: Cell::new(LayoutBlocker::WaitingForParse),
             current_state: Cell::new(WindowState::Alive),
             #[cfg(feature = "devtools")]
@@ -4850,6 +4943,7 @@ impl Window {
             script_window_proxies: ScriptThread::window_proxies(),
             has_pending_screenshot_readiness_request: Default::default(),
             first_rendering: Default::default(),
+            reported_visible_area_complete: Cell::new(false),
             wants_first_pictures: Default::default(),
             visual_viewport: Default::default(),
             weak_script_thread,
@@ -5088,6 +5182,70 @@ impl ParseErrorReporter for CSSErrorReporter {
             location.column,
             error.to_string(),
         ));
+    }
+}
+
+/// Sanderling: returns `true` when `getComputedStyle` for `property` depends on box/fragment
+/// layout geometry, matching `ReflowPhases::necessary` in `servo-layout`.
+fn resolved_style_property_needs_layout(property: &PropertyId) -> bool {
+    match property {
+        PropertyId::Custom(_) => false,
+        PropertyId::NonCustom(id) => match id.longhand_or_shorthand() {
+            Err(_) => false,
+            Ok(longhand) => matches!(
+                longhand,
+                LonghandId::Top |
+                    LonghandId::Right |
+                    LonghandId::Bottom |
+                    LonghandId::Left |
+                    LonghandId::InsetBlockStart |
+                    LonghandId::InsetBlockEnd |
+                    LonghandId::InsetInlineStart |
+                    LonghandId::InsetInlineEnd |
+                    LonghandId::Transform |
+                    LonghandId::GridTemplateRows |
+                    LonghandId::GridTemplateColumns |
+                    LonghandId::Width |
+                    LonghandId::Height |
+                    LonghandId::InlineSize |
+                    LonghandId::BlockSize |
+                    LonghandId::MinWidth |
+                    LonghandId::MinHeight |
+                    LonghandId::MinInlineSize |
+                    LonghandId::MinBlockSize |
+                    LonghandId::MarginTop |
+                    LonghandId::MarginRight |
+                    LonghandId::MarginBottom |
+                    LonghandId::MarginLeft |
+                    LonghandId::MarginBlockStart |
+                    LonghandId::MarginBlockEnd |
+                    LonghandId::MarginInlineStart |
+                    LonghandId::MarginInlineEnd |
+                    LonghandId::PaddingTop |
+                    LonghandId::PaddingRight |
+                    LonghandId::PaddingBottom |
+                    LonghandId::PaddingLeft |
+                    LonghandId::PaddingBlockStart |
+                    LonghandId::PaddingBlockEnd |
+                    LonghandId::PaddingInlineStart |
+                    LonghandId::PaddingInlineEnd
+            ),
+        },
+    }
+}
+
+/// Sanderling: returns `false` for style-only queries that do not build box or fragment trees,
+/// matching `ReflowPhases::necessary` in `servo-layout`.
+fn reflow_goal_needs_layout(reflow_goal: &ReflowGoal) -> bool {
+    match reflow_goal {
+        ReflowGoal::LayoutQuery(query) => match query {
+            QueryMsg::StyleQuery | QueryMsg::ResolvedFontStyleQuery => false,
+            QueryMsg::ResolvedStyleQuery(property) => {
+                resolved_style_property_needs_layout(property)
+            },
+            _ => true,
+        },
+        ReflowGoal::UpdateScrollNode(..) | ReflowGoal::UpdateTheRendering => true,
     }
 }
 

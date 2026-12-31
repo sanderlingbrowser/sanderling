@@ -30,12 +30,12 @@ use crate::render_task::{RenderTaskAddress, RenderTaskKind};
 use crate::renderer::{BlendMode, GpuBufferAddress, GpuBufferBlockF, GpuBufferBuilder, ShaderColorMode};
 use crate::renderer::MAX_VERTEX_TEXTURE_WIDTH;
 use crate::resource_cache::{GlyphFetchResult, ImageProperties};
-use crate::space::SpaceMapper;
+use crate::space::{fast_round_f32, SpaceMapper};
 use crate::transform::{GpuTransformId, TransformPalette, TransformMetadata};
 use crate::visibility::{PrimitiveVisibilityFlags, DrawState};
 use smallvec::SmallVec;
 use std::{f32, i32, usize};
-use crate::util::{project_rect, MaxRect, ScaleOffset};
+use crate::util::{project_rect, MaxRect, PointHelpers, ScaleOffset, VectorHelpers};
 use crate::segment::EdgeMask;
 
 
@@ -1800,7 +1800,8 @@ impl BatchBuilder {
                     local_rect: run_scratch.local_rect,
                     specific_prim_address: run_scratch.gpu_address.as_int(),
                     user_data: [
-                        (run_scratch.raster_scale * 65535.0).round() as i32,
+                        // Sanderling: inline SSE2 rounding avoiding MSVCRT `roundf` -> `_fd_int`.
+                        fast_round_f32(run_scratch.raster_scale * 65535.0) as i32,
                         run_scratch.local_raster as i32,
                         0,
                         0,
@@ -1913,12 +1914,13 @@ impl BatchBuilder {
                                             break;
                                         }
                                     };
-                                    let raster_glyph_offset = (transformed_offset + snap_bias).floor();
+                                    // Sanderling: inline SSE2 floor avoiding MSVCRT `floorf` -> `_fd_int` per glyph.
+                                    let raster_glyph_offset = (transformed_offset + snap_bias).fast_floor();
                                     let raster_text_offset = (
                                         glyph_transform.transform_vector2d(text_offset) +
                                         glyph_translation +
                                         DeviceVector2D::new(0.5, 0.5)
-                                    ).floor() - glyph_translation;
+                                    ).fast_floor() - glyph_translation;
 
                                     let device_glyph_rect = DeviceRect::from_origin_and_size(
                                         glyph.offset + raster_glyph_offset.to_vector() + raster_text_offset,
@@ -1951,7 +1953,8 @@ impl BatchBuilder {
                                 for glyph in glyphs {
                                     let glyph_offset = prim_data.glyphs[glyph.index_in_text_run as usize].point + prim_header.local_rect.min.to_vector();
                                     let glyph_scale = LayoutToDeviceScale::new(glyph_raster_scale / glyph.scale);
-                                    let raster_glyph_offset = (glyph_offset * LayoutToDeviceScale::new(glyph_raster_scale) + snap_bias).floor() / glyph.scale;
+                                    // Sanderling: inline SSE2 floor avoiding MSVCRT `floorf` -> `_fd_int` per glyph.
+                                    let raster_glyph_offset = (glyph_offset * LayoutToDeviceScale::new(glyph_raster_scale) + snap_bias).fast_floor() / glyph.scale;
                                     let local_glyph_rect = LayoutRect::from_origin_and_size(
                                         (glyph.offset + raster_glyph_offset.to_vector()) / glyph_scale + text_offset,
                                         glyph.size.to_f32() / glyph_scale,

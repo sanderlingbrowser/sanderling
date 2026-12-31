@@ -275,6 +275,28 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
             return; // Paint nothing if gradient size is zero.
         }
 
+        // Sanderling: dispatch single full circles through the backend circle fast path.
+        if matches!(fill_rule, FillRule::Nonzero) &&
+            let Some((center, radius)) = path.simple_circle()
+        {
+            self.maybe_bound_shape_with_pattern(
+                style,
+                composition_options,
+                &path.bounding_box(),
+                transform,
+                |self_, style| {
+                    self_.draw_target.fill_circle(
+                        center,
+                        radius,
+                        style,
+                        composition_options,
+                        transform,
+                    )
+                },
+            );
+            return;
+        }
+
         self.maybe_bound_shape_with_pattern(
             style,
             composition_options,
@@ -299,6 +321,27 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
     ) {
         if style.is_zero_size_gradient() {
             return; // Paint nothing if gradient size is zero.
+        }
+
+        // Sanderling: dispatch single full circles through the backend circle fast path.
+        if let Some((center, radius)) = path.simple_circle() {
+            self.maybe_bound_shape_with_pattern(
+                style,
+                composition_options,
+                &path.bounding_box(),
+                transform,
+                |self_, style| {
+                    self_.draw_target.stroke_circle(
+                        center,
+                        radius,
+                        style,
+                        line_options,
+                        composition_options,
+                        transform,
+                    );
+                },
+            );
+            return;
         }
 
         self.maybe_bound_shape_with_pattern(
@@ -330,9 +373,15 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
             .max(MIN_WR_IMAGE_SIZE);
 
         // Step 1. Clear canvas's bitmap to transparent black.
-        self.draw_target = self
-            .draw_target
-            .create_similar_draw_target(&Size2D::new(size.width, size.height).cast());
+        // Sanderling: when the size is unchanged, reset in place instead of recreating the target
+        // (and tearing down/respawning its worker thread pool).
+        if size == self.draw_target.get_size().to_u64() && size.width > 0 && size.height > 0 {
+            self.draw_target.reset();
+        } else {
+            self.draw_target = self
+                .draw_target
+                .create_similar_draw_target(&Size2D::new(size.width, size.height).cast());
+        }
 
         self.update_image_rendering(None);
     }

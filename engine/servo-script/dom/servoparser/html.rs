@@ -13,6 +13,7 @@ use html5ever::serialize::{AttrRef, Serialize, Serializer, TraversalScope};
 use html5ever::tokenizer::{Tokenizer as HtmlTokenizer, TokenizerOpts};
 use html5ever::tree_builder::{QuirksMode as HTML5EverQuirksMode, TreeBuilder, TreeBuilderOpts};
 use html5ever::{QualName, local_name, ns};
+use js::context::{JSContext, NoGC};
 use markup5ever::TokenizerResult;
 use script_bindings::script_runtime::temp_cx;
 use script_bindings::trace::CustomTraceable;
@@ -276,6 +277,303 @@ impl Iterator for SerializationIterator {
 
         Some(res)
     }
+}
+
+/// Sanderling: maximum nesting depth handled by the recursive fast HTML5 serializer before
+/// falling back to the heap-stack `SerializationIterator` + `HtmlSerializer`.
+const MAX_FAST_SERIALIZE_DEPTH: usize = 256;
+
+/// Sanderling: HTML namespace elements whose direct text children are serialized unescaped
+/// (matching `html5ever::serialize::HtmlSerializer` with `SerializeOpts::default()`, where
+/// `scripting_enabled` is `true`).
+#[inline]
+fn is_raw_text_html_tag(local: &LocalName) -> bool {
+    matches!(
+        *local,
+        local_name!("style") |
+            local_name!("script") |
+            local_name!("xmp") |
+            local_name!("iframe") |
+            local_name!("noembed") |
+            local_name!("noframes") |
+            local_name!("plaintext") |
+            local_name!("noscript")
+    )
+}
+
+/// Sanderling: append HTML text node data with WHATWG escaping (`&`, `<`, `>`, U+00A0).
+/// Uses a pure read-only byte scan so clean text is copied in a single bulk `push_str`.
+#[inline]
+fn push_escaped_text(out: &mut String, text: &str) {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    let mut scan = 0;
+    while let Some(rel) = bytes[scan..]
+        .iter()
+        .position(|&b| matches!(b, b'&' | b'<' | b'>' | 0xC2))
+    {
+        let pos = scan + rel;
+        let replacement = match bytes[pos] {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            0xC2 => {
+                if bytes.get(pos + 1) == Some(&0xA0) {
+                    out.push_str(&text[start..pos]);
+                    out.push_str("&nbsp;");
+                    start = pos + 2;
+                    scan = start;
+                } else {
+                    scan = pos + 1;
+                }
+                continue;
+            },
+            _ => unreachable!(),
+        };
+        out.push_str(&text[start..pos]);
+        out.push_str(replacement);
+        start = pos + 1;
+        scan = start;
+    }
+    if start < bytes.len() {
+        out.push_str(&text[start..]);
+    }
+}
+
+/// Sanderling: append HTML attribute value with WHATWG / html5ever 0.40 escaping
+/// (`&`, `"`, `<`, `>`, U+00A0). Clean values are copied in a single bulk `push_str`.
+#[inline]
+fn push_escaped_attr(out: &mut String, value: &str) {
+    let bytes = value.as_bytes();
+    let mut start = 0;
+    let mut scan = 0;
+    while let Some(rel) = bytes[scan..]
+        .iter()
+        .position(|&b| matches!(b, b'&' | b'"' | b'<' | b'>' | 0xC2))
+    {
+        let pos = scan + rel;
+        let replacement = match bytes[pos] {
+            b'&' => "&amp;",
+            b'"' => "&quot;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            0xC2 => {
+                if bytes.get(pos + 1) == Some(&0xA0) {
+                    out.push_str(&value[start..pos]);
+                    out.push_str("&nbsp;");
+                    start = pos + 2;
+                    scan = start;
+                } else {
+                    scan = pos + 1;
+                }
+                continue;
+            },
+            _ => unreachable!(),
+        };
+        out.push_str(&value[start..pos]);
+        out.push_str(replacement);
+        start = pos + 1;
+        scan = start;
+    }
+    if start < bytes.len() {
+        out.push_str(&value[start..]);
+    }
+}
+
+fn serialize_children_fast(
+    no_gc: &NoGC,
+    parent: &Node,
+    raw_text: bool,
+    depth: usize,
+    out: &mut String,
+) -> bool {
+    let mut child = parent.get_first_child_unrooted(no_gc);
+    while let Some(node) = child {
+        if !serialize_node_fast(no_gc, &node, raw_text, depth, out) {
+            return false;
+        }
+        child = node.get_next_sibling_unrooted(no_gc);
+    }
+    true
+}
+
+fn serialize_node_fast(
+    no_gc: &NoGC,
+    node: &Node,
+    raw_text: bool,
+    depth: usize,
+    out: &mut String,
+) -> bool {
+    match node.type_id() {
+        NodeTypeId::Element(_) => {
+            let element = node.downcast::<Element>().unwrap();
+            serialize_element_fast(no_gc, element, depth, out)
+        },
+        NodeTypeId::CharacterData(CharacterDataTypeId::Text(_)) => {
+            let cdata = node.downcast::<CharacterData>().unwrap();
+            let data = cdata.data();
+            if raw_text {
+                out.push_str(&data);
+            } else {
+                push_escaped_text(out, &data);
+            }
+            true
+        },
+        NodeTypeId::CharacterData(CharacterDataTypeId::Comment) => {
+            let cdata = node.downcast::<CharacterData>().unwrap();
+            out.push_str("<!--");
+            out.push_str(&cdata.data());
+            out.push_str("-->");
+            true
+        },
+        NodeTypeId::DocumentType => {
+            let doctype = node.downcast::<DocumentType>().unwrap();
+            out.push_str("<!DOCTYPE ");
+            out.push_str(&doctype.name().str());
+            out.push('>');
+            true
+        },
+        NodeTypeId::CharacterData(CharacterDataTypeId::ProcessingInstruction) => {
+            let pi = node.downcast::<ProcessingInstruction>().unwrap();
+            let data = pi.upcast::<CharacterData>().data();
+            out.push_str("<?");
+            out.push_str(&pi.target().str());
+            out.push(' ');
+            out.push_str(&data);
+            out.push('>');
+            true
+        },
+        NodeTypeId::DocumentFragment(_) | NodeTypeId::Attr => true,
+        NodeTypeId::Document(_) => false,
+    }
+}
+
+fn serialize_element_fast(
+    no_gc: &NoGC,
+    element: &Element,
+    depth: usize,
+    out: &mut String,
+) -> bool {
+    if depth >= MAX_FAST_SERIALIZE_DEPTH || element.is::<HTMLTemplateElement>() {
+        return false;
+    }
+
+    let ns = element.namespace();
+    if !matches!(*ns, ns!(html) | ns!(mathml) | ns!(svg)) {
+        return false;
+    }
+
+    let local = element.local_name();
+    out.push('<');
+    out.push_str(local);
+
+    // The "is" value of an element is treated as if it was an attribute and serialized before all
+    // other attributes. If the element already has an "is" attribute then the "is" value is ignored.
+    if let Some(is_value) = element.get_is() &&
+        !element.has_attribute(&LocalName::from("is"))
+    {
+        out.push_str(" is=\"");
+        push_escaped_attr(out, &is_value);
+        out.push('"');
+    }
+
+    {
+        let attrs = element.attrs().borrow();
+        for attr in attrs.iter() {
+            out.push(' ');
+            match *attr.namespace() {
+                ns!() => {},
+                ns!(xml) => out.push_str("xml:"),
+                ns!(xmlns) => {
+                    if *attr.local_name() != local_name!("xmlns") {
+                        out.push_str("xmlns:");
+                    }
+                },
+                ns!(xlink) => out.push_str("xlink:"),
+                _ => return false,
+            }
+            out.push_str(attr.local_name());
+            out.push_str("=\"");
+            push_escaped_attr(out, attr.value().as_ref());
+            out.push('"');
+        }
+    }
+
+    out.push('>');
+
+    if element.is_void() {
+        return true;
+    }
+
+    let child_raw_text = *ns == ns!(html) && is_raw_text_html_tag(local);
+    if !serialize_children_fast(no_gc, element.upcast(), child_raw_text, depth + 1, out) {
+        return false;
+    }
+
+    out.push_str("</");
+    out.push_str(local);
+    out.push('>');
+    true
+}
+
+/// Sanderling: zero-root direct-to-`String` HTML5 serializer avoiding `DomRoot`s, `temp_cx()`,
+/// per-element attribute `Vec` / `QualName` / `AttrValue` cloning, and UTF-8 revalidation.
+/// Returns `None` to fall back to `html5ever::serialize::HtmlSerializer` for shadow roots,
+/// nested `<template>` elements, non-standard namespaces, or trees deeper than
+/// `MAX_FAST_SERIALIZE_DEPTH`.
+pub(crate) fn serialize_html_fast(
+    cx: &mut JSContext,
+    node: &Node,
+    traversal_scope: &TraversalScope,
+    serialize_shadow_roots: bool,
+    shadow_roots: &[DomRoot<ShadowRoot>],
+) -> Option<String> {
+    if serialize_shadow_roots || !shadow_roots.is_empty() {
+        return None;
+    }
+
+    let (skip_first, initial_raw_text) = match traversal_scope {
+        IncludeNode => (
+            node.is::<DocumentFragment>() || node.is::<Document>(),
+            false,
+        ),
+        TraversalScope::ChildrenOnly(None) => (true, false),
+        TraversalScope::ChildrenOnly(Some(qname)) => {
+            if !matches!(qname.ns, ns!(html) | ns!(mathml) | ns!(svg)) {
+                return None;
+            }
+            (true, is_raw_text_html_tag(&qname.local))
+        },
+    };
+
+    // Resolve root `<template>` contents before entering the `NoGC` unrooted walk.
+    let template_content;
+    let root_node: &Node = if skip_first {
+        if node.downcast::<Element>().is_some_and(Element::is_void) {
+            return Some(String::new());
+        }
+        if let Some(template) = node.downcast::<HTMLTemplateElement>() {
+            template_content = template.Content(cx);
+            template_content.upcast()
+        } else {
+            node
+        }
+    } else {
+        node
+    };
+
+    let no_gc = cx.no_gc();
+    if skip_first && root_node.get_first_child_unrooted(no_gc).is_none() {
+        return Some(String::new());
+    }
+
+    let mut out = String::with_capacity(64);
+    let ok = if skip_first {
+        serialize_children_fast(no_gc, root_node, initial_raw_text, 0, &mut out)
+    } else {
+        serialize_node_fast(no_gc, root_node, initial_raw_text, 0, &mut out)
+    };
+    ok.then_some(out)
 }
 
 /// <https://html.spec.whatwg.org/multipage/#html-fragment-serialisation-algorithm>

@@ -3,7 +3,6 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Cell;
-use std::vec::IntoIter;
 
 use app_units::Au;
 use fonts::FontRef;
@@ -11,13 +10,14 @@ use layout_api::LayoutNode;
 use malloc_size_of_derive::MallocSizeOf;
 use script::layout_dom::ServoLayoutNode;
 use servo_arc::Arc as ServoArc;
+use smallvec::SmallVec;
 use style::Zero;
 use style::computed_values::alignment_baseline::T as AlignmentBaseline;
 use style::computed_values::baseline_source::T as BaselineSource;
 use style::computed_values::box_decoration_break::T as BoxDecorationBreak;
 use style::context::SharedStyleContext;
 use style::properties::ComputedValues;
-use style::values::computed::{BaselineShift, LengthPercentage};
+use style::values::computed::{BaselineShift, LengthPercentage, Margin};
 
 use super::{
     InlineContainerState, InlineContainerStateFlags, SharedInlineStyles,
@@ -140,9 +140,9 @@ impl InlineBoxes {
         &self,
         from: Option<InlineBoxIdentifier>,
         to: InlineBoxIdentifier,
-    ) -> IntoIter<InlineBoxTreePathToken> {
+    ) -> SmallVec<[InlineBoxTreePathToken; 8]> {
         if from == Some(to) {
-            return Vec::new().into_iter();
+            return SmallVec::new();
         }
 
         let mut from_index = match from {
@@ -164,7 +164,9 @@ impl InlineBoxes {
             to_index += 1;
         }
 
-        let mut path = Vec::with_capacity(from_index.abs_diff(to_index));
+        // Sanderling: use SmallVec to avoid heap allocation on shallow inline box transitions.
+        let mut path: SmallVec<[InlineBoxTreePathToken; 8]> =
+            SmallVec::with_capacity(from_index.abs_diff(to_index));
         let min = from_index.min(to_index);
         let max = from_index.max(to_index);
 
@@ -184,7 +186,7 @@ impl InlineBoxes {
             }
         }
 
-        path.into_iter()
+        path
     }
 }
 
@@ -336,6 +338,27 @@ fn inline_box_style_breaks_shaping(style: &ComputedValues) -> (bool, bool) {
         style.get_alignment_baseline() != &AlignmentBaseline::Baseline
     {
         return (true, true);
+    }
+
+    // Sanderling: fast path for horizontal writing modes avoids cloning the Padding struct and
+    // computing unused block-axis border/padding/margin sides.
+    if style.writing_mode.is_horizontal() {
+        let border = style.get_border();
+        let padding = style.get_padding();
+        let margin = style.get_margin();
+        let left = (!border.border_left_style.none_or_hidden() &&
+            !border.border_left_width.0.is_zero()) ||
+            !padding.padding_left.0.is_zero() ||
+            matches!(&margin.margin_left, Margin::LengthPercentage(v) if !v.is_zero());
+        let right = (!border.border_right_style.none_or_hidden() &&
+            !border.border_right_width.0.is_zero()) ||
+            !padding.padding_right.0.is_zero() ||
+            matches!(&margin.margin_right, Margin::LengthPercentage(v) if !v.is_zero());
+        return if style.writing_mode.is_bidi_ltr() {
+            (left, right)
+        } else {
+            (right, left)
+        };
     }
 
     let layout_style = LayoutStyle::Default(style);

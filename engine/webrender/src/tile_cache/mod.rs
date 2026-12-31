@@ -39,10 +39,10 @@ use crate::profiler::TransactionProfile;
 use crate::renderer::GpuBufferBuilderF;
 use crate::resource_cache::{ResourceCache, ImageRequest};
 use crate::scene_building::SliceFlags;
-use crate::space::SpaceMapper;
+use crate::space::{fast_ceil_f32, fast_floor_f32, SpaceMapper};
 use crate::spatial_tree::{SpatialNodeIndex, SpatialTree};
 use crate::surface::{SubpixelMode, SurfaceInfo};
-use crate::util::{ScaleOffset, MatrixHelpers, MaxRect};
+use crate::util::{MatrixHelpers, MaxRect, RectHelpers, ScaleOffset};
 use crate::visibility::{FrameVisibilityContext, FrameVisibilityState, DrawState, PrimitiveVisibilityFlags};
 use euclid::approxeq::ApproxEq;
 use euclid::Box2D;
@@ -410,9 +410,10 @@ impl Tile {
         // is just to deal with float accuracy. However, the valid rect is not
         // always aligned to a device pixel. To handle this, round out to get all
         // required pixels, and intersect with the tile device rect.
-        let device_rect = (self.world_tile_rect * ctx.global_device_pixel_scale).round();
+        // Sanderling: inline SSE2 round/round_out avoiding MSVCRT `_fd_int`.
+        let device_rect = (self.world_tile_rect * ctx.global_device_pixel_scale).fast_round();
         self.device_valid_rect = (self.world_valid_rect * ctx.global_device_pixel_scale)
-            .round_out()
+            .fast_round_out()
             .intersection(&device_rect)
             .unwrap_or_else(DeviceRect::zero);
 
@@ -1003,14 +1004,15 @@ impl TileCacheInstance {
         rect: &PictureRect,
     ) -> (TileOffset, TileOffset) {
         // Get the tile coordinates in the picture space.
+        // Sanderling: inline SSE2 floor/ceil avoiding MSVCRT `_fd_int` per visible primitive.
         let mut p0 = TileOffset::new(
-            (rect.min.x / self.tile_size.width).floor() as i32,
-            (rect.min.y / self.tile_size.height).floor() as i32,
+            fast_floor_f32(rect.min.x / self.tile_size.width) as i32,
+            fast_floor_f32(rect.min.y / self.tile_size.height) as i32,
         );
 
         let mut p1 = TileOffset::new(
-            (rect.max.x / self.tile_size.width).ceil() as i32,
-            (rect.max.y / self.tile_size.height).ceil() as i32,
+            fast_ceil_f32(rect.max.x / self.tile_size.width) as i32,
+            fast_ceil_f32(rect.max.y / self.tile_size.height) as i32,
         );
 
         // Clamp the tile coordinates here to avoid looping over irrelevant tiles later on.
@@ -1332,11 +1334,11 @@ impl TileCacheInstance {
         let p0 = needed_rect_in_pic_space.min;
         let p1 = needed_rect_in_pic_space.max;
 
-        let x0 = (p0.x / self.tile_size.width).floor() as i32;
-        let x1 = (p1.x / self.tile_size.width).ceil() as i32;
+        let x0 = fast_floor_f32(p0.x / self.tile_size.width) as i32;
+        let x1 = fast_ceil_f32(p1.x / self.tile_size.width) as i32;
 
-        let y0 = (p0.y / self.tile_size.height).floor() as i32;
-        let y1 = (p1.y / self.tile_size.height).ceil() as i32;
+        let y0 = fast_floor_f32(p0.y / self.tile_size.height) as i32;
+        let y1 = fast_ceil_f32(p1.y / self.tile_size.height) as i32;
 
         let new_tile_rect = TileRect {
             min: TileOffset::new(x0, y0),
@@ -1884,7 +1886,7 @@ impl TileCacheInstance {
             compositor_transform_index,
         ).size();
 
-        let clip_rect = (world_clip_rect * frame_context.global_device_pixel_scale).round();
+        let clip_rect = (world_clip_rect * frame_context.global_device_pixel_scale).fast_round();
 
 
         let mut compositor_clip_index = None;

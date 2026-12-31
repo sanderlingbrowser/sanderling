@@ -45,6 +45,10 @@ pub(crate) fn dispose<T: Send + 'static>(garbage: T, size: usize) {
 /// Collect unused rules, but only while nothing is being freed, because a [`RuleTree`] must not
 /// be in use on another thread then. Skipped rules are collected after a later layout.
 pub(crate) fn collect_unused_rules(rule_tree: &RuleTree) {
+    // Sanderling: avoid acquiring the global `BUSY` mutex when the rule tree does not need GC.
+    if !rule_tree.needs_gc() {
+        return;
+    }
     match BUSY.try_lock() {
         Ok(_guard) => rule_tree.maybe_gc(),
         Err(TryLockError::Poisoned(_guard)) => rule_tree.maybe_gc(),

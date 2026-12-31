@@ -114,7 +114,7 @@ fn distribute_one_chunk<'a, 'scope, E, D>(
 }
 
 /// Distributes all items into the thread pool, in `work_unit_max` chunks.
-fn distribute_work<'a, 'scope, E, D>(
+pub(crate) fn distribute_work<'a, 'scope, E, D>(
     mut items: impl Iterator<Item = SendNode<E::ConcreteNode>>,
     traversal_root: OpaqueNode,
     work_unit_max: usize,

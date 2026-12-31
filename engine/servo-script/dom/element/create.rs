@@ -120,7 +120,7 @@ use crate::dom::svg::svguseelement::SVGUseElement;
 use crate::event_loop::script_thread::ScriptThread;
 use crate::realms::enter_auto_realm;
 
-fn create_svg_element(
+pub(crate) fn create_svg_element(
     cx: &mut JSContext,
     name: QualName,
     prefix: Option<Prefix>,
@@ -204,6 +204,15 @@ fn create_html_element(
     proto: Option<HandleObject>,
 ) -> DomRoot<Element> {
     assert_eq!(name.ns, ns!(html));
+
+    // Sanderling: standard HTML elements with no `is` value and no `-` in `localName` can never
+    // match a custom element definition or be a valid custom element name. Skip registry lookups
+    // and jump straight to native HTML element creation.
+    if is.is_none() && !name.local.as_bytes().contains(&b'-') {
+        let result = create_native_html_element(cx, name, prefix, document, creator, proto);
+        result.set_initial_custom_element_state_to_uncustomized();
+        return result;
+    }
 
     // Step 2. If registry is "default", then set registry
     // to the result of looking up a custom element registry given document.

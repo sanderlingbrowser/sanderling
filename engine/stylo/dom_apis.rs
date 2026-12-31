@@ -872,15 +872,36 @@ pub fn query_selector<E, Q>(
     E: TElement,
     Q: SelectorQuery<E>,
 {
+    let mut selector_caches = SelectorCaches::default();
+    query_selector_with_caches::<E, Q>(
+        root,
+        selector_list,
+        results,
+        may_use_invalidation,
+        &mut selector_caches,
+    );
+}
+
+/// Sanderling: Like [`query_selector`], but reuses caller-provided `selector_caches` across
+/// back-to-back queries when the caller guarantees the cached selector indices remain valid.
+pub fn query_selector_with_caches<E, Q>(
+    root: E::ConcreteNode,
+    selector_list: &SelectorList<E::Impl>,
+    results: &mut Q::Output,
+    may_use_invalidation: MayUseInvalidation,
+    selector_caches: &mut SelectorCaches,
+) where
+    E: TElement,
+    Q: SelectorQuery<E>,
+{
     use crate::invalidation::element::invalidator::TreeStyleInvalidator;
 
-    let mut selector_caches = SelectorCaches::default();
     let quirks_mode = root.owner_doc().quirks_mode();
 
     let mut matching_context = MatchingContext::new(
         MatchingMode::Normal,
         None,
-        &mut selector_caches,
+        selector_caches,
         quirks_mode,
         NeedsSelectorFlags::No,
         MatchingForInvalidation::No,

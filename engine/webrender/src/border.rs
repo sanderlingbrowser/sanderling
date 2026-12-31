@@ -13,7 +13,11 @@ use crate::spatial_tree::SpatialNodeIndex;
 use crate::gpu_types::{BorderInstance, BorderSegment, BrushFlags};
 use crate::prim_store::{BorderSegmentInfo, BrushSegment, NinePatchDescriptor};
 use crate::prim_store::borders::NormalBorderPrim;
-use crate::util::{lerp, RectHelpers};
+use crate::space::{fast_ceil_f32, fast_floor_f32, fast_round_f32};
+use crate::util::{
+    fast_point_to_au, fast_side_offsets_to_au, fast_size_to_au, lerp, PointHelpers, RectHelpers,
+    SizeHelpers,
+};
 use crate::internal_types::LayoutPrimitiveInfo;
 use crate::segment::EdgeMask;
 
@@ -47,11 +51,12 @@ pub struct BorderRadiusAu {
 
 impl From<BorderRadius> for BorderRadiusAu {
     fn from(radius: BorderRadius) -> BorderRadiusAu {
+        // Sanderling: inline SSE2 `to_au` avoiding MSVCRT `roundf` -> `_fd_int`.
         BorderRadiusAu {
-            top_left: radius.top_left.to_au(),
-            top_right: radius.top_right.to_au(),
-            bottom_right: radius.bottom_right.to_au(),
-            bottom_left: radius.bottom_left.to_au(),
+            top_left: fast_size_to_au(radius.top_left),
+            top_right: fast_size_to_au(radius.top_right),
+            bottom_right: fast_size_to_au(radius.bottom_right),
+            bottom_left: fast_size_to_au(radius.bottom_left),
         }
     }
 }
@@ -233,7 +238,8 @@ impl<'a> SceneBuilder<'a> {
             Vec::new(),
             NormalBorderPrim {
                 border: border.into(),
-                widths: widths.to_au(),
+                // Sanderling: inline SSE2 `to_au` avoiding MSVCRT `roundf` -> `_fd_int`.
+                widths: fast_side_offsets_to_au(widths),
             },
         );
     }
@@ -425,7 +431,7 @@ fn write_dotted_corner_instances(
 
             // Add space for one extra dot since they are centered at the
             // start of the arc.
-            (ellipse, max_dot_count.ceil() as usize)
+            (ellipse, fast_ceil_f32(max_dot_count) as usize)
         };
 
     if max_dot_count == 0 {
@@ -589,7 +595,7 @@ impl EdgeInfo {
 fn compute_half_dash(side_width: f32, total_size: f32) -> (f32, u32) {
     let half_dash = side_width * 1.5;
     // 16k dashes should be enough for anyone
-    let num_half_dashes = (total_size / half_dash).ceil().min(16.0 * 1024.0) as u32;
+    let num_half_dashes = fast_ceil_f32(total_size / half_dash).min(16.0 * 1024.0) as u32;
 
     if num_half_dashes == 0 {
         return (0., 0);
@@ -636,11 +642,11 @@ fn get_edge_info(
                 return EdgeInfo::new(0.0, 0.0, 0.0);
             }
             let approx_dot_count = avail_size / dot_and_space_size;
-            let dot_count = approx_dot_count.floor().max(1.0);
+            let dot_count = fast_floor_f32(approx_dot_count).max(1.0);
             let used_size = dot_count * dot_and_space_size;
             let extra_space = avail_size - used_size;
             let stretch_size = dot_and_space_size;
-            let offset = (extra_space * 0.5).round();
+            let offset = fast_round_f32(extra_space * 0.5);
             EdgeInfo::new(offset, used_size, stretch_size)
         }
         _ => {
@@ -1166,12 +1172,12 @@ fn add_corner_segment(
             side0: side0.into(),
             side1: side1.into(),
             segment,
-            radius: radius.to_au(),
-            size: widths.to_au(),
-            h_adjacent_corner_outer: (h_corner_outer - image_rect.min).to_point().to_au(),
-            h_adjacent_corner_radius: h_corner_radius.to_au(),
-            v_adjacent_corner_outer: (v_corner_outer - image_rect.min).to_point().to_au(),
-            v_adjacent_corner_radius: v_corner_radius.to_au(),
+            radius: fast_size_to_au(radius),
+            size: fast_size_to_au(widths),
+            h_adjacent_corner_outer: fast_point_to_au((h_corner_outer - image_rect.min).to_point()),
+            h_adjacent_corner_radius: fast_size_to_au(h_corner_radius),
+            v_adjacent_corner_outer: fast_point_to_au((v_corner_outer - image_rect.min).to_point()),
+            v_adjacent_corner_radius: fast_size_to_au(v_corner_radius),
         },
     });
 }
@@ -1230,7 +1236,7 @@ fn add_edge_segment(
             side0: side.into(),
             side1: side.into(),
             radius: LayoutSizeAu::zero(),
-            size: size.to_au(),
+            size: fast_size_to_au(size),
             segment,
             h_adjacent_corner_outer: LayoutPointAu::zero(),
             h_adjacent_corner_radius: LayoutSizeAu::zero(),
@@ -1275,13 +1281,14 @@ pub fn build_border_instances(
     let color0 = side0.border_color(flip0);
     let color1 = side1.border_color(flip1);
 
-    let widths = (LayoutSize::from_au(cache_key.size) * scale).ceil();
-    let radius = (LayoutSize::from_au(cache_key.radius) * scale).ceil();
+    // Sanderling: inline SSE2 ceil/round avoiding MSVCRT `_fd_int` and `Point2D::round`.
+    let widths = (LayoutSize::from_au(cache_key.size) * scale).fast_ceil();
+    let radius = (LayoutSize::from_au(cache_key.radius) * scale).fast_ceil();
 
-    let h_corner_outer = (LayoutPoint::from_au(cache_key.h_adjacent_corner_outer) * scale).round();
-    let h_corner_radius = (LayoutSize::from_au(cache_key.h_adjacent_corner_radius) * scale).ceil();
-    let v_corner_outer = (LayoutPoint::from_au(cache_key.v_adjacent_corner_outer) * scale).round();
-    let v_corner_radius = (LayoutSize::from_au(cache_key.v_adjacent_corner_radius) * scale).ceil();
+    let h_corner_outer = (LayoutPoint::from_au(cache_key.h_adjacent_corner_outer) * scale).fast_round();
+    let h_corner_radius = (LayoutSize::from_au(cache_key.h_adjacent_corner_radius) * scale).fast_ceil();
+    let v_corner_outer = (LayoutPoint::from_au(cache_key.v_adjacent_corner_outer) * scale).fast_round();
+    let v_corner_radius = (LayoutSize::from_au(cache_key.v_adjacent_corner_radius) * scale).fast_ceil();
 
     add_segment(
         DeviceRect::from_size(cache_size.to_f32()),

@@ -85,9 +85,15 @@ pub(crate) fn invalidate_before_restyle(
         return false;
     }
 
+    // Sanderling: early-return immediately when the document has no shadow roots.
+    let mut shadow_roots = document.shadow_roots().peekable();
+    if shadow_roots.peek().is_none() {
+        return false;
+    }
+
     let mut changed = None;
     let mut any_affected = false;
-    for shadow_root in document.shadow_roots() {
+    for shadow_root in shadow_roots {
         let Some(dependencies) = shadow_root
             .style_data()
             .map(|data| data.host_context_dependencies())

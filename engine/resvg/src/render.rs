@@ -13,9 +13,7 @@ pub fn render_nodes(
     transform: tiny_skia::Transform,
     pixmap: &mut tiny_skia::PixmapMut,
 ) {
-    for node in parent.children() {
-        render_node(node, ctx, transform, pixmap);
-    }
+    render_nodes_clipped(parent, ctx, None, transform, pixmap);
 }
 
 pub fn render_node(
@@ -24,43 +22,68 @@ pub fn render_node(
     transform: tiny_skia::Transform,
     pixmap: &mut tiny_skia::PixmapMut,
 ) {
+    render_node_clipped(node, ctx, None, transform, pixmap);
+}
+
+fn render_nodes_clipped(
+    parent: &usvg::Group,
+    ctx: &Context,
+    clip_rect: Option<tiny_skia::IntRect>,
+    transform: tiny_skia::Transform,
+    pixmap: &mut tiny_skia::PixmapMut,
+) {
+    for node in parent.children() {
+        render_node_clipped(node, ctx, clip_rect, transform, pixmap);
+    }
+}
+
+fn render_node_clipped(
+    node: &usvg::Node,
+    ctx: &Context,
+    clip_rect: Option<tiny_skia::IntRect>,
+    transform: tiny_skia::Transform,
+    pixmap: &mut tiny_skia::PixmapMut,
+) {
     match node {
         usvg::Node::Group(group) => {
-            render_group(group, ctx, transform, pixmap);
+            render_group_clipped(group, ctx, clip_rect, transform, pixmap);
         }
         usvg::Node::Path(path) => {
             crate::path::render(
                 path,
                 tiny_skia::BlendMode::SourceOver,
                 ctx,
+                clip_rect,
                 transform,
                 pixmap,
             );
         }
         usvg::Node::Image(image) => {
+            debug_assert!(clip_rect.is_none());
             crate::image::render(image, transform, pixmap);
         }
         usvg::Node::Text(text) => {
-            render_group(text.flattened(), ctx, transform, pixmap);
+            render_group_clipped(text.flattened(), ctx, clip_rect, transform, pixmap);
         }
     }
 }
 
-fn render_group(
+fn render_group_clipped(
     group: &usvg::Group,
     ctx: &Context,
+    clip_rect: Option<tiny_skia::IntRect>,
     transform: tiny_skia::Transform,
     pixmap: &mut tiny_skia::PixmapMut,
 ) -> Option<()> {
     let transform = transform.pre_concat(group.transform());
 
     if !group.should_isolate() {
-        render_nodes(group, ctx, transform, pixmap);
+        render_nodes_clipped(group, ctx, clip_rect, transform, pixmap);
         return Some(());
     }
 
     if group.filters().is_empty() {
-        return render_plain_group(group, ctx, transform, pixmap);
+        return render_plain_group_clipped(group, ctx, clip_rect, transform, pixmap);
     }
 
     let sx = transform.sx.hypot(transform.ky);
@@ -96,16 +119,24 @@ fn render_group(
         ..tiny_skia::Paint::default()
     };
     let path = tiny_skia::PathBuilder::from_rect(ibbox.to_rect());
-    pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding, rest, None);
+    pixmap.fill_path_clipped(
+        &path,
+        &paint,
+        tiny_skia::FillRule::Winding,
+        rest,
+        None,
+        clip_rect,
+    );
 
     Some(())
 }
 
 /// Sanderling: renders an isolated group without filters. Its layer only covers what shows, and lies
 /// on whole pixels, so it is put onto `pixmap` without the slow way that scales images.
-fn render_plain_group(
+fn render_plain_group_clipped(
     group: &usvg::Group,
     ctx: &Context,
+    clip_rect: Option<tiny_skia::IntRect>,
     transform: tiny_skia::Transform,
     pixmap: &mut tiny_skia::PixmapMut,
 ) -> Option<()> {
@@ -113,6 +144,9 @@ fn render_plain_group(
         return None;
     }
     let mut visible = tiny_skia::IntRect::from_xywh(0, 0, pixmap.width(), pixmap.height())?;
+    if let Some(outer_clip) = clip_rect {
+        visible = crate::geom::fit_to_rect(visible, outer_clip)?;
+    }
     let clips = group
         .clip_path()
         .and_then(|clip| crate::clip::rectangles(clip, transform));
@@ -126,11 +160,24 @@ fn render_plain_group(
             && clips.iter().all(|clip| clip.contains(bbox))
             && !blends_with_backdrop(group)
         {
-            render_nodes(group, ctx, transform, pixmap);
+            render_nodes_clipped(group, ctx, clip_rect, transform, pixmap);
             return Some(());
         }
         for clip in clips {
             visible = crate::geom::fit_to_rect(visible, clip.visible()?)?;
+        }
+        // Sanderling: integer-aligned rectangular clip fast path — render directly into `pixmap`
+        // with `clip_rect` instead of allocating an offscreen layer and running `draw_layer`.
+        // Require >= 3px in both dimensions so tiny-skia's hairline clip inset never drops strokes.
+        if is_only_clipped
+            && visible.width() >= 3
+            && visible.height() >= 3
+            && clips.iter().all(|clip| clip.is_pixel_aligned())
+            && !blends_with_backdrop(group)
+            && !contains_images(group)
+        {
+            render_nodes_clipped(group, ctx, Some(visible), transform, pixmap);
+            return Some(());
         }
     }
 
@@ -150,7 +197,7 @@ fn render_plain_group(
         clip.clip(ibbox, &mut layer);
     }
     if group.blend_mode() == usvg::BlendMode::Normal {
-        draw_layer(&layer, ibbox, group.opacity(), pixmap);
+        draw_layer(&layer, ibbox, group.opacity(), clip_rect, pixmap);
         return Some(());
     }
     let paint = tiny_skia::PixmapPaint {
@@ -159,8 +206,26 @@ fn render_plain_group(
         quality: tiny_skia::FilterQuality::Bilinear,
     };
     let identity = tiny_skia::Transform::identity();
-    pixmap.draw_pixmap(ibbox.x(), ibbox.y(), layer.as_ref(), &paint, identity, None);
+    pixmap.draw_pixmap_clipped(
+        ibbox.x(),
+        ibbox.y(),
+        layer.as_ref(),
+        &paint,
+        identity,
+        None,
+        clip_rect,
+    );
     Some(())
+}
+
+/// Sanderling: whether any descendant is an image (which renders without `clip_rect`).
+fn contains_images(group: &usvg::Group) -> bool {
+    group.children().iter().any(|node| match node {
+        usvg::Node::Image(_) => true,
+        usvg::Node::Group(group) => contains_images(group),
+        usvg::Node::Text(text) => contains_images(text.flattened()),
+        usvg::Node::Path(_) => false,
+    })
 }
 
 /// Whether something in this group looks different if the group has no layer of its own.
@@ -179,6 +244,7 @@ fn draw_layer(
     layer: &tiny_skia::Pixmap,
     position: tiny_skia::IntRect,
     opacity: usvg::Opacity,
+    clip_rect: Option<tiny_skia::IntRect>,
     pixmap: &mut tiny_skia::PixmapMut,
 ) -> Option<()> {
     /// The product of two numbers from 0 to 1, given as 0 to 255.
@@ -188,7 +254,10 @@ fn draw_layer(
     }
 
     let opacity = opacity.to_u8();
-    let size = tiny_skia::IntRect::from_xywh(0, 0, pixmap.width(), pixmap.height())?;
+    let mut size = tiny_skia::IntRect::from_xywh(0, 0, pixmap.width(), pixmap.height())?;
+    if let Some(clip_rect) = clip_rect {
+        size = crate::geom::fit_to_rect(size, clip_rect)?;
+    }
     let shown = crate::geom::fit_to_rect(position, size)?;
     let length = shown.width() as usize * 4;
     let row_length = pixmap.width() as usize * 4;

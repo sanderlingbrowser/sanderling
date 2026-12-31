@@ -9,9 +9,8 @@ use app_units::Au;
 use malloc_size_of_derive::MallocSizeOf;
 use paint_api::display_list::AxesScrollSensitivity;
 use servo_base::print_tree::PrintTree;
-use style::computed_values::position::T as Position;
 
-use super::{BoxFragment, Fragment};
+use super::{BoxFragment, BoxStyleFlags, Fragment, FragmentParent};
 use crate::fragment_tree::FragmentFlags;
 use crate::geom::PhysicalRect;
 
@@ -44,6 +43,11 @@ impl FragmentTree {
         initial_containing_block: PhysicalRect<Au>,
         viewport_scroll_sensitivity: AxesScrollSensitivity,
     ) -> Self {
+        // Sanderling: root fragments (document root + ICB-positioned boxes) have no
+        // parent fragment; clear any stale parent pointer if a fragment was reused.
+        for fragment in &root_fragments {
+            fragment.set_parent(&FragmentParent::None);
+        }
         Self {
             root_fragments,
             scrollable_overflow: Cell::default(),
@@ -106,7 +110,9 @@ impl FragmentTree {
                     if fragment
                         .retrieve_box_fragment()
                         .is_some_and(|box_fragment| {
-                            box_fragment.style().get_box().position == Position::Fixed
+                            box_fragment
+                                .ensure_style_flags()
+                                .contains(BoxStyleFlags::IS_FIXED_POS)
                         })
                     {
                         return overflow;
@@ -123,15 +129,6 @@ impl FragmentTree {
                 scrollable_overflow,
                 self.initial_containing_block,
             )
-    }
-
-    pub(crate) fn find<T>(
-        &self,
-        mut process_func: impl FnMut(&Fragment, usize, &PhysicalRect<Au>) -> Option<T>,
-    ) -> Option<T> {
-        self.root_fragments
-            .iter()
-            .find_map(|child| child.find(&self.initial_containing_block, 0, &mut process_func))
     }
 
     /// Find the `<body>` element's [`Fragment`], if it exists in this [`FragmentTree`].

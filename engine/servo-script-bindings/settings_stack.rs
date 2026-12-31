@@ -75,8 +75,89 @@ where
     });
 
     // Step 5
-    if !thread::panicking() && stack_is_empty {
+    if stack_is_empty && !thread::panicking() {
         global.perform_a_microtask_checkpoint(cx.as_mut());
+    }
+    result
+}
+
+/// Sanderling: fused equivalent of [`run_a_script`] + optional [`run_a_callback`] for
+/// [`crate::callback::call_setup`]. Halves TLS lookups and `RefCell` borrows on `settings_stack`,
+/// and passes `cx` directly to `HideScriptedCaller`/`UnhideScriptedCaller` instead of looking up
+/// `Runtime::get()`.
+#[inline]
+pub(crate) fn run_a_script_and_callback<D, R>(
+    cx: &mut JSContext,
+    entry_global: &D::GlobalScope,
+    incumbent_global: Option<&D::GlobalScope>,
+    f: impl FnOnce(&mut JSContext) -> R,
+) -> R
+where
+    D: DomTypes,
+{
+    let settings_stack = <D as DomHelpers<D>>::settings_stack();
+    let _span = settings_stack.with(|stack| {
+        trace!("Prepare to run script with {:p}", entry_global);
+        let mut stack = stack.borrow_mut();
+        stack.push(StackEntry {
+            global: Dom::from_ref(entry_global),
+            kind: StackEntryKind::Entry,
+        });
+        if let Some(incumbent) = incumbent_global {
+            trace!("Prepare to run a callback with {:p}", incumbent);
+            stack.push(StackEntry {
+                global: Dom::from_ref(incumbent),
+                kind: StackEntryKind::Incumbent,
+            });
+        }
+        profile_traits::info_span!("ScriptEvaluate", url = entry_global.get_url().to_string())
+            .entered()
+    });
+    clear_upper_vector_state();
+    if incumbent_global.is_some() {
+        // <https://html.spec.whatwg.org/multipage/#prepare-to-run-a-callback>
+        // Step 2-3.
+        unsafe {
+            HideScriptedCaller(cx.raw_cx());
+        }
+    }
+    let result = f(cx);
+    if incumbent_global.is_some() {
+        // <https://html.spec.whatwg.org/multipage/#clean-up-after-running-a-callback>
+        // Step 1-2.
+        unsafe {
+            UnhideScriptedCaller(cx.raw_cx());
+        }
+    }
+    let stack_is_empty = settings_stack.with(|stack| {
+        let mut stack = stack.borrow_mut();
+        if let Some(incumbent) = incumbent_global {
+            let entry = stack.pop().unwrap();
+            debug_assert_eq!(
+                &*entry.global as *const D::GlobalScope,
+                incumbent as *const D::GlobalScope,
+                "Dropped AutoIncumbentScript out of order."
+            );
+            debug_assert_eq!(entry.kind, StackEntryKind::Incumbent);
+            trace!(
+                "Clean up after running a callback with {:p}",
+                &*entry.global
+            );
+        }
+        let entry = stack.pop().unwrap();
+        debug_assert_eq!(
+            &*entry.global as *const D::GlobalScope,
+            entry_global as *const D::GlobalScope,
+            "Dropped AutoEntryScript out of order."
+        );
+        debug_assert_eq!(entry.kind, StackEntryKind::Entry);
+        trace!("Clean up after running script with {:p}", &*entry.global);
+        stack.is_empty()
+    });
+
+    // Step 5
+    if stack_is_empty && !thread::panicking() {
+        entry_global.perform_a_microtask_checkpoint(cx);
     }
     result
 }

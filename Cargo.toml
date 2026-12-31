@@ -323,6 +323,7 @@ j8lockfree = { opt-level = 3 }
 j8platform = { opt-level = 3 }
 j8taskqueue = { opt-level = 3 }
 keccak = { opt-level = 3 }
+kurbo = { opt-level = 3 }
 markup5ever = { opt-level = 3 }
 memchr = { opt-level = 3 }
 miniz_oxide = { opt-level = 3 }
@@ -343,6 +344,8 @@ read-fonts = { opt-level = 3 }
 regalloc2 = { opt-level = 3 }
 regex-automata = { opt-level = 3 }
 regress = { opt-level = 3 }
+resvg = { opt-level = 3 }
+roxmltree = { opt-level = 3 }
 rustfft = { opt-level = 3 }
 ruzstd = { opt-level = 3 }
 sanderling-media = { opt-level = 3 }
@@ -353,6 +356,7 @@ selectors = { opt-level = 3 }
 servo-canvas = { opt-level = 3 }
 servo-fonts = { opt-level = 3 }
 servo-layout = { opt-level = 3 }
+servo-net = { opt-level = 3 }
 servo-paint = { opt-level = 3 }
 servo-script = { opt-level = 3 }
 servo-script-bindings = { opt-level = 3 }
@@ -361,15 +365,19 @@ servo_arc = { opt-level = 3 }
 "sha2@0.10.9" = { opt-level = 3 }
 "sha2@0.11.3" = { opt-level = 3 }
 simdutf8 = { opt-level = 3 }
+simplecss = { opt-level = 3 }
 skrifa = { opt-level = 3 }
 smallvec = { opt-level = 3 }
 stylo = { opt-level = 3 }
+svgtypes = { opt-level = 3 }
 symphonia-bundle-mp3 = { opt-level = 3 }
 symphonia-codec-vorbis = { opt-level = 3 }
 symphonia-core = { opt-level = 3 }
 taffy = { opt-level = 3 }
 tendril = { opt-level = 3 }
 tiny-skia = { opt-level = 3 }
+tiny-skia-path = { opt-level = 3 }
+usvg = { opt-level = 3 }
 vello_common = { opt-level = 3 }
 vello_cpu = { opt-level = 3 }
 webrender = { opt-level = 3 }

@@ -571,6 +571,7 @@ impl WebViewRenderer {
     ) -> bool {
         let pipeline_details = self.ensure_pipeline_details(pipeline_id);
         let was_animating = pipeline_details.animating();
+        let had_animation_callbacks = pipeline_details.animation_callbacks_running;
         match animation_state {
             AnimationState::AnimationsPresent => {
                 pipeline_details.animations_running = true;
@@ -585,7 +586,12 @@ impl WebViewRenderer {
                 pipeline_details.animation_callbacks_running = false;
             },
         }
-        let started_animating = !was_animating && pipeline_details.animating();
+        // Sanderling: when a pipeline already had CSS animations running and newly registers a
+        // `requestAnimationFrame` callback (`false -> true`), trigger a tick immediately rather
+        // than stalling the new rAF behind the unrelated CSS animation's next vsync interval.
+        let started_animating = (!was_animating ||
+            (!had_animation_callbacks && pipeline_details.animation_callbacks_running)) &&
+            pipeline_details.animating();
 
         self.update_animation_state();
 

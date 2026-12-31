@@ -107,7 +107,7 @@ impl<'a> BackgroundPainter<'a> {
             Clip::BorderBox => {
                 fragment_builder.border_edge_clip(builder, state, force_clip_creation)
             },
-            Clip::Text => builder.text_clip(fragment_builder, state),
+            Clip::Text => builder.build_text_clip(fragment_builder, state),
             Clip::BorderArea => unreachable!("Should be disabled behind a pref"),
         }
     }

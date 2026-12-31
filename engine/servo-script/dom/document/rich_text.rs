@@ -586,7 +586,8 @@ impl Document {
             return;
         }
 
-        self.window().layout_reflow(cx, QueryMsg::StyleQuery);
+        // Sanderling: `Content::new` and caret navigation inspect layout boxes and rendered text.
+        self.window().layout_reflow(cx, QueryMsg::BoxTreeQuery);
         let mut column = None;
         let new_focus = match motion {
             EditingMotion::Line | EditingMotion::Page => {
@@ -909,7 +910,8 @@ impl Document {
         let Some((direction, motion)) = deletion.filter(|_| start == end) else {
             return (start, end, false);
         };
-        self.window().layout_reflow(cx, QueryMsg::StyleQuery);
+        // Sanderling: `Content::new` and line-end navigation inspect layout boxes and rendered text.
+        self.window().layout_reflow(cx, QueryMsg::BoxTreeQuery);
         if matches!(motion, EditingMotion::Line | EditingMotion::LineStartOrEnd) {
             return match self.place_at_end_of_line(cx, host, &start, direction) {
                 Some(place) if direction == EditingDirection::Backward => (place, end, false),

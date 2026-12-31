@@ -141,6 +141,9 @@ pub(crate) struct HTMLImageElement {
     /// Added for Sanderling: whether the pending request is there because the window has another size
     /// or resolution now, and not because the element has another picture.
     is_reacting_to_environment_change: Cell<bool>,
+    /// Sanderling: whether this image is currently counted in its owner document's
+    /// `loading_images_count`.
+    counted_as_loading: Cell<bool>,
     generation: Cell<u32>,
 }
 
@@ -180,12 +183,33 @@ impl HTMLImageElement {
             return false;
         }
         // The address is worked out a little after the parser has made the element.
+        // Sanderling: borrow `src`/`srcset` attribute refs instead of allocating `DOMString` copies.
         let element = self.upcast::<Element>();
+        let has_non_empty_attr = |name: &LocalName| {
+            element
+                .get_attribute_string_ref(name)
+                .is_some_and(|attr| !attr.as_attr_ref().value().trim().is_empty())
+        };
         request.parsed_url.is_some() ||
-            [local_name!("src"), local_name!("srcset")]
-                .iter()
-                .filter_map(|name| element.get_attribute_string_value(name))
-                .any(|value| !value.trim().is_empty())
+            has_non_empty_attr(&local_name!("src")) ||
+            has_non_empty_attr(&local_name!("srcset"))
+    }
+
+    /// Sanderling: keeps the owner document's `loading_images_count` in sync with
+    /// `is_connected() && is_on_its_way()` so `Window::visible_area` can skip walking the DOM.
+    fn sync_loading_image_count(&self) {
+        let should_count = self.upcast::<Node>().is_connected() && self.is_on_its_way();
+        let was_counted = self.counted_as_loading.get();
+        if should_count == was_counted {
+            return;
+        }
+        self.counted_as_loading.set(should_count);
+        let document = self.owner_document();
+        if should_count {
+            document.increment_loading_images_count();
+        } else {
+            document.decrement_loading_images_count();
+        }
     }
 
     pub(crate) fn image_data(&self) -> Option<Image> {
@@ -406,6 +430,7 @@ impl HTMLImageElement {
             current_request.metadata = Some(image.metadata());
             current_request.image = Some(image.clone());
         }
+        self.sync_loading_image_count();
         self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
     }
 
@@ -425,6 +450,7 @@ impl HTMLImageElement {
             current_request.state = State::CompletelyAvailable;
             current_request.load_time = Some(CrossProcessInstant::now());
         }
+        self.sync_loading_image_count();
 
         self.pending_request.safe_borrow_mut(cx.no_gc()).take();
 
@@ -483,6 +509,7 @@ impl HTMLImageElement {
                 // available.
                 self.current_request.safe_borrow_mut(cx.no_gc()).state = State::PartiallyAvailable;
                 self.current_request.safe_borrow_mut(cx.no_gc()).metadata = Some(meta);
+                self.sync_loading_image_count();
                 (false, false)
             },
             (ImageResponse::MetadataLoaded(_), ImageRequestPhase::Pending) => {
@@ -532,6 +559,7 @@ impl HTMLImageElement {
 
                 // Step 3. Set the current request's state to broken.
                 self.current_request.safe_borrow_mut(cx.no_gc()).state = State::Broken;
+                self.sync_loading_image_count();
 
                 self.load_broken_image_icon(cx.no_gc());
 
@@ -628,6 +656,8 @@ impl HTMLImageElement {
                 request.image = None;
                 request.metadata = None;
                 request.current_pixel_density = None;
+                drop(request);
+                self.sync_loading_image_count();
             },
             ImageRequestPhase::Pending => {
                 if let Some(pending_request) = &*self.pending_request.borrow() {
@@ -658,12 +688,12 @@ impl HTMLImageElement {
             request.image = None;
             request.metadata = None;
         }
-        let document = self.owner_document();
         LoadBlocker::terminate(cx, &request.borrow().blocker);
         *request
             .safe_borrow_mut(cx.no_gc())
             .blocker
             .safe_borrow_mut(cx.no_gc()) = self.load_blocker(url);
+        self.sync_loading_image_count();
     }
 
     fn init_pending_image_request(
@@ -681,7 +711,6 @@ impl HTMLImageElement {
             request.image = None;
             request.metadata = None;
         }
-        let document = self.owner_document();
         LoadBlocker::terminate(
             cx,
             &request
@@ -869,6 +898,7 @@ impl HTMLImageElement {
                         current_request.source_url = None;
                         current_request.parsed_url = None;
                     }
+                    this.sync_loading_image_count();
 
                     // Step 11.2.2. If all of the following are true:
                     // the element has a src attribute or it uses srcset or picture; and
@@ -916,6 +946,7 @@ impl HTMLImageElement {
                         current_request.source_url = Some(selected_source);
                         current_request.parsed_url = None;
                     }
+                    this.sync_loading_image_count();
 
                     // Step 13.4.2. If maybe omit events is not set or previousURL is not equal to
                     // selected source, then fire an event named error at the img element.
@@ -932,141 +963,165 @@ impl HTMLImageElement {
 
     /// <https://html.spec.whatwg.org/multipage/#update-the-image-data>
     pub(crate) fn update_the_image_data(&self, cx: &mut JSContext) {
+        let element = self.upcast::<Element>();
+        let node = self.upcast::<Node>();
         // Cancel any outstanding tasks that were queued before.
         self.generation.set(self.generation.get() + 1);
         self.is_reacting_to_environment_change.set(false);
         if self.is_waiting_to_be_near.replace(false) {
-            self.owner_document()
+            node.owner_doc_unrooted(cx.no_gc())
                 .stop_intersection_observing_a_lazy_loading_element(cx.no_gc(), self.upcast());
         }
 
         // Step 1. If the element's node document is not fully active, then:
-        if !self.owner_document().is_fully_active() {
-            // TODO Step 1.1. Continue running this algorithm in parallel.
-            // TODO Step 1.2. Wait until the element's node document is fully active.
-            // TODO Step 1.3. If another instance of this algorithm for this img element was started after
-            // this instance (even if it aborted and is no longer running), then return.
-            // TODO Step 1.4. Queue a microtask to continue this algorithm.
-        }
+        // TODO Step 1.1-1.4 (skipped empty check to avoid redundant `owner_document()`).
 
-        // TODO(https://github.com/whatwg/html/issues/8207): Add spec step once spec is aligned
-        // with implementations
-        self.source_set
-            .safe_borrow_mut(cx.no_gc())
-            .update_source_set(cx.no_gc(), self.upcast::<Element>());
+        // Sanderling: only `<picture>` parents can set `dimension_attribute_source` to a sibling
+        // `<source>`. For the common non-`<picture>` `<img>` case, `select_image_source` updates
+        // `source_set` in the microtask and the Step 7.4 cache hit never reads it, so avoid
+        // allocating a throwaway `SourceSet` / `Vec` and normalizing densities here.
+        let cached_hit = {
+            let no_gc = cx.no_gc();
+            let has_parent_picture = node
+                .get_parent_node_unrooted(no_gc)
+                .is_some_and(|parent| parent.is::<HTMLPictureElement>());
+            if has_parent_picture {
+                // TODO(https://github.com/whatwg/html/issues/8207): Add spec step once spec is
+                // aligned with implementations
+                self.source_set
+                    .safe_borrow_mut(no_gc)
+                    .update_source_set(no_gc, element);
+            } else {
+                self.set_dimension_attribute_source(no_gc, Some(element));
+            }
 
-        // Step 2. If the user agent cannot support images, or its support for images has been
-        // disabled, then abort the image request for the current request and the pending request,
-        // set the current request's state to unavailable, set the pending request to null, and
-        // return.
-        // Nothing specific to be done here since the user agent supports image processing.
+            // Step 2. Always first set the current request to unavailable, ensuring img.complete
+            // is false. <https://html.spec.whatwg.org/multipage/#when-to-obtain-images>
+            self.current_request.safe_borrow_mut(no_gc).state = State::Unavailable;
 
-        // Always first set the current request to unavailable, ensuring img.complete is false.
-        // <https://html.spec.whatwg.org/multipage/#when-to-obtain-images>
-        self.current_request.safe_borrow_mut(cx.no_gc()).state = State::Unavailable;
+            // TODO Step 3. Let previousURL be the current request's current URL.
 
-        // TODO Step 3. Let previousURL be the current request's current URL.
+            // Step 4 & Step 5. If the element does not use srcset or picture and it has a src
+            // attribute specified whose value is not the empty string, then set selected source
+            // to the value of the element's src attribute and set selected pixel density to 1.0.
+            let uses_srcset_or_picture =
+                has_parent_picture || element.has_attribute(&local_name!("srcset"));
+            let src_attr = (!uses_srcset_or_picture)
+                .then(|| element.get_attribute_string_ref(&local_name!("src")))
+                .flatten();
 
-        // Step 4. Let selected source be null and selected pixel density be undefined.
-        let mut selected_source = None;
-        let mut selected_pixel_density = None;
+            if let Some(src_attr) = src_attr {
+                let src_ref = src_attr.as_attr_ref();
+                let src_val = src_ref.value();
+                let src_str: &str = &src_val;
+                if src_str.is_empty() {
+                    // Step 6. Set the element's last selected source to null.
+                    *self.last_selected_source.safe_borrow_mut(no_gc) = None;
+                    None
+                } else {
+                    // Step 6. Set the element's last selected source to selected source.
+                    {
+                        let mut last = self.last_selected_source.safe_borrow_mut(no_gc);
+                        match last.as_mut() {
+                            Some(existing) if existing.0 == src_str => {},
+                            Some(existing) => {
+                                existing.0.clear();
+                                existing.0.push_str(src_str);
+                            },
+                            None => *last = Some(USVString(src_str.to_owned())),
+                        }
+                    }
 
-        // Step 5. If the element does not use srcset or picture and it has a src attribute
-        // specified whose value is not the empty string, then set selected source to the value of
-        // the element's src attribute and set selected pixel density to 1.0.
-        let src = self
-            .upcast::<Element>()
-            .get_string_attribute(&local_name!("src"));
-
-        if !self.uses_srcset_or_picture() && !src.is_empty() {
-            selected_source = Some(USVString(String::from(src)));
-            selected_pixel_density = Some(1_f64);
+                    // Step 7.1-7.3. Parse URL and query image cache without rooting document/window.
+                    let doc = node.owner_doc_unrooted(no_gc);
+                    if let Ok(image_url) = doc.encoding_parse_a_url(src_str) {
+                        let window = doc.window();
+                        window
+                            .image_cache()
+                            .get_image(
+                                image_url.clone(),
+                                window.origin().immutable().clone(),
+                                cors_setting_for_element(element),
+                            )
+                            .map(|image| (image, image_url, USVString(src_str.to_owned())))
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                // Step 6. Set the element's last selected source to null.
+                *self.last_selected_source.safe_borrow_mut(no_gc) = None;
+                None
+            }
         };
 
-        // Step 6. Set the element's last selected source to selected source.
-        self.last_selected_source
-            .safe_borrow_mut(cx.no_gc())
-            .clone_from(&selected_source);
+        // Step 7.4. If the list of available images contains an entry for key, then:
+        if let Some((image, image_url, selected_source)) = cached_hit {
+            // TODO Step 7.4.1. Set the ignore higher-layer caching flag for that entry.
 
-        // Step 7. If selected source is not null, then:
-        if let Some(selected_source) = selected_source {
-            // Step 7.1. Let urlString be the result of encoding-parsing-and-serializing a URL given
-            // selected source, relative to the element's node document.
-            // Step 7.2. If urlString is failure, then abort this inner set of steps.
-            if let Ok(image_url) = self.owner_document().encoding_parse_a_url(&selected_source) {
-                // Step 7.3. Let key be a tuple consisting of urlString, the img element's
-                // crossorigin attribute's mode, and, if that mode is not No CORS, the node
-                // document's origin.
-                let window = self.owner_window();
-                let response = window.image_cache().get_image(
-                    image_url.clone(),
-                    window.origin().immutable().clone(),
-                    cors_setting_for_element(self.upcast()),
-                );
-
-                // Step 7.4. If the list of available images contains an entry for key, then:
-                if let Some(image) = response {
-                    // TODO Step 7.4.1. Set the ignore higher-layer caching flag for that entry.
-
-                    // Step 7.4.2. Abort the image request for the current request and the pending
-                    // request.
-                    self.abort_request(cx, State::CompletelyAvailable, ImageRequestPhase::Current);
-                    self.abort_request(cx, State::Unavailable, ImageRequestPhase::Pending);
-
-                    // Step 7.4.3. Set the pending request to null.
-                    self.image_request.set(ImageRequestPhase::Current);
-
-                    // Step 7.4.4. Set the current request to a new image request whose image data
-                    // is that of the entry and whose state is completely available.
-                    let mut current_request = self.current_request.safe_borrow_mut(cx.no_gc());
-                    current_request.metadata = Some(image.metadata());
-                    current_request.image = Some(image);
-                    current_request.final_url = Some(image_url.clone());
-
-                    // TODO Step 7.4.5. Prepare the current request for presentation given the img
-                    // element.
-                    self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
-
-                    // Step 7.4.6. Set the current request's current pixel density to selected pixel
-                    // density.
-                    current_request.current_pixel_density = selected_pixel_density;
-
-                    // Step 7.4.7. Queue an element task on the DOM manipulation task source given
-                    // the img element and the following steps:
-                    let this = Trusted::new(self);
-
-                    self.owner_global()
-                        .task_manager()
-                        .dom_manipulation_task_source()
-                        .queue(task!(image_load_event: move |cx| {
-                            let this = this.root();
-
-                            // TODO Step 7.4.7.1. If restart animation is set, then restart the
-                            // animation.
-
-                            // Step 7.4.7.2. Set the current request's current URL to urlString.
-                            {
-                                let mut current_request =
-                                    this.current_request.safe_borrow_mut(cx.no_gc());
-                                current_request.source_url = Some(selected_source);
-                                current_request.parsed_url = Some(image_url);
-                                current_request.load_time = Some(CrossProcessInstant::now());
-                            }
-
-                            // Step 7.4.7.3. If maybe omit events is not set or previousURL is not
-                            // equal to urlString, then fire an event named load at the img element.
-                            // TODO: Add missing `maybe omit events` flag and previousURL.
-                            this.fire_event_including_host(cx, atom!("load"));
-                        }));
-
-                    // Step 7.4.8. Abort the update the image data algorithm.
-                    return;
-                }
+            // Step 7.4.2 & 7.4.3. Abort current load blocker / pending request and install the
+            // cached image in a single `current_request` borrow.
+            let has_blocker = self.current_request.borrow().blocker.borrow().is_some();
+            if has_blocker {
+                LoadBlocker::terminate(cx, &self.current_request.borrow().blocker);
             }
+            let has_pending = self.pending_request.borrow().is_some();
+            if has_pending {
+                self.abort_request(cx, State::Unavailable, ImageRequestPhase::Pending);
+            }
+            self.image_request.set(ImageRequestPhase::Current);
+
+            // Step 7.4.4 & 7.4.6. Set the current request's image data, state, and pixel density.
+            {
+                let mut current_request = self.current_request.safe_borrow_mut(cx.no_gc());
+                current_request.state = State::CompletelyAvailable;
+                current_request.metadata = Some(image.metadata());
+                current_request.image = Some(image);
+                current_request.final_url = Some(image_url.clone());
+                current_request.current_pixel_density = Some(1_f64);
+            }
+
+            // TODO Step 7.4.5. Prepare the current request for presentation given the img element.
+            node.dirty(cx.no_gc(), NodeDamage::Other);
+            self.sync_loading_image_count();
+            self.resolve_image_decode_promises(cx);
+
+            // Step 7.4.7. Queue an element task on the DOM manipulation task source given
+            // the img element and the following steps:
+            let this = Trusted::new(self);
+
+            self.owner_window_unrooted(cx.no_gc())
+                .as_global_scope()
+                .task_manager()
+                .dom_manipulation_task_source()
+                .queue(task!(image_load_event: move |cx| {
+                    let this = this.root();
+
+                    // TODO Step 7.4.7.1. If restart animation is set, then restart the
+                    // animation.
+
+                    // Step 7.4.7.2. Set the current request's current URL to urlString.
+                    {
+                        let mut current_request =
+                            this.current_request.safe_borrow_mut(cx.no_gc());
+                        current_request.source_url = Some(selected_source);
+                        current_request.parsed_url = Some(image_url);
+                        current_request.load_time = Some(CrossProcessInstant::now());
+                    }
+
+                    // Step 7.4.7.3. If maybe omit events is not set or previousURL is not
+                    // equal to urlString, then fire an event named load at the img element.
+                    // TODO: Add missing `maybe omit events` flag and previousURL.
+                    this.fire_event_including_host(cx, atom!("load"));
+                }));
+
+            // Step 7.4.8. Abort the update the image data algorithm.
+            return;
         }
 
         // Step 8. Queue a microtask to perform the rest of this algorithm, allowing the task that
         // invoked this algorithm to continue.
+        self.sync_loading_image_count();
         let task = ImageElementMicrotask::UpdateImageData {
             elem: Dom::from_ref(self),
             generation: self.generation.get(),
@@ -1344,6 +1399,7 @@ impl HTMLImageElement {
                     return
                 }
                 *this.current_request.safe_borrow_mut(cx.no_gc()) = this.pending_request.safe_borrow_mut(cx.no_gc()).take().expect("Should have a pending request");
+                this.sync_loading_image_count();
 
 
                 this.abort_request(cx, State::Unavailable, ImageRequestPhase::Pending);
@@ -1383,6 +1439,7 @@ impl HTMLImageElement {
             image_request: Cell::new(ImageRequestPhase::Current),
             is_waiting_to_be_near: Default::default(),
             is_reacting_to_environment_change: Default::default(),
+            counted_as_loading: Cell::new(false),
             current_request: AtomicRefCell::new(Box::new(ImageRequest {
                 state: State::Unavailable,
                 parsed_url: None,
@@ -1479,6 +1536,7 @@ impl HTMLImageElement {
 
         self.current_request.safe_borrow_mut(no_gc).metadata = Some(broken_image_icon.metadata);
         self.current_request.safe_borrow_mut(no_gc).image = Some(Image::Raster(broken_image_icon));
+        self.sync_loading_image_count();
         self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
     }
 
@@ -1492,6 +1550,17 @@ impl HTMLImageElement {
     }
 
     pub(crate) fn set_dimension_attribute_source(&self, no_gc: &NoGC, value: Option<&Element>) {
+        // Sanderling: avoid dirtying layout and presentational hints when the dimension attribute
+        // source is unchanged (the common non-`<picture>` case where it is already `self`).
+        if self
+            .dimension_attribute_source
+            .get_unrooted(no_gc)
+            .as_deref()
+            .map(|e| &**e) ==
+            value
+        {
+            return;
+        }
         self.dimension_attribute_source.set(value);
         self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
         self.upcast::<Element>().dirty_presentational_hints();
@@ -1973,8 +2042,12 @@ impl VirtualMethods for HTMLImageElement {
     }
 
     fn adopting_steps(&self, cx: &mut JSContext, old_doc: &Document) {
+        if self.counted_as_loading.replace(false) {
+            old_doc.decrement_loading_images_count();
+        }
         self.super_type().unwrap().adopting_steps(cx, old_doc);
         self.update_the_image_data(cx);
+        self.sync_loading_image_count();
     }
 
     fn attribute_mutated(
@@ -2113,18 +2186,22 @@ impl VirtualMethods for HTMLImageElement {
         if let Some(s) = self.super_type() {
             s.bind_to_tree(cx, context);
         }
-        let document = self.owner_document();
         if context.tree_connected {
-            document.register_responsive_image(self);
+            self.upcast::<Node>()
+                .owner_doc_unrooted(cx.no_gc())
+                .register_responsive_image(self);
         }
-
-        let parent = self.upcast::<Node>().GetParentNode().unwrap();
 
         // Step 1. If insertedNode's parent is a picture element, then, count this as a relevant
         // mutation for insertedNode.
-        if parent.is::<HTMLPictureElement>() && *parent == *context.parent {
+        let is_direct_picture_child = self
+            .upcast::<Node>()
+            .get_parent_node_unrooted(cx.no_gc())
+            .is_some_and(|parent| parent.is::<HTMLPictureElement>() && *parent == context.parent);
+        if is_direct_picture_child {
             self.update_the_image_data(cx);
         }
+        self.sync_loading_image_count();
     }
 
     /// <https://html.spec.whatwg.org/multipage/#the-img-element:html-element-removing-steps>
@@ -2138,6 +2215,7 @@ impl VirtualMethods for HTMLImageElement {
         if context.parent.is::<HTMLPictureElement>() && !self.upcast::<Node>().has_parent() {
             self.update_the_image_data(cx);
         }
+        self.sync_loading_image_count();
     }
 
     /// <https://html.spec.whatwg.org/multipage#the-img-element:html-element-moving-steps>

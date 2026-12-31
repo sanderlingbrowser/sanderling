@@ -113,7 +113,17 @@ impl SVGSVGElement {
         let fit = self.fit();
         let mut hasher = FxHasher::default();
         xml.hash(&mut hasher);
-        format!("{fit:?}").hash(&mut hasher);
+        // Sanderling: hash `SvgFit` directly instead of formatting it into a heap `String`.
+        match fit {
+            SvgFit::NoViewBox => 0u8.hash(&mut hasher),
+            SvgFit::Stretch => 1u8.hash(&mut hasher),
+            SvgFit::Keep { x, y, covers } => {
+                2u8.hash(&mut hasher);
+                x.to_bits().hash(&mut hasher);
+                y.to_bits().hash(&mut hasher);
+                covers.hash(&mut hasher);
+            },
+        }
         let hash = Some(hasher.finish());
         self.is_serialized.set(true);
         (self.serialized_hash.replace(hash) != hash).then_some(InlineSvgSource {
@@ -125,12 +135,13 @@ impl SVGSVGElement {
 
     /// <https://svgwg.org/svg2-draft/coords.html#PreserveAspectRatioAttribute>
     fn fit(&self) -> SvgFit {
-        fit_from_attribute(
-            self.view_box_size().is_some(),
-            self.upcast::<Element>()
-                .get_attribute_string_value(&LocalName::from("preserveAspectRatio"))
-                .as_deref(),
-        )
+        let has_view_box = self.view_box_size().is_some();
+        // Sanderling: borrow the attribute value without allocating a `String` or dynamic atom.
+        self.upcast::<Element>()
+            .with_attribute(&ns!(), &local_name!("preserveAspectRatio"), |attr| {
+                fit_from_attribute(has_view_box, Some(&**attr.value()))
+            })
+            .unwrap_or_else(|| fit_from_attribute(has_view_box, None))
     }
 
     /// Whether the image cache was ever told what this looks like.
@@ -165,10 +176,11 @@ impl SVGSVGElement {
     }
 
     fn view_box(&self) -> Option<[f32; 4]> {
-        let view_box = self
-            .upcast::<Element>()
-            .get_attribute_string_value_with_namespace(&ns!(), &local_name!("viewBox"))?;
-        view_box_from_attribute(&view_box)
+        self.upcast::<Element>()
+            .with_attribute(&ns!(), &local_name!("viewBox"), |attr| {
+                view_box_from_attribute(&**attr.value())
+            })
+            .flatten()
     }
 
     /// From the units inside this element to pixels from the corner of its box, which has the
@@ -180,12 +192,22 @@ impl SVGSVGElement {
     /// The size in pixels that a document with this root has by itself, for another page that
     /// shows it.
     pub(crate) fn natural_size(&self) -> Option<(f32, f32)> {
-        let length = |name: LocalName| {
-            let value = self.upcast::<Element>().get_attribute_string_value(&name)?;
-            let number = value.trim().trim_end_matches("px").parse::<f32>().ok()?;
-            (number.is_finite() && number > 0.).then_some(number)
+        let length = |name: &LocalName| {
+            self.upcast::<Element>()
+                .with_attribute(&ns!(), name, |attr| {
+                    let number = (&**attr.value())
+                        .trim()
+                        .trim_end_matches("px")
+                        .parse::<f32>()
+                        .ok()?;
+                    (number.is_finite() && number > 0.).then_some(number)
+                })
+                .flatten()
         };
-        let (width, height) = (length(local_name!("width")), length(local_name!("height")));
+        let (width, height) = (
+            length(&local_name!("width")),
+            length(&local_name!("height")),
+        );
         if let (Some(width), Some(height)) = (width, height) {
             return Some((width, height));
         }
@@ -269,14 +291,18 @@ pub(crate) fn fit_from_attribute(has_view_box: bool, value: Option<&str>) -> Svg
 
 /// The four numbers in `viewBox`, if they make sense.
 pub(crate) fn view_box_from_attribute(view_box: &str) -> Option<[f32; 4]> {
-    let numbers: Vec<f32> = view_box
+    // Sanderling: parse directly into a stack array instead of collecting into a `Vec`.
+    let mut parts = view_box
         .split(|c| char_is_whitespace(c) || c == ',')
-        .filter(|part| !part.is_empty())
-        .map(|part| parse_double(part).map(|number| number as f32))
-        .collect::<Result<_, _>>()
-        .ok()?;
-    let view_box: [f32; 4] = numbers.try_into().ok()?;
-    (view_box[2] > 0. && view_box[3] > 0.).then_some(view_box)
+        .filter(|part| !part.is_empty());
+    let mut values = [0.0f32; 4];
+    for slot in &mut values {
+        *slot = parse_double(parts.next()?).ok()? as f32;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    (values[2] > 0. && values[3] > 0.).then_some(values)
 }
 
 /// From the units of a `viewBox` to those of a box with the given size.
@@ -373,6 +399,27 @@ impl VirtualMethods for SVGSVGElement {
                 .map(|value| DOMString::from(&**value));
             self.viewbox_ratio
                 .set(self.ratio_from_view_box(view_box.as_ref()));
+        }
+
+        // Sanderling: once the root `<svg>` has been serialized, skip redundant XML
+        // re-serialization for attributes that do not affect the serialized XML:
+        // - `class`, `style`, `data-*`, `aria-*`: style changes are caught by
+        //   `RecalcStyle::svg_looks_different`.
+        // - `x`, `y`: omitted on the root `<svg>`.
+        // - `width`, `height`: omitted on the root `<svg>`; dirty layout so natural size and box
+        //   updates still trigger re-rendering via `InlineSvgs::image(id, new_svg_box)`.
+        if *attr.namespace() == ns!() && self.was_serialized() {
+            let name = &**attr.local_name();
+            if matches!(name, "width" | "height") {
+                self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
+                return;
+            }
+            if matches!(name, "class" | "style" | "x" | "y") ||
+                name.starts_with("data-") ||
+                name.starts_with("aria-")
+            {
+                return;
+            }
         }
         self.write_down_again(cx.no_gc());
     }

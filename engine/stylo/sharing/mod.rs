@@ -176,6 +176,10 @@ pub struct ValidationData {
     /// than everything else on this struct.
     class_list: Option<SmallVec<[AtomIdent; REASONABLE_CLASS_LIST_SIZE]>>,
 
+    /// Sanderling: Whether `class_list` has been sorted by atom hash (for lengths
+    /// `2..=REASONABLE_CLASS_LIST_SIZE`).
+    class_list_sorted: bool,
+
     /// The part list of this element.
     ///
     /// TODO(emilio): Maybe check whether rules with these part names apply to
@@ -231,9 +235,21 @@ impl ValidationData {
             let mut list = ThinVec::new();
             element.each_part(|p| list.push(p.clone()));
             // See below for the reasoning.
-            if list.len() <= REASONABLE_CLASS_LIST_SIZE {
+            if list.len() > 1 && list.len() <= REASONABLE_CLASS_LIST_SIZE {
                 list.sort_unstable_by_key(|a| a.get_hash());
             }
+            list
+        })
+    }
+
+    /// Sanderling: Get or compute the class-list without sorting it yet.
+    fn class_list_unsorted<E>(&mut self, element: E) -> &[AtomIdent]
+    where
+        E: TElement,
+    {
+        self.class_list.get_or_insert_with(|| {
+            let mut list = SmallVec::<[_; REASONABLE_CLASS_LIST_SIZE]>::new();
+            element.each_class(|c| list.push(c.clone()));
             list
         })
     }
@@ -243,17 +259,21 @@ impl ValidationData {
     where
         E: TElement,
     {
-        self.class_list.get_or_insert_with(|| {
+        let list = self.class_list.get_or_insert_with(|| {
             let mut list = SmallVec::<[_; REASONABLE_CLASS_LIST_SIZE]>::new();
             element.each_class(|c| list.push(c.clone()));
-            // Assuming there are a reasonable number of classes, sort them to so that we don't
-            // mistakenly reject sharing candidates when one element has "foo bar" and the other has
-            // "bar foo".
-            if list.len() <= REASONABLE_CLASS_LIST_SIZE {
+            list
+        });
+        // Assuming there are a reasonable number of classes, sort them so that we don't
+        // mistakenly reject sharing candidates when one element has "foo bar" and the other has
+        // "bar foo".
+        if !self.class_list_sorted {
+            if list.len() > 1 && list.len() <= REASONABLE_CLASS_LIST_SIZE {
                 list.sort_unstable_by_key(|a| a.get_hash());
             }
-            list
-        })
+            self.class_list_sorted = true;
+        }
+        list
     }
 
     /// Get or compute the parent style identity.
@@ -877,7 +897,12 @@ impl<E: TElement> StyleSharingCache<E> {
             return None;
         }
 
-        if !checks::have_same_parts(target, candidate) {
+        // Sanderling: Skip linear `part` attribute scans when no stylesheet has `::part()`
+        // rules or the element is not inside a shadow tree.
+        if shared.stylist.any_part_rule()
+            && target.element.containing_shadow().is_some()
+            && !checks::have_same_parts(target, candidate)
+        {
             trace!("Miss: Shadow parts");
             return None;
         }

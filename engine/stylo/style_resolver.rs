@@ -12,6 +12,7 @@ use crate::dom::{TElement, TNode};
 use crate::matching::MatchMethods;
 use crate::properties::longhands::display::computed_value::T as Display;
 use crate::properties::{AnimationDeclarations, ComputedValues, FirstLineReparenting};
+use crate::rule_cache::{MpcEntry, MpcKey, PARALLEL_MPC_PENDING_CAP, PersistentMpc};
 use crate::rule_tree::{RuleCascadeFlags, RuleTree, StrongRuleNode};
 use crate::selector_parser::{PseudoElement, SelectorImpl};
 use crate::stylist::RuleInclusion;
@@ -160,6 +161,96 @@ fn eager_pseudo_is_definitely_not_generated(
     *style.get_box().get_display() == Display::None || style.ineffective_content_property()
 }
 
+/// Sanderling: Classifies an element for the Tier 1 persistent Matched Properties Cache (MPC)
+/// based on the element-specific checks in `StyleAdjuster` (`adjust_for_prohibited_display_contents`
+/// and `adjust_for_appearance`). Non-HTML elements or elements skipping item display fixup
+/// return `None` and bypass the MPC.
+#[inline]
+fn classify_element_for_mpc<E: TElement>(element: E) -> Option<u8> {
+    if !element.is_html_element() || element.skip_item_display_fixup() {
+        return None;
+    }
+    let local_name = element.local_name();
+    // Fast-path overwhelmingly common normal HTML tags.
+    if local_name == &*local_name!("div")
+        || local_name == &*local_name!("span")
+        || local_name == &*local_name!("li")
+        || local_name == &*local_name!("p")
+        || local_name == &*local_name!("a")
+        || local_name == &*local_name!("tr")
+        || local_name == &*local_name!("td")
+    {
+        return Some(0);
+    }
+    if local_name == &*atom!("select") {
+        return Some(2);
+    }
+    const SPECIAL_HTML_ELEMENTS: [crate::Atom; 15] = [
+        atom!("br"),
+        atom!("wbr"),
+        atom!("meter"),
+        atom!("progress"),
+        atom!("canvas"),
+        atom!("embed"),
+        atom!("object"),
+        atom!("audio"),
+        atom!("iframe"),
+        atom!("img"),
+        atom!("video"),
+        atom!("frame"),
+        atom!("frameset"),
+        atom!("input"),
+        atom!("textarea"),
+    ];
+    if SPECIAL_HTML_ELEMENTS
+        .iter()
+        .any(|name| &**name == local_name)
+    {
+        Some(1)
+    } else {
+        Some(0)
+    }
+}
+
+/// Sanderling: Attempts an inline-style CoW delta cascade for `element`'s primary style,
+/// deriving directly from `old_primary` instead of re-cascading all stylesheet rules.
+pub(crate) fn try_delta_cascade_primary<E>(
+    element: E,
+    context: &mut StyleContext<E>,
+    old_primary: &ComputedValues,
+    inputs: &CascadeInputs,
+) -> Option<Arc<ComputedValues>>
+where
+    E: TElement + MatchMethods,
+{
+    if !inputs.included_cascade_flags.is_empty()
+        || inputs.visited_rules.is_some()
+        || element.is_root()
+        || element.is_link()
+        || element.implemented_pseudo_element().is_some()
+        || !element.matches_user_and_content_rules()
+    {
+        return None;
+    }
+    let new_rules = inputs.rules.as_ref()?;
+    with_default_parent_styles(element, |parent_style, layout_parent_style| {
+        let parent_style = parent_style?;
+        let layout_parent_style = layout_parent_style?;
+        if !std::ptr::eq(parent_style, layout_parent_style) {
+            return None;
+        }
+        crate::properties::cascade::try_delta_cascade_style_attribute(
+            context.shared.stylist,
+            old_primary,
+            new_rules,
+            &context.shared.guards,
+            parent_style,
+            element,
+            &mut context.thread_local.tree_counting_caches,
+        )
+    })
+}
+
 impl<'a, 'ctx, 'le, E> StyleResolverForElement<'a, 'ctx, 'le, E>
 where
     'ctx: 'a,
@@ -256,12 +347,55 @@ where
         parent_style: Option<&ComputedValues>,
         layout_parent_style: Option<&ComputedValues>,
     ) -> PrimaryStyle {
-        // Before doing the cascade, check the sharing cache and see if we can
-        // reuse the style via rule node identity.
+        // Before doing the cascade, check the persistent cross-reflow MPC and the
+        // sharing cache to see if we can reuse the style via rule node identity.
         let may_reuse = self.element.matches_user_and_content_rules()
             && parent_style.is_some()
             && inputs.rules.is_some()
             && inputs.included_cascade_flags.is_empty();
+
+        // Sanderling: Tier 1 persistent cross-reflow Matched Properties Cache (MPC).
+        // Eligible only for non-root, non-link, non-pseudo HTML elements whose
+        // `layout_parent_style == parent_style`, with no visited style and no
+        // style-attribute/animation rule nodes along the rule path.
+        let mpc_key = if may_reuse
+            && !self.element.is_root()
+            && !self.element.is_link()
+            && self.element.implemented_pseudo_element().is_none()
+            && inputs.visited_rules.is_none()
+            && layout_parent_style.is_some_and(|lp| std::ptr::eq(lp, parent_style.unwrap()))
+            && parent_style.unwrap().visited_style().is_none()
+        {
+            let rules = inputs.rules.as_ref().unwrap();
+            if !rules.has_mutable_rule() {
+                classify_element_for_mpc(self.element).map(|element_adjust_class| MpcKey {
+                    rule_node_ptr: rules.raw_ptr(),
+                    parent_style_ptr: parent_style.unwrap() as *const ComputedValues as usize,
+                    input_flags: inputs.flags.bits(),
+                    element_adjust_class,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(ref key) = mpc_key {
+            let epoch = self.context.shared.stylist.style_cache_epoch();
+            let mpc_hit = if let Some(ref mpc) = self.context.thread_local.mpc {
+                mpc.lookup(epoch, key)
+            } else {
+                self.context.shared.parallel_mpc.lookup(epoch, key)
+            };
+            if let Some(cached_style) = mpc_hit {
+                self.context.thread_local.statistics.styles_reused += 1;
+                return PrimaryStyle {
+                    style: ResolvedStyle(cached_style),
+                    reused_via_rule_node: true,
+                };
+            }
+        }
 
         if may_reuse {
             let cached = self.context.thread_local.sharing_cache.lookup_by_rules(
@@ -280,13 +414,70 @@ where
 
         // No style to reuse. Cascade the style, starting with visited style
         // if necessary.
+        let resolved = self.cascade_style_and_visited(
+            inputs,
+            parent_style,
+            layout_parent_style,
+            /* pseudo = */ None,
+        );
+
+        // Sanderling: Populate Tier 1 persistent MPC on both sequential traversals (direct
+        // insert) and parallel Rayon traversals (zero-contention per-worker `mpc_pending`
+        // buffer merged into `SequentialStyleScratch::mpc` once the parallel scope joins).
+        // Holding an owning `Arc<ComputedValues>` for `parent_style` guarantees zero ABA.
+        if let Some(key) = mpc_key {
+            let is_sequential = self.context.thread_local.mpc.is_some();
+            let collect_parallel = !is_sequential
+                && self.context.thread_local.mpc_pending.len() < PARALLEL_MPC_PENDING_CAP
+                && self.context.shared.parallel_mpc.is_active();
+            if (is_sequential || collect_parallel)
+                && PersistentMpc::is_style_cacheable(&resolved.0)
+                && let Some(ref rules) = resolved.0.rules
+            {
+                let is_recent_dup = collect_parallel
+                    && self
+                        .context
+                        .thread_local
+                        .mpc_pending
+                        .iter()
+                        .rev()
+                        .take(4)
+                        .any(|e| e.matches(&key));
+                if !is_recent_dup
+                    && let Some(parent_arc) = self
+                        .element
+                        .inheritance_parent()
+                        .and_then(|p| p.borrow_data().map(|d| d.styles.primary().clone()))
+                        .filter(|arc| {
+                            (&**arc as *const ComputedValues as usize) == key.parent_style_ptr
+                        })
+                {
+                    rules.mark_cached_immutable(&self.context.shared.guards);
+                    if let Some(mpc) = self.context.thread_local.mpc.as_mut() {
+                        let epoch = self.context.shared.stylist.style_cache_epoch();
+                        mpc.insert(
+                            epoch,
+                            rules.clone(),
+                            parent_arc,
+                            resolved.0.clone(),
+                            key.input_flags,
+                            key.element_adjust_class,
+                        );
+                    } else {
+                        self.context.thread_local.mpc_pending.push(MpcEntry::new(
+                            rules.clone(),
+                            parent_arc,
+                            resolved.0.clone(),
+                            key.input_flags,
+                            key.element_adjust_class,
+                        ));
+                    }
+                }
+            }
+        }
+
         PrimaryStyle {
-            style: self.cascade_style_and_visited(
-                inputs,
-                parent_style,
-                layout_parent_style,
-                /* pseudo = */ None,
-            ),
+            style: resolved,
             reused_via_rule_node: false,
         }
     }
@@ -306,24 +497,33 @@ where
             .implemented_pseudo_element()
             .is_none_or(|p| p.is_element_backed())
         {
-            let layout_parent_style_for_pseudo =
-                layout_parent_style_for_pseudo(&primary_style, layout_parent_style);
-            SelectorImpl::each_eagerly_cascaded_pseudo_element(|pseudo| {
-                let pseudo_style = self.resolve_pseudo_style(
-                    &pseudo,
-                    &primary_style,
-                    layout_parent_style_for_pseudo,
-                );
-
-                if let Some(style) = pseudo_style {
-                    if !matches!(self.pseudo_resolution, PseudoElementResolution::Force)
-                        && eager_pseudo_is_definitely_not_generated(&pseudo, &style.0)
-                    {
+            // Sanderling: Query which eager pseudos actually have rules in applicable
+            // stylesheets so we skip RuleCollector entirely for absent eager pseudos
+            // (e.g. ::first-letter, ::first-line).
+            let eager_mask = self.context.shared.stylist.eager_pseudo_mask_for(self.element);
+            if eager_mask != 0 {
+                let layout_parent_style_for_pseudo =
+                    layout_parent_style_for_pseudo(&primary_style, layout_parent_style);
+                SelectorImpl::each_eagerly_cascaded_pseudo_element(|pseudo| {
+                    if eager_mask & (1u8 << pseudo.eager_index()) == 0 {
                         return;
                     }
-                    pseudo_styles.set(&pseudo, style.0);
-                }
-            })
+                    let pseudo_style = self.resolve_pseudo_style(
+                        &pseudo,
+                        &primary_style,
+                        layout_parent_style_for_pseudo,
+                    );
+
+                    if let Some(style) = pseudo_style {
+                        if !matches!(self.pseudo_resolution, PseudoElementResolution::Force)
+                            && eager_pseudo_is_definitely_not_generated(&pseudo, &style.0)
+                        {
+                            return;
+                        }
+                        pseudo_styles.set(&pseudo, style.0);
+                    }
+                })
+            }
         }
 
         ResolvedElementStyles {

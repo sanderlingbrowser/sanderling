@@ -3,9 +3,10 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use app_units::Au;
+use atomic_refcell::AtomicRefCell;
 use malloc_size_of_derive::MallocSizeOf;
 use servo_arc::Arc as ServoArc;
 use servo_base::id::AtomicOptionScrollTreeNodeId;
@@ -13,11 +14,10 @@ use servo_base::print_tree::PrintTree;
 use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
 
-use super::{BaseFragment, BaseFragmentInfo, Fragment};
-use crate::SharedStyle;
+use super::{BaseFragment, BaseFragmentInfo, Fragment, FragmentParent, SyncPhysicalPointAu};
 use crate::fragment_tree::debug::PrintableRect;
 use crate::fragment_tree::{CumulativeContentRectCalculation, FragmentChildren};
-use crate::geom::{LogicalVec2, PhysicalRect, SyncPhysicalRectAu};
+use crate::geom::{LogicalVec2, PhysicalPoint, PhysicalRect, SyncPhysicalRectAu};
 
 /// Can contain child fragments with relative coordinates, but does not contribute to painting
 /// itself. [`PositioningFragment`]s may be completely anonymous, or just non-painting Fragments
@@ -27,7 +27,8 @@ pub(crate) struct PositioningFragment {
     pub base: BaseFragment,
 
     /// The style for this [`PositioningFragment`].
-    pub style: SharedStyle,
+    /// Sanderling: stored inline rather than behind an extra `Arc` (`SharedStyle`).
+    pub style: AtomicRefCell<ServoArc<ComputedValues>>,
 
     pub children: Vec<Fragment>,
 
@@ -35,10 +36,18 @@ pub(crate) struct PositioningFragment {
     scrollable_overflow: SyncPhysicalRectAu,
     scrollable_overflow_is_up_to_date: AtomicBool,
 
-    /// The cumulative content rect of this [`PositioningFragment`]'s parent in
-    /// coordinates relative to the initial containing block, but not taking into account
-    /// any transforms.
-    pub cumulative_parent_content_rect: SyncPhysicalRectAu,
+    /// Sanderling: the cumulative content origin of this [`PositioningFragment`]'s parent
+    /// in coordinates relative to the initial containing block, ignoring transforms.
+    /// Populated lazily in O(depth) or pre-warmed during `StackingContextTree` construction.
+    cumulative_parent_content_origin: SyncPhysicalPointAu,
+
+    /// Sanderling: the `LayoutThread::layout_generation` for which
+    /// [`Self::cumulative_parent_content_origin`] is valid (`0` = uncomputed).
+    #[ignore_malloc_size_of = "Primitive atomic"]
+    cumulative_origin_generation: AtomicU64,
+
+    /// Sanderling: weak link to this fragment's parent in the `FragmentTree`.
+    parent: AtomicRefCell<FragmentParent>,
 
     /// Whether or not this [`PositioningFragment`] is a line box.
     is_line_box: bool,
@@ -102,21 +111,75 @@ impl PositioningFragment {
         children: Vec<Fragment>,
         is_line_box: bool,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        let arc = Arc::new(Self {
             base: BaseFragment::new(base_fragment_info, rect),
-            style: style.into(),
+            style: AtomicRefCell::new(style),
             children,
             scrollable_overflow: Default::default(),
             scrollable_overflow_is_up_to_date: AtomicBool::new(false),
-            cumulative_parent_content_rect: Default::default(),
+            cumulative_parent_content_origin: Default::default(),
+            cumulative_origin_generation: AtomicU64::new(0),
+            parent: AtomicRefCell::new(FragmentParent::None),
             is_line_box,
             spatial_tree_node: Default::default(),
-        })
+        });
+        // Sanderling: wire weak parent links on direct children for O(depth) lazy origin resolution.
+        if !arc.children.is_empty() {
+            let parent = FragmentParent::Positioning(Arc::downgrade(&arc));
+            for child in &arc.children {
+                child.set_parent(&parent);
+            }
+        }
+        arc
     }
 
     #[inline]
-    pub(crate) fn set_cumulative_content_rect(&self, content_rect: &PhysicalRect<Au>) {
-        self.cumulative_parent_content_rect.set(*content_rect);
+    pub(crate) fn set_parent(&self, parent: FragmentParent) {
+        *self.parent.borrow_mut() = parent;
+    }
+
+    #[inline]
+    pub(crate) fn set_cumulative_parent_content_origin(
+        &self,
+        origin: PhysicalPoint<Au>,
+        generation: u64,
+    ) {
+        self.cumulative_parent_content_origin.set(origin);
+        self.cumulative_origin_generation
+            .store(generation, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn ensure_cumulative_parent_origin(&self, generation: u64) -> PhysicalPoint<Au> {
+        if self.cumulative_origin_generation.load(Ordering::Acquire) == generation {
+            return self.cumulative_parent_content_origin.get();
+        }
+        self.compute_cumulative_parent_origin(generation)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compute_cumulative_parent_origin(&self, generation: u64) -> PhysicalPoint<Au> {
+        let parent = self.parent.borrow().clone();
+        let origin = match parent {
+            FragmentParent::None => PhysicalPoint::zero(),
+            FragmentParent::Box(weak_parent) => match weak_parent.upgrade() {
+                Some(parent_box) => {
+                    let parent_origin = parent_box.ensure_cumulative_parent_origin(generation);
+                    parent_origin + parent_box.content_rect().origin.to_vector()
+                },
+                None => PhysicalPoint::zero(),
+            },
+            FragmentParent::Positioning(weak_parent) => match weak_parent.upgrade() {
+                Some(parent_pos) => {
+                    let parent_origin = parent_pos.ensure_cumulative_parent_origin(generation);
+                    parent_origin + parent_pos.base.rect().origin.to_vector()
+                },
+                None => PhysicalPoint::zero(),
+            },
+        };
+        self.set_cumulative_parent_content_origin(origin, generation);
+        origin
     }
 
     pub fn offset_by_containing_block(
@@ -124,8 +187,15 @@ impl PositioningFragment {
         rect: &PhysicalRect<Au>,
         cumulative_content_rect_calculation: CumulativeContentRectCalculation<'_>,
     ) -> PhysicalRect<Au> {
-        cumulative_content_rect_calculation.ensure();
-        rect.translate(self.cumulative_parent_content_rect.origin().to_vector())
+        let origin = match cumulative_content_rect_calculation {
+            CumulativeContentRectCalculation::Lazy { layout_thread } => {
+                self.ensure_cumulative_parent_origin(layout_thread.layout_generation())
+            },
+            CumulativeContentRectCalculation::AlreadyDoneWithStackingContextTree => {
+                self.cumulative_parent_content_origin.get()
+            },
+        };
+        rect.translate(origin.to_vector())
     }
 
     /// Get the scrollable overflow for this [`PositioningFragment`] relative to its

@@ -95,12 +95,18 @@ impl RuleTree {
         unsafe { self.swap_free_list_and_gc(RuleNode::DANGLING_PTR) }
     }
 
+    /// Sanderling: Returns whether enough freed rule nodes have accumulated to warrant GC.
+    #[inline]
+    pub fn needs_gc(&self) -> bool {
+        self.root.p.approximate_free_count.load(Ordering::Relaxed) >= RULE_TREE_GC_INTERVAL
+    }
+
     /// This can only be called when no other threads is accessing this tree.
     pub fn maybe_gc(&self) {
         #[cfg(debug_assertions)]
         self.maybe_dump_stats();
 
-        if self.root.p.approximate_free_count.load(Ordering::Relaxed) > RULE_TREE_GC_INTERVAL {
+        if self.needs_gc() {
             self.gc();
         }
     }
@@ -207,7 +213,8 @@ impl RuleTree {
 /// The number of RuleNodes added to the free list before we will consider
 /// doing a GC when calling maybe_gc().  (The value is copied from Gecko,
 /// where it likely did not result from a rigorous performance analysis.)
-const RULE_TREE_GC_INTERVAL: usize = 300;
+/// Sanderling: Raised from 300 to 2048 to amortize rule tree GC frequency.
+const RULE_TREE_GC_INTERVAL: usize = 2048;
 
 /// A node in the rule tree.
 struct RuleNode {
@@ -225,6 +232,11 @@ struct RuleNode {
 
     /// The cascade level + layer order this rule is positioned at.
     cascade_priority: CascadePriority,
+
+    /// Sanderling: Whether this node or any ancestor in the rule tree comes from a
+    /// mutable style source (style attribute or animation/transition/SMIL level).
+    /// Fits in existing struct padding after `cascade_priority`.
+    has_mutable_rule: bool,
 
     /// The refcount of this node.
     ///
@@ -324,11 +336,17 @@ impl RuleNode {
     ) -> Self {
         debug_assert!(root.p.parent.is_none());
         source.mark_in_rule_tree();
+        // Sanderling: propagate whether any node on this path is a style-attribute or
+        // animation/transition/SMIL rule so persistent caches can check/mark in O(1).
+        let has_mutable_rule = parent.p.has_mutable_rule
+            || cascade_priority.layer_order().is_style_attribute_layer()
+            || cascade_priority.cascade_level().is_animation();
         RuleNode {
             root: Some(root),
             parent: Some(parent),
             source: Some(source),
             cascade_priority,
+            has_mutable_rule,
             refcount: AtomicUsize::new(1),
             children: Default::default(),
             approximate_free_count: AtomicUsize::new(0),
@@ -346,6 +364,7 @@ impl RuleNode {
                 LayerOrder::root(),
                 RuleCascadeFlags::empty(),
             ),
+            has_mutable_rule: false,
             refcount: AtomicUsize::new(1),
             approximate_free_count: AtomicUsize::new(0),
             children: Default::default(),
@@ -639,6 +658,43 @@ impl StrongRuleNode {
     #[inline]
     pub fn importance(&self) -> crate::properties::Importance {
         self.cascade_level().importance()
+    }
+
+    /// Sanderling: Returns the raw pointer identity of this rule node for fast hashing and
+    /// key comparisons in the persistent Matched Properties Cache.
+    #[inline]
+    pub fn raw_ptr(&self) -> usize {
+        (&*self.p as *const RuleNode) as usize
+    }
+
+    /// Sanderling: Returns whether this rule node or any ancestor comes from a style
+    /// attribute or animation/transition/SMIL cascade level.
+    #[inline]
+    pub fn has_mutable_rule(&self) -> bool {
+        self.p.has_mutable_rule
+    }
+
+    /// Sanderling: Marks any style-attribute or animation declaration blocks along this
+    /// rule node chain as cached-immutable so CSSOM mutations perform copy-on-write cloning.
+    #[inline]
+    pub fn mark_cached_immutable(&self, guards: &StylesheetGuards) {
+        if !self.p.has_mutable_rule {
+            return;
+        }
+        let mut cur = Some(self);
+        while let Some(node) = cur {
+            if !node.p.has_mutable_rule {
+                break;
+            }
+            let priority = node.p.cascade_priority;
+            let level = priority.cascade_level();
+            if priority.layer_order().is_style_attribute_layer() || level.is_animation() {
+                if let Some(source) = node.style_source() {
+                    source.read(level.guard(guards)).mark_cached_immutable();
+                }
+            }
+            cur = node.parent();
+        }
     }
 
     /// Returns whether this node has any child, only intended for testing

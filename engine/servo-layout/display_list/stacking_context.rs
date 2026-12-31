@@ -17,6 +17,7 @@ use paint_api::display_list::{
 use servo_base::id::ScrollTreeNodeId;
 use servo_base::print_tree::PrintTree;
 use servo_config::opts::{DiagnosticsLogging, DiagnosticsLoggingOption};
+use servo_config::pref;
 use servo_geometry::MaxRect;
 use style::Zero;
 use style::color::AbsoluteColor;
@@ -47,8 +48,8 @@ use crate::display_list::{
     BuilderForBoxFragment, ContainerTimingRootChain, ContainerTimingRoots, offset_radii,
 };
 use crate::fragment_tree::{
-    BoxFragment, BoxFragmentWithStyle, ContainingBlockManager, CumulativeContentRectCalculation,
-    Fragment, FragmentFlags, FragmentTree, PositioningFragment,
+    BoxFragment, BoxFragmentWithStyle, BoxStyleFlags, ContainingBlockManager,
+    CumulativeContentRectCalculation, Fragment, FragmentFlags, FragmentTree, PositioningFragment,
 };
 use crate::geom::{
     AuOrAuto, LengthPercentageOrAuto, PhysicalPoint, PhysicalRect, PhysicalSides, PhysicalSize,
@@ -118,7 +119,8 @@ pub(crate) type ContainingBlockInfo<'a> = ContainingBlockManager<'a, ContainingB
 #[derive(Clone, Default)]
 pub(crate) struct StackingContextParentInfo {
     /// The inherited [`FragmentTextDecoration`]s passed down by the parent.
-    text_decorations: Rc<Vec<FragmentTextDecoration>>,
+    /// Sanderling: `None` represents no decorations, avoiding `Rc` allocs & refcount traffic.
+    text_decorations: Option<Rc<Vec<FragmentTextDecoration>>>,
     /// Whether or not the parent participates in a 3D rendering context. This is used
     /// to determine if its children do as well.
     participates_in_a_3d_rendering_context: bool,
@@ -131,8 +133,10 @@ pub(crate) struct StackingContextParentInfo {
 impl StackingContextParentInfo {
     fn without_text_decorations(&self) -> Self {
         Self {
-            text_decorations: Default::default(),
-            ..self.clone()
+            text_decorations: None,
+            participates_in_a_3d_rendering_context: self.participates_in_a_3d_rendering_context,
+            perspective_node: self.perspective_node,
+            container_timing_roots: self.container_timing_roots.clone(),
         }
     }
 
@@ -140,46 +144,50 @@ impl StackingContextParentInfo {
     /// the fragment and the id of a perspective spatial node it created, if any.
     fn for_children(
         &self,
-        fragment: &BoxFragmentWithStyle,
+        fragment: &BoxFragment,
+        sf: BoxStyleFlags,
         perspective_node: Option<ScrollTreeNodeId>,
+        container_timing_enabled: bool,
     ) -> Self {
-        let style = fragment.style();
-
         // Text decorations are not propagated to atomic inline-level descendants.
         // From https://drafts.csswg.org/css2/#lining-striking-props:
         // > Note that text decorations are not propagated to floating and absolutely
         // > positioned descendants, nor to the contents of atomic inline-level descendants
         // > such as inline blocks and inline tables.
-        let inherited_text_decorations = if fragment.is_atomic_inline_level() ||
+        let inherited_text_decorations = if sf.contains(BoxStyleFlags::IS_ATOMIC_INLINE) ||
             fragment
                 .base
                 .flags
                 .contains(FragmentFlags::IS_OUTSIDE_LIST_ITEM_MARKER)
         {
-            Default::default()
+            None
         } else {
             self.text_decorations.clone()
         };
 
-        let text_decorations = match style.get_text_decoration_line() {
-            &TextDecorationLine::NONE => inherited_text_decorations,
-            line => {
-                let mut new_vector = (*inherited_text_decorations).clone();
-                new_vector.push(FragmentTextDecoration {
-                    line: *line,
-                    color: style.painted_color(|style| style.get_text_decoration_color()),
-                    style: style.slow_clone_text_decoration_style(),
-                    thickness: style.slow_clone_text_decoration_thickness(),
-                    underline_offset: resolve_underline_offset(style),
-                });
-                Rc::new(new_vector)
-            },
+        let text_decorations = if !sf.contains(BoxStyleFlags::HAS_TEXT_DECORATION) {
+            inherited_text_decorations
+        } else {
+            let style = fragment.style();
+            let line = *style.get_text_decoration_line();
+            let mut new_vector = inherited_text_decorations
+                .as_deref()
+                .cloned()
+                .unwrap_or_default();
+            new_vector.push(FragmentTextDecoration {
+                line,
+                color: style.painted_color(|style| style.get_text_decoration_color()),
+                style: style.slow_clone_text_decoration_style(),
+                thickness: style.slow_clone_text_decoration_thickness(),
+                underline_offset: resolve_underline_offset(&style),
+            });
+            Some(Rc::new(new_vector))
         };
 
         let participates_in_a_3d_rendering_context = if fragment.base.is_anonymous() {
             self.participates_in_a_3d_rendering_context
         } else {
-            style.establishes_or_extends_3d_rendering_context(fragment.base.flags)
+            sf.contains(BoxStyleFlags::EXTENDS_3D)
         };
 
         // A new perspective node always overrides any perspective nodes from ancestors.
@@ -191,18 +199,21 @@ impl StackingContextParentInfo {
             self.perspective_node.filter(|_| {
                 fragment.base.is_anonymous() ||
                     (participates_in_a_3d_rendering_context &&
-                        !style.has_effective_transform(fragment.base.flags))
+                        !sf.contains(BoxStyleFlags::HAS_EFFECTIVE_TRANSFORM))
             })
         });
+
+        let container_timing_roots = if container_timing_enabled {
+            ContainerTimingRootChain::for_contents_of(&self.container_timing_roots, &fragment.base)
+        } else {
+            None
+        };
 
         Self {
             text_decorations,
             participates_in_a_3d_rendering_context,
             perspective_node,
-            container_timing_roots: ContainerTimingRootChain::for_contents_of(
-                &self.container_timing_roots,
-                &fragment.base,
-            ),
+            container_timing_roots,
         }
     }
 }
@@ -226,17 +237,33 @@ pub(crate) struct StackingContextTree {
     /// Sanderling: where in the scroll tree elements are missing that a transform hides. Two trees
     /// in which another element is hidden could look the same otherwise, see [`crate::moves`].
     pub hidden_at: Vec<usize>,
+
+    /// Sanderling: cached `container_timing_enabled` preference for this tree build.
+    container_timing_enabled: bool,
+
+    /// Sanderling: set when a repaint-only restyle ran `repair_style` on fragments without
+    /// rebuilding this `StackingContextTree`, so `mix-blend-mode` on existing stacking
+    /// contexts must be checked via `BoxStyleFlags` instead of trusting `has_mix_blend_mode_child`.
+    pub(crate) may_have_repaired_styles: bool,
+
+    /// Sanderling: the `LayoutThread::layout_generation` this tree was built for, used to
+    /// pre-warm fragment cumulative parent content origins during construction.
+    layout_generation: u64,
 }
 
 impl StackingContextTree {
     /// Create a new [DisplayList] given the dimensions of the layout and the WebRender
     /// pipeline id.
+    #[expect(clippy::too_many_arguments)]
     pub fn new(
         fragment_tree: &FragmentTree,
         viewport_details: ViewportDetails,
         pipeline_id: wr::PipelineId,
         top_layer_contents: TopLayerContents<'_>,
         first_reflow: bool,
+        layout_generation: u64,
+        prev_scroll_nodes_cap: usize,
+        prev_clips_cap: usize,
         debug: &DiagnosticsLogging,
     ) -> Self {
         let scrollable_overflow = fragment_tree.scrollable_overflow();
@@ -253,7 +280,7 @@ impl StackingContextTree {
         );
 
         let viewport_size = viewport_details.layout_size();
-        let paint_info = PaintDisplayListInfo::new(
+        let mut paint_info = PaintDisplayListInfo::new(
             viewport_details,
             scroll_area,
             pipeline_id,
@@ -262,6 +289,13 @@ impl StackingContextTree {
             fragment_tree.viewport_scroll_sensitivity,
             first_reflow,
         );
+        // Sanderling: pre-reserve capacities from the previous tree to avoid Vec growth copies.
+        if prev_scroll_nodes_cap > paint_info.scroll_tree.nodes.len() {
+            paint_info
+                .scroll_tree
+                .nodes
+                .reserve(prev_scroll_nodes_cap - paint_info.scroll_tree.nodes.len());
+        }
 
         let root_scroll_node_id = paint_info.root_scroll_node_id;
         let cb_for_non_fixed_descendants = ContainingBlock::new(
@@ -298,8 +332,11 @@ impl StackingContextTree {
             // building the tree.
             root_stacking_context: StackingContext::root(root_scroll_node_id),
             paint_info,
-            clip_store: Default::default(),
+            clip_store: StackingContextTreeClipStore(Vec::with_capacity(prev_clips_cap)),
             hidden_at: Default::default(),
+            container_timing_enabled: pref!(container_timing_enabled),
+            may_have_repaired_styles: false,
+            layout_generation,
         };
 
         let mut root_stacking_context = StackingContext::root(root_scroll_node_id);
@@ -441,9 +478,8 @@ impl StackingContextTree {
         };
         let Some(tag) = fragment.base.tag.filter(|_| {
             fragment
-                .with_style()
-                .style()
-                .establishes_scroll_container(fragment.base.flags)
+                .ensure_style_flags()
+                .contains(BoxStyleFlags::ESTABLISHES_SCROLL_CONTAINER)
         }) else {
             return Vector2D::zero();
         };
@@ -534,7 +570,7 @@ pub struct StackingContext {
 
     /// The text decorations that apply to this [`StackingContext`] propagated via the box tree.
     #[conditional_malloc_size_of]
-    pub(crate) text_decorations: Rc<Vec<FragmentTextDecoration>>,
+    pub(crate) text_decorations: Option<Rc<Vec<FragmentTextDecoration>>>,
 
     /// The Container Timing roots that enclose this [`StackingContext`] in tree order,
     /// not including its own root fragment. Stacking contexts are painted out of tree
@@ -549,6 +585,13 @@ pub struct StackingContext {
     /// Whether or not this [`StackingContext`] participates in a 3D rendering context.
     /// See <https://www.w3.org/TR/css-transforms-2/#3d-rendering-contexts>
     pub(crate) participates_in_a_3d_rendering_context: bool,
+
+    /// Sanderling: whether any direct child stacking context had a non-normal `mix-blend-mode`
+    /// when this stacking context was constructed.
+    pub(crate) has_mix_blend_mode_child: bool,
+
+    /// Sanderling: whether `children` may be out of `z_index` order and requires sorting.
+    pub(crate) needs_sort: bool,
 }
 
 impl StackingContext {
@@ -561,10 +604,12 @@ impl StackingContext {
             scroll_tree_node_id,
             clip_id: ClipId::INVALID,
             z_index: 0,
-            text_decorations: Default::default(),
+            text_decorations: None,
             container_timing_roots: None,
             reference_frame_info: None,
             participates_in_a_3d_rendering_context: false,
+            has_mix_blend_mode_child: false,
+            needs_sort: false,
         }
     }
 
@@ -575,13 +620,11 @@ impl StackingContext {
         containing_block_offset: PhysicalPoint<Au>,
         spatial_id: ScrollTreeNodeId,
         clip_id: ClipId,
+        z_index: i32,
         initializing_fragment: Arc<BoxFragment>,
         reference_frame_info: Option<StackingContextReferenceFrameInfo>,
         parent_info: &StackingContextParentInfo,
     ) -> Self {
-        let z_index = initializing_fragment
-            .style()
-            .effective_z_index(initializing_fragment.base.flags);
         Self {
             fragment: StackingContextFragments::Fragment(initializing_fragment),
             context_type,
@@ -595,7 +638,24 @@ impl StackingContext {
             reference_frame_info,
             participates_in_a_3d_rendering_context: parent_info
                 .participates_in_a_3d_rendering_context,
+            has_mix_blend_mode_child: false,
+            needs_sort: false,
         }
+    }
+
+    #[inline]
+    fn push_child(&mut self, child: StackingContext, child_has_mix_blend_mode: bool) {
+        if child_has_mix_blend_mode {
+            self.has_mix_blend_mode_child = true;
+        }
+        if !self.needs_sort &&
+            self.children
+                .last()
+                .is_some_and(|prev| prev.z_index > child.z_index)
+        {
+            self.needs_sort = true;
+        }
+        self.children.push(child);
     }
 
     pub(crate) fn fragment(&self) -> Option<&Arc<BoxFragment>> {
@@ -606,7 +666,10 @@ impl StackingContext {
     }
 
     fn sort(&mut self) {
-        self.children.sort_by_key(|child| child.z_index)
+        if self.needs_sort && self.children.len() > 1 {
+            self.children.sort_by_key(|child| child.z_index);
+        }
+        self.needs_sort = false;
     }
 
     fn print(&self, tree: &mut PrintTree) {
@@ -645,12 +708,8 @@ impl Fragment {
                 // Absolutely positioned elements are processed when their originating
                 // `Fragment::AbsoluteOrFixedPositionedPlaceholder` placeholder is
                 // processed.
-                if fragment
-                    .style()
-                    .get_box()
-                    .position
-                    .is_absolutely_positioned()
-                {
+                let sf = fragment.ensure_style_flags();
+                if sf.intersects(BoxStyleFlags::IS_ABS_POS | BoxStyleFlags::IS_FIXED_POS) {
                     return;
                 }
 
@@ -659,16 +718,29 @@ impl Fragment {
                     _ => parent_info,
                 };
 
-                fragment.build_stacking_context_tree(
+                fragment.build_stacking_context_tree_with_flags(
+                    sf,
                     stacking_context_tree,
                     containing_block_info,
                     stacking_context,
                     parent_info,
                 );
             },
-            Fragment::LayoutRoot(..) => {
-                // These fragments are processed at their originating
-                // `Fragment::AbsoluteOrFixedPositionedPlaceholder` position.
+            Fragment::LayoutRoot(layout_root) => {
+                // Sanderling: out-of-flow layout roots are processed at their originating
+                // `Fragment::AbsoluteOrFixedPositionedPlaceholder` position; in-flow layout roots
+                // are processed here just like `Fragment::Box`.
+                let inner = layout_root.inner_box_fragment().clone();
+                let sf = inner.ensure_style_flags();
+                if !sf.intersects(BoxStyleFlags::IS_ABS_POS | BoxStyleFlags::IS_FIXED_POS) {
+                    inner.build_stacking_context_tree_with_flags(
+                        sf,
+                        stacking_context_tree,
+                        containing_block_info,
+                        stacking_context,
+                        parent_info,
+                    );
+                }
             },
             Fragment::AbsoluteOrFixedPositionedPlaceholder(fragment) => {
                 let shared_fragment = fragment.borrow();
@@ -679,11 +751,13 @@ impl Fragment {
 
                 // Top layer elements are handled separately at the stacking tree root, so their
                 // placeholder is ignored.
-                if box_fragment.style().in_top_layer() {
+                let sf = box_fragment.ensure_style_flags();
+                if sf.contains(BoxStyleFlags::IN_TOP_LAYER) {
                     return;
                 }
 
-                box_fragment.build_stacking_context_tree(
+                box_fragment.build_stacking_context_tree_with_flags(
+                    sf,
                     stacking_context_tree,
                     containing_block_info,
                     stacking_context,
@@ -719,19 +793,17 @@ struct OverflowFrameData {
 }
 
 impl BoxFragment {
-    pub(crate) fn stacking_context_type(&self) -> Option<StackingContextType> {
-        let flags = self.base.flags;
-        let style = self.style();
-        if style.establishes_stacking_context(flags) {
-            return Some(StackingContextType::StackingContext);
+    #[inline]
+    pub(crate) fn stacking_context_type_from_flags(
+        sf: BoxStyleFlags,
+    ) -> Option<StackingContextType> {
+        if sf.contains(BoxStyleFlags::ESTABLISHES_SC) {
+            Some(StackingContextType::StackingContext)
+        } else if sf.contains(BoxStyleFlags::IS_STACKING_CONTAINER) {
+            Some(StackingContextType::StackingContainer)
+        } else {
+            None
         }
-
-        let box_style = &style.get_box();
-        if box_style.position != ComputedPosition::Static {
-            return Some(StackingContextType::StackingContainer);
-        }
-
-        None
     }
 
     fn build_stacking_context_tree(
@@ -741,11 +813,31 @@ impl BoxFragment {
         parent_stacking_context: &mut StackingContext,
         parent_info: &StackingContextParentInfo,
     ) {
-        let containing_block = containing_block_info.containing_block_for_box(self);
-        let cumulative_containing_block = containing_block
-            .rect
-            .translate(containing_block.accumulated_reference_frame_offset);
-        self.set_cumulative_content_rect(&cumulative_containing_block);
+        let sf = self.ensure_style_flags();
+        self.build_stacking_context_tree_with_flags(
+            sf,
+            stacking_context_tree,
+            containing_block_info,
+            parent_stacking_context,
+            parent_info,
+        );
+    }
+
+    fn build_stacking_context_tree_with_flags(
+        self: &Arc<Self>,
+        sf: BoxStyleFlags,
+        stacking_context_tree: &mut StackingContextTree,
+        containing_block_info: &ContainingBlockInfo,
+        parent_stacking_context: &mut StackingContext,
+        parent_info: &StackingContextParentInfo,
+    ) {
+        let containing_block = containing_block_info.containing_block_for_box(sf);
+        let cumulative_origin =
+            containing_block.rect.origin + containing_block.accumulated_reference_frame_offset;
+        self.set_cumulative_parent_content_origin(
+            cumulative_origin,
+            stacking_context_tree.layout_generation,
+        );
 
         if self.base.flags.contains(FragmentFlags::IS_COLLAPSED) {
             return;
@@ -753,6 +845,7 @@ impl BoxFragment {
 
         self.clear_stacking_context_tree_traversal_data();
         self.build_stacking_context_tree_maybe_creating_reference_frames(
+            sf,
             stacking_context_tree,
             containing_block,
             containing_block_info,
@@ -763,26 +856,29 @@ impl BoxFragment {
 
     fn build_stacking_context_tree_maybe_creating_reference_frames(
         self: &Arc<Self>,
+        sf: BoxStyleFlags,
         stacking_context_tree: &mut StackingContextTree,
         containing_block: &ContainingBlock,
         containing_block_info: &ContainingBlockInfo,
         parent_stacking_context: &mut StackingContext,
         parent_info: &StackingContextParentInfo,
     ) {
-        let reference_frame_data =
-            match self.transform_reference_frame_data_if_necessary(&containing_block.rect) {
-                Some(reference_frame_data) => reference_frame_data,
-                None => {
-                    return self.build_stacking_context_tree_maybe_creating_stacking_context(
-                        stacking_context_tree,
-                        containing_block,
-                        containing_block_info,
-                        parent_stacking_context,
-                        None, /* reference_frame_info */
-                        parent_info,
-                    );
-                },
-            };
+        let reference_frame_data = if !sf.contains(BoxStyleFlags::HAS_EFFECTIVE_TRANSFORM) {
+            None
+        } else {
+            self.transform_reference_frame_data_if_necessary(&containing_block.rect)
+        };
+        let Some(reference_frame_data) = reference_frame_data else {
+            return self.build_stacking_context_tree_maybe_creating_stacking_context(
+                sf,
+                stacking_context_tree,
+                containing_block,
+                containing_block_info,
+                parent_stacking_context,
+                None, /* reference_frame_info */
+                parent_info,
+            );
+        };
 
         // <https://drafts.csswg.org/css-transforms/#transform-function-lists>
         // > If a transform function causes the current transformation matrix of an object
@@ -812,6 +908,7 @@ impl BoxFragment {
             reference_frame_data.transform,
             reference_frame_data.kind,
         );
+        drop(style);
 
         // WebRender reference frames establish a new coordinate system at their
         // origin (the border box of the fragment). We need to ensure that any
@@ -822,7 +919,7 @@ impl BoxFragment {
         // but all fragments that establish reference frames also establish
         // containing blocks for absolute and fixed descendants, so those
         // properties will be replaced before recursing into children.
-        assert!(style.establishes_containing_block_for_all_descendants(self.base.flags));
+        assert!(sf.contains(BoxStyleFlags::CB_FOR_ALL));
         let reference_frame_offset = reference_frame_data.origin.to_vector();
         let adjusted_containing_block = ContainingBlock::new(
             containing_block.rect.translate(-reference_frame_offset),
@@ -841,6 +938,7 @@ impl BoxFragment {
         };
 
         self.build_stacking_context_tree_maybe_creating_stacking_context(
+            sf,
             stacking_context_tree,
             &adjusted_containing_block,
             &new_containing_block_info,
@@ -850,8 +948,10 @@ impl BoxFragment {
         );
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn build_stacking_context_tree_maybe_creating_stacking_context(
         self: &Arc<Self>,
+        sf: BoxStyleFlags,
         stacking_context_tree: &mut StackingContextTree,
         containing_block: &ContainingBlock,
         containing_block_info: &ContainingBlockInfo,
@@ -859,10 +959,9 @@ impl BoxFragment {
         reference_frame_info: Option<StackingContextReferenceFrameInfo>,
         parent_info: &StackingContextParentInfo,
     ) {
-        let with_style = &self.with_style();
-        let style = with_style.style();
-        let Some(stacking_context_type) = self.stacking_context_type() else {
-            with_style.build_stacking_context_tree_for_children(
+        let Some(stacking_context_type) = Self::stacking_context_type_from_flags(sf) else {
+            self.build_stacking_context_tree_for_children(
+                sf,
                 stacking_context_tree,
                 containing_block,
                 containing_block_info,
@@ -872,10 +971,13 @@ impl BoxFragment {
             return;
         };
 
+        let with_style = self.with_style();
+        let style = with_style.style();
+
         let new_scroll_frame_size = containing_block_info
             .for_non_absolute_descendants
             .scroll_frame_size;
-        let spatial_id = self.build_sticky_frame_if_necessary(
+        let spatial_id = with_style.build_sticky_frame_if_necessary(
             stacking_context_tree,
             containing_block.scroll_node_id,
             &containing_block.rect,
@@ -883,12 +985,16 @@ impl BoxFragment {
             containing_block.established_scroll_frame,
         );
 
-        let clip_id = with_style.build_clip_frame_if_necessary(
-            stacking_context_tree,
-            spatial_id.unwrap_or(containing_block.scroll_node_id),
-            containing_block.clip_id,
-            &containing_block.rect,
-        );
+        let clip_id = if sf.intersects(BoxStyleFlags::IS_ABS_POS | BoxStyleFlags::IS_FIXED_POS) {
+            with_style.build_clip_frame_if_necessary(
+                stacking_context_tree,
+                spatial_id.unwrap_or(containing_block.scroll_node_id),
+                containing_block.clip_id,
+                &containing_block.rect,
+            )
+        } else {
+            None
+        };
 
         let clip_id = stacking_context_tree
             .clip_store
@@ -896,7 +1002,7 @@ impl BoxFragment {
                 &style.get_svg().clip_path,
                 spatial_id.unwrap_or(containing_block.scroll_node_id),
                 clip_id.unwrap_or(containing_block.clip_id),
-                with_style,
+                &with_style,
                 containing_block.rect.origin,
             )
             .or(clip_id);
@@ -909,7 +1015,10 @@ impl BoxFragment {
         } else {
             clip_id
         };
+        let z_index = style.effective_z_index(self.base.flags);
+        drop(with_style);
 
+        let updated_containing_block;
         let containing_block = if clip_id.is_some() || spatial_id.is_some() {
             if let Some(clip_id) = clip_id {
                 self.set_generated_clip_id(clip_id);
@@ -917,65 +1026,64 @@ impl BoxFragment {
             if let Some(spatial_id) = spatial_id {
                 self.set_generated_scroll_tree_node_id(spatial_id);
             }
-            &ContainingBlock {
+            updated_containing_block = ContainingBlock {
                 scroll_node_id: spatial_id.unwrap_or(containing_block.scroll_node_id),
                 clip_id: clip_id.unwrap_or(containing_block.clip_id),
                 ..*containing_block
-            }
+            };
+            &updated_containing_block
         } else {
             containing_block
         };
 
         let box_fragment = self.clone();
+        let has_mix_blend_mode = sf.contains(BoxStyleFlags::HAS_MIX_BLEND_MODE);
         let mut child_stacking_context = parent_stacking_context.create_descendant(
             stacking_context_type,
             containing_block.rect.origin,
             containing_block.scroll_node_id,
             containing_block.clip_id,
+            z_index,
             box_fragment,
             reference_frame_info,
             parent_info,
         );
-        with_style.build_stacking_context_tree_for_children(
-            stacking_context_tree,
-            containing_block,
-            containing_block_info,
-            &mut child_stacking_context,
-            parent_info,
-        );
 
-        let mut stolen_children = vec![];
-        if stacking_context_type != StackingContextType::StackingContext {
-            stolen_children =
-                std::mem::replace(&mut child_stacking_context.children, stolen_children);
+        if stacking_context_type == StackingContextType::StackingContainer {
+            // Sanderling: push StackingContainer directly onto parent before recursing into
+            // children so descendant stacking contexts append in-place with zero intermediate Vec.
+            parent_stacking_context.push_child(child_stacking_context, has_mix_blend_mode);
+            self.build_stacking_context_tree_for_children(
+                sf,
+                stacking_context_tree,
+                containing_block,
+                containing_block_info,
+                parent_stacking_context,
+                parent_info,
+            );
         } else {
+            self.build_stacking_context_tree_for_children(
+                sf,
+                stacking_context_tree,
+                containing_block,
+                containing_block_info,
+                &mut child_stacking_context,
+                parent_info,
+            );
             child_stacking_context.sort();
+            parent_stacking_context.push_child(child_stacking_context, has_mix_blend_mode);
         }
-
-        parent_stacking_context
-            .children
-            .push(child_stacking_context);
-        parent_stacking_context
-            .children
-            .append(&mut stolen_children);
     }
-}
 
-impl BoxFragmentWithStyle<'_> {
     fn build_stacking_context_tree_for_children(
-        &self,
+        self: &Arc<Self>,
+        sf: BoxStyleFlags,
         stacking_context_tree: &mut StackingContextTree,
         containing_block: &ContainingBlock,
         containing_block_info: &ContainingBlockInfo,
         stacking_context: &mut StackingContext,
         parent_info: &StackingContextParentInfo,
     ) {
-        let style = self.style();
-        let establishes_containing_block_for_all_descendants =
-            style.establishes_containing_block_for_all_descendants(self.base.flags);
-        let establishes_containing_block_for_absolute_descendants =
-            style.establishes_containing_block_for_absolute_descendants(self.base.flags);
-
         let original_scroll_node_id = containing_block.scroll_node_id;
         let mut new_scroll_node_id = original_scroll_node_id;
         self.spatial_tree_node.set(Some(new_scroll_node_id));
@@ -993,12 +1101,16 @@ impl BoxFragmentWithStyle<'_> {
             established_scroll_frame = false;
         }
         let mut new_clip_id = containing_block.clip_id;
-        if let Some(overflow_frame_data) = self.build_overflow_frame_if_necessary(
-            stacking_context_tree,
-            new_scroll_node_id,
-            new_clip_id,
-            &containing_block.rect,
-        ) {
+        if sf.contains(BoxStyleFlags::HAS_NON_VIS_OVERFLOW) &&
+            let Some(overflow_frame_data) = self
+                .with_style()
+                .build_overflow_frame_if_necessary(
+                    stacking_context_tree,
+                    new_scroll_node_id,
+                    new_clip_id,
+                    &containing_block.rect,
+                )
+        {
             new_clip_id = overflow_frame_data.clip_id;
             self.set_generated_clip_id(new_clip_id);
 
@@ -1010,13 +1122,23 @@ impl BoxFragmentWithStyle<'_> {
             }
         }
 
-        let new_perspective_node = self.build_perspective_frame_if_necessary(
-            stacking_context_tree,
-            containing_block,
-            new_scroll_node_id,
-            original_scroll_node_id,
-            established_scroll_frame,
-        );
+        // Sanderling: leaf early-exit — with no children, no perspective node, descendant
+        // containing block, or child parent info is needed.
+        if self.children.is_empty() {
+            return;
+        }
+
+        let new_perspective_node = if sf.contains(BoxStyleFlags::HAS_PERSPECTIVE) {
+            self.with_style().build_perspective_frame_if_necessary(
+                stacking_context_tree,
+                containing_block,
+                new_scroll_node_id,
+                original_scroll_node_id,
+                established_scroll_frame,
+            )
+        } else {
+            None
+        };
 
         let content_rect = self
             .content_rect()
@@ -1033,17 +1155,22 @@ impl BoxFragmentWithStyle<'_> {
         // Create a new `ContainingBlockInfo` for descendants depending on
         // whether or not this fragment establishes a containing block for
         // absolute and fixed descendants.
-        let new_containing_block_info = if establishes_containing_block_for_all_descendants {
+        let new_containing_block_info = if sf.contains(BoxStyleFlags::CB_FOR_ALL) {
             containing_block_info
                 .new_for_absolute_and_fixed_descendants(&containing_block_for_descendants)
-        } else if establishes_containing_block_for_absolute_descendants {
+        } else if sf.contains(BoxStyleFlags::CB_FOR_ABS) {
             containing_block_info.new_for_absolute_descendants(&containing_block_for_descendants)
         } else {
             containing_block_info
                 .new_for_non_absolute_descendants(&containing_block_for_descendants)
         };
 
-        let parent_info_for_children = parent_info.for_children(self, new_perspective_node);
+        let parent_info_for_children = parent_info.for_children(
+            self,
+            sf,
+            new_perspective_node,
+            stacking_context_tree.container_timing_enabled,
+        );
         for child in &self.children {
             child.build_stacking_context_tree(
                 stacking_context_tree,
@@ -1053,6 +1180,9 @@ impl BoxFragmentWithStyle<'_> {
             );
         }
     }
+}
+
+impl BoxFragmentWithStyle<'_> {
 
     fn build_perspective_frame_if_necessary(
         &self,
@@ -1272,9 +1402,7 @@ impl BoxFragmentWithStyle<'_> {
             }),
         })
     }
-}
 
-impl BoxFragment {
     fn build_sticky_frame_if_necessary(
         &self,
         stacking_context_tree: &mut StackingContextTree,
@@ -1436,7 +1564,9 @@ impl BoxFragment {
 
         Some(sticky_node_id)
     }
+}
 
+impl BoxFragment {
     /// Optionally returns the data for building a transform reference frame, without yet
     /// building it.
     fn transform_reference_frame_data_if_necessary(
@@ -1586,10 +1716,12 @@ impl PositioningFragment {
         parent_info: &StackingContextParentInfo,
     ) {
         let containing_block = containing_block_info.for_non_absolute_descendants;
-        let cumulative_containing_block = containing_block
-            .rect
-            .translate(containing_block.accumulated_reference_frame_offset);
-        self.set_cumulative_content_rect(&cumulative_containing_block);
+        let cumulative_origin =
+            containing_block.rect.origin + containing_block.accumulated_reference_frame_offset;
+        self.set_cumulative_parent_content_origin(
+            cumulative_origin,
+            stacking_context_tree.layout_generation,
+        );
         self.spatial_tree_node
             .set(Some(containing_block.scroll_node_id));
 
@@ -1654,7 +1786,9 @@ impl<'a> TopLayerContents<'a> {
             .iter()
             .filter_map(|fragment| {
                 let box_fragment = fragment.retrieve_box_fragment()?;
-                let in_top_layer = box_fragment.style().in_top_layer();
+                let in_top_layer = box_fragment
+                    .ensure_style_flags()
+                    .contains(BoxStyleFlags::IN_TOP_LAYER);
                 in_top_layer.then(|| (self.position_key(&box_fragment), box_fragment))
             })
             .collect::<Vec<_>>();

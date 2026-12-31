@@ -11,6 +11,7 @@ use crate::context::SharedStyleContext;
 use crate::dom::{TElement, TShadowRoot};
 use crate::properties::ComputedValues;
 use crate::sharing::{StyleSharingCandidate, StyleSharingTarget};
+use crate::values::AtomIdent;
 use crate::values::specified::TreeCountingFunction;
 use selectors::matching::SelectorCaches;
 
@@ -90,6 +91,32 @@ where
     target.pres_hints() == candidate.pres_hints()
 }
 
+/// Sanderling: Compares `element`'s classes against `slice` in a single pass
+/// without cloning `AtomIdent`s or allocating. Returns `Some(result)` when the
+/// comparison is conclusive, or `None` when both have the same length in
+/// `2..=REASONABLE_CLASS_LIST_SIZE` in a different order and need sorted comparison.
+#[inline]
+fn element_matches_class_slice<E: TElement>(element: E, slice: &[AtomIdent]) -> Option<bool> {
+    let mut count = 0usize;
+    let mut exact_match = true;
+    element.each_class(|class| {
+        if exact_match && !slice.get(count).is_some_and(|other| other == class) {
+            exact_match = false;
+        }
+        count += 1;
+    });
+    if count != slice.len() {
+        return Some(false);
+    }
+    if exact_match {
+        return Some(true);
+    }
+    if count <= 1 || count > super::REASONABLE_CLASS_LIST_SIZE {
+        return Some(false);
+    }
+    None
+}
+
 /// Whether a given element has the same class attribute as a given candidate.
 ///
 /// We don't try to share style across elements with different class attributes.
@@ -100,6 +127,58 @@ pub fn have_same_class<E>(
 where
     E: TElement,
 {
+    // Sanderling: Fast-path slice and single-pass equality before allocating or
+    // sorting `SmallVec<[AtomIdent; 5]>`.
+    if let Some(c) = candidate.validation_data.class_list.as_deref() {
+        if let Some(t) = target.validation_data.class_list.as_deref() {
+            if t.len() != c.len() {
+                return false;
+            }
+            if t == c {
+                return true;
+            }
+            if t.len() <= 1
+                || t.len() > super::REASONABLE_CLASS_LIST_SIZE
+                || (target.validation_data.class_list_sorted
+                    && candidate.validation_data.class_list_sorted)
+            {
+                return false;
+            }
+        } else if let Some(result) = element_matches_class_slice(target.element, c) {
+            return result;
+        }
+    } else if let Some(t) = target.validation_data.class_list.as_deref() {
+        if let Some(result) = element_matches_class_slice(candidate.element, t) {
+            return result;
+        }
+    } else {
+        let mut target_len = 0usize;
+        target.element.each_class(|_| target_len += 1);
+        let mut candidate_len = 0usize;
+        candidate.element.each_class(|_| candidate_len += 1);
+        if target_len != candidate_len {
+            return false;
+        }
+        if target_len == 0 {
+            return true;
+        }
+        if target_len == 1 {
+            let mut same = false;
+            target.element.each_class(|tc| {
+                candidate.element.each_class(|cc| {
+                    same = tc == cc;
+                });
+            });
+            return same;
+        }
+        let c = candidate
+            .validation_data
+            .class_list_unsorted(candidate.element);
+        if let Some(result) = element_matches_class_slice(target.element, c) {
+            return result;
+        }
+    }
+
     target.class_list() == candidate.class_list()
 }
 

@@ -6,6 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::ops::Deref;
 
 use html5ever::buffer_queue::BufferQueue;
+use html5ever::tendril::StrTendril;
 use html5ever::tokenizer::states::RawKind;
 use html5ever::tokenizer::{
     Tag, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer as HtmlTokenizer,
@@ -36,8 +37,17 @@ use crate::scripting::fetching_options::ScriptFetchOptions;
 #[derive(JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct Tokenizer {
+    /// Sanderling: stored so `HtmlTokenizer<PrefetchSink>` is built lazily only when a network
+    /// chunk actually contains prefetchable markup (skipping fragments, `DOMParser`, `about:blank`,
+    /// and pages with no prefetchable tags).
+    document: Dom<Document>,
     #[ignore_malloc_size_of = "Defined in html5ever"]
-    inner: TraceableTokenizer,
+    inner: RefCell<Option<TraceableTokenizer>>,
+    /// Sanderling: mirrors `PrefetchSink::prefetching` so fast-scan avoids borrowing `inner`.
+    prefetching: Cell<bool>,
+    /// Sanderling: once a chunk splits a tag/comment/script across chunk boundaries or contains
+    /// malformed/non-UTF-8 markup, delegate all remaining input directly to `html5ever`.
+    fallback: Cell<bool>,
 }
 
 struct TraceableTokenizer(HtmlTokenizer<PrefetchSink>);
@@ -66,6 +76,17 @@ unsafe impl CustomTraceable for PrefetchSink {
 
 impl Tokenizer {
     pub(crate) fn new(document: &Document) -> Self {
+        Tokenizer {
+            document: Dom::from_ref(document),
+            inner: RefCell::new(None),
+            prefetching: Cell::new(false),
+            fallback: Cell::new(false),
+        }
+    }
+
+    #[cfg_attr(crown, allow(crown::unrooted_must_root))]
+    fn create_inner(&self) -> TraceableTokenizer {
+        let document = &*self.document;
         let global = document.global();
         let sink = PrefetchSink {
             pipeline_id: global.pipeline_id(),
@@ -85,13 +106,376 @@ impl Tokenizer {
             request_client: global.request_client(None),
         };
         let options = Default::default();
-        let inner = TraceableTokenizer(HtmlTokenizer::new(sink, options));
-        Tokenizer { inner }
+        TraceableTokenizer(HtmlTokenizer::new(sink, options))
     }
 
     pub(crate) fn feed(&self, input: &BufferQueue) {
-        while let TokenizerResult::Script(PrefetchHandle) = self.inner.feed(input) {}
+        let mut inner = self.inner.borrow_mut();
+        let tokenizer = inner.get_or_insert_with(|| self.create_inner());
+        while let TokenizerResult::Script(PrefetchHandle) = tokenizer.feed(input) {}
+        self.prefetching.set(tokenizer.sink.prefetching.get());
     }
+
+    /// Sanderling: fast-scans UTF-8 HTML chunks while the prefetch tokenizer is in clean `Data`
+    /// state, skipping text, doctypes, comments, and non-prefetchable tags without constructing
+    /// or feeding `html5ever::Tokenizer`. Only prefetch-relevant tags are fed to `html5ever`.
+    ///
+    /// Returns `None` if the entire chunk was handled cleanly in `Data` state, or `Some(offset)`
+    /// to switch permanently to full decoding + `html5ever` starting at `&bytes[offset..]`.
+    pub(crate) fn feed_utf8_bytes_fast(
+        &self,
+        bytes: &[u8],
+        input: &BufferQueue,
+    ) -> Option<usize> {
+        if self.fallback.get() {
+            return Some(0);
+        }
+        let mut i = 0;
+        while i < bytes.len() {
+            let Some(rel) = bytes[i..].iter().position(|&b| b == b'<') else {
+                return None;
+            };
+            let pos = i + rel;
+            let rest = &bytes[pos + 1..];
+            let Some(&first) = rest.first() else {
+                self.fallback.set(true);
+                return Some(pos);
+            };
+            match first {
+                b'!' => {
+                    if let Some(after_comment) = rest.strip_prefix(b"!--") {
+                        if after_comment.starts_with(b">") || after_comment.starts_with(b"->") {
+                            self.fallback.set(true);
+                            return Some(pos);
+                        }
+                        let Some(end) = find_clean_comment_end(after_comment) else {
+                            self.fallback.set(true);
+                            return Some(pos);
+                        };
+                        i = pos + 4 + end;
+                    } else if rest.len() >= 8 && rest[1..8].eq_ignore_ascii_case(b"doctype") {
+                        let Some(gt) = rest[8..]
+                            .iter()
+                            .position(|&b| matches!(b, b'>' | b'"' | b'\'' | b'\0'))
+                        else {
+                            self.fallback.set(true);
+                            return Some(pos);
+                        };
+                        if rest[8 + gt] != b'>' {
+                            self.fallback.set(true);
+                            return Some(pos);
+                        }
+                        i = pos + 1 + 8 + gt + 1;
+                    } else {
+                        self.fallback.set(true);
+                        return Some(pos);
+                    }
+                },
+                b'?' => {
+                    self.fallback.set(true);
+                    return Some(pos);
+                },
+                b'/' => {
+                    let name_start = pos + 2;
+                    let Some(&b) = bytes.get(name_start) else {
+                        self.fallback.set(true);
+                        return Some(pos);
+                    };
+                    if !b.is_ascii_alphabetic() {
+                        self.fallback.set(true);
+                        return Some(pos);
+                    }
+                    let Some(name_rel) = bytes[name_start..]
+                        .iter()
+                        .position(|&c| is_html_space(c) || matches!(c, b'>' | b'/' | b'\0'))
+                    else {
+                        self.fallback.set(true);
+                        return Some(pos);
+                    };
+                    let after_name = name_start + name_rel;
+                    if bytes[after_name] == b'\0' {
+                        self.fallback.set(true);
+                        return Some(pos);
+                    }
+                    let name = &bytes[name_start..after_name];
+                    let Some(tag_end) = find_end_tag_end(bytes, after_name) else {
+                        self.fallback.set(true);
+                        return Some(pos);
+                    };
+                    if is_relevant_end_tag(name) {
+                        let Ok(tag_str) = std::str::from_utf8(&bytes[pos..tag_end]) else {
+                            self.fallback.set(true);
+                            return Some(pos);
+                        };
+                        input.push_back(StrTendril::from(tag_str));
+                        self.feed(input);
+                    }
+                    i = tag_end;
+                },
+                b if b.is_ascii_alphabetic() => {
+                    let name_start = pos + 1;
+                    let Some(name_rel) = bytes[name_start..]
+                        .iter()
+                        .position(|&c| is_html_space(c) || matches!(c, b'>' | b'/' | b'\0'))
+                    else {
+                        self.fallback.set(true);
+                        return Some(pos);
+                    };
+                    let after_name = name_start + name_rel;
+                    if bytes[after_name] == b'\0' {
+                        self.fallback.set(true);
+                        return Some(pos);
+                    }
+                    let name = &bytes[name_start..after_name];
+                    let Some(tag_end) = find_tag_end(bytes, after_name) else {
+                        self.fallback.set(true);
+                        return Some(pos);
+                    };
+                    if is_relevant_start_tag(name, self.prefetching.get()) {
+                        let Ok(tag_str) = std::str::from_utf8(&bytes[pos..tag_end]) else {
+                            self.fallback.set(true);
+                            return Some(pos);
+                        };
+                        if name.len() == 6 && name.eq_ignore_ascii_case(b"script") {
+                            let Some(script_end) = find_script_end(bytes, tag_end) else {
+                                self.fallback.set(true);
+                                return Some(pos);
+                            };
+                            input.push_back(StrTendril::from(tag_str));
+                            input.push_back(StrTendril::from("</script>"));
+                            self.feed(input);
+                            i = script_end;
+                            continue;
+                        }
+                        input.push_back(StrTendril::from(tag_str));
+                        self.feed(input);
+                    }
+                    i = tag_end;
+                },
+                _ => {
+                    // HTML5 tag open state: `<` followed by any other byte emits `<` as text and
+                    // reconsumes the next byte in Data state.
+                    i = pos + 1;
+                },
+            }
+        }
+        None
+    }
+}
+
+#[inline]
+fn is_html_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\x0c' | b'\r')
+}
+
+#[inline]
+fn is_relevant_start_tag(name: &[u8], prefetching: bool) -> bool {
+    match name.len() {
+        3 => prefetching && name.eq_ignore_ascii_case(b"img"),
+        4 => name.eq_ignore_ascii_case(b"link") || name.eq_ignore_ascii_case(b"base"),
+        6 => {
+            name.eq_ignore_ascii_case(b"script") ||
+                (prefetching && name.eq_ignore_ascii_case(b"source"))
+        },
+        7 => name.eq_ignore_ascii_case(b"picture"),
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_relevant_end_tag(name: &[u8]) -> bool {
+    match name.len() {
+        6 => name.eq_ignore_ascii_case(b"script"),
+        7 => name.eq_ignore_ascii_case(b"picture"),
+        _ => false,
+    }
+}
+
+fn find_clean_comment_end(after_comment: &[u8]) -> Option<usize> {
+    let mut j = 0;
+    while j + 2 < after_comment.len() {
+        let rel = after_comment[j..].iter().position(|&b| b == b'-')?;
+        let dash = j + rel;
+        if dash + 2 >= after_comment.len() {
+            return None;
+        }
+        if after_comment[dash + 1] == b'-' {
+            return if after_comment[dash + 2] == b'>' {
+                Some(dash + 3)
+            } else {
+                None
+            };
+        }
+        j = dash + 1;
+    }
+    None
+}
+
+fn find_end_tag_end(bytes: &[u8], after_name: usize) -> Option<usize> {
+    let mut i = after_name;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'>' => return Some(i + 1),
+            b if is_html_space(b) => i += 1,
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn find_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
+    #[derive(Clone, Copy)]
+    enum State {
+        BeforeAttrName,
+        AttrName,
+        AfterAttrName,
+        BeforeAttrValue,
+        UnquotedAttrValue,
+        AfterQuotedValue,
+    }
+    let mut state = State::BeforeAttrName;
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\0' {
+            return None;
+        }
+        match state {
+            State::BeforeAttrName => match b {
+                b'>' => return Some(i + 1),
+                b'/' => {
+                    return if bytes.get(i + 1) == Some(&b'>') {
+                        Some(i + 2)
+                    } else {
+                        None
+                    };
+                },
+                b if is_html_space(b) => i += 1,
+                b'"' | b'\'' | b'<' | b'=' => return None,
+                _ => {
+                    state = State::AttrName;
+                    i += 1;
+                },
+            },
+            State::AttrName => match b {
+                b'=' => {
+                    state = State::BeforeAttrValue;
+                    i += 1;
+                },
+                b'>' => return Some(i + 1),
+                b'/' => {
+                    return if bytes.get(i + 1) == Some(&b'>') {
+                        Some(i + 2)
+                    } else {
+                        None
+                    };
+                },
+                b if is_html_space(b) => {
+                    state = State::AfterAttrName;
+                    i += 1;
+                },
+                b'"' | b'\'' | b'<' => return None,
+                _ => i += 1,
+            },
+            State::AfterAttrName => match b {
+                b'=' => {
+                    state = State::BeforeAttrValue;
+                    i += 1;
+                },
+                b'>' => return Some(i + 1),
+                b'/' => {
+                    return if bytes.get(i + 1) == Some(&b'>') {
+                        Some(i + 2)
+                    } else {
+                        None
+                    };
+                },
+                b if is_html_space(b) => i += 1,
+                b'"' | b'\'' | b'<' => return None,
+                _ => {
+                    state = State::AttrName;
+                    i += 1;
+                },
+            },
+            State::BeforeAttrValue => match b {
+                b'"' | b'\'' => {
+                    let quote = b;
+                    let rel = bytes[i + 1..].iter().position(|&c| c == quote || c == b'\0')?;
+                    if bytes[i + 1 + rel] == b'\0' {
+                        return None;
+                    }
+                    i = i + 1 + rel + 1;
+                    state = State::AfterQuotedValue;
+                },
+                b if is_html_space(b) => i += 1,
+                b'>' | b'<' | b'=' | b'`' => return None,
+                _ => {
+                    state = State::UnquotedAttrValue;
+                    i += 1;
+                },
+            },
+            State::UnquotedAttrValue => match b {
+                b'>' => return Some(i + 1),
+                b if is_html_space(b) => {
+                    state = State::BeforeAttrName;
+                    i += 1;
+                },
+                b'"' | b'\'' | b'<' | b'=' | b'`' => return None,
+                _ => i += 1,
+            },
+            State::AfterQuotedValue => match b {
+                b'>' => return Some(i + 1),
+                b'/' => {
+                    return if bytes.get(i + 1) == Some(&b'>') {
+                        Some(i + 2)
+                    } else {
+                        None
+                    };
+                },
+                b if is_html_space(b) => {
+                    state = State::BeforeAttrName;
+                    i += 1;
+                },
+                _ => return None,
+            },
+        }
+    }
+    None
+}
+
+fn find_script_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut j = start;
+    while j < bytes.len() {
+        let rel = bytes[j..].iter().position(|&b| b == b'<')?;
+        let k = j + rel;
+        let next = *bytes.get(k + 1)?;
+        if next == b'!' {
+            // `<!--` can enter ScriptDataEscaped / ScriptDataDoubleEscaped; fall back.
+            return None;
+        }
+        if next == b'/' {
+            let after_slash = k + 2;
+            if after_slash + 6 <= bytes.len() &&
+                bytes[after_slash..after_slash + 6].eq_ignore_ascii_case(b"script")
+            {
+                let after_name = after_slash + 6;
+                let delim = *bytes.get(after_name)?;
+                if delim == b'>' {
+                    return Some(after_name + 1);
+                }
+                if is_html_space(delim) {
+                    return find_end_tag_end(bytes, after_name);
+                }
+                if delim == b'/' {
+                    return None;
+                }
+            }
+            j = after_slash;
+        } else {
+            j = k + 1;
+        }
+    }
+    None
 }
 
 #[derive(JSTraceable)]

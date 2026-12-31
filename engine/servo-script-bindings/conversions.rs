@@ -4,23 +4,26 @@
 
 use std::{ffi, ptr, slice};
 
-use js::context::JSContext;
+use js::JS_CALLEE;
+use js::context::{JSContext, RawJSContext};
 use js::conversions::{
     ConversionResult, FromJSValConvertible, ToJSValConvertible, jsstr_to_string,
 };
 use js::error::throw_type_error;
-use js::glue::{
-    GetProxyHandlerExtra, GetProxyReservedSlot, IsProxyHandlerFamily, IsWrapper, JS_GetReservedSlot,
+use js::glue::{GetProxyReservedSlot, IsProxyHandlerFamily, IsWrapper};
+use js::jsapi::{
+    GetNonCCWObjectGlobal, GetScriptedCallerGlobal, Heap, IsWindowProxy,
+    JS_DeprecatedStringHasLatin1Chars, JSObject,
 };
-use js::jsapi::{Heap, IsWindowProxy, JS_DeprecatedStringHasLatin1Chars, JSObject};
-use js::jsval::{ObjectValue, StringValue, UndefinedValue};
+use js::jsval::{JSVal, ObjectValue, StringValue, UndefinedValue};
+use js::realm::AutoRealm;
 use js::rust::wrappers2::{
     IsArrayObject, JS_GetLatin1StringCharsAndLength, JS_GetTwoByteStringCharsAndLength,
-    JS_NewStringCopyN, UnwrapObjectDynamic,
+    JS_NewStringCopyN, JS_WrapValue, UnwrapObjectDynamic,
 };
 use js::rust::{
-    HandleId, HandleObject, HandleValue, MutableHandleValue, ToString, get_object_class,
-    is_dom_class, is_dom_object, maybe_wrap_value,
+    DomObjectKind, HandleId, HandleObject, HandleValue, MutableHandleValue, ToString,
+    get_dom_object_kind, get_object_class, maybe_wrap_object_value,
 };
 use keyboard_types::Modifiers;
 use num_traits::Float;
@@ -28,7 +31,8 @@ use num_traits::Float;
 use crate::JSTraceable;
 use crate::codegen::GenericBindings::EventModifierInitBinding::EventModifierInit;
 use crate::codegen::PrototypeList;
-use crate::error::{Error, Fallible};
+use crate::dom::UnrootedDom;
+use crate::error::{Error, Fallible, throw_invalid_this};
 use crate::inheritance::Castable;
 use crate::js::JS_GetProperty;
 use crate::num::Finite;
@@ -75,12 +79,22 @@ pub enum StringificationBehavior {
 impl FromJSValConvertible for DOMString {
     type Config = StringificationBehavior;
 
+    #[inline]
     fn from_jsval(
         cx: &mut JSContext,
         value: HandleValue,
         null_behavior: StringificationBehavior,
     ) -> Result<ConversionResult<DOMString>, ()> {
-        if null_behavior == StringificationBehavior::Empty && value.get().is_null() {
+        // Sanderling: fast path when `value` is already a JS string (99.9% of calls),
+        // skipping `null_behavior` / `is_null()` check, `rooted!`, and `ToString`.
+        let raw = value.get();
+        if raw.is_string() {
+            return match unsafe { DOMString::from_raw_js_string(cx, raw.to_string()) } {
+                Ok(domstring) => Ok(ConversionResult::Success(domstring)),
+                Err(_) => Err(()),
+            };
+        }
+        if null_behavior == StringificationBehavior::Empty && raw.is_null() {
             Ok(ConversionResult::Success(DOMString::new()))
         } else {
             match DOMString::from_js_string(cx, value) {
@@ -95,12 +109,19 @@ impl FromJSValConvertible for DOMString {
 impl FromJSValConvertible for USVString {
     type Config = ();
 
+    #[inline]
     fn from_jsval(
         cx: &mut JSContext,
         value: HandleValue,
         _: (),
     ) -> Result<ConversionResult<USVString>, ()> {
-        let Some(jsstr) = ptr::NonNull::new(unsafe { ToString(cx, value) }) else {
+        let raw = value.get();
+        let jsstr = if raw.is_string() {
+            ptr::NonNull::new(raw.to_string())
+        } else {
+            ptr::NonNull::new(unsafe { ToString(cx, value) })
+        };
+        let Some(jsstr) = jsstr else {
             debug!("ToString failed");
             return Err(());
         };
@@ -174,17 +195,20 @@ impl FromJSValConvertible for ByteString {
 }
 
 impl<T> ToJSValConvertible for Reflector<T> {
+    #[inline]
     fn to_jsval(&self, cx: &mut JSContext, mut rval: MutableHandleValue) {
         let obj = self.get_jsobject().get();
         assert!(!obj.is_null());
         rval.set(ObjectValue(obj));
-        maybe_wrap_value(cx, rval);
+        // Sanderling: `rval` is known to be an object; call `maybe_wrap_object_value` directly.
+        unsafe { maybe_wrap_object_value(cx, rval) };
     }
 }
 
 impl<T: DomObject + IDLInterface> FromJSValConvertible for DomRoot<T> {
     type Config = ();
 
+    #[inline]
     fn from_jsval(
         cx: &mut JSContext,
         value: HandleValue,
@@ -198,15 +222,58 @@ impl<T: DomObject + IDLInterface> FromJSValConvertible for DomRoot<T> {
 }
 
 impl<T: DomObject> ToJSValConvertible for DomRoot<T> {
+    #[inline]
     fn to_jsval(&self, cx: &mut JSContext, rval: MutableHandleValue) {
         self.reflector().to_jsval(cx, rval);
     }
 }
 
 impl<T: DomObject> ToJSValConvertible for Dom<T> {
+    #[inline]
     fn to_jsval(&self, cx: &mut JSContext, rval: MutableHandleValue) {
-        let root = self.as_rooted();
-        root.to_jsval(cx, rval);
+        // Sanderling: `Reflector::to_jsval` writes `ObjectValue(obj)` into the already-rooted
+        // `rval` before calling `maybe_wrap_object_value`, keeping the DOM object rooted
+        // without pushing/popping a temporary `DomRoot` on `STACK_ROOTS`.
+        self.reflector().to_jsval(cx, rval);
+    }
+}
+
+impl<T: DomObject> ToJSValConvertible for UnrootedDom<'_, T> {
+    #[inline]
+    fn to_jsval(&self, cx: &mut JSContext, rval: MutableHandleValue) {
+        self.reflector().to_jsval(cx, rval);
+    }
+}
+
+/// Sanderling: fused lookup of a DOM object's `DOMClass` and private pointer in a single
+/// engine `AnyShell` / `ClassObject` query.
+///
+/// # Safety
+/// `obj` must point to a valid, non-null JS object.
+#[inline]
+#[allow(clippy::result_unit_err)]
+pub unsafe fn get_dom_class_and_private(
+    obj: *mut JSObject,
+) -> Result<(&'static DOMClass, *const libc::c_void), ()> {
+    unsafe {
+        match get_dom_object_kind(obj) {
+            DomObjectKind::Plain { clasp, private } => {
+                trace!("plain old dom object");
+                let domjsclass = clasp as *const DOMJSClass;
+                Ok((&(*domjsclass).dom_class, private))
+            },
+            DomObjectKind::Proxy { extra, private } => {
+                trace!("proxy dom object");
+                if extra.is_null() {
+                    return Err(());
+                }
+                Ok((&*(extra as *const DOMClass), private))
+            },
+            DomObjectKind::Wrapper | DomObjectKind::Other => {
+                trace!("not a dom object");
+                Err(())
+            },
+        }
     }
 }
 
@@ -214,26 +281,10 @@ impl<T: DomObject> ToJSValConvertible for Dom<T> {
 ///
 /// # Safety
 /// obj must point to a valid, non-null JS object.
+#[inline]
 #[allow(clippy::result_unit_err)]
 pub unsafe fn get_dom_class(obj: *mut JSObject) -> Result<&'static DOMClass, ()> {
-    unsafe {
-        let clasp = get_object_class(obj);
-        if is_dom_class(&*clasp) {
-            trace!("plain old dom object");
-            let domjsclass: *const DOMJSClass = clasp as *const DOMJSClass;
-            return Ok(&(*domjsclass).dom_class);
-        }
-        if is_dom_proxy(obj) {
-            trace!("proxy dom object");
-            let dom_class: *const DOMClass = GetProxyHandlerExtra(obj) as *const DOMClass;
-            if dom_class.is_null() {
-                return Err(());
-            }
-            return Ok(&*dom_class);
-        }
-    }
-    trace!("not a dom object");
-    Err(())
+    unsafe { get_dom_class_and_private(obj).map(|(dom_class, _)| dom_class) }
 }
 
 /// Returns whether `obj` is a DOM object implemented as a proxy.
@@ -257,26 +308,42 @@ pub const DOM_OBJECT_SLOT: u32 = 0;
 ///
 /// # Safety
 /// obj must point to a valid non-null JS object.
+#[inline]
 pub unsafe fn private_from_object(obj: *mut JSObject) -> *const libc::c_void {
-    let mut value = UndefinedValue();
     unsafe {
-        if is_dom_object(obj) {
-            JS_GetReservedSlot(obj, DOM_OBJECT_SLOT, &mut value);
-        } else {
-            debug_assert!(is_dom_proxy(obj));
-            GetProxyReservedSlot(obj, 0, &mut value);
-        };
-    }
-    if value.is_undefined() {
-        ptr::null()
-    } else {
-        value.to_private()
+        match get_dom_object_kind(obj) {
+            DomObjectKind::Plain { private, .. } | DomObjectKind::Proxy { private, .. } => private,
+            DomObjectKind::Wrapper | DomObjectKind::Other => {
+                debug_assert!(is_dom_proxy(obj));
+                ptr::null()
+            },
+        }
     }
 }
 
 pub enum PrototypeCheck {
     Derive(fn(&'static DOMClass) -> bool),
     Depth { depth: usize, proto_id: u16 },
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn unwrap_wrapper_dom_class_and_private(
+    cx: &mut JSContext,
+    obj: *mut JSObject,
+) -> Result<(&'static DOMClass, *const libc::c_void), ()> {
+    unsafe {
+        trace!("found wrapper");
+        let unwrapped = UnwrapObjectDynamic(obj, cx, /* stopAtWindowProxy = */ false);
+        if unwrapped.is_null() {
+            trace!("unwrapping security wrapper failed");
+            Err(())
+        } else {
+            assert!(!IsWrapper(unwrapped));
+            trace!("unwrapped successfully");
+            get_dom_class_and_private(unwrapped)
+        }
+    }
 }
 
 /// Get a `*const libc::c_void` for the given DOM object, unwrapping any
@@ -293,27 +360,27 @@ pub enum PrototypeCheck {
 #[allow(clippy::result_unit_err)]
 pub unsafe fn private_from_proto_check(
     cx: &mut JSContext,
-    mut obj: *mut JSObject,
+    obj: *mut JSObject,
     proto_check: PrototypeCheck,
 ) -> Result<*const libc::c_void, ()> {
-    let dom_class = unsafe {
-        get_dom_class(obj).or_else(|_| {
-            if IsWrapper(obj) {
-                trace!("found wrapper");
-                obj = UnwrapObjectDynamic(obj, cx, /* stopAtWindowProxy = */ false);
-                if obj.is_null() {
-                    trace!("unwrapping security wrapper failed");
-                    Err(())
-                } else {
-                    assert!(!IsWrapper(obj));
-                    trace!("unwrapped successfully");
-                    get_dom_class(obj)
+    // Sanderling: fused single engine query fetches DOMClass, private pointer, and wrapper status.
+    let (dom_class, private) = unsafe {
+        match get_dom_object_kind(obj) {
+            DomObjectKind::Plain { clasp, private } => {
+                (&(*(clasp as *const DOMJSClass)).dom_class, private)
+            },
+            DomObjectKind::Proxy { extra, private } => {
+                if extra.is_null() {
+                    return Err(());
                 }
-            } else {
+                (&*(extra as *const DOMClass), private)
+            },
+            DomObjectKind::Wrapper => unwrap_wrapper_dom_class_and_private(cx, obj)?,
+            DomObjectKind::Other => {
                 trace!("not a dom wrapper");
-                Err(())
-            }
-        })?
+                return Err(());
+            },
+        }
     };
 
     let prototype_matches = match proto_check {
@@ -325,10 +392,118 @@ pub unsafe fn private_from_proto_check(
 
     if prototype_matches {
         trace!("good prototype");
-        Ok(unsafe { private_from_object(obj) })
+        Ok(private)
     } else {
         trace!("bad prototype");
         Err(())
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn throw_invalid_this_cold(cx: &mut JSContext, proto_id: u16) {
+    throw_invalid_this(cx, proto_id);
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn fast_this_from_vp_or_throw_slow<T>(
+    cx: &mut JSContext,
+    vp: *mut JSVal,
+    thisv: JSVal,
+    depth: usize,
+    proto_id: u16,
+) -> Option<*const T> {
+    if !thisv.is_null_or_undefined() {
+        throw_invalid_this(cx, proto_id);
+        return None;
+    }
+    let obj = unsafe {
+        GetNonCCWObjectGlobal(JS_CALLEE(cx.raw_cx_no_gc(), vp).to_object_or_null())
+    };
+    if obj.is_null() {
+        throw_invalid_this(cx, proto_id);
+        return None;
+    }
+    match unsafe { private_from_proto_check(cx, obj, PrototypeCheck::Depth { depth, proto_id }) } {
+        Ok(ptr) => Some(ptr as *const T),
+        Err(()) => {
+            throw_invalid_this(cx, proto_id);
+            None
+        },
+    }
+}
+
+/// Sanderling: fast-path `this` unwrapping for normal (non-cross-origin, non-lenient-this)
+/// DOM getters, setters, and methods whose `this` is already rooted in `vp[1]` via `cx.frames`.
+///
+/// # Safety
+/// `vp` must point to a valid call frame `[callee, this, ...]` rooted in `cx.frames`.
+#[inline]
+pub unsafe fn fast_this_from_vp_or_throw<T>(
+    cx: &mut JSContext,
+    vp: *mut JSVal,
+    depth: usize,
+    proto_id: u16,
+) -> Option<*const T> {
+    let thisv = unsafe { *vp.add(1) };
+    if thisv.is_object() {
+        if let Ok(ptr) = unsafe {
+            private_from_proto_check(
+                cx,
+                thisv.to_object(),
+                PrototypeCheck::Depth { depth, proto_id },
+            )
+        } {
+            return Some(ptr as *const T);
+        }
+        throw_invalid_this_cold(cx, proto_id);
+        return None;
+    }
+    unsafe { fast_this_from_vp_or_throw_slow(cx, vp, thisv, depth, proto_id) }
+}
+
+/// Sanderling: isolated-world realm-restoration cold path for direct-native DOM methods.
+/// Mirrors `crate::isolated_world::call_method` when wrap callbacks are installed on `cx`.
+///
+/// # Safety
+/// `vp` must point to a valid call frame `[callee, this, arg0..arg_{argc-1}]`.
+#[cold]
+#[inline(never)]
+pub unsafe fn maybe_call_method_in_world(
+    cx: &mut JSContext,
+    argc: libc::c_uint,
+    vp: *mut JSVal,
+    method: unsafe extern "C" fn(*mut RawJSContext, libc::c_uint, *mut JSVal) -> bool,
+) -> Option<bool> {
+    if crate::isolated_world::in_world(cx) {
+        return None;
+    }
+    let global = unsafe { GetScriptedCallerGlobal(cx.raw_cx_no_gc()) };
+    if !crate::isolated_world::is_world_global(global) {
+        return None;
+    }
+    let values = unsafe { slice::from_raw_parts(vp, argc as usize + 2) };
+    rooted!(&in(cx) let world = global);
+    rooted!(&in(cx) let mut values = values.to_vec());
+    {
+        let mut realm = AutoRealm::new_from_handle(cx, world.handle());
+        for index in 0..values.len() {
+            if !unsafe { JS_WrapValue(&mut realm, values.handle_mut_at(index)) } {
+                return Some(false);
+            }
+        }
+        let inner_vp = unsafe { (*values.as_ptr()).as_mut_ptr() };
+        if !unsafe { method(realm.raw_cx(), argc, inner_vp) } {
+            return Some(false);
+        }
+    }
+    unsafe {
+        *vp = values[0];
+        Some(JS_WrapValue(
+            cx,
+            MutableHandleValue::from_marked_location(vp),
+        ))
     }
 }
 
@@ -337,6 +512,7 @@ pub unsafe fn private_from_proto_check(
 /// # Safety
 /// obj must point to a valid, non-null JS object.
 /// cx must point to a valid, non-null JS context.
+#[inline]
 #[allow(clippy::result_unit_err)]
 pub unsafe fn native_from_object<T>(cx: &mut JSContext, obj: *mut JSObject) -> Result<*const T, ()>
 where
@@ -358,6 +534,7 @@ where
 /// # Safety
 /// obj must point to a valid, non-null JS object.
 /// cx must point to a valid, non-null JS context.
+#[inline]
 #[allow(clippy::result_unit_err)]
 pub unsafe fn root_from_object<T>(cx: &mut JSContext, obj: *mut JSObject) -> Result<DomRoot<T>, ()>
 where
@@ -371,6 +548,7 @@ where
 ///
 /// # Safety
 /// cx must point to a valid, non-null JS context.
+#[inline]
 #[allow(clippy::result_unit_err)]
 pub fn root_from_handlevalue<T>(cx: &mut JSContext, v: HandleValue) -> Result<DomRoot<T>, ()>
 where
@@ -454,10 +632,10 @@ unsafe fn private_from_proto_check_static(
     proto_check: fn(&'static DOMClass) -> bool,
 ) -> Result<*const libc::c_void, ()> {
     unsafe {
-        let dom_class = get_dom_class(obj).map_err(|_| ())?;
+        let (dom_class, private) = get_dom_class_and_private(obj)?;
         if proto_check(dom_class) {
             trace!("good prototype");
-            Ok(private_from_object(obj))
+            Ok(private)
         } else {
             trace!("bad prototype");
             Err(())
@@ -470,6 +648,7 @@ unsafe fn private_from_proto_check_static(
 ///
 /// # Safety
 /// `obj` must point to a valid, non-null JSObject.
+#[inline]
 #[allow(clippy::result_unit_err)]
 pub unsafe fn native_from_object_static<T>(obj: *mut JSObject) -> Result<*const T, ()>
 where
@@ -483,6 +662,7 @@ where
 ///
 /// # Safety
 /// `cx` must point to a valid, non-null JSContext.
+#[inline]
 #[allow(clippy::result_unit_err)]
 pub fn native_from_handlevalue<T>(cx: &mut JSContext, v: HandleValue) -> Result<*const T, ()>
 where
@@ -542,29 +722,26 @@ pub fn is_array_like<D: crate::DomTypes>(cx: &mut JSContext, value: HandleValue)
         _ => return false,
     };
 
-    unsafe {
-        // TODO: HTMLAllCollection
-        if root_from_object::<D::DOMTokenList>(cx, object).is_ok() {
-            return true;
+    // Sanderling: resolve `DOMClass` once without creating 6 temporary `DomRoot`s.
+    let dom_class = unsafe {
+        match get_dom_object_kind(object) {
+            DomObjectKind::Plain { clasp, .. } => &(*(clasp as *const DOMJSClass)).dom_class,
+            DomObjectKind::Proxy { extra, .. } if !extra.is_null() => &*(extra as *const DOMClass),
+            DomObjectKind::Wrapper => match unwrap_wrapper_dom_class_and_private(cx, object) {
+                Ok((dom_class, _)) => dom_class,
+                Err(()) => return false,
+            },
+            _ => return false,
         }
-        if root_from_object::<D::FileList>(cx, object).is_ok() {
-            return true;
-        }
-        if root_from_object::<D::HTMLCollection>(cx, object).is_ok() {
-            return true;
-        }
-        if root_from_object::<D::HTMLFormControlsCollection>(cx, object).is_ok() {
-            return true;
-        }
-        if root_from_object::<D::HTMLOptionsCollection>(cx, object).is_ok() {
-            return true;
-        }
-        if root_from_object::<D::NodeList>(cx, object).is_ok() {
-            return true;
-        }
-    }
+    };
 
-    false
+    // TODO: HTMLAllCollection
+    <D::DOMTokenList as IDLInterface>::derives(dom_class) ||
+        <D::FileList as IDLInterface>::derives(dom_class) ||
+        <D::HTMLCollection as IDLInterface>::derives(dom_class) ||
+        <D::HTMLFormControlsCollection as IDLInterface>::derives(dom_class) ||
+        <D::HTMLOptionsCollection as IDLInterface>::derives(dom_class) ||
+        <D::NodeList as IDLInterface>::derives(dom_class)
 }
 
 /// Get a `DomRoot<T>` for a WindowProxy accessible from a `HandleValue`.

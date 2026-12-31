@@ -9,7 +9,7 @@
 use api::{BoxShadowClipMode, ColorF, DebugFlags, ExtendMode, GradientStop};
 use api::ClipMode;
 use crate::pattern::cutout::Cutout;
-use crate::util::clamp_to_scale_factor;
+use crate::util::{clamp_to_scale_factor, fast_au_from_f32_px, PointHelpers, RectHelpers, SizeHelpers};
 use crate::box_shadow::{BoxShadowCacheKey, BLUR_SAMPLE_SCALE};
 use crate::pattern::box_shadow::BoxShadowPatternData;
 use crate::pattern::gradient::linear_gradient_pattern;
@@ -43,7 +43,7 @@ use crate::render_task_cache::RenderTaskCacheKeyKind;
 use crate::render_task_cache::{RenderTaskCacheKey, to_cache_size, RenderTaskParent};
 use crate::render_task::{EmptyTask, RenderTask, RenderTaskKind, MAX_BLUR_STD_DEVIATION};
 use crate::segment::SegmentBuilder;
-use crate::space::SpaceSnapper;
+use crate::space::{fast_ceil_f32, fast_round_f32, SpaceSnapper};
 use crate::visibility::{DrawState, KindScratchHandle};
 
 
@@ -458,7 +458,8 @@ fn prepare_interned_prim_for_render(
             //                                  .inflate(blur_offset);
             //             recover element by reversing the construction.
             //   - Inset:  prim rect = element directly.
-            let blur_offset = (BLUR_SAMPLE_SCALE * blur_radius).ceil();
+            // Sanderling: inline SSE2 ceil avoiding MSVCRT `ceilf` -> `_fd_int`.
+            let blur_offset = fast_ceil_f32(BLUR_SAMPLE_SCALE * blur_radius);
             let unsnapped_element_rect = match shadow_data.clip_mode {
                 BoxShadowClipMode::Outset => prim_instance.unsnapped_prim_rect
                     .inflate(-blur_offset, -blur_offset)
@@ -492,7 +493,7 @@ fn prepare_interned_prim_for_render(
             let mut shadow_radius = shadow_data.shadow_radius;
             border::ensure_no_corner_overlap(&mut shadow_radius, shadow_rect_size);
 
-            let blur_region = (BLUR_SAMPLE_SCALE * blur_radius).ceil();
+            let blur_region = fast_ceil_f32(BLUR_SAMPLE_SCALE * blur_radius);
 
             let max_corner_width = shadow_radius.top_left.width
                 .max(shadow_radius.bottom_left.width)
@@ -546,10 +547,10 @@ fn prepare_interned_prim_for_render(
             // n_downscales, so mask scale exactly matches what old new_blur downscaling would
             // have produced. Exception: if rounded sigma is 0 (tiny sigma from to_cache_size
             // downscaling), use the float sigma to avoid a zero-blur regression.
-            let sigma_rounded = (blur_radius_dp * content_scale.0).round();
+            let sigma_rounded = fast_round_f32(blur_radius_dp * content_scale.0);
             let sigma_for_n = if sigma_rounded == 0.0 { blur_radius_dp * content_scale.0 } else { sigma_rounded };
             let n_downscales = if sigma_for_n > MAX_BLUR_STD_DEVIATION {
-                (sigma_for_n / MAX_BLUR_STD_DEVIATION).log2().ceil() as u32
+                fast_ceil_f32((sigma_for_n / MAX_BLUR_STD_DEVIATION).log2()) as u32
             } else {
                 0
             };
@@ -574,15 +575,16 @@ fn prepare_interned_prim_for_render(
                 content_scale.0,
             );
 
+            // Sanderling: inline SSE2 round/Au conversion avoiding MSVCRT `_fd_int`.
             let bs_cache_key = BoxShadowCacheKey {
-                blur_radius_dp: Au::from_f32_px(blur_std_dev),
+                blur_radius_dp: fast_au_from_f32_px(blur_std_dev),
                 clip_mode: shadow_data.clip_mode,
-                original_alloc_size: (shadow_rect_alloc_size * content_scale).round().to_i32(),
-                br_top_left: (shadow_radius.top_left * content_scale).round().to_i32(),
-                br_top_right: (shadow_radius.top_right * content_scale).round().to_i32(),
-                br_bottom_right: (shadow_radius.bottom_right * content_scale).round().to_i32(),
-                br_bottom_left: (shadow_radius.bottom_left * content_scale).round().to_i32(),
-                device_pixel_scale: Au::from_f32_px(content_scale.0),
+                original_alloc_size: (shadow_rect_alloc_size * content_scale).fast_round().to_i32(),
+                br_top_left: (shadow_radius.top_left * content_scale).fast_round().to_i32(),
+                br_top_right: (shadow_radius.top_right * content_scale).fast_round().to_i32(),
+                br_bottom_right: (shadow_radius.bottom_right * content_scale).fast_round().to_i32(),
+                br_bottom_left: (shadow_radius.bottom_left * content_scale).fast_round().to_i32(),
+                device_pixel_scale: fast_au_from_f32_px(content_scale.0),
             };
 
             let clip_data = ClipData::rounded_rect(
@@ -650,7 +652,7 @@ fn prepare_interned_prim_for_render(
                     // when the shader reconstructs dest_rect.min as
                     // local_prim_rect.p0 + dest_rect_offset.
                     let dev: DevicePoint = local_to_device.map_point(&prim_rect.min);
-                    local_to_device.unmap_point::<DevicePixel, LayoutPixel>(&dev.round())
+                    local_to_device.unmap_point::<DevicePixel, LayoutPixel>(&dev.fast_round())
                 }
                 None => prim_rect.min,
             };
@@ -2094,7 +2096,7 @@ fn adjust_mask_scale_for_max_size(device_rect: DeviceIntRect, device_pixel_scale
             f32::max(device_rect_f.width(), device_rect_f.height());
         let new_device_pixel_scale = device_pixel_scale * Scale::new(scale);
         let new_device_rect = (device_rect_f * Scale::new(scale))
-            .round_out()
+            .fast_round_out()
             .to_i32();
         (new_device_rect, new_device_pixel_scale)
     } else {

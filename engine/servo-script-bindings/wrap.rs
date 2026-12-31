@@ -13,7 +13,10 @@ use js::jsval::{PrivateValue, UndefinedValue};
 use js::rust::wrappers2::{
     JS_InitializePropertiesFromCompatibleNativeObject, JS_WrapObject, NewProxyObject,
 };
-use js::rust::{Handle, get_context_realm, get_object_class, get_object_realm};
+use js::rust::{
+    Handle, get_context_realm, get_object_class, get_object_realm, is_current_global,
+    is_same_realm_non_global,
+};
 
 use crate::conversions::DOM_OBJECT_SLOT;
 use crate::import::module::JS_GetReservedSlot;
@@ -65,28 +68,68 @@ unsafe fn wrap_object(
     given_proto: Option<js::rust::Handle<*mut JSObject>>,
     raw: *const c_void,
     config: &WrapConfig,
-    mut rval: MutableHandleObject,
+    rval: MutableHandleObject,
 ) {
     unsafe {
         assert!(!scope.get().is_null());
-        assert!(((*get_object_class(scope.get())).flags & JSCLASS_IS_GLOBAL) != 0);
-        let _ac = JSAutoRealm::new(cx.raw_cx(), scope.get());
+        // Sanderling: fast path when already in `scope`'s realm (99.9% of calls), skipping
+        // `get_object_class`, `EnterRealm`/`LeaveRealm`, `Rc<RealmData>` clone, and `cx.realms` push/pop.
+        let same_realm = is_current_global(cx, scope.get());
+        if same_realm {
+            debug_assert!(((*get_object_class(scope.get())).flags & JSCLASS_IS_GLOBAL) != 0);
+        } else {
+            assert!(((*get_object_class(scope.get())).flags & JSCLASS_IS_GLOBAL) != 0);
+        }
+        let _ac = if same_realm {
+            None
+        } else {
+            Some(JSAutoRealm::new(cx.raw_cx(), scope.get()))
+        };
 
         rooted!(&in(cx) let mut canonical_proto = ptr::null_mut::<JSObject>());
         (config.proto_object_fn)(cx, *scope, canonical_proto.handle_mut());
         assert!(!canonical_proto.is_null());
 
-        rooted!(&in(cx) let mut proto = ptr::null_mut::<JSObject>());
         // Sanderling: it is null when an isolated world makes the object. See `get_desired_proto`.
+        // Skip allocating a second `rooted!(proto)` on the 99.9% `given_proto == None` path.
         if let Some(given) = given_proto.filter(|given| !given.is_null()) {
-            proto.set(*given);
-            if get_context_realm(cx.raw_cx()) != get_object_realm(*given) {
+            rooted!(&in(cx) let mut proto = *given);
+            if !is_same_realm_non_global(cx, *given) &&
+                get_context_realm(cx.raw_cx()) != get_object_realm(*given)
+            {
                 assert!(JS_WrapObject(cx, proto.handle_mut()));
             }
+            create_wrapped_object(
+                cx,
+                raw,
+                config,
+                canonical_proto.handle(),
+                proto.handle(),
+                rval,
+            );
         } else {
-            proto.set(*canonical_proto);
+            create_wrapped_object(
+                cx,
+                raw,
+                config,
+                canonical_proto.handle(),
+                canonical_proto.handle(),
+                rval,
+            );
         }
+    }
+}
 
+#[inline]
+unsafe fn create_wrapped_object(
+    cx: &mut JSContext,
+    raw: *const c_void,
+    config: &WrapConfig,
+    canonical_proto: HandleObject,
+    proto: HandleObject,
+    mut rval: MutableHandleObject,
+) {
+    unsafe {
         if config.is_proxy {
             let handler: *const libc::c_void = config.proxy_handler.unwrap();
 
@@ -116,7 +159,7 @@ unsafe fn wrap_object(
             rval.set(JS_NewObjectWithGivenProto(
                 cx,
                 Some(config.class.unwrap()),
-                proto.handle(),
+                proto,
             ));
             assert!(!rval.is_null());
             JS_SetReservedSlot(rval.get(), DOM_OBJECT_SLOT, &PrivateValue(raw));
