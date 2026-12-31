@@ -44,6 +44,8 @@ Use the same compiler and source for recording and building. On x64 Windows, use
 used a local grid, an article and a mailbox with filtering, sorting and canvas drawing.
 The [page driver](https://github.com/sanderlingbrowser/sanderling/blob/fd80e631b95f89f43be0df0dffa6de97cc371b8b/tools/record_profile.py)
 checks the page results. Training excluded Speedometer, pricing and report aggregation.
+The record has since been merged with one from public pages: YouTube, Wikipedia, GitHub, BBC News, MDN, Hacker News,
+Reddit and Excalidraw, scrolled down and up again, without a window and in one. Speedometer was left out again.
 The repository's article and grid benchmarks reuse content from these training pages.
 
 Merge the browser's raw files into `windows-only.profdata` using `llvm-profdata merge --sparse`.

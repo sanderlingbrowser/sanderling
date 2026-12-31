@@ -199,7 +199,12 @@ function general() {
     ...defaultBrowser(),
     card(choice("search", "Search engine", "For words typed in the address bar.", engines)),
     heading("When Sanderling starts"),
-    card(toggle("reopen_tabs", "Open the tabs of last time again")),
+    card(
+      toggle("reopen_tabs", "Open the tabs of last time again"),
+      ...(state.reopen_tabs
+        ? [toggle("start_asleep", "Leave all of them asleep", "Each loads once you choose it. Sanderling starts with a new tab.")]
+        : []),
+    ),
     space(),
     list(
       "start_pages",
@@ -534,7 +539,7 @@ function otherExtension(item, profile, browser) {
 
 function performance() {
   const minutes = (count) => (count === 1 ? "1 minute" : `${Math.round(count * 10) / 10} minutes`);
-  const times = [5, 10, 30, 60].map((count) => [minutes(count), count]);
+  const times = [1, 3, 5, 10, 30, 60].map((count) => [minutes(count), count]);
   const all = withNow("sleep_after_minutes", [...times, ["Never", 0]], minutes);
   return [
     card(

@@ -46,8 +46,9 @@ pub struct Cranelift {
 impl Default for Cranelift {
     fn default() -> Self {
         // A page whose scripts run for a moment only is done before the compiler helps, and while it works the scripts are slower. With 30, pages that make
-        // thousands of elements in one go took a tenth longer.
-        Self { threshold: 400, patience: 1000, waits: false, behind: false }
+        // thousands of elements in one go took a tenth longer. A page as large as YouTube's has some thousand functions that are hot once and never again: with a
+        // patience of 1000, its threads made machine code for as long as its scripts ran, and it took longer to show its videos than without any.
+        Self { threshold: 400, patience: 4000, waits: false, behind: false }
     }
 }
 

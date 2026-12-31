@@ -1025,6 +1025,14 @@ impl Document {
             .remove(&Dom::from_ref(element));
     }
 
+    /// Added for Sanderling: whether something is playing that may be heard.
+    pub(crate) fn plays_sound(&self) -> bool {
+        self.active_media_elements
+            .borrow()
+            .iter()
+            .any(|element| element.may_be_heard())
+    }
+
     /// Added for Sanderling.
     pub(crate) fn wait_to_load_media(&self, element: &HTMLMediaElement) {
         self.waiting_media_elements

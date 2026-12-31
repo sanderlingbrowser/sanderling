@@ -428,9 +428,25 @@ impl Page {
         pieces >> first & (u64::MAX >> (63 - (last - first))) != 0
     }
 
+    /// Gives back what [`Page::divide`] made usable and has not divided yet. It was never touched, but
+    /// the system has set it aside for this process.
+    fn give_rest(&self) {
+        let used = self.divided.load(Relaxed) as usize * self.block_size();
+        let (used, committed) = (
+            used.next_multiple_of(system::GRAIN),
+            self.committed.get() as usize,
+        );
+        if system::COMMITS && used < committed {
+            // SAFETY: no block is there yet, and `divide` asks for the memory again.
+            unsafe { system::give_back(REGION.start(self).add(used), committed - used) };
+            self.committed.set(used as u32);
+        }
+    }
+
     /// Gives back the pieces in which no block is in use, though some are elsewhere in the page.
     /// Reads and writes free blocks, so it takes about a millisecond for a hundred pages.
     pub fn give_pieces(&self) {
+        self.give_rest();
         let (size, piece) = (self.block_size(), self.piece());
         let divided = self.divided.load(Relaxed) as usize;
         let (given, in_use) = (self.given.get(), (self.in_use.get() & !IS_FULL) as usize);

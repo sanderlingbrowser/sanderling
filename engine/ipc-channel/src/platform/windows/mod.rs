@@ -23,7 +23,7 @@ use std::{
     ops::{Deref, DerefMut, RangeFrom},
     os::windows::io::AsRawHandle,
     ptr, slice,
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
     thread,
     time::Duration,
 };
@@ -1249,15 +1249,11 @@ impl OsIpcReceiver {
 
 }
 
-#[derive(Debug)]
+/// Sanderling: copies share the handle, as they do on other systems. Each had one of its own, and
+/// some things of which a page has thousands hold a copy.
+#[derive(Clone, Debug)]
 pub struct OsIpcSender {
-    handle: WinHandle,
-}
-
-impl Clone for OsIpcSender {
-    fn clone(&self) -> OsIpcSender {
-        OsIpcSender::from_handle(dup_handle(&self.handle).unwrap())
-    }
+    handle: Arc<WinHandle>,
 }
 
 impl OsIpcSender {
@@ -1271,7 +1267,9 @@ impl OsIpcSender {
     }
 
     fn from_handle(handle: WinHandle) -> OsIpcSender {
-        OsIpcSender { handle }
+        OsIpcSender {
+            handle: Arc::new(handle),
+        }
     }
 
     /// Connect to a pipe server.
@@ -1325,7 +1323,10 @@ impl OsIpcSender {
         };
         for port in ports {
             handles.push(match port {
-                OsIpcChannel::Sender(sender) => sender.handle,
+                OsIpcChannel::Sender(sender) => match Arc::try_unwrap(sender.handle) {
+                    Ok(handle) => handle,
+                    Err(shared) => dup_handle(&shared)?,
+                },
                 OsIpcChannel::Receiver(receiver) => receiver.into_handle()?,
             });
         }

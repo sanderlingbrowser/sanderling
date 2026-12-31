@@ -388,6 +388,9 @@ impl Drop for CurrentContextGuard {
     #[inline]
     fn drop(&mut self) {
         unsafe {
+            if wglGetCurrentContext() == self.old_glrc && wglGetCurrentDC() == self.old_dc {
+                return;
+            }
             wglMakeCurrent(self.old_dc, self.old_glrc);
         }
     }

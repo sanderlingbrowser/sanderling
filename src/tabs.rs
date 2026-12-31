@@ -47,6 +47,10 @@ const CLICK_LIMIT: Duration = Duration::from_millis(400);
 /// What a sleeping tab holds instead of its page. The engine then keeps only the address, the data
 /// of the session and what the page has put in its history. constellation.rs has the same address.
 const ASLEEP: &str = "about:blank#sanderling-asleep";
+/// How long a tab that nobody looks at stays awake at most when the computer is short of memory, and
+/// how often to look whether it is.
+const SLEEP_SOON: Duration = Duration::from_secs(60);
+const LOOK_FOR_ROOM: Duration = Duration::from_secs(30);
 /// How long after a page has gone or been left its memory is given back. That takes a moment, so it
 /// also waits until the user has done nothing for as long as `CALM`.
 const RELEASE_AFTER: Duration = Duration::from_secs(4);
@@ -66,15 +70,21 @@ const MAY_SLEEP: &str = r#"(() => {
     if (field.type === "file") return field.files.length > 0;
     return field.value !== field.defaultValue;
   };
-  const wouldLose = window.onbeforeunload || window.opener || document.designMode === "on" ||
-    [...document.querySelectorAll("input, textarea")].some(isEdited) ||
-    [...document.querySelectorAll("audio, video")].some((media) => !media.paused && !media.ended) ||
+  // Scripts change fields too, and many wait for `beforeunload` only to count visits. Without a click
+  // or a key there is nothing of the user's, and browsers do not ask before they leave such a page.
+  const isUsed = navigator.userActivation?.hasBeenActive ?? true;
+  const wouldLose = window.opener || document.designMode === "on" ||
+    (isUsed && (window.onbeforeunload ||
+      [...document.querySelectorAll("input, textarea")].some(isEdited))) ||
     document.querySelector("[contenteditable]:focus");
-  return wouldLose ? null : [scrollX, scrollY];
+  const isHeard = (media) => !media.paused && !media.ended && !media.muted && media.volume > 0;
+  if (wouldLose) return null;
+  return [...document.querySelectorAll("audio, video")].some(isHeard) ? "later" : [scrollX, scrollY];
 })()"#;
 /// How long a page has to stay before it counts as visited. Many only lead on to another.
 const VISIT_AFTER: Duration = Duration::from_secs(1);
-/// How long after that a page can change its title in the history. Some never stop.
+/// How long after that a page can change its title in the history. Some never stop. A page that
+/// builds itself with scripts does it once it has loaded.
 const SETTLED_AFTER: Duration = Duration::from_secs(30);
 /// Answers with the address, whether the page only says that it could not be loaded, the title, and
 /// what the page says about itself.
@@ -184,6 +194,23 @@ enum Sleep {
     Waking,
 }
 
+/// When a tab that was left at `left_at` sleeps, and when to look again whether the computer has
+/// become short of memory.
+fn bedtime(
+    left_at: Instant,
+    sleep_after: Duration,
+    is_short: bool,
+    now: Instant,
+) -> (Instant, Instant) {
+    let soonest = left_at + sleep_after.min(SLEEP_SOON);
+    let sleeps_at = if is_short {
+        soonest
+    } else {
+        left_at + sleep_after
+    };
+    (sleeps_at, soonest.max(now + LOOK_FOR_ROOM))
+}
+
 /// Stays the same while the tabs move and others close.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TabId(u64);
@@ -199,6 +226,8 @@ pub struct Tab {
     /// What the user has given it by double clicks.
     color: Option<TabColor>,
     is_loading: bool,
+    /// When its page had loaded.
+    loaded_at: Option<Instant>,
     /// Whether another page is to come, whatever the one that is there does.
     is_leaving: bool,
     /// Why there is no page, if the sandbox does not work.
@@ -220,7 +249,8 @@ pub struct Tab {
     left_at: Option<Instant>,
     /// Whether the user has typed into the page, or it is connected to one in another tab.
     must_stay: bool,
-    /// Whether the page has changed its title since the tab was left, as those with messages do.
+    /// Whether the page has changed its title since the tab was left, as those with messages do. Its
+    /// first titles do not count.
     is_lively: bool,
     /// Where to scroll to once the page is back.
     scrolled_to: Option<(f64, f64)>,
@@ -933,6 +963,7 @@ impl Tabs {
             self.look(&webview);
         }
         if let Some(sleep_after) = self.sleep_after.get() {
+            let is_short = servo_allocator::is_memory_short();
             let mut tired = Vec::new();
             for tab in self.tabs.borrow_mut().iter_mut() {
                 let (Some(left_at), Some(webview)) = (tab.left_at, &tab.webview) else {
@@ -949,8 +980,9 @@ impl Tabs {
                 if !can_sleep {
                     continue;
                 }
-                if left_at + sleep_after > now {
-                    at(left_at + sleep_after);
+                let (sleeps_at, look_at) = bedtime(left_at, sleep_after, is_short, now);
+                if sleeps_at > now {
+                    at(sleeps_at.min(look_at));
                     continue;
                 }
                 tab.sleep = Sleep::Asked;
@@ -1087,6 +1119,7 @@ impl Tabs {
     }
 
     fn sleep(&self, id: WebViewId, answer: Option<JSValue>) {
+        let is_heard = answer == Some(JSValue::String("later".into()));
         let scrolled_to = match answer {
             Some(JSValue::Array(place)) => match place[..] {
                 [JSValue::Number(x), JSValue::Number(y)] => Some((x, y)),
@@ -1101,6 +1134,12 @@ impl Tabs {
             let tab = &mut self.tabs.borrow_mut()[index];
             if tab.sleep != Sleep::Asked {
                 // It has been chosen or gone elsewhere in the meantime.
+                return;
+            }
+            if is_heard {
+                // As if the user had only left it now.
+                tab.sleep = Sleep::Awake;
+                tab.left_at = Some(Instant::now());
                 return;
             }
             if scrolled_to.is_none() {
@@ -1729,7 +1768,9 @@ impl WebViewDelegate for Tabs {
             // Not before the page has its own.
             Sleep::Waking if title.is_none() => {}
             Sleep::Awake | Sleep::Asked | Sleep::Waking => {
-                tab.is_lively |= !tab.is_loading && tab.left_at.is_some();
+                let is_settled = !tab.is_loading
+                    && (tab.loaded_at).is_some_and(|loaded_at| loaded_at.elapsed() >= SETTLED_AFTER);
+                tab.is_lively |= is_settled && tab.left_at.is_some();
                 tab.title = title.unwrap_or_default();
                 // Pages can change their address and title at once, and the title comes first. A
                 // little later they fit together.
@@ -1774,6 +1815,7 @@ impl WebViewDelegate for Tabs {
         let is_loading = matches!(status, LoadStatus::Started | LoadStatus::HeadParsed);
         self.update(&webview, |tab| {
             tab.is_loading = is_loading;
+            tab.loaded_at = (status == LoadStatus::Complete).then(Instant::now);
             tab.has_head = status == LoadStatus::HeadParsed;
             tab.asking_until = None;
         });
@@ -2346,5 +2388,26 @@ fn name(tab: &Tab) -> String {
     match &tab.url {
         Some(url) => crate::address::short(url).chars().take(LONGEST).collect(),
         None => "New tab".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sleeps_sooner_without_room() {
+        let left_at = Instant::now();
+        let minutes = |minutes: u64| Duration::from_secs(minutes * 60);
+        let (sleeps_at, look_at) = bedtime(left_at, minutes(10), false, left_at);
+        assert_eq!((sleeps_at, look_at), (left_at + minutes(10), left_at + minutes(1)));
+        // From then on it looks now and then.
+        let later = left_at + minutes(5);
+        let (sleeps_at, look_at) = bedtime(left_at, minutes(10), false, later);
+        assert_eq!((sleeps_at, look_at), (left_at + minutes(10), later + LOOK_FOR_ROOM));
+        assert_eq!(bedtime(left_at, minutes(10), true, later).0, left_at + minutes(1));
+        // Never later than the user wants.
+        let soon = Duration::from_secs(30);
+        assert_eq!(bedtime(left_at, soon, true, left_at).0, left_at + soon);
     }
 }

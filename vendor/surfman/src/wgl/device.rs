@@ -47,7 +47,7 @@ use winapi::um::handleapi::INVALID_HANDLE_VALUE;
 use winapi::um::libloaderapi;
 use winapi::um::wingdi::{self, PIXELFORMATDESCRIPTOR};
 use winapi::um::wingdi::{
-    wglDeleteContext, wglGetCurrentContext, wglGetProcAddress, wglMakeCurrent,
+    wglDeleteContext, wglGetCurrentContext, wglGetCurrentDC, wglGetProcAddress, wglMakeCurrent,
 };
 use winapi::um::winuser::{self, COLOR_BACKGROUND, CS_OWNDC, MSG, WM_CLOSE};
 use winapi::um::winuser::{WNDCLASSA, WS_OVERLAPPEDWINDOW};
@@ -710,6 +710,11 @@ impl Device {
     pub fn make_context_current(&self, context: &Context) -> Result<(), Error> {
         unsafe {
             let dc_guard = self.get_context_dc(context);
+            // Changed for Sanderling: the driver of NVIDIA takes 0.3 ms for this even if the
+            // context is current already.
+            if wglGetCurrentContext() == context.glrc && wglGetCurrentDC() == dc_guard.dc {
+                return Ok(());
+            }
             let ok = wglMakeCurrent(dc_guard.dc, context.glrc);
             if ok != FALSE {
                 Ok(())

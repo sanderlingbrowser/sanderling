@@ -141,7 +141,7 @@ impl Browser {
                     _ => None,
                 });
             }
-            (None, Wish::Button(_)) => self.reopen_session(),
+            (None, Wish::Button(_)) => self.reopen_session(false),
             (_, Wish::Close) => {
                 self.pop_up_notice = None;
                 self.notice = None;

@@ -69,6 +69,7 @@ enum Change {
     Zoom(f32),
     InterfaceSize(f64),
     ReopenTabs(bool),
+    StartAsleep(bool),
     AdBlocking(bool),
     PopUpBlocking(bool),
     KeepHistory(bool),
@@ -220,6 +221,10 @@ impl Browser {
             }
             Change::ReopenTabs(is_on) => {
                 self.settings.reopen_tabs = is_on;
+                self.save_settings();
+            }
+            Change::StartAsleep(is_on) => {
+                self.settings.start_asleep = is_on;
                 self.save_settings();
             }
             Change::AdBlocking(is_on) => {
@@ -409,6 +414,7 @@ impl Browser {
             "zoom": settings.zoom.unwrap_or(1.0),
             "interface_size": settings.interface_size(),
             "reopen_tabs": settings.reopen_tabs,
+            "start_asleep": settings.start_asleep,
             "start_pages": settings.start_pages,
             "ad_blocking": self.ad_blocker.is_on(),
             "ads_allowed_on": settings.ads_allowed_on,
@@ -451,6 +457,10 @@ mod tests {
         assert!(matches!(
             read(r#"{"forget":"a.example"}"#),
             Ok(Wish::Forget(Some(_)))
+        ));
+        assert!(matches!(
+            read(r#"{"set":{"start_asleep":true}}"#),
+            Ok(Wish::Set(Change::StartAsleep(true)))
         ));
         // A mistake must not become "all of them".
         assert!(read(r#"{"forget":1}"#).is_err());

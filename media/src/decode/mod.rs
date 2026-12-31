@@ -215,18 +215,18 @@ pub fn audio_here(track: &Track) -> Result<Box<dyn AudioDecoder>, Failed> {
     system::audio(track)
 }
 
-/// Whether there is a decoder for this. The answer is kept.
+/// Whether there is a decoder for this.
 pub fn supports(codec: Codec) -> bool {
-    static ANSWERS: [OnceLock<bool>; 7] = [const { OnceLock::new() }; 7];
-    codec == Codec::Pcm
-        || *ANSWERS[codec as usize].get_or_init(|| match remote::host() {
-            Some(host) => host.supports(codec),
-            None => system::supports(codec),
-        })
+    match remote::supported() {
+        Some(codecs) => codec == Codec::Pcm || codecs.contains(&codec),
+        None => supports_here(codec),
+    }
 }
 
+/// The same for this process. The answer is kept, as finding it out can mean to make a decoder.
 pub fn supports_here(codec: Codec) -> bool {
-    codec == Codec::Pcm || system::supports(codec)
+    static ANSWERS: [OnceLock<bool>; 7] = [const { OnceLock::new() }; 7];
+    codec == Codec::Pcm || *ANSWERS[codec as usize].get_or_init(|| system::supports(codec))
 }
 
 struct Pcm {

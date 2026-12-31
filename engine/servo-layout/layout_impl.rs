@@ -222,6 +222,10 @@ pub struct LayoutThread {
     /// make without a new one, see [`moves`].
     needs_whole_display_list: Cell<bool>,
 
+    /// Sanderling: Whether something looks different than in the current display list, but too far
+    /// away to be seen, see [`Fades::are_out_of_sight`].
+    has_old_looks_out_of_sight: Cell<bool>,
+
     /// Sanderling: The transforms that the next display list names.
     moving_nodes: RefCell<MovingNodes>,
 
@@ -905,6 +909,9 @@ impl Layout for LayoutThread {
         scroll_states: &FxHashMap<ExternalScrollId, LayoutVector2D>,
     ) {
         self.has_scrolled.set(None);
+        if self.has_old_looks_out_of_sight.get() {
+            self.set_needs_new_display_list();
+        }
         let mut stacking_context_tree = self.stacking_context_tree.borrow_mut();
         let Some(stacking_context_tree) = stacking_context_tree.as_mut() else {
             warn!("Received scroll offsets before finishing layout.");
@@ -1089,6 +1096,7 @@ impl LayoutThread {
             fading_names: Default::default(),
             fading_fragments: Default::default(),
             has_new_opacities: Cell::new(false),
+            has_old_looks_out_of_sight: Cell::new(false),
             needs_whole_display_list: Cell::new(true),
             moving_nodes: Default::default(),
             new_moves: Default::default(),
@@ -1727,9 +1735,20 @@ impl LayoutThread {
             self.need_new_stacking_context_tree.set(true);
             self.need_containing_block_calculation.set(true);
         }
-        if damage.contains(LayoutDamage::Repaint) {
+        let is_out_of_sight = damage == LayoutDamage::Repaint &&
+            damage_from_environment.is_empty() &&
+            !self.need_new_display_list.get() &&
+            !self.need_new_stacking_context_tree.get() &&
+            self.stacking_context_tree
+                .borrow()
+                .as_ref()
+                .is_some_and(|tree| layout_context.fades.are_out_of_sight(tree));
+        if is_out_of_sight {
+            self.has_old_looks_out_of_sight.set(true);
+        } else if damage.contains(LayoutDamage::Repaint) {
             self.need_new_display_list.set(true);
             let only_moves = layout_context.fades.only_moves() &&
+                !self.has_old_looks_out_of_sight.get() &&
                 damage_from_environment.is_empty() &&
                 LayoutDamage::RecalculateOverflow.contains(damage);
             if !only_moves {
@@ -2204,6 +2223,7 @@ impl LayoutThread {
         self.have_ever_generated_display_list.set(true);
         self.need_new_display_list.set(false);
         self.needs_whole_display_list.set(false);
+        self.has_old_looks_out_of_sight.set(false);
         self.previously_highlighted_dom_node
             .set(reflow_request.highlighted_dom_node);
         true
@@ -2215,6 +2235,9 @@ impl LayoutThread {
         offset: LayoutVector2D,
     ) -> bool {
         self.has_scrolled.set(None);
+        if self.has_old_looks_out_of_sight.get() {
+            self.set_needs_new_display_list();
+        }
         let mut stacking_context_tree = self.stacking_context_tree.borrow_mut();
         let Some(stacking_context_tree) = stacking_context_tree.as_mut() else {
             return false;
@@ -2280,6 +2303,7 @@ impl LayoutThread {
         self.old_fragments.borrow_mut().clear();
         self.need_new_display_list.set(false);
         self.needs_whole_display_list.set(true);
+        self.has_old_looks_out_of_sight.set(false);
         self.new_moves.borrow_mut().clear();
 
         // If the last display list was also empty a new one is not necessary.

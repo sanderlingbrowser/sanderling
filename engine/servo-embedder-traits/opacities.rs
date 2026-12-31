@@ -49,6 +49,13 @@ pub fn update(page: PipelineId, new_values: &[(u64, f32)]) -> bool {
     true
 }
 
+/// Whether the display list of the page names this element.
+pub fn is_named(page: PipelineId, key: u64) -> bool {
+    pages()
+        .get(&page)
+        .is_some_and(|values| values.contains_key(&key))
+}
+
 pub fn remove(page: PipelineId) {
     if pages().remove(&page).is_some() {
         painter_notes::pass_on(|| PainterNote::RemoveOpacities(page));

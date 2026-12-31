@@ -217,7 +217,8 @@ members = [
 [patch.crates-io]
 # surfman 0.14.0, changed so that it does not flash a window on the main monitor at startup,
 # so that it works with Windows drivers that cannot share textures with Direct3D, so that WebGL
-# works on Windows, and so that it does not write into what macOS keeps about the program.
+# works on Windows, so that it does not write into what macOS keeps about the program, and so that
+# Windows drivers are not asked to switch to the context that is current already.
 surfman = { path = "vendor/surfman" }
 # 0.3.17 without its C code: a function for messages of the Wayland library, now in Rust.
 wayland-backend = { path = "vendor/wayland-backend" }

@@ -849,7 +849,7 @@ impl Browser {
             browser.offer_session();
         } else if browser.settings.reopen_tabs && browser.has_last_session {
             let asked_for = browser.tabs.id_at(0).filter(|_| has_address);
-            browser.reopen_session();
+            browser.reopen_session(browser.settings.start_asleep);
             if let Some(index) = asked_for.and_then(|tab| browser.tabs.index_of(tab)) {
                 // What the user has just asked for, such as a link in a mail, stays in front.
                 browser.tabs.activate(index);

@@ -70,11 +70,13 @@ A new start opens a window as large as the one that was used last, and maximized
 
 "Privacy and security" there lists the sites that keep something on this computer. It deletes the cookies, storage, databases and caches of one site or of all, also from the disk. That signs you out. Extensions keep their data. A page that is still open can store something again.
 
-After a crash Sanderling offers to open the tabs again. "Always start with the tabs of last time" in the menu of a tab does that at every start (`reopen_tabs` in `settings.json`). The open tabs are kept in the folder `sessions` in the data folder, with their addresses and titles. `src/session.rs` describes it.
+After a crash Sanderling offers to open the tabs again. "Always start with the tabs of last time" in the menu of a tab does that at every start (`reopen_tabs` in `settings.json`). Only the tab that was in front loads then, and the others when you choose them. With "Leave all of them asleep" in the settings (`start_asleep`), that one waits too, and Sanderling starts with a new tab. The open tabs are kept in the folder `sessions` in the data folder, with their addresses and titles. `src/session.rs` describes it.
 
 On a Mac, Cmd takes the place of Ctrl, except in Ctrl+Tab. Cmd+[ and Cmd+] go back and forward, Cmd+Shift+[ and Cmd+Shift+] go to another tab, Ctrl+Cmd+F fills the screen, and a click with Ctrl is a right click.
 
-A tab that has not been looked at for 10 minutes sleeps: its page is taken out of memory and loaded again when the tab is chosen, scrolled to the same place. Tabs stay awake when something has been typed into them, when they play sound or video, when they have changed their title in the background, as chats do, or when another tab belongs to them. The settings change the time or turn it off, under "Performance".
+A tab that has not been looked at for 10 seconds rests: its page goes on, but keeps only what it cannot make again, and Windows can use its memory for other programs until the page needs it. A page with sound does not rest, but the pictures of its videos wait until the tab is chosen again.
+
+A tab that has not been looked at for 10 minutes sleeps: its page is taken out of memory and loaded again when the tab is chosen, scrolled to the same place. Tabs stay awake when something has been typed into them, while they play something that can be heard, when they have changed their title in the background later on, as chats do, or when another tab belongs to them. When less than a tenth of the computer's memory is unused, a minute is enough on Windows. The settings change the time, down to a minute, or turn all of this off, under "Performance".
 
 Sanderling is as large as the system asks for, as Chrome is: the scale of the screen times the text size, which on Windows is in the settings under Accessibility and in GNOME under Large Text. macOS keeps its text size for Apple's own programs. `src/text_size.rs` reads it. The settings change that under "Appearance": one size for the browser's own tabs, address bar and menus (`interface_size` in `settings.json`), and one for websites (`zoom`).
 

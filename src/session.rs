@@ -36,6 +36,9 @@ pub struct Saved {
     /// Whether the window still has tabs, also if none of them has anything to come back.
     #[serde(skip)]
     pub is_open: bool,
+    /// Whether no page loads when the tabs open again, not even the one that was in front.
+    #[serde(skip)]
+    pub stays_asleep: bool,
 }
 
 impl Saved {
@@ -45,6 +48,13 @@ impl Saved {
         let mut first = windows.next()?;
         first.others.extend(windows);
         Some(first)
+    }
+
+    /// The same tabs, in all windows, which only load once they are chosen.
+    pub fn asleep(mut self) -> Self {
+        self.others = self.others.into_iter().map(Self::asleep).collect();
+        self.stays_asleep = true;
+        self
     }
 
     /// Leaves only the pinned tabs or only the others. None if there are none of them.
@@ -343,6 +353,17 @@ mod tests {
             }],
             ..Saved::default()
         }
+    }
+
+    #[test]
+    fn all_windows_stay_asleep() {
+        let mut two = saved("https://a.example/");
+        two.others.push(saved("https://b.example/"));
+        let json = to_json(&two);
+        let two = two.asleep();
+        assert!(two.stays_asleep && two.others[0].stays_asleep);
+        // That is about this start, and not about the next one.
+        assert_eq!(to_json(&two), json);
     }
 
     #[test]

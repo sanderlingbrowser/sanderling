@@ -28,6 +28,12 @@ pub enum Codec {
     Pcm,
 }
 
+impl Codec {
+    /// Those that need a decoder.
+    pub const COMPRESSED: [Self; 6] =
+        [Self::H264, Self::Aac, Self::Vp9, Self::Opus, Self::Av1, Self::Vp8];
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Kind {
     Audio,

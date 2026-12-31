@@ -17,7 +17,7 @@ use dwrote::{
     FontCollection, FontFace, FontFile, FontSimulations,
 };
 use euclid::default::{Point2D, Rect, Size2D};
-use fonts_traits::{FontData, LocalFontIdentifier, SkrifaFont, local_fonts};
+use fonts_traits::{FontData, FontDataAndIndex, LocalFontIdentifier, SkrifaFont, local_fonts};
 use log::debug;
 use skrifa::Tag;
 use skrifa::font::{Blob, TableFunction};
@@ -25,6 +25,7 @@ use style::Zero;
 use webrender_api::{FontInstanceFlags, FontVariation};
 use winapi::shared::minwindef::{BOOL, FALSE};
 
+use super::font_reader::{DesignMetrics, FontReader};
 use crate::font::{FontTableMethods, FractionalPixel};
 use crate::{FontIdentifier, FontMetrics, GlyphId, PlatformFontMethods};
 
@@ -54,7 +55,7 @@ impl FontTableMethods for FontTable {
 
 #[derive(Debug)]
 pub struct PlatformFont {
-    face: Nondebug<FontFace>,
+    face: Face,
     em_size: f32,
     du_to_px: f32,
     scaled_du_to_px: f32,
@@ -67,6 +68,85 @@ pub struct PlatformFont {
 // See https://source.chromium.org/chromium/chromium/src/+/main:third_party/skia/src/ports/SkScalerContext_win_dw.cpp;l=56;bpv=0;bpt=1.
 unsafe impl Sync for PlatformFont {}
 unsafe impl Send for PlatformFont {}
+
+/// Sanderling: what a font is measured with.
+#[derive(Debug)]
+enum Face {
+    DirectWrite(Nondebug<FontFace>),
+    Reader(FontReader),
+}
+
+impl Face {
+    fn metrics(&self) -> DesignMetrics {
+        let face = match self {
+            Face::DirectWrite(face) => face,
+            Face::Reader(reader) => return *reader.metrics(),
+        };
+        let metrics = face.metrics();
+        let metrics = metrics.metrics0();
+        DesignMetrics {
+            units_per_em: metrics.designUnitsPerEm,
+            ascent: metrics.ascent.into(),
+            descent: metrics.descent.into(),
+            line_gap: metrics.lineGap.into(),
+            x_height: metrics.xHeight.into(),
+            underline_position: metrics.underlinePosition.into(),
+            underline_thickness: metrics.underlineThickness.into(),
+            strikethrough_position: metrics.strikethroughPosition.into(),
+            strikethrough_thickness: metrics.strikethroughThickness.into(),
+        }
+    }
+
+    fn advance_width(&self, glyph: GlyphId) -> Option<u32> {
+        match self {
+            Face::DirectWrite(face) => {
+                let metrics = face.design_glyph_metrics(&[glyph as u16], false).ok()?;
+                Some(metrics.first()?.advanceWidth)
+            },
+            Face::Reader(reader) => reader.advance_width(glyph).map(u32::from),
+        }
+    }
+
+    /// The box around a glyph in the units of the font, with the y axis up.
+    fn bounds(&self, glyph: GlyphId) -> Option<Rect<f32>> {
+        let face = match self {
+            Face::DirectWrite(face) => face,
+            Face::Reader(reader) => return reader.bounds(glyph),
+        };
+        let metrics = face.design_glyph_metrics(&[glyph as u16], false).ok()?;
+        let metrics = metrics.first()?;
+        let advance_width = metrics.advanceWidth as f32;
+        let advance_height = metrics.advanceHeight as f32;
+        let left_side_bearing = metrics.leftSideBearing as f32;
+        let right_side_bearing = metrics.rightSideBearing as f32;
+        let top_side_bearing = metrics.topSideBearing as f32;
+        let bottom_side_bearing = metrics.bottomSideBearing as f32;
+        let vertical_origin_y = metrics.verticalOriginY as f32;
+        let y_offset = vertical_origin_y + bottom_side_bearing - advance_height;
+        let width = advance_width - (left_side_bearing + right_side_bearing);
+        let height = advance_height - (top_side_bearing + bottom_side_bearing);
+
+        Some(Rect::new(
+            Point2D::new(left_side_bearing, y_offset),
+            Size2D::new(width, height),
+        ))
+    }
+
+    /// The font for DirectWrite, which can take a while to open it.
+    fn direct_write(&self) -> Result<FontFace, &'static str> {
+        match self {
+            Face::DirectWrite(face) => Ok(face.0.clone()),
+            Face::Reader(reader) => open_with_direct_write(reader.font()),
+        }
+    }
+}
+
+fn open_with_direct_write(font: &FontDataAndIndex) -> Result<FontFace, &'static str> {
+    FontFile::new_from_buffer(Arc::new(font.data.clone()))
+        .ok_or("Could not create FontFile")?
+        .create_face(font.index, DWRITE_FONT_SIMULATIONS_NONE)
+        .map_err(|_| "Could not create FontFace")
+}
 
 struct Nondebug<T>(T);
 
@@ -85,12 +165,12 @@ impl<T> Deref for Nondebug<T> {
 
 impl PlatformFont {
     fn new(
-        font_face: FontFace,
+        face: Face,
         pt_size: Option<Au>,
         variations: Vec<FontVariation>,
     ) -> Result<Self, &'static str> {
         let pt_size = pt_size.unwrap_or(au_from_pt(12.));
-        let du_per_em = font_face.metrics().metrics0().designUnitsPerEm as f32;
+        let du_per_em = face.metrics().units_per_em as f32;
 
         let em_size = pt_size.to_f32_px() / 16.;
         let design_units_per_pixel = du_per_em / 16.;
@@ -99,7 +179,7 @@ impl PlatformFont {
         let scaled_design_units_to_pixels = em_size / design_units_per_pixel;
 
         Ok(PlatformFont {
-            face: Nondebug(font_face),
+            face,
             em_size,
             du_to_px: design_units_to_pixels,
             scaled_du_to_px: scaled_design_units_to_pixels,
@@ -142,12 +222,15 @@ impl PlatformFont {
             })
             .collect();
 
-        Self::new(font_face, pt_size, variations)
+        Self::new(Face::DirectWrite(Nondebug(font_face)), pt_size, variations)
     }
 
     fn uses_synthetic_bold(&self) -> bool {
+        let Face::DirectWrite(face) = &self.face else {
+            return false;
+        };
         matches!(
-            self.face.simulations(),
+            face.simulations(),
             FontSimulations::Bold | FontSimulations::BoldOblique
         )
     }
@@ -163,7 +246,7 @@ impl PlatformFontMethods for PlatformFont {
             .ok_or("Could not create FontFile")?
             .create_face(0 /* face_index */, DWRITE_FONT_SIMULATIONS_NONE)
             .map_err(|_| "Could not create FontFace")?;
-        Self::new(font_face, pt_size, vec![])
+        Self::new(Face::DirectWrite(Nondebug(font_face)), pt_size, vec![])
     }
 
     fn new_from_local_font_identifier(
@@ -173,13 +256,14 @@ impl PlatformFontMethods for PlatformFont {
         // Sanderling: a process that cannot open files gets the font from the browser.
         if let Some(data) = local_fonts::get(&font_identifier) {
             let data = data.ok_or("The browser does not have this font")?;
-            let font_face = FontFile::new_from_buffer(Arc::new(data.font.data))
-                .ok_or("Could not create FontFile")?
-                .create_face(data.font.index, DWRITE_FONT_SIMULATIONS_NONE)
-                .map_err(|_| "Could not create FontFace")?;
             if data.variations.is_empty() {
-                return Self::new(font_face, pt_size, vec![]);
+                let face = match FontReader::new(data.font.clone()) {
+                    Some(reader) => Face::Reader(reader),
+                    None => Face::DirectWrite(Nondebug(open_with_direct_write(&data.font)?)),
+                };
+                return Self::new(face, pt_size, vec![]);
             }
+            let font_face = open_with_direct_write(&data.font)?;
             return Self::new_with_variations(font_face, pt_size, &data.variations);
         }
 
@@ -200,12 +284,12 @@ impl PlatformFontMethods for PlatformFont {
             font_face = font_face.create_font_face_with_simulations(DWRITE_FONT_SIMULATIONS_NONE);
         }
 
-        Self::new(font_face, pt_size, vec![])
+        Self::new(Face::DirectWrite(Nondebug(font_face)), pt_size, vec![])
     }
 
     fn copy_with_variations(self, variations: &[FontVariation]) -> Result<Self, &'static str> {
         Self::new_with_variations(
-            self.face.0.clone(),
+            self.face.direct_write()?,
             Some(Au::from_f32_px(self.em_size * 16.)),
             variations,
         )
@@ -214,35 +298,36 @@ impl PlatformFontMethods for PlatformFont {
     fn copy_with_synthetic_bold(self) -> Result<Self, &'static str> {
         let font_face = self
             .face
-            .0
+            .direct_write()?
             .create_font_face_with_simulations(DWRITE_FONT_SIMULATIONS_BOLD);
-        Self::new(font_face, Some(Au::from_f32_px(self.em_size * 16.)), vec![])
+        Self::new(
+            Face::DirectWrite(Nondebug(font_face)),
+            Some(Au::from_f32_px(self.em_size * 16.)),
+            vec![],
+        )
     }
 
     fn glyph_index(&self, codepoint: char) -> Option<GlyphId> {
-        let Ok(glyphs) = self.face.glyph_indices(&[codepoint as u32]) else {
-            return None;
+        let glyph = match &self.face {
+            Face::DirectWrite(face) => {
+                let glyphs = face.glyph_indices(&[codepoint as u32]).ok()?;
+                *glyphs.first()? as GlyphId
+            },
+            Face::Reader(reader) => reader.glyph_index(codepoint),
         };
-        let glyph = glyphs.first()?;
-        if *glyph == 0 {
-            return None;
-        }
-        Some(*glyph as GlyphId)
+        (glyph != 0).then_some(glyph)
     }
 
     fn glyph_h_advance(&self, glyph: GlyphId) -> Option<FractionalPixel> {
         if glyph == 0 {
             return None;
         }
-        let Ok(metrics) = self.face.design_glyph_metrics(&[glyph as u16], false) else {
-            return None;
-        };
-        let glyph_metric = metrics.first()?;
-        Some((glyph_metric.advanceWidth as f32 * self.scaled_du_to_px) as FractionalPixel)
+        let advance_width = self.face.advance_width(glyph)?;
+        Some((advance_width as f32 * self.scaled_du_to_px) as FractionalPixel)
     }
 
     fn metrics(&self) -> FontMetrics {
-        let dm = self.face.metrics().metrics0();
+        let dm = self.face.metrics();
 
         let au_from_du = |du| -> Au { Au::from_f32_px(du as f32 * self.du_to_px) };
         let au_from_du_s = |du| -> Au { Au::from_f32_px(du as f32 * self.scaled_du_to_px) };
@@ -251,8 +336,8 @@ impl PlatformFontMethods for PlatformFont {
         // is pulled out here for clarity
         // Values may be negative, so we convert to signed integers, see
         // <https://learn.microsoft.com/en-us/windows/win32/api/dwrite/ns-dwrite-dwrite_font_metrics>
-        let leading = i32::from(dm.lineGap);
-        let line_height = i32::from(dm.ascent) + i32::from(dm.descent) + leading;
+        let leading = dm.line_gap;
+        let line_height = dm.ascent + dm.descent + leading;
 
         let zero_horizontal_advance = self
             .glyph_index('0')
@@ -275,15 +360,15 @@ impl PlatformFontMethods for PlatformFont {
             .unwrap_or(average_advance);
 
         let metrics = FontMetrics {
-            underline_size: au_from_du(dm.underlineThickness as i32),
-            underline_offset: au_from_du_s(dm.underlinePosition as i32),
-            strikeout_size: au_from_du(dm.strikethroughThickness as i32),
-            strikeout_offset: au_from_du_s(dm.strikethroughPosition as i32),
+            underline_size: au_from_du(dm.underline_thickness),
+            underline_offset: au_from_du_s(dm.underline_position),
+            strikeout_size: au_from_du(dm.strikethrough_thickness),
+            strikeout_offset: au_from_du_s(dm.strikethrough_position),
             leading: au_from_du_s(leading),
-            x_height: au_from_du_s(dm.xHeight as i32),
+            x_height: au_from_du_s(dm.x_height),
             em_size: au_from_em(self.em_size as f64),
-            ascent: au_from_du_s(dm.ascent as i32),
-            descent: au_from_du_s(dm.descent as i32),
+            ascent: au_from_du_s(dm.ascent),
+            descent: au_from_du_s(dm.descent),
             max_advance,
             average_advance,
             line_gap: au_from_du_s(line_height),
@@ -297,11 +382,14 @@ impl PlatformFontMethods for PlatformFont {
     }
 
     fn table_for_tag(&self, tag: Tag) -> Option<FontTable> {
+        let face = match &self.face {
+            Face::DirectWrite(face) => face,
+            Face::Reader(reader) => return reader.table(tag).map(|data| FontTable { data }),
+        };
         // dwrote (and presumably the Windows APIs) accept a reversed version of the table
         // tag bytes, which means that `u32::swap_bytes` must be called here in order to
         // use a byte order compatible with the rest of Servo.
-        self.face
-            .font_table(u32::from_be_bytes(tag.to_be_bytes()).swap_bytes())
+        face.font_table(u32::from_be_bytes(tag.to_be_bytes()).swap_bytes())
             .ok()
             .flatten()
             .map(|bytes| FontTable { data: bytes })
@@ -320,27 +408,10 @@ impl PlatformFontMethods for PlatformFont {
     }
 
     fn typographic_bounds(&self, glyph_id: GlyphId) -> Rect<f32> {
-        let Ok(metrics) = self.face.design_glyph_metrics(&[glyph_id as u16], false) else {
-            return Rect::zero();
-        };
-        let Some(metrics) = metrics.first() else {
-            return Rect::zero();
-        };
-        let advance_width = metrics.advanceWidth as f32;
-        let advance_height = metrics.advanceHeight as f32;
-        let left_side_bearing = metrics.leftSideBearing as f32;
-        let right_side_bearing = metrics.rightSideBearing as f32;
-        let top_side_bearing = metrics.topSideBearing as f32;
-        let bottom_side_bearing = metrics.bottomSideBearing as f32;
-        let vertical_origin_y = metrics.verticalOriginY as f32;
-        let y_offset = vertical_origin_y + bottom_side_bearing - advance_height;
-        let width = advance_width - (left_side_bearing + right_side_bearing);
-        let height = advance_height - (top_side_bearing + bottom_side_bearing);
-
-        Rect::new(
-            Point2D::new(left_side_bearing, y_offset),
-            Size2D::new(width, height),
-        ) * self.scaled_du_to_px // Sanderling: Servo gives the font's own units here, not pixels.
+        // Sanderling: Servo gives the font's own units here, not pixels.
+        self.face
+            .bounds(glyph_id)
+            .map_or(Rect::zero(), |bounds| bounds * self.scaled_du_to_px)
     }
 
     fn variations(&self) -> &[FontVariation] {
@@ -348,7 +419,14 @@ impl PlatformFontMethods for PlatformFont {
     }
 
     fn create_skrifa_font(&self) -> Option<Arc<SkrifaFont>> {
-        let font = ThreadSafeDirectWriteFontFace::new(self.face.0.clone());
+        let face = match &self.face {
+            Face::DirectWrite(face) => face,
+            Face::Reader(reader) => {
+                let font = reader.font();
+                return SkrifaFont::new(Blob::Shared(Arc::new(font.data.clone())), font.index);
+            },
+        };
+        let font = ThreadSafeDirectWriteFontFace::new(face.0.clone());
         let table_function = TableFunction::new(Arc::new(move |tag: Tag| -> Option<Blob> {
             font.table_data_blob(tag)
         }));
@@ -445,5 +523,65 @@ impl Drop for ThreadSafeDirectWriteFontTable {
         assert!(!direct_write_face.is_null());
         let direct_write_face = unsafe { &*direct_write_face };
         unsafe { direct_write_face.ReleaseFontTable(self.context) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    /// All fonts of this computer are measured the same with and without DirectWrite.
+    #[test]
+    fn reader_agrees_with_direct_write() {
+        let mut seen = HashSet::new();
+        let mut read = 0;
+        for family in FontCollection::system().families_iter() {
+            for index in 0..family.get_font_count() {
+                let Ok(font) = family.font(index) else {
+                    continue;
+                };
+                let face = font.create_font_face();
+                let index = face.get_index();
+                let path = face.files().unwrap()[0].font_file_path().unwrap();
+                if !seen.insert((path.clone(), index)) {
+                    continue;
+                }
+                let font = FontDataAndIndex {
+                    data: FontData::from_vec(std::fs::read(&path).unwrap()),
+                    index,
+                };
+                let Some(reader) = FontReader::new(font.clone()) else {
+                    continue;
+                };
+                read += 1;
+                let name = format!("{} {index}", path.display());
+                let glyphs = u32::from(face.get_glyph_count());
+                let direct_write = Face::DirectWrite(Nondebug(
+                    open_with_direct_write(&font).expect("DirectWrite cannot open it"),
+                ));
+                let reader = Face::Reader(reader);
+                assert_eq!(reader.metrics(), direct_write.metrics(), "{name}");
+                for glyph in 0..glyphs {
+                    let width = reader.advance_width(glyph);
+                    assert_eq!(width, direct_write.advance_width(glyph), "{name}: {glyph}");
+                    let bounds = reader.bounds(glyph);
+                    assert_eq!(bounds, direct_write.bounds(glyph), "{name}: {glyph}");
+                }
+                let [reader, direct_write] = [reader, direct_write]
+                    .map(|face| PlatformFont::new(face, None, vec![]).unwrap());
+                for character in '\0'..'\u{32000}' {
+                    let glyph = reader.glyph_index(character);
+                    assert_eq!(glyph, direct_write.glyph_index(character), "{name}: {character:?}");
+                }
+                for tag in [b"GPOS", b"kern", b"OS/2", b"COLR"] {
+                    let [ours, theirs] = [&reader, &direct_write]
+                        .map(|font| font.table_for_tag(Tag::new(tag)).map(|table| table.data));
+                    assert!(ours == theirs, "{name}: {tag:?}");
+                }
+            }
+        }
+        assert!(read > 0, "no font was read");
     }
 }

@@ -1449,11 +1449,12 @@ impl Executor<'_> {
         })
     }
 
-    /// Lets go of the code of all functions that can be compiled again, as most of a page's run only while it loads.
+    /// Lets go of the code of all functions that can be compiled again, as most of a page's run only while it loads. With `keep_busy`, those that ran
+    /// often of late keep theirs.
     ///
     /// # Safety
     /// Nothing runs, and nothing is paused but generators.
-    unsafe fn forget_code(&self) {
+    unsafe fn forget_code(&self, keep_busy: bool) {
         if self.tier.is_some() || self.debug.is_some() {
             return;
         }
@@ -1468,7 +1469,7 @@ impl Executor<'_> {
             // Who calls it has to ask once, which shows that it is called.
             loaded.direct.set(None);
             match loaded.prepared.get() {
-                Some(prepared) if !cfg!(feature = "forget-code") && prepared.heat.stays() => {
+                Some(prepared) if keep_busy && !cfg!(feature = "forget-code") && prepared.heat.stays() => {
                     // SAFETY: nothing runs.
                     unsafe { prepared.heat.end_older() };
                     stay.push(prepared);
@@ -2641,7 +2642,7 @@ impl Executor<'_> {
             #[cfg(feature = "forget-code")]
             if running.outer.is_none() && self.raw.get() <= usize::from(_raw.is_some()) {
                 // SAFETY: nothing runs any more.
-                unsafe { self.forget_code() };
+                unsafe { self.forget_code(true) };
             }
         }
         if let Some(m) = &self.meter {
@@ -2853,10 +2854,19 @@ impl Executor<'_> {
     /// Collects the heap, and gives what is free back to the system, for an embedder that keeps what it holds rooted: not while a script waits for Rust code of
     /// the engine's own (false then), whose values the collector does not see.
     pub fn collect_for_host(&self, a: &mut Scope<'_, '_>) -> bool {
+        self.collect_and_forget(a, true)
+    }
+
+    /// As [`Self::collect_for_host`], for an embedder whose scripts will hardly run for some time: no function keeps its code.
+    pub fn collect_to_rest(&self, a: &mut Scope<'_, '_>) -> bool {
+        self.collect_and_forget(a, false)
+    }
+
+    fn collect_and_forget(&self, a: &mut Scope<'_, '_>, keep_busy: bool) -> bool {
         let idle = self.is_idle();
         idle && {
             // SAFETY: nothing runs. Embedders that call this do not pause executions.
-            unsafe { self.forget_code() };
+            unsafe { self.forget_code(keep_busy) };
             a.stop.take_collect();
             self.collect_at_safepoint(a, Collecting::Shrink)
         } || !idle && self.collect_in_native(a, &mut [])

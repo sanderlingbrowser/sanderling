@@ -626,10 +626,20 @@ impl HTMLMediaElement {
         }
     }
 
+    /// Added for Sanderling: whether this makes no sound.
+    fn is_silent(&self) -> bool {
+        self.is_muted() || self.volume.get() == 0.
+    }
+
+    /// Added for Sanderling: whether somebody may hear this, or is about to.
+    pub(crate) fn may_be_heard(&self) -> bool {
+        !self.paused.get() && !self.is_silent()
+    }
+
     /// Added for Sanderling: lets the player leave out pictures that nobody sees. Playback goes on,
     /// so the page doesn't notice. With sound it is likely to be looked at again any moment.
     fn update_out_of_sight(&self) {
-        let is_silent = self.is_muted() || self.volume.get() == 0.;
+        let is_silent = self.is_silent();
         if let Some(ref player) = *self.player.borrow() {
             let player = player.lock().unwrap();
             player.set_out_of_sight(

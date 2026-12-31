@@ -136,6 +136,13 @@ impl Idle {
     }
 }
 
+/// Lets go of `thing` on one of the threads, without waiting for it: of what is large, that takes the system milliseconds.
+pub fn drop_later(thing: impl Send + 'static) {
+    let open = Arc::new(Open { jobs: Mutex::new(Jobs { count: 1, panic: None }), ended: Condvar::new() });
+    // Without a thread it goes here.
+    _ = Idle::start(0, Job { run: Box::new(move || drop(thing)), open });
+}
+
 /// Where threads can be started that borrow from `'env`.
 pub struct Scope<'scope, 'env: 'scope> {
     open: Arc<Open>,

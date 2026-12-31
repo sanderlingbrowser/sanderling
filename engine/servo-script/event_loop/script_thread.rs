@@ -222,6 +222,10 @@ const NEXT_PICTURE_LIMIT: Duration = Duration::from_millis(12);
 /// Added for Sanderling: the longest such time, unless a rendering takes more than half of it.
 const LONGEST_PAUSE_BETWEEN_RENDERINGS: Duration = Duration::from_millis(200);
 
+/// Added for Sanderling: how long nobody looks at a page before [`ScriptThread::rest_while_hidden`].
+/// Who goes back and forth between two tabs should not wait for either.
+const REST_AFTER: Duration = Duration::from_secs(10);
+
 /// Added for Sanderling: how many pages and frames can close before their memory is given back. Each
 /// keeps some hundred KiB to some MiB, much of it out of sight of the JavaScript engine.
 const MAX_CLOSED_PAGES: usize = 10;
@@ -531,6 +535,13 @@ pub struct ScriptThread {
     /// Added for Sanderling: how many pages and frames were closed since the last garbage collection
     /// by [`Self::keep_memory_low`].
     closed_pages: Cell<usize>,
+    /// Added for Sanderling: when all pages of this thread were hidden, for [`Self::rest_while_hidden`].
+    hidden_since: Cell<Option<Instant>>,
+    /// Added for Sanderling: set when it is time for [`Self::rest_while_hidden`].
+    needs_rest: Arc<AtomicBool>,
+    /// Added for Sanderling: whether nobody has seen the pages since [`Self::rest_while_hidden`]
+    /// collected their garbage. It is only left to set the memory aside then.
+    has_rested: Cell<bool>,
     /// Added for Sanderling: whether many pages had gone away before the last collection. What was
     /// still on its way then can have kept some of them.
     has_to_look_again: Cell<bool>,
@@ -1295,6 +1306,9 @@ impl ScriptThread {
                     last_memory_check: Default::default(),
                     memory_after_collection: Cell::new(usize::MAX),
                     closed_pages: Default::default(),
+                    hidden_since: Default::default(),
+                    needs_rest: Default::default(),
+                    has_rested: Default::default(),
                     has_to_look_again: Default::default(),
                     next_collection: Default::default(),
                     next_idle_collection: Default::default(),
@@ -1398,17 +1412,100 @@ impl ScriptThread {
         // Many pages only start to build themselves then. With nothing to compare with, this looks
         // at least twice, and waits for longer if scripts are still busy.
         self.schedule_tidy_up(0, Duration::from_secs(1));
+        // A tab that opens behind the others is never told that it is hidden.
+        self.note_whether_hidden();
+    }
+
+    /// Added for Sanderling: to be called when a page may have been hidden or shown.
+    fn note_whether_hidden(&self) {
+        let is_hidden = self.is_hidden();
+        if !is_hidden {
+            self.hidden_since.set(None);
+            self.has_rested.set(false);
+        } else if self.hidden_since.get().is_none() {
+            self.hidden_since.set(Some(Instant::now()));
+            self.schedule_rest(REST_AFTER);
+        }
+    }
+
+    /// Whether there are pages, and nobody sees any of them.
+    fn is_hidden(&self) -> bool {
+        let documents = self.documents.borrow();
+        let mut documents = documents.iter().peekable();
+        documents.peek().is_some() && documents.all(|(_, document)| document.is_tab_hidden())
+    }
+
+    fn schedule_rest(&self, delay: Duration) {
+        let needs_rest = self.needs_rest.clone();
+        self.schedule_timer(TimerEventRequest {
+            callback: Box::new(move || needs_rest.store(true, Ordering::Relaxed)),
+            duration: delay,
+        });
+    }
+
+    /// Added for Sanderling: people keep many tabs open and look at one of them. When all pages of
+    /// this thread have been hidden for a while, they keep what cannot be made again. Compiled code
+    /// can: a function that still runs is compiled when it is called next. What is left is set
+    /// aside, so that the system can use the room until the page needs it. A page that can be heard
+    /// goes on as it is.
+    fn rest_while_hidden(&self, cx: &mut JSContext) {
+        const LOOK_AGAIN: Duration = Duration::from_secs(10);
+        /// A timer can be a little early.
+        const EARLY: Duration = Duration::from_millis(100);
+
+        if !self.needs_rest.swap(false, Ordering::Relaxed) || !self.is_hidden() {
+            return;
+        }
+        let since = self.hidden_since.get();
+        if since.is_none_or(|since| since.elapsed() + EARLY < REST_AFTER) {
+            // They were shown and hidden again meanwhile. There is another timer for that.
+            return;
+        }
+        if self.is_settling.get() ||
+            self.is_loading_a_page() ||
+            self.documents
+                .borrow()
+                .iter()
+                .any(|(_, document)| document.plays_sound())
+        {
+            self.schedule_rest(LOOK_AGAIN);
+            return;
+        }
+        if !self.has_rested.replace(true) {
+            for (_, document) in self.documents.borrow().iter() {
+                document.window().image_cache().release_unused_images();
+            }
+            self.collect_garbage(cx, GCReason::MEM_PRESSURE);
+            return;
+        }
+        // Pages that somebody looks at may be in the same process otherwise.
+        if opts::get().multiprocess {
+            let _step = Step::new("setting memory aside");
+            servo_allocator::set_memory_aside();
+        }
     }
 
     /// Added for Sanderling: nearly all that scripts make while a page builds itself is still in
     /// use then, so collections would find little garbage and only hold up the page. The memory is
     /// tidied up afterwards in any case.
+    ///
+    /// A YouTube video makes about 250 MiB until it is there. With [`ROOM`] that takes three
+    /// collections of 30 to 50 ms, and one with [`MOST_ROOM`]. So a page gets more of it if the
+    /// computer has much memory that nobody uses. Of many pages that load at once, the later ones
+    /// find less.
     fn leave_room_while_loading(&self, cx: &mut JSContext) {
-        const ROOM: u32 = 96 << 20;
+        const ROOM: usize = 96 << 20;
+        const MOST_ROOM: usize = 192 << 20;
+        const SHARE: usize = 128;
 
         let needs_room = self.is_settling.get() || self.is_loading_a_page();
         if self.has_room.replace(needs_room) != needs_room {
-            let bytes = if needs_room { ROOM } else { 0 };
+            let bytes = if needs_room {
+                let unused = servo_allocator::unused_memory().unwrap_or(0);
+                (ROOM + unused / SHARE).min(MOST_ROOM) as u32
+            } else {
+                0
+            };
             // SAFETY: This only sets a number.
             unsafe { JS_SetGCParameter(cx, JSGCParamKey::JSGC_MAX_NURSERY_BYTES, bytes) };
         }
@@ -1493,6 +1590,8 @@ impl ScriptThread {
     /// much since the last time: extensions can work for seconds after their page has loaded.
     fn tidy_up_after_load(&self, cx: &mut JSContext) {
         const MUCH: u32 = 16 << 20;
+        /// A collection looks at everything, which has to come back for that if it was set aside.
+        const MUCH_AT_REST: u32 = 64 << 20;
         const BUSY: u32 = 2 << 20;
         const MOST_PUT_OFF: u8 = 8;
         const LITTLE: u32 = 128 << 10;
@@ -1505,7 +1604,12 @@ impl ScriptThread {
             return;
         }
         if !self.needs_tidy_up.swap(false, Ordering::Relaxed) {
-            if heap > self.tidied_heap.get().saturating_add(MUCH) &&
+            let much = if self.has_rested.get() {
+                MUCH_AT_REST
+            } else {
+                MUCH
+            };
+            if heap > self.tidied_heap.get().saturating_add(much) &&
                 !self.would_collecting_stop_a_game()
             {
                 self.schedule_tidy_up(heap, SOON);
@@ -1561,7 +1665,7 @@ impl ScriptThread {
             return;
         }
         self.times_put_off.set(0);
-        self.collect_garbage(cx);
+        self.collect_garbage(cx, GCReason::API);
         if !is_second_look {
             // Scripts can have been in the middle of something, and let go of what they held then
             // without making much that is new. An extension that unpacks its lists does this.
@@ -1632,7 +1736,7 @@ impl ScriptThread {
         {
             return;
         }
-        self.collect_garbage(cx);
+        self.collect_garbage(cx, GCReason::API);
     }
 
     /// Added for Sanderling: the JavaScript engine collects garbage once scripts have made enough,
@@ -1728,14 +1832,17 @@ impl ScriptThread {
         })
     }
 
-    /// Collects all garbage and gives the memory back to the system.
-    fn collect_garbage(&self, cx: &mut JSContext) {
+    /// Collects all garbage and gives the memory back to the system. With `MEM_PRESSURE`, no compiled
+    /// code stays.
+    fn collect_garbage(&self, cx: &mut JSContext, reason: GCReason) {
         let _step = Step::new("garbage collection for memory");
         const COLLECT_AFTER: Duration = Duration::from_secs(5);
         /// On slow computers, the frames that go away meanwhile would keep their memory for
         /// minutes otherwise.
         const LONGEST_WAIT: Duration = Duration::from_secs(15);
         const LONGEST_WAIT_WHILE_ANIMATING: Duration = Duration::from_secs(45);
+        /// Other threads give back their memory meanwhile.
+        const SET_ASIDE_AFTER: Duration = Duration::from_secs(1);
 
         if let Some((page, document)) = self.documents.borrow().iter().next() {
             let browser = &self.senders.pipeline_to_constellation_sender;
@@ -1746,7 +1853,7 @@ impl ScriptThread {
         self.collection_waits_since.set(None);
         self.is_settling.set(false);
         // SAFETY: This runs between tasks, as `ScriptThreadMessage::TriggerGarbageCollection` does.
-        unsafe { JS_GC(cx, GCReason::API) };
+        unsafe { JS_GC(cx, reason) };
         self.last_collection_took.set(started.elapsed());
         // SAFETY: As above.
         self.tidied_heap
@@ -1774,6 +1881,9 @@ impl ScriptThread {
         self.has_collected.set(false);
         self.memory_after_collection
             .set(servo_allocator::process_memory().unwrap_or(usize::MAX));
+        if self.has_rested.get() {
+            self.schedule_rest(SET_ASIDE_AFTER);
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#update-the-rendering>
@@ -2301,6 +2411,7 @@ impl ScriptThread {
         self.leave_room_while_loading(cx);
         self.tidy_up_after_load(cx);
         self.keep_memory_low(cx);
+        self.rest_while_hidden(cx);
         self.maybe_fulfill_font_ready_promises(cx);
         self.maybe_resolve_pending_screenshot_readiness_requests(cx);
 
@@ -3895,6 +4006,7 @@ impl ScriptThread {
         {
             load.is_hidden = is_hidden;
         }
+        self.note_whether_hidden();
     }
 
     /// Handles activity change message

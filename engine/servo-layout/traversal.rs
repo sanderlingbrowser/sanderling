@@ -342,6 +342,8 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
     if is_display_none {
         if !element_damage.is_empty() {
             layout_context.fades.note_damage(node.opaque());
+            let styles = &element.element_data().styles;
+            layout_context.fades.note_place(node, styles, element_damage);
         }
         node.unset_all_boxes();
         return element_damage | damage_from_parent;
@@ -353,6 +355,8 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
         element_damage = LayoutDamage::empty();
     } else if !element_damage.is_empty() {
         layout_context.fades.note_damage(node.opaque());
+        let styles = &element.element_data().styles;
+        layout_context.fades.note_place(node, styles, element_damage);
     }
 
     let mut damage_set = ElementDamageSet {

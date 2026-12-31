@@ -34,7 +34,8 @@ pub struct Host(GenericCallback<Request>);
 
 #[derive(Deserialize, Serialize)]
 enum Request {
-    Supports(Codec, GenericSender<bool>),
+    /// Which codecs there are decoders for.
+    Supported(GenericSender<Vec<Codec>>),
     Video {
         track: Track,
         by_processor: bool,
@@ -88,10 +89,25 @@ enum OutputReply {
 }
 
 static HOST: OnceLock<Mutex<Host>> = OnceLock::new();
+/// The answer to [`Request::Supported`], until somebody looks at it.
+static ANSWER: Mutex<Option<GenericReceiver<Vec<Codec>>>> = Mutex::new(None);
 
 /// Call this in a page process before there is a page.
 pub fn use_host(host: Host) {
+    // Pages for videos ask about every codec while they load, and stand still until they know. The
+    // host tries each decoder, which takes it 0.2 seconds in all the first time.
+    *ANSWER.lock().unwrap_or_else(|error| error.into_inner()) = host.ask_what_is_supported();
     let _ = HOST.set(Mutex::new(host));
+}
+
+/// The codecs that the host has decoders for. None if this process has decoders itself.
+pub(crate) fn supported() -> Option<&'static [Codec]> {
+    static SUPPORTED: OnceLock<Vec<Codec>> = OnceLock::new();
+    HOST.get()?;
+    Some(SUPPORTED.get_or_init(|| {
+        let answer = ANSWER.lock().unwrap_or_else(|error| error.into_inner()).take();
+        answer.and_then(|answer| answer.recv().ok()).unwrap_or_default()
+    }))
 }
 
 /// None if this process has decoders and sound itself.
@@ -102,12 +118,10 @@ pub(crate) fn host() -> Option<Host> {
 // The page's side.
 
 impl Host {
-    pub(crate) fn supports(&self, codec: Codec) -> bool {
-        let Some((sender, receiver)) = generic_channel::channel() else {
-            return false;
-        };
-        let sent = self.0.send(Request::Supports(codec, sender));
-        sent.is_ok() && receiver.recv().unwrap_or(false)
+    fn ask_what_is_supported(&self) -> Option<GenericReceiver<Vec<Codec>>> {
+        let (sender, receiver) = generic_channel::channel()?;
+        self.0.send(Request::Supported(sender)).ok()?;
+        Some(receiver)
     }
 
     pub(crate) fn video(
@@ -293,8 +307,9 @@ impl Drop for Place {
 
 fn serve(request: Request) {
     match request {
-        Request::Supports(codec, answer) => {
-            let _ = answer.send(decode::supports_here(codec));
+        Request::Supported(answer) => {
+            let all = Codec::COMPRESSED.into_iter();
+            let _ = answer.send(all.filter(|&codec| decode::supports_here(codec)).collect());
         },
         Request::Video { track, by_processor, commands, replies } => {
             let decoder = check(&track, Kind::Video)
@@ -487,6 +502,23 @@ mod tests {
             }
         }
         assert!(host.output(48000).is_some());
+    }
+
+    #[test]
+    fn says_what_it_supports() {
+        let host = Host::new().unwrap();
+        let ask = || host.ask_what_is_supported().unwrap().recv().unwrap();
+        let first = ask();
+        for codec in Codec::COMPRESSED {
+            assert_eq!(first.contains(&codec), decode::supports_here(codec), "{codec:?}");
+        }
+        assert!(!first.contains(&Codec::Pcm));
+        // It knows the answer now, so no page has to wait for the decoders again.
+        let started = std::time::Instant::now();
+        for _ in 0..20 {
+            assert_eq!(ask(), first);
+        }
+        assert!(started.elapsed() < Duration::from_millis(200), "{:?}", started.elapsed());
     }
 
     #[test]

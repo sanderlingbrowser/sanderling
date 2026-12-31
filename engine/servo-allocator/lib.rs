@@ -95,6 +95,23 @@ pub fn process_memory() -> Option<usize> {
     None
 }
 
+/// Sanderling: whether other programs could use what this one can do without, where that is easy to
+/// know.
+pub fn is_memory_short() -> bool {
+    #[cfg(all(windows, sanderling_memory_enabled))]
+    return sanderling_memory::is_memory_short();
+    #[cfg(not(all(windows, sanderling_memory_enabled)))]
+    false
+}
+
+/// Sanderling: how much of the computer's memory nobody uses, in bytes, where that is easy to know.
+pub fn unused_memory() -> Option<usize> {
+    #[cfg(all(windows, sanderling_memory_enabled))]
+    return sanderling_memory::unused_memory();
+    #[cfg(not(all(windows, sanderling_memory_enabled)))]
+    None
+}
+
 type EnclosingSizeFn = unsafe extern "C" fn(*const c_void) -> usize;
 
 /// # Safety
@@ -267,6 +284,14 @@ mod platform {
             #[cfg(windows)]
             _heapmin();
         }
+    }
+
+    /// Sanderling: tells the system that this process will need hardly any of its memory soon.
+    /// Windows then uses the room for others, and brings back what is touched. Other systems find
+    /// that out by themselves.
+    pub fn set_memory_aside() {
+        #[cfg(windows)]
+        sanderling_memory::set_aside();
     }
 
     #[cfg(windows)]

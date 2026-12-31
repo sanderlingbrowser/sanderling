@@ -26,6 +26,9 @@ pub struct Settings {
     pub start_pages: Vec<Url>,
     /// Whether the tabs that were open when the browser closed open again when it starts.
     pub reopen_tabs: bool,
+    /// Whether none of these loads before it is chosen, not even the one that was in front. The
+    /// browser then starts with an empty tab beside them.
+    pub start_asleep: bool,
     /// Whether the browser is light or dark. None is as the system is.
     pub appearance: Option<Appearance>,
     /// Whether the window has the system's title bar, and not our own with the tabs in it. On
@@ -176,12 +179,13 @@ mod tests {
 
     #[test]
     fn keeps_what_it_understands() {
-        let text = br#"{"zoom": 1.5, "webgl": "sometimes", "appearance": "dark", "of_a_newer_version": [1], "ad_blocking": false}"#;
+        let text = br#"{"zoom": 1.5, "webgl": "sometimes", "appearance": "dark", "of_a_newer_version": [1], "ad_blocking": false, "start_asleep": true}"#;
         let settings = Settings::read(text).unwrap();
         assert_eq!(settings.zoom, Some(1.5));
         assert_eq!(settings.webgl, None);
         assert_eq!(settings.appearance, Some(Appearance::Dark));
         assert_eq!(settings.ad_blocking, Some(false));
+        assert!(settings.start_asleep);
         assert!(Settings::read(b"{").is_err());
     }
 

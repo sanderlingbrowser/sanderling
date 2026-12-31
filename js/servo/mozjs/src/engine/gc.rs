@@ -225,8 +225,8 @@ impl Cx {
         self.roots.names.clear();
     }
 
-    /// Collects now, unless code of the engine's own is on the stack.
-    pub fn collect(&self) -> bool {
+    /// Collects now, unless code of the engine's own is on the stack. Before a long rest, no compiled code stays.
+    pub fn collect(&self, rests: bool) -> bool {
         let a = self.scope();
         self.collecting.set(true);
         self.scripts.forget();
@@ -235,7 +235,8 @@ impl Cx {
             // A realm is known for as long as it is there.
             unsafe { &*realm }.context().get().forget_regexps(a.mc);
         }
-        let done = unsafe { &*self.executor }.collect_for_host(a);
+        let executor = unsafe { &*self.executor };
+        let done = if rests { executor.collect_to_rest(a) } else { executor.collect_for_host(a) };
         self.collecting.set(false);
         done
     }
@@ -256,13 +257,13 @@ impl Cx {
     pub fn script_ended(&self) {
         if self.collect_after_script.get() && unsafe { &*self.executor }.is_idle() {
             self.collect_after_script.set(false);
-            self.collect();
+            self.collect(false);
         }
     }
 }
 
-pub(crate) unsafe fn JS_GC(cx: *mut root::JSContext, _reason: root::JS::GCReason) {
-    Cx::from_raw(cx).collect();
+pub(crate) unsafe fn JS_GC(cx: *mut root::JSContext, reason: root::JS::GCReason) {
+    Cx::from_raw(cx).collect(reason == root::JS::GCReason::MEM_PRESSURE);
 }
 
 /// Every collection is a full one.
@@ -284,7 +285,7 @@ pub(crate) unsafe fn JS_MaybeGC(cx: *mut root::JSContext) {
     let gc = cx.scope().mc.gc_scope();
     // As the engine's own policy: once the heap has grown by about what was live.
     if gc.taken_since_collection() > (gc.used() / 2).max(8 << 20) {
-        cx.collect();
+        cx.collect(false);
     }
 }
 

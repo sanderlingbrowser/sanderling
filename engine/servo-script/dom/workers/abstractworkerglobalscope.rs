@@ -78,7 +78,7 @@ pub(crate) fn run_worker_event_loop<T, WorkerMsg, Event>(
     let animation_frame_tick_index = select.recv(animation_frame_tick_receiver);
     let timer_index = select.recv(&timer_receiver);
 
-    let operation = match scope.time_until_collection() {
+    let operation = match scope.time_until_collection(cx) {
         None => select.select(),
         Some(time) => match select.select_timeout(time) {
             Ok(operation) => operation,

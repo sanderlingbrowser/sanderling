@@ -28,7 +28,7 @@ use std::ptr::null_mut;
 use page::{Kind, Page};
 use region::REGION;
 #[cfg(windows)]
-pub use system::process_memory;
+pub use system::{is_memory_short, process_memory, set_aside, unused_memory};
 
 /// For `#[global_allocator]`.
 #[derive(Clone, Copy, Debug, Default)]

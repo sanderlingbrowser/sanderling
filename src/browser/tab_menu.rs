@@ -329,11 +329,12 @@ impl Browser {
         } else if tab.is_some() {
             self.tabs.reopen();
         } else {
-            self.reopen_session();
+            self.reopen_session(false);
         }
     }
 
-    pub(super) fn reopen_session(&mut self) {
+    /// Opens the tabs of the last time. If they stay `asleep`, not even the one that was in front loads.
+    pub(super) fn reopen_session(&mut self, asleep: bool) {
         if self.usage_note.is_none() {
             self.notice = None;
         }
@@ -343,12 +344,13 @@ impl Browser {
             .as_ref()
             .and_then(|session| session.take_last());
         if let Some(last) = last {
-            self.open_saved(last);
+            self.open_saved(if asleep { last.asleep() } else { last });
         }
         self.window.request_redraw();
     }
 
-    /// Only the tab that was in front loads now, and the others when they are looked at.
+    /// Only the tab that was in front loads now, and the others when they are looked at. If they stay
+    /// asleep, the one that is in front now remains there.
     pub(super) fn open_saved(&mut self, saved: Saved) {
         // The empty one that the browser has started with.
         let index = self.tabs.active_index();
@@ -360,10 +362,14 @@ impl Browser {
         let ids: Vec<_> = (saved.tabs.into_iter())
             .map(|tab| self.tabs.open_later(tab))
             .collect();
-        if let Some(index) = self.tabs.index_of(ids[active]) {
+        if !saved.stays_asleep
+            && let Some(index) = self.tabs.index_of(ids[active])
+        {
             self.tabs.activate(index);
         }
-        if let Some(unused) = unused.and_then(|unused| self.tabs.index_of(unused)) {
+        if !saved.stays_asleep
+            && let Some(unused) = unused.and_then(|unused| self.tabs.index_of(unused))
+        {
             self.tabs.close(unused);
         }
         self.find_pinned_icons();

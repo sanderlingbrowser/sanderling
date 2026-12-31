@@ -41,6 +41,7 @@ mod macos {
 mod windows {
     pub mod font;
     pub mod font_list;
+    mod font_reader;
 }
 
 #[cfg(all(
