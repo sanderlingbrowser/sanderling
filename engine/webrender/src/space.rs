@@ -12,7 +12,7 @@ use euclid::{Transform3D, Box2D, Point2D, Size2D, Vector2D};
 use api::units::*;
 use crate::spatial_tree::{SpatialTree, CoordinateSpaceMapping, SpatialNodeIndex, VisibleFace, SpatialNodeContainer};
 use crate::util::project_rect;
-use crate::util::{MatrixHelpers, ScaleOffset};
+use crate::util::{MatrixHelpers, RectHelpers, ScaleOffset};
 
 /// Sanderling: inline SSE2 rounding (round half away from zero) matching IEEE-754 `f32::round()`
 /// bit-for-bit across all 2^32 f32 values while avoiding external MSVCRT `roundf` -> `_fd_int`.
@@ -63,14 +63,6 @@ pub(crate) fn fast_ceil_f32(x: f32) -> f32 {
 #[inline(always)]
 pub(crate) fn fast_round_point<U>(p: Point2D<f32, U>) -> Point2D<f32, U> {
     Point2D::new(fast_round_f32(p.x), fast_round_f32(p.y))
-}
-
-#[inline(always)]
-pub(crate) fn fast_round_rect<U>(r: Box2D<f32, U>) -> Box2D<f32, U> {
-    Box2D {
-        min: fast_round_point(r.min),
-        max: fast_round_point(r.max),
-    }
 }
 
 #[inline(always)]
@@ -323,6 +315,8 @@ impl SpaceSnapper {
     #[inline]
     pub fn snap_rect<F>(&self, rect: &Box2D<f32, F>) -> Box2D<f32, F> where F: fmt::Debug {
         debug_assert!(self.current_target_spatial_node_index != SpatialNodeIndex::INVALID);
+        // RectHelpers::snap follows Euclid's (edge + 0.5).floor(). Point snapping
+        // uses f32::round(), which sends negative half pixels in the other direction.
         match self.snapping_transform {
             SnappingTransform::Identity => {
                 // Sanderling: preserve ScaleOffset::map_rect's invalid-rect clamping (`min > max`).
@@ -330,23 +324,19 @@ impl SpaceSnapper {
                 let y0 = rect.min.y;
                 let x1 = x0.max(rect.max.x);
                 let y1 = y0.max(rect.max.y);
-                Box2D {
-                    min: Point2D::new(fast_round_f32(x0), fast_round_f32(y0)),
-                    max: Point2D::new(fast_round_f32(x1), fast_round_f32(y1)),
-                }
+                Box2D::new(rect.min, Point2D::new(x1, y1)).snap()
             }
             SnappingTransform::Offset(offset) => {
                 let x0 = rect.min.x + offset.x;
                 let y0 = rect.min.y + offset.y;
                 let x1 = rect.min.x.max(rect.max.x) + offset.x;
                 let y1 = rect.min.y.max(rect.max.y) + offset.y;
-                Box2D {
-                    min: Point2D::new(fast_round_f32(x0) - offset.x, fast_round_f32(y0) - offset.y),
-                    max: Point2D::new(fast_round_f32(x1) - offset.x, fast_round_f32(y1) - offset.y),
-                }
+                Box2D::<f32, F>::new(Point2D::new(x0, y0), Point2D::new(x1, y1))
+                    .snap()
+                    .translate(Vector2D::new(-offset.x, -offset.y))
             }
             SnappingTransform::ScaleOffset(ref scale_offset) => {
-                let snapped_device_rect: DeviceRect = fast_round_rect(scale_offset.map_rect(rect));
+                let snapped_device_rect: DeviceRect = scale_offset.map_rect(rect).snap();
                 scale_offset.unmap_rect(&snapped_device_rect)
             }
             SnappingTransform::None => *rect,
@@ -370,5 +360,57 @@ impl SpaceSnapper {
             }
             SnappingTransform::None => *point,
         }
+    }
+}
+
+#[cfg(test)]
+mod snap_tests {
+    use super::*;
+
+    fn check(transform: SnappingTransform, mapping: ScaleOffset) {
+        let snapper = SpaceSnapper {
+            current_target_spatial_node_index: SpatialNodeIndex(1),
+            snapping_transform: transform,
+            ..SpaceSnapper::new(SpatialNodeIndex(0), RasterPixelScale::new(1.0))
+        };
+        let below = f32::from_bits(0.5f32.to_bits() - 1);
+        let above = f32::from_bits(0.5f32.to_bits() + 1);
+        for (x0, y0, x1, y1) in [
+            (-3.5, -2.5, -1.5, -0.5),
+            (-1.5, -0.5, 0.5, 1.5),
+            (-above, -below, below, above),
+            (-1.25, -0.25, 0.25, 1.25),
+            (-8_388_609.0, -8_388_607.5, 8_388_609.0, 16_777_216.0),
+            (1.5, -0.5, -1.5, -1.5), // map_rect clamps inverted bounds.
+        ] {
+            let rect = LayoutRect::new(LayoutPoint::new(x0, y0), LayoutPoint::new(x1, y1));
+            // Preview 25 used Box2D::round in device space. Call Euclid directly
+            // so this oracle doesn't share the optimized RectHelpers implementation.
+            let mapped: DeviceRect = mapping.map_rect(&rect);
+            let expected: LayoutRect = mapping.unmap_rect(&mapped.round());
+            assert_eq!(snapper.snap_rect(&rect), expected, "{:?} {:?}", transform, rect);
+
+            let p: DevicePoint = mapping.map_point(&rect.min);
+            let rounded = DevicePoint::new(p.x.round(), p.y.round());
+            let point: LayoutPoint = mapping.unmap_point(&rounded);
+            assert_eq!(snapper.snap_point(&rect.min), point, "{:?} {:?}", transform, rect);
+        }
+    }
+
+    #[test]
+    fn identity() {
+        check(SnappingTransform::Identity, ScaleOffset::identity());
+    }
+
+    #[test]
+    fn translation() {
+        let mapping = ScaleOffset::new(1.0, 1.0, 1.0, -1.0);
+        check(SnappingTransform::Offset(mapping.offset), mapping);
+    }
+
+    #[test]
+    fn scaled_and_reflected() {
+        let mapping = ScaleOffset::new(2.0, -2.0, 0.0, 0.0);
+        check(SnappingTransform::ScaleOffset(mapping), mapping);
     }
 }

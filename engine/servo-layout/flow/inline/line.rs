@@ -838,29 +838,6 @@ pub(super) struct TextRunLineItem {
 }
 
 impl TextRunLineItem {
-    /// Sanderling: coalesce `other` into `self` when both represent adjacent LTR slices of the
-    /// same text run with identical fragment metadata, font, and script. RTL runs are left
-    /// separate because `BidiInfo::reorder_visual` reverses odd-level runs at the `LineItem`
-    /// granularity while `TextFragment::glyphs` is painted left-to-right.
-    pub(crate) fn try_merge(&mut self, other: &mut Self) -> bool {
-        if self.is_empty_for_text_cursor ||
-            other.is_empty_for_text_cursor ||
-            !self.info.font_info.bidi_level.is_ltr() ||
-            !Arc::ptr_eq(&self.text_fragment_run_data, &other.text_fragment_run_data) ||
-            self.base_fragment_info.tag != other.base_fragment_info.tag ||
-            self.base_fragment_info.flags.bits() != other.base_fragment_info.flags.bits() ||
-            self.info.script != other.info.script ||
-            !Arc::ptr_eq(&self.info.font_info, &other.info.font_info) ||
-            self.character_range_in_dom_node.end != other.character_range_in_dom_node.start
-        {
-            return false;
-        }
-
-        self.text.append(&mut other.text);
-        self.character_range_in_dom_node.end = other.character_range_in_dom_node.end;
-        true
-    }
-
     /// Trim the removable white space at the end of this [`TextRunLineItem`].
     pub(crate) fn trim_removable_white_space_at_end(&mut self) {
         while let Some(last) = self.text.last_mut() {

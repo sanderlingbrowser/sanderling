@@ -413,8 +413,7 @@ impl InlineSvgs {
     }
 
     pub(crate) fn update(&self, sources: Vec<InlineSvgSource>) -> Vec<InlineSvgUpdate> {
-        // Sanderling: drain deletions queued before this update so they precede any new image
-        // additions in the batched IPC transaction.
+        // Drain queued deletions before sending new images.
         let mut image_updates = self.take_pending_deletes();
         let update = |source| self.update_one(source);
         let results: Vec<(InlineSvgUpdate, Option<ImageUpdate>)> = if sources.len() < 2 {
@@ -422,8 +421,6 @@ impl InlineSvgs {
         } else {
             sources.into_par_iter().map(update).collect()
         };
-        // Sanderling: batch pending deletions and all image updates from this SVG batch into a
-        // single IPC transaction.
         let mut updates = Vec::with_capacity(results.len());
         let new_image_updates = results
             .iter()
@@ -436,12 +433,37 @@ impl InlineSvgs {
                 image_updates.push(image_update);
             }
         }
-        if !image_updates.is_empty() {
-            self.paint_api
-                .lock()
-                .update_images(self.webview_id.into(), image_updates);
-        }
+        self.send_image_updates(image_updates);
         updates
+    }
+
+    fn send_image_updates(&self, updates: SmallVec<[ImageUpdate; 1]>) {
+        if updates.is_empty() {
+            return;
+        }
+        // Each SVG add or replacement carries at most one shared memory descriptor.
+        // Unix ipc-channel allows 64 per message and may add a channel for fragments.
+        const MAX_UPLOADS: usize = 63;
+        let paint = self.paint_api.lock();
+        let painter = self.webview_id.into();
+        if updates.len() <= MAX_UPLOADS || !use_ipc() {
+            paint.update_images(painter, updates);
+            return;
+        }
+
+        let mut batch = SmallVec::new();
+        let mut uploads = 0;
+        for update in updates {
+            if matches!(update, ImageUpdate::AddImage(..) | ImageUpdate::UpdateImage(..)) {
+                if uploads == MAX_UPLOADS {
+                    paint.update_images(painter, std::mem::take(&mut batch));
+                    uploads = 0;
+                }
+                uploads += 1;
+            }
+            batch.push(update);
+        }
+        paint.update_images(painter, batch);
     }
 
     fn update_one(&self, source: InlineSvgSource) -> (InlineSvgUpdate, Option<ImageUpdate>) {
@@ -525,9 +547,7 @@ impl InlineSvgs {
                 _ => {
                     let mut updates = self.take_pending_deletes();
                     updates.push(image_update);
-                    self.paint_api
-                        .lock()
-                        .update_images(self.webview_id.into(), updates);
+                    self.send_image_updates(updates);
                 },
             }
         }

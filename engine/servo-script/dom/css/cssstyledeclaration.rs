@@ -490,7 +490,12 @@ impl CSSStyleOwner {
             CSSStyleOwner::Null => {
                 unreachable!("Should never try to access quirks_mode of CSSStyleOwner::Null")
             },
-            CSSStyleOwner::Element(ref el) => el.owner_document_unrooted(no_gc).quirks_mode(),
+            // A document created by DOMParser shares the window of the calling
+            // document. Keep CSSOM writes in that window's active parsing mode.
+            CSSStyleOwner::Element(ref el) => el
+                .owner_window_unrooted(no_gc)
+                .document_unrooted(no_gc)
+                .quirks_mode(),
             CSSStyleOwner::CSSRule(ref rule, _) => {
                 rule.global().as_window().Document().quirks_mode()
             },
@@ -1112,7 +1117,7 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
                     let no_gc = cx.no_gc();
                     let window = element.owner_window_unrooted(no_gc);
                     let document = element.owner_document_unrooted(no_gc);
-                    let quirks_mode = document.quirks_mode();
+                    let quirks_mode = window.document_unrooted(no_gc).quirks_mode();
                     let base_url = UrlExtraData(document.base_url().get_arc());
                     parse_style_attribute(
                         &value.str(),

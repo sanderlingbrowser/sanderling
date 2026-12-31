@@ -145,6 +145,7 @@ fn answer(mut stream: TcpStream, asked: &Mutex<Vec<String>>, foreign: Option<&st
     let (status, body) = match path.as_str() {
         "/shop" => ("200 OK", SHOP.replace("FOREIGN", foreign.unwrap_or_default())),
         "/frame" => ("200 OK", FRAME.into()),
+        "/quirks" => ("200 OK", "<p>Page without a doctype</p>".into()),
         "/liar" => ("200 OK", LIAR.into()),
         "/attack" => ("200 OK", ATTACK.into()),
         "/other" => ("200 OK", "<!DOCTYPE html><title>Other</title><p>The other page</p><a target=_blank href=/shop>Shop in a tab</a>".into()),
@@ -325,6 +326,21 @@ fn element_upgrades_and_slot_assignment() {
     let script = include_str!("dom-insertion.js");
     let answer = agent.call("evaluate", json!({ "script": script })).unwrap();
     has(&answer, &["insertion ok"]);
+}
+
+#[test]
+fn cssom_writes_in_parsed_documents_use_the_window_mode() {
+    let site = serve(None);
+    let mut agent = Agent::start();
+    let script = include_str!("dom-parser-style.js");
+    for (path, expected) in [
+        ("/frame", "CSS1Compat / BackCompat 7px unset 5px / CSS1Compat 7px unset 5px"),
+        ("/quirks", "BackCompat / BackCompat 12px 13px 5px / CSS1Compat 12px 13px 5px"),
+    ] {
+        agent.call("open", json!({ "url": format!("{}{path}", site.address) })).unwrap();
+        let answer = agent.call("evaluate", json!({ "script": script })).unwrap();
+        has(&answer, &[expected]);
+    }
 }
 
 #[test]

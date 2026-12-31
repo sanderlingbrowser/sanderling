@@ -838,21 +838,6 @@ struct UnbreakableSegmentUnderConstruction {
     trailing_removable_white_space: Au,
 }
 
-/// Sanderling: push a [`LineItem`] onto `items`, coalescing consecutive compatible
-/// [`LineItem::TextRun`] entries so a single line emits fewer `TextFragment`s.
-fn push_line_item_coalescing(items: &mut Vec<LineItem>, mut line_item: LineItem) {
-    if let (
-        Some(LineItem::TextRun(prev_inline_box, prev_text)),
-        LineItem::TextRun(next_inline_box, next_text),
-    ) = (items.last_mut(), &mut line_item) &&
-        *prev_inline_box == *next_inline_box &&
-        prev_text.try_merge(next_text)
-    {
-        return;
-    }
-    items.push(line_item);
-}
-
 impl UnbreakableSegmentUnderConstruction {
     fn new() -> Self {
         Self {
@@ -883,7 +868,7 @@ impl UnbreakableSegmentUnderConstruction {
 
     /// Push a single line item to this segment.
     fn push_line_item(&mut self, line_item: LineItem) {
-        push_line_item_coalescing(&mut self.line_items, line_item);
+        self.line_items.push(line_item);
     }
 
     /// Trim whitespace from the beginning of this UnbreakbleSegmentUnderConstruction.
@@ -2248,11 +2233,7 @@ impl InlineFormattingContextLayout<'_> {
             "Committing a segment should not add items to it"
         );
         // Return the emptied buffer to the segment so that its allocation is reused.
-        // Sanderling: coalesce consecutive compatible TextRunLineItems across segments on the
-        // same line so each line produces fewer TextFragments and WebRender text items.
-        for item in segment_items.drain(..) {
-            push_line_item_coalescing(&mut self.current_line.line_items, item);
-        }
+        self.current_line.line_items.append(&mut segment_items);
         self.current_line_segment.line_items = segment_items;
         self.current_line.has_content |= self.current_line_segment.has_content;
 
