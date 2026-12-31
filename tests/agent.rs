@@ -285,6 +285,50 @@ fn javascript_property_and_call_feedback() {
     let script = include_str!("j8-fast-paths.js");
     let answer = agent.call("evaluate", json!({ "script": script })).unwrap();
     has(&answer, &["[98800,4701,2000,12000]"]);
+    let names = include_str!("j8-numeric-names.js");
+    let answer = agent.call("evaluate", json!({ "script": names })).unwrap();
+    has(&answer, &["numeric names ok"]);
+}
+
+#[test]
+fn small_loop_calls_follow_changed_targets() {
+    let site = serve(None);
+    let mut agent = Agent::start();
+    agent.call("open", json!({ "url": format!("{}/frame", site.address) })).unwrap();
+    let script = include_str!("j8-loop-helpers.js");
+    let answer = agent.call("evaluate", json!({ "script": script })).unwrap();
+    has(&answer, &["helpers ok"]);
+}
+
+#[test]
+fn native_calls_follow_receiver_and_realm_changes() {
+    let site = serve(None);
+    let mut agent = Agent::start();
+    agent.call("open", json!({ "url": format!("{}/frame", site.address) })).unwrap();
+    let script = include_str!("j8-native-calls.js");
+    let answer = agent.call("evaluate", json!({ "script": script })).unwrap();
+    has(&answer, &["native calls ok"]);
+}
+
+#[test]
+fn hot_callers_follow_target_changes_and_unwind() {
+    let site = serve(None);
+    let mut agent = Agent::start();
+    agent.call("open", json!({ "url": format!("{}/frame", site.address) })).unwrap();
+    let script = include_str!("j8-weighted-calls.js");
+    let answer = agent.call("evaluate", json!({ "script": script })).unwrap();
+    has(&answer, &["frames ok"]);
+}
+
+#[test]
+fn geometry_reads_follow_ancestor_mutations() {
+    let site = serve(None);
+    let mut agent = Agent::start();
+    agent.call("open", json!({ "url": format!("{}/frame", site.address) })).unwrap();
+    let fixture = include_str!("geometry-mutations.js");
+    let script = format!("JSON.parse({fixture}).rows.length === 59 ? 'geometry mutations ok' : 'missing rows'");
+    let answer = agent.call("evaluate", json!({ "script": script })).unwrap();
+    has(&answer, &["geometry mutations ok"]);
 }
 
 #[test]

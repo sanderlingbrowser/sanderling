@@ -29,7 +29,7 @@ use crate::fragment_tree::debug::{PrintableRect, PrintableSides};
 use crate::fragment_tree::{CumulativeContentRectCalculation, FragmentChildren};
 use crate::geom::{
     AuOrAuto, LogicalSides, LogicalVec2, PhysicalPoint, PhysicalRect, PhysicalSides,
-    SyncPhysicalRectAu,
+    SyncPhysicalPointAu, SyncPhysicalRectAu,
 };
 use crate::style_ext::{ComputedValuesExt, PaddingBorderMargin};
 use crate::table::SpecificTableGridInfo;
@@ -181,10 +181,9 @@ pub(crate) struct BoxFragment {
 
     pub children: Vec<Fragment>,
 
-    /// The cumulative content rect of this [`BoxFragment`]'s parent in coordinates
-    /// relative to the initial containing block, but not taking into account any
-    /// transforms.
-    pub cumulative_parent_content_rect: SyncPhysicalRectAu,
+    /// Origin of the parent's content box relative to the initial containing
+    /// block, before transforms. Queries only need this translation.
+    cumulative_parent_origin: SyncPhysicalPointAu,
 
     /// The physical padding, border, and margin of this [`BoxFragment`].
     sides: PhysicalBoxSides,
@@ -256,7 +255,7 @@ impl BoxFragment {
             base: BaseFragment::new(base_fragment_info, content_rect),
             style: style.into(),
             children,
-            cumulative_parent_content_rect: Default::default(),
+            cumulative_parent_origin: Default::default(),
             sides,
             baselines: Baselines::default(),
             scrollable_overflow: Default::default(),
@@ -404,8 +403,8 @@ impl BoxFragment {
     }
 
     #[inline]
-    pub(crate) fn set_cumulative_content_rect(&self, content_rect: &PhysicalRect<Au>) {
-        self.cumulative_parent_content_rect.set(*content_rect);
+    pub(crate) fn set_cumulative_content_origin(&self, origin: PhysicalPoint<Au>) {
+        self.cumulative_parent_origin.set(origin);
     }
 
     pub(crate) fn offset_by_cumulative_content_offset(
@@ -414,7 +413,7 @@ impl BoxFragment {
         cumulative_content_rect_calculation: CumulativeContentRectCalculation<'_>,
     ) -> PhysicalRect<Au> {
         cumulative_content_rect_calculation.ensure();
-        rect.translate(self.cumulative_parent_content_rect.origin().to_vector())
+        rect.translate(self.cumulative_parent_origin.get().to_vector())
     }
 
     pub(crate) fn cumulative_content_box_rect(

@@ -193,24 +193,6 @@ impl Fragment {
         })
     }
 
-    pub(crate) fn set_cumulative_content_rect(&self, content_rect: &PhysicalRect<Au>) {
-        match self {
-            Fragment::LayoutRoot(layout_root_fragment) => layout_root_fragment
-                .inner()
-                .set_cumulative_content_rect(content_rect),
-            Fragment::Box(box_fragment) | Fragment::Float(box_fragment) => {
-                box_fragment.set_cumulative_content_rect(content_rect)
-            },
-            Fragment::Positioning(positioning_fragment) => {
-                positioning_fragment.set_cumulative_content_rect(content_rect)
-            },
-            Fragment::AbsoluteOrFixedPositionedPlaceholder(..) |
-            Fragment::Text(..) |
-            Fragment::Image(..) |
-            Fragment::IFrame(..) => {},
-        }
-    }
-
     pub fn tag(&self) -> Option<Tag> {
         self.base().and_then(|base| base.tag)
     }
@@ -395,40 +377,29 @@ impl Fragment {
         }
     }
 
-    pub(crate) fn find<T>(
-        &self,
-        parent_content_rect: &PhysicalRect<Au>,
-        level: usize,
-        process_func: &mut impl FnMut(&Fragment, usize, &PhysicalRect<Au>) -> Option<T>,
-    ) -> Option<T> {
-        if let Some(result) = process_func(self, level, parent_content_rect) {
-            return Some(result);
-        }
-
-        match self {
-            Fragment::LayoutRoot(layout_root_fragment) => {
-                layout_root_fragment
-                    .inner()
-                    .find(parent_content_rect, level, process_func)
-            },
+    /// Fill the same translations used during stacking context construction.
+    /// A layout root wraps its inner fragment without introducing an offset.
+    pub(crate) fn assign_parent_origins(&self, parent: PhysicalPoint<Au>) {
+        let (base, children) = match self {
+            Fragment::LayoutRoot(root) => return root.inner().assign_parent_origins(parent),
             Fragment::Box(fragment) | Fragment::Float(fragment) => {
-                let content_rect_for_descendants = fragment
-                    .content_rect()
-                    .translate(parent_content_rect.origin.to_vector());
-                fragment.children.iter().find_map(|child| {
-                    child.find(&content_rect_for_descendants, level + 1, process_func)
-                })
+                fragment.set_cumulative_content_origin(parent);
+                (&fragment.base, &fragment.children)
             },
             Fragment::Positioning(fragment) => {
-                let content_rect_for_descendants = fragment
-                    .base
-                    .rect()
-                    .translate(parent_content_rect.origin.to_vector());
-                fragment.children.iter().find_map(|child| {
-                    child.find(&content_rect_for_descendants, level + 1, process_func)
-                })
+                fragment.set_cumulative_content_origin(parent);
+                (&fragment.base, &fragment.children)
             },
-            _ => None,
+            Fragment::AbsoluteOrFixedPositionedPlaceholder(..) |
+            Fragment::Text(..) |
+            Fragment::Image(..) |
+            Fragment::IFrame(..) => return,
+        };
+        if !children.is_empty() {
+            let origin = base.rect_origin() + parent.to_vector();
+            for child in children {
+                child.assign_parent_origins(origin);
+            }
         }
     }
 

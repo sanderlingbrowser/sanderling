@@ -1991,12 +1991,12 @@ impl Executor<'_> {
     /// seen again and again get better one.
     #[cold]
     pub(crate) fn sample(&self, st: &State<'_>) {
-        /// So many frames are looked at: what runs may be merged into what called it.
-        const DEEP: usize = 3;
-        /// A million steps, some milliseconds. With 16 times as many, the most of a game's functions kept their simple code for minutes, and a frame took
-        /// twice as long.
-        const SEEN: u32 = 32;
-        for f in st.frames.iter().rev().take(DEEP) {
+        // The active function earns a full sample. Its callers can benefit
+        // from inlining, but they may spend most of their time in a callee
+        // that cannot be inlined. Count those observations in quarters.
+        const CREDIT: [u32; 3] = [4, 2, 1];
+        const SEEN: u32 = 32 * CREDIT[0];
+        for (f, credit) in st.frames.iter().rev().zip(CREDIT) {
             // SAFETY: a frame's code lives as long as the frame.
             let loaded: &Loaded = unsafe { f.loaded.get() };
             let Some(prepared) = loaded.prepared.get() else { continue };
@@ -2004,13 +2004,17 @@ impl Executor<'_> {
             if heat.is_made() && matches!(*heat.stage.borrow(), Stage::Asked(_)) {
                 self.take_up(loaded, prepared);
             } else if heat.simple.get() && matches!(*heat.stage.borrow(), Stage::Made) {
-                heat.samples.set(heat.samples.get() + 1);
-                if heat.samples.get() < SEEN {
+                heat.samples.set(heat.samples.get() + credit);
+                // A longer body costs more to recompile. Require another
+                // interval for each 128 instructions, capped so a busy
+                // large function still makes progress.
+                let intervals = 1 + (prepared.handlers.len() / 128).min(3) as u32;
+                if heat.samples.get() < SEEN * intervals {
                     continue;
                 }
                 heat.simple.set(false);
                 let mut callees = Vec::new();
-                self.callees(&mut callees, &mut Vec::new(), (None, 0), (&loaded.bytecode().insns, prepared), Some(&mut crate::Relied::default()));
+                self.callees(&mut callees, &mut Vec::new(), (None, 0, None), (&loaded.bytecode().insns, prepared), Some(&mut crate::Relied::default()));
                 // Else there is nothing that the first left out, unless that was for any page.
                 if !callees.is_empty() || self.shelf_of(loaded).is_some() {
                     self.ask(loaded, prepared);
@@ -2061,7 +2065,7 @@ impl Executor<'_> {
 
     /// Adds the small functions that calls of the one with `prepared` went to, which is at `by`, and those that calls of these did if there may be `more`
     /// levels. `kept` is as for [`Source::new`].
-    fn callees<'l>(&'l self, to: &mut Vec<Called>, all: &mut Vec<(&'l Loaded, &'l ExecutionData)>, (by, more): (Option<usize>, usize), (insns, prepared): (&[Insn], &ExecutionData), mut kept: Option<&mut crate::Relied>) {
+    fn callees<'l>(&'l self, to: &mut Vec<Called>, all: &mut Vec<(&'l Loaded, &'l ExecutionData)>, (by, more, budget): (Option<usize>, usize, Option<usize>), (insns, prepared): (&[Insn], &ExecutionData), mut kept: Option<&mut crate::Relied>) {
         /// The most instructions of one, and of one that is called less often than its caller.
         const SMALL: [usize; 2] = [100, 20];
         /// The most functions for one, where those that are hardly longer than a call count for a quarter.
@@ -2077,6 +2081,12 @@ impl Executor<'_> {
         for (pc, func, bound, seldom) in calls.chain(getters.filter_map(|(pc, ic)| Some((pc, ic.called()?, false, false)))) {
             let Some(loaded) = self.live_function(func) else { continue };
             let most = SMALL[usize::from(seldom)];
+            // The whole initial job has one inlining budget, including nested
+            // callees. Later optimized jobs retain their usual weight limit.
+            let most = budget.map_or(most, |n| {
+                let spent = all.iter().map(|(_, data)| data.handlers.len()).sum::<usize>();
+                most.min(32).min(n.saturating_sub(spent))
+            });
             let Some(prepared) = loaded.prepared.get().filter(|p| p.handlers.len() <= most && Self::merges(loaded, p, insns[pc as usize].op() == Some(Op::Construct))) else { continue };
             // One that calls itself would come up again and again.
             let mut above = by;
@@ -2093,9 +2103,48 @@ impl Executor<'_> {
             to.push(Called { pc, by, bound, source: Source::new(self, loaded, prepared, kept.as_deref_mut()) });
             all.push((loaded, prepared));
             if more > 0 {
-                self.callees(to, all, (Some(to.len() - 1), more - 1), (&loaded.bytecode().insns, prepared), kept.as_deref_mut());
+                self.callees(to, all, (Some(to.len() - 1), more - 1, budget), (&loaded.bytecode().insns, prepared), kept.as_deref_mut());
             }
         }
+    }
+
+    /// A compact loop that has already taken many back edges. Look at calls
+    /// only at a tier boundary, never in the interpreter's dispatch path.
+    fn busy_loop(&self, prepared: &ExecutionData) -> bool {
+        self.debug.is_none()
+            && self.machine_threshold.0 >= 100
+            && prepared.handlers.len() <= 48
+            && matches!(&*prepared.loops, [turns] if turns.get() >= self.machine_threshold.0 / 2)
+    }
+
+    /// An unvisited branch does not disqualify a loop. At least one call must
+    /// have kept a single JS target through half the feedback interval.
+    fn steady_calls(&self, prepared: &ExecutionData) -> bool {
+        let Some(calls) = prepared.calls.get() else { return false };
+        calls.iter().all(|(_, site)| matches!(site.seen(), ic::CallSeen::None | ic::CallSeen::Function(_)))
+            && calls.iter().any(|(_, site)| site.count() >= self.last_look() / 2 && matches!(site.seen(), ic::CallSeen::Function(_)))
+    }
+
+    /// A loop can call a wrapper which in turn calls very small functions.
+    /// Give those sites one ordinary observation interval before asking the
+    /// worker. Each helper starts recording just once.
+    fn observe_wrappers(&self, prepared: &ExecutionData) -> bool {
+        let mut started = false;
+        for (_, site) in prepared.calls.get().into_iter().flatten() {
+            let ic::CallSeen::Function(id) = site.seen() else { continue };
+            if site.count() < self.last_look() / 2 {
+                continue;
+            }
+            let Some(wrapper) = self.live_function(id) else { continue };
+            let Some(data) = wrapper.prepared.get() else { continue };
+            if data.handlers.len() <= 32 && data.loops.is_empty() && data.calls.get().is_none()
+                && !data.heat.is_made() && wrapper.bytecode().insns.iter().any(ExecutionData::is_call)
+            {
+                data.record_calls(wrapper.bytecode());
+                started = true;
+            }
+        }
+        started
     }
 
     /// So many times hot, a function is compiled whatever patience there is left for others: one long loop would take all of it, in the interpreter.
@@ -2137,14 +2186,26 @@ impl Executor<'_> {
                 return heat.seen.set(heat.count.get());
             }
         } else if let Some(left) = self.patience.get().checked_sub(1).filter(|_| heat.waits.get() < Self::ENOUGH && !self.lasts(loaded)) {
-            heat.count.set(0);
-            heat.waits.set(heat.waits.get() + 1);
-            return self.patience.set(left);
+            let observe = self.busy_loop(prepared) && self.shelf_of(loaded).is_none();
+            if observe && prepared.calls.get().is_none() && loaded.bytecode().insns.iter().any(ExecutionData::is_call) {
+                // Gather the same feedback as an ordinary first job, while
+                // startup still defers less frequently used functions.
+                prepared.record_calls(loaded.bytecode());
+                return heat.count.set(self.machine_threshold.0 - self.last_look());
+            }
+            if !observe || !self.steady_calls(prepared) {
+                heat.count.set(0);
+                heat.waits.set(heat.waits.get() + 1);
+                return self.patience.set(left);
+            }
         }
         heat.count.set(0);
         if matches!(*heat.stage.borrow(), Stage::Interpreted) {
             if prepared.calls.get().is_none() && self.machine_threshold.0 > 1 {
                 prepared.record_calls(loaded.bytecode());
+                return heat.count.set(self.machine_threshold.0 - self.last_look());
+            }
+            if self.busy_loop(prepared) && self.shelf_of(loaded).is_none() && self.steady_calls(prepared) && self.observe_wrappers(prepared) {
                 return heat.count.set(self.machine_threshold.0 - self.last_look());
             }
             self.ask(loaded, prepared);
@@ -2186,11 +2247,16 @@ impl Executor<'_> {
         // Each level is a frame that may have to be opened.
         let more = if trusts { MachineCtx::SPARE - 2 } else { 0 };
         let first = heat.all.borrow().is_empty();
-        let alone = first && self.begins_simple(loaded);
-        heat.simple.set(alone || first && shelf.is_some_and(|shelf| !shelf.lasts()));
+        let simple = first && self.begins_simple(loaded);
+        // Only page-local jobs can rely on the observed callees. Retain the
+        // normal promotion path if the loop outlives this small first job.
+        let early = simple && trusts && self.busy_loop(prepared) && self.steady_calls(prepared);
+        let alone = simple && !early;
+        heat.simple.set(simple || first && shelf.is_some_and(|shelf| !shelf.lasts()));
         heat.samples.set(0);
         if !alone {
-            self.callees(&mut callees, &mut all, (None, more), (&loaded.bytecode().insns, prepared), kept.as_mut());
+            let limits = if early { (None, more.min(1), Some(64)) } else { (None, more, None) };
+            self.callees(&mut callees, &mut all, limits, (&loaded.bytecode().insns, prepared), kept.as_mut());
         }
         let mut reaches = 0;
         let mut calls = (0, Vec::new());

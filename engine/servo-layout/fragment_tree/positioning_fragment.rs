@@ -17,7 +17,7 @@ use super::{BaseFragment, BaseFragmentInfo, Fragment};
 use crate::SharedStyle;
 use crate::fragment_tree::debug::PrintableRect;
 use crate::fragment_tree::{CumulativeContentRectCalculation, FragmentChildren};
-use crate::geom::{LogicalVec2, PhysicalRect, SyncPhysicalRectAu};
+use crate::geom::{LogicalVec2, PhysicalPoint, PhysicalRect, SyncPhysicalPointAu, SyncPhysicalRectAu};
 
 /// Can contain child fragments with relative coordinates, but does not contribute to painting
 /// itself. [`PositioningFragment`]s may be completely anonymous, or just non-painting Fragments
@@ -35,10 +35,9 @@ pub(crate) struct PositioningFragment {
     scrollable_overflow: SyncPhysicalRectAu,
     scrollable_overflow_is_up_to_date: AtomicBool,
 
-    /// The cumulative content rect of this [`PositioningFragment`]'s parent in
-    /// coordinates relative to the initial containing block, but not taking into account
-    /// any transforms.
-    pub cumulative_parent_content_rect: SyncPhysicalRectAu,
+    /// Origin of the parent's content box relative to the initial containing
+    /// block, before transforms. Queries only need this translation.
+    cumulative_parent_origin: SyncPhysicalPointAu,
 
     /// Whether or not this [`PositioningFragment`] is a line box.
     is_line_box: bool,
@@ -108,15 +107,15 @@ impl PositioningFragment {
             children,
             scrollable_overflow: Default::default(),
             scrollable_overflow_is_up_to_date: AtomicBool::new(false),
-            cumulative_parent_content_rect: Default::default(),
+            cumulative_parent_origin: Default::default(),
             is_line_box,
             spatial_tree_node: Default::default(),
         })
     }
 
     #[inline]
-    pub(crate) fn set_cumulative_content_rect(&self, content_rect: &PhysicalRect<Au>) {
-        self.cumulative_parent_content_rect.set(*content_rect);
+    pub(crate) fn set_cumulative_content_origin(&self, origin: PhysicalPoint<Au>) {
+        self.cumulative_parent_origin.set(origin);
     }
 
     pub fn offset_by_containing_block(
@@ -125,7 +124,7 @@ impl PositioningFragment {
         cumulative_content_rect_calculation: CumulativeContentRectCalculation<'_>,
     ) -> PhysicalRect<Au> {
         cumulative_content_rect_calculation.ensure();
-        rect.translate(self.cumulative_parent_content_rect.origin().to_vector())
+        rect.translate(self.cumulative_parent_origin.get().to_vector())
     }
 
     /// Get the scrollable overflow for this [`PositioningFragment`] relative to its

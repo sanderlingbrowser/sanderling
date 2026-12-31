@@ -555,7 +555,10 @@ impl<'scope> Scope<'scope, '_> {
         let mut names = Vec::with_capacity(props.len());
         let mut plain = true;
         props.each_key(|k, attrs| {
-            plain &= !k.as_bytes().first().is_some_and(u8::is_ascii_digit);
+            // Only array indices precede the other names in own_property_keys.
+            if plain && k.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                plain = index_of_str(k).is_none();
+            }
             if plain && attrs.enumerable() {
                 names.push(self.name_text(k));
             }

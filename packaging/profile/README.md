@@ -5,8 +5,9 @@ says so: it was recorded while the browser opened pages (profile-guided optimiza
 only counters of our own code, nothing of the pages.
 
 The x64 MSVC build on Windows uses `windows.profdata.xz`, which combines the shared record with one from Windows.
-Other builds use the shared record. `wrapper.rs` gives each crate the same names
-everywhere. What is only on one system, or has changed since the record was made, is built as without a record. So it
+Native x64 GNU/Linux builds use `linux.profdata.xz`. Other builds use the shared record.
+`wrapper.rs` gives each crate the same names everywhere. What is only on one system, or has changed since
+the record was made, is built as without a record. So it
 need not be made anew for each version, but now and then.
 
 The browser builds without all this too, with plain `cargo build --profile preview --bin sanderling`. It does the same
@@ -56,4 +57,18 @@ With `llvm-profdata` on the path, run these commands from `packaging/profile` in
 
 Each input receives weight one. Refresh the Windows archive when the shared one changes.
 Build as usual and look for `Using windows.profdata.xz`. The compressed record is a build input.
-The browser does not need either archive at runtime.
+The browser does not need these archives at runtime.
+
+## Refreshing the Linux record
+
+The [recording job](https://github.com/sanderlingbrowser/sanderling/actions/runs/52969167892) used
+`x86_64-unknown-linux-gnu` on [45c4b10](https://github.com/sanderlingbrowser/sanderling/tree/45c4b10be6f8ce4ddcad5684e91c78c9f7a8ad81).
+The [driver](https://github.com/sanderlingbrowser/sanderling/blob/ea1d4bd45d43ca9ca4e999a83fff40384b1c48fe/tools/record_profile.py)
+opened a local article, mailbox and grid, then checked rail connections and journal searches in a separate run.
+Training excluded Speedometer, pricing and report aggregation.
+
+The [merge step](https://github.com/sanderlingbrowser/sanderling/blob/ea1d4bd45d43ca9ca4e999a83fff40384b1c48fe/.github/workflows/linux-native-training.yml#L74-L88)
+combines the shared record and both runs with weight one each. Copy `evidence/blended.profdata.xz` from the
+`linux-native-training` artifact to `packaging/profile/linux.profdata.xz`. Build as usual and look for
+`Using linux.profdata.xz`. Without an explicit `--target`, the selector asks the pinned nightly Cargo
+for its configured target. Cross builds, multiple targets and failed lookups use the shared record.

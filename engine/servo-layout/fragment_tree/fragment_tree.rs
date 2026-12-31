@@ -125,13 +125,10 @@ impl FragmentTree {
             )
     }
 
-    pub(crate) fn find<T>(
-        &self,
-        mut process_func: impl FnMut(&Fragment, usize, &PhysicalRect<Au>) -> Option<T>,
-    ) -> Option<T> {
-        self.root_fragments
-            .iter()
-            .find_map(|child| child.find(&self.initial_containing_block, 0, &mut process_func))
+    pub(crate) fn assign_parent_origins(&self) {
+        for fragment in &self.root_fragments {
+            fragment.assign_parent_origins(self.initial_containing_block.origin);
+        }
     }
 
     /// Find the `<body>` element's [`Fragment`], if it exists in this [`FragmentTree`].

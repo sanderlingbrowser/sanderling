@@ -745,7 +745,7 @@ impl BoxFragment {
         let cumulative_containing_block = containing_block
             .rect
             .translate(containing_block.accumulated_reference_frame_offset);
-        self.set_cumulative_content_rect(&cumulative_containing_block);
+        self.set_cumulative_content_origin(cumulative_containing_block.origin);
 
         if self.base.flags.contains(FragmentFlags::IS_COLLAPSED) {
             return;
@@ -1589,7 +1589,7 @@ impl PositioningFragment {
         let cumulative_containing_block = containing_block
             .rect
             .translate(containing_block.accumulated_reference_frame_offset);
-        self.set_cumulative_content_rect(&cumulative_containing_block);
+        self.set_cumulative_content_origin(cumulative_containing_block.origin);
         self.spatial_tree_node
             .set(Some(containing_block.scroll_node_id));
 

@@ -724,6 +724,27 @@ impl From<LogicalRect<CSSPixelLength>> for LogicalRect<Au> {
     }
 }
 
+/// A shared translation. As with SyncPhysicalRectAu, layout finishes writing
+/// the coordinates before any query reads them.
+#[derive(MallocSizeOf, Default)]
+pub(crate) struct SyncPhysicalPointAu(PhysicalPoint<AtomicI32>);
+
+impl SyncPhysicalPointAu {
+    #[inline]
+    pub(crate) fn get(&self) -> PhysicalPoint<Au> {
+        PhysicalPoint::new(
+            Au(self.0.x.load(Ordering::Relaxed)),
+            Au(self.0.y.load(Ordering::Relaxed)),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn set(&self, point: PhysicalPoint<Au>) {
+        self.0.x.store(point.x.0, Ordering::Relaxed);
+        self.0.y.store(point.y.0, Ordering::Relaxed);
+    }
+}
+
 /// A `PhysicalRect<Au>` with shared mutablitiy
 ///
 /// It is based on `AtomicI32` but is not atomic itself: there is no protection against tearing:
