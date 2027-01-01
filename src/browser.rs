@@ -35,7 +35,7 @@ mod suggesting;
 mod tab_menu;
 mod updating;
 mod window_frame;
-mod windows;
+pub(crate) mod windows;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -285,6 +285,8 @@ pub fn run(options: Options) -> Result<(), Box<dyn Error>> {
         waker,
         requests,
         private_windows,
+        #[cfg(target_os = "macos")]
+        private_front_number: None,
         last_turn: Instant::now(),
         is_awake: false,
         options,
@@ -297,6 +299,8 @@ pub fn run(options: Options) -> Result<(), Box<dyn Error>> {
     };
     #[cfg(target_os = "macos")]
     mac::watch_links(app.waker.clone_box());
+    #[cfg(target_os = "macos")]
+    mac::watch_scripting();
     event_loop.run_app(&mut app)?;
     app.finish()?;
     match app.failure.take() {
@@ -2960,6 +2964,10 @@ pub enum Request {
     },
     /// From the process with the private windows, by its number.
     PrivateOpened(u64),
+    #[cfg(target_os = "macos")]
+    PrivateFront(u64),
+    #[cfg(target_os = "macos")]
+    PrivateScript(u64),
     PrivateEnded(u64),
     Quit,
 }
@@ -2972,6 +2980,8 @@ struct App {
     is_awake: bool,
     options: Options,
     private_windows: PrivateWindows,
+    #[cfg(target_os = "macos")]
+    private_front_number: Option<u64>,
     /// None before the first window.
     shared: Option<Rc<Shared>>,
     windows: Vec<Browser>,
@@ -3149,7 +3159,33 @@ impl App {
                     }
                 }
                 Request::PrivateOpened(number) => self.private_windows.opened(number),
-                Request::PrivateEnded(number) => self.private_windows.ended(number),
+                #[cfg(target_os = "macos")]
+                Request::PrivateFront(number) => {
+                    if self.private_windows.is_current(number) && !mac::app_is_active() {
+                        self.private_front_number = Some(number);
+                        mac::set_private_window_in_front();
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                Request::PrivateScript(number) => {
+                    if self.private_windows.is_current(number) {
+                        let snapshot = (!mac::scripting_blocked()).then(mac::script_snapshot);
+                        self.private_windows
+                            .answer_script(number, snapshot.as_deref());
+                    }
+                }
+                Request::PrivateEnded(number) => {
+                    let ended_current = self.private_windows.ended(number);
+                    #[cfg(target_os = "macos")]
+                    {
+                        if ended_current || self.private_front_number == Some(number) {
+                            self.private_front_number = None;
+                            mac::clear_private_window_in_front();
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = ended_current;
+                }
                 Request::Quit => {
                     event_loop.exit();
                     return false;
@@ -3315,11 +3351,14 @@ impl ApplicationHandler<Wake> for App {
         };
         match Browser::open(event_loop, &self.waker, &self.options, None, start) {
             Ok(window) => {
-                self.shared = Some(window.shared.clone());
+                let shared = window.shared.clone();
+                self.shared = Some(shared.clone());
                 self.windows.push(window);
                 if private::is_private() {
                     private::answer();
                 }
+                #[cfg(target_os = "macos")]
+                mac::set_script_source(Rc::downgrade(&shared.windows));
             }
             Err(error) => {
                 self.failure = Some(error);
@@ -3418,6 +3457,12 @@ impl ApplicationHandler<Wake> for App {
                 browser.apply_appearance();
                 if let Some(history) = &browser.history {
                     history.borrow_mut().refresh();
+                }
+                #[cfg(target_os = "macos")]
+                if private::is_private() {
+                    private::tell_front();
+                } else {
+                    mac::clear_private_window_in_front();
                 }
             }
             WindowEvent::Focused(false) => {

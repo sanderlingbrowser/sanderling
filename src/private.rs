@@ -14,7 +14,11 @@ use std::io::{BufRead, BufReader, Write, stdin, stdout};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+#[cfg(target_os = "macos")]
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread;
+#[cfg(target_os = "macos")]
+use std::time::Duration;
 
 pub use sanderling::is_private;
 use url::Url;
@@ -29,8 +33,16 @@ pub const TALK_OPTION: &str = "--from-browser";
 
 const OPENED: &str = "opened";
 const WINDOW: &str = "window ";
+const FRONT: &str = "front";
+const SCRIPT_REQUEST: &str = "script-request";
+#[cfg(target_os = "macos")]
+const SCRIPT_STATE: &str = "script-state";
+#[cfg(target_os = "macos")]
+const SCRIPT_STATE_PREFIX: &str = "script-state ";
 
 static IS_TALKING: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "macos")]
+static SCRIPT_REPLY: OnceLock<(Mutex<Option<String>>, Condvar)> = OnceLock::new();
 
 /// Makes this process a private one. Call this before anything else has started. Returns what the
 /// first window is to open, if a browser says so.
@@ -47,7 +59,7 @@ pub fn begin(is_from_browser: bool) -> Option<Url> {
 }
 
 /// Whether another browser has started this private one, and says what it is to open.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn is_from_browser() -> bool {
     IS_TALKING.load(Ordering::Relaxed)
 }
@@ -62,6 +74,10 @@ pub fn listen(requests: Sender<Request>, wake: impl Fn() + Send + 'static) {
         .spawn(move || {
             // Ends when the browser does. The private windows stay.
             for line in stdin().lock().lines().map_while(Result::ok) {
+                #[cfg(target_os = "macos")]
+                if receive_script_state(&line) {
+                    continue;
+                }
                 let request = Request::Window {
                     url: Url::parse(&line).ok(),
                     is_asked: true,
@@ -80,6 +96,53 @@ pub fn listen(requests: Sender<Request>, wake: impl Fn() + Send + 'static) {
 /// In the private process: tells the browser that a window is open.
 pub fn answer() {
     say(OPENED);
+}
+
+/// In the private process: tells the browser that a private window came to the front.
+#[cfg(target_os = "macos")]
+pub fn tell_front() {
+    say(FRONT);
+}
+
+#[cfg(target_os = "macos")]
+fn script_reply() -> &'static (Mutex<Option<String>>, Condvar) {
+    SCRIPT_REPLY.get_or_init(|| (Mutex::new(None), Condvar::new()))
+}
+
+/// In the private process: takes what the browser sent for a scripting request.
+#[cfg(target_os = "macos")]
+fn receive_script_state(line: &str) -> bool {
+    let state = if line == SCRIPT_STATE {
+        Some(String::new())
+    } else {
+        line.strip_prefix(SCRIPT_STATE_PREFIX).map(str::to_owned)
+    };
+    let Some(state) = state else {
+        return false;
+    };
+    let (lock, wake) = script_reply();
+    *lock.lock().unwrap_or_else(|error| error.into_inner()) = Some(state);
+    wake.notify_all();
+    true
+}
+
+/// In the private process: asks the browser for the windows that AppleScript may see.
+/// None if no answer comes, and an empty string if it may see none.
+#[cfg(target_os = "macos")]
+pub fn ask_script() -> Option<String> {
+    let (lock, wake) = script_reply();
+    let mut slot = lock.lock().unwrap_or_else(|error| error.into_inner());
+    *slot = None;
+    if !say(SCRIPT_REQUEST) {
+        return None;
+    }
+    let (mut slot, timeout) = wake
+        .wait_timeout_while(slot, Duration::from_secs(5), |slot| slot.is_none())
+        .unwrap_or_else(|error| error.into_inner());
+    if timeout.timed_out() {
+        return None;
+    }
+    slot.take()
 }
 
 /// In the private process: opens a normal window, in the browser that runs already if there is one.
@@ -145,6 +208,11 @@ impl PrivateWindows {
         }
     }
 
+    /// Whether this is the process that is running.
+    pub fn is_current(&self, number: u64) -> bool {
+        self.number == number
+    }
+
     /// Opens a private window. None is an empty tab.
     pub fn open(&mut self, url: Option<Url>) {
         if let Some(running) = &mut self.running
@@ -185,6 +253,21 @@ impl PrivateWindows {
         Ok(())
     }
 
+    /// Sends the windows that AppleScript may see to the private process.
+    #[cfg(target_os = "macos")]
+    pub fn answer_script(&mut self, number: u64, snapshot: Option<&str>) {
+        let Some(running) = self.running.as_mut().filter(|_| number == self.number) else {
+            return;
+        };
+        let result = match snapshot {
+            Some(snapshot) => writeln!(running.input, "{SCRIPT_STATE_PREFIX}{snapshot}"),
+            None => writeln!(running.input, "{SCRIPT_STATE}"),
+        };
+        if result.is_ok() {
+            let _ = running.input.flush();
+        }
+    }
+
     /// The private process has opened what it was asked for first.
     pub fn opened(&mut self, number: u64) {
         if let Some(running) = self.running.as_mut().filter(|_| number == self.number) {
@@ -194,18 +277,20 @@ impl PrivateWindows {
     }
 
     /// The private process has ended. What came too late for it opens in a new one.
-    pub fn ended(&mut self, number: u64) {
+    /// Returns whether this was the running process.
+    pub fn ended(&mut self, number: u64) -> bool {
         let Some(ended) = self.running.take_if(|_| number == self.number) else {
-            return;
+            return false;
         };
         if !ended.has_answered {
             // Another one would fail too.
             eprintln!("sanderling: could not open a private window");
-            return;
+            return true;
         }
         for url in ended.waiting {
             self.open(url);
         }
+        true
     }
 }
 
@@ -221,19 +306,60 @@ impl Running {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum Line {
+    Opened,
+    Window(Option<Url>),
+    Front,
+    ScriptRequest,
+    Ignore,
+}
+
+fn parse_line(line: &str) -> Line {
+    if line == OPENED {
+        Line::Opened
+    } else if let Some(address) = line.strip_prefix(WINDOW) {
+        Line::Window(Url::parse(address).ok())
+    } else if line == FRONT {
+        Line::Front
+    } else if line == SCRIPT_REQUEST {
+        Line::ScriptRequest
+    } else {
+        Line::Ignore
+    }
+}
+
 /// Passes on what a private process says, until it ends.
 fn follow(mut process: Child, number: u64, requests: &Sender<Request>, wake: &dyn Fn()) {
     let output = process.stdout.take().into_iter();
     for line in output.flat_map(|output| BufReader::new(output).lines().map_while(Result::ok)) {
-        let request = if line == OPENED {
-            Request::PrivateOpened(number)
-        } else if let Some(address) = line.strip_prefix(WINDOW) {
-            Request::Window {
-                url: Url::parse(address).ok(),
+        let request = match parse_line(&line) {
+            Line::Opened => Request::PrivateOpened(number),
+            Line::Window(url) => Request::Window {
+                url,
                 is_asked: false,
+            },
+            Line::Front => {
+                #[cfg(target_os = "macos")]
+                {
+                    if requests.send(Request::PrivateFront(number)).is_err() {
+                        return;
+                    }
+                    wake();
+                }
+                continue;
             }
-        } else {
-            continue;
+            Line::ScriptRequest => {
+                #[cfg(target_os = "macos")]
+                {
+                    if requests.send(Request::PrivateScript(number)).is_err() {
+                        return;
+                    }
+                    wake();
+                }
+                continue;
+            }
+            Line::Ignore => continue,
         };
         if requests.send(request).is_err() {
             return;
@@ -250,4 +376,31 @@ fn follow(mut process: Child, number: u64, requests: &Sender<Request>, wake: &dy
 fn let_come_to_front(process: u32) {
     // SAFETY: this takes no pointers. If it fails, the window opens behind this one.
     unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(process) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_parse_into_what_the_private_process_says() {
+        assert_eq!(parse_line("opened"), Line::Opened);
+        assert_eq!(
+            parse_line("window https://example.com/"),
+            Line::Window(Some(Url::parse("https://example.com/").unwrap()))
+        );
+        assert_eq!(parse_line("window "), Line::Window(None));
+        assert_eq!(parse_line("front"), Line::Front);
+        assert_eq!(parse_line("script-request"), Line::ScriptRequest);
+        assert_eq!(parse_line("other"), Line::Ignore);
+    }
+
+    #[test]
+    fn private_windows_know_the_current_process() {
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        let mut windows = PrivateWindows::new(Vec::new(), sender, || Box::new(|| {}));
+        windows.number = 3;
+        assert!(windows.is_current(3));
+        assert!(!windows.is_current(2));
+    }
 }

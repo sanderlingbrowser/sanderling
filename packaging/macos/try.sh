@@ -12,6 +12,7 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 app=${CARGO_TARGET_DIR:-$root/target}/package/macos/Sanderling.app
 mkdir -p "$1"
 out=$(cd "$1" && pwd)
+sdef "$app" > "$out/sdef.xml" || { echo "the app has no AppleScript dictionary"; exit 1; }
 failed=0
 
 cat > "$out/video.html" <<END

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE dictionary SYSTEM "file://localhost/System/Library/DTDs/sdef.dtd">
+<dictionary title="Sanderling Dictionary">
+  <suite name="Standard Suite" code="core" description="Common classes for all applications.">
+    <class name="application" code="capp" description="The application's top-level scripting object.">
+      <cocoa class="NSApplication"/>
+      <element description="The windows contained within this application, ordered front to back." type="window" access="r">
+        <cocoa key="windows"/>
+      </element>
+    </class>
+    <class name="window" code="cwin" description="A browser window.">
+      <cocoa class="NSWindow"/>
+      <element description="The tabs contained within the window." type="tab" access="r">
+        <cocoa key="tabs"/>
+      </element>
+      <property name="active tab" code="acTa" description="The active tab." type="tab" access="r"/>
+    </class>
+    <class name="tab" code="CrTb" description="A tab.">
+      <cocoa class="NSObject"/>
+      <property name="title" code="pnam" description="The title of the tab." type="text" access="r"/>
+      <property name="URL" code="URL " description="The URL visible to the user." type="text" access="r"/>
+    </class>
+  </suite>
+</dictionary>

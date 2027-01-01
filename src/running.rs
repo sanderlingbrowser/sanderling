@@ -92,18 +92,17 @@ fn ask(mut stream: impl Read + Write, address: &str) -> io::Result<()> {
 }
 
 /// Passes on what another one asks for. Returns false once the browser is closing.
-fn answer<T>(stream: &T, requests: &Sender<Request>, wake: impl Fn()) -> bool
+fn answer<T>(mut stream: T, requests: &Sender<Request>, wake: impl Fn()) -> bool
 where
-    for<'a> &'a T: Read + Write,
+    T: Read + Write,
 {
-    let Some(request) = receive(stream) else {
+    let Some(request) = receive(&mut stream) else {
         return true;
     };
     if requests.send(request).is_err() {
         return false;
     }
-    let mut answer = stream;
-    let _ = answer.write_all(b"\n");
+    let _ = stream.write_all(b"\n");
     wake();
     true
 }
