@@ -1,0 +1,20 @@
+# Speedometer 3.1 on Preview 28
+
+Whole-program linking was the fastest build in the independent same-worker comparison. Changing `[profile.preview]` from `lto = "thin"` to `lto = "fat"` raised the score **1.92%** relative to the same J8 source (95% interval **+0.47% to +3.39%**). The resulting binary scored **3.67% above the published Linux Preview 28** and **14.48% above PR #9**. Those last two comparisons also include engine differences. The linker change adds zero dependencies. [Source and one-line diff](https://github.com/sanderlingbrowser/sanderling/commit/a99f88e5d572e19d675f0825755299c294b4f5fb) · [Independent comparison](https://github.com/sanderlingbrowser/sanderling/actions/runs/53091411225)
+
+| Whole-program linked J8 | vs published 28 | vs same J8 with ThinLTO | vs PR #9 |
+| --- | ---: | ---: | ---: |
+| Speedometer score, higher is better | +3.67% [+2.01, +5.35] | +1.92% [+0.47, +3.39] | +14.48% [+12.50, +16.48] |
+| Pricing page load time | +3.50% | −0.57% | +14.72% |
+| First pricing call time | −1.62% | −2.65% | +13.16% |
+| Warmed pricing call time | −24.97% | −1.25% | +7.31% |
+| Reports page load time | −6.26% | −1.38% | +12.59% |
+| Report aggregation time | −17.91% | −0.53% | +16.46% |
+
+The combined DOM-storage and linking candidate was the primary hypothesis declared before confirmation. Its score changed **−0.73% [−1.89, +0.44]** against linking alone and **+1.17% [−0.57, +2.93]** against the J8 parent. The unpaired session medians were 8.203 for the combination, 8.174 for linking alone, 8.060 for the J8 parent, 7.841 for published 28 and 7.139 for the PR. Each worker's two paired ratios carry equal weight in the reported effects. Host assignment affects the pooled median. [Selection protocol](confirmation28.md) · [Run summary and original receipt hashes](https://github.com/sanderlingbrowser/sanderling/actions/runs/53091411225/artifacts/18388860515)
+
+Twelve GitHub-hosted Linux VMs each ran six binaries twice in counterbalanced order. The official Speedometer 3.1 workload ran 20 suites for ten iterations per session, totaling 144 sessions and 83,520 timed actions at 1280 × 900. Six additional workers measured pricing and six measured reports, across 3,600 fresh page navigations. Replay checked the timing order, actions, page answers and binary digests. Each of the three candidate builds matched 22 JS, DOM, geometry and rendered-frame outputs from its corresponding release. The ordinary build and repository tests passed. The linked executable's SHA-256 was `6db3973f972ee6e16614a1eb6ec32fcfe0df3dfc5708d8537973f31a1cb9df9e`. [Build and tests](https://github.com/sanderlingbrowser/sanderling/actions/runs/53083125319) · [Official workload](https://github.com/WebKit/Speedometer/tree/1386415be8fef2f6b6bbdbe1828872471c5d802a)
+
+The PR stays at `5ad30645`. The candidate took 14.72% longer than the PR to load the pricing page. Warmed calls and report aggregation also took longer in the candidate. The measured linker build is checked in on `bench/whole-link-final28`. The isolated DOM-storage run lost one score worker. Its full six-worker estimate is unavailable. The bounded compiler-queue candidate made warmed calls 32.75% slower than its direct parent, with a 95% interval of +10.23% to +59.88%. [PR #9](https://github.com/sanderlingbrowser/sanderling/pull/9) · [DOM storage run](https://github.com/sanderlingbrowser/sanderling/actions/runs/53088383321) · [Compiler queue run](https://github.com/sanderlingbrowser/sanderling/actions/runs/53090626792)
+
+The four-hour window ended at 06:57 UTC on January 1, 2027. All 24 confirmation measurement workers finished by 06:02 UTC. GitHub posted the final integration and review result at 07:23 UTC. Preview 28 was the current release during the experiment. Preview 29 and Preview 30 shipped afterward. Performance on those releases requires a separate measurement. [Preview 28](https://github.com/sanderlingbrowser/sanderling/releases/tag/v0.1.0-preview.28) · [Preview 30](https://github.com/sanderlingbrowser/sanderling/releases/tag/v0.1.0-preview.30)
