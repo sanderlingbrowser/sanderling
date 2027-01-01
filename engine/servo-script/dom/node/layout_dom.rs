@@ -7,7 +7,7 @@
 use atomic_refcell::AtomicRef;
 use layout_api::{
     GenericLayoutData, HTMLCanvasData, HTMLMediaData, LayoutElementType, LayoutNodeType,
-    SVGElementData,
+    SVGElementData, TransitionPicture,
 };
 use net_traits::image_cache::Image;
 use pixels::ImageMetadata;
@@ -382,6 +382,18 @@ impl<'dom> LayoutDom<'dom, Node> {
         }
     }
 
+    /// Sanderling: for view transitions.
+    #[expect(unsafe_code)]
+    pub(crate) fn transition_picture(&self) -> Option<TransitionPicture> {
+        unsafe {
+            self.unsafe_get()
+                .get_rare_data()
+                .borrow_for_layout()
+                .as_ref()
+                .and_then(|rare_data| rare_data.transition_picture)
+        }
+    }
+
     pub(crate) fn is_in_ua_widget(&self) -> bool {
         self.unsafe_get().is_in_ua_widget()
     }
@@ -390,7 +402,9 @@ impl<'dom> LayoutDom<'dom, Node> {
         self.downcast::<Element>().is_some_and(|element| {
             element
                 .get_shadow_root_for_layout()
-                .is_some_and(|shadow_root| shadow_root.is_user_agent_widget())
+                .is_some_and(|shadow_root| {
+                    shadow_root.is_user_agent_widget() && !shadow_root.is_beside_children()
+                })
         })
     }
 

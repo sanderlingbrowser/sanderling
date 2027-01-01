@@ -39,7 +39,7 @@ use net::image_cache::ImageCacheFactoryImpl;
 use net::protocols::ProtocolRegistry;
 use net::resource_thread::new_resource_threads;
 #[cfg(feature = "multiprocess")]
-use net_traits::FetchThread;
+use net_traits::{FetchThread, page_policies};
 use net_traits::ResourceThreads;
 use paint::{InitialPaintState, Paint};
 pub use paint_api::rendering_context::RenderingContext;
@@ -1480,6 +1480,15 @@ impl Servo {
         let mut preferences = prefs::get().clone();
         preferences.set_value(name, value);
         prefs::set(preferences);
+    }
+
+    /// Sanderling: chooses whether sites are told with Global Privacy Control that the user's data must
+    /// be neither sold nor shared. Pages that are open stay as they are until they are loaded again.
+    pub fn turn_privacy_control(&self, is_on: bool) {
+        page_policies::turn_privacy_control(is_on);
+        self.0
+            .constellation_proxy
+            .send(EmbedderToConstellationMessage::PrivacyControlTurned);
     }
 
     /// Sanderling: whether pages of this origin in this tab, or in a frame of it, use a camera or a

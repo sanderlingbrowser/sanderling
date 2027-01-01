@@ -2,8 +2,10 @@
 
 use std::ops::Range;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex, MutexGuard, Once};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -50,25 +52,47 @@ fn alone() -> MutexGuard<'static, ()> {
     RUNNING.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-/// The virtual Macs of GitHub wake programs late, whatever they ask for: 10 ms take about 30.
-/// Pictures cannot be in time there. Everywhere else they have to be.
-fn waits_end_late() -> bool {
-    if !cfg!(target_os = "macos") {
-        return false;
+/// The virtual Macs of GitHub wake programs late, whatever they ask for: 10 ms take about 30, and
+/// 40 ms up to 200. Pictures cannot be in time there. Everywhere else they have to be.
+///
+/// That comes and goes from one second to the next, so this looks while a film plays.
+struct Waits(Arc<AtomicBool>, Option<JoinHandle<Vec<Duration>>>);
+
+impl Waits {
+    fn watch() -> Self {
+        let ended = Arc::new(AtomicBool::new(false));
+        let watcher = cfg!(target_os = "macos").then(|| {
+            let ended = ended.clone();
+            std::thread::spawn(move || {
+                let mut times = Vec::new();
+                while !ended.load(Ordering::Relaxed) {
+                    let start = Instant::now();
+                    std::thread::sleep(Duration::from_millis(10));
+                    times.push(start.elapsed());
+                }
+                times
+            })
+        });
+        Self(ended, watcher)
     }
-    let mut times: Vec<_> = (0..15)
-        .map(|_| {
-            let start = Instant::now();
-            std::thread::sleep(Duration::from_millis(10));
-            start.elapsed()
-        })
-        .collect();
-    times.sort();
-    let late = times[7] > Duration::from_millis(20);
-    if late {
-        println!("This Mac waits {:?} instead of 10 ms: no limits on lateness", times[7]);
+
+    /// Whether more than one wait in ten took twice as long as it should.
+    fn end_late(self) -> bool {
+        self.0.store(true, Ordering::Relaxed);
+        let times = self.1.map_or(Vec::new(), |watcher| watcher.join().unwrap());
+        let late = times
+            .iter()
+            .filter(|time| **time > Duration::from_millis(20))
+            .count();
+        if late * 10 <= times.len() {
+            return false;
+        }
+        println!(
+            "{late} of {} waits ended late: no limits on lateness",
+            times.len()
+        );
+        true
     }
-    late
 }
 
 fn read(name: &str) -> Vec<u8> {
@@ -241,7 +265,6 @@ impl Element {
 #[test]
 fn files() {
     let _alone = alone();
-    let waits_late = waits_end_late();
     for (name, ranges) in [("index-first.mp4", true), ("index-last.mp4", false), ("absolute.mp4", true)] {
         let mut element = Element::new(None, read(name), ranges);
         element.until("being ready", |element| element.ready);
@@ -251,10 +274,12 @@ fn files() {
         assert!(name == "absolute.mp4" || (element.duration() - 6.0).abs() < 0.1);
         assert_eq!(element.frames(), 1, "the first picture shows before playing");
 
+        let waits = Waits::watch();
         let start = Instant::now();
         element.player.play().unwrap();
         element.until("a second", |element| element.position >= 1.0);
         let time = start.elapsed().as_secs_f64();
+        let waits_late = waits.end_late();
         let longest = if waits_late { 3.0 } else { 1.6 };
         assert!((0.8..longest).contains(&time), "a second took {time}");
         let (frames, late) = element.player.frame_counts();
@@ -330,12 +355,13 @@ fn after_waiting() {
     wait(&mut element, 1300);
     assert_eq!(element.frames(), 1);
     element.player.set_playback_rate(3.0).unwrap();
+    let waits = Waits::watch();
     element.player.play().unwrap();
     element.until("the end", |element| element.ended);
     element.until("the last picture", |element| element.player.frame_counts().0 >= 148);
     let (frames, late) = element.player.frame_counts();
     assert!((148..=150).contains(&frames), "{frames} pictures, {late} late");
-    assert!(late < 40 || waits_end_late(), "{late} late");
+    assert!(late < 40 || waits.end_late(), "{late} late");
 
     wait(&mut element, 2300);
     element.seek(5.9);

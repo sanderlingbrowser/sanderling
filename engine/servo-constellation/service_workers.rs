@@ -26,6 +26,7 @@ use http::HeaderMap;
 use log::warn;
 use net_traits::ReferrerPolicy;
 use net_traits::cookie_context::FramePlace;
+use net_traits::page_policies;
 use net_traits::policy_container::{EmbedderPolicy, PolicyContainer};
 use hyper_serde::Serde;
 use net_traits::service_workers::{
@@ -692,6 +693,7 @@ impl ServiceWorkers {
             registration: self.info(registration.id)?,
             origin: origin.clone(),
             frame_place: registration.place.clone(),
+            privacy_control: page_policies::settle_privacy_control(pipeline, None),
             policy_container: policy_container(&worker.script_url, &worker.policies),
             is_online: world.is_online(),
             receiver,
@@ -712,6 +714,7 @@ impl ServiceWorkers {
             warn!("Could not start a service worker: {error}");
             event_loop.remove_worker(pipeline);
             tables::forget(pipeline);
+            page_policies::forget(pipeline);
             return None;
         }
         let run = Run {
@@ -787,6 +790,7 @@ impl ServiceWorkers {
             worker.scripts.lock().unload();
         }
         tables::forget(id);
+        page_policies::forget(id);
         tables::let_go_all_of(id);
         run.event_loop.remove_worker(id);
         world.worker_has_ended(id);
@@ -807,6 +811,19 @@ impl ServiceWorkers {
     fn end_worker(&mut self, world: &mut impl World, worker: ServiceWorkerId) {
         let runs: Vec<_> = (self.runs.iter())
             .filter(|(_, run)| run.worker == worker)
+            .map(|(id, _)| *id)
+            .collect();
+        for run in runs {
+            self.end(world, run);
+        }
+    }
+
+    /// Ends the workers that have nothing to do, so that they start anew with what the user has
+    /// chosen about Global Privacy Control. The others stay with what they began with until they are
+    /// done, as pages do.
+    pub(crate) fn end_idle(&mut self, world: &mut impl World) {
+        let runs: Vec<_> = (self.runs.iter())
+            .filter(|(_, run)| run.has_started && run.events.is_empty())
             .map(|(id, _)| *id)
             .collect();
         for run in runs {

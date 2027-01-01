@@ -644,6 +644,15 @@ impl<E: TElement> StyleSharingCache<E> {
             return;
         }
 
+        // Sanderling: two parts of a view transition look alike here, but have different names.
+        #[cfg(feature = "servo")]
+        if element
+            .implemented_pseudo_element()
+            .is_some_and(|pseudo| pseudo.is_transition_part())
+        {
+            return;
+        }
+
         if element.has_unique_presentational_hints() {
             debug!("Failing to insert into the cache: unique presentational hints");
             return;

@@ -9,8 +9,9 @@ use std::sync::Arc;
 use app_units::Au;
 use embedder_traits::ViewportDetails;
 use euclid::{Point2D, Rect, SideOffsets2D, Size2D, Vector2D};
-use layout_api::ClipPaths;
+use layout_api::{ClipPaths, TransitionCapture, TransitionCaptures};
 use malloc_size_of_derive::MallocSizeOf;
+use rustc_hash::FxHashSet;
 use paint_api::display_list::{
     AxesScrollSensitivity, PaintDisplayListInfo, ReferenceFrameNodeInfo, ScrollType,
     ScrollableNodeInfo, SpatialTreeNodeInfo, StickyNodeInfo, TouchAction,
@@ -271,6 +272,13 @@ pub(crate) struct StackingContextTree {
     /// contexts must be checked via `BoxStyleFlags` instead of trusting `has_mix_blend_mode_child`.
     pub(crate) may_have_repaired_styles: bool,
 
+    /// Sanderling: what is painted into pictures for a view transition.
+    #[ignore_malloc_size_of = "Kept by the layout"]
+    pub(crate) captures: Option<Arc<TransitionCaptures>>,
+
+    /// Sanderling: the elements that have their picture. One in several parts has only its first part in it.
+    captured_elements: FxHashSet<OpaqueNode>,
+
     /// Sanderling: the `LayoutThread::layout_generation` this tree was built for, used to
     /// pre-warm fragment cumulative parent content origins during construction.
     layout_generation: u64,
@@ -288,6 +296,7 @@ impl StackingContextTree {
         first_reflow: bool,
         clip_paths: ClipPaths,
         layout_generation: u64,
+        captures: Option<Arc<TransitionCaptures>>,
         prev_scroll_nodes_cap: usize,
         prev_clips_cap: usize,
         debug: &DiagnosticsLogging,
@@ -376,6 +385,8 @@ impl StackingContextTree {
             scrollers: Vec::new(),
             container_timing_enabled: pref!(container_timing_enabled),
             may_have_repaired_styles: false,
+            captures,
+            captured_elements: Default::default(),
             layout_generation,
         };
 
@@ -406,6 +417,35 @@ impl StackingContextTree {
         }
 
         stacking_context_tree
+    }
+
+    /// Sanderling: how a box is painted into a picture, if it is.
+    pub(crate) fn capture_of(&mut self, fragment: &BoxFragment) -> Option<TransitionCapture> {
+        self.captures.as_ref()?;
+        let capture = captured(self.captures.as_deref(), fragment)?;
+        let node = fragment.base.tag.as_ref()?.node;
+        self.captured_elements.insert(node).then_some(capture)
+    }
+
+    /// Sanderling: the boxes with a `view-transition-name`, in the order in which they are painted.
+    pub(crate) fn boxes_with_transition_names(&self) -> Vec<(&StackingContext, &Arc<BoxFragment>)> {
+        fn visit<'a>(
+            stacking_context: &'a StackingContext,
+            found: &mut Vec<(&'a StackingContext, &'a Arc<BoxFragment>)>,
+        ) {
+            if let Some(fragment) = stacking_context.fragment() &&
+                stacking_context.context_type == StackingContextType::StackingContext &&
+                (stacking_context.capture.is_some() || fragment.style().has_transition_name())
+            {
+                found.push((stacking_context, fragment));
+            }
+            for child in &stacking_context.children {
+                visit(child, found);
+            }
+        }
+        let mut found = Vec::new();
+        visit(&self.root_stacking_context, &mut found);
+        found
     }
 
     fn push_reference_frame(
@@ -642,8 +682,35 @@ pub struct StackingContext {
     /// when this stacking context was constructed.
     pub(crate) has_mix_blend_mode_child: bool,
 
+    /// Sanderling: for view transitions.
+    pub(crate) capture: Option<CapturedContext>,
+
     /// Sanderling: whether `children` may be out of `z_index` order and requires sorting.
     pub(crate) needs_sort: bool,
+}
+
+/// Sanderling: how a stacking context is painted into a picture.
+#[derive(MallocSizeOf)]
+pub(crate) struct CapturedContext {
+    #[ignore_malloc_size_of = "Has nothing on the heap"]
+    pub(crate) capture: TransitionCapture,
+    /// Where the border box is in the spatial node of the stacking context.
+    pub(crate) origin: LayoutPoint,
+    /// The clips around it, which the picture doesn't have.
+    pub(crate) clip_id_outside: ClipId,
+}
+
+/// Sanderling: what `captures` say about a box.
+pub(crate) fn captured(
+    captures: Option<&TransitionCaptures>,
+    fragment: &BoxFragment,
+) -> Option<TransitionCapture> {
+    let captures = captures?;
+    let tag = fragment.base.tag.as_ref()?;
+    if !tag.pseudo_element_chain.is_empty() {
+        return None;
+    }
+    captures.elements.get(&tag.node).copied()
 }
 
 impl StackingContext {
@@ -661,6 +728,7 @@ impl StackingContext {
             reference_frame_info: None,
             participates_in_a_3d_rendering_context: false,
             has_mix_blend_mode_child: false,
+            capture: None,
             needs_sort: false,
         }
     }
@@ -691,6 +759,7 @@ impl StackingContext {
             participates_in_a_3d_rendering_context: parent_info
                 .participates_in_a_3d_rendering_context,
             has_mix_blend_mode_child: false,
+            capture: None,
             needs_sort: false,
         }
     }
@@ -1039,6 +1108,39 @@ impl BoxFragment {
             return;
         };
 
+        // Sanderling: a picture of this box for a view transition has nothing of the clips around it.
+        let (unclipped_block, unclipped_info);
+        let mut reference_frame_info = reference_frame_info;
+        let capture = stacking_context_tree.capture_of(self);
+        let clip_id_outside = reference_frame_info
+            .as_ref()
+            .map_or(containing_block.clip_id, |info| info.captured_clip_id);
+        let (containing_block, containing_block_info) = if capture.is_some() {
+            let without_clip = |block: &ContainingBlock| ContainingBlock {
+                clip_id: ClipId::INVALID,
+                ..block.clone()
+            };
+            if let Some(info) = &mut reference_frame_info {
+                info.captured_clip_id = ClipId::INVALID;
+            }
+            unclipped_block = (
+                without_clip(containing_block),
+                without_clip(containing_block_info.for_non_absolute_descendants),
+                containing_block_info
+                    .for_absolute_descendants
+                    .map(without_clip),
+                without_clip(containing_block_info.for_absolute_and_fixed_descendants),
+            );
+            unclipped_info = ContainingBlockInfo {
+                for_non_absolute_descendants: &unclipped_block.1,
+                for_absolute_descendants: unclipped_block.2.as_ref(),
+                for_absolute_and_fixed_descendants: &unclipped_block.3,
+            };
+            (&unclipped_block.0, &unclipped_info)
+        } else {
+            (containing_block, containing_block_info)
+        };
+
         let with_style = self.with_style();
         let style = with_style.style();
 
@@ -1115,6 +1217,18 @@ impl BoxFragment {
             reference_frame_info,
             parent_info,
         );
+        child_stacking_context.capture = capture.map(|capture| {
+            let origin = self
+                .border_rect()
+                .origin
+                .to_webrender()
+                .add_size(&containing_block.rect.origin.to_webrender().to_vector().to_size());
+            CapturedContext {
+                capture,
+                origin,
+                clip_id_outside,
+            }
+        });
 
         if stacking_context_type == StackingContextType::StackingContainer {
             // Sanderling: push StackingContainer directly onto parent before recursing into
@@ -1935,10 +2049,26 @@ impl<'a> TopLayerContents<'a> {
         top_layer_box_fragments.sort_by_key(|(key, _)| *key);
 
         let first_top_layer_child = root_stacking_context.children.len();
+        // Sanderling: the pictures of a view transition stay where they are when the page scrolls.
+        let overlay = stacking_context_tree
+            .captures
+            .as_ref()
+            .and_then(|captures| captures.overlay);
+        let info_for_overlay = ContainingBlockInfo {
+            for_non_absolute_descendants: containing_block_info.for_absolute_and_fixed_descendants,
+            for_absolute_descendants: None,
+            for_absolute_and_fixed_descendants: containing_block_info
+                .for_absolute_and_fixed_descendants,
+        };
         for (_, box_fragment) in top_layer_box_fragments {
+            let is_overlay = overlay.is_some() &&
+                box_fragment.base.tag.as_ref().map(|tag| tag.node) == overlay;
             box_fragment.build_stacking_context_tree(
                 stacking_context_tree,
-                containing_block_info,
+                match is_overlay {
+                    true => &info_for_overlay,
+                    false => containing_block_info,
+                },
                 root_stacking_context,
                 &StackingContextParentInfo::default(),
             );

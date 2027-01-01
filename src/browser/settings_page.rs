@@ -13,7 +13,6 @@ use serde_json::{Value, json};
 use servo::{EventLoopWaker as _, Sites};
 use url::Url;
 
-use super::main_menu::SEARCH_ENGINES;
 use super::updating::{MOVE_IT, status_line};
 use super::windows::Shared;
 use super::{App, Browser};
@@ -73,6 +72,7 @@ enum Change {
     StartAsleep(bool),
     AdBlocking(bool),
     PopUpBlocking(bool),
+    PrivacyControl(bool),
     KeepHistory(bool),
     GuessLinks(bool),
     GmailAhead(bool),
@@ -247,6 +247,11 @@ impl Browser {
             Change::PopUpBlocking(is_on) => {
                 self.settings.pop_up_blocking = (!is_on).then_some(false);
                 self.pop_up_choices_changed();
+            }
+            Change::PrivacyControl(is_on) => {
+                self.settings.privacy_control = (!is_on).then_some(false);
+                self.servo.turn_privacy_control(is_on);
+                self.save_settings();
             }
             Change::KeepHistory(is_on) => {
                 self.settings.keep_history = (!is_on).then_some(false);
@@ -441,8 +446,8 @@ impl Browser {
 
     fn settings_state(&self) -> Value {
         let settings = &self.settings;
-        let engines =
-            SEARCH_ENGINES.map(|(name, address)| json!({ "name": name, "address": address }));
+        let engines = addresses::SEARCH_ENGINES
+            .map(|(name, address)| json!({ "name": name, "address": address }));
         let folder = (self.downloads.as_ref().map(|downloads| downloads.folder()))
             .or_else(downloads::folder);
         let updates = (self.shared.updates.as_ref()).filter(|updates| updates.is_possible());
@@ -467,6 +472,7 @@ impl Browser {
             "ads_allowed_on": settings.ads_allowed_on,
             "pop_up_blocking": self.tabs.blocks_pop_ups.get(),
             "pop_ups_allowed_on": settings.pop_ups_allowed_on,
+            "privacy_control": settings.privacy_control.unwrap_or(true),
             "local_network_allowed_on": settings.local_network_allowed_on,
             "camera_allowed_on": settings.camera_allowed_on,
             "microphone_allowed_on": settings.microphone_allowed_on,
@@ -512,6 +518,10 @@ mod tests {
         assert!(matches!(
             read(r#"{"set":{"appearance":null}}"#),
             Ok(Wish::Set(Change::Appearance(None)))
+        ));
+        assert!(matches!(
+            read(r#"{"set":{"privacy_control":false}}"#),
+            Ok(Wish::Set(Change::PrivacyControl(false)))
         ));
         assert!(matches!(
             read(r#"{"forget":"a.example"}"#),

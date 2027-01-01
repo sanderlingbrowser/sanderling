@@ -762,8 +762,15 @@ impl Element {
             .map(|shadow_root| shadow_root.as_unrooted(no_gc))
     }
 
+    /// Whether a shadow tree takes the place of the children.
     pub(crate) fn is_shadow_host(&self) -> bool {
-        self.shadow_root().is_some()
+        self.shadow_root()
+            .is_some_and(|shadow_root| !shadow_root.is_beside_children())
+    }
+
+    /// Sanderling: the types of the running view transition, for `:active-view-transition-type()`.
+    pub(crate) fn set_transition_types(&self, no_gc: &NoGC, types: Vec<Atom>) {
+        self.ensure_rare_data(no_gc).transition_types = types;
     }
 
     /// <https://dom.spec.whatwg.org/#dom-element-attachshadow>
@@ -790,7 +797,7 @@ impl Element {
         // then throw a "NotSupportedError" DOMException.
         if !is_valid_shadow_host_name(self.local_name()) {
             // UA shadow roots may be attached to anything
-            if is_ua_widget != IsUserAgentWidget::Yes {
+            if is_ua_widget == IsUserAgentWidget::No {
                 let error_message = format!(
                     "Cannot attach shadow roots to <{}> elements",
                     *self.local_name()
@@ -850,6 +857,7 @@ impl Element {
         //
         // Step 10. Set shadow’s clonable to clonable
         let document = self.node.owner_doc();
+        let is_beside_children = is_ua_widget == IsUserAgentWidget::BesideChildren;
         let shadow_root = ShadowRoot::new(
             cx,
             self,
@@ -864,10 +872,11 @@ impl Element {
         // non-shadow-tree children of `self` no longer have layout boxes as they are no
         // longer in the flat tree.
         let node = self.upcast::<Node>();
-        if node.is_connected() {
+        if node.is_connected() && !is_beside_children {
             document.remove_style_and_layout_data_from_subtree(cx.no_gc(), node);
         }
-        if let Some(selection) = self.owner_document().selection() &&
+        if !is_beside_children &&
+            let Some(selection) = self.owner_document().selection() &&
             node.get_flag(NodeFlags::OVERLAPS_DOCUMENT_SELECTION)
         {
             selection.set_visible_selection_dirty();
@@ -900,7 +909,9 @@ impl Element {
         let bind_context = BindContext::new(self.upcast(), IsShadowTree::Yes);
         shadow_root.bind_to_tree(cx, &bind_context);
 
-        node.dirty(cx.no_gc(), NodeDamage::Other);
+        if !is_beside_children {
+            node.dirty(cx.no_gc(), NodeDamage::Other);
+        }
 
         Ok(shadow_root)
     }
@@ -2003,6 +2014,13 @@ impl<'dom> LayoutDom<'dom, Element> {
             .iter()
             .filter(move |e: &&AttributeEntry| name == e.local_name_for_layout())
             .map(|e: &AttributeEntry| e.value_for_layout())
+    }
+
+    #[expect(unsafe_code)]
+    pub(crate) fn has_transition_type_for_layout(self, wanted: &[Atom]) -> bool {
+        unsafe { self.unsafe_get().rare_data.borrow_for_layout() }
+            .as_ref()
+            .is_some_and(|data| data.transition_types.iter().any(|own| wanted.contains(own)))
     }
 
     #[expect(unsafe_code)]

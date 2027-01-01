@@ -9,6 +9,9 @@
 //! can ask not to have anything to do with the windows of that one. Those pages can be in other
 //! processes. So the network code notes here what the server of each page has said, and compares
 //! them. All of this is in the browser's process, and no page has a say in it.
+//!
+//! It is also noted here which pages send Global Privacy Control, the wish that the user's data is
+//! neither sold nor shared: <https://w3c.github.io/gpc/>
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -25,6 +28,10 @@ use crate::policy_container::EmbedderPolicyValue;
 /// Whether pages that are isolated get shared memory, and hear that they are isolated. Off, no page
 /// ever does. Only the browser's process looks at this.
 pub static SHARES_MEMORY: AtomicBool = AtomicBool::new(true);
+
+/// Whether pages that are opened from now on send Global Privacy Control. Only the browser's process
+/// looks at this.
+static PRIVACY_CONTROL: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Debug)]
 pub struct PagePolicy {
@@ -59,6 +66,8 @@ struct Pages {
     arrivals: HashMap<PipelineId, Arrival>,
     /// Frames that may not lead to other apps on the computer as they want.
     app_links: HashMap<PipelineId, AppLinks>,
+    /// Whether these send Global Privacy Control.
+    privacy_controls: HashMap<PipelineId, bool>,
 }
 
 /// Whether a page may lead to other apps on the computer, such as with a `mailto:` address.
@@ -225,6 +234,38 @@ pub fn app_links(page: PipelineId) -> AppLinks {
     PAGES.lock().app_links.get(&page).copied().unwrap_or_default()
 }
 
+/// Chooses whether pages that are opened from now on send Global Privacy Control.
+pub fn turn_privacy_control(is_on: bool) {
+    PRIVACY_CONTROL.store(is_on, Ordering::Relaxed);
+}
+
+pub fn is_privacy_control_on() -> bool {
+    PRIVACY_CONTROL.load(Ordering::Relaxed)
+}
+
+/// Notes whether a page sends Global Privacy Control, and returns that. It is as with the page that
+/// it is `from`: the one around it, or the one that has opened its window for the empty page there.
+/// A page of a whole tab, and a service worker, goes by what the user has chosen now, and stays with
+/// it: its scripts and its requests must not say different things. Call this before the page can
+/// load.
+///
+/// <https://w3c.github.io/gpc/>
+pub fn settle_privacy_control(page: PipelineId, from: Option<PipelineId>) -> bool {
+    let mut pages = PAGES.lock();
+    let is_on = from
+        .and_then(|from| pages.privacy_controls.get(&from).copied())
+        .unwrap_or_else(is_privacy_control_on);
+    pages.privacy_controls.insert(page, is_on);
+    is_on
+}
+
+/// Whether requests of this page send Global Privacy Control. Those of no page, or of one that is
+/// gone, go by what the user has chosen now.
+pub fn sends_privacy_control(page: Option<PipelineId>) -> bool {
+    page.and_then(|page| PAGES.lock().privacy_controls.get(&page).copied())
+        .unwrap_or_else(is_privacy_control_on)
+}
+
 /// Whether this is a page in a frame.
 pub fn is_in_frame(page: PipelineId) -> bool {
     PAGES.lock().parents.contains_key(&page)
@@ -251,4 +292,5 @@ pub fn forget(page: PipelineId) {
     pages.parents.remove(&page);
     pages.arrivals.remove(&page);
     pages.app_links.remove(&page);
+    pages.privacy_controls.remove(&page);
 }

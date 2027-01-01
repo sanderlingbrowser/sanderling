@@ -803,6 +803,17 @@ trait PrivateMatchMethods: TElement {
             return false;
         }
 
+        // Sanderling: an element with a transition that changes in no way that concerns it has nothing
+        // to do here either, and need not wait for the lock.
+        if !needs_animations_update
+            && !self.may_have_animations()
+            && old_values.as_ref().is_some_and(|old_values| {
+                !crate::animation::may_start_transitions(old_values, new_values)
+            })
+        {
+            return false;
+        }
+
         let mut after_change_style = None;
         if might_need_transitions_update {
             after_change_style = self.after_change_style(context, new_values);

@@ -312,6 +312,8 @@ pub struct NewServiceWorker {
     pub registration: ServiceWorkerRegistrationInfo,
     pub origin: ImmutableOrigin,
     pub frame_place: FramePlace,
+    /// Whether it sends Global Privacy Control.
+    pub privacy_control: bool,
     /// From the headers of the script.
     pub policy_container: PolicyContainer,
     pub is_online: bool,

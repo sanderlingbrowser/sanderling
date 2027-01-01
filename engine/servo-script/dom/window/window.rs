@@ -2468,6 +2468,9 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
                             .filter(|pseudo_name| is_css2_pseudo_element(pseudo_name))
                     })
                     .and_then(|pseudo_name| {
+                        if let Some(part) = PseudoElement::parse_transition_part(pseudo_name) {
+                            return Some(part);
+                        }
                         SelectorParser {
                             stylesheet_origin: StyleOrigin::Author,
                             namespaces: &Default::default(),
@@ -3021,6 +3024,10 @@ impl Window {
         // Callbacks may contain `Trusted` references, which are rooted and would
         // prevent the window from being GCed.
         self.pending_image_callbacks.borrow_mut().clear();
+
+        // Added for Sanderling: so can the steps that wait for a time, as for a view transition or
+        // `AbortSignal.timeout()`. The timers of a page that has been left do not go on.
+        self.with_timers(|timers| timers.clear());
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-scroll>
@@ -4152,6 +4159,19 @@ impl Window {
         flags: HitTestFlags,
         point_in_frame: Point2D<f32, CSSPixel>,
     ) -> Option<HitTestResult> {
+        // Sanderling: what one sees while the page changes itself for a view transition is a picture.
+        // <https://drafts.csswg.org/css-view-transitions-1/#page-render-blocking>
+        if let Some(root) = self.Document().root_while_rendering_is_suppressed() {
+            return Some(HitTestResult {
+                point_in_node: point_in_frame.cast_unit(),
+                point_relative_to_initial_containing_block: point_in_frame +
+                    self.scroll_offset(cx).cast_unit(),
+                node: DomRoot::upcast(root),
+                dom_position_for_selection: None,
+                cursor: Cursor::Default,
+                point_in_frame,
+            });
+        }
         let result = self.elements_from_point_query(cx, flags, point_in_frame.cast_unit());
         let item = result.items.into_iter().next()?;
 

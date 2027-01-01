@@ -108,6 +108,9 @@ impl<'a, 's, Handler: PaintTraversalHandler> PaintTraversal<'a, 's, Handler> {
         let old_outlines_length = self.outlines.len();
         let old_scrollers_length = self.scrollers.len();
         let mut last_children = None;
+        if self.handler.skips(stacking_context) {
+            return;
+        }
         let state = state.push_stacking_context(stacking_context, self.paint_timing_tracking);
         if self.leaves_out_stacking_context(&state, stacking_context) {
             return;
@@ -123,7 +126,9 @@ impl<'a, 's, Handler: PaintTraversalHandler> PaintTraversal<'a, 's, Handler> {
         // > the entire canvas, with the origin of the background positioning area being the
         // > position on canvas that would be used if root’s background was being painted
         // > normally.
-        if let StackingContextFragments::Root = &stacking_context.fragment {
+        let is_root = matches!(stacking_context.fragment, StackingContextFragments::Root);
+        if is_root {
+            self.handler.start_of_page();
             self.handler.visit_box_for_root_background(&state);
         }
 
@@ -176,6 +181,10 @@ impl<'a, 's, Handler: PaintTraversalHandler> PaintTraversal<'a, 's, Handler> {
         // > tree order, and paint a stacking context given each descendant and canvas.
         for (index, child) in children {
             assert!(child.z_index >= 0);
+            // Sanderling: the pictures of a view transition lie above the page and are not part of it.
+            if is_root && self.handler.is_overlay(child) {
+                self.handler.end_of_page();
+            }
             self.traverse_stacking_context(&state, child);
             self.visit_finished_scrollers(
                 old_scrollers_length,
@@ -195,6 +204,9 @@ impl<'a, 's, Handler: PaintTraversalHandler> PaintTraversal<'a, 's, Handler> {
             self.outlines.truncate(old_outlines_length);
         }
 
+        if is_root {
+            self.handler.end_of_page();
+        }
         self.handler
             .leave_stacking_context(&state, stacking_context_state);
     }
@@ -252,6 +264,7 @@ impl<'a, 's, Handler: PaintTraversalHandler> PaintTraversal<'a, 's, Handler> {
     ) -> bool {
         // The children may be anywhere, and so may the shadows and blurs that filters make.
         stacking_context.children.is_empty() &&
+            stacking_context.capture.is_none() &&
             stacking_context.reference_frame_info.is_none() &&
             stacking_context.fragment().is_some_and(|fragment| {
                 !fragment.base.flags.contains(FragmentFlags::IS_ROOT_ELEMENT) &&
@@ -921,6 +934,20 @@ pub(crate) trait PaintTraversalHandler {
         area: impl FnOnce() -> PhysicalRect<Au>,
         stacking_context: Option<&BoxFragment>,
     ) -> bool;
+
+    /// Sanderling: whether to go on without this stacking context.
+    fn skips(&self, _stacking_context: &StackingContext) -> bool {
+        false
+    }
+    /// Sanderling: whether this is the element of `::view-transition`, which lies above the page and
+    /// is not part of the picture of it.
+    fn is_overlay(&self, _stacking_context: &StackingContext) -> bool {
+        false
+    }
+    /// Sanderling: called before the background of the page.
+    fn start_of_page(&mut self) {}
+    /// Sanderling: called after all that belongs to the page, once more at the very end.
+    fn end_of_page(&mut self) {}
 
     fn visit_box(&mut self, state: &TraversalState, fragment: &Arc<BoxFragment>);
 

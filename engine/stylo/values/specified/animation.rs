@@ -700,6 +700,11 @@ impl ViewTransitionNameKeyword {
     pub fn none() -> Self {
         Self(AtomIdent::new(atom!("none")))
     }
+
+    /// Sanderling: the name or the keyword.
+    pub fn as_atom(&self) -> &Atom {
+        &self.0.0
+    }
 }
 
 impl IsTreeScoped for ViewTransitionNameKeyword {
@@ -719,9 +724,13 @@ impl Parse for ViewTransitionNameKeyword {
             return Ok(Self(AtomIdent::new(atom!("match-element"))));
         }
 
+        if ident.eq_ignore_ascii_case("auto") {
+            return Ok(Self(AtomIdent::new(Atom::from("auto"))));
+        }
+
         // We check none already, so don't need to exclude none here.
-        // Note: "auto" is not supported yet so we exclude it.
-        CustomIdent::from_ident(ident, &["auto"]).map(|i| Self(AtomIdent::new(i.0)))
+        // Sanderling: `auto` is an identifier that the script crate understands.
+        CustomIdent::from_ident(ident, &[]).map(|i| Self(AtomIdent::new(i.0)))
     }
 }
 

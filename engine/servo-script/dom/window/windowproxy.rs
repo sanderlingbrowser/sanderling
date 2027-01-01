@@ -369,6 +369,7 @@ impl WindowProxy {
             sandboxing_flag_set,
         );
         load_data.is_initial_about_blank = true;
+        load_data.privacy_control = document.privacy_control();
         load_data.has_transient_activation = has_activation;
         let load_info = AuxiliaryWebViewCreationRequest {
             load_data: load_data.clone(),

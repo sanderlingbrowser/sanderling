@@ -385,7 +385,15 @@ function privacy() {
     );
   }
   parts.push(
-    card(toggle("ad_blocking", "Block ads and trackers"), toggle("pop_up_blocking", "Block pop-ups")),
+    card(
+      toggle("ad_blocking", "Block ads and trackers"),
+      toggle("pop_up_blocking", "Block pop-ups"),
+      toggle(
+        "privacy_control",
+        "Tell sites not to sell or share my data",
+        "With Global Privacy Control, which many companies must follow in California and some other places. Counts for a page once it loads again.",
+      ),
+    ),
     heading("Cookies and site data"),
     card(row(...sealing())),
     space(),

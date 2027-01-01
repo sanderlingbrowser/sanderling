@@ -177,6 +177,9 @@ struct HeldPage {
     /// Whether the new page says that it has finished, as a screenshot asks for it. Even if there
     /// is nothing on it, that is what has to show then.
     is_new_finished: bool,
+    /// Whether the new page is a kept one whose last display list is of no use. It has to send
+    /// another one first.
+    waits_for_list: bool,
 }
 
 /// The result of a hit test for the viewport of a page.
@@ -366,8 +369,24 @@ impl WebViewRenderer {
     }
 
     fn hold_page_before(&mut self, new: PipelineId) {
+        let is_same = self.root_pipeline_id == Some(new);
+        if is_same && (self.held_page.as_ref()).is_some_and(|held_page| held_page.waits_for_list) {
+            return;
+        }
         let was_opened = (self.pipelines.get(&new)).is_some_and(|details| details.was_opened);
         if was_opened && self.has_content(new) {
+            let has_old_list = (self.pipelines.get(&new))
+                .is_some_and(|details| details.shows_view_transition);
+            if has_old_list && !is_same {
+                let held_page = self.held_page.take().unwrap_or_else(|| self.page_to_hold());
+                self.held_page = Some(HeldPage {
+                    since: Instant::now(),
+                    is_over: false,
+                    waits_for_list: true,
+                    ..held_page
+                });
+                return;
+            }
             // This goes back to a page that is still there. Whoever lets go of the held one does
             // it with the next update.
             if let Some(held_page) = &mut self.held_page {
@@ -375,16 +394,30 @@ impl WebViewRenderer {
             }
             return;
         }
-        if self.held_page.is_none() && self.root_pipeline_id != Some(new) {
-            self.held_page = Some(HeldPage {
-                pipeline_id: self.root_pipeline_id.filter(|old| {
-                    (self.pipelines.get(old)).is_some_and(|details| details.has_display_list)
-                }),
-                has_content: (self.root_pipeline_id).is_some_and(|old| self.has_content(old)),
-                since: Instant::now(),
-                is_over: false,
-                is_new_finished: false,
-            });
+        if self.held_page.is_none() && !is_same {
+            self.held_page = Some(self.page_to_hold());
+        }
+    }
+
+    /// The page that shows now.
+    fn page_to_hold(&self) -> HeldPage {
+        let shown = self.root_pipeline_id;
+        HeldPage {
+            pipeline_id: shown.filter(|old| {
+                (self.pipelines.get(old)).is_some_and(|details| details.has_display_list)
+            }),
+            has_content: shown.is_some_and(|old| self.has_content(old)),
+            since: Instant::now(),
+            is_over: false,
+            is_new_finished: false,
+            waits_for_list: false,
+        }
+    }
+
+    /// Call this when the page of the tab has a new display list.
+    pub(crate) fn note_new_list(&mut self) {
+        if let Some(held_page) = &mut self.held_page {
+            held_page.waits_for_list = false;
         }
     }
 
@@ -423,6 +456,12 @@ impl WebViewRenderer {
             has_content &&
             let Some(held_page) = &mut self.held_page
         {
+            held_page.is_over = true;
+        }
+    }
+
+    pub(crate) fn stop_holding_page(&mut self) {
+        if let Some(held_page) = &mut self.held_page {
             held_page.is_over = true;
         }
     }
@@ -526,6 +565,9 @@ impl WebViewRenderer {
         // A program goes by what the new page says, and its clicks must not reach the old one.
         let is_automated = IS_AUTOMATED.load(Ordering::Relaxed);
         let held_page = self.held_page.take_if(|held_page| {
+            if held_page.waits_for_list {
+                return held_page.is_over || held_page.since.elapsed() >= HOLDING_LIMIT;
+            }
             // With nothing to see before, there is no reason to wait for something to see. Until the
             // page shows, the wheel and the mouse do not reach it.
             is_complete && (has_content_since.is_some() || !held_page.has_content) ||

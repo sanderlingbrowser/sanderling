@@ -9,6 +9,7 @@ pub(crate) mod document_collection;
 pub(crate) mod document_loader;
 pub(crate) mod known_cookies;
 pub(crate) mod known_storage;
+mod page_transitions;
 mod script_mutation_observers;
 #[expect(unsafe_code)]
 pub(crate) mod script_thread;

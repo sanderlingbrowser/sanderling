@@ -25,7 +25,7 @@ use fonts::{FontContext, FontContextWebFontMethods};
 use fonts_traits::{StylesheetWebFontLoadFinishedCallback, WebFontSetDifference};
 use icu_locale_core::subtags::Language;
 use layout_api::{
-    AccessibilityActionRequest, AccessibilityDamage, AxesOverflow, BoxAreaType, CSSPixelRectVec,
+    AccessibilityActionRequest, TransitionCandidate, TransitionCaptures, AccessibilityDamage, AxesOverflow, BoxAreaType, CSSPixelRectVec,
     CaretPlace, ClipPaths, ContainerTimingRecord, DangerousStyleElement, DangerousStyleNode, HitTestFlags,
     HitTestResult, IFrameSizes, Layout, LayoutConfig, LayoutDamage, LayoutElement, LayoutFactory,
     LayoutNode, NodeRenderingType, OffsetParentResponse, PendingRestyle, PhysicalSides, QueryMsg,
@@ -81,6 +81,7 @@ use style::selector_parser::{PseudoElement, SnapshotMap};
 use style::servo::media_features::PointerCapabilities;
 use style::shared_lock::{SharedRwLock, StylesheetGuards};
 use style::stylesheets::scope_rule::ImplicitScopeRoot;
+use style::stylesheets::view_transition_rule::NavigationType;
 use style::stylesheets::{CssRule, DocumentStyleSheet, Origin, Stylesheet};
 use style::stylist::Stylist;
 use style::traversal::DomTraversal;
@@ -348,6 +349,9 @@ pub struct LayoutThread {
     ///
     /// If this changed, then we need to create a new stacking context tree and display list.
     top_layer: RefCell<Vec<OpaqueNode>>,
+
+    /// Sanderling: what is painted into pictures for a view transition.
+    transition_captures: RefCell<Option<Arc<TransitionCaptures>>>,
 
     /// Handler for all Paint Timings
     paint_timing_handler: RefCell<Option<PaintTimingHandler>>,
@@ -861,6 +865,33 @@ impl Layout for LayoutThread {
         self.set_needs_new_display_list();
     }
 
+    fn set_transition_captures(&self, captures: Option<TransitionCaptures>) {
+        let mut current = self.transition_captures.borrow_mut();
+        if current.as_deref() != captures.as_ref() {
+            *current = captures.map(Arc::new);
+            self.need_new_stacking_context_tree.set(true);
+            self.set_needs_new_display_list();
+        }
+    }
+
+    fn query_transition_candidates(&self) -> Vec<TransitionCandidate> {
+        with_layout_state(|| {
+            self.stacking_context_tree
+                .borrow()
+                .as_ref()
+                .map(crate::view_transitions::candidates)
+                .unwrap_or_default()
+        })
+    }
+
+    fn query_transition_between_pages(&self) -> Option<Vec<Atom>> {
+        let descriptors = &self.stylist.last_view_transition_rule()?.descriptors;
+        (descriptors.navigation? == NavigationType::Auto).then(|| {
+            let types = descriptors.types.iter().flat_map(|types| types.iter());
+            types.map(|name| name.0.clone()).collect()
+        })
+    }
+
     fn set_caret_place(&self, place: Option<CaretPlace>) {
         if self.caret_place.replace(place) != place {
             self.need_new_display_list.set(true);
@@ -1246,6 +1277,7 @@ impl LayoutThread {
             debug: opts::get().debug.clone(),
             previously_highlighted_dom_node: Cell::new(None),
             top_layer: Default::default(),
+            transition_captures: Default::default(),
             paint_timing_handler: Default::default(),
             pending_container_timing_records: Default::default(),
             user_stylesheets: config.user_stylesheets,
@@ -2476,6 +2508,7 @@ impl LayoutThread {
             !self.have_ever_generated_display_list.get(),
             self.clip_paths.borrow().clone(),
             self.layout_generation.get(),
+            self.transition_captures.borrow().clone(),
             prev_scroll_nodes_cap,
             prev_clips_cap,
             &self.debug,
@@ -2720,6 +2753,11 @@ impl LayoutThread {
         // Paint only needs the IDs in order to attach a paint time to them; the records
         // themselves go to script on the `ReflowResult`.
         let container_timing_records = paint_timing_handler.take_container_timing_records();
+        stacking_context_tree.paint_info.has_old_transition_pictures = self
+            .transition_captures
+            .borrow()
+            .as_ref()
+            .is_some_and(|captures| captures.shows_pictures || captures.overlay.is_some());
         stacking_context_tree.paint_info.container_timing_candidates = container_timing_records
             .iter()
             .map(|record| record.id)

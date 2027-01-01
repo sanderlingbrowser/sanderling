@@ -7,9 +7,37 @@ use std::sync::{PoisonError, RwLock};
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use url::{Host, Position, Url};
 
+use sanderling::local_network::is_local;
+
 /// What stands for the words in the address of a search.
 pub const WORDS: &str = "{searchTerms}";
 const BRAVE_SEARCH: &str = "https://search.brave.com/search?q={searchTerms}";
+
+/// The search engines to choose from. The first is what None stands for in the settings.
+pub const SEARCH_ENGINES: [(&str, Option<&str>); 6] = [
+    ("Brave Search", None),
+    (
+        "DuckDuckGo",
+        Some("https://duckduckgo.com/?q={searchTerms}"),
+    ),
+    (
+        "Google",
+        Some("https://www.google.com/search?q={searchTerms}"),
+    ),
+    ("Bing", Some("https://www.bing.com/search?q={searchTerms}")),
+    (
+        "Ecosia",
+        Some("https://www.ecosia.org/search?q={searchTerms}"),
+    ),
+    (
+        "Startpage",
+        Some("https://www.startpage.com/sp/search?query={searchTerms}"),
+    ),
+];
+/// Servers refuse addresses that are much longer than what this many letters can become.
+const LONGEST_SELECTION: usize = 500;
+/// Takes the address of a picture.
+const GOOGLE_LENS: &str = "https://lens.google.com/uploadbyurl?url=";
 
 /// The address of a search with the user's search engine. None is Brave Search.
 static SEARCH: RwLock<Option<String>> = RwLock::new(None);
@@ -110,6 +138,53 @@ pub fn search(words: &str) -> Option<Url> {
             .replace(WORDS, &words),
     )
     .ok()
+}
+
+/// The search for text that is selected on a page, and what that text looks like on one line.
+pub fn search_for_selection(text: &str) -> Option<(Url, String)> {
+    // More than enough, since a page can select all of itself.
+    let text: String = text.chars().take(20 * LONGEST_SELECTION).collect();
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let words: String = line.chars().take(LONGEST_SELECTION).collect();
+    if words.is_empty() {
+        return None;
+    }
+    Some((search(&words)?, words))
+}
+
+/// What the user's search engine is called, or its site if it is none of ours.
+pub fn search_name() -> String {
+    let host = search("a").and_then(|url| url.host_str().map(str::to_owned)).unwrap_or_default();
+    let is_it = |engine: &Option<&str>| {
+        let url = Url::parse(engine.unwrap_or(BRAVE_SEARCH)).ok();
+        url.is_some_and(|url| url.host_str() == Some(host.as_str()))
+    };
+    let ours = SEARCH_ENGINES.iter().find(|(_, engine)| is_it(engine));
+    ours.map_or(host.clone(), |(name, _)| (*name).to_owned())
+}
+
+/// The search for a picture with Google Lens, whatever the search engine is: the others have none
+/// that takes an address, or send it to their front page, as Bing does (2027-01-01). None if Google
+/// could not get the picture, which it fetches itself.
+pub fn search_for_picture(picture: &Url) -> Option<Url> {
+    let is_reachable = match picture.host()? {
+        Host::Domain(host) => {
+            let host = host.trim_end_matches('.');
+            let ending = host.rsplit('.').next().unwrap_or_default();
+            host.contains('.') && !matches!(ending, "localhost" | "local" | "internal" | "test")
+                && !host.ends_with(".home.arpa")
+        }
+        Host::Ipv4(address) => !is_local(address.into()),
+        Host::Ipv6(address) => !is_local(address.into()),
+    };
+    let has_password = !picture.username().is_empty() || picture.password().is_some();
+    if !is_reachable || has_password || !matches!(picture.scheme(), "http" | "https") {
+        return None;
+    }
+    let mut picture = picture.clone();
+    picture.set_fragment(None);
+    let picture = utf8_percent_encode(picture.as_str(), NON_ALPHANUMERIC).to_string();
+    Url::parse(&format!("{GOOGLE_LENS}{picture}")).ok()
 }
 
 /// How a list shows an address, with the letters of all languages.
@@ -270,6 +345,41 @@ mod tests {
             "c++: why",
         ] {
             assert_eq!(searched(typed), typed);
+        }
+    }
+
+    /// All in one test, because there is only one search engine.
+    #[test]
+    fn searches_from_a_page() {
+        let picture = |address| search_for_picture(&Url::parse(address).unwrap());
+        let (url, words) = search_for_selection(" cats &\n\t dogs ").unwrap();
+        assert_eq!(words, "cats & dogs");
+        assert_eq!(url.as_str(), "https://search.brave.com/search?q=cats%20%26%20dogs");
+        // Not opened, although it is an address.
+        let (url, _) = search_for_selection("example.com").unwrap();
+        assert_eq!(url.host_str(), Some("search.brave.com"));
+        assert_eq!(search_for_selection(" \n "), None);
+        let (_, words) = search_for_selection(&"é".repeat(9999)).unwrap();
+        assert_eq!(words.chars().count(), LONGEST_SELECTION);
+
+        assert_eq!(search_name(), "Brave Search");
+        let url = picture("https://example.com/a.png?b=1&c=2#d").unwrap();
+        let sent = url.query_pairs().next().unwrap().1.into_owned();
+        assert_eq!(sent, "https://example.com/a.png?b=1&c=2");
+        for hidden in [
+            "data:image/png;base64,AAAA",
+            "blob:https://example.com/1",
+            "file:///a.png",
+            "chrome-extension://abc/a.png",
+            "http://localhost:8000/a.png",
+            "http://127.0.0.1/a.png",
+            "http://192.168.1.1/a.png",
+            "http://[::1]/a.png",
+            "http://nas/a.png",
+            "http://printer.local/a.png",
+            "https://me:secret@example.com/a.png",
+        ] {
+            assert_eq!(picture(hidden), None, "{hidden}");
         }
     }
 

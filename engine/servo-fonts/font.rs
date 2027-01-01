@@ -1233,6 +1233,22 @@ impl FontGroup {
         Some((bits, 1 << (character as usize % 64)))
     }
 
+    /// Added for Sanderling: whether [`Self::find_by_codepoint`] is known to answer `font` for an
+    /// ASCII character before another one or at the end. This counts no reference: several threads
+    /// that lay out text with the same font would wait for each other at every letter.
+    #[inline]
+    pub fn is_known_ascii_font(
+        &self,
+        character: char,
+        next_character: Option<char>,
+        font: &FontRef,
+    ) -> bool {
+        next_character.is_none_or(|next| next.is_ascii()) &&
+            self.ascii_bit(character)
+                .is_some_and(|(bits, bit)| bits.load(Ordering::Acquire) & bit != 0) &&
+            self.ascii_font.get() == Some(font)
+    }
+
     /// Finds the first font, or else the first fallback font, which contains a glyph for
     /// `codepoint`. If no such font is found, returns the first available font or fallback font
     /// (which will cause a "glyph not found" character to be rendered). If no font at all can be

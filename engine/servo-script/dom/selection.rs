@@ -1999,7 +1999,8 @@ impl<'no_gc> Iterator for VisibleSelectionTraversal<'no_gc> {
 
                     if let Some(element) = node.downcast::<Element>() &&
                         let Some(shadow_root) = element.shadow_root() &&
-                        shadow_root.is_user_agent_widget()
+                        shadow_root.is_user_agent_widget() &&
+                        !shadow_root.is_beside_children()
                     {
                         self.skip_subtree = true;
                     }

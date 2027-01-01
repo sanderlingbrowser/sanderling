@@ -46,7 +46,7 @@ pub mod sampling;
 mod stack;
 mod scripts;
 mod stencil;
-mod string;
+pub(crate) mod string;
 
 pub(crate) use across::*;
 pub(crate) use buffer::*;

@@ -1174,6 +1174,10 @@ pub struct PaintDisplayListInfo {
     /// <https://wicg.github.io/container-timing/>
     pub container_timing_candidates: Vec<ContainerTimingID>,
 
+    /// Added for Sanderling: whether the old pictures of a view transition are in it. The script waits
+    /// until they are painted before it changes the page.
+    pub has_old_transition_pictures: bool,
+
     /// If this display list contains a blinking caret, this value will be filled with its animation
     /// key and original color value so that the painter can animate the caret.
     pub caret_property_binding: Option<(PropertyBindingKey<ColorF>, ColorF)>,
@@ -1239,6 +1243,7 @@ impl PaintDisplayListInfo {
             lcp_candidate: None,
             early_scroll: None,
             container_timing_candidates: Vec::new(),
+            has_old_transition_pictures: false,
             paint_timing_report: PaintTimingReport::default(),
             paint_timing_info: PaintTimingInfo::now(),
             caret_property_binding: Default::default(),

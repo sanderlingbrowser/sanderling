@@ -512,6 +512,13 @@ pub(crate) fn redirect_of_page<'a>(request: &Request, response: &'a Response) ->
     }
 }
 
+/// Added for Sanderling: whether the answer becomes a page. What extensions fetch and save from sites
+/// has the mode of a page as well, but the policies of those sites for their own pages are not for the
+/// extension's page that asks.
+fn opens_page(request: &Request) -> bool {
+    request.mode == RequestMode::Navigate && request.is_navigation_request()
+}
+
 /// Added for Sanderling: whether a page may be in the frame or the window it is for, as for the
 /// policy of the page around it. Notes what this page's server says. The page's own thread cannot do
 /// this, as the page around it can be in another process.
@@ -1218,7 +1225,7 @@ pub async fn main_fetch(
     };
 
     // Added for Sanderling.
-    if request.mode == RequestMode::Navigate &&
+    if opens_page(request) &&
         !response.is_network_error() &&
         !fits_its_place(request, &response)
     {
@@ -1257,7 +1264,7 @@ pub async fn main_fetch(
     // Added for Sanderling.
     let mut new_place = None;
     let mut is_isolated = false;
-    if request.mode == RequestMode::Navigate &&
+    if opens_page(request) &&
         !response.is_network_error() &&
         // The page before stays if there is nothing to show.
         !matches!(response.actual_response().status.try_code(), Some(StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT)) &&

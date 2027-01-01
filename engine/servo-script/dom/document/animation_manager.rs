@@ -56,6 +56,7 @@ use crate::dom::svg::drawing_animations::DrawingAnimations;
 use crate::dom::svg::svgelement::SVGElement;
 use crate::dom::transitionevent::TransitionEvent;
 use crate::dom::types::{CSSTransition, Element, KeyframeEffect};
+use crate::dom::viewtransition::transition_part_of;
 use crate::dom::window::Window;
 use crate::event_loop::script_thread::with_script_thread;
 
@@ -79,6 +80,9 @@ pub(crate) struct AnimationManager {
 
     /// Whether or not we have animations that are running.
     has_running_animations: Cell<bool>,
+
+    /// Sanderling: a task will tell the painter of a change of [`Self::has_running_animations`].
+    will_tell_presence: Cell<bool>,
 
     /// A map of nodes with in-progress CSS transitions or pending events.
     rooted_animation_nodes: DomRefCell<FxHashMap<NoTrace<OpaqueNode>, Dom<Node>>>,
@@ -121,6 +125,7 @@ impl AnimationManager {
             sets: Default::default(),
             animating_images: Default::default(),
             has_running_animations: Cell::new(false),
+            will_tell_presence: Cell::new(false),
             rooted_animation_nodes: Default::default(),
             rooted_image_nodes: Default::default(),
             pending_events: Default::default(),
@@ -268,7 +273,13 @@ impl AnimationManager {
             let order = order.then_with(|| {
                 let (node, other_node) = (target.upcast::<Node>(), other_target.upcast::<Node>());
                 if *target == *other_target {
-                    std::cmp::Ordering::Equal
+                    let place = |effect: &KeyframeEffect| {
+                        effect
+                            .pseudo_element()
+                            .filter(PseudoElement::is_transition_part)
+                            .and_then(|part| target.owner_document().place_of_transition_part(part))
+                    };
+                    place(&effect).cmp(&place(&other_effect))
                 } else if node.is_before(cx.no_gc(), other_node) {
                     std::cmp::Ordering::Less
                 } else {
@@ -335,17 +346,22 @@ impl AnimationManager {
                 if set.animations.is_empty() && set.transitions.is_empty() {
                     continue;
                 }
-                let Some(target) = rooted_nodes
+                let Some((target, pseudo_element)) = rooted_nodes
                     .get(&NoTrace(key.node))
                     .and_then(|node| node.downcast::<Element>())
-                    .filter(|target| condition(target, key.pseudo_element))
+                    .map(|element| {
+                        transition_part_of(element)
+                            .map(|(root, part)| (root, Some(part)))
+                            .unwrap_or_else(|| (DomRoot::from_ref(element), key.pseudo_element))
+                    })
+                    .filter(|(target, pseudo_element)| condition(target, *pseudo_element))
                 else {
                     continue;
                 };
                 let mut add = |id, name: DOMString, is_transition, timing, keyframes| {
                     all_found.push(Found {
-                        target: DomRoot::from_ref(target),
-                        pseudo_element: key.pseudo_element,
+                        target: target.clone(),
+                        pseudo_element,
                         id,
                         name,
                         is_transition,
@@ -600,7 +616,7 @@ impl AnimationManager {
                 if has_moved {
                     is_changed = true;
                     if let Some(effect) = animation.keyframe_effect() &&
-                        let (Some(key), Some(target)) = (effect.key(), effect.target())
+                        let (Some(key), Some(target)) = (effect.key(), effect.styled_element())
                     {
                         if let Some(set) = self.sets.sets.write().get_mut(&key) {
                             set.dirty = true;
@@ -719,12 +735,12 @@ impl AnimationManager {
         }) && !has_new_keyframes &&
             !animation.has_other_keyframes();
         if is_of_style {
-            if let Some(target) = animation.keyframe_effect().and_then(|effect| effect.target()) {
+            if let Some(target) = animation.keyframe_effect().and_then(|effect| effect.styled_element()) {
                 target.upcast::<Node>().dirty(no_gc, NodeDamage::Style);
             }
         } else if let Some(effect) = animation.keyframe_effect() &&
             let Some(key) = effect.key() &&
-            let Some(target) = effect.target()
+            let Some(target) = effect.styled_element()
         {
             let node = target.upcast::<Node>();
             // Changes of an element that is in no page do not matter to the style threads.
@@ -759,7 +775,7 @@ impl AnimationManager {
         let Some(effect) = animation.keyframe_effect() else {
             return;
         };
-        let (Some(key), Some(target)) = (effect.key(), effect.target()) else {
+        let (Some(key), Some(target)) = (effect.key(), effect.styled_element()) else {
             return;
         };
         if let Some(set) = self.sets.sets.write().get_mut(&key) {
@@ -832,6 +848,29 @@ impl AnimationManager {
             }
             false
         });
+    }
+
+    /// Sanderling: whether one of these has an animation or a transition that has not ended.
+    pub(crate) fn has_active_animations_of(&self, nodes: &[OpaqueNode]) -> bool {
+        let is_active =
+            |state: &AnimationState| !matches!(state, AnimationState::Finished | AnimationState::Canceled);
+        let sets = self.sets.sets.read();
+        let of_stylesheets = nodes.iter().any(|node| {
+            sets.iter()
+                .filter(|(key, _)| key.node == *node)
+                .any(|(_, set)| {
+                    set.animations.iter().any(|animation| is_active(&animation.state)) ||
+                        set.transitions.iter().any(|transition| is_active(&transition.state))
+                })
+        });
+        of_stylesheets ||
+            self.scripted.borrow().iter().any(|animation| {
+                (animation.id_in_style().is_none() || animation.timing().read().is_paused()) &&
+                    animation
+                        .keyframe_effect()
+                        .and_then(|effect| effect.key())
+                        .is_some_and(|key| nodes.contains(&key.node))
+            })
     }
 
     pub(crate) fn has_events(&self) -> bool {
@@ -1149,7 +1188,25 @@ impl AnimationManager {
         }
 
         self.has_running_animations.set(new_value);
-        self.handle_animation_presence_or_pending_events_change(window);
+
+        // Sanderling: a script can force many layouts one after the other, in each of which a
+        // transition starts or ends. No frame comes in between, so the last state is enough. Each
+        // message wakes another thread.
+        if self.will_tell_presence.replace(true) {
+            return;
+        }
+        let trusted_window = Trusted::new(window);
+        window
+            .as_global_scope()
+            .task_manager()
+            .dom_manipulation_task_source()
+            .queue(task!(tell_presence_of_animations: move || {
+                let window = trusted_window.root();
+                let document = window.Document();
+                let manager = document.animation_manager();
+                manager.will_tell_presence.set(false);
+                manager.handle_animation_presence_or_pending_events_change(&window);
+            }));
     }
 
     fn handle_animation_presence_or_pending_events_change(&self, window: &Window) {
@@ -1532,6 +1589,13 @@ impl AnimationManager {
                 },
             };
 
+            // Sanderling: for scripts, those of view transitions happen on the root.
+            let transition_part = node.downcast::<Element>().and_then(transition_part_of);
+            let (node, pseudo_element) = match transition_part {
+                Some((root, part)) => (DomRoot::upcast(root), Some(part)),
+                None => (node, event.pseudo_element),
+            };
+
             let event_atom = match event.event_type {
                 TransitionOrAnimationEventType::AnimationEnd => atom!("animationend"),
                 TransitionOrAnimationEventType::AnimationStart => atom!("animationstart"),
@@ -1550,8 +1614,7 @@ impl AnimationManager {
 
             let property_or_animation_name =
                 TracedDOMString::from(event.property_or_animation_name).root();
-            let pseudo_element = event
-                .pseudo_element
+            let pseudo_element = pseudo_element
                 .map_or_else(DOMString::new, |pseudo_element| {
                     DOMString::from(pseudo_element.to_css_string())
                 });

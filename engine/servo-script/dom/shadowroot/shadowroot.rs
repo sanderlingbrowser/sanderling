@@ -68,6 +68,9 @@ use crate::dom::window::Window;
 pub(crate) enum IsUserAgentWidget {
     No,
     Yes,
+    /// Sanderling: the tree is shown after the host's own children instead of in place of them.
+    /// For the pseudo-elements of a view transition.
+    BesideChildren,
 }
 
 /// <https://dom.spec.whatwg.org/#interface-shadowroot>
@@ -98,6 +101,7 @@ pub(crate) struct ShadowRoot {
     slots: DomRefCell<HashMap<TracedDOMString, Vec<Dom<HTMLSlotElement>>>>,
 
     is_user_agent_widget: bool,
+    is_beside_children: bool,
 
     /// <https://dom.spec.whatwg.org/#shadowroot-declarative>
     declarative: Cell<bool>,
@@ -147,7 +151,8 @@ impl ShadowRoot {
             clonable,
             available_to_element_internals: Cell::new(false),
             slots: Default::default(),
-            is_user_agent_widget: is_user_agent_widget == IsUserAgentWidget::Yes,
+            is_beside_children: is_user_agent_widget == IsUserAgentWidget::BesideChildren,
+            is_user_agent_widget: is_user_agent_widget != IsUserAgentWidget::No,
             declarative: Cell::new(false),
             serializable: Cell::new(false),
             delegates_focus: Cell::new(false),
@@ -265,6 +270,15 @@ impl ShadowRoot {
     pub(crate) fn invalidate_stylesheets(&self, no_gc: &NoGC) {
         self.document.invalidate_shadow_roots_stylesheets();
         self.author_styles.borrow_mut().stylesheets.force_dirty();
+        // Sanderling: the page around it does not change.
+        if self.is_beside_children {
+            for child in self.upcast::<Node>().children() {
+                if let Some(element) = child.downcast::<Element>() {
+                    element.restyle_with_descendants(no_gc);
+                }
+            }
+            return;
+        }
         // Mark the host element dirty so a reflow will be performed.
         self.Host().upcast::<Node>().dirty(no_gc, NodeDamage::Style);
 
@@ -334,6 +348,11 @@ impl ShadowRoot {
 
     pub(crate) fn is_user_agent_widget(&self) -> bool {
         self.is_user_agent_widget
+    }
+
+    /// Sanderling: see [`IsUserAgentWidget::BesideChildren`].
+    pub(crate) fn is_beside_children(&self) -> bool {
+        self.is_beside_children
     }
 
     pub(crate) fn set_declarative(&self, declarative: bool) {
@@ -719,6 +738,10 @@ impl<'dom> LayoutDom<'dom, ShadowRoot> {
     #[inline]
     pub(crate) fn is_user_agent_widget(&self) -> bool {
         self.unsafe_get().is_user_agent_widget()
+    }
+
+    pub(crate) fn is_beside_children(&self) -> bool {
+        self.unsafe_get().is_beside_children()
     }
 
     // FIXME(nox): This uses the dreaded borrow_mut_for_layout so this should

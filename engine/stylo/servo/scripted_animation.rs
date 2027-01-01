@@ -97,6 +97,12 @@ pub struct ScriptedTiming {
 }
 
 impl ScriptedTiming {
+    /// Whether the time stands still because a script wants it to, also after the end.
+    pub fn is_paused(&self) -> bool {
+        self.is_pause_pending
+            || (self.start_time.is_none() && self.hold_time.is_some() && !self.is_play_pending)
+    }
+
     /// An animation that is nowhere yet.
     pub fn idle() -> Self {
         Self {

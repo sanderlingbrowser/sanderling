@@ -99,3 +99,10 @@ Navigator includes NavigatorAutomationInformation;
 partial interface Navigator {
   readonly attribute long maxTouchPoints;
 };
+
+// https://w3c.github.io/gpc/#javascript-property-to-detect-preference
+interface mixin GlobalPrivacyControl {
+  readonly attribute boolean globalPrivacyControl;
+};
+Navigator includes GlobalPrivacyControl;
+WorkerNavigator includes GlobalPrivacyControl;

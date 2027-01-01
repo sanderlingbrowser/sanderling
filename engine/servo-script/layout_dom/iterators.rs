@@ -35,6 +35,8 @@ impl<'dom> Iterator for ReverseChildrenIterator<'dom> {
 pub enum ServoLayoutNodeChildrenIterator<'dom> {
     /// Iterating over the children of a node
     Node(Option<ServoLayoutNode<'dom>>),
+    /// Sanderling: the children, then those of a shadow root that is shown beside them.
+    NodeAndShadowTree(Option<ServoLayoutNode<'dom>>, Option<ServoLayoutNode<'dom>>),
     /// Iterating over the assigned nodes of a `HTMLSlotElement`
     Slottables(<Vec<ServoDangerousStyleNode<'dom>> as IntoIterator>::IntoIter),
 }
@@ -44,6 +46,13 @@ impl<'dom> ServoLayoutNodeChildrenIterator<'dom> {
     pub(super) fn new_for_flat_tree(parent: ServoLayoutNode<'dom>) -> Self {
         if let Some(element) = parent.as_element() {
             if let Some(shadow) = element.shadow_root() {
+                if shadow.is_beside_children() {
+                    let in_shadow_tree = shadow.as_node().layout_node();
+                    return Self::NodeAndShadowTree(
+                        unsafe { parent.dangerous_first_child() },
+                        unsafe { in_shadow_tree.dangerous_first_child() },
+                    );
+                }
                 return Self::new_for_flat_tree(shadow.as_node().layout_node());
             };
 
@@ -74,6 +83,14 @@ impl<'dom> Iterator for ServoLayoutNodeChildrenIterator<'dom> {
                 let next_sibling = unsafe { (*node)?.dangerous_next_sibling() };
                 std::mem::replace(node, next_sibling)
             },
+            Self::NodeAndShadowTree(node, in_shadow_tree) => {
+                if node.is_none() {
+                    *node = in_shadow_tree.take();
+                }
+                #[expect(unsafe_code)]
+                let next_sibling = unsafe { (*node)?.dangerous_next_sibling() };
+                std::mem::replace(node, next_sibling)
+            },
             Self::Slottables(slots) => slots.next().map(|node| node.layout_node()),
         }
     }
@@ -94,6 +111,11 @@ pub enum DOMDescendantIterator<'dom> {
     /// Iterating over the children of a node, including children of a potential
     /// [ShadowRoot](crate::dom::shadow_root::ShadowRoot)
     Children(DomChildren<ServoDangerousStyleNode<'dom>>),
+    /// Sanderling: the children, then those of a shadow root that is shown beside them.
+    ChildrenAndShadowTree(
+        DomChildren<ServoDangerousStyleNode<'dom>>,
+        DomChildren<ServoDangerousStyleNode<'dom>>,
+    ),
     /// Iterating over the content's of a [`<slot>`](HTMLSlotElement) element.
     Slottables {
         slot: ServoDangerousStyleElement<'dom>,
@@ -107,6 +129,9 @@ impl<'dom> Iterator for DOMDescendantIterator<'dom> {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Children(children) => children.next(),
+            Self::ChildrenAndShadowTree(children, in_shadow_tree) => {
+                children.next().or_else(|| in_shadow_tree.next())
+            },
             Self::Slottables { slot, index } => {
                 let slottables = slot.slotted_nodes();
                 let slot = slottables.get(*index)?;

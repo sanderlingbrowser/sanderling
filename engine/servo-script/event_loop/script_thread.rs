@@ -166,6 +166,7 @@ use crate::dom::types::SharedWorker;
 use crate::dom::userscripts::compile_common_scripts;
 #[cfg(feature = "webgpu")]
 use crate::dom::webgpu::identityhub::IdentityHub;
+use crate::dom::viewtransition::PageBefore;
 use crate::dom::window::Window;
 use crate::dom::windowproxy::{CreatorBrowsingContextInfo, WindowProxy};
 #[cfg(feature = "devtools")]
@@ -176,6 +177,7 @@ use crate::event_loop::script_mutation_observers::ScriptMutationObservers;
 use crate::event_loop::script_window_proxies::ScriptWindowProxies;
 use crate::event_loop::slow_steps::Step;
 use crate::event_loop::svg_font::SvgFontResolver;
+use crate::event_loop::page_transitions::WaitingPage;
 use crate::event_loop::webdriver_handlers::{self, jsval_to_webdriver};
 use crate::event_loop::{known_cookies, known_storage};
 use crate::fetch::network_listener::submit_timing;
@@ -370,7 +372,7 @@ pub struct ScriptThread {
     webview_states: RefCell<FxHashMap<WebViewId, Weak<WebViewState>>>,
 
     /// The documents for pipelines managed by this thread
-    documents: DomRefCell<DocumentCollection>,
+    pub(super) documents: DomRefCell<DocumentCollection>,
 
     /// The window proxies known by this thread
     window_proxies: Rc<ScriptWindowProxies>,
@@ -381,7 +383,7 @@ pub struct ScriptThread {
     stopped_early: DomRefCell<FxHashMap<PipelineId, Vec<PipelineId>>>,
 
     /// A list of data pertaining to loads that have not yet received a network response
-    incomplete_loads: DomRefCell<Vec<InProgressLoad>>,
+    pub(super) incomplete_loads: DomRefCell<Vec<InProgressLoad>>,
 
     /// A vector containing parser contexts which have not yet been fully processed
     incomplete_parser_contexts: IncompleteParserContexts,
@@ -400,7 +402,7 @@ pub struct ScriptThread {
 
     /// A [`ScriptThreadSenders`] that holds all outgoing sending channels necessary to communicate
     /// to other parts of Servo.
-    senders: ScriptThreadSenders,
+    pub(super) senders: ScriptThreadSenders,
 
     /// A handle to the resource thread. This is an `Arc` to avoid running out of file descriptors if
     /// there are many iframes.
@@ -448,7 +450,7 @@ pub struct ScriptThread {
 
     /// Cross-process access to `Paint`'s API.
     #[no_trace]
-    paint_api: CrossProcessPaintApi,
+    pub(super) paint_api: CrossProcessPaintApi,
 
     /// Periodically print out on which events script threads spend their processing time.
     profile_script_events: bool,
@@ -557,6 +559,13 @@ pub struct ScriptThread {
     /// garbage before this.
     next_collection: Cell<Option<Instant>>,
 
+    /// Added for Sanderling: pages that have arrived, but wait until the page before is painted for a
+    /// view transition.
+    #[no_trace]
+    pub(super) waiting_pages: RefCell<Vec<WaitingPage>>,
+    /// Added for Sanderling: what pages that are about to be shown get from the ones before.
+    #[no_trace]
+    pub(super) pages_before: RefCell<Vec<(PipelineId, PageBefore)>>,
     /// Added for Sanderling: when [`Self::collect_while_idle`] may collect again, and how long that
     /// is likely to take.
     next_idle_collection: Cell<(Option<Instant>, Duration)>,
@@ -1271,6 +1280,8 @@ impl ScriptThread {
                     incomplete_loads: DomRefCell::new(vec![]),
                     incomplete_parser_contexts: IncompleteParserContexts(RefCell::new(vec![])),
                     page_fetches: Default::default(),
+                    waiting_pages: Default::default(),
+                    pages_before: Default::default(),
                     senders,
                     receivers,
                     image_cache_factory,
@@ -1969,12 +1980,21 @@ impl ScriptThread {
             // documents aren't currently correctly set to the visible state when navigating
 
             // doc's rendering is suppressed for view transitions; or
-            // TODO
+            // Sanderling: part of `is_render_blocked`.
 
             // doc's node navigable doesn't currently have a rendering opportunity.
             //
             // This is implicitly the case when we call this method
             {
+                // Sanderling: the page may wait for input while it changes itself.
+                if document.root_while_rendering_is_suppressed().is_some() {
+                    self.process_pending_input_events(cx, *pipeline_id);
+                }
+                continue;
+            }
+
+            // > 5. For each doc of docs, reveal doc.
+            if !document.has_been_revealed() && !self.reveal(cx, &document) {
                 continue;
             }
 
@@ -1983,7 +2003,7 @@ impl ScriptThread {
             document.clear_rendering_update_reasons();
             document.use_arrived_fonts();
 
-            // TODO(#31581): The steps in the "Revealing the document" section need to be implemented
+            // Sanderling: see `reveal`, above.
             // `process_pending_input_events` handles the focusing steps as well as other events
             // from `Paint`.
 
@@ -2059,8 +2079,10 @@ impl ScriptThread {
             // > focus changed during ongoing navigation to false.
             document.focus_handler().perform_focus_fixup_rule(cx);
 
-            // TODO: Perform pending transition operations from
-            // https://drafts.csswg.org/css-view-transitions/#perform-pending-transition-operations.
+            // <https://drafts.csswg.org/css-view-transitions/#perform-pending-transition-operations>
+            if let Some(transition) = document.active_view_transition() {
+                transition.perform_pending_operations(cx);
+            }
 
             // > 19. For each doc of docs, run the update intersection observations steps for doc,
             // > passing in the relative high resolution time given now and
@@ -2083,6 +2105,10 @@ impl ScriptThread {
             // > doc and its node navigable to reflect the current state.
             if document.update_the_rendering(cx).0.needs_frame() {
                 webviews_generating_frames.insert(document.webview_id());
+            }
+            document.delete_old_transition_pictures();
+            if let Some(transition) = document.active_view_transition() {
+                transition.page_was_painted();
             }
             document.load_lazy_images_in_view(cx);
 
@@ -2237,6 +2263,7 @@ impl ScriptThread {
                 document.is_render_blocked() ||
                 document.waiting_on_canvas_image_updates() ||
                 window.layout_blocked() ||
+                script_thread.waits_to_be_revealed(document) ||
                 !script_thread.is_time_to_render_while_loading()
             {
                 return;
@@ -2825,6 +2852,7 @@ impl ScriptThread {
             pipeline_id: new.pipeline,
             origin: new.origin.clone(),
             frame_place: Some(new.frame_place.clone()),
+            privacy_control: new.privacy_control,
             // Only pages of secure contexts can register one.
             inherited_secure_context: Some(true),
             inherited_upgrade_insecure_navigations_set: Default::default(),
@@ -3289,6 +3317,7 @@ impl ScriptThread {
             } => self.handle_register_paint_worklet(pipeline_id, name, properties, painter),
             MainThreadScriptMsg::Inactive => {},
             MainThreadScriptMsg::WakeUp => {},
+            MainThreadScriptMsg::ShowWaitingPages => self.show_waiting_pages(cx),
             MainThreadScriptMsg::ForwardEmbedderControlResponseFromFileManager(
                 control_id,
                 response,
@@ -4607,6 +4636,9 @@ impl ScriptThread {
             debug!("{pipeline_id}: Clearing animations");
             document.animation_manager().clear();
 
+            // The pictures of a view transition are not in the image cache.
+            document.leave_view_transition(cx);
+
             if !document.window_detached() && document.window().has_sent_to_host().get() {
                 let closed =
                     EmbedderMsg::WorldDocumentClosed(webview_id, WorldDocumentId(pipeline_id));
@@ -4639,6 +4671,7 @@ impl ScriptThread {
         }
 
         self.resume_replaced_document(cx, pipeline_id);
+        self.forget_transition_to(cx, webview_id, pipeline_id);
 
         // Prevent any further work for this Pipeline.
         self.task_queue
@@ -5125,6 +5158,7 @@ impl ScriptThread {
             document.start_in_hidden_tab();
         }
         document.set_parent_place(incomplete.load_data.parent_place);
+        document.set_privacy_control(incomplete.load_data.privacy_control);
         let policies = metadata.headers.as_deref().map(|headers| {
             let policies = headers.get_all("permissions-policy").iter();
             // What is not text makes the whole of it void.
@@ -5665,6 +5699,26 @@ impl ScriptThread {
             return;
         };
 
+        // Added for Sanderling.
+        if let Some(page) = (self.waiting_pages.borrow_mut().iter_mut())
+            .find(|page| page.pipeline_id == pipeline_id)
+        {
+            page.messages.push(message);
+            return;
+        }
+        let Some(message) = self.leave_page_for(cx, pipeline_id, message) else {
+            return;
+        };
+        self.handle_page_response(cx, pipeline_id, message);
+    }
+
+    /// Changed for Sanderling: this was part of [`Self::handle_navigation_response`].
+    pub(super) fn handle_page_response(
+        &self,
+        cx: &mut JSContext,
+        pipeline_id: PipelineId,
+        message: FetchResponseMsg,
+    ) {
         match message {
             FetchResponseMsg::ProcessResponse(_request_id, metadata) => {
                 self.handle_fetch_metadata(cx, pipeline_id, metadata)

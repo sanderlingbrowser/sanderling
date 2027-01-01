@@ -154,6 +154,9 @@ pub enum AnimationState {
     Canceled,
 }
 
+/// Sanderling: what stands for a duration of zero, in seconds.
+const SHORTEST_DURATION: f64 = 1e-5;
+
 impl AnimationState {
     /// Whether or not this state requires its owning animation to be ticked.
     fn needs_to_be_ticked(&self) -> bool {
@@ -697,18 +700,22 @@ impl Animation {
                 None,
             ),
         };
+        let duration = match self.duration <= SHORTEST_DURATION {
+            true => 0.,
+            false => self.duration,
+        };
         let timing = std::sync::Arc::new(RwLock::new(ScriptedTiming {
             start_time,
             hold_time,
             delay: self.delay,
-            duration: self.duration,
+            duration,
             iterations,
             direction: self.direction,
             fill_mode: self.fill_mode,
             given: GivenTimes {
                 delay: self.delay,
                 end_delay: 0.,
-                duration: Some(self.duration),
+                duration: Some(duration),
             },
             ..ScriptedTiming::idle()
         }));
@@ -801,18 +808,11 @@ impl Animation {
 
     /// Whether or not this animation is cancelled by changes from a new style.
     fn is_cancelled_in_new_style(&self, new_style: &Arc<ComputedValues>) -> bool {
-        let new_ui = new_style.get_ui();
-        let index = new_ui
+        // Changed for Sanderling: one without a duration is not cancelled, but at its end.
+        !new_style
+            .get_ui()
             .animation_name_iter()
-            .position(|animation_name| Some(&self.name) == animation_name.as_atom());
-        let index = match index {
-            Some(index) => index,
-            None => return true,
-        };
-
-        // Changed for Sanderling: `auto` is as long as a timeline that follows scrolling.
-        new_ui.animation_duration_mod(index).seconds() == 0.
-            && new_ui.animation_timeline_mod(index).is_auto()
+            .any(|animation_name| Some(&self.name) == animation_name.as_atom())
     }
 
     /// Given the current time, advances this animation to the next iteration,
@@ -2166,6 +2166,7 @@ pub fn start_transitions_if_applicable(
     let mut transition_properties = new_style.transition_properties().collect::<Vec<_>>();
     transition_properties.reverse();
 
+    let different = AnimationValue::different_longhands(old_style, new_style);
     let mut properties_that_transition = PropertyDeclarationIdSet::default();
     for transition in transition_properties {
         let physical_property = transition
@@ -2177,6 +2178,21 @@ pub fn start_transitions_if_applicable(
         }
 
         properties_that_transition.insert(physical_property);
+
+        // Sanderling: nothing starts, ends or turns around for a property that stays as it is and
+        // has no transition. With `transition: all` that is nearly every one.
+        let is_different = match physical_property {
+            PropertyDeclarationId::Longhand(id) => different.contains(id),
+            PropertyDeclarationId::Custom(..) => true,
+        };
+        if !is_different
+            && !animation_state.transitions.iter().any(|transition| {
+                transition.property_animation.property_id() == physical_property
+            })
+        {
+            continue;
+        }
+
         animation_state.start_transition_if_applicable(
             context,
             &physical_property,
@@ -2187,6 +2203,33 @@ pub fn start_transitions_if_applicable(
     }
 
     properties_that_transition
+}
+
+/// Added for Sanderling: whether a property with a transition has another value than before, so that
+/// an element without any transitions yet may need one.
+pub fn may_start_transitions(old_style: &ComputedValues, new_style: &ComputedValues) -> bool {
+    use crate::values::computed::TransitionProperty;
+
+    let different = AnimationValue::different_longhands(old_style, new_style);
+    let ui = new_style.get_ui();
+    (0..ui.transition_property_count()).any(|index| match ui.transition_property_at(index) {
+        TransitionProperty::Custom(name) => AnimationValue::is_different_for(
+            PropertyDeclarationId::Custom(&name),
+            old_style,
+            new_style,
+        ),
+        TransitionProperty::Unsupported(..) => false,
+        TransitionProperty::NonCustom(..) if different.is_empty() => false,
+        TransitionProperty::NonCustom(id) => {
+            let is_different = |id: LonghandId| {
+                different.contains(id.to_physical(new_style.writing_mode))
+            };
+            match id.longhand_or_shorthand() {
+                Ok(longhand) => is_different(longhand),
+                Err(shorthand) => shorthand.longhands().any(is_different),
+            }
+        },
+    })
 }
 
 /// Triggers animations for a given node looking at the animation property
@@ -2210,10 +2253,13 @@ pub fn maybe_start_animations<E>(
         debug!("maybe_start_animations: name={}", name);
         let timeline = style.animation_timeline_mod(i);
         let given_duration = style.animation_duration_mod(i);
-        let duration = given_duration.seconds() as f64;
-        if duration == 0. && timeline.is_auto() {
-            continue;
-        }
+        // Changed for Sanderling: an animation without a duration has its end at once, which can stay,
+        // and tells the page so.
+        let is_at_end = given_duration.seconds() == 0. && timeline.is_auto();
+        let duration = match is_at_end {
+            true => SHORTEST_DURATION,
+            false => given_duration.seconds() as f64,
+        };
 
         let Some(mut keyframe_animation) = context.stylist.lookup_keyframes(name, element) else {
             continue;
@@ -2256,7 +2302,16 @@ pub fn maybe_start_animations<E>(
         let delay = style.animation_delay_mod(i).seconds() as f64;
 
         let iteration_count = style.animation_iteration_count_mod(i);
-        let iteration_state = if iteration_count.0.is_infinite() {
+        let iteration_state = if is_at_end {
+            // Only the direction of the last one matters.
+            let count = iteration_count.0 as f64;
+            let count = match count.is_infinite() {
+                true => 1.,
+                false if count > 2. => count - 2. * ((count / 2.).ceil() - 1.),
+                false => count,
+            };
+            KeyframesIterationState::Finite(0.0, count)
+        } else if iteration_count.0.is_infinite() {
             KeyframesIterationState::Infinite(0.0)
         } else {
             KeyframesIterationState::Finite(0.0, iteration_count.0 as f64)
@@ -2274,7 +2329,10 @@ pub fn maybe_start_animations<E>(
         };
 
         let now = context.current_time_for_animations;
-        let started_at = now + delay;
+        let started_at = match is_at_end {
+            true => now + delay - 3. * duration,
+            false => now + delay,
+        };
         let starting_progress = match duration {
             0. => 0.,
             _ => (now - started_at) / duration,

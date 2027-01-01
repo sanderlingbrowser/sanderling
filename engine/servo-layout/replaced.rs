@@ -11,6 +11,7 @@ use embedder_traits::ViewportDetails;
 use euclid::{Scale, Size2D};
 use layout_api::{
     IFrameSize, LayoutElement, LayoutImageDestination, LayoutNode, MediaFrameColor, SVGElementData,
+    TransitionPicture,
 };
 use malloc_size_of_derive::MallocSizeOf;
 use net_traits::image_cache::{Image, ImageOrMetadataAvailable, InlineSvgBox};
@@ -195,6 +196,8 @@ pub(crate) enum ReplacedContentKind {
         id: Uuid,
     },
     Audio,
+    /// Sanderling: an old or a new picture of a view transition.
+    Transition(TransitionPicture),
 }
 
 impl ReplacedContentKind {
@@ -202,6 +205,7 @@ impl ReplacedContentKind {
         !matches!(
             self,
             ReplacedContentKind::Audio |
+                ReplacedContentKind::Transition(..) |
                 ReplacedContentKind::IFrame(..) |
                 ReplacedContentKind::Canvas(..)
         )
@@ -264,6 +268,11 @@ impl ReplacedContents {
                     ratio: None,
                 };
                 (ReplacedContentKind::Audio, natural_size)
+            } else if let Some(picture) = node.transition_picture() {
+                (
+                    ReplacedContentKind::Transition(picture),
+                    NaturalSizes::from_width_and_height(picture.size.width, picture.size.height),
+                )
             } else {
                 return Self::from_content_property(node, context);
             }
@@ -709,6 +718,46 @@ impl ReplacedContents {
                 )]
             },
             ReplacedContentKind::Audio => vec![],
+            ReplacedContentKind::Transition(picture) => {
+                if picture.size.is_empty() && picture.area.is_empty() {
+                    return vec![];
+                }
+                let scale = |drawn: Au, natural: f32| match natural {
+                    0. => 1.,
+                    _ => drawn.to_f32_px() / natural,
+                };
+                let x = scale(rect.size.width, picture.size.width);
+                let y = scale(rect.size.height, picture.size.height);
+                let area = picture.area.scale(x, y);
+                let drawn_area = PhysicalRect::new(
+                    PhysicalPoint::new(
+                        rect.origin.x + Au::from_f32_px(area.origin.x),
+                        rect.origin.y + Au::from_f32_px(area.origin.y),
+                    ),
+                    PhysicalSize::new(
+                        Au::from_f32_px(area.size.width),
+                        Au::from_f32_px(area.size.height),
+                    ),
+                );
+                vec![FragmentAndLogicalRect::new(
+                    Fragment::Image(Arc::new(ImageFragment {
+                        base,
+                        style: style.clone().into(),
+                        selected_style: self.selected_style.clone(),
+                        clip,
+                        drawn_area: Some(drawn_area),
+                        image_key: Some(picture.key),
+                        color: None,
+                        showing_broken_image_icon: false,
+                        url: None,
+                        load_time: None,
+                        natural_width: self.natural_size.width,
+                        natural_height: self.natural_size.height,
+                        selected: self.selected.clone(),
+                    })),
+                    logical_rect(rect),
+                )]
+            },
         }
     }
 

@@ -387,6 +387,7 @@ impl HTMLIFrameElement {
 
         let window = self.owner_window();
         load_data.parent_place = Some(window.Document().frame_place());
+        load_data.privacy_control = window.Document().privacy_control();
         load_data.frame_features = Some(self.features(&window.Document()));
         let old_pipeline_id = self.pipeline_id();
         let new_pipeline_id = PipelineId::new();

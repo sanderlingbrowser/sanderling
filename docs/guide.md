@@ -60,6 +60,8 @@ Printing shows the sheets first, as they will come out. It uses the styles that 
 
 A right click on a picture, a video or a link saves it, and one on the page saves the whole page, as does Ctrl+S. What is saved is the file as the site has it. This also finds pictures and videos that lie under a link, a shade or a player's buttons, and pictures in the background. "Copy image" copies the picture itself, "Copy video link" the address of the video. Videos that a script puts together from pieces, as on YouTube, are no files and cannot be saved. On sites that block the right click, hold Shift. A page becomes one HTML file with its pictures, styles and fonts in it, as it looks at that moment. It has no scripts, asks nobody for anything when you open it, and its videos are left out (`src/saving`).
 
+A right click on selected text offers a search for it with your search engine, in a new tab. One on a picture offers "Search image with Google Lens". Google then gets the address of the picture, nothing else, and fetches the picture itself. So the entry is missing for pictures that have no address on the internet, such as those of a device in your network, and a picture that only shows after a sign-in may not be found.
+
 Files can be dragged from other programs onto a page that takes them, such as an upload box. A page learns their names and contents only once you let go. Where a page does not want them, they open in new tabs. This does not work on Linux with Wayland yet (`src/browser/dropping.rs`).
 
 "Make default" in the settings, under "General", has links from other programs open in Sanderling. On Windows it opens the system's settings, where you make the choice, because Windows lets no program do that by itself. On a Mac, choose Sanderling in the system settings under "Desktop & Dock".
@@ -135,6 +137,14 @@ A page can open a window or a tab only right after a click or a key press in it,
 While ad blocking is on, a window that EasyList names is blocked even after a click, and a new tab that goes to such an address before the user has done anything in it closes again.
 
 The browser counts the clicks that it has sent to a page, and does not rely on what the page's process says (`src/pop_ups.rs`, `src/tabs.rs`). `cargo test --release --test pop_ups` tries it with real clicks.
+
+## Global Privacy Control
+
+Sanderling tells sites not to sell or share your data, from the start, with [Global Privacy Control](https://globalprivacycontrol.org/). "Tell sites not to sell or share my data" in the settings, under "Privacy and security", turns it off (`"privacy_control": false` in `settings.json`). While it is on, every request says `Sec-GPC: 1`, and `navigator.globalPrivacyControl` is `true` for the scripts of pages and their workers. It asks each site you visit not to sell your personal data, nor to share it with others for advertising. In California, Colorado and some other US states, many companies have to treat that as your legal request. Elsewhere, and with companies that those laws leave out, it is a wish that a site can ignore. It blocks nothing by itself; that is what the ad blocker is for.
+
+It counts from the next time a page is loaded: one that is open stays as it is, with its frames and workers, so that its requests and its scripts never say different things. Private windows that are open keep what was set when the first of them opened.
+
+`engine/servo-net-traits/page_policies.rs` keeps which page sends it, and `cargo test --release --test privacy_control` tries it.
 
 ## For AI agents
 

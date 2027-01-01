@@ -219,6 +219,8 @@ struct Record {
     is_secret: Option<Box<Asked>>,
     /// Whether nobody has opened this page yet.
     is_early_page: bool,
+    /// What is said in a WebSocket before it was told that the server has answered. `None` after that.
+    before_answer: Option<Vec<What>>,
 }
 
 /// A file that was asked for ahead, or by the page itself. The other may still come.
@@ -744,6 +746,7 @@ fn note(state: &mut State, tab: WebViewId, request: &Request) {
         redirect: None,
         is_secret: None,
         is_early_page: is_early && request.destination == Destination::Document,
+        before_answer: (kind == WEB_SOCKET).then(Vec::new),
     };
     if is_secret {
         record.is_secret = Some(asked);
@@ -861,8 +864,13 @@ fn describe(record: &Record, response: &Response, is_download: bool) -> Answered
 /// The page gets this answer, after all that can still stop it. `is_download` is only asked for if
 /// somebody wants to know.
 pub(crate) fn answered(request: &Request, response: &Response, is_download: impl FnOnce() -> bool) {
-    if !is_on() || response.is_network_error() || redirect_of_page(request, response).is_some() {
+    if !is_on() || response.is_network_error() {
         return;
+    }
+    if let Some(to) = redirect_of_page(request, response) {
+        // Not only when the request has ended: the page's thread may have asked for the next address
+        // by then, and that would look like a request of its own.
+        return redirected(request, response, to);
     }
     // Not while the state is locked.
     let is_download = is_download();
@@ -883,7 +891,15 @@ pub(crate) fn answered(request: &Request, response: &Response, is_download: impl
         answer.source = Source::Early;
         state.tell(tab, name.clone(), What::Sent(page.sent));
     }
-    state.tell(tab, name, What::Answered(answer));
+    state.tell(tab, name.clone(), What::Answered(answer));
+    // The WebSocket is open already, and can even be closed again.
+    let record = state.records.get_mut(&request.id);
+    for what in record.and_then(|record| record.before_answer.take()).unwrap_or_default() {
+        if matches!(what, What::Closed) {
+            state.records.remove(&request.id);
+        }
+        state.tell(tab, name.clone(), what);
+    }
 }
 
 /// The answer sends the request to another address, where [`asked`] tells about it.
@@ -1100,17 +1116,20 @@ impl Talk {
         };
         let mut state = state();
         // It may have begun before anybody watched.
-        let Some(record) = state.records.get(&self.0) else {
+        let Some(record) = state.records.get_mut(&self.0) else {
             return;
         };
         let (tab, name) = (record.tab, record.name.clone());
-        let words = Words {
+        let words = What::Said(Words {
             is_from_page,
             is_text,
             bytes: bytes[..bytes.len().min(LONGEST_WORDS)].to_vec(),
             length: bytes.len(),
-        };
-        state.tell(tab, name, What::Said(words));
+        });
+        match &mut record.before_answer {
+            Some(before) => before.push(words),
+            None => state.tell(tab, name, words),
+        }
     }
 }
 
@@ -1118,7 +1137,11 @@ impl Drop for Talk {
     fn drop(&mut self) {
         if is_on() {
             let mut state = state();
-            if let Some(record) = state.records.remove(&self.0) {
+            if let Some(record) = state.records.get_mut(&self.0)
+                && let Some(before) = &mut record.before_answer
+            {
+                before.push(What::Closed);
+            } else if let Some(record) = state.records.remove(&self.0) {
                 state.tell(record.tab, record.name, What::Closed);
             }
         }

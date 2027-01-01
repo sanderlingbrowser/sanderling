@@ -545,7 +545,8 @@ impl BoxFragment {
             !has_clip_path &&
             !has_mask &&
             box_style.isolation != ComputedIsolation::Isolate &&
-            !has_mix_blend_mode;
+            !has_mix_blend_mode &&
+            !style.has_transition_name();
 
         let extends_3d = is_transformable && used_preserve_3d;
 
@@ -575,6 +576,7 @@ impl BoxFragment {
             has_mask ||
             box_style.isolation == ComputedIsolation::Isolate ||
             is_root ||
+            style.has_transition_name() ||
             in_top_layer;
 
         let is_stacking_container = !establishes_sc && position != ComputedPosition::Static;

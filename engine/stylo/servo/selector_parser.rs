@@ -62,6 +62,13 @@ pub enum PseudoElement {
     SliderTrack,
     MozProgressBar,
 
+    // Sanderling: the pictures of a view transition, elements in a shadow tree of the root.
+    ViewTransition,
+    ViewTransitionGroup(TransitionPart),
+    ViewTransitionImagePair(TransitionPart),
+    ViewTransitionOld(TransitionPart),
+    ViewTransitionNew(TransitionPart),
+
     // Sanderling: the parts of scroll bars. Layout asks for their styles when it paints one. Pages
     // name the last four together with the others, but nothing is drawn for them.
     WebkitScrollbar,
@@ -86,7 +93,119 @@ pub enum PseudoElement {
 }
 
 /// The count of all pseudo-elements.
-pub const PSEUDO_COUNT: usize = PseudoElement::ServoTableWrapper as usize + 1;
+pub const PSEUDO_COUNT: usize = PseudoElement::ServoTableWrapper.index() + 1;
+
+/// Sanderling: the name and the classes that a pseudo-element of a view transition has, or that a
+/// selector asks for (`::view-transition-group(name.class)`). Pseudo-elements are copied in many
+/// places, so this is the number of an entry in a table that lives as long as the process. Pages
+/// use few names, and each is kept once.
+#[derive(
+    Clone, Copy, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize, ToShmem,
+)]
+pub struct TransitionPart(u32);
+
+/// A name (the empty atom for `*`), then the classes.
+type NameAndClasses = Box<[Atom]>;
+
+#[derive(Default)]
+struct TransitionParts {
+    entries: Vec<std::sync::Arc<NameAndClasses>>,
+    numbers: FxHashMap<std::sync::Arc<NameAndClasses>, u32>,
+}
+
+static TRANSITION_PARTS: std::sync::LazyLock<std::sync::RwLock<TransitionParts>> =
+    std::sync::LazyLock::new(Default::default);
+
+impl TransitionPart {
+    /// The part with this name and these classes. Without a name it stands for all of them.
+    pub fn new(name: Option<&Atom>, classes: &[Atom]) -> Self {
+        let entry: NameAndClasses = std::iter::once(name.cloned().unwrap_or_else(|| atom!("")))
+            .chain(classes.iter().cloned())
+            .collect();
+        if let Some(number) = TRANSITION_PARTS.read().unwrap().numbers.get(&entry) {
+            return Self(*number);
+        }
+        let parts = &mut *TRANSITION_PARTS.write().unwrap();
+        let entry = std::sync::Arc::new(entry);
+        Self(*parts.numbers.entry(entry).or_insert_with_key(|entry| {
+            parts.entries.push(entry.clone());
+            parts.entries.len() as u32 - 1
+        }))
+    }
+
+    fn entry(self) -> std::sync::Arc<NameAndClasses> {
+        TRANSITION_PARTS.read().unwrap().entries[self.0 as usize].clone()
+    }
+
+    /// The name, unless this stands for all names.
+    pub fn name(self) -> Option<Atom> {
+        Some(self.entry()[0].clone()).filter(|name| *name != atom!(""))
+    }
+
+    /// Whether an element with this name and these classes is one that `selector` asks for.
+    pub fn is_matched_by(self, selector: Self) -> bool {
+        if self == selector {
+            return true;
+        }
+        let (own, wanted) = (self.entry(), selector.entry());
+        (wanted[0] == atom!("") || wanted[0] == own[0]) &&
+            wanted[1..].iter().all(|class| own[1..].contains(class))
+    }
+
+    /// <https://drafts.csswg.org/css-view-transitions-2/#typedef-pt-name-and-class-selector>
+    fn parse(input: &mut CssParser, is_selector: bool) -> Result<Self, ParseError> {
+        use crate::values::CustomIdent;
+        use cssparser::Token;
+        input.skip_whitespace();
+        let has_star = is_selector && input.try_parse(|input| input.expect_delim('*')).is_ok();
+        let name = if has_star {
+            None
+        } else {
+            input
+                .try_parse(|input| CustomIdent::parse(input, &[]))
+                .ok()
+                .map(|name| name.0)
+        };
+        let mut classes = Vec::new();
+        while is_selector {
+            let class = input.try_parse(|input| {
+                match input.next_including_whitespace()? {
+                    Token::Delim('.') => (),
+                    _ => return Err(ParseError::unexpected_token()),
+                }
+                if input.try_parse(|input| input.expect_whitespace()).is_ok() {
+                    return Err(ParseError::unexpected_token());
+                }
+                CustomIdent::parse(input, &[])
+            });
+            match class {
+                Ok(class) => classes.push(class.0),
+                Err(_) => break,
+            }
+        }
+        if name.is_none() && !has_star && classes.is_empty() {
+            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+        }
+        Ok(Self::new(name.as_ref(), &classes))
+    }
+
+    fn write<W: fmt::Write>(self, function: &str, dest: &mut W) -> fmt::Result {
+        let entry = self.entry();
+        dest.write_str("::view-transition-")?;
+        dest.write_str(function)?;
+        dest.write_char('(')?;
+        if entry[0] == atom!("") {
+            dest.write_char('*')?;
+        } else {
+            serialize_identifier(&entry[0], dest)?;
+        }
+        for class in &entry[1..] {
+            dest.write_char('.')?;
+            serialize_identifier(class, dest)?;
+        }
+        dest.write_char(')')
+    }
+}
 
 impl ToCss for PseudoElement {
     fn to_css<W>(&self, dest: &mut W) -> fmt::Result
@@ -110,6 +229,11 @@ impl ToCss for PseudoElement {
             SliderTrack => "::slider-track",
             SliderThumb => "::slider-thumb",
             MozProgressBar => "::-moz-progress-bar",
+            ViewTransition => "::view-transition",
+            ViewTransitionGroup(part) => return part.write("group", dest),
+            ViewTransitionImagePair(part) => return part.write("image-pair", dest),
+            ViewTransitionOld(part) => return part.write("old", dest),
+            ViewTransitionNew(part) => return part.write("new", dest),
             WebkitScrollbar => "::-webkit-scrollbar",
             WebkitScrollbarThumb => "::-webkit-scrollbar-thumb",
             WebkitScrollbarTrack => "::-webkit-scrollbar-track",
@@ -135,7 +259,21 @@ impl ::selectors::parser::PseudoElement for PseudoElement {
     }
 
     fn accepts_state_pseudo_classes(&self) -> bool {
-        self.is_scroll_bar_part()
+        self.is_scroll_bar_part() || self.has_argument()
+    }
+
+    fn is_in_pseudo_element_tree(&self) -> bool {
+        self.has_argument()
+    }
+
+    fn specificity_count(&self) -> u32 {
+        match self {
+            Self::ViewTransitionGroup(part) |
+            Self::ViewTransitionImagePair(part) |
+            Self::ViewTransitionOld(part) |
+            Self::ViewTransitionNew(part) => (*part != TransitionPart::new(None, &[])) as u32,
+            _ => 1,
+        }
     }
 }
 
@@ -147,18 +285,92 @@ impl PseudoElement {
     #[inline]
     pub fn eager_index(&self) -> usize {
         debug_assert!(self.is_eager());
-        self.clone() as usize
+        self.index()
     }
 
     /// An index for this pseudo-element to be indexed in an enumerated array.
     #[inline]
-    pub fn index(&self) -> usize {
-        self.clone() as usize
+    pub const fn index(&self) -> usize {
+        // SAFETY: An enum that is `repr(u8)` starts with its number, also if it holds more.
+        unsafe { *(self as *const Self as *const u8) as usize }
+    }
+
+    /// Sanderling: whether this is a part of a view transition.
+    #[inline]
+    pub fn is_transition_part(&self) -> bool {
+        matches!(
+            self,
+            Self::ViewTransition |
+                Self::ViewTransitionGroup(..) |
+                Self::ViewTransitionImagePair(..) |
+                Self::ViewTransitionOld(..) |
+                Self::ViewTransitionNew(..)
+        )
+    }
+
+    /// Sanderling: whether the browser itself adds to the styles of this one.
+    #[inline]
+    pub fn is_named_view_transition(&self) -> bool {
+        matches!(self, Self::ViewTransitionGroup(..))
+    }
+
+    /// Sanderling: whether an element that stands for this pseudo-element is one that a selector
+    /// with `selector` is about.
+    #[inline]
+    pub fn is_matched_by(&self, selector: &Self) -> bool {
+        match (self, selector) {
+            (Self::ViewTransitionGroup(own), Self::ViewTransitionGroup(wanted)) |
+            (Self::ViewTransitionImagePair(own), Self::ViewTransitionImagePair(wanted)) |
+            (Self::ViewTransitionOld(own), Self::ViewTransitionOld(wanted)) |
+            (Self::ViewTransitionNew(own), Self::ViewTransitionNew(wanted)) => {
+                own.is_matched_by(*wanted)
+            },
+            _ => self == selector,
+        }
+    }
+
+    /// Sanderling: as scripts see it. Only selectors tell about classes.
+    pub fn without_classes(&self) -> Self {
+        let plain = |part: &TransitionPart| TransitionPart::new(part.name().as_ref(), &[]);
+        match self {
+            Self::ViewTransitionGroup(part) => Self::ViewTransitionGroup(plain(part)),
+            Self::ViewTransitionImagePair(part) => Self::ViewTransitionImagePair(plain(part)),
+            Self::ViewTransitionOld(part) => Self::ViewTransitionOld(plain(part)),
+            Self::ViewTransitionNew(part) => Self::ViewTransitionNew(plain(part)),
+            _ => *self,
+        }
+    }
+
+    /// Sanderling: the pseudo-element that a script names with this text, without the colons.
+    pub fn parse_transition_part(text: &str) -> Option<Self> {
+        if !crate::pref!("layout.css.view-transitions.enabled") {
+            return None;
+        }
+        if text.eq_ignore_ascii_case("view-transition") {
+            return Some(Self::ViewTransition);
+        }
+        let mut input = CssParser::new(text);
+        let name = input.expect_function().ok()?.as_ref().to_owned();
+        let part = input
+            .parse_nested_block(|input| TransitionPart::parse(input, false))
+            .ok()?;
+        input.expect_exhausted().ok()?;
+        Self::transition_part(&name, part)
+    }
+
+    fn transition_part(name: &str, part: TransitionPart) -> Option<Self> {
+        Some(match_ignore_ascii_case! { name,
+            "view-transition-group" => Self::ViewTransitionGroup(part),
+            "view-transition-image-pair" => Self::ViewTransitionImagePair(part),
+            "view-transition-old" => Self::ViewTransitionOld(part),
+            "view-transition-new" => Self::ViewTransitionNew(part),
+            _ => return None,
+        })
     }
 
     /// An array of `None`, one per pseudo-element.
     pub fn pseudo_none_array<T>() -> [Option<T>; PSEUDO_COUNT] {
-        Default::default()
+        std::array::from_fn(|_| None)
     }
 
     /// Creates a pseudo-element from an eager index.
@@ -166,7 +378,14 @@ impl PseudoElement {
     pub fn from_eager_index(i: usize) -> Self {
         const _: () = assert!(EAGER_PSEUDO_COUNT <= (u8::MAX as usize));
         assert!(i < EAGER_PSEUDO_COUNT);
-        let result: PseudoElement = unsafe { mem::transmute(i as u8) };
+        let result = [
+            PseudoElement::After,
+            PseudoElement::Before,
+            PseudoElement::Selection,
+            PseudoElement::FirstLetter,
+            PseudoElement::FirstLine,
+        ][i];
+        debug_assert_eq!(result.index(), i);
         debug_assert!(result.is_eager());
         result
     }
@@ -296,6 +515,11 @@ impl PseudoElement {
             | PseudoElement::SliderThumb
             | PseudoElement::SliderTrack
             | PseudoElement::MozProgressBar
+            | PseudoElement::ViewTransition
+            | PseudoElement::ViewTransitionGroup(..)
+            | PseudoElement::ViewTransitionImagePair(..)
+            | PseudoElement::ViewTransitionOld(..)
+            | PseudoElement::ViewTransitionNew(..)
             | PseudoElement::WebkitScrollbar
             | PseudoElement::WebkitScrollbarThumb
             | PseudoElement::WebkitScrollbarTrack
@@ -362,7 +586,7 @@ impl PseudoElement {
     /// Whether this pseudo-element takes an argument.
     #[inline]
     pub fn has_argument(&self) -> bool {
-        false
+        self.is_transition_part() && !matches!(self, Self::ViewTransition)
     }
 
     /// Whether this pseudo-element is the ::target-text pseudo.
@@ -385,6 +609,7 @@ impl PseudoElement {
     pub fn is_element_backed(&self) -> bool {
         use selectors::parser::PseudoElement;
         self.parses_as_element_backed()
+            || self.is_transition_part()
             || matches!(
                 self,
                 Self::Placeholder
@@ -413,6 +638,10 @@ pub struct CustomState(pub AtomIdent);
 #[allow(missing_docs)]
 pub enum NonTSPseudoClass {
     Active,
+    /// Sanderling: `:active-view-transition`.
+    ActiveViewTransition,
+    /// Sanderling: `:active-view-transition-type(a, b)`.
+    ActiveViewTransitionType(Box<[Atom]>),
     AnyLink,
     Autofill,
     Checked,
@@ -497,6 +726,17 @@ impl ToCss for NonTSPseudoClass {
 
         dest.write_str(match *self {
             Self::Active => ":active",
+            Self::ActiveViewTransition => ":active-view-transition",
+            Self::ActiveViewTransitionType(ref types) => {
+                dest.write_str(":active-view-transition-type(")?;
+                for (index, name) in types.iter().enumerate() {
+                    if index > 0 {
+                        dest.write_str(", ")?;
+                    }
+                    serialize_identifier(name, dest)?;
+                }
+                return dest.write_char(')');
+            },
             Self::AnyLink => ":any-link",
             Self::Autofill => ":autofill",
             Self::Checked => ":checked",
@@ -556,6 +796,9 @@ impl NonTSPseudoClass {
     pub fn state_flag(&self) -> ElementState {
         match *self {
             Self::Active => ElementState::ACTIVE,
+            Self::ActiveViewTransition | Self::ActiveViewTransitionType(_) => {
+                ElementState::ACTIVE_VIEW_TRANSITION
+            },
             Self::AnyLink => ElementState::VISITED_OR_UNVISITED,
             Self::Autofill => ElementState::AUTOFILL,
             Self::Checked => ElementState::CHECKED,
@@ -608,7 +851,7 @@ impl NonTSPseudoClass {
     /// Returns true if the given pseudoclass should trigger style sharing cache revalidation.
     pub fn needs_cache_revalidation(&self) -> bool {
         // Sanderling: only an element with a direction of its own has it in its state.
-        matches!(self, Self::Dir(_))
+        matches!(self, Self::Dir(_) | Self::ActiveViewTransitionType(_))
             || self.state_flag().is_empty() && !matches!(self, Self::Horizontal | Self::Vertical)
     }
 }
@@ -685,6 +928,8 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
     fn parse_non_ts_pseudo_class(&self, name: &str) -> Result<NonTSPseudoClass, ParseError> {
         let pseudo_class = match_ignore_ascii_case! { &name,
             "active" => NonTSPseudoClass::Active,
+            "active-view-transition" if crate::pref!("layout.css.view-transitions.enabled") =>
+                NonTSPseudoClass::ActiveViewTransition,
             "any-link" => NonTSPseudoClass::AnyLink,
             // Sanderling: with the older name too, on which whole lists of selectors would fail otherwise.
             "autofill" | "-webkit-autofill" => NonTSPseudoClass::Autofill,
@@ -758,6 +1003,12 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
         after_part: bool,
     ) -> Result<NonTSPseudoClass, ParseError> {
         let pseudo_class = match_ignore_ascii_case! { &name,
+            "active-view-transition-type" if crate::pref!("layout.css.view-transitions.enabled") => {
+                let types = parser.parse_comma_separated(|input| {
+                    crate::values::CustomIdent::parse(input, &[]).map(|name| name.0)
+                })?;
+                NonTSPseudoClass::ActiveViewTransitionType(types.into())
+            },
             "dir" => NonTSPseudoClass::Dir(Direction::parse(parser)?),
             "lang" if !after_part => {
                 NonTSPseudoClass::Lang(parser.expect_ident_or_string()?.as_ref().into())
@@ -805,6 +1056,9 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
             "-webkit-slider-thumb" => SliderThumb,
             "-webkit-slider-runnable-track" => SliderTrack,
             "-moz-progress-bar" => MozProgressBar,
+            "view-transition" if crate::pref!("layout.css.view-transitions.enabled") => {
+                ViewTransition
+            },
             "-webkit-scrollbar" => WebkitScrollbar,
             "-webkit-scrollbar-thumb" => WebkitScrollbarThumb,
             "-webkit-scrollbar-track" => WebkitScrollbarTrack,
@@ -853,6 +1107,21 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
         };
 
         Ok(pseudo_element)
+    }
+
+    fn parse_functional_pseudo_element(
+        &self,
+        name: &str,
+        input: &mut CssParser<'i>,
+    ) -> Result<PseudoElement, ParseError> {
+        if crate::pref!("layout.css.view-transitions.enabled")
+            && name.to_ascii_lowercase().starts_with("view-transition-")
+            && let Ok(part) = input.try_parse(|input| TransitionPart::parse(input, true))
+            && let Some(pseudo) = PseudoElement::transition_part(name, part)
+        {
+            return Ok(pseudo);
+        }
+        Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))
     }
 
     fn default_namespace(&self) -> Option<Namespace> {

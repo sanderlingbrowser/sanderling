@@ -185,7 +185,8 @@ impl Start {
         let requests = Arc::new(Requests::new(blocker, self.rules));
         // Without the system's proxy there may be no way to the internet.
         let settings = data.as_deref().and_then(Settings::load);
-        let follows_system = settings.and_then(|settings| settings.system_proxy).unwrap_or(true);
+        let settings = settings.unwrap_or_default();
+        let follows_system = settings.system_proxy.unwrap_or(true);
         let filter = requests.clone();
         let proxies = browser::proxies(&preferences, follows_system, move |host| {
             filter.choose_host(host);
@@ -212,6 +213,7 @@ impl Start {
             })
             .event_loop_waker(waker.clone_box())
             .build();
+        servo.turn_privacy_control(settings.privacy_control.unwrap_or(true));
         proxies.set_downloader(servo.network_manager().downloader());
         // Otherwise what goes wrong in pages fills the agent's own log.
         if std::env::var_os("RUST_LOG").is_some() {

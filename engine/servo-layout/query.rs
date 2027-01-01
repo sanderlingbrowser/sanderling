@@ -301,6 +301,23 @@ pub fn process_resolved_style_request(
         return process_resolved_style_request_for_unstyled_node(context, node, pseudo, property);
     }
 
+    // Sanderling: outside of a view transition, its parts have the style that the rules give them.
+    if let Some(part) = pseudo.filter(PseudoElement::is_transition_part) {
+        return style_of_transition_part(context, node, part)
+            .map(|style| match *property {
+                PropertyId::NonCustom(id) => match id.longhand_or_shorthand() {
+                    Ok(longhand) => {
+                        style.computed_value_to_string(PropertyDeclarationId::Longhand(longhand))
+                    },
+                    Err(shorthand) => shorthand_to_css_string(shorthand, &style),
+                },
+                PropertyId::Custom(ref name) => {
+                    style.computed_value_to_string(PropertyDeclarationId::Custom(name))
+                },
+            })
+            .unwrap_or_default();
+    }
+
     // We call process_resolved_style_request after performing a whole-document
     // traversal, so in the common case, the element is styled.
     let layout_element = node.as_element().unwrap();
@@ -684,6 +701,41 @@ fn resolve_grid_template(
         // Outside of a grid, `subgrid` counts as `none`, and Chromium says so.
         GenericGridTemplateComponent::Subgrid(_) => Some("none".to_owned()),
     }
+}
+
+/// Sanderling: the style of a pseudo-element of view transitions that is not there. Each gets the
+/// inherited values from the one that would be around it.
+#[expect(unsafe_code)]
+fn style_of_transition_part(
+    context: &SharedStyleContext,
+    node: ServoLayoutNode<'_>,
+    part: PseudoElement,
+) -> Option<ServoArc<ComputedValues>> {
+    let element = node.as_element()?;
+    let parent = match part {
+        PseudoElement::ViewTransition => {
+            element.element_data().styles.get_primary()?.clone()
+        },
+        PseudoElement::ViewTransitionGroup(_) => {
+            style_of_transition_part(context, node, PseudoElement::ViewTransition)?
+        },
+        PseudoElement::ViewTransitionImagePair(name) => {
+            style_of_transition_part(context, node, PseudoElement::ViewTransitionGroup(name))?
+        },
+        PseudoElement::ViewTransitionOld(name) | PseudoElement::ViewTransitionNew(name) => {
+            style_of_transition_part(context, node, PseudoElement::ViewTransitionImagePair(name))?
+        },
+        _ => return None,
+    };
+    context.stylist.lazily_compute_pseudo_element_style(
+        &context.guards,
+        unsafe { element.dangerous_style_element() },
+        &part,
+        RuleInclusion::All,
+        &parent,
+        false,
+        Some(&|selector| part.is_matched_by(selector)),
+    )
 }
 
 #[expect(unsafe_code)]

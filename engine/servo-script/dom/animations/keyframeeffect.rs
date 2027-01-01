@@ -170,9 +170,24 @@ impl KeyframeEffect {
         self.target_element.get()
     }
 
+    /// The element that gets other styles: the target, or what stands for its pseudo-element.
+    pub(crate) fn styled_element(&self) -> Option<DomRoot<Element>> {
+        let target = self.target()?;
+        match self.pseudo_element().filter(PseudoElement::is_transition_part) {
+            Some(part) => target.transition_part(part),
+            None => Some(target),
+        }
+    }
+
     /// The box that this is about, for the style threads.
     pub(crate) fn key(&self) -> Option<AnimationSetKey> {
-        let node = self.target()?.upcast::<Node>().to_opaque();
+        let target = self.target()?;
+        // Sanderling: these are elements in a tree of their own.
+        if let Some(part) = self.pseudo_element().filter(PseudoElement::is_transition_part) {
+            let element = target.transition_part(part)?;
+            return Some(AnimationSetKey::new(element.upcast::<Node>().to_opaque(), None));
+        }
+        let node = target.upcast::<Node>().to_opaque();
         Some(AnimationSetKey::new(node, self.pseudo_element.get()))
     }
 
@@ -357,7 +372,10 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
                     let pseudo_element = match &*name.str() {
                         "::before" | ":before" => PseudoElement::Before,
                         "::after" | ":after" => PseudoElement::After,
-                        _ => return Err(Error::Syntax(None)),
+                        name => name
+                            .strip_prefix("::")
+                            .and_then(PseudoElement::parse_transition_part)
+                            .ok_or(Error::Syntax(None))?,
                     };
                     effect.pseudo_element.set(Some(pseudo_element));
                 }

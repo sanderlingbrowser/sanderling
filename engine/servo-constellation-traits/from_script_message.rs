@@ -164,11 +164,17 @@ pub struct LoadData {
     /// Added for Sanderling: whether it may use cameras and the like, if this is for a frame. The page
     /// around it says so, as far as the constellation agrees.
     pub frame_features: Option<FrameFeatures>,
+    /// Added for Sanderling: whether the page sends Global Privacy Control. The constellation fills it
+    /// in.
+    pub privacy_control: bool,
     /// Added for Sanderling: how far the page was scrolled when it was left, if this brings back
     /// one that has not been kept.
     pub scroll_to: Option<(f32, f32)>,
     /// Added for Sanderling: what the page before keeps with the new entry of the history.
     pub navigation_state: NavigationState,
+    /// Added for Sanderling: whether the page takes the place of the one before in the history. The
+    /// constellation fills it in.
+    pub replaces_entry: bool,
 }
 
 impl LoadData {
@@ -229,8 +235,10 @@ impl LoadData {
             has_transient_activation: false,
             parent_place: None,
             frame_features: None,
+            privacy_control: false,
             scroll_to: None,
             navigation_state: None,
+            replaces_entry: false,
         }
     }
 
@@ -364,6 +372,8 @@ pub struct WorkerGlobalScopeInit {
     pub origin: ImmutableOrigin,
     /// Added for Sanderling: where the page of the worker is, for its cookies.
     pub frame_place: Option<FramePlace>,
+    /// Added for Sanderling: whether the page of the worker sends Global Privacy Control.
+    pub privacy_control: bool,
     /// True if secure context
     pub inherited_secure_context: Option<bool>,
     /// <https://w3c.github.io/webappsec-upgrade-insecure-requests/#upgrade-insecure-navigations-set>

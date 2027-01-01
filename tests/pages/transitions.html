@@ -1,0 +1,110 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>transitions</title>
+<style>
+  div { width: 100px; height: 20px; opacity: 1; color: rgb(0, 0, 0); transition: all 1000s linear }
+  .short { transition: all 50ms linear }
+  .half { transition: all 1000s -500s linear }
+  .none { transition: none }
+  .some { transition: height 1000s linear }
+  .logical { transition: inline-size 1000s linear }
+  .delayed { transition: opacity 0s 1000s }
+  .wide { width: 200px }
+  .tall { height: 40px }
+  .pale { opacity: 0 }
+  .gone { display: none }
+  .custom { --x: 3px; margin-left: var(--x) }
+  .before::before { content: "a"; opacity: 1; transition: all 1000s linear }
+  .before.pale2::before { opacity: 0 }
+</style>
+<body></body>
+<script>
+  const problems = [];
+  const check = (name, is, want) => { if (String(is) !== String(want)) problems.push(`${name}: ${is} instead of ${want}`); };
+  const make = (classes = "") => {
+    const made = document.createElement("div");
+    made.className = classes;
+    document.body.append(made);
+    made.getBoundingClientRect();
+    return made;
+  };
+  const moving = (element, options) => element.getAnimations(options).map((one) => one.transitionProperty).sort().join();
+  const near = (element, width) => Math.abs(element.getBoundingClientRect().width - width) < 2;
+
+  const all = make();
+  check("nothing yet", moving(all), "");
+  all.classList.add("wide");
+  check("starts at the old width", near(all, 100), true);
+  check("one runs", moving(all), "width");
+  all.classList.add("tall");
+  check("a second one runs", moving(all), "height,width");
+  all.style.textAlign = "center";
+  check("what can't move does not", moving(all), "height,width");
+  all.classList.add("none");
+  check("none ends them", moving(all), "");
+  check("and shows the end", near(all, 200), true);
+
+  const half = make("half");
+  half.classList.add("wide");
+  check("half way", near(half, 150), true);
+  half.classList.remove("wide");
+  check("turns around where it is", [near(half, 125), moving(half)], "true,width");
+
+  const same = make();
+  same.classList.add("wide");
+  same.getBoundingClientRect();
+  same.classList.remove("wide");
+  check("back to the start at once", near(same, 100), true);
+  check("needs no transition", moving(same), "");
+
+  const other = make("some");
+  other.classList.add("wide");
+  check("only the named one", [near(other, 200), moving(other)], "true,");
+  other.classList.add("tall");
+  check("the named one", moving(other), "height");
+
+  const logical = make("logical");
+  logical.classList.add("wide");
+  check("a logical name", moving(logical), "width");
+
+  const delayed = make("delayed");
+  delayed.classList.add("pale");
+  check("a delay alone", [moving(delayed), getComputedStyle(delayed).opacity], "opacity,1");
+
+  const gone = make();
+  gone.classList.add("wide");
+  check("before it goes", moving(gone), "width");
+  gone.classList.add("gone");
+  check("hidden ones end", moving(gone), "");
+  gone.classList.remove("gone");
+  check("shown again at the end", near(gone, 200), true);
+
+  const custom = make();
+  custom.classList.add("custom");
+  check("through a variable", moving(custom).includes("margin-left"), true);
+
+  const before = make("before");
+  before.classList.add("pale2");
+  check("in front", getComputedStyle(before, "::before").opacity > 0.9, true);
+
+  const parent = make("none"), child = document.createElement("div");
+  parent.append(child);
+  child.style.color = "inherit";
+  child.getBoundingClientRect();
+  parent.style.color = "rgb(200, 0, 0)";
+  check("what it inherits", moving(child), "color");
+
+  // Each one tells of its end, also those that began in layouts that the script forced one after the other.
+  const wanted = 3;
+  let ended = 0;
+  const finish = () => { document.title = problems.length ? `failed: ${problems.join("; ")}` : "transitions ready"; };
+  const late = setTimeout(() => { problems.push(`${ended} of ${wanted} ended`); finish(); }, 5000);
+  for (const name of ["wide", "tall", "pale"]) {
+    const one = make("short");
+    one.addEventListener("transitionend", () => {
+      if (++ended === wanted) { clearTimeout(late); finish(); }
+    });
+    one.classList.add(name);
+    one.getBoundingClientRect();
+  }
+</script>

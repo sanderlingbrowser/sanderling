@@ -41,6 +41,7 @@ use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::fetch::headers::get_value_from_header_list;
 use net_traits::http_status::HttpStatus;
+use net_traits::page_policies;
 use net_traits::page_redirects::{self, PageRedirect};
 use net_traits::policy_container::{EmbedderPolicyValue, RequestPolicyContainer};
 use net_traits::cookie_context::{CookieContext, PassedOn};
@@ -1878,6 +1879,11 @@ async fn http_network_or_cache_fetch_once(
         http_request
             .headers
             .typed_insert::<UserAgent>(context.user_agent.parse().unwrap());
+    }
+
+    // Added for Sanderling: <https://w3c.github.io/gpc/#the-sec-gpc-header-field-for-http-requests>
+    if page_policies::sends_privacy_control(http_request.pipeline_id) {
+        http_request.headers.insert("Sec-GPC", HeaderValue::from_static("1"));
     }
 
     // Steps 8.16 to 8.18

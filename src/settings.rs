@@ -64,6 +64,9 @@ pub struct Settings {
     pub ads_allowed_on: Vec<String>,
     /// Whether windows that pages open without a click are blocked. None is yes.
     pub pop_up_blocking: Option<bool>,
+    /// Whether sites are told not to sell or share the user's data, with Global Privacy Control.
+    /// None is yes.
+    pub privacy_control: Option<bool>,
     /// The sites that may open them anyway, such as `example.com`.
     pub pop_ups_allowed_on: Vec<String>,
     /// The sites that may reach this computer and the network around it, such as `example.com`.

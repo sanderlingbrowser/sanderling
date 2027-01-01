@@ -52,6 +52,12 @@ impl<'scope> Scope<'scope, '_> {
         crate::JsStr::try_join(self.mc, texts, &between).map_err(|crate::StringTooLong| self.string_too_long())
     }
 
+    /// `text` with `with` in place of `old` at each of the byte positions `places`, which are in order and where `old` is. None of the three has lone
+    /// surrogates. A RangeError as for [`Scope::try_string`].
+    pub fn replace_places(&self, text: &crate::JsStr<'scope>, places: &[usize], old: &crate::JsStr<'scope>, with: &crate::JsStr<'scope>) -> Result<JsString<'scope>, Error> {
+        crate::JsStr::try_replace(self.mc, text, places, old, with).map_err(|crate::StringTooLong| self.string_too_long())
+    }
+
     /// The RangeError for a string that cannot be made.
     #[cold]
     pub fn string_too_long(&self) -> Error {

@@ -63,6 +63,7 @@ use net_traits::request::{
     UpgradeInsecureNavigations,
 };
 use net_traits::{ReferrerPolicy, ResourceFetchTiming};
+use paint_api::ImageUpdate;
 use paint_api::display_list::PaintTimingInfo;
 use percent_encoding::percent_decode;
 use profile_traits::mem::{Report, ReportKind};
@@ -105,6 +106,7 @@ use style::stylist::Stylist;
 use stylo_atoms::Atom;
 use time::Duration as TimeDuration;
 use url::{Host, Position};
+use webrender_api::ImageKey;
 
 use crate::css::stylesheet_loader::StylesheetContextId;
 use crate::css::stylesheet_set::StylesheetSetRef;
@@ -143,6 +145,7 @@ use crate::dom::bindings::codegen::Bindings::XPathEvaluatorBinding::XPathEvaluat
 use crate::dom::bindings::codegen::Bindings::XPathNSResolverBinding::XPathNSResolver;
 use crate::dom::bindings::codegen::UnionTypes::{
     BooleanOrImportNodeOptions, NodeOrString, StringOrElementCreationOptions, TrustedHTMLOrString,
+    ViewTransitionUpdateCallbackOrStartViewTransitionOptions,
 };
 use crate::dom::bindings::domname::{
     self, is_valid_attribute_local_name, is_valid_element_local_name, namespace_from_domstring,
@@ -252,6 +255,10 @@ use crate::dom::touchlist::TouchList;
 use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
 use crate::dom::types::{HTMLCanvasElement, VisibilityStateEntry};
 use crate::dom::uievent::UIEvent;
+use crate::dom::navigationactivation::NavigationActivation;
+use crate::dom::pagerevealevent::PageRevealEvent;
+use crate::dom::pageswapevent::PageSwapEvent;
+use crate::dom::viewtransition::ViewTransition;
 use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollingBox};
 use crate::dom::window::{PerformReflow, Window};
 use crate::dom::windowproxy::WindowProxy;
@@ -453,6 +460,8 @@ bitflags! {
         const FontReadyPromiseFulfilled = 1 << 2;
         /// Added for Sanderling: scripts have changed animations, or have to hear of them.
         const AnimationsChanged = 1 << 3;
+        /// Added for Sanderling: a view transition begins or goes on.
+        const ViewTransition = 1 << 4;
     }
 }
 
@@ -705,6 +714,18 @@ pub(crate) struct Document {
     timeline: Dom<DocumentTimeline>,
     /// Animations for this Document
     animation_manager: AnimationManager,
+
+    /// Sanderling: <https://drafts.csswg.org/css-view-transitions-1/#document-active-view-transition>
+    active_view_transition: MutNullableDom<ViewTransition>,
+    /// Sanderling: whether there was a `pagereveal` event since the page was last shown.
+    has_been_revealed: Cell<bool>,
+    /// Sanderling: whether there was a `pageswap` event since the page was last shown.
+    has_told_of_next_page: Cell<bool>,
+    /// Sanderling: the transitions whose functions are still to be called.
+    transition_callbacks: DomRefCell<Vec<Dom<ViewTransition>>>,
+    /// Pictures of a view transition that is over. They go once the page is painted without them.
+    #[no_trace]
+    old_transition_pictures: RefCell<Vec<ImageKey>>,
     /// The nearest inclusive ancestors to all the nodes that require a restyle.
     dirty_root: MutNullableDom<Element>,
     /// <https://html.spec.whatwg.org/multipage/#will-declaratively-refresh>
@@ -922,6 +943,8 @@ pub(crate) struct Document {
     /// Added for Sanderling: where the page around this one is, if this is in a frame.
     #[no_trace]
     parent_place: RefCell<Option<FramePlace>>,
+    /// Added for Sanderling: whether the page sends Global Privacy Control.
+    privacy_control: Cell<bool>,
     /// Added for Sanderling: what the pages around this one allow, if there are any, and its header.
     #[no_trace]
     frame_features: RefCell<Option<FrameFeatures>>,
@@ -1543,6 +1566,9 @@ impl Document {
                 }
                 // Step 4.6.2 Set document's page showing flag to true.
                 document.page_showing.set(true);
+                document.has_been_revealed.set(false);
+                document.has_told_of_next_page.set(false);
+                document.add_rendering_update_reason(RenderingUpdateReason::ViewTransition);
                 // Step 4.6.3 Update the visibility state of document to "visible".
                 // Sanderling: or to that of the tab, which may be in the back.
                 document.follow_tab_visibility(cx);
@@ -2406,7 +2432,10 @@ impl Document {
         // > A Document document is render-blocked if both of the following are true:
         // > document's render-blocking element set is non-empty,
         // > or document allows adding render-blocking elements.
-        self.render_blocking_element_count() > 0
+        self.render_blocking_element_count() > 0 ||
+            self.active_view_transition
+                .get()
+                .is_some_and(|transition| transition.suppresses_rendering())
         // TODO: add `allows_adding_render_blocking_elements` which currently breaks for empty iframes
         // > The current high resolution time given document's relevant global object
         // has not exceeded an implementation-defined timeout value.
@@ -2820,6 +2849,29 @@ impl Document {
             }));
     }
 
+    /// Sanderling: <https://html.spec.whatwg.org/multipage/#the-end> for a document that has no
+    /// browsing context and no scripts, such as one that a `DOMParser` made from plain markup. Such a
+    /// document only has its two events and its readiness to go through, so one task does for
+    /// steps 5 to 8, where [`Self::finish_load`] needs several.
+    pub(crate) fn finish_load_without_browsing_context(&self) {
+        debug_assert!(!self.has_browsing_context);
+        debug_assert!(self.deferred_scripts.is_empty() && self.has_finished_all_asap_scripts());
+
+        let document = Trusted::new(self);
+        self.owner_global()
+            .task_manager()
+            .dom_manipulation_task_source()
+            .queue(task!(finish_document_without_browsing_context: move |cx| {
+                let document = document.root();
+                update_with_current_instant(&document.navigation_timing.dom_content_loaded_event_start);
+                document.upcast::<EventTarget>().fire_bubbling_event(cx, atom!("DOMContentLoaded"));
+                update_with_current_instant(&document.navigation_timing.dom_content_loaded_event_end);
+                document.current_the_end_loading_phase
+                    .set(TheEndLoadingPhase::WaitingForLoadEventBlockers);
+                document.wait_until_load_blockers_have_resolved(cx);
+            }));
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#checking-if-unloading-is-canceled>
     pub(crate) fn check_if_unloading_is_cancelled(
         &self,
@@ -2899,6 +2951,9 @@ impl Document {
         // TODO: Step 1, increase the event loop's termination nesting level by 1.
         // Step 2
         self.incr_ignore_opens_during_unload_counter();
+        if !recursive_flag {
+            self.tell_of_next_page(cx, None, None);
+        }
         // Step 3-6 If oldDocument's page showing is true:
         if self.page_showing.get() {
             // Set oldDocument's page showing to false.
@@ -2919,6 +2974,7 @@ impl Document {
             // Step 6 Update the visibility state of oldDocument to "hidden".
             self.update_visibility_state(cx, DocumentVisibilityState::Hidden);
         }
+        self.leave_view_transition(cx);
         // Step 7
         if !self.fired_unload.get() {
             let event = Event::new(
@@ -3795,6 +3851,15 @@ impl Document {
         )
     }
 
+    pub(crate) fn set_privacy_control(&self, is_on: bool) {
+        self.privacy_control.set(is_on);
+    }
+
+    /// Added for Sanderling: whether this page sends Global Privacy Control.
+    pub(crate) fn privacy_control(&self) -> bool {
+        self.privacy_control.get()
+    }
+
     /// Added for Sanderling: where this page is, which decides about its cookies.
     pub(crate) fn frame_place(&self) -> FramePlace {
         FramePlace::of_page(self.origin().immutable(), self.parent_place.borrow().as_ref())
@@ -4645,8 +4710,15 @@ impl Document {
     }
 
     pub(crate) fn handle_paint_metric(&self, cx: &mut JSContext, event: PaintMetricEvent) {
+        if matches!(event, PaintMetricEvent::OldTransitionPictures) {
+            if let Some(transition) = self.active_view_transition() {
+                transition.old_pictures_are_painted();
+            }
+            return;
+        }
         let metrics = self.interactive_time.borrow();
         let entry = match event {
+            PaintMetricEvent::OldTransitionPictures => return,
             PaintMetricEvent::FirstPaint(paint_timing_info, first_reflow) => {
                 let time = paint_timing_info.default_paint_timestamp();
                 recording::between(Kind::Moment, || "first paint".into(), time, time);
@@ -5175,6 +5247,7 @@ impl Document {
             ancestor_origins_list: Default::default(),
             internal_ancestor_origin_objects_list: Default::default(),
             parent_place: Default::default(),
+            privacy_control: Default::default(),
             frame_features: Default::default(),
             declared_features: Default::default(),
             has_asked_for_keys: Default::default(),
@@ -5224,6 +5297,11 @@ impl Document {
             selection: MutNullableDom::new(None),
             timeline: Dom::from_ref(timeline),
             animation_manager: AnimationManager::new(),
+            active_view_transition: Default::default(),
+            has_been_revealed: Default::default(),
+            has_told_of_next_page: Default::default(),
+            transition_callbacks: Default::default(),
+            old_transition_pictures: Default::default(),
             dirty_root: Default::default(),
             declarative_refresh: Default::default(),
             resize_observers: Default::default(),
@@ -6414,7 +6492,20 @@ impl Document {
         // TODO ScreenOrientation hasn't implemented yet
 
         // Step 5 Run the view transition page visibility change steps with document.
-        // TODO ViewTransition hasn't implemented yet
+        if visibility_state == DocumentVisibilityState::Hidden &&
+            let Some(transition) = self.active_view_transition()
+        {
+            let transition = Trusted::new(&*transition);
+            self.owner_global()
+                .task_manager()
+                .dom_manipulation_task_source()
+                .queue(task!(skip_view_transition_of_hidden_page: move |cx| {
+                    let transition = transition.root();
+                    if transition.global().as_window().Document().Hidden() {
+                        transition.page_is_hidden(cx);
+                    }
+                }));
+        }
 
         // Step 6 Run any page visibility change steps which may be defined in other specifications, with visibility
         // state and document. Any other specs' visibility steps will go here.
@@ -6789,7 +6880,157 @@ impl Document {
     }
 }
 
+impl Document {
+    pub(crate) fn active_view_transition(&self) -> Option<DomRoot<ViewTransition>> {
+        self.active_view_transition.get()
+    }
+
+    /// The root element, which gets all input while a view transition waits for the page.
+    pub(crate) fn root_while_rendering_is_suppressed(&self) -> Option<DomRoot<Element>> {
+        self.active_view_transition()
+            .filter(|transition| transition.suppresses_rendering())
+            .and_then(|_| self.GetDocumentElement())
+    }
+
+    pub(crate) fn set_active_view_transition(&self, transition: Option<&ViewTransition>) {
+        self.active_view_transition.set(transition);
+        self.add_rendering_update_reason(RenderingUpdateReason::ViewTransition);
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#fire-the-pageswap-event>
+    pub(crate) fn tell_of_next_page(
+        &self,
+        cx: &mut JSContext,
+        activation: Option<&NavigationActivation>,
+        transition: Option<&ViewTransition>,
+    ) {
+        if self.has_told_of_next_page.replace(true) || !self.wants_event(&atom!("pageswap")) {
+            return;
+        }
+        let window = self.window();
+        let event = PageSwapEvent::new(
+            cx,
+            window,
+            atom!("pageswap"),
+            false,
+            false,
+            activation,
+            transition,
+        );
+        let event = event.upcast::<Event>();
+        event.set_trusted(true);
+        event.fire(cx, window.upcast());
+    }
+
+    pub(crate) fn note_that_it_stays(&self) {
+        self.has_told_of_next_page.set(false);
+    }
+
+    pub(crate) fn has_told_of_next_page(&self) -> bool {
+        self.has_told_of_next_page.get()
+    }
+
+    pub(crate) fn wants_event(&self, name: &Atom) -> bool {
+        self.window().upcast::<EventTarget>().has_listeners_for(name)
+    }
+
+    pub(crate) fn has_been_revealed(&self) -> bool {
+        self.has_been_revealed.get()
+    }
+
+    /// Whether the page could be painted now, if it has to be painted with all of its `head`.
+    pub(crate) fn can_be_revealed(&self) -> bool {
+        !self.window().layout_blocked() &&
+            (self.GetBody().is_some() || self.ReadyState() != DocumentReadyState::Loading)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#reveal>
+    pub(crate) fn reveal(&self, cx: &mut JSContext, transition: Option<&ViewTransition>) {
+        self.has_been_revealed.set(true);
+        if !self.wants_event(&atom!("pagereveal")) {
+            return;
+        }
+        let window = self.window();
+        let event = PageRevealEvent::new(
+            cx,
+            window,
+            atom!("pagereveal"),
+            false,
+            false,
+            transition,
+        );
+        let event = event.upcast::<Event>();
+        event.set_trusted(true);
+        event.fire(cx, window.upcast());
+    }
+
+    pub(crate) fn add_transition_callback(&self, transition: &ViewTransition) {
+        self.transition_callbacks
+            .borrow_mut()
+            .push(Dom::from_ref(transition));
+    }
+
+    /// <https://drafts.csswg.org/css-view-transitions-1/#flush-the-update-callback-queue>
+    pub(crate) fn call_transition_callbacks(&self, cx: &mut JSContext) {
+        let transitions: Vec<_> = self
+            .transition_callbacks
+            .take()
+            .iter()
+            .map(|transition| transition.as_rooted())
+            .collect();
+        for transition in transitions {
+            transition.call_update_callback(cx);
+        }
+    }
+
+    pub(crate) fn delete_transition_pictures_later(&self, keys: impl Iterator<Item = ImageKey>) {
+        self.old_transition_pictures.borrow_mut().extend(keys);
+    }
+
+    /// The page will not be painted any more.
+    pub(crate) fn leave_view_transition(&self, cx: &mut JSContext) {
+        if let Some(transition) = self.active_view_transition() {
+            transition.page_is_hidden(cx);
+        }
+        // It may have been left before it was ever shown.
+        with_script_thread(|script_thread| {
+            script_thread.drop_page_before(self.window().pipeline_id(), self.webview_id());
+        });
+        self.delete_old_transition_pictures();
+    }
+
+    /// The page has just been painted.
+    pub(crate) fn delete_old_transition_pictures(&self) {
+        if self.old_transition_pictures.borrow().is_empty() {
+            return;
+        }
+        let updates: Vec<_> = self
+            .old_transition_pictures
+            .take()
+            .into_iter()
+            .map(ImageUpdate::DeleteSnapshot)
+            .collect();
+        self.window()
+            .paint_api()
+            .update_images(self.webview_id().into(), updates.into());
+    }
+}
+
 impl DocumentMethods<crate::DomTypeHolder> for Document {
+    /// <https://drafts.csswg.org/css-view-transitions-1/#dom-document-startviewtransition>
+    fn StartViewTransition(
+        &self,
+        cx: &mut CurrentRealm,
+        options: ViewTransitionUpdateCallbackOrStartViewTransitionOptions,
+    ) -> DomRoot<ViewTransition> {
+        ViewTransition::start(cx, self, options)
+    }
+
+    /// <https://drafts.csswg.org/css-view-transitions-2/#dom-document-activeviewtransition>
+    fn GetActiveViewTransition(&self) -> Option<DomRoot<ViewTransition>> {
+        self.active_view_transition()
+    }
+
     /// <https://drafts.csswg.org/web-animations-1/#dom-documentorshadowroot-getanimations>
     fn GetAnimations(&self, cx: &mut JSContext) -> Vec<DomRoot<Animation>> {
         self.relevant_animations(cx, |target, _| target.upcast::<Node>().is_connected())

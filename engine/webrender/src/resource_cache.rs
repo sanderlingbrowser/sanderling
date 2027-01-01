@@ -506,6 +506,7 @@ pub struct ResourceCache {
     pending_native_surface_updates: Vec<NativeSurfaceOperation>,
 
     image_templates_memory: usize,
+    deleted_snapshots: Vec<ImageKey>,
     font_templates_memory: usize,
 
     /// A pool of render targets for use by the render task graph
@@ -565,6 +566,7 @@ impl ResourceCache {
             #[cfg(feature = "capture")]
             capture_dirty: true,
             image_templates_memory: 0,
+            deleted_snapshots: Vec::new(),
             font_templates_memory: 0,
             render_target_pool: Vec::new(),
             has_dropped_render_targets: false,
@@ -692,6 +694,17 @@ impl ResourceCache {
         // in the expectation that we are dealing with `ImageResult::UntiledAuto`
         // which implicitly specifies the rendering mode.
 
+        // Changed for Sanderling: nothing that a page says may end the program.
+        let has_other_form = !matches!(
+            self.cached_images.try_get(&image_key),
+            None | Some(ImageResult::UntiledAuto(..))
+        );
+        if has_other_form {
+            if let Some(mut cached) = self.cached_images.remove(&image_key) {
+                cached.drop_from_cache(&mut self.texture_cache);
+            }
+        }
+
         // Make sure to update the existing image info and texture cache handle
         // instead of overwriting them if they already exist for this key.
         let image_result = self.cached_images.entry(image_key).or_insert_with(|| {
@@ -759,10 +772,10 @@ impl ResourceCache {
             rect: uv_rect.to_i32(),
         };
 
-        self.resources.image_templates
-            .get_mut(image_key)
-            .unwrap()
-            .adjustment = *adjustment;
+        // Changed for Sanderling: nothing that a page says may end the program.
+        if let Some(template) = self.resources.image_templates.get_mut(image_key) {
+            template.adjustment = *adjustment;
+        }
 
         task_id
     }
@@ -830,24 +843,12 @@ impl ResourceCache {
                     self.delete_image_template(img.as_image());
                 }
                 ResourceUpdate::AddSnapshotImage(img) => {
-                    let format = self.texture_cache.shared_color_expected_format();
-                    self.add_image_template(
-                        img.key.as_image(),
-                        ImageDescriptor {
-                            format,
-                            // We'll know about the size when creating the render task.
-                            size: DeviceIntSize::zero(),
-                            stride: None,
-                            offset: 0,
-                            flags: ImageDescriptorFlags::empty(),
-                        },
-                        CachedImageData::Snapshot,
-                        &DeviceIntRect::zero(),
-                        None,
-                    );
+                    self.deleted_snapshots.retain(|key| *key != img.key.as_image());
+                    self.add_snapshot_template(img.key.as_image());
                 }
                 ResourceUpdate::DeleteSnapshotImage(img) => {
-                    self.delete_image_template(img.as_image());
+                    // Changed for Sanderling: see `delete_snapshots_not_in`.
+                    self.deleted_snapshots.push(img.as_image());
                 }
                 ResourceUpdate::DeleteFont(font) => {
                     if let Some(shared_key) = self.resources.fonts.font_keys.delete_key(&font) {
@@ -1077,6 +1078,57 @@ impl ResourceCache {
             adjustment: AdjustedImageSource::new(),
             generation: ImageGeneration(image.generation.0 + 1),
         };
+    }
+
+    /// Added for Sanderling: lets go of the snapshots that are deleted, except those that the scene
+    /// still paints. Without their templates the program would end.
+    pub fn delete_snapshots_not_in(&mut self, scene: impl Fn(ImageKey) -> bool) {
+        if self.deleted_snapshots.is_empty() {
+            return;
+        }
+        let (still_painted, unused): (Vec<_>, Vec<_>) = std::mem::take(&mut self.deleted_snapshots)
+            .into_iter()
+            .partition(|key| scene(*key));
+        self.deleted_snapshots = still_painted;
+        for key in unused {
+            self.delete_image_template(key);
+        }
+    }
+
+    fn add_snapshot_template(&mut self, key: ImageKey) {
+        // What an ordinary image of the same name has left there has another form.
+        if let Some(mut cached) = self.cached_images.remove(&key) {
+            cached.drop_from_cache(&mut self.texture_cache);
+        }
+        let format = self.texture_cache.shared_color_expected_format();
+        self.add_image_template(
+            key,
+            ImageDescriptor {
+                format,
+                // We'll know about the size when creating the render task.
+                size: DeviceIntSize::zero(),
+                stride: None,
+                offset: 0,
+                flags: ImageDescriptorFlags::empty(),
+            },
+            CachedImageData::Snapshot,
+            &DeviceIntRect::zero(),
+            None,
+        );
+    }
+
+    /// Added for Sanderling: whether the scene can paint into the snapshot. The display list of a page that is kept can name one that is deleted. That one is
+    /// made anew for as long as the scene paints it.
+    pub fn prepare_snapshot(&mut self, key: ImageKey) -> bool {
+        match self.resources.image_templates.get(key) {
+            Some(template) => template.data.is_snapshot(),
+            None => {
+                warn!("A snapshot that is painted has been deleted");
+                self.add_snapshot_template(key);
+                self.deleted_snapshots.push(key);
+                true
+            },
+        }
     }
 
     pub fn increment_image_generation(&mut self, key: ImageKey) {

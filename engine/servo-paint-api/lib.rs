@@ -824,8 +824,12 @@ pub enum ImageUpdate {
         SerializableImageData,
         bool, /* is_animated_image */
     ),
+    /// Sanderling: make room for a picture that a display list makes from a part of a page.
+    AddSnapshot(ImageKey),
     /// Delete a previously registered image registration.
     DeleteImage(ImageKey),
+    /// Sanderling: for those of `AddSnapshot`.
+    DeleteSnapshot(ImageKey),
     /// Update an existing image registration.
     UpdateImage(
         ImageKey,
@@ -850,6 +854,10 @@ impl Debug for ImageUpdate {
                 .field(image_desc)
                 .field(is_animated_image)
                 .finish(),
+            Self::AddSnapshot(image_key) => f.debug_tuple("AddSnapshot").field(image_key).finish(),
+            Self::DeleteSnapshot(image_key) => {
+                f.debug_tuple("DeleteSnapshot").field(image_key).finish()
+            },
             Self::DeleteImage(image_key) => f.debug_tuple("DeleteImage").field(image_key).finish(),
             Self::UpdateImage(image_key, image_desc, _, epoch) => f
                 .debug_tuple("UpdateImage")

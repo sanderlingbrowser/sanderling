@@ -7,7 +7,7 @@ use j8framework::ValueKind;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
-use j8framework::{Error, ErrorKind, JsObject, JsString, Key, MAX_STRING_LENGTH, ObjectData, ObjectKind, Property, RegExpData, Scope, Slot, SmallStr, StringTooLong, Termination, Units, Value};
+use j8framework::{Error, ErrorKind, JsObject, JsStr, JsString, Key, MAX_STRING_LENGTH, ObjectData, ObjectKind, Property, RegExpData, Scope, Slot, SmallStr, StringTooLong, Termination, Units, Value};
 use j8framework::{LastMatch, ScopeLocal, Static};
 
 use crate::buffer::Buffers;
@@ -2415,6 +2415,9 @@ impl Regexps {
             if s.unit_ascii() && needle.unit_ascii() && repl.unit_ascii() && Self::dollars(&repl) == 0 {
                 return Self::replace_ascii(a, s, &needle, &repl, all).map_err(|_| a.string_too_long());
             }
+            if !needle.is_empty() && !s.lone_surrogates() && !needle.lone_surrogates() && !repl.lone_surrogates() && Self::dollars(&repl) == 0 {
+                return Self::replace_plain(a, s, &needle, repl, all);
+            }
             return Self::replace_pattern(a, s, needle, repl.into(), false, all);
         }
         Self::replace_pattern(a, s, needle, with, true, all)
@@ -2448,6 +2451,19 @@ impl Regexps {
             Some(buf) => a.string_from(&buf, true).into(),
             None => s.into(),
         })
+    }
+
+    /// The replacement for texts that are not all ASCII, without lone surrogates and with nothing to fill in. Their UTF-8 is searched and the pieces
+    /// around the matches are put together as they are kept, in UTF-8 and UTF-16. Both start a character at the same places, so a match is never inside one.
+    fn replace_plain<'scope>(a: &Scope<'scope, '_>, s: JsString<'scope>, needle: &JsStr<'scope>, repl: JsString<'scope>, all: bool) -> Result<Value<'scope>, Error> {
+        let text: &str = &s;
+        let Some(first) = Self::seek(text, needle, 0) else { return Ok(s.into()) };
+        let (mut found, mut at) = (Charged::new(), Some(first));
+        while let Some(p) = at {
+            found.push(a, p, 0).map_err(|Refused| Refused::string(a))?;
+            at = if all { Self::seek(text, needle, p + needle.byte_len()) } else { None };
+        }
+        Ok(a.replace_places(&s, &found, needle, &repl)?.into())
     }
 
     fn replace_pattern<'scope>(a: &mut Scope<'scope, '_>, s: JsString<'scope>, needle: JsString<'scope>, with: Value<'scope>, functional: bool, all: bool) -> Result<Value<'scope>, Error> {

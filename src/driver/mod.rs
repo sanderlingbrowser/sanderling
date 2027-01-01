@@ -46,6 +46,9 @@ pub const PORT: u16 = 4444;
 pub const SESSION_OPTION: &str = "--webdriver-session";
 /// The longest request, which is a script or text to type.
 const LONGEST: usize = 64 * 1024 * 1024;
+/// How much of a refused request is read, and for how long, before it is thrown away.
+const LONGEST_REFUSED: usize = 64 * 1024;
+const REFUSED_LIMIT: Duration = Duration::from_secs(1);
 const MOST_SESSIONS: usize = 64;
 /// How long a browser gets to close itself.
 const CLOSING_LIMIT: Duration = Duration::from_secs(5);
@@ -132,7 +135,12 @@ struct Driver {
 impl Driver {
     async fn answer(self: Arc<Self>, request: Request<Incoming>) -> Response<Full<Bytes>> {
         let (status, body) = match refuse(request.method(), request.headers(), self.port) {
-            Some(reason) => failure(StatusCode::FORBIDDEN, "unknown error", reason),
+            Some(reason) => {
+                // Closing a connection with something left to read can lose the answer.
+                let content = Limited::new(request.into_body(), LONGEST_REFUSED).collect();
+                let _ = tokio::time::timeout(REFUSED_LIMIT, content).await;
+                failure(StatusCode::FORBIDDEN, "unknown error", reason)
+            }
             None => self.act(request).await,
         };
         let mut response = Response::new(Full::new(Bytes::from(body)));

@@ -99,6 +99,11 @@ impl WorkerNavigatorMethods<crate::DomTypeHolder> for WorkerNavigator {
         navigatorinfo::Platform()
     }
 
+    /// <https://w3c.github.io/gpc/#javascript-property-to-detect-preference>
+    fn GlobalPrivacyControl(&self) -> bool {
+        self.global().privacy_control()
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-navigator-useragent>
     fn UserAgent(&self) -> DOMString {
         navigatorinfo::UserAgent(&pref!(user_agent))

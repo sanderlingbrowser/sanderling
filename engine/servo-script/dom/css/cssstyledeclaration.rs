@@ -340,6 +340,17 @@ impl CSSStyleDeclaration {
                 if self.is_empty(no_gc) {
                     return DOMString::new();
                 }
+                // Sanderling: these are elements in a tree of their own.
+                if let Some(part) = self.pseudo.filter(PseudoElement::is_transition_part) &&
+                    let Some(part) = element.transition_part(part)
+                {
+                    let node = part.upcast::<Node>();
+                    return node.owner_window().resolved_style_query(
+                        node.to_trusted_node_address(),
+                        None,
+                        property,
+                    );
+                }
                 let node = element.upcast::<Node>();
                 let addr = node.to_trusted_node_address();
                 node.owner_window()

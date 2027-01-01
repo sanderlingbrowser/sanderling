@@ -62,6 +62,13 @@ pub(crate) struct PipelineDetails {
     /// Container Timing updates waiting to be presented, in order by [WebRenderEpoch].
     pub container_timing_candidates: VecDeque<(WebRenderEpoch, Vec<ContainerTimingID>)>,
 
+    /// Added for Sanderling: the display list whose painting a view transition waits for.
+    pub old_transition_pictures: Option<(WebRenderEpoch, u64)>,
+
+    /// Added for Sanderling: whether the last display list shows a view transition. Its pictures are
+    /// gone when the page has been left.
+    pub shows_view_transition: bool,
+
     /// The CSS pixel to device pixel scale of the viewport of this pipeline, including
     /// page zoom, but not including any pinch zoom amount. This is used to detect
     /// situations where the current display list is for an old scale.
@@ -126,6 +133,8 @@ impl PipelineDetails {
             first_contentful_paint_metric: PaintMetricState::Waiting,
             lcp_candidates: VecDeque::new(),
             container_timing_candidates: VecDeque::new(),
+            old_transition_pictures: None,
+            shows_view_transition: false,
             exited: PipelineExitSource::empty(),
             display_list_epoch: None,
             last_list_epoch: None,

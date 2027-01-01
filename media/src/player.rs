@@ -400,6 +400,10 @@ struct VideoThread {
     /// for a while, so the processor does it until something else is wanted.
     stuck: bool,
     haste: Haste,
+    /// When it left out a part of the film to get to where playback is, if it has shown nothing
+    /// since. Most decoders need several samples for their first picture. Neither another jump nor
+    /// a pause may come before that, or there might never be a picture again.
+    jumped: Option<Instant>,
 }
 
 /// Whether the computer is too slow for the pictures. Decoding would take all processors then, and
@@ -417,6 +421,8 @@ struct Haste {
     /// How long each sample takes then, with the pause. Not measured while decoding one: decoders
     /// with threads of their own go on with others meanwhile.
     pace: Duration,
+    /// Until when it pauses for what was decoded.
+    until: Instant,
 }
 
 impl Haste {
@@ -428,6 +434,7 @@ impl Haste {
             late: 0,
             pausing: 0,
             pace: Duration::ZERO,
+            until: Instant::now(),
         }
     }
 
@@ -445,6 +452,7 @@ impl Haste {
             if self.pausing > 0 {
                 next.pausing = self.pausing - 1;
                 next.pace = self.pace;
+                next.until = self.until;
             } else if self.late * 2 > self.due {
                 next.pausing = 5;
                 // A third of what it can do.
@@ -476,6 +484,7 @@ impl VideoThread {
             given_up: 0,
             stuck: false,
             haste: Haste::new(),
+            jumped: None,
         }
     }
 
@@ -486,6 +495,7 @@ impl VideoThread {
         self.from = self.from.min(time);
         self.pictures.clear();
         self.at_end = false;
+        self.jumped = None;
         if let Some((_, decoder)) = &mut self.decoder {
             decoder.flush();
         }
@@ -513,6 +523,7 @@ impl VideoThread {
                 self.again = (None, 0);
                 self.given_up = 0;
                 self.stuck = false;
+                self.haste.until = Instant::now();
                 self.go_to(clock.position);
             }
             if unseen && self.began {
@@ -553,14 +564,12 @@ impl VideoThread {
             };
             if clock.running
                 && self.shown
+                && self.jumped.is_none_or(|time| time.elapsed() > Duration::from_secs(5))
                 && now - self.cursor.end() > SECOND
                 && self.shared.source.can_skip(Kind::Video, &self.cursor, now)
             {
                 self.go_to(now);
-                if self.haste.pausing > 0 {
-                    // Shows the first picture that can be decoded, as it won't catch up anyway.
-                    self.from = 0;
-                }
+                self.jumped = Some(Instant::now());
             }
             self.haste.look(clock.running && silent);
             let missing = match self.fill() {
@@ -670,6 +679,9 @@ impl VideoThread {
         };
         let mut decoded = Vec::new();
         while self.pictures.len() < wanted && !self.at_end {
+            if self.haste.pausing > 0 && self.shown && self.jumped.is_none() {
+                self.rest(self.haste.until.saturating_duration_since(Instant::now()));
+            }
             let mut begin = Instant::now();
             let result = match self.shared.source.next(Kind::Video, &mut self.cursor) {
                 Next::Missing => return Ok(true),
@@ -711,7 +723,15 @@ impl VideoThread {
             }
             self.haste.samples += 1;
             if self.haste.pausing > 0 {
-                self.rest(self.haste.pace.saturating_sub(begin.elapsed()));
+                // Before the next one, so that this picture shows at once.
+                let until = self.haste.until.max(begin) + self.haste.pace;
+                self.haste.until = until.min(Instant::now() + Duration::from_secs(2));
+            }
+            // It won't catch up anyway: the first picture that can be decoded will do.
+            if self.jumped.is_some_and(|time| {
+                self.haste.pausing > 0 || time.elapsed() > Duration::from_secs(1)
+            }) {
+                self.from = 0;
             }
             let start = self.from;
             self.pictures.extend(decoded.drain(..).filter(|picture| picture.pts >= start - 1_000));
@@ -779,6 +799,7 @@ impl VideoThread {
             return;
         };
         self.from = picture.pts;
+        self.jumped = None;
         self.shared.tap.picture(picture.width, picture.height, &picture.pixels, picture.color);
         let (width, height) = (picture.width as i32, picture.height as i32);
         let time = picture.pts;
@@ -1717,30 +1738,38 @@ mod tests {
     #[test]
     fn leaves_time_when_too_slow() {
         let _alone = decode::tests::alone();
-        // GitHub's Macs wake a waiting thread so late that the shares say nothing there.
+        // GitHub's Macs wake a waiting thread up to 150 ms late, so the shares say nothing there, and
+        // some seconds may go by between two pictures.
         let is_late = cfg!(target_os = "macos");
-        for (muted, slow, share) in [(true, 100, 0.0..0.5), (false, 100, 0.8..1.1), (true, 5, 0.0..0.3)] {
+        let time = if is_late { 6.0 } else { 2.5 };
+        // With 130 ms it jumps ahead just before it finds out.
+        let kinds = [(true, 100, 0.0..0.5), (true, 130, 0.0..0.5), (false, 100, 0.8..1.1), (true, 5, 0.0..0.3)];
+        for (muted, slow, share) in kinds {
             let film = film(|_| {});
-            film.source.set_duration(6.08);
+            // Twice, to be long enough.
+            film.source.set_offset(film.buffer, 6.0);
+            let file = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/files/video.frag.mp4");
+            film.source.append(film.buffer, std::fs::read(file).unwrap().into()).unwrap();
+            film.source.set_duration(12.08);
             film.source.set_ended(true);
             film.player.set_mute(muted).unwrap();
             film.until("being ready", |event| matches!(event, PlayerEvent::StateChanged(_)));
             *film.player.shared.faults.slow.lock().unwrap() = Duration::from_millis(slow);
             film.player.play().unwrap();
-            // It finds out in the first second or so.
-            thread::sleep(Duration::from_millis(1_800));
+            // It looks once a second, and may need the second look to see that it is too slow. With
+            // sound it never pauses, and later it would jump ahead in the film, without pictures.
+            thread::sleep(Duration::from_millis(if muted { 2_800 } else { 1_800 }));
             while film.events.try_recv().is_ok() {}
             let spent = *film.player.shared.faults.spent.lock().unwrap();
-            thread::sleep(Duration::from_millis(2_500));
+            thread::sleep(Duration::from_secs_f64(time));
             let spent = *film.player.shared.faults.spent.lock().unwrap() - spent;
-            let part = spent.as_secs_f64() / 2.5;
+            let part = spent.as_secs_f64() / time;
             assert!(is_late || share.contains(&part), "decoded {part} of the time, muted {muted}, {slow} ms");
             let shown = film.events.try_iter();
             let shown = shown.filter(|event| matches!(event, PlayerEvent::VideoFrameUpdated)).count();
             let least = match slow > 40 {
-                true if is_late => 1,
+                _ if is_late => 1,
                 true => 2,
-                false if is_late => 10,
                 false => 40,
             };
             assert!(shown >= least, "{shown} pictures, muted {muted}, {slow} ms");

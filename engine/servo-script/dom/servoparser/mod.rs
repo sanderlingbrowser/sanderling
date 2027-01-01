@@ -212,7 +212,7 @@ impl ServoParser {
         assert!(document.is_html_document());
 
         if let Some(input) = &input &&
-            Self::parse_simple_html_document(cx, document, input, &url)
+            Self::parse_simple_html_document(cx, document, input)
         {
             return;
         }
@@ -374,7 +374,6 @@ impl ServoParser {
         cx: &mut JSContext,
         document: &Document,
         input: &DOMString,
-        url: &ServoUrl,
     ) -> bool {
         let input = input.str();
         // What comes before the first element decides where the body starts.
@@ -388,7 +387,7 @@ impl ServoParser {
         // There is no doctype. The first element implies those around it.
         document.set_quirks_mode(ServoQuirksMode::Quirks);
         let reaction_stack = document.custom_element_reaction_stack();
-        let mut append = |cx: &mut JSContext, name, parent: &Node| {
+        let create = |cx: &mut JSContext, name| {
             let element = create_element_for_token(
                 cx,
                 QualName::new(None, ns!(html), name),
@@ -399,19 +398,24 @@ impl ServoParser {
                 &reaction_stack,
                 false,
             );
-            let element = DomRoot::upcast::<Node>(element);
-            Node::insert(cx, &element, parent, None, SuppressObserver::Unsuppressed);
-            element
+            DomRoot::upcast::<Node>(element)
         };
-        let root = append(cx, local_name!("html"), document.upcast());
-        append(cx, local_name!("head"), &root);
-        let body = append(cx, local_name!("body"), &root);
-        Self::append_simple_html(cx, html, document, &body, ParsingAlgorithm::Normal);
+        let insert = |cx: &mut JSContext, node: &Node, parent: &Node| {
+            Node::insert(cx, node, parent, None, SuppressObserver::Unsuppressed);
+        };
+        let root = create(cx, local_name!("html"));
+        insert(cx, &root, document.upcast());
+        let head = create(cx, local_name!("head"));
+        insert(cx, &head, &root);
+        // No script can see the document yet, so the body is filled before it goes in: nodes
+        // outside of a document are much cheaper to put together.
+        let body = create(cx, local_name!("body"));
+        Self::append_simple_html(cx, html, document, &body, ParsingAlgorithm::Fragment);
+        insert(cx, &body, &root);
 
         // As in `finish`.
         document.update_the_current_document_readiness(cx, DocumentReadyState::Interactive);
-        document.start_the_end_loading_phase();
-        document.finish_load(LoadType::PageSource(url.clone()), cx);
+        document.finish_load_without_browsing_context();
         true
     }
 

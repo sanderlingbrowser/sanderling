@@ -441,7 +441,9 @@ impl Node {
     /// <https://html.spec.whatwg.org/multipage/#focus-navigation-scope-owner>
     pub(crate) fn as_focus_navigation_scope_owner(&self) -> Option<FocusNavigationScopeOwner> {
         if let Some(element) = self.downcast::<Element>() {
-            if let Some(shadow_root) = element.shadow_root() {
+            if let Some(shadow_root) = element.shadow_root() &&
+                !shadow_root.is_beside_children()
+            {
                 return Some(FocusNavigationScopeOwner::ShadowHost {
                     shadow_host: DomRoot::from_ref(element),
                     shadow_root,

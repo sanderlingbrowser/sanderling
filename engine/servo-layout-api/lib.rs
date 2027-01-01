@@ -564,6 +564,13 @@ pub trait Layout {
     fn set_clip_paths(&self, clip_paths: ClipPaths);
     fn hit_test(&self, flags: HitTestFlags, point: LayoutPoint) -> HitTestResult;
     fn query_effective_overflow(&self, node: TrustedNodeAddress) -> Option<AxesOverflow>;
+    /// Sanderling: the elements with a `view-transition-name`, in the order in which they are painted.
+    fn query_transition_candidates(&self) -> Vec<TransitionCandidate>;
+    /// Sanderling: the types that `@view-transition` gives, if it says `navigation: auto`. As of the
+    /// last time the styles were brought up to date.
+    fn query_transition_between_pages(&self) -> Option<Vec<Atom>>;
+    /// Sanderling: what to paint into pictures from now on.
+    fn set_transition_captures(&self, captures: Option<TransitionCaptures>);
     fn stylist_mut(&mut self) -> &mut Stylist;
 
     /// Set whether the accessibility tree should be constructed for this Layout.
@@ -935,6 +942,62 @@ pub struct DrawnClipPath {
 
 /// By the ids of the elements, as they are written in addresses. Those that cannot be used are left out.
 pub type ClipPaths = Arc<FxHashMap<String, DrawnClipPath>>;
+
+/// Sanderling: an element that can take part in a view transition, as it is now.
+#[derive(Clone, Debug, MallocSizeOf)]
+pub struct TransitionCandidate {
+    pub node: OpaqueNode,
+    pub name: Atom,
+    pub classes: Vec<Atom>,
+    /// How many shadow trees are around the one that the element is in and has its name from.
+    /// Negative for names from shadow trees inside of it.
+    pub scope: i8,
+    /// Whether this is the root element, which stands for all that is not captured by itself.
+    pub is_root: bool,
+    /// The size of the border box.
+    pub size: euclid::Size2D<f32, CSSPixel>,
+    /// From the border box to the window.
+    #[ignore_malloc_size_of = "Has nothing on the heap"]
+    pub transform: webrender_api::units::LayoutTransform,
+    /// What the element paints to, seen from its border box.
+    pub area: Rect<f32, CSSPixel>,
+    /// The declarations that the group takes from the element.
+    pub styles: String,
+}
+
+/// Sanderling: a part of the page that is painted into a picture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransitionCapture {
+    pub key: ImageKey,
+    /// As in [`TransitionCandidate::area`].
+    pub area: Rect<f32, CSSPixel>,
+}
+
+/// Sanderling: all that is painted into pictures for a view transition.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TransitionCaptures {
+    pub elements: FxHashMap<OpaqueNode, TransitionCapture>,
+    /// The page without the others.
+    pub root: Option<TransitionCapture>,
+    /// The element of `::view-transition`, once there is one.
+    pub overlay: Option<OpaqueNode>,
+    /// Whether the pictures take the places of what they show. That is for the frame in which the old
+    /// pictures are made. Later the pseudo-elements show them.
+    pub shows_pictures: bool,
+    /// Whether the page is that of the tab, so that it is white where it paints nothing.
+    pub is_page_of_tab: bool,
+}
+
+/// Sanderling: what `::view-transition-old()` and `::view-transition-new()` show.
+#[derive(Clone, Copy, Debug, MallocSizeOf, PartialEq)]
+pub struct TransitionPicture {
+    #[ignore_malloc_size_of = "Has nothing on the heap"]
+    pub key: ImageKey,
+    /// The natural size, which is that of the border box.
+    pub size: euclid::Size2D<f32, CSSPixel>,
+    /// As in [`TransitionCandidate::area`].
+    pub area: Rect<f32, CSSPixel>,
+}
 
 /// Information needed for a script-initiated reflow.
 #[derive(Debug)]

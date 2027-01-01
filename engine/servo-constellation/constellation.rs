@@ -1381,6 +1381,8 @@ where
             .and_then(|parent| self.pipelines.get(&parent))
             .map(Pipeline::frame_place);
         self.limit_frame_features(parent_pipeline_id, &mut load_data);
+        load_data.privacy_control =
+            page_policies::settle_privacy_control(new_pipeline_id, parent_pipeline_id);
 
         debug!("Creating new pipeline ({new_pipeline_id:?}) in {browsing_context_id}");
         let (webview_hidden, webview_state) = {
@@ -1990,6 +1992,9 @@ where
                             .collect(),
                     ));
                 }
+            },
+            EmbedderToConstellationMessage::PrivacyControlTurned => {
+                self.with_service_workers(|workers, world| workers.end_idle(world));
             },
             EmbedderToConstellationMessage::RequestScreenshotReadiness(webview_id) => {
                 if let Some(webview) = self.webviews.get_mut(&webview_id) {
@@ -4674,6 +4679,8 @@ where
         load_info.load_data.parent_place =
             self.pipelines.get(&parent_pipeline_id).map(Pipeline::frame_place);
         self.limit_frame_features(Some(parent_pipeline_id), &mut load_info.load_data);
+        load_info.load_data.privacy_control =
+            page_policies::settle_privacy_control(new_pipeline_id, Some(parent_pipeline_id));
         let pipeline = Pipeline::new_already_spawned(
             new_pipeline_id,
             browsing_context_id,
@@ -4845,6 +4852,7 @@ where
             load_data,
         );
         page_policies::open(new_pipeline_id, None, Some(opener_pipeline_id));
+        page_policies::settle_privacy_control(new_pipeline_id, Some(opener_pipeline_id));
         let _ = response_sender.send(Some(AuxiliaryWebViewCreationResponse {
             new_webview_id,
             new_pipeline_id,
@@ -5406,6 +5414,7 @@ where
         };
 
         load_data.inherited_upgrade_insecure_navigations_set = upgrade_insecure_navigations_set;
+        load_data.replaces_entry = history_handling == NavigationHistoryBehavior::Replace;
 
         #[cfg(feature = "devtools")]
         if let Some(ref chan) = self.devtools_sender {

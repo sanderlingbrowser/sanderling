@@ -136,6 +136,7 @@ impl MixedMessage {
                 MainThreadScriptMsg::WorkletLoaded(pipeline_id) => Some(*pipeline_id),
                 MainThreadScriptMsg::RegisterPaintWorklet { pipeline_id, .. } => Some(*pipeline_id),
                 MainThreadScriptMsg::Inactive => None,
+                MainThreadScriptMsg::ShowWaitingPages => None,
                 MainThreadScriptMsg::WakeUp => None,
                 MainThreadScriptMsg::ForwardEmbedderControlResponseFromFileManager(
                     control_id,
@@ -180,6 +181,8 @@ pub(crate) enum MainThreadScriptMsg {
     },
     /// A task related to a not fully-active document has been throttled.
     Inactive,
+    /// Added for Sanderling: pages that waited for a view transition may be shown.
+    ShowWaitingPages,
     /// Wake-up call from the task queue.
     WakeUp,
     /// The `FileManagerThread` has finished selecting files is forwarding the response to

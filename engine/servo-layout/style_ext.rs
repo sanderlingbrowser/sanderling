@@ -380,6 +380,8 @@ pub(crate) trait ComputedValuesExt {
     #[expect(dead_code)]
     fn establishes_stacking_context(&self, fragment_flags: FragmentFlags) -> bool;
     fn establishes_scroll_container(&self, fragment_flags: FragmentFlags) -> bool;
+    /// Sanderling: whether there is a `view-transition-name`.
+    fn has_transition_name(&self) -> bool;
     // Sanderling: superseded on hot paths by `BoxStyleFlags`, retained for reference.
     #[expect(dead_code)]
     fn establishes_or_extends_3d_rendering_context(&self, fragment_flags: FragmentFlags) -> bool;
@@ -761,7 +763,8 @@ impl ComputedValuesExt for ComputedValues {
             self.get_svg().clip_path != ClipPath::None ||
             self.has_mask() ||
             self.get_box().isolation == ComputedIsolation::Isolate ||
-            effects.mix_blend_mode != ComputedMixBlendMode::Normal
+            effects.mix_blend_mode != ComputedMixBlendMode::Normal ||
+            self.has_transition_name()
         {
             return ComputedTransformStyle::Flat;
         }
@@ -829,6 +832,10 @@ impl ComputedValuesExt for ComputedValues {
     }
 
     /// Returns true if this fragment establishes a new stacking context and false otherwise.
+    fn has_transition_name(&self) -> bool {
+        self.get_ui().view_transition_name.value.as_atom() != &stylo_atoms::atom!("none")
+    }
+
     fn establishes_stacking_context(&self, fragment_flags: FragmentFlags) -> bool {
         // From <https://www.w3.org/TR/css-will-change/#valdef-will-change-custom-ident>:
         // > If any non-initial value of a property would create a stacking context on the element,
@@ -935,6 +942,13 @@ impl ComputedValuesExt for ComputedValues {
         // > For CSS, setting `isolation` to `isolate` will turn the element into a stacking context.
         // Note `will-change: isolation` is handled above by `STACKING_CONTEXT_UNCONDITIONAL`.
         if self.get_box().isolation == ComputedIsolation::Isolate {
+            return true;
+        }
+
+        // From <https://drafts.csswg.org/css-view-transitions-1/#named-and-transitioning>
+        // > If the computed value of the view-transition-name property is not none, the element
+        // > forms a stacking context.
+        if self.has_transition_name() {
             return true;
         }
 

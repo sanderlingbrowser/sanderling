@@ -9,8 +9,9 @@ use std::rc::Rc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use sanderling::engine;
 use servo::{
-    Preferences, RenderingContext, Servo, ServoBuilder, SoftwareRenderingContext, WebView,
+    RenderingContext, Servo, ServoBuilder, SoftwareRenderingContext, WebView,
     WebViewBuilder, WebViewDelegate,
 };
 use url::Url;
@@ -55,11 +56,14 @@ request.onsuccess = () => {
 
 /// One of 15 pages of 60 MiB that follow each other in the tab. Each has a frame from another site, and
 /// gives the window functions of its own until it is gone, which must not be the next page's window.
-const TAB: &str = r#"<!DOCTYPE html><body><script>
+/// A view transition leads to the next one, and a signal waits for a time that never comes.
+const TAB: &str = r#"<!DOCTYPE html><style>@view-transition { navigation: auto }</style><body>Text<script>
 const data = new Array(8000000).fill(1.5);
 const number = Number(location.search.slice(1));
 const touch = () => window.addEventListener("something", () => data.length);
 setInterval(touch, 1);
+const signal = AbortSignal.timeout(1e8);
+signal.onabort = () => data.length;
 let hidden = 0;
 addEventListener("pagehide", () => {
     hidden++;
@@ -119,12 +123,7 @@ fn left_pages_are_freed() {
     let context: Rc<dyn RenderingContext> =
         Rc::new(SoftwareRenderingContext::new(PhysicalSize::new(800, 600)).unwrap());
     let servo = ServoBuilder::default()
-        .preferences(Preferences {
-            dom_indexeddb_enabled: true,
-            // As in the browser.
-            session_history_max_length: 1,
-            ..Preferences::default()
-        })
+        .preferences(engine::preferences(false))
         .build();
     let page = Rc::new(Page::default());
     let url = serve();

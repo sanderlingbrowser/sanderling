@@ -2329,6 +2329,17 @@ impl GlobalScope {
             .and_then(|worker| worker.frame_place().cloned())
     }
 
+    /// Added for Sanderling: whether the page, or the page of the worker, sends Global Privacy Control.
+    ///
+    /// <https://w3c.github.io/gpc/#javascript-property-to-detect-preference>
+    pub(crate) fn privacy_control(&self) -> bool {
+        if let Some(window) = self.downcast::<Window>() {
+            return window.Document().privacy_control();
+        }
+        self.downcast::<WorkerGlobalScope>()
+            .is_some_and(WorkerGlobalScope::privacy_control)
+    }
+
     /// Part of <https://fetch.spec.whatwg.org/#populate-request-from-client>
     pub(crate) fn request_client(&self, no_gc: Option<&NoGC>) -> RequestClient {
         if let Some(window) = self.downcast::<Window>() {

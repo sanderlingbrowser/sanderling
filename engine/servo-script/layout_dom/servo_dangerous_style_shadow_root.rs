@@ -35,6 +35,13 @@ impl<'dom> From<LayoutDom<'dom, ShadowRoot>> for ServoDangerousStyleShadowRoot<'
     }
 }
 
+impl ServoDangerousStyleShadowRoot<'_> {
+    /// Sanderling: see `IsUserAgentWidget::BesideChildren`.
+    pub(super) fn is_beside_children(&self) -> bool {
+        self.shadow_root.is_beside_children()
+    }
+}
+
 impl<'dom> TShadowRoot for ServoDangerousStyleShadowRoot<'dom> {
     type ConcreteNode = ServoDangerousStyleNode<'dom>;
 

@@ -611,15 +611,9 @@ pub unsafe fn latin1_to_string(cx: &crate::context::JSContext, s: NonNull<JSStri
 /// ### Safety
 /// `jsstr` must points to a valid `JSString`
 pub unsafe fn jsstr_to_string(cx: &crate::context::JSContext, jsstr: NonNull<JSString>) -> String {
-    if unsafe { JS_DeprecatedStringHasLatin1Chars(jsstr.as_ptr()) } {
-        return latin1_to_string(cx, jsstr);
-    }
-
-    let mut length = 0;
-    let chars = unsafe { JS_GetTwoByteStringCharsAndLength(cx, jsstr.as_ptr(), &mut length) };
-    assert!(!chars.is_null());
-    let char_vec = unsafe { slice::from_raw_parts(chars, length as usize) };
-    String::from_utf16_lossy(char_vec)
+    // The engine keeps every string as UTF-8, with replacement characters for lone surrogates.
+    let _ = cx;
+    String::from(unsafe { crate::engine::string::text_of(jsstr.as_ptr()) })
 }
 
 // https://heycam.github.io/webidl/#es-USVString

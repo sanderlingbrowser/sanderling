@@ -7,6 +7,8 @@ pub fn preferences(has_webgl: bool) -> Preferences {
     // Parts of the style engine that Servo has no preferences for.
     stylo_static_prefs::set_pref!("layout.css.svg-properties.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.zoom.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.view-transitions.enabled", true);
+    stylo_static_prefs::set_pref!("dom.viewTransitions.cross-document.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.scroll-driven-animations.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.writing-mode.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.writing-mode.sideways.enabled", true);

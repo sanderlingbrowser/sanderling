@@ -12,28 +12,6 @@ use crate::private;
 use crate::settings::Settings;
 use crate::strip::{self, Target};
 
-/// The first is what None stands for in the settings.
-pub(super) const SEARCH_ENGINES: [(&str, Option<&str>); 6] = [
-    ("Brave Search", None),
-    (
-        "DuckDuckGo",
-        Some("https://duckduckgo.com/?q={searchTerms}"),
-    ),
-    (
-        "Google",
-        Some("https://www.google.com/search?q={searchTerms}"),
-    ),
-    ("Bing", Some("https://www.bing.com/search?q={searchTerms}")),
-    (
-        "Ecosia",
-        Some("https://www.ecosia.org/search?q={searchTerms}"),
-    ),
-    (
-        "Startpage",
-        Some("https://www.startpage.com/sp/search?query={searchTerms}"),
-    ),
-];
-
 impl Browser {
     pub(super) fn open_main_menu(&mut self) {
         self.close_popup();
@@ -126,7 +104,7 @@ mod tests {
 
     #[test]
     fn search_engines_take_words() {
-        for (name, address) in SEARCH_ENGINES {
+        for (name, address) in address::SEARCH_ENGINES {
             let is_search = address.is_none_or(|address| address.contains(address::WORDS));
             assert!(is_search, "{name}");
         }

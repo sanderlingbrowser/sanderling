@@ -212,6 +212,17 @@ unsafe impl<const SLOTS: usize> f::Trace for Shell<SLOTS> {
             Tracer::with(t, true, |trc| unsafe { self.each(trc) });
         }
     }
+
+    /// The first slot of a page's object holds the address of what it stands for, which `finalize`
+    /// frees. If it holds something else, this asks for some memory in vain.
+    fn ahead_of_drop(&self) {
+        if let Some(slot) = self.slots.first() {
+            let native = ptr::with_exposed_provenance::<u8>(slot.get().asBits_ as usize);
+            for line in 0..6 {
+                f::fetch_ahead(native.wrapping_add(64 * line));
+            }
+        }
+    }
 }
 
 impl<const SLOTS: usize> Drop for Shell<SLOTS> {

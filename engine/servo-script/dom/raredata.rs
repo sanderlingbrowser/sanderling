@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use euclid::Rect;
 use html5ever::LocalName;
+use layout_api::TransitionPicture;
 use rustc_hash::FxBuildHasher;
 use script_bindings::cell::DomRefCell;
 use style::selector_parser::PseudoElement;
@@ -62,6 +63,10 @@ pub(crate) struct NodeRareData {
     /// An example of this is the element matching the `::placeholder` selector.
     #[no_trace]
     pub(crate) implemented_pseudo_element: Option<PseudoElement>,
+
+    /// Sanderling: what an old or new picture of a view transition shows.
+    #[no_trace]
+    pub(crate) transition_picture: Option<TransitionPicture>,
 }
 
 #[derive(Default, JSTraceable, MallocSizeOf)]
@@ -100,6 +105,10 @@ pub(crate) struct ElementRareData {
 
     /// <https://drafts.csswg.org/css-shadow-parts/#dom-element-part>
     pub(crate) part: MutNullableDom<DOMTokenList>,
+
+    /// Sanderling: the types of the running view transition, on the root element.
+    #[no_trace]
+    pub(crate) transition_types: Vec<Atom>,
 
     /// Whether this element had duplicate attributes during tokenization.
     /// Used for CSP nonce validation (step 3 of "is element nonceable").

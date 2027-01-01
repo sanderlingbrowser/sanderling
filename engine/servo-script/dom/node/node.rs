@@ -26,7 +26,8 @@ use js::rust::HandleObject;
 use keyboard_types::Modifiers;
 use layout_api::{
     AccessibilityDamage, AxesOverflow, BoxAreaType, CSSPixelRectVec, GenericLayoutData,
-    NodeRenderingType, PhysicalSides, QueryMsg, TrustedNodeAddress, with_layout_state,
+    NodeRenderingType, PhysicalSides, QueryMsg, TransitionPicture, TrustedNodeAddress,
+    with_layout_state,
 };
 use libc::{self, uintptr_t};
 use script_bindings::cell::{DomRefCell, Ref, RefMut};
@@ -2496,6 +2497,11 @@ impl Node {
         self.ensure_rare_data().implemented_pseudo_element = Some(pseudo_element);
     }
 
+    /// Sanderling: what `::view-transition-old()` and `::view-transition-new()` show.
+    pub(crate) fn set_transition_picture(&self, picture: Option<TransitionPicture>) {
+        self.ensure_rare_data().transition_picture = picture;
+    }
+
     pub(crate) fn implemented_pseudo_element(&self) -> Option<PseudoElement> {
         self.rare_data
             .borrow()
@@ -4181,7 +4187,10 @@ impl Node {
         let Some(element) = self.downcast::<Element>() else {
             return self.get_first_child_unrooted(no_gc);
         };
-        if let Some(shadow_root) = element.shadow_root_unrooted(no_gc) {
+        // Changed for Sanderling: the pseudo-elements of a view transition are beside the children.
+        if let Some(shadow_root) = element.shadow_root_unrooted(no_gc) &&
+            !shadow_root.is_beside_children()
+        {
             return shadow_root
                 .upcast::<Node>()
                 .first_flat_tree_child_unrooted(no_gc);

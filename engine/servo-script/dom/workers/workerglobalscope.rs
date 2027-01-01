@@ -165,6 +165,7 @@ pub(crate) fn prepare_workerscope_init(
         pipeline_id: global.pipeline_id(),
         origin: global.origin().immutable().clone(),
         frame_place: global.frame_place(),
+        privacy_control: global.privacy_control(),
         inherited_secure_context: Some(global.is_secure_context()),
         inherited_upgrade_insecure_navigations_set: global
             .upgrade_insecure_navigations_set()
@@ -381,6 +382,9 @@ pub(crate) struct WorkerGlobalScope {
     #[no_trace]
     frame_place: Option<FramePlace>,
 
+    /// Added for Sanderling: whether the page of this worker sends Global Privacy Control.
+    privacy_control: bool,
+
     /// <https://w3c.github.io/reporting/#windoworworkerglobalscope-registered-reporting-observer-list>
     reporting_observer_list: DomRefCell<Vec<Dom<ReportingObserver>>>,
 
@@ -497,6 +501,7 @@ impl WorkerGlobalScope {
             timers: Default::default(),
             insecure_requests_policy,
             frame_place: init.frame_place,
+            privacy_control: init.privacy_control,
             trusted_types: Default::default(),
             reporting_observer_list: Default::default(),
             report_list: Default::default(),
@@ -549,6 +554,11 @@ impl WorkerGlobalScope {
     /// Added for Sanderling.
     pub(crate) fn frame_place(&self) -> Option<&FramePlace> {
         self.frame_place.as_ref()
+    }
+
+    /// Added for Sanderling.
+    pub(crate) fn privacy_control(&self) -> bool {
+        self.privacy_control
     }
 
     /// Returns a policy value that should be used by fetches initiated by this worker.

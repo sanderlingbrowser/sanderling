@@ -743,6 +743,34 @@ impl TextRun {
                 continue;
             }
 
+            // Sanderling: most characters are ASCII and go on with the segment before them.
+            if (' '..='~').contains(&character) &&
+                !writing_mode.is_vertical() &&
+                let Some(current) = current.as_mut()
+            {
+                let script = if character.is_ascii_alphabetic() {
+                    Script::Latin
+                } else {
+                    Script::Common
+                };
+                let font = &current.info.font_info.font;
+                if font_group.is_known_ascii_font(character, next_character, font) &&
+                    current.is_compatible(
+                        &None,
+                        script,
+                        bidi_levels.level(current_byte_index.into()),
+                        upright,
+                    )
+                {
+                    current.update(
+                        next_byte_index,
+                        current_character_index + Utf32CodeUnits(1),
+                        script,
+                    );
+                    continue;
+                }
+            }
+
             let (font, script, bidi_level) = if character_cannot_change_font(character) {
                 (
                     None,

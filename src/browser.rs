@@ -1512,6 +1512,9 @@ impl Browser {
             Outcome::Open(url) => {
                 self.tabs.open(Some(url), false);
             }
+            Outcome::Search(url) => {
+                self.tabs.open_new(Some(url), true);
+            }
             Outcome::OpenWindow(url, is_private) => self.open_window(Some(url), is_private),
             Outcome::Copy(url) => copy(&address::for_copying(&url)),
             Outcome::SaveLink(page, url) => self.save_file(url, SavedFrom::Link, page),
@@ -3762,6 +3765,7 @@ fn start_engine(
         .build();
     servo.setup_logging();
     servo.keep_left_pages_for(KEEP_LEFT_PAGES_FOR);
+    servo.turn_privacy_control(settings.privacy_control.unwrap_or(true));
     proxies.set_downloader(servo.network_manager().downloader());
     // The normal windows see to it.
     let (mut updates, mut usage) = (None, None);

@@ -19,6 +19,7 @@ use super::csskeyframerule::CSSKeyframeRule;
 use super::csskeyframesrule::CSSKeyframesRule;
 use super::csslayerblockrule::CSSLayerBlockRule;
 use super::csslayerstatementrule::CSSLayerStatementRule;
+use super::cssviewtransitionrule::CSSViewTransitionRule;
 use super::cssmediarule::CSSMediaRule;
 use super::cssnamespacerule::CSSNamespaceRule;
 use super::cssnesteddeclarations::CSSNestedDeclarations;
@@ -83,6 +84,8 @@ impl CSSRule {
         } else if let Some(rule) = self.downcast::<CSSLayerBlockRule>() {
             rule as &dyn SpecificCSSRule
         } else if let Some(rule) = self.downcast::<CSSScopeRule>() {
+            rule as &dyn SpecificCSSRule
+        } else if let Some(rule) = self.downcast::<CSSViewTransitionRule>() {
             rule as &dyn SpecificCSSRule
         } else if let Some(rule) = self.downcast::<CSSLayerStatementRule>() {
             rule as &dyn SpecificCSSRule
@@ -259,7 +262,14 @@ impl CSSRule {
                 parent_stylesheet,
                 s,
             )),
-            rule @ (StyleCssRule::AppearanceBase(_) | StyleCssRule::ViewTransition(_)) => {
+            StyleCssRule::ViewTransition(rule) => DomRoot::upcast(CSSViewTransitionRule::new(
+                cx,
+                window,
+                parent_rule,
+                parent_stylesheet,
+                rule,
+            )),
+            rule @ StyleCssRule::AppearanceBase(_) => {
                 DomRoot::upcast(CSSUnsupportedRule::new(
                     cx,
                     window,
@@ -408,7 +418,12 @@ impl CSSRule {
                     rule.update_rule(s.clone(), guard);
                 }
             },
-            StyleCssRule::AppearanceBase(_) | StyleCssRule::ViewTransition(_) => {
+            StyleCssRule::ViewTransition(s) => {
+                if let Some(rule) = self.downcast::<CSSViewTransitionRule>() {
+                    rule.update_rule(s.clone());
+                }
+            },
+            StyleCssRule::AppearanceBase(_) => {
                 if let Some(rule) = self.downcast::<CSSUnsupportedRule>() {
                     rule.update_rule(style_rule.clone());
                 }

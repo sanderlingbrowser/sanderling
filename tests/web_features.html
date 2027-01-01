@@ -519,6 +519,26 @@
             list.scrollTop = 1000;
             return [before, above, list.scrollTop];
         }, [[0, 420, -320, 80], [-320, 0, 80], 0]);
+        await once("view transitions", async () => {
+            const box = make(`<div><style>::view-transition-group(*){animation-duration:30s;animation-timing-function:linear} ::view-transition-group(vt-one.wide){z-index:3} :root:active-view-transition-type(vt-type) #vt{color:rgb(1, 2, 3)}</style>
+                <div id=vt style="position:fixed;left:10px;top:20px;width:40px;height:30px;view-transition-name:vt-one;view-transition-class:wide">a</div></div>`);
+            const element = box.querySelector("#vt"), root = document.documentElement, log = [];
+            const first = document.startViewTransition(() => log.push("first"));
+            const transition = document.startViewTransition({ update() { log.push("second"); Object.assign(element.style, { left: "110px", width: "80px" }); }, types: ["vt-type"] });
+            await first.ready.catch(error => log.push(error.name));
+            await transition.ready;
+            const group = name => getComputedStyle(root, `::view-transition-group(${name})`);
+            log.push(group("vt-one").width, group("vt-one").transform, group("vt-one").zIndex, getComputedStyle(element).color);
+            const animations = document.getAnimations().filter(animation => (animation.effect.pseudoElement || "").includes("vt-one"));
+            log.push(animations.map(animation => animation.effect.pseudoElement).join(), animations.every(animation => animation.effect.target === root), root.matches(":active-view-transition"));
+            for (const animation of document.getAnimations()) if ((animation.effect.pseudoElement || "").startsWith("::view-transition")) animation.finish();
+            await transition.finished;
+            log.push(root.matches(":active-view-transition"), getComputedStyle(element).color === "rgb(1, 2, 3)", document.activeViewTransition);
+            getSelection().selectAllChildren(box);
+            log.push(getSelection().toString().trim());
+            getSelection().removeAllRanges();
+            return log;
+        }, ["AbortError", "first", "second", "40px", "matrix(1, 0, 0, 1, 10, 20)", "3", "rgb(1, 2, 3)", "::view-transition-group(vt-one),::view-transition-old(vt-one),::view-transition-old(vt-one),::view-transition-new(vt-one),::view-transition-new(vt-one)", true, true, false, false, null, "a"]);
         await once("what is shown stays in its place when something above it changes", async () => {
             const frames = async number => { while (number--) await new Promise(requestAnimationFrame); };
             const list = (style = "", inner = "") => {

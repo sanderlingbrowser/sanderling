@@ -15,7 +15,7 @@ use crate::composite::{CompositorKind, CompositeState, CompositeStatePreallocato
 use crate::debug_item::DebugItem;
 use crate::gpu_types::{ImageBrushPrimitiveData, PrimitiveHeaders, ZBufferIdGenerator};
 use crate::gpu_types::QuadSegment;
-use crate::internal_types::{FastHashMap, PlaneSplitter, FrameStamp};
+use crate::internal_types::{FastHashMap, FastHashSet, PlaneSplitter, FrameStamp};
 use crate::invalidation::DirtyRegion;
 use crate::tile_cache::{SliceId, TileCacheInstance};
 use crate::picture::PictureInstance;
@@ -177,6 +177,9 @@ pub struct FrameBuildingState<'a> {
     /// traversed before the image that displays it (in other words, the
     /// picture must appear before the image in the display list).
     pub image_dependencies: FastHashMap<ImageKey, RenderTaskId>,
+    /// Added for Sanderling: those that are still being prepared. What is in a snapshot must not wait
+    /// for the snapshot itself.
+    pub unfinished_image_dependencies: Vec<(ImageKey, RenderTaskId)>,
     /// Per-picture scratch-index slot used by the prepare pass. `None`
     /// means "not yet visited this frame"; `Some(handle)` means the
     /// picture was visited and `handle` indexes into
@@ -379,6 +382,23 @@ impl FrameBuilder {
             &frame_context,
         );
 
+        // Sanderling: what can't be a snapshot is painted like the rest of the page. Two snapshots of
+        // one name would paint into one texture.
+        let mut snapshots = FastHashSet::default();
+        let pictures = &mut scene.prim_store.pictures;
+        scene.snapshot_pictures.retain(|index| {
+            let picture = &mut pictures[index.0];
+            let is_snapshot = picture.snapshot.is_some_and(|snapshot| {
+                let key = snapshot.key.as_image();
+                resource_cache.prepare_snapshot(key) && snapshots.insert(key)
+            });
+            if !is_snapshot {
+                picture.snapshot = None;
+            }
+            is_snapshot
+        });
+        resource_cache.delete_snapshots_not_in(|key| snapshots.contains(&key));
+
         // In order to handle picture snapshots consistently we need
         // the visibility and prepare passes to visit them first before
         // traversing the scene. This ensures that out-of-view snapshots
@@ -564,6 +584,7 @@ impl FrameBuilder {
             clip_tree: &mut scene.clip_tree,
             frame_gpu_data,
             image_dependencies: FastHashMap::default(),
+            unfinished_image_dependencies: Vec::new(),
             picture_scratch_handles: &mut picture_scratch_handles,
         };
 
@@ -605,6 +626,8 @@ impl FrameBuilder {
                 tile_caches,
                 &mut scene.prim_instances
             );
+            let finished = mem::take(&mut frame_state.unfinished_image_dependencies);
+            frame_state.image_dependencies.extend(finished);
         }
 
         if !scene.snapshot_pictures.is_empty() {

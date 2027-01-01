@@ -152,6 +152,25 @@ struct Methods {
     drop: Option<unsafe fn(*mut u8)>,
     /// Whether the destructor does anything for the object: [`Trace::owns`]
     owns: unsafe fn(*const u8) -> bool,
+    /// [`Trace::ahead_of_drop`]
+    ahead: unsafe fn(*const u8),
+}
+
+/// Asks the processor for the 64 bytes at an address, to go on meanwhile. It reads nothing and never faults, so the address may be any.
+#[inline]
+pub fn fetch_ahead(address: *const u8) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    // SAFETY: see above
+    unsafe {
+        core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(address.cast());
+    }
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    // SAFETY: see above
+    unsafe {
+        core::arch::asm!("prfm pldl1keep, [{}]", in(reg) address, options(nostack, preserves_flags, readonly));
+    }
+    #[cfg(any(miri, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    let _ = address;
 }
 
 /// Header size in bytes; the object data follows it
@@ -179,7 +198,7 @@ impl core::ops::Deref for Header {
 impl Header {
     /// `mark`: the initial mark epoch.
     pub fn new<T: Trace>(bytes: usize, large: bool, mark: u32) -> Self {
-        let methods = const { &Methods { visit: Self::visit_as::<T>, drop: if needs_drop::<T>() { Some(Self::drop_as::<T>) } else { None }, owns: Self::owns_as::<T> } };
+        let methods = const { &Methods { visit: Self::visit_as::<T>, drop: if needs_drop::<T>() { Some(Self::drop_as::<T>) } else { None }, owns: Self::owns_as::<T>, ahead: Self::ahead_as::<T> } };
         Self {
             core: Core::new(bytes, large, mark),
             methods,
@@ -193,7 +212,7 @@ impl Header {
     #[cfg(crossheap)]
     pub fn new_shared<T: Trace + crate::Shared>(bytes: usize, large: bool, mark: u32) -> Self {
         const { assert!(!needs_drop::<T>(), "shareable objects must not have destructors") };
-        Self { core: Core::new(bytes, large, mark), methods: const { &Methods { visit: Self::visit_shared_as::<T>, drop: None, owns: Self::owns_as::<T> } }, moved_to: core::ptr::null() }
+        Self { core: Core::new(bytes, large, mark), methods: const { &Methods { visit: Self::visit_shared_as::<T>, drop: None, owns: Self::owns_as::<T>, ahead: Self::ahead_as::<T> } }, moved_to: core::ptr::null() }
     }
 
     /// As [`Header::visit_as`]; when the collector asks for the type ([`Tracer::asking`]) it answers `T` if the object is [`crate::Shared::shareable`] now. SAFETY as for [`Header::visit_as`]
@@ -236,6 +255,18 @@ impl Header {
     unsafe fn owns_as<T: Trace>(data: *const u8) -> bool {
         // SAFETY: see above
         unsafe { &*data.cast::<T>() }.owns()
+    }
+
+    /// SAFETY (caller): as [`Self::owns_as`]
+    unsafe fn ahead_as<T: Trace>(data: *const u8) {
+        // SAFETY: see above
+        unsafe { &*data.cast::<T>() }.ahead_of_drop();
+    }
+
+    /// See [`Trace::ahead_of_drop`]. SAFETY (caller): `this` is the header of a dead object that was not finalized yet
+    pub unsafe fn ahead_of_drop(this: *const Self) {
+        // SAFETY: see above; the function was generated for the object's own type
+        unsafe { ((*this).methods.ahead)(Self::data(this)) };
     }
 
     /// The data pointer (after the header).

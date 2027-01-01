@@ -279,5 +279,24 @@ fn web_pages_cannot_drive_it() {
         let (status, _) = driver.send("POST", "/session", r#"{"capabilities":{}}"#, &headers);
         assert_eq!(status, 403, "{headers}");
     }
+    // The answer arrives whether the content is long, comes in pieces, or never does.
+    let long = " ".repeat(60_000);
+    for (content, piece) in [(long.as_str(), 60_000), (r#"{"capabilities":{}}"#, 1), ("", 1)] {
+        let length = content.len().max(1);
+        let mut stream = TcpStream::connect(&driver.address).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        stream.set_nodelay(true).unwrap();
+        let head = format!(
+            "POST /session HTTP/1.1\r\n{host}Origin: https://evil.test\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        for piece in content.as_bytes().chunks(piece) {
+            thread::sleep(Duration::from_millis(1));
+            stream.write_all(piece).unwrap();
+        }
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+    }
     assert_eq!(driver.send("GET", "/status", "", &host).1["ready"], true);
 }

@@ -129,6 +129,8 @@ pub enum EmbedderToConstellationMessage {
     SendImageKeysForPipeline(PipelineId, Vec<ImageKey>),
     /// A set of preferences were updated with the given new values.
     PreferencesUpdated(Vec<(&'static str, PrefValue)>),
+    /// Added for Sanderling: the user has chosen whether Global Privacy Control is sent.
+    PrivacyControlTurned,
     /// Request preparation for a screenshot of the given WebView. The Constellation will
     /// send a message to the Embedder when the screenshot is ready to be taken.
     RequestScreenshotReadiness(WebViewId),
@@ -171,6 +173,8 @@ pub enum PaintMetricEvent {
     /// the records these IDs refer to; all paint contributes is the frame's paint time.
     /// <https://wicg.github.io/container-timing/>
     ContainerTiming(CrossProcessInstant, Vec<ContainerTimingID>),
+    /// Added for Sanderling: the old pictures of a view transition are painted.
+    OldTransitionPictures,
 }
 
 impl fmt::Debug for EmbedderToConstellationMessage {

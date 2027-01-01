@@ -16,6 +16,7 @@ use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::reflect_dom_object;
 use script_bindings::settings_stack::run_a_script;
 use servo_base::id::HistoryStateId;
+use servo_base::id::PipelineId;
 use servo_constellation_traits::navigation_entries::{
     NavigationEntry, NavigationEntryId, NavigationKind, NavigationState,
 };
@@ -232,6 +233,40 @@ impl Navigation {
                 self.dispose(cx, &entry);
             }
         }
+    }
+
+    /// What `pageswap` tells about the page that comes next.
+    pub(crate) fn activation_of_next_page(
+        &self,
+        cx: &mut JSContext,
+        url: &ServoUrl,
+        document: PipelineId,
+        kind: NavigationKind,
+    ) -> Option<DomRoot<NavigationActivation>> {
+        self.load_entries(cx);
+        let from = self.current_entry()?;
+        let known = match kind {
+            NavigationKind::Reload => Some(from.clone()),
+            NavigationKind::Traverse => {
+                let entries = self.entries.borrow();
+                let mut entries = entries.iter().filter(|entry| ***entry != *from);
+                entries.find(|entry| entry.url() == url).map(|entry| entry.as_rooted())
+            },
+            _ => None,
+        };
+        let entry = known.unwrap_or_else(|| {
+            let entry = NavigationEntry {
+                id: match kind {
+                    NavigationKind::Replace => from.entry_id().replacing(),
+                    _ => NavigationEntryId::new(),
+                },
+                url: url.clone(),
+                document,
+                state: None,
+            };
+            NavigationHistoryEntry::new(cx, &self.window, entry)
+        });
+        Some(NavigationActivation::new(cx, &self.window, Some(&from), &entry, type_of(kind)))
     }
 
     /// Another frame has made entries of this page unreachable.

@@ -17,9 +17,9 @@ use net::inspector::{self, Answered, Asked, News, Source, What};
 use net::request_filter::{Action, RequestFilter, Verdict, set_request_filter};
 use net_traits::request::Request;
 use servo::{
-    DevicePoint, InputEvent, JSValue, MouseButton, MouseButtonAction, MouseButtonEvent,
-    MouseMoveEvent, Opts, RenderingContext, Servo, ServoBuilder, SoftwareRenderingContext, WebView,
-    WebViewBuilder,
+    DeviceIntPoint, DeviceIntRect, DeviceIntSize, DevicePoint, InputEvent, JSValue, MouseButton,
+    MouseButtonAction, MouseButtonEvent, MouseMoveEvent, Opts, RenderingContext, Servo, ServoBuilder,
+    SoftwareRenderingContext, WebView, WebViewBuilder,
 };
 use url::Url;
 use winit::dpi::PhysicalSize;
@@ -38,9 +38,9 @@ function converse(port) {
 const later = new AbortController();
 </script>";
 const FRAME: &str = "<!DOCTYPE html><script>fetch('/from-frame')</script>";
-/// The first link is where the mouse goes.
+/// The link is where the mouse goes. Its color tells that the page was drawn.
 const LINKS: &str = "<!DOCTYPE html><title>links</title><style>body { margin: 0 }
-    a { display: block; height: 200px }</style><a href=/behind-link>go</a>";
+    a { display: block; height: 200px; background: rgb(0, 128, 0) }</style><a href=/behind-link>go</a>";
 const JSON: &str = r#"{"some":"json"}"#;
 /// More than is kept of one answer.
 const LARGE: usize = 11 * 1024 * 1024;
@@ -78,6 +78,8 @@ fn answer(mut stream: TcpStream) -> std::io::Result<()> {
         "/" => ("text/html", PAGE.into()),
         "/frame" => ("text/html", FRAME.into()),
         "/links" => ("text/html", LINKS.into()),
+        // Looks different, so that one sees which of them is shown.
+        "/first" => ("text/html", LINKS.replace("0, 128, 0", "0, 0, 128").into()),
         "/behind-link" => ("text/html", b"<title>behind</title>".to_vec()),
         "/style.css" => {
             // Otherwise the page asks again after it was fetched ahead.
@@ -305,7 +307,7 @@ fn the_requests_of_a_tab_are_told() {
     let filter = Arc::new(Filter::default());
     set_request_filter(Some(filter.clone()));
     let port = serve();
-    let url = Url::parse(&format!("http://127.0.0.1:{port}/links")).unwrap();
+    let url = Url::parse(&format!("http://127.0.0.1:{port}/first")).unwrap();
     let view = WebViewBuilder::new(&servo, context.clone()).url(url).build();
     let browser = Browser { servo, view, port, news: RefCell::default() };
     let tab = browser.view.id();
@@ -458,12 +460,17 @@ fn the_requests_of_a_tab_are_told() {
         let event = MouseButtonEvent::new(action, MouseButton::Primary, point.into());
         browser.view.notify_input_event(InputEvent::MouseButton(event));
     };
-    // It is there for the mouse once it was drawn.
-    let shown = Instant::now();
-    browser.wait_until("the page", || {
+    // It is there for the mouse once it was drawn. Until then the page before is shown, and gets
+    // what the mouse does.
+    let titled = Instant::now();
+    browser.wait_until("the drawn page", || {
         browser.view.paint();
-        shown.elapsed() > Duration::from_millis(500)
+        let size = DeviceIntSize::new(300, 200);
+        let area = DeviceIntRect::from_origin_and_size(DeviceIntPoint::zero(), size);
+        let pixels = context.read_to_image(area).unwrap();
+        pixels.get_pixel(150, 150).0[..3] == [0, 128, 0]
     });
+    println!("drawn {:?} after its title", titled.elapsed());
     browser.view.notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(point.into())));
     button(MouseButtonAction::Down);
     let all = browser.ended("/behind-link");

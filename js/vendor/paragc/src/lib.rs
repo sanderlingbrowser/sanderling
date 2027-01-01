@@ -19,7 +19,7 @@ pub use handle::{CrossHeapBrand, CrossHeapGlobal, CrossHeapLocal, CrossHeapRef, 
 pub use heap::{AllocError, CollectionKind, EachInPlace, ExternalCharge, GroupMember, Heap, Places, Scope, Stats, Tlab, Words, YoungEvacuation, report_collections};
 #[cfg(crossheap)]
 pub use heap::{CrossHeap, CrossHeapScope, CrossHeapStats, HeapDead};
-pub use layout::{BLOCK, MAX_OBJECT};
+pub use layout::{BLOCK, MAX_OBJECT, fetch_ahead};
 /// The bytes from what the first word of a handle's entry points to, to the object.
 pub const HANDLE_TO_DATA: usize = layout::HEADER;
 pub use mark::{Ephemerons, Trace, Tracer, WeakEdge};

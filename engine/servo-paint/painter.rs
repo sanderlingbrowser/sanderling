@@ -58,7 +58,7 @@ use webrender_api::{
     FontInstanceOptions, FontInstancePlatformOptions, FontKey, FontVariation, ImageData,
     ImageDescriptor, ImageKey, NativeFontHandle, NotificationHandler, NotificationRequest,
     PipelineId as WebRenderPipelineId, PropertyBinding, PropertyBindingKey, PropertyValue,
-    ReferenceFrameKind, RenderReasons, SampledScrollOffset, SpaceAndClipInfo, SpatialId,
+    ReferenceFrameKind, RenderReasons, SampledScrollOffset, SnapshotImageKey, SpaceAndClipInfo, SpatialId,
     TransformStyle,
 };
 use wr_malloc_size_of::MallocSizeOfOps;
@@ -155,6 +155,9 @@ pub(crate) struct Painter {
 
     /// The number of frames pending to receive from WebRender.
     pub(crate) pending_frames: Cell<usize>,
+
+    /// Sanderling: how many frames WebRender was asked for.
+    asked_frames: Cell<u64>,
 
     /// Sanderling: why another frame is due that was not asked for, as enough were pending.
     late_frame: Cell<Option<RenderReasons>>,
@@ -369,6 +372,7 @@ impl Painter {
             is_frame_after_release_built: Default::default(),
             wants_warm_up: false,
             pending_frames: Default::default(),
+            asked_frames: Default::default(),
             late_frame: Default::default(),
             last_frame_progress: Cell::new(Instant::now()),
             screenshot_taker: Default::default(),
@@ -865,6 +869,8 @@ impl Painter {
         // to [`PaintTimingInfo`] and send it to constellation.
         let paint_time = CrossProcessInstant::now();
         let mut paint_metric_events = Vec::new();
+        // WebRender tells the epoch of a display list before it has made a frame with it.
+        let ready_frames = (self.asked_frames.get()).saturating_sub(self.pending_frames.get() as u64);
 
         let document = self.webrender_document;
         let (api, renderer) = (&self.webrender_api, &self.webrender_renderer);
@@ -959,6 +965,15 @@ impl Painter {
                     ));
                 }
 
+                if pipeline
+                    .old_transition_pictures
+                    .take_if(|(epoch, frame)| *epoch <= current_epoch && *frame <= ready_frames)
+                    .is_some()
+                {
+                    paint_metric_events
+                        .push((*pipeline_id, PaintMetricEvent::OldTransitionPictures));
+                }
+
                 let pending_container_timing = &mut pipeline.container_timing_candidates;
                 while let Some((epoch, ids)) = pending_container_timing.pop_front() {
                     if epoch > current_epoch {
@@ -1010,6 +1025,7 @@ impl Painter {
         }
         transaction.generate_frame(0, true /* present */, false /* tracked */, reason);
         self.pending_frames.set(self.pending_frames.get() + 1);
+        self.asked_frames.set(self.asked_frames.get() + 1);
     }
 
     pub(crate) fn hit_test_at_point_with_api_and_document(
@@ -1570,6 +1586,13 @@ impl Painter {
             ));
         }
 
+        details.shows_view_transition = display_list_info.has_old_transition_pictures;
+        if display_list_info.has_old_transition_pictures {
+            // The next frame is the first one with them.
+            let frame = self.asked_frames.get() + 1;
+            details.old_transition_pictures.get_or_insert((epoch, frame));
+        }
+
         let container_timing_candidates = display_list_info.container_timing_candidates;
         if !container_timing_candidates.is_empty() {
             details
@@ -1584,6 +1607,13 @@ impl Painter {
 
         let mut transaction = Transaction::new();
         let is_root_pipeline = Some(pipeline_id.into()) == webview_renderer.root_pipeline_id;
+        if is_root_pipeline {
+            webview_renderer.note_new_list();
+        }
+        if is_root_pipeline && display_list_info.has_old_transition_pictures {
+            // Only what shows gets painted.
+            webview_renderer.stop_holding_page();
+        }
         let is_new_page = webview_renderer.let_go_of_held_page(&mut transaction);
         if is_new_page ||
             is_root_pipeline && old_scale != webview_renderer.device_pixels_per_page_pixel()
@@ -1737,6 +1767,10 @@ impl Painter {
                             .insert(key, (data.clone(), length));
                     }
                     txn.add_image(key, description, data, None);
+                },
+                ImageUpdate::AddSnapshot(key) => txn.add_snapshot_image(SnapshotImageKey(key)),
+                ImageUpdate::DeleteSnapshot(key) => {
+                    txn.delete_snapshot_image(SnapshotImageKey(key))
                 },
                 ImageUpdate::DeleteImage(key) => {
                     txn.delete_image(key);

@@ -47,6 +47,7 @@ mod sizing;
 mod style_ext;
 pub mod table;
 mod traversal;
+mod view_transitions;
 
 pub use cell::ArcRefCell;
 pub(crate) use flow::BoxTree;

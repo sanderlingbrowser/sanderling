@@ -73,6 +73,11 @@ pub unsafe trait Trace: Send + Sync {
     fn owns(&self) -> bool {
         true
     }
+
+    /// Asks the processor for what the destructor will read ([`crate::layout::fetch_ahead`]). Called for a dead object shortly before it is finalized, and it
+    /// must not follow any `ScopeLocal` either.
+    #[inline]
+    fn ahead_of_drop(&self) {}
 }
 
 /// A table whose entries hold their keys weakly (ephemerons): an entry's value is reachable only while its key is reachable some other way.

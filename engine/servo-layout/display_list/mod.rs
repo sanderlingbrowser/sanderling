@@ -12,7 +12,7 @@ pub(crate) use clip::{ClipId, outline_of_float, rounded_rect_of_shape};
 use euclid::{Box2D, Point2D, Rect, Scale, SideOffsets2D, Size2D, UnknownUnit, Vector2D};
 use fonts::{FontMetrics, ShapedTextSlice};
 use gradient::WebRenderGradient;
-use layout_api::{CaretPlace, ReflowStatistics};
+use layout_api::{CaretPlace, ReflowStatistics, TransitionCaptures, TransitionPicture};
 use paint_api::display_list::{PaintDisplayListInfo, SpatialTreeNodeInfo};
 use servo_arc::Arc as ServoArc;
 use servo_base::cross_process_instant::CrossProcessInstant;
@@ -226,6 +226,36 @@ pub(crate) struct DisplayListBuilder<'a> {
     near_parts: Vec<Option<LayoutRect>>,
     /// Sanderling: how many of the current stacking contexts have a filter.
     filters: usize,
+
+    /// Sanderling: what is painted into pictures for a view transition.
+    captures: Option<Arc<TransitionCaptures>>,
+    /// Sanderling: the pictures that take the places of what they show.
+    pictures: Vec<PlacedPicture>,
+    /// Sanderling: whether the page is being painted into a picture.
+    is_in_page_picture: bool,
+}
+
+/// Sanderling: whether this is the element of `::view-transition`.
+fn is_overlay(captures: Option<&TransitionCaptures>, stacking_context: &StackingContext) -> bool {
+    let Some(overlay) = captures.and_then(|captures| captures.overlay) else {
+        return false;
+    };
+    stacking_context
+        .fragment()
+        .and_then(|fragment| fragment.base.tag.as_ref())
+        .is_some_and(|tag| tag.node == overlay && tag.pseudo_element_chain.is_empty())
+}
+
+fn layout_rect(rect: Rect<f32, StyloCSSPixel>) -> LayoutRect {
+    rect.to_box2d().cast_unit()
+}
+
+/// Sanderling: see [`TransitionCaptures::shows_pictures`].
+struct PlacedPicture {
+    key: wr::ImageKey,
+    area: LayoutRect,
+    spatial_id: SpatialId,
+    clip_chain_id: ClipChainId,
 }
 
 struct InspectorHighlight {
@@ -385,6 +415,9 @@ impl DisplayListBuilder<'_> {
             stacking_depth: 0,
             near_parts,
             filters: 0,
+            captures: stacking_context_tree.captures.clone(),
+            pictures: Vec::new(),
+            is_in_page_picture: false,
         };
 
         // Clear any caret color from previous display list constructions.
@@ -415,7 +448,14 @@ impl DisplayListBuilder<'_> {
             &mut builder,
             &mut scratch.traversal,
         );
-        builder.push_page_scroll_bars();
+        // They are in the picture of the page otherwise.
+        if builder
+            .captures
+            .as_ref()
+            .is_none_or(|captures| captures.root.is_none())
+        {
+            builder.push_page_scroll_bars();
+        }
         builder.paint_dom_inspector_highlight();
 
         webrender_display_list_builder.end().1
@@ -690,6 +730,32 @@ impl DisplayListBuilder<'_> {
         Some(self.wr().define_clip_chain(parent_clip_chain_id, [clip_id]))
     }
 
+    /// Sanderling: what comes now is painted into a picture, and only there.
+    fn push_picture(&mut self, key: wr::ImageKey, area: LayoutRect, spatial_id: SpatialId) {
+        self.wr().push_stacking_context(
+            spatial_id,
+            PrimitiveFlags::default(),
+            None, // clip_chain_id
+            TransformStyle::Flat,
+            MixBlendMode::Normal,
+            &[], // filters
+            &[], // filter_datas
+            wr::RasterSpace::Screen,
+            StackingContextFlags::empty(),
+            Some(wr::SnapshotInfo {
+                key: wr::SnapshotImageKey(key),
+                area,
+                detached: true,
+            }),
+        );
+    }
+
+    fn shows_pictures(&self) -> bool {
+        self.captures
+            .as_ref()
+            .is_some_and(|captures| captures.shows_pictures)
+    }
+
     fn push_webrender_stacking_context_for_transform_if_necessary(
         &mut self,
         stacking_context: &StackingContext,
@@ -766,7 +832,11 @@ impl DisplayListBuilder<'_> {
                 let style = fragment.style();
                 let effects = style.get_effects();
 
-                mix_blend_mode = effects.mix_blend_mode.to_webrender();
+                // Sanderling: a picture is blended by the group that shows it.
+                mix_blend_mode = match stacking_context.capture {
+                    Some(_) => MixBlendMode::Normal,
+                    None => effects.mix_blend_mode.to_webrender(),
+                };
 
                 // Do not create another blend container stacking context started by the root
                 // element, because the root background is painted above of it (at the root
@@ -1158,6 +1228,26 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
     ) -> Self::StackingContextState {
         let (mut stacking_contexts_pushed, old_reference_frame) =
             self.visit_stacking_context_reference_frame_info(stacking_context);
+        if let Some(captured) = &stacking_context.capture {
+            let area = layout_rect(captured.capture.area).translate(captured.origin.to_vector());
+            let spatial_id = self.spatial_id(stacking_context.scroll_tree_node_id);
+            let key = captured.capture.key;
+            self.push_picture(key, area, spatial_id);
+            stacking_contexts_pushed += 1;
+            if self.shows_pictures() {
+                // Clips have another space than a transform below them.
+                let clip_chain_id = match stacking_context.reference_frame_info {
+                    Some(_) => ClipChainId::INVALID,
+                    None => self.clip_chain_id(captured.clip_id_outside),
+                };
+                self.pictures.push(PlacedPicture {
+                    key,
+                    area,
+                    spatial_id,
+                    clip_chain_id,
+                });
+            }
+        }
         if self.push_webrender_stacking_context_for_transform_if_necessary(stacking_context) {
             stacking_contexts_pushed += 1;
         }
@@ -1195,6 +1285,10 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
         area: impl FnOnce() -> PhysicalRect<Au>,
         stacking_context: Option<&BoxFragment>,
     ) -> bool {
+        // Sanderling: pictures show what is outside of the window too.
+        if self.captures.is_some() {
+            return false;
+        }
         let Some(Some(near_part)) = self.near_parts.get(state.spatial_id.index) else {
             return false;
         };
@@ -1210,6 +1304,51 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
         !stacking_context
             .and_then(Self::fading_key)
             .is_some_and(|key| self.fading_names.contains(key))
+    }
+
+    fn is_overlay(&self, stacking_context: &StackingContext) -> bool {
+        is_overlay(self.captures.as_deref(), stacking_context)
+    }
+
+    fn start_of_page(&mut self) {
+        let Some(capture) = self.captures.as_ref().and_then(|captures| captures.root) else {
+            return;
+        };
+        let spatial_id = self.spatial_id(self.paint_info.root_reference_frame_id);
+        let area = layout_rect(capture.area);
+        self.push_picture(capture.key, area, spatial_id);
+        self.is_in_page_picture = true;
+        if self.shows_pictures() {
+            self.pictures.push(PlacedPicture {
+                key: capture.key,
+                area,
+                spatial_id,
+                clip_chain_id: ClipChainId::INVALID,
+            });
+        }
+    }
+
+    fn end_of_page(&mut self) {
+        if std::mem::take(&mut self.is_in_page_picture) {
+            self.push_page_scroll_bars();
+            self.wr().pop_stacking_context();
+        }
+        for picture in std::mem::take(&mut self.pictures) {
+            let common = wr::CommonItemProperties {
+                clip_rect: picture.area,
+                spatial_id: picture.spatial_id,
+                clip_chain_id: picture.clip_chain_id,
+                flags: PrimitiveFlags::default(),
+            };
+            self.wr().push_image(
+                &common,
+                picture.area,
+                wr::ImageRendering::Auto,
+                wr::AlphaType::PremultipliedAlpha,
+                picture.key,
+                wr::ColorF::WHITE,
+            );
+        }
     }
 
     fn has_scroll_bars(&self, fragment: &BoxFragment) -> bool {
@@ -1521,6 +1660,19 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
 
         // Sanderling: a page that asks for dark colors gets light text, so it needs a dark canvas.
         let is_canvas_dark = self.is_dark(&fragment.style());
+
+        // Sanderling: what is behind the page is not in its picture.
+        if self.is_in_page_picture &&
+            !is_canvas_dark &&
+            self.captures
+                .as_ref()
+                .is_some_and(|captures| captures.is_page_of_tab)
+        {
+            let window = self.fragment_tree.initial_containing_block.to_webrender();
+            let area = window.union(&self.fragment_tree.scrollable_overflow().to_webrender());
+            let common = self.common_properties(state, area, &source_style);
+            self.wr().push_rect(&common, area, wr::ColorF::WHITE);
+        }
 
         // This can happen if the root fragment does not have a `<body>` child (either because it is
         // `display: none` or `display: contents`) or if the `<body>`'s background is transparent.
@@ -2436,6 +2588,11 @@ impl<'a> BuilderForBoxFragment<'a> {
         let style = self.fragment.style();
         let effects = style.get_effects();
         if effects.backdrop_filter.0.is_empty() {
+            return;
+        }
+        // Sanderling: WebRender loses all that is behind such a filter when it paints into pictures
+        // for a view transition. So the filters are left out until the transition ends.
+        if builder.captures.is_some() {
             return;
         }
 

@@ -16,6 +16,7 @@ use url::Url;
 use vello_cpu::kurbo::{Point, Rect, Vec2};
 use winit::window::Theme;
 
+use crate::address;
 use crate::canvas::Canvas;
 use crate::color_picker::{self, ColorPicker};
 use crate::menu::{ARROW_RIGHT, CHECK};
@@ -40,6 +41,8 @@ const WIDEST: f64 = 480.0;
 pub const LONGEST_MESSAGE: usize = 2000;
 pub const MOST_LINES: usize = 20;
 const LONGEST_LABEL: usize = 200;
+/// How many letters of the selected text the menu shows.
+const LONGEST_SEARCH: usize = 30;
 
 /// The window that an overlay is on. Lengths are in pixels of the screen.
 #[derive(Clone, Copy)]
@@ -60,6 +63,8 @@ pub enum Outcome {
     Closed,
     /// Closed, and this is to open in a new tab.
     Open(Url),
+    /// The same for a search, which the user wants to see at once.
+    Search(Url),
     /// The same in a new window, which can be a private one.
     OpenWindow(Url, bool),
     /// Puts an address into the clipboard.
@@ -117,6 +122,8 @@ enum Action {
     Window(bool),
     Save(Saved),
     CopyPicture,
+    SearchText,
+    SearchPicture,
     /// Puts the address of a video or sound into the clipboard.
     CopyAddress(Saved),
     /// An item of an extension, by its index. A group opens and closes.
@@ -297,6 +304,7 @@ impl Overlay {
                 // Not in the side panel, whose pages are those of extensions.
                 if can_inspect {
                     add_saving(&mut rows, menu.element_info());
+                    add_searches(&mut rows, menu.element_info());
                     rows.push(menu_row(&ContextMenuItem::Separator));
                     rows.push(Row {
                         label: "Inspect element".into(),
@@ -883,6 +891,20 @@ impl Overlay {
                     return Outcome::CopyPicture(owner, url, page);
                 }
             }
+            (
+                Some(Content::Menu { menu, .. }),
+                Some(action @ (Action::SearchText | Action::SearchPicture)),
+            ) => {
+                let info = menu.element_info().clone();
+                menu.dismiss();
+                let search = match action {
+                    Action::SearchText => text_search(&info).map(|(url, _)| url),
+                    _ => picture_search(&info).map(|(url, _)| url),
+                };
+                if let Some(url) = search {
+                    return Outcome::Search(url);
+                }
+            }
             (Some(Content::Menu { menu, .. }), Some(Action::CopyAddress(what))) => {
                 let info = menu.element_info().clone();
                 menu.dismiss();
@@ -1215,6 +1237,52 @@ fn add_saving(rows: &mut Vec<Row>, info: &ContextMenuElementInformation) {
     }
 }
 
+/// The search for the selected text, and how the menu names it.
+fn text_search(info: &ContextMenuElementInformation) -> Option<(Url, String)> {
+    let (url, words) = address::search_for_selection(info.selection.as_deref()?)?;
+    let mut shown: String = words.chars().take(LONGEST_SEARCH).collect();
+    if shown.len() < words.len() {
+        shown.truncate(shown.trim_end().len());
+        shown.push('…');
+    }
+    let name = address::search_name();
+    // Not "Search Brave Search".
+    let name = name.strip_suffix(" Search").unwrap_or(&name);
+    Some((url, format!("Search {name} for “{shown}”")))
+}
+
+fn picture_search(info: &ContextMenuElementInformation) -> Option<(Url, String)> {
+    let url = address::search_for_picture(info.image_url.as_ref()?)?;
+    Some((url, "Search image with Google Lens".into()))
+}
+
+/// Puts the searches after the ways to copy what they are about.
+fn add_searches(rows: &mut Vec<Row>, info: &ContextMenuElementInformation) {
+    let searches = [
+        (Action::SearchPicture, picture_search(info)),
+        (Action::SearchText, text_search(info)),
+    ];
+    for (action, search) in searches {
+        let Some((_, label)) = search else {
+            continue;
+        };
+        let is_before = |row: &Row| match action {
+            Action::SearchPicture => row.action == Action::CopyPicture,
+            _ => row.action == Action::Menu(ContextMenuAction::Copy),
+        };
+        let place = rows.iter().rposition(is_before).map_or(0, |place| place + 1);
+        rows.insert(
+            place,
+            Row {
+                label,
+                action,
+                is_indented: false,
+                sign: None,
+            },
+        );
+    }
+}
+
 fn menu_row(item: &ContextMenuItem) -> Row {
     let (label, action) = match item {
         ContextMenuItem::Item {
@@ -1462,6 +1530,39 @@ mod tests {
         assert_eq!(wrap("a\n\nb"), ["a", "", "b"]);
         assert_eq!(wrap("abcdefghijklmnop"), ["abcdef", "ghijkl", "mnop"]);
         assert_eq!(wrap(""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn searching() {
+        let item = |action| {
+            menu_row(&ContextMenuItem::Item {
+                label: format!("{action:?}"),
+                action,
+                enabled: true,
+            })
+        };
+        let labels = |info: &ContextMenuElementInformation| {
+            let mut rows = vec![item(ContextMenuAction::Copy), item(ContextMenuAction::Paste)];
+            add_saving(&mut rows, info);
+            add_searches(&mut rows, info);
+            rows.into_iter().map(|row| row.label).collect::<Vec<_>>()
+        };
+        let mut info = ContextMenuElementInformation {
+            selection: Some("two\n words".into()),
+            ..Default::default()
+        };
+        let search = "Search Brave for “two words”";
+        assert_eq!(labels(&info), ["Copy", search, "Paste"]);
+        info.selection = Some("a".repeat(99));
+        let search = format!("Search Brave for “{}…”", "a".repeat(LONGEST_SEARCH));
+        assert_eq!(labels(&info)[1], search);
+        info.selection = None;
+        info.image_url = Url::parse("https://example.com/a.png").ok();
+        let rows = labels(&info);
+        let place = rows.iter().position(|label| label == "Copy image").unwrap();
+        assert_eq!(rows[place + 1], "Search image with Google Lens");
+        info.image_url = Url::parse("data:image/png,a").ok();
+        assert!(!labels(&info).iter().any(|label| label.starts_with("Search")));
     }
 
     #[test]

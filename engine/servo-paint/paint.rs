@@ -368,7 +368,7 @@ impl Paint {
         // Nearly always.
         if self.moved_webviews.is_empty() {
             for update in &updates {
-                if let ImageUpdate::DeleteImage(key) = update {
+                if let ImageUpdate::DeleteImage(key) | ImageUpdate::DeleteSnapshot(key) = update {
                     owners.remove(key);
                 }
             }
@@ -384,9 +384,10 @@ impl Paint {
         for update in updates {
             let owner = match &update {
                 ImageUpdate::AddImage(key, ..) |
+                ImageUpdate::AddSnapshot(key) |
                 ImageUpdate::UpdateImage(key, ..) |
                 ImageUpdate::UpdateImageForAnimation(key, _) => owners.get(key).copied(),
-                ImageUpdate::DeleteImage(key) => owners.remove(key),
+                ImageUpdate::DeleteImage(key) | ImageUpdate::DeleteSnapshot(key) => owners.remove(key),
                 ImageUpdate::Redraw => {
                     is_redraw = true;
                     continue;
