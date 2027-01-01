@@ -42,7 +42,50 @@ const SCRIPT_STATE_PREFIX: &str = "script-state ";
 
 static IS_TALKING: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "macos")]
-static SCRIPT_REPLY: OnceLock<(Mutex<Option<String>>, Condvar)> = OnceLock::new();
+static SCRIPT_REPLY: OnceLock<(Mutex<ScriptReply>, Condvar)> = OnceLock::new();
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct ScriptReply {
+    id: u64,
+    answer: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+impl ScriptReply {
+    /// Starts the next request. Returns its id.
+    fn request(&mut self) -> u64 {
+        self.id += 1;
+        self.answer = None;
+        self.id
+    }
+
+    /// Stores an answer only if it is for the latest request.
+    fn accept(&mut self, id: u64, answer: String) {
+        if id == self.id {
+            self.answer = Some(answer);
+        }
+    }
+
+    /// Takes what the browser sent for a scripting request. Returns whether it was one.
+    fn receive(&mut self, line: &str) -> bool {
+        let rest = if line == SCRIPT_STATE {
+            return true;
+        } else if let Some(rest) = line.strip_prefix(SCRIPT_STATE_PREFIX) {
+            rest
+        } else {
+            return false;
+        };
+        let (id, answer) = match rest.split_once(' ') {
+            Some((id, snapshot)) => (id, snapshot.to_owned()),
+            None => (rest, String::new()),
+        };
+        if let Ok(id) = id.parse() {
+            self.accept(id, answer);
+        }
+        true
+    }
+}
 
 /// Makes this process a private one. Call this before anything else has started. Returns what the
 /// first window is to open, if a browser says so.
@@ -105,25 +148,20 @@ pub fn tell_front() {
 }
 
 #[cfg(target_os = "macos")]
-fn script_reply() -> &'static (Mutex<Option<String>>, Condvar) {
-    SCRIPT_REPLY.get_or_init(|| (Mutex::new(None), Condvar::new()))
+fn script_reply() -> &'static (Mutex<ScriptReply>, Condvar) {
+    SCRIPT_REPLY.get_or_init(|| (Mutex::new(ScriptReply::default()), Condvar::new()))
 }
 
 /// In the private process: takes what the browser sent for a scripting request.
 #[cfg(target_os = "macos")]
 fn receive_script_state(line: &str) -> bool {
-    let state = if line == SCRIPT_STATE {
-        Some(String::new())
-    } else {
-        line.strip_prefix(SCRIPT_STATE_PREFIX).map(str::to_owned)
-    };
-    let Some(state) = state else {
-        return false;
-    };
     let (lock, wake) = script_reply();
-    *lock.lock().unwrap_or_else(|error| error.into_inner()) = Some(state);
-    wake.notify_all();
-    true
+    let mut reply = lock.lock().unwrap_or_else(|error| error.into_inner());
+    let received = reply.receive(line);
+    if received {
+        wake.notify_all();
+    }
+    received
 }
 
 /// In the private process: asks the browser for the windows that AppleScript may see.
@@ -131,18 +169,20 @@ fn receive_script_state(line: &str) -> bool {
 #[cfg(target_os = "macos")]
 pub fn ask_script() -> Option<String> {
     let (lock, wake) = script_reply();
-    let mut slot = lock.lock().unwrap_or_else(|error| error.into_inner());
-    *slot = None;
-    if !say(SCRIPT_REQUEST) {
+    let mut reply = lock.lock().unwrap_or_else(|error| error.into_inner());
+    let id = reply.request();
+    if !say(&format!("{SCRIPT_REQUEST} {id}")) {
         return None;
     }
-    let (mut slot, timeout) = wake
-        .wait_timeout_while(slot, Duration::from_secs(5), |slot| slot.is_none())
+    let (mut reply, timeout) = wake
+        .wait_timeout_while(reply, Duration::from_secs(5), |reply| {
+            reply.answer.is_none()
+        })
         .unwrap_or_else(|error| error.into_inner());
     if timeout.timed_out() {
         return None;
     }
-    slot.take()
+    reply.answer.take()
 }
 
 /// In the private process: opens a normal window, in the browser that runs already if there is one.
@@ -255,13 +295,13 @@ impl PrivateWindows {
 
     /// Sends the windows that AppleScript may see to the private process.
     #[cfg(target_os = "macos")]
-    pub fn answer_script(&mut self, number: u64, snapshot: Option<&str>) {
+    pub fn answer_script(&mut self, number: u64, id: u64, snapshot: Option<&str>) {
         let Some(running) = self.running.as_mut().filter(|_| number == self.number) else {
             return;
         };
         let result = match snapshot {
-            Some(snapshot) => writeln!(running.input, "{SCRIPT_STATE_PREFIX}{snapshot}"),
-            None => writeln!(running.input, "{SCRIPT_STATE}"),
+            Some(snapshot) => writeln!(running.input, "{SCRIPT_STATE_PREFIX}{id} {snapshot}"),
+            None => writeln!(running.input, "{SCRIPT_STATE} {id}"),
         };
         if result.is_ok() {
             let _ = running.input.flush();
@@ -311,7 +351,7 @@ enum Line {
     Opened,
     Window(Option<Url>),
     Front,
-    ScriptRequest,
+    ScriptRequest(u64),
     Ignore,
 }
 
@@ -322,8 +362,12 @@ fn parse_line(line: &str) -> Line {
         Line::Window(Url::parse(address).ok())
     } else if line == FRONT {
         Line::Front
-    } else if line == SCRIPT_REQUEST {
-        Line::ScriptRequest
+    } else if let Some(id) = line
+        .strip_prefix(SCRIPT_REQUEST)
+        .and_then(|rest| rest.strip_prefix(' '))
+        .and_then(|id| id.parse().ok())
+    {
+        Line::ScriptRequest(id)
     } else {
         Line::Ignore
     }
@@ -349,14 +393,16 @@ fn follow(mut process: Child, number: u64, requests: &Sender<Request>, wake: &dy
                 }
                 continue;
             }
-            Line::ScriptRequest => {
+            Line::ScriptRequest(id) => {
                 #[cfg(target_os = "macos")]
                 {
-                    if requests.send(Request::PrivateScript(number)).is_err() {
+                    if requests.send(Request::PrivateScript(number, id)).is_err() {
                         return;
                     }
                     wake();
                 }
+                #[cfg(not(target_os = "macos"))]
+                let _ = id;
                 continue;
             }
             Line::Ignore => continue,
@@ -391,8 +437,52 @@ mod tests {
         );
         assert_eq!(parse_line("window "), Line::Window(None));
         assert_eq!(parse_line("front"), Line::Front);
-        assert_eq!(parse_line("script-request"), Line::ScriptRequest);
+        assert_eq!(parse_line("script-request 7"), Line::ScriptRequest(7));
+        assert_eq!(parse_line("script-request"), Line::Ignore);
+        assert_eq!(parse_line("script-request nope"), Line::Ignore);
         assert_eq!(parse_line("other"), Line::Ignore);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn only_the_answer_to_the_latest_request_is_stored() {
+        let mut reply = ScriptReply::default();
+        let first = reply.request();
+        // The first request times out with no answer.
+        let second = reply.request();
+        reply.accept(first, "late".into());
+        assert_eq!(reply.answer, None);
+        reply.accept(second, "fresh".into());
+        assert_eq!(reply.answer, Some("fresh".into()));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn an_empty_script_state_line_is_an_empty_answer() {
+        let mut reply = ScriptReply::default();
+        let id = reply.request();
+        assert!(reply.receive(&format!("script-state {id}")));
+        assert_eq!(reply.answer.take(), Some(String::new()));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn malformed_script_state_lines_are_consumed() {
+        let mut reply = ScriptReply::default();
+        let _ = reply.request();
+        for line in [
+            "script-state",
+            "script-state ",
+            "script-state nope",
+            "script-state 1x",
+            "script-state -1",
+        ] {
+            assert!(reply.receive(line));
+        }
+        assert_eq!(reply.answer.take(), None);
+        assert!(reply.receive("script-state 99 []"));
+        assert_eq!(reply.answer.take(), None);
+        assert!(!reply.receive("https://example.com/"));
     }
 
     #[test]

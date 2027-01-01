@@ -2966,8 +2966,9 @@ pub enum Request {
     PrivateOpened(u64),
     #[cfg(target_os = "macos")]
     PrivateFront(u64),
+    /// The same, and the number of its request.
     #[cfg(target_os = "macos")]
-    PrivateScript(u64),
+    PrivateScript(u64, u64),
     PrivateEnded(u64),
     Quit,
 }
@@ -3161,17 +3162,17 @@ impl App {
                 Request::PrivateOpened(number) => self.private_windows.opened(number),
                 #[cfg(target_os = "macos")]
                 Request::PrivateFront(number) => {
-                    if self.private_windows.is_current(number) && !mac::app_is_active() {
+                    if self.private_windows.is_current(number) {
                         self.private_front_number = Some(number);
                         mac::set_private_window_in_front();
                     }
                 }
                 #[cfg(target_os = "macos")]
-                Request::PrivateScript(number) => {
+                Request::PrivateScript(number, id) => {
                     if self.private_windows.is_current(number) {
                         let snapshot = (!mac::scripting_blocked()).then(mac::script_snapshot);
                         self.private_windows
-                            .answer_script(number, snapshot.as_deref());
+                            .answer_script(number, id, snapshot.as_deref());
                     }
                 }
                 Request::PrivateEnded(number) => {

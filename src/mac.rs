@@ -227,11 +227,7 @@ pub fn script_snapshot() -> String {
 
 /// Whether AppleScript may see no window now.
 pub fn scripting_blocked() -> bool {
-    let active = app_is_active();
-    if active {
-        clear_private_window_in_front();
-    }
-    PRIVATE_WINDOW_IN_FRONT.load(Ordering::Acquire) && !active
+    PRIVATE_WINDOW_IN_FRONT.load(Ordering::Acquire)
 }
 
 /// A private window came to the front.
@@ -946,7 +942,7 @@ fn empty_get_result(direct: &Desc) -> Desc {
     }
 }
 
-pub fn app_is_active() -> bool {
+fn app_is_active() -> bool {
     let Some(main_thread) = MainThreadMarker::new() else {
         return false;
     };
