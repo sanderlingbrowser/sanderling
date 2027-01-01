@@ -16,7 +16,8 @@ use servo::{
 use url::Url;
 use winit::dpi::PhysicalSize;
 
-const TIMEOUT: Duration = Duration::from_secs(10);
+/// Only so that it ends. Macs without a graphics card for OpenGL take long for the first pictures.
+const TIMEOUT: Duration = Duration::from_secs(60);
 /// As in src/tabs.rs.
 const ASLEEP: &str = "about:blank#sanderling-asleep";
 

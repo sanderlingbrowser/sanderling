@@ -6,6 +6,8 @@
 #
 # PROGRAMS has sanderling-0.9.1, -0.9.2 and -0.9.3, built with SANDERLING_RELEASE and the feature
 # test-updates, and sanderling-release with that feature. REPORT gets pictures of the screen.
+# If 0.9.3 is for Apple silicon and the others are not, this tries the move to it on such a Mac: it
+# does not happen without a package for it, goes back if that does not start, and comes with 0.9.4.
 # Removes Sanderling and its data of this user: only for machines that are thrown away afterwards.
 set -u
 [ "${CI:-}" = true ] || { echo "this removes Sanderling's data, so it only runs on a build machine"; exit 2; }
@@ -76,11 +78,18 @@ print(text.decode())
 sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 END
 }
-announce() { # version
+package() { # version
+    [ "$(lipo -archs "$programs/sanderling-$1")" = arm64 ] && local kind=arm64 || local kind=x64
+    echo "$work/site/sanderling-$1-macos-$kind.tar.zst"
+}
+# Takes longer than a minute on some machines. The browser asks for updates a minute after its start
+# and then not for hours, so both are packed before the first one starts.
+pack() { # version
     make_app "$1" "$work/files"
-    package=$work/site/sanderling-$1-macos-arm64.tar.zst
-    "$programs/sanderling-release" pack "$work/files" "$package"
-    "$programs/sanderling-release" announce "$1" 0.9.0 http://127.0.0.1:8123 "$package"
+    "$programs/sanderling-release" pack "$work/files" "$(package "$1")"
+}
+announce() { # version
+    "$programs/sanderling-release" announce "$1" 0.9.0 http://127.0.0.1:8123 "$(package "$1")"
     with_password "$programs/sanderling-release" sign "$work/test.key" "$work/site/announcement.json" | tail -4
 }
 # Clicks at a place in the window that is given from its right and upper edge.
@@ -114,6 +123,9 @@ launchctl setenv SANDERLING_TEST_UPDATES http://127.0.0.1:8123/preview.txt
 launchctl setenv SANDERLING_TEST_UPDATE_KEYS "$(sed -n 2p "$work/test.pub")"
 launchctl setenv SANDERLING_USAGE 0
 
+pack 0.9.2
+pack 0.9.3
+[ ! -e "$programs/sanderling-0.9.4" ] || pack 0.9.4
 make_app 0.9.1 /Applications
 announce 0.9.2
 is 0.9.1 || fail "the first version"
@@ -159,4 +171,29 @@ codesign --verify --strict "$app" || fail "the signature"
 sleep 60
 waits && fail "it fetched the broken one again"
 state
+
+if [ -e "$programs/sanderling-0.9.4" ]; then
+    code_type() { vmmap --summary "$(pgrep -of "$app/Contents/MacOS/sanderling")" 2>/dev/null | sed -n 's/^Code Type: *//p'; }
+    echo "0.9.2 runs as $(code_type)"
+    [[ "$(code_type)" = *ranslated* ]] || fail "this does not try what it should"
+    announce 0.9.4
+    osascript -e 'tell application id "com.sanderlingbrowser.Sanderling" to quit'
+    until_ 20 "it quits" stopped
+    open "$app" --args http://127.0.0.1:8123/1.html
+    until_ 150 "0.9.4 waits" waits
+    sleep 5
+    before=$(grep -c 'GET /1.html' "$report/requests.txt")
+    click 108 60
+    sleep 2
+    click 114 148
+    until_ 30 "0.9.4 is in place" is 0.9.4
+    until_ 30 "it runs again" running
+    sleep 14
+    screencapture -x "$report/5-moved.png"
+    echo "0.9.4 runs as $(code_type)"
+    [[ "$(code_type)" = ARM64* ]] || fail "it is still translated"
+    has '"is_proven": true' || fail "it did not start well"
+    echo "the page was fetched $before times before, $(grep -c 'GET /1.html' "$report/requests.txt") after"
+    [ "$(grep -c 'GET /1.html' "$report/requests.txt")" -gt "$before" ] || fail "the tab did not come back"
+fi
 echo "All of it works."

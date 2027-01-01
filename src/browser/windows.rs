@@ -27,6 +27,7 @@ use crate::history::{History, News};
 use crate::private;
 use crate::session::Saved;
 use crate::settings::Settings;
+use crate::report_page::Problem;
 use crate::settings_page::Question;
 use crate::tabs::{TabId, Tabs};
 use crate::text_size::TextSize;
@@ -61,7 +62,10 @@ pub struct Shared {
     pub extension_updates: Option<Updater>,
     /// None where nobody is counted.
     pub usage: Option<Usage>,
-    /// Whether a window is telling the user about that, or has.
+    /// The page that says what is new, if this is the first start after an update. The first window
+    /// takes it.
+    pub news: Cell<Option<Url>>,
+    /// Whether a window is telling the user about that it counts, or has.
     pub is_telling: Cell<bool>,
     /// Keeps the files of this version while there are private windows.
     pub _in_use: Option<File>,
@@ -78,7 +82,9 @@ pub struct Shared {
     /// others have not taken them over yet.
     pub settings_from: Cell<Option<u64>>,
     pub bookmarks_from: Cell<Option<u64>>,
-    /// What pages with the settings ask.
+    /// What pages for reporting a problem are about, by the number in their address.
+    pub problems: RefCell<Vec<(u64, Problem)>>,
+    /// What pages with the settings ask, and those for reporting a problem.
     pub questions: Receiver<Question>,
     /// Whether they show something that has changed since.
     pub are_settings_stale: Cell<bool>,

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use minisign::{KeyAlgorithm, KeyPair, SecretKey};
 use mzstd::Compressor;
 use sanderling_release::{Urgency, announce, make_key, pack, sign};
-use sanderling_updater::announcement::{Announcement, Package, SYSTEM, Source};
+use sanderling_updater::announcement::{Announcement, FOR_ARM, Package, SYSTEM, Source};
 use sanderling_updater::install::{Installation, unpack};
 use sanderling_updater::{LAUNCHER, PROGRAM, PublicKey};
 use semver::Version;
@@ -162,17 +162,17 @@ fn moves_to_arm() {
         size: 1,
         sha256: "0".repeat(64),
     };
-    let mut packages: BTreeMap<_, _> = ["windows-arm64", SYSTEM]
+    let mut packages: BTreeMap<_, _> = [FOR_ARM, SYSTEM]
         .map(|name| (name.to_owned(), package(name)))
         .into();
     let own = package(SYSTEM);
     assert_eq!(installation.package_on(&packages, false), Some(&own));
     assert_eq!(
         installation.package_on(&packages, true),
-        Some(&package("windows-arm64"))
+        Some(&package(FOR_ARM))
     );
-    if SYSTEM != "windows-arm64" {
-        packages.remove("windows-arm64");
+    if SYSTEM != FOR_ARM {
+        packages.remove(FOR_ARM);
         assert_eq!(installation.package_on(&packages, true), Some(&own));
     }
     packages.clear();

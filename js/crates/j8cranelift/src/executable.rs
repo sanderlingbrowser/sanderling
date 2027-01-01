@@ -7,7 +7,7 @@ use std::sync::{Mutex, PoisonError};
 
 /// A piece of memory, and which of its pages are taken. Those that are not cannot be run.
 struct Piece {
-    memory: region::Allocation,
+    memory: Memory,
     taken: Vec<bool>,
 }
 
@@ -28,6 +28,52 @@ impl Piece {
 // SAFETY: it is only memory, which any thread may give back.
 unsafe impl Send for Piece {}
 
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+type Memory = region::Allocation;
+
+/// On a Mac with Intel's processor `region` does not ask for memory for machine code in the way that a signed program has to.
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+struct Memory {
+    start: *mut u8,
+    size: usize,
+}
+
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+impl Memory {
+    /// So many bytes, a multiple of the page size, that can be read and written. Their pages may be made to run later.
+    fn new(size: usize) -> Option<Self> {
+        // SAFETY: a new mapping touches nothing that is there.
+        let start = unsafe {
+            // The system wants all three rights at first. Nothing else knows the address yet.
+            let all = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
+            libc::mmap(core::ptr::null_mut(), size, all, libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT, -1, 0)
+        };
+        if start == libc::MAP_FAILED {
+            return None;
+        }
+        let this = Self { start: start.cast(), size };
+        // SAFETY: it is this one's, and nobody uses it yet.
+        unsafe { region::protect(this.start, size, region::Protection::READ_WRITE) }.ok()?;
+        Some(this)
+    }
+
+    fn as_ptr<T>(&self) -> *const T {
+        self.start.cast_const().cast()
+    }
+
+    fn len(&self) -> usize {
+        self.size
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+impl Drop for Memory {
+    fn drop(&mut self) {
+        // SAFETY: as with memory of `region`, nobody runs or reads it any more.
+        unsafe { libc::munmap(self.start.cast(), self.size) };
+    }
+}
+
 struct Pieces {
     all: Vec<Piece>,
     /// How many were asked for.
@@ -46,8 +92,6 @@ impl Executable {
     /// The size of a piece, unless one function takes more.
     const PIECE: usize = 1 << 20;
 
-    /// How the memory begins. A signed program on a Mac may only run memory that was meant for machine code from the start.
-    const NEW: region::Protection = if Self::JIT { region::Protection::READ_WRITE_EXECUTE } else { region::Protection::READ_WRITE };
     /// Whether each thread for itself changes between writing and running, not the memory.
     const JIT: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
 
@@ -65,7 +109,7 @@ impl Executable {
             let (i, first) = match found {
                 Some(found) => found,
                 None => {
-                    let memory = region::alloc((pages * page).max(Self::PIECE), Self::NEW).ok()?;
+                    let memory = Self::memory((pages * page).max(Self::PIECE))?;
                     let taken = vec![false; memory.len() / page];
                     pieces.all.push(Piece { memory, taken });
                     (pieces.all.len() - 1, 0)
@@ -96,6 +140,18 @@ impl Executable {
             clear_cache::clear_cache(start, start.add(size));
         }
         Some(this)
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    fn memory(size: usize) -> Option<Memory> {
+        Memory::new(size)
+    }
+
+    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+    fn memory(size: usize) -> Option<Memory> {
+        // A signed program on a Mac may only run memory that was meant for machine code from the start.
+        let rights = if Self::JIT { region::Protection::READ_WRITE_EXECUTE } else { region::Protection::READ_WRITE };
+        region::alloc(size, rights).ok()
     }
 
     /// Whether this thread is to write such memory. Until then it cannot run any.
@@ -138,6 +194,32 @@ impl Drop for Executable {
         pieces.all[i].taken[first..end].fill(false);
         if pieces.all[i].taken.iter().all(|&taken| !taken) {
             pieces.all.swap_remove(i);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Gives back 42.
+    #[cfg(target_arch = "x86_64")]
+    const CODE: &[u8] = &[0xb8, 42, 0, 0, 0, 0xc3];
+    #[cfg(target_arch = "aarch64")]
+    const CODE: &[u8] = &[0x40, 0x05, 0x80, 0x52, 0xc0, 0x03, 0x5f, 0xd6];
+
+    /// On a Mac this says more in a program that is signed with the system's checks turned on, see mac.yml.
+    #[test]
+    fn runs_while_other_code_comes_and_goes() {
+        let run = |code: &Executable| {
+            // SAFETY: it is a whole function that takes nothing and changes nothing else.
+            let function: extern "C" fn() -> i32 = unsafe { core::mem::transmute(core::ptr::with_exposed_provenance::<u8>(code.base())) };
+            function()
+        };
+        let first = Executable::new(&[CODE]).expect("memory");
+        for _ in 0..1000 {
+            let other = Executable::new(&[CODE, CODE]).expect("memory");
+            assert_eq!((run(&first), run(&other)), (42, 42));
         }
     }
 }

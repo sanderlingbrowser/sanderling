@@ -83,7 +83,7 @@ fn ask(servo: &Servo, view: &WebView, script: &str) -> JSValue {
 
 /// Waits a little longer than until the page has as many notes, as there may be too many.
 fn check(servo: &Servo, view: &WebView, what: &str, expected: &[&str]) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     let mut settled = None;
     loop {
         let JSValue::String(log) = ask(servo, view, "log.join()") else {

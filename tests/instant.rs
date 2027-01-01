@@ -393,16 +393,12 @@ fn pages_come_at_once() {
     // So do lazy images that are in view.
     browser.open_links();
     pictures.borrow_mut().clear();
+    let start = Instant::now();
     browser.open("/lazy", "lazy");
     browser.wait_until("the page with its lazy image", || {
         matches!(pictures.borrow().last(), Some((RED, GREEN, _)))
     });
-    for (image, below, _) in pictures.borrow().iter() {
-        assert!(
-            [(BLUE, BLUE), (RED, GREEN)].contains(&(*image, *below)),
-            "{image:?} {below:?}"
-        );
-    }
+    check_came_at_once(&pictures.borrow(), start);
 
     // Neither does a font that comes at once leave them behind the script.
     browser.open_links();

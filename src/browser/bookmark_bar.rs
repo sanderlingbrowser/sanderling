@@ -26,6 +26,7 @@ use crate::menu::{Menu, Row, Sign};
 use crate::overlay::Room;
 use crate::picture;
 use crate::private;
+use crate::report_page::Kind;
 use crate::session::SavedTab;
 use crate::strip::{self, BookmarkView, BookmarksView, DropPlace, Target};
 use crate::tabs::TabId;
@@ -80,12 +81,10 @@ pub enum Choice {
     RemoveExtension(String),
     /// Takes a page out of the history.
     Forget(String),
-    /// Opens the menu for reporting a problem next to this one.
+    /// Opens the page for reporting a problem.
     Report,
-    /// Whether the mail names the page.
-    WriteReport(bool),
-    CopyReport,
     ToggleUpdates,
+    WhatsNew,
     /// Ends the browser and starts the new version with the same tabs.
     Restart,
     ClearHistory(Option<Duration>),
@@ -121,7 +120,6 @@ impl Choice {
             Self::Folder(_)
                 | Self::History
                 | Self::Updates
-                | Self::Report
         )
     }
 }
@@ -434,7 +432,6 @@ impl Browser {
             let rows = match choice {
                 Choice::Folder(folder) => self.rows(&folder, 0),
                 Choice::Updates => self.update_rows(),
-                Choice::Report => self.report_rows(),
                 _ => self.history_rows(),
             };
             self.open_menu(rows, area, true);
@@ -548,8 +545,8 @@ impl Browser {
             Choice::ToggleHistory => self.toggle_history(),
             Choice::CheckForUpdates => self.check_for_updates(),
             Choice::ToggleUpdates => self.toggle_updates(),
-            Choice::WriteReport(names_page) => self.write_report(names_page),
-            Choice::CopyReport => self.copy_report(),
+            Choice::WhatsNew => self.show_news(),
+            Choice::Report => self.report_problem(Kind::Site),
             Choice::Restart => self.restart(),
             Choice::OpenSettings(part) => self.open_settings(part),
             Choice::ShowDownloads => self.show_downloads(),
@@ -578,7 +575,6 @@ impl Browser {
             Choice::Folder(_)
             | Choice::History
             | Choice::Updates
-            | Choice::Report
             | Choice::MoveTo(_) => {}
         }
     }

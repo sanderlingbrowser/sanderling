@@ -4,7 +4,7 @@ Sanderling is an early preview made by a very small team. Answers can take a whi
 
 ## Reporting a problem
 
-Use the [issue forms](../../issues/new/choose). They ask for what is needed to find the cause:
+The easiest way is "Report a problem…" in Sanderling's main menu, which is private. To discuss it in public, use the [issue forms](../../issues/new/choose). They ask for what is needed to find the cause:
 
 - **A site that looks wrong or does not work:** the full address, what you see, and what another browser shows. Try once with ad blocking off for the site (click the shield), and say whether that helps.
 - **A crash or freeze:** the last lines of `crashes.txt` in Sanderling's data folder: `%LOCALAPPDATA%\Sanderling` on Windows, `~/Library/Application Support/Sanderling` on a Mac, `~/.local/share/sanderling` on Linux. The file holds places in our code and the version, not addresses or contents of pages.

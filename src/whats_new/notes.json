@@ -1,0 +1,50 @@
+[
+  {
+    "version": "0.1.0-preview.31",
+    "title": "Lists that scroll",
+    "share": "it runs on Intel Macs too now, and it shows me what is new after each update.",
+    "items": [
+      ["web", "Lists scroll again", "On some sites, such as those with chats in columns, a list grew to its full height and could not be scrolled."],
+      ["system", "Made for Intel Macs too", "There is a version for Macs with Intel processors. If you have one, please tell us how it runs."],
+      ["look", "What's new", "After an update, this page opens once. It comes with the browser, so showing it asks no server."],
+      ["repair", "Tell us what breaks", "Report a broken site or a crash from the menu. You see all of it first, and nothing goes out until you send it."],
+      ["speed", "Less memory", "Pages that move very many things at once when they change their view need far less."]
+    ]
+  },
+  {
+    "version": "0.1.0-preview.30",
+    "title": "Pages that glide",
+    "share": "sites can glide from one view to the next now, and a right click looks up any picture.",
+    "items": [
+      ["look", "Smooth page changes", "Sites can let one view flow into the next, as in Chrome."],
+      ["search", "Search by right click", "Select text and search for it, or look up a picture with Google Lens. Google gets the picture's address only when you click that."],
+      ["privacy", "Global Privacy Control", "Sanderling tells sites not to sell or share your data. You can turn it off in the settings, under Privacy and security."],
+      ["speed", "A little quicker", "Lists in web apps and texts that are not in English take less work."],
+      ["repair", "Repaired", "Pop-ups of some extensions said \"Load cancelled\". On very slow computers, a silent film could lose its picture after jumping ahead."]
+    ]
+  },
+  {
+    "version": "0.1.0-preview.29",
+    "title": "Hello, ARM",
+    "share": "it runs on ARM computers now, and chats stay where I was reading.",
+    "items": [
+      ["system", "Made for ARM too", "There are versions for Windows 11 on ARM and for 64-bit ARM Linux. If you have such a computer, please tell us how it runs."],
+      ["look", "Your place stays put", "When something above what you are reading loads, the page no longer jumps."],
+      ["web", "More of the web works", "Vertical writing, as in Japanese, and animations that follow your scrolling."],
+      ["extensions", "Extensions can do more", "They can group tabs, and control a page after you allowed it. A bar says so while they do."],
+      ["speed", "Quicker second visits", "Sites' compiled JavaScript stays on your disk, so sites you visit often need less work. It goes with your history, and a switch turns it off."]
+    ]
+  },
+  {
+    "version": "0.1.0-preview.28",
+    "title": "Say hi on camera",
+    "share": "it does video calls now, and web apps can work offline.",
+    "items": [
+      ["calls", "Camera, microphone and calls", "Sites can use them and share your screen, after asking you. This is new, so please tell us what fails."],
+      ["web", "Web apps work offline", "They open from what they have stored, also without a connection."],
+      ["tabs", "Hidden tabs rest", "A page that you have not seen for ten seconds rests and gives memory back."],
+      ["extensions", "Recording", "Extensions can record a tab or the screen, after asking you."],
+      ["repair", "Repaired", "A tab that slept could stay white, and WebGL was missing with some graphics drivers on Windows."]
+    ]
+  }
+]

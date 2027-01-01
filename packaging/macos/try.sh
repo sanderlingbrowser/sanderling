@@ -43,7 +43,11 @@ stacks() { # process, file
             END { show() }' | head -60
 }
 
-# Takes pictures until the page shows, at least for the given time and at most for 40 seconds.
+# GitHub's Macs with Intel processors have no card for OpenGL. There the system takes up to half a
+# minute for the shaders of a new user's first page, and needs seconds for each picture.
+[ "$(uname -m)" = arm64 ] && patience=40 || patience=150
+
+# Takes pictures until the page shows, at least for the given time and at most for `patience` seconds.
 # Slow machines take a while, but a page that stays blank is a fault.
 watch() { # process, name, seconds, how much of the middle must not be in the main colour
     local start=$SECONDS line="" part=0 colours=0 shown="" now
@@ -62,7 +66,7 @@ watch() { # process, name, seconds, how much of the middle must not be in the ma
             echo "$2: blank again or incomplete after $now seconds: $line"
             shown=""
         fi
-        [ $now -lt 40 ] || break
+        [ $now -lt $patience ] || break
     done
     echo "$2: BLANK or incomplete after $now seconds: $line"
     failed=1
@@ -109,8 +113,10 @@ screencapture -x "$out/desktop.png"
 look article 8 "file://$root/pages/article.html"
 # Machines without a graphics card for OpenGL draw on the processor: slower, and with more memory.
 grep -hoE 'Renderer: .*|renderer.*GL.*' "$out/article.log" | head -3
-# The video and the drawing next to it take more than a fifth of the middle.
-look video 10 "file://$out/video.html" 20
+# The video and the drawing next to it take more than a fifth of the middle. The screens of GitHub's
+# Macs with Intel processors are larger, 1920x1080 and not 1024x768: 15 %, and 10 % without the video.
+[ "$(uname -m)" = arm64 ] && part=20 || part=13
+look video 10 "file://$out/video.html" $part
 look wikipedia 12 https://en.wikipedia.org/wiki/Sanderling
 look cnn 15 https://www.cnn.com/
 look github 12 https://github.com/servo/servo
@@ -151,6 +157,8 @@ echo "windows after Command+Shift+N: $(windows), processes $(processes)"
 screencapture -x "$out/private.png"
 osascript -e 'with timeout of 5 seconds' -e 'tell application id "com.sanderlingbrowser.Sanderling" to quit' -e 'end timeout' 2>&1
 pkill -x sanderling; sleep 2
+# One that is in the middle of a picture ends after it.
+for _ in $(seq 30); do pgrep -x sanderling > /dev/null || break; sleep 1; done
 echo "session kept after quitting: $(ls "$data" | tr '\n' ' ')"
 # A private one of its own leaves nothing behind.
 rm -rf "$data"

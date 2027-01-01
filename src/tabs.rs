@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use embedder_traits::capture::CaptureKind;
@@ -271,6 +272,8 @@ pub struct Tab {
     is_leaving: bool,
     /// Why there is no page, if the sandbox does not work.
     no_sandbox: Option<String>,
+    /// The number of the crash that ended its page.
+    crash: Option<u64>,
     /// Whether the `<head>` of the page that loads is there.
     has_head: bool,
     /// Until when the strip shows that the user has clicked a link, if nothing else happens.
@@ -685,6 +688,13 @@ impl Tabs {
         tabs.get(self.active.get())?.no_sandbox.clone()
     }
 
+    /// The crash that ended the page of the active tab. Each has a number of its own.
+    pub fn crash(&self) -> Option<u64> {
+        let tabs = self.tabs.borrow();
+        let active = tabs.get(self.active.get())?;
+        active.crash.filter(|_| active.webview.is_none())
+    }
+
     /// Shows which tabs extensions capture. Call this often. Returns whether there is something new.
     pub fn look_for_captures(&self) -> bool {
         let changes = sanderling_media::capture::changes();
@@ -988,6 +998,7 @@ impl Tabs {
             tab.icon = None;
             tab.is_loading = true;
             tab.no_sandbox = None;
+            tab.crash = None;
             tab.is_waiting = false;
             tab.sleep = Sleep::Awake;
             tab.scrolled_to = None;
@@ -2236,7 +2247,10 @@ impl WebViewDelegate for Tabs {
 
     /// The tab stays, and reloading brings its page back.
     fn notify_crashed(&self, webview: WebView, reason: String, _: Option<String>) {
+        static CRASHES: AtomicU64 = AtomicU64::new(0);
+
         let no_sandbox = no_sandbox::reason();
+        let crash = CRASHES.fetch_add(1, Ordering::Relaxed);
         match &no_sandbox {
             Some(reason) => eprintln!("sanderling: no sandbox, so no page: {reason}"),
             None => {
@@ -2251,6 +2265,7 @@ impl WebViewDelegate for Tabs {
                 Some(_) => no_sandbox::HEADING.into(),
                 None => "This page crashed. Reload it to try again.".into(),
             };
+            tab.crash = no_sandbox.is_none().then_some(crash);
             tab.no_sandbox = no_sandbox;
             tab.icon = None;
             tab.is_loading = false;

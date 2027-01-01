@@ -63,7 +63,22 @@ fn source_mark() -> String {
     format!("{:016x}", hash.finish())
 }
 
+/// A version that people download says what is new in it, see src/whats_new/README.md. Better here
+/// than after an hour of building.
+fn check_news() {
+    let version = std::env::var("SANDERLING_RELEASE").unwrap_or_default();
+    let is_test = std::env::var_os("CARGO_FEATURE_TEST_UPDATES").is_some();
+    if version.is_empty() || version.starts_with("0.0.0") || is_test {
+        return;
+    }
+    let notes = std::fs::read_to_string("src/whats_new/notes.json").expect("the notes are there");
+    if !notes.contains(&format!("\"version\": \"{version}\"")) {
+        panic!("src/whats_new/notes.json says nothing about {version}, see the README.md beside it");
+    }
+}
+
 fn main() {
+    check_news();
     println!("cargo:rustc-env=SANDERLING_SOURCE_MARK={}", source_mark());
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=packaging/sanderling.ico");

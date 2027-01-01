@@ -1,0 +1,14 @@
+{
+  "name": "sanderling-reports",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-01",
+  "routes": [{ "pattern": "reports.sanderlingbrowser.com", "custom_domain": true }],
+  "workers_dev": false,
+  "preview_urls": false,
+  // Nothing about a request is to be written down.
+  "observability": { "enabled": false },
+  "logpush": false,
+  "durable_objects": { "bindings": [{ "name": "REPORTS", "class_name": "Reports" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Reports"] }],
+  "ratelimits": [{ "name": "LIMIT", "namespace_id": "4202", "simple": { "limit": 5, "period": 60 } }]
+}

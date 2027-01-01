@@ -16,7 +16,7 @@ use servo::{
 use url::Url;
 use winit::dpi::PhysicalSize;
 
-const TIMEOUT: Duration = Duration::from_secs(20);
+const TIMEOUT: Duration = Duration::from_secs(90);
 
 const PAGE: &str = r#"data:text/html,<!DOCTYPE html><title>loading</title>
 <body contenteditable>old<script>
@@ -98,6 +98,19 @@ impl Browser {
         }
     }
 
+    /// The browser gives files only to a page that looks within two seconds after the key. Without a
+    /// graphics card the first pictures can take longer, and the page has to wait for the browser.
+    fn wait_for_rest(&self) {
+        let quick = Cell::new(0);
+        self.wait_until(&|| {
+            let started = Instant::now();
+            self.servo.spin_event_loop();
+            let is_quick = started.elapsed() < Duration::from_millis(100);
+            quick.set(if is_quick { quick.get() + 1 } else { 0 });
+            quick.get() > 200
+        });
+    }
+
     fn evaluate(&self, script: &str) -> String {
         let result = Rc::new(RefCell::new(None));
         let result_in_callback = result.clone();
@@ -135,6 +148,7 @@ impl Browser {
     /// What the page got.
     fn paste(&self) -> String {
         self.evaluate("last = 'nothing'");
+        self.wait_for_rest();
         self.press("v");
         self.wait_until(&|| self.evaluate("last") != "nothing");
         self.evaluate("last")

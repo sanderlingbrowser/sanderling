@@ -17,6 +17,7 @@ SYSTEMS = {
     "Windows": "x86_64-pc-windows-msvc",
     "Windows on ARM": "aarch64-pc-windows-msvc",
     "macOS": "aarch64-apple-darwin",
+    "macOS on Intel": "x86_64-apple-darwin",
     "Linux": "x86_64-unknown-linux-gnu",
     "Linux on ARM": "aarch64-unknown-linux-gnu",
 }

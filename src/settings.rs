@@ -106,7 +106,9 @@ pub struct Settings {
     pub keep_history: Option<bool>,
     /// Whether new versions are looked for and installed. None is yes.
     pub updates: Option<bool>,
-    /// The same for extensions.
+    /// Whether a page opens after an update that says what is new. None is yes.
+    pub whats_new: Option<bool>,
+    /// The same as `updates` for extensions.
     pub extension_updates: Option<bool>,
     /// Whether the browser reports once a day that it was used, see `usage.rs`. None is yes.
     pub usage_report: Option<bool>,

@@ -147,10 +147,14 @@ use crate::text_field::{Motion, TextField};
 use crate::text_size::TextSize;
 use crate::updates::{self, Updates};
 use crate::usage::Usage;
+use crate::whats_new;
 use crate::window::{Window, first_size, is_small};
 
 /// How long a loaded page is left alone before its memory is measured.
 const SETTLE: Duration = Duration::from_secs(2);
+/// A page that always moves would never be measured where drawing takes all of the time.
+const LONGEST_DRAWING: Duration = Duration::from_secs(20);
+const LAST_WORDS: Duration = Duration::from_millis(50);
 
 /// The file with what pages have downloaded. Give it another name when Servo's `CachedResource`
 /// changes, because Servo cannot tell.
@@ -299,6 +303,8 @@ pub fn run(options: Options) -> Result<(), Box<dyn Error>> {
         front: None,
         is_front_due: false,
         failure: None,
+        drew_for: Duration::ZERO,
+        has_settled: false,
         only,
     };
     #[cfg(target_os = "macos")]
@@ -472,6 +478,10 @@ struct Browser {
     usage_note: Option<Instant>,
     /// Whether `notice` only says that the key for the files is locked.
     is_note_on_key: bool,
+    /// The crash of a page that it is about, by its number.
+    crash_notice: Option<u64>,
+    /// The one whose notice the user has closed.
+    closed_crash_notice: Option<u64>,
     tab_drag: Option<TabDrag>,
     /// The last click on a tab, when and where it was, until a second one makes it a double click.
     tab_press: Option<(TabId, Instant, DevicePoint)>,
@@ -842,6 +852,8 @@ impl Browser {
             store: Default::default(),
             usage_note: None,
             is_note_on_key: false,
+            crash_notice: None,
+            closed_crash_notice: None,
             tab_drag: None,
             tab_press: None,
             printing: None,
@@ -917,6 +929,10 @@ impl Browser {
                 // What the user has just asked for, such as a link in a mail, stays in front.
                 browser.tabs.activate(index);
             }
+        }
+        if let Some(news) = browser.shared.news.take() {
+            // What the user has just asked for, such as a link in a mail, stays in front.
+            browser.tabs.open(Some(news), !has_address);
         }
         if is_first_start && !has_address {
             browser.save_settings();
@@ -1004,6 +1020,7 @@ impl Browser {
             self.point();
             self.tabs.is_changed.set(true);
         }
+        self.update_crash_notice();
         self.update_protected_note(is_switched);
         self.update_pop_ups(is_switched);
         self.update_store_offer();
@@ -3066,6 +3083,10 @@ struct App {
     /// The button has been let go since then.
     is_front_due: bool,
     failure: Option<Box<dyn Error>>,
+    /// How long a browser that measures drew after the page had loaded.
+    drew_for: Duration,
+    /// Whether only what came in that time still has to be heard.
+    has_settled: bool,
     /// None for those that do not share, and once this one has finished.
     only: Option<running::Only>,
 }
@@ -3169,16 +3190,26 @@ impl App {
             None => ControlFlow::Wait,
         });
         // Windows never asks a hidden window to redraw, so draw here to measure the same work.
+        let started = Instant::now();
         if browser.tabs.is_frame_ready.get() {
             browser.draw();
         }
         let Some(loaded_at) = browser.tabs.loaded_at.get() else {
             return;
         };
-        let measure_at = loaded_at + SETTLE;
+        // What the page did in this time, such as a new title, still has to be heard. Without a
+        // graphics card the first pictures can take longer than the whole wait.
+        self.drew_for += started.elapsed();
+        let measure_at = loaded_at + SETTLE + self.drew_for.min(LONGEST_DRAWING);
         if Instant::now() < measure_at {
             let time = extensions_need.map_or(measure_at, |time| time.min(measure_at));
             event_loop.set_control_flow(ControlFlow::WaitUntil(time));
+            return;
+        }
+        // This turn can have taken long itself. What the page told meanwhile comes with the next one.
+        if !self.has_settled {
+            self.has_settled = true;
+            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + LAST_WORDS));
             return;
         }
         // The loop can turn once more before it exits, and must not measure twice.
@@ -3769,12 +3800,17 @@ fn start_engine(
     proxies.set_downloader(servo.network_manager().downloader());
     // The normal windows see to it.
     let (mut updates, mut usage) = (None, None);
+    let mut news = None;
     let mut extension_updates = None;
     if let Some(data) = &data {
         let downloader = servo.network_manager().downloader();
         lists::keep_up_to_date(&ad_blocker, list_folders.clone(), downloader.clone());
         let is_on = settings.updates.unwrap_or(true);
         if options.is_plain() {
+            // Also when nobody wants to see it, or all of it would come once somebody does.
+            news = updates::released_version()
+                .and_then(|version| whats_new::after_update(data, is_new, &version))
+                .filter(|_| settings.whats_new.unwrap_or(true));
             let is_on = settings.usage_report.unwrap_or(true);
             usage = Usage::start(is_on, is_new, data, downloader.clone());
         }
@@ -3806,6 +3842,7 @@ fn start_engine(
         updates,
         extension_updates,
         usage,
+        news: Cell::new(news),
         is_telling: Cell::default(),
         restart: RefCell::default(),
         windows: Rc::default(),
@@ -3813,6 +3850,7 @@ fn start_engine(
         closed: RefCell::default(),
         settings_from: Cell::default(),
         bookmarks_from: Cell::default(),
+        problems: RefCell::default(),
         questions,
         are_settings_stale: Cell::default(),
         // Private windows know nobody, and measurements should not have another page beside theirs.

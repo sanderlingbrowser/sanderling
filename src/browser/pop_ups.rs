@@ -163,6 +163,12 @@ impl Browser {
                     _ => None,
                 });
             }
+            (None, wish) if let Some(crash) = self.crash_notice => {
+                self.answer_crash_notice(crash, match wish {
+                    Wish::Button(index) => Some(index),
+                    _ => None,
+                });
+            }
             (None, wish) if self.store.is_offering() => {
                 self.answer_store_offer(wish == Wish::Button(0));
             }
@@ -170,7 +176,9 @@ impl Browser {
                 self.is_note_on_key = false;
                 self.notice = None;
             }
-            (None, Wish::Button(_)) => self.reopen_session(false),
+            (None, Wish::Button(0)) => self.reopen_session(false),
+            // It stays, for the tabs.
+            (None, Wish::Button(_)) => self.report_browser_crash(),
             (_, Wish::Close) => {
                 self.pop_up_notice = None;
                 self.is_note_on_key = false;

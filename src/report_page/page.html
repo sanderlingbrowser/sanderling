@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Report a problem</title>
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<link rel="stylesheet" href="/settings.css">
+<link rel="stylesheet" href="/page.css">
+<body hidden>
+<main>
+  <h1>Report a problem</h1>
+  <p class="lead">Nothing has been sent. You see all that a report says, and choose what stays in it.</p>
+
+  <fieldset id="kinds">
+    <legend>What is it about?</legend>
+    <div>
+      <label><input type="radio" name="kind" value="site"> A site does not work</label>
+      <label><input type="radio" name="kind" value="crash"> A crash</label>
+      <label><input type="radio" name="kind" value="other"> Something else</label>
+    </div>
+  </fieldset>
+
+  <label class="above" for="text">What happened, and what did you expect?</label>
+  <textarea id="text" rows="5"></textarea>
+  <p id="count" class="note"></p>
+
+  <h2>What else goes with it</h2>
+  <div class="card" id="parts"></div>
+
+  <h2 id="all-title">The whole report</h2>
+  <pre id="all" tabindex="0" aria-labelledby="all-title"></pre>
+
+  <div class="buttons">
+    <button type="button" id="send" class="main" hidden>Send</button>
+    <button type="button" id="mail">Write an email with it</button>
+    <button type="button" id="copy">Copy it</button>
+  </div>
+  <p id="said" role="status"></p>
+  <p id="where" class="note"></p>
+</main>
+<main id="thanks" hidden>
+  <h1 tabindex="-1">Thank you!</h1>
+  <p class="lead">Your report has arrived. Nobody can answer it, as it does not say who you are.</p>
+</main>
+<script src="/page.js"></script>
+</html>

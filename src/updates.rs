@@ -152,6 +152,19 @@ pub fn release() -> Option<&'static str> {
     option_env!("SANDERLING_RELEASE").filter(|version| !version.is_empty())
 }
 
+/// The version that people have got, by the setup program or as a download. None in other builds.
+pub fn released_version() -> Option<Version> {
+    #[cfg(feature = "test-updates")]
+    if let Ok(version) = std::env::var("SANDERLING_TEST_RELEASE") {
+        return Version::parse(&version).ok();
+    }
+    let program = std::env::current_exe().ok();
+    let installed = program.as_deref().and_then(Installation::of);
+    installed
+        .map(|(_, version)| version)
+        .or_else(|| Version::parse(release()?).ok())
+}
+
 /// The version as people know it.
 pub fn name_of_this_version() -> String {
     let program = std::env::current_exe().ok();

@@ -41,6 +41,8 @@ const element = (name, set) => new Promise((done, fail) => {
         link.rel = "stylesheet";
         link.href = SETTINGS + "page.css";
     }));
+    await refused("report", async () => (await fetch("sanderling://report/_ask?%7B%22get%22%3A0%7D")).text());
+    await refused("what is new", async () => (await fetch("sanderling://whats-new/notes.json")).text());
     try { if (open(SETTINGS)) failures.push("window"); } catch {}
     const worker = new Worker(URL.createObjectURL(new Blob([
         `fetch(${JSON.stringify(question)}).then(() => postMessage("read"), () => postMessage(""))`
@@ -112,4 +114,21 @@ fn the_browser_opens_the_settings() {
     let result = bench::measure(browser, "sanderling://settings/privacy").unwrap();
     let title = Some("Settings - Privacy and security");
     assert_eq!(result.title.as_deref(), title);
+}
+
+/// It only gets its title once it has read its notes.
+#[test]
+fn the_browser_opens_what_is_new() {
+    let browser = Path::new(env!("CARGO_BIN_EXE_sanderling"));
+    let result = bench::measure(browser, "sanderling://whats-new/?new=2").unwrap();
+    let title = result.title.unwrap_or_default();
+    assert!(title.starts_with("What's new in Sanderling: "), "{title}");
+}
+
+/// It only gets its title once the browser has answered it.
+#[test]
+fn the_browser_opens_the_page_for_reports() {
+    let browser = Path::new(env!("CARGO_BIN_EXE_sanderling"));
+    let result = bench::measure(browser, "sanderling://report/?problem=1").unwrap();
+    assert_eq!(result.title.as_deref(), Some("Report a problem to Sanderling"));
 }

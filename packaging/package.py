@@ -119,6 +119,8 @@ def native_licenses(target):
     # The names of days, months, units and so on in other languages are data, not a package.
     cldr = (ROOT / "js/crates/j8builtins/src/intl/cldr.LICENSE").read_text(encoding="utf-8").strip()
     sections.append(f"{'=' * 80}\nUnicode Common Locale Data Repository (CLDR)\n\n{cldr}\n")
+    gabarito = (ROOT / "src/whats_new/gabarito.LICENSE").read_text(encoding="utf-8").strip()
+    sections.append(f"{'=' * 80}\nGabarito, the font of the page with what is new\n\n{gabarito}\n")
     return "\n".join(sections)
 
 
