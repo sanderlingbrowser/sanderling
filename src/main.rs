@@ -51,6 +51,7 @@ mod print_window;
 mod printing;
 mod private;
 mod question;
+mod report_page;
 mod running;
 mod saving;
 mod screen_chooser;
@@ -66,6 +67,7 @@ mod signals;
 mod start_page;
 mod strip;
 mod suggestions;
+mod system_name;
 mod tab_color;
 mod tabs;
 mod text;
@@ -73,6 +75,7 @@ mod text_field;
 mod text_size;
 mod updates;
 mod usage;
+mod whats_new;
 mod window;
 
 // Asks laptops with two GPUs for the fast one. Without it surfman prints a warning to

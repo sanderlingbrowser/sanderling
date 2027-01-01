@@ -74,15 +74,16 @@ build, so two builds of one commit differ.
        sanderling-release announce VERSION OLDEST_SAFE ADDRESS sanderling-VERSION-*.tar.zst \
            sanderling-VERSION-x86_64.AppImage sanderling-VERSION-aarch64.AppImage
 
-   macOS has a package of its own besides the `.dmg`, `sanderling-VERSION-macos-arm64.tar.zst`, which
-   has to be published too. The AppImages are the files that people download.
+   macOS has packages of its own besides the `.dmg` files, `sanderling-VERSION-macos-arm64.tar.zst` and
+   `sanderling-VERSION-macos-x64.tar.zst`, which have to be published too. The version for x64 on a Mac
+   with Apple silicon takes the one for that, as on Windows. The AppImages are the files that people download.
 
    `ADDRESS` is the folder they are downloaded from, for a release on GitHub
    `https://github.com/OWNER/REPOSITORY/releases/download/vVERSION`. Add `--urgent` in front of the
    version if it closes a hole, and set `OLDEST_SAFE` to the first version without it.
 3. Publish the packages with the release.
 4. On the computer with the key, `packaging/sign-update.cmd.template` does the rest. Copy it next to the
-   key as `sign-update.cmd`, fill in the version and the hashes of the four packages from
+   key as `sign-update.cmd`, fill in the version and the hashes of the packages from
    the `SHA256SUMS.txt` of the builds, and double-click the copy. It fetches them from the release,
    stops if one is not what was built, and writes `preview.txt`. By hand:
 

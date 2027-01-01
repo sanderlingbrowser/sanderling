@@ -1,141 +1,154 @@
-//! Telling us about a problem. Nothing leaves the computer by itself: the menu shows what a report
-//! says, and the person copies it, or sends it with their own mail program.
+//! Opens the page for telling us about a problem, and answers it. See `crate::report_page` for what
+//! a report says. Nothing is sent before the user presses a button on that page.
 
 use std::path::Path;
+use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
-use sanderling::{NAME, crashes, other_apps};
-use url::Url;
+use sanderling::{crashes, other_apps};
+use serde::Deserialize;
+use serde_json::{Value, json};
 
 use super::Browser;
-use super::bookmark_bar::Choice;
-use crate::menu::Row;
+use crate::notice::Notice;
+use crate::report_page::{
+    Kind, MAIL, Problem, Report, address, address_to_report, collector, latest_errors,
+};
+use crate::settings_page::Question;
+use crate::system_name;
 use crate::updates::name_of_this_version;
 
-const ADDRESS: &str = "problems@sanderlingbrowser.com";
-/// Mail programs take only so much from another program.
-const MOST_ERRORS: usize = 3;
-const LONGEST_ERROR: usize = 300;
-const PLAIN: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'.')
-    .remove(b'_')
-    .remove(b'~');
+const CRASHED_BUTTONS: [&str; 2] = ["Reload", "Report it…"];
+/// Nobody has more of these pages open.
+const MOST_PROBLEMS: usize = 20;
 
-/// What a report says about the browser, line by line.
-fn details(version: &str, crashes: &str) -> Vec<String> {
-    let mut lines = vec![
-        format!("{NAME} {version}"),
-        format!(
-            "System: {} ({})",
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        ),
-    ];
-    let errors: Vec<_> = crashes.lines().collect();
-    if errors.is_empty() {
-        lines.push("Errors: none".into());
-    }
-    let latest = errors.len().saturating_sub(MOST_ERRORS);
-    for error in &errors[latest..] {
-        let error: String = (crashes::readable(error).chars())
-            .take(LONGEST_ERROR)
-            .collect();
-        lines.push(format!("Error: {error}"));
-    }
-    lines
-}
-
-/// The address that opens a mail with it.
-fn mail(details: &[String], page: Option<&str>) -> String {
-    let mut body = String::from("What happened?\r\n\r\n\r\nWhat did you expect?\r\n\r\n\r\n");
-    if let Some(page) = page {
-        body += &format!("Page: {page}\r\n");
-    }
-    body += &details.join("\r\n");
-    let encode = |text| utf8_percent_encode(text, PLAIN);
-    format!(
-        "mailto:{ADDRESS}?subject={}&body={}",
-        encode(&format!("Problem with {NAME}")),
-        encode(&body)
-    )
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Wish {
+    /// What there is to report. The number is that of the address, or nothing that is known.
+    Get(Option<u64>),
+    Send(Report),
+    Mail(Report),
 }
 
 impl Browser {
-    fn report_details(&self) -> Vec<String> {
-        let read = |data: &Path| std::fs::read_to_string(data.join(crashes::FILE)).ok();
-        let crashes = self.data.as_deref().and_then(read);
-        details(&name_of_this_version(), &crashes.unwrap_or_default())
+    /// Opens the page for a problem with what the active tab shows.
+    pub(super) fn report_problem(&mut self, kind: Kind) {
+        let url = self.tabs.url();
+        let page = url.as_ref().and_then(address_to_report);
+        let ad_blocking = (url.as_ref()).filter(|_| page.is_some()).map(|url| {
+            self.ad_blocker.is_on() && !self.ad_blocker.is_allowed_by_user(url)
+        });
+        self.open_report(Problem { kind, page, ad_blocking });
     }
 
-    pub(super) fn report_rows(&self) -> Vec<Row<Choice>> {
-        let mut rows = vec![
-            Row::new("Only you can send this. It says:", None),
-            Row::separator(),
-        ];
-        rows.extend((self.report_details().iter()).map(|line| Row::new(line, None)));
-        let has_page = self.page_to_report().is_some();
-        rows.extend([
-            Row::separator(),
-            Row::new("Write an email with it", Choice::WriteReport(false)),
-            Row::new(
-                "Write one that also names this page",
-                has_page.then_some(Choice::WriteReport(true)),
-            ),
-            Row::new("Copy it", Choice::CopyReport),
-            Row::separator(),
-            Row::new(&format!("To {ADDRESS}"), None),
-        ]);
-        rows
+    /// The whole browser has crashed. What is open now has nothing to do with that.
+    pub(super) fn report_browser_crash(&mut self) {
+        self.open_report(Problem { kind: Kind::Crash, ..Problem::default() });
     }
 
-    /// Without what may be secret in the address.
-    fn page_to_report(&self) -> Option<String> {
-        let mut url = self.tabs.url()?;
-        if !matches!(url.scheme(), "http" | "https") {
-            return None;
+    fn open_report(&mut self, problem: Problem) {
+        // Nobody can guess it, and after a restart no old page finds another problem under it.
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let number = now.map_or(0, |now| now.as_millis() as u64);
+        let mut problems = self.shared.problems.borrow_mut();
+        if problems.len() == MOST_PROBLEMS {
+            problems.remove(0);
         }
-        url.set_query(None);
-        url.set_fragment(None);
-        let _ = url.set_username("");
-        let _ = url.set_password(None);
-        Some(url.into())
+        problems.push((number, problem));
+        drop(problems);
+        // A private window opens it in a normal one, which knows nothing of the private page.
+        self.go(address(number), true, true);
     }
 
-    pub(super) fn write_report(&self, names_page: bool) {
-        let page = self.page_to_report().filter(|_| names_page);
-        let Ok(mail) = Url::parse(&mail(&self.report_details(), page.as_deref())) else {
-            return;
+    pub(super) fn answer_report(&self, question: Question) {
+        let wish = match Wish::deserialize(&question.content) {
+            Ok(wish) => wish,
+            Err(error) => return question.answer(json!({ "error": error.to_string() })),
         };
-        std::thread::spawn(move || other_apps::open(&mail));
+        match wish {
+            Wish::Get(number) => question.answer(self.problem(number)),
+            Wish::Send(report) | Wish::Mail(report) if !report.is_right() => {
+                question.answer(json!({ "error": "This is too long." }));
+            }
+            Wish::Mail(report) => {
+                let Some(mail) = report.mail() else {
+                    return question.answer(json!({ "error": "This is too long for an email." }));
+                };
+                // Starting another program can take a while.
+                thread::spawn(move || match other_apps::open(&mail) {
+                    true => question.answer(json!({})),
+                    false => question.answer(json!({ "error": "No email program could be opened." })),
+                });
+            }
+            Wish::Send(report) => {
+                let text = serde_json::to_string(&report).ok();
+                let (Some(address), Some(text)) = (collector(), text) else {
+                    return question.answer(json!({ "error": "This cannot be sent." }));
+                };
+                let downloader = self.servo.network_manager().downloader();
+                thread::spawn(move || match downloader.send(address, text) {
+                    true => question.answer(json!({})),
+                    false => question.answer(json!({
+                        "error": "It did not arrive. Check your connection, and try again."
+                    })),
+                });
+            }
+        }
     }
 
-    pub(super) fn copy_report(&self) {
-        super::copy(&self.report_details().join("\n"));
+    fn problem(&self, number: Option<u64>) -> Value {
+        let problems = self.shared.problems.borrow();
+        let problem = (problems.iter().find(|(known, _)| Some(*known) == number))
+            .map(|(_, problem)| problem.clone())
+            .unwrap_or_default();
+        let read = |data: &Path| std::fs::read_to_string(data.join(crashes::FILE)).ok();
+        let crashes = self.data.as_deref().and_then(read).unwrap_or_default();
+        json!({
+            "problem": problem,
+            "version": name_of_this_version(),
+            "system": system_name::get(),
+            "errors": latest_errors(&crashes),
+            "mail": MAIL,
+            "can_send": collector().is_some(),
+        })
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_the_latest_errors() {
-        let crashes = format!("first\nsecond\nthird\n{}\n", "é".repeat(1000));
-        let lines = details("1", &crashes);
-        assert_eq!(lines[2..4], ["Error: second", "Error: third"]);
-        assert_eq!(lines[4].chars().count(), "Error: ".len() + LONGEST_ERROR);
-        assert_eq!(details("1", "")[2], "Errors: none");
+    /// Offers to reload a page that has crashed, and to report that. Goes with the tab.
+    pub(super) fn update_crash_notice(&mut self) {
+        let crash = self.tabs.crash();
+        if self.notice.is_none() {
+            self.crash_notice = None;
+        }
+        if self.crash_notice.is_some() && self.crash_notice != crash {
+            self.close_crash_notice();
+        }
+        // Other notices first. Their turn ends with an answer or after a while.
+        if crash.is_none() || crash == self.closed_crash_notice || self.notice.is_some() {
+            return;
+        }
+        let room = self.room();
+        let (context, fonts) = (self.context.clone(), &mut self.fonts);
+        let text = "This page crashed.";
+        self.notice = Some(Notice::new(context, text, &CRASHED_BUTTONS, fonts, room));
+        self.crash_notice = crash;
+        self.window.request_redraw();
     }
 
-    #[test]
-    fn mails_have_nothing_but_the_details() {
-        let details = ["a & b?".to_owned()];
-        let mail = |page| mail(&details, page);
-        assert!(mail(None).ends_with("expect%3F%0D%0A%0D%0A%0D%0Aa%20%26%20b%3F"));
-        assert!(!mail(None).contains("Page"));
-        assert!(
-            mail(Some("https://a.test/b")).contains("Page%3A%20https%3A%2F%2Fa.test%2Fb%0D%0A")
-        );
+    fn close_crash_notice(&mut self) {
+        self.crash_notice = None;
+        self.notice = None;
+        self.window.request_redraw();
+    }
+
+    /// None if the notice was closed without a choice.
+    pub(super) fn answer_crash_notice(&mut self, crash: u64, button: Option<usize>) {
+        self.close_crash_notice();
+        match button.map(|button| CRASHED_BUTTONS[button]) {
+            Some("Reload") => self.tabs.reload(),
+            // It comes again with the tab, for reloading.
+            Some(_) => self.report_problem(Kind::Crash),
+            None => self.closed_crash_notice = Some(crash),
+        }
     }
 }

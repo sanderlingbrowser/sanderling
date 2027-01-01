@@ -38,7 +38,7 @@ impl Browser {
             row("Settings (Ctrl+,)", Choice::OpenSettings("")),
             row("Extensions", Choice::OpenSettings("extensions")),
             Row::new("Updates", Choice::Updates).with_arrow(),
-            Row::new("Report a problem", Choice::Report).with_arrow(),
+            Row::new("Report a problem…", Choice::Report),
         ];
         let scale = self.window.scale_factor();
         let anchor = self.with_view(|view, _| strip::scaled(view.menu_area(), scale));

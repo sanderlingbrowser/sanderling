@@ -14,10 +14,12 @@ use super::{App, Browser};
 use crate::menu::Row;
 use crate::private;
 use crate::session::SavedTab;
+use crate::settings_page::is_own;
 use crate::strip::{self, UpdateView};
 use crate::tab_color::TabColor;
 use crate::tabs::Tabs;
 use crate::updates::{Status, Updates};
+use crate::whats_new;
 
 /// The tabs of a window, from one version of the browser to the next.
 #[derive(Deserialize, Serialize)]
@@ -104,6 +106,19 @@ impl Restart {
 }
 
 impl Browser {
+    /// Shows what the newest version has brought.
+    pub(super) fn show_news(&mut self) {
+        let is_it = |index: &usize| {
+            let url = self.tabs.url_at(*index);
+            url.is_some_and(|url| is_own(&url) && url.host_str() == Some(whats_new::HOST))
+        };
+        if let Some(index) = (0..self.tabs.count()).find(is_it) {
+            return self.tabs.activate(index);
+        }
+        let is_free = self.tabs.url().is_none();
+        self.go(whats_new::address(1), !is_free, true);
+    }
+
     pub(super) fn update_view(&self) -> Option<UpdateView> {
         let updates = self.shared.updates.as_ref()?;
         match updates.status() {
@@ -137,6 +152,8 @@ impl Browser {
             if self.is_out_of_reach() {
                 rows.push(Row::new(MOVE_IT, None));
             }
+            rows.push(Row::separator());
+            rows.push(Row::new("What's new", Choice::WhatsNew));
             return rows;
         };
         let mut rows = vec![Row::new(&status_line(updates), None)];
@@ -163,6 +180,7 @@ impl Browser {
             "Turn on automatic updates"
         };
         rows.push(Row::new(toggle, Choice::ToggleUpdates));
+        rows.push(Row::new("What's new", Choice::WhatsNew));
         rows
     }
 

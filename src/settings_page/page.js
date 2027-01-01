@@ -650,8 +650,12 @@ function performance() {
 
 function updates() {
   const now = state.updates;
+  const news = [
+    row("What's new", "What the last versions have brought.", button("news", "Show", () => wish("show_news"))),
+    toggle("whats_new", "Show what's new after an update", "Opens once, in a tab of its own."),
+  ];
   if (!now) return [card(row(`Sanderling ${state.version}`, "This copy does not update itself."
-    + (state.no_updates_hint ? ` ${state.no_updates_hint}.` : "")))];
+    + (state.no_updates_hint ? ` ${state.no_updates_hint}.` : "")), ...news)];
   const act = now.is_ready
     ? make("button", { className: "main", disabled: now.is_busy, onclick: () => wish("restart") }, "Restart")
     : make("button", { disabled: !now.is_on, onclick: () => wish("check_for_updates") }, "Check now");
@@ -662,7 +666,7 @@ function updates() {
   automatic.setAttribute("role", "switch");
   automatic.setAttribute("aria-checked", now.is_on);
   automatic.setAttribute("aria-label", "Automatic updates");
-  return [card(row(now.status, note, act), row("Automatic updates", null, automatic))];
+  return [card(row(now.status, note, act), row("Automatic updates", null, automatic), ...news)];
 }
 
 // Showing

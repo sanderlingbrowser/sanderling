@@ -3,7 +3,7 @@
     python3 packaging/macos/package.py app VERSION [PROFILE]
     python3 packaging/macos/package.py pack VERSION
 
-`app` makes and signs the app, `pack` puts it in a disk image and in the package for updates.
+They are for the kind of processor that the program was built for. `app` makes and signs the app, `pack` puts it in a disk image and in the package for updates.
 Between the two Apple checks it, see .github/workflows/mac.yml. Both need a Mac.
 
 The app is signed with the certificate that SANDERLING_SIGN_AS names, for example
@@ -32,7 +32,18 @@ from package import check_release, is_a_version, native_licenses, run, source_no
 BUILT = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
 OUT = BUILT / "package" / "macos"
 APP = OUT / "Sanderling.app"
-TARGET = "aarch64-apple-darwin"
+# By what `lipo` calls the processors: ours, Rust's, and what people have to have.
+PROCESSORS = {
+    "arm64": ("arm64", "aarch64-apple-darwin", "Apple silicon (M1 or later)"),
+    "x86_64": ("x64", "x86_64-apple-darwin", "an Intel processor"),
+}
+
+
+def processor(program):
+    kinds = run("lipo", "-archs", str(program)).split()
+    if len(kinds) != 1 or kinds[0] not in PROCESSORS:
+        sys.exit(f"{program} is for {' and '.join(kinds)}, not for one kind of Mac")
+    return PROCESSORS[kinds[0]]
 
 
 def check_libraries(program):
@@ -43,14 +54,14 @@ def check_libraries(program):
             sys.exit(f"the program needs {library}, which is not part of macOS")
 
 
-def write_licenses(resources, version):
+def write_licenses(resources, version, target):
     licenses = run(
-        "cargo", "about", "generate", "--fail", "--target", TARGET,
+        "cargo", "about", "generate", "--fail", "--target", target,
         "-c", "packaging/about.toml", "packaging/about.hbs",
     )
     (resources / "THIRD-PARTY-LICENSES.txt").write_text(
         "The filter lists are not part of the program. See lists/README.txt for theirs.\n\n"
-        f"{licenses}\n{native_licenses(TARGET)}",
+        f"{licenses}\n{native_licenses(target)}",
         encoding="utf-8",
     )
     (resources / "SOURCE.txt").write_text(source_note(version), encoding="utf-8")
@@ -79,7 +90,7 @@ def make_app(version, profile="preview"):
     # With the credit for their authors.
     shutil.copytree(ROOT / "lists", resources / "lists")
     if profile == "preview":
-        write_licenses(resources, version)
+        write_licenses(resources, version, processor(program)[1])
 
     sign_as = os.environ.get("SANDERLING_SIGN_AS")
     # The time from Apple keeps the signature good after the certificate has ended.
@@ -92,13 +103,15 @@ def make_app(version, profile="preview"):
 
 
 def pack(version):
-    name = f"sanderling-{version}-macos-arm64"
+    kind, _, needed = processor(APP / "Contents" / "MacOS" / "sanderling")
+    name = f"sanderling-{version}-macos-{kind}"
     folder = OUT / "image"
     shutil.rmtree(folder, ignore_errors=True)
     folder.mkdir()
     run("ditto", str(APP), str(folder / APP.name))
     readme = (HERE / "README.txt").read_text(encoding="utf-8")
-    (folder / "README.txt").write_text(readme.replace("VERSION", version, 1), encoding="utf-8")
+    readme = readme.replace("VERSION", version, 1).replace("PROCESSOR", needed, 1)
+    (folder / "README.txt").write_text(readme, encoding="utf-8")
     (folder / "Applications").symlink_to("/Applications")
     image = OUT / f"{name}.dmg"
     run("hdiutil", "create", "-quiet", "-ov", "-fs", "HFS+", "-format", "UDZO", "-volname", "Sanderling",
@@ -115,7 +128,7 @@ def pack(version):
     run(str(BUILT / "preview" / "sanderling-release"), "pack", str(folder), str(package))
     shutil.rmtree(folder)
     sums = "".join(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n" for path in (image, package))
-    (OUT / "SHA256SUMS-macos.txt").write_text(sums, encoding="utf-8")
+    (OUT / f"SHA256SUMS-macos{'' if kind == 'arm64' else '-' + kind}.txt").write_text(sums, encoding="utf-8")
     print(sums, end="")
 
 

@@ -410,7 +410,7 @@ impl Browser {
         self.notice = Some(Notice::new(
             self.context.clone(),
             "Sanderling was not closed properly.",
-            &["Reopen tabs"],
+            &["Reopen tabs", "Report it…"],
             &mut self.fonts,
             room,
         ));

@@ -49,7 +49,7 @@ use crate::positioned::{
     relative_adjustement,
 };
 use crate::sizing::{
-    ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, IntrinsicSizingMode,
+    ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult,
     LazySize, RatioDependentBlockSize, Size, SizeConstraint, Sizes, compute_ratio_dependent_block_size,
 };
 use crate::style_ext::{AspectRatio, Clamp, ComputedValuesExt, ContentBoxSizesAndPBM, LayoutStyle};
@@ -572,18 +572,11 @@ impl FlexContext<'_> {
     }
 }
 
-#[derive(Debug, Default)]
-struct DesiredFlexFractionAndGrowOrShrinkFactor {
-    desired_flex_fraction: f32,
-    flex_grow_or_shrink_factor: f32,
-}
-
 #[derive(Default)]
 struct FlexItemBoxInlineContentSizesInfo {
     outer_flex_base_size: Au,
     outer_min_main_size: Au,
     outer_max_main_size: Option<Au>,
-    max_flex_factors: DesiredFlexFractionAndGrowOrShrinkFactor,
     /// Sanderling: What the item adds to the intrinsic sizes of a row container.
     outer_sizes_in_row: ContentSizes,
     depends_on_block_constraints: bool,
@@ -749,59 +742,23 @@ impl FlexContainer {
         // (and check for ‘writing-mode’?)
         // - TODO: Collapsed flex items need to be skipped for intrinsic size calculation.
 
-        // <https://drafts.csswg.org/css-flexbox-1/#intrinsic-main-sizes>
-        // > It is calculated, considering only non-collapsed flex items, by:
-        // > 1. For each flex item, subtract its outer flex base size from its max-content
-        // > contribution size.
-        let mut chosen_max_flex_fraction = f32::NEG_INFINITY;
-        let mut sum_of_flex_grow_factors = 0.0;
-        let mut sum_of_flex_shrink_factors = 0.0;
         let mut item_infos = vec![];
 
         for kid in self.children.iter() {
             let kid = &*kid.borrow();
             match kid {
                 FlexLevelBox::FlexItem(item) => {
-                    sum_of_flex_grow_factors += item.style().get_position().flex_grow.0;
-                    sum_of_flex_shrink_factors += item.style().get_position().flex_shrink.0;
-
                     let info = item.main_content_size_info(
                         layout_context,
                         containing_block_for_children,
                         &self.config,
                         &flex_context_getter,
                     );
-
-                    // > 2. Place all flex items into lines of infinite length. Within
-                    // > each line, find the greatest (most positive) desired flex
-                    // > fraction among all the flex items. This is the line’s chosen flex
-                    // > fraction.
-                    chosen_max_flex_fraction =
-                        chosen_max_flex_fraction.max(info.max_flex_factors.desired_flex_fraction);
-
                     item_infos.push(info)
                 },
                 FlexLevelBox::OutOfFlowAbsolutelyPositionedBox(_) => {},
             }
         }
-
-        let normalize_flex_fraction = |chosen_flex_fraction| {
-            if chosen_flex_fraction > 0.0 && sum_of_flex_grow_factors < 1.0 {
-                // > 3. If the chosen flex fraction is positive, and the sum of the line’s
-                // > flex grow factors is less than 1, > divide the chosen flex fraction by that
-                // > sum.
-                chosen_flex_fraction / sum_of_flex_grow_factors
-            } else if chosen_flex_fraction < 0.0 && sum_of_flex_shrink_factors < 1.0 {
-                // > If the chosen flex fraction is negative, and the sum of the line’s flex
-                // > shrink factors is less than 1, > multiply the chosen flex fraction by that
-                // > sum.
-                chosen_flex_fraction * sum_of_flex_shrink_factors
-            } else {
-                chosen_flex_fraction
-            }
-        };
-
-        let chosen_max_flex_fraction = normalize_flex_fraction(chosen_max_flex_fraction);
 
         let main_gap = match self.config.flex_axis {
             FlexAxis::Row => self.style.get_column_gap(),
@@ -847,36 +804,23 @@ impl FlexContainer {
             };
         }
 
-        let mut container_max_content_size = extra_space_from_main_gap;
-        let mut container_depends_on_block_constraints = false;
-
-        for FlexItemBoxInlineContentSizesInfo {
-            outer_flex_base_size,
-            outer_min_main_size,
-            outer_max_main_size,
-            max_flex_factors,
-            depends_on_block_constraints,
-            ..
-        } in item_infos.iter()
-        {
-            // > 4. Add each item’s flex base size to the product of its flex grow factor (scaled flex shrink
-            // > factor, if shrinking) and the chosen flex fraction, then clamp that result by the max main size
-            // > floored by the min main size.
-            // > 5. The flex container’s max-content size is the largest sum (among all the lines) of the
-            // > afore-calculated sizes of all items within a single line.
-            container_max_content_size += (*outer_flex_base_size +
-                Au::from_f32_px(
-                    max_flex_factors.flex_grow_or_shrink_factor * chosen_max_flex_fraction,
-                ))
-            .clamp_between_extremums(*outer_min_main_size, *outer_max_main_size);
-
-            container_depends_on_block_constraints |= depends_on_block_constraints;
+        // Sanderling: Nor do browsers use them for the height of a column. It is the sum of the
+        // hypothetical main sizes. With the fractions, an item with `flex-basis: 0` that scrolls
+        // makes the column as high as all of its contents, and then there is nothing to scroll
+        // (Messenger's list of messages).
+        let mut height = extra_space_from_main_gap;
+        let mut depends_on_block_constraints = false;
+        for info in &item_infos {
+            height += info
+                .outer_flex_base_size
+                .clamp_between_extremums(info.outer_min_main_size, info.outer_max_main_size);
+            depends_on_block_constraints |= info.depends_on_block_constraints;
         }
 
         InlineContentSizesResult {
             // The layout of columns only needs the max-content size.
-            sizes: container_max_content_size.into(),
-            depends_on_block_constraints: container_depends_on_block_constraints,
+            sizes: height.into(),
+            depends_on_block_constraints,
         }
     }
 
@@ -2954,7 +2898,6 @@ impl FlexItemBox {
                     content_box_sizes,
                     preferred_aspect_ratio,
                     automatic_cross_size_for_intrinsic_sizing,
-                    IntrinsicSizingMode::Size,
                 )
                 .into()
             }
@@ -3062,7 +3005,6 @@ impl FlexItemBox {
             content_min_main_size,
             content_max_main_size,
             pbm_auto_is_zero,
-            preferred_aspect_ratio,
             automatic_cross_size_for_intrinsic_sizing,
             ..
         } = self.to_flex_item(
@@ -3095,27 +3037,13 @@ impl FlexItemBox {
                     );
                 (sizes, depends_on_block_constraints)
             },
-            FlexAxis::Column => {
-                let size = self.layout_for_block_content_size(
-                    flex_context_getter(),
-                    &pbm_auto_is_zero,
-                    &content_box_sizes_and_pbm.content_box_sizes,
-                    preferred_aspect_ratio,
-                    automatic_cross_size_for_intrinsic_sizing,
-                    IntrinsicSizingMode::Contribution,
-                );
-                (size.into(), true)
-            },
+            // What counts there are the flex base sizes, see `main_content_sizes()`.
+            FlexAxis::Column => (ContentSizes::zero(), true),
         };
 
         let outer_flex_base_size = flex_base_size + pbm_auto_is_zero.main;
         let outer_min_main_size = content_min_main_size + pbm_auto_is_zero.main;
         let outer_max_main_size = content_max_main_size.map(|v| v + pbm_auto_is_zero.main);
-        let max_flex_factors = self.desired_flex_factors_for_preferred_width(
-            content_contribution_sizes.max_content,
-            flex_base_size,
-            outer_flex_base_size,
-        );
 
         // Sanderling: This is what the specification says about the min-content size of multi-line
         // containers, but Chrome does it for the max-content size and for single lines. It only
@@ -3148,55 +3076,8 @@ impl FlexItemBox {
             outer_flex_base_size,
             outer_min_main_size,
             outer_max_main_size,
-            max_flex_factors,
             outer_sizes_in_row,
             depends_on_block_constraints,
-        }
-    }
-
-    fn desired_flex_factors_for_preferred_width(
-        &self,
-        preferred_width: Au,
-        flex_base_size: Au,
-        outer_flex_base_size: Au,
-    ) -> DesiredFlexFractionAndGrowOrShrinkFactor {
-        let difference = (preferred_width - outer_flex_base_size).to_f32_px();
-        let (flex_grow_or_scaled_flex_shrink_factor, desired_flex_fraction) = if difference > 0.0 {
-            // > If that result is positive, divide it by the item’s flex
-            // > grow factor if the flex grow > factor is ≥ 1, or multiply
-            // > it by the flex grow factor if the flex grow factor is < 1;
-            let flex_grow_factor = self.style().get_position().flex_grow.0;
-
-            (
-                flex_grow_factor,
-                if flex_grow_factor >= 1.0 {
-                    difference / flex_grow_factor
-                } else {
-                    difference * flex_grow_factor
-                },
-            )
-        } else if difference < 0.0 {
-            // > if the result is negative, divide it by the item’s scaled
-            // > flex shrink factor (if dividing > by zero, treat the result
-            // > as negative infinity).
-            let flex_shrink_factor = self.style().get_position().flex_shrink.0;
-            let scaled_flex_shrink_factor = flex_shrink_factor * flex_base_size.to_f32_px();
-
-            (
-                scaled_flex_shrink_factor,
-                if scaled_flex_shrink_factor != 0.0 {
-                    difference / scaled_flex_shrink_factor
-                } else {
-                    f32::NEG_INFINITY
-                },
-            )
-        } else {
-            (0.0, 0.0)
-        };
-
-        DesiredFlexFractionAndGrowOrShrinkFactor {
-            desired_flex_fraction,
-            flex_grow_or_shrink_factor: flex_grow_or_scaled_flex_shrink_factor,
         }
     }
 
@@ -3274,7 +3155,6 @@ impl FlexItemBox {
         content_box_sizes: &LogicalVec2<Sizes>,
         preferred_aspect_ratio: Option<AspectRatio>,
         automatic_inline_size: Size<Au>,
-        intrinsic_sizing_mode: IntrinsicSizingMode,
     ) -> Au {
         let mut positioning_context = PositioningContext::default();
 
@@ -3334,41 +3214,16 @@ impl FlexItemBox {
                     &LazySize::intrinsic(),
                 )
         };
-        match intrinsic_sizing_mode {
-            IntrinsicSizingMode::Contribution => {
-                let stretch_size = flex_context
-                    .containing_block
-                    .block_stretch_size(pbm_auto_is_zero.main);
-                let inner_block_size = content_box_sizes.block.resolve(
-                    LogicalAxis::Block,
-                    Size::FitContent,
-                    Au::zero,
-                    stretch_size,
-                    || ContentSizes::from(content_block_size()),
-                    // Tables have a special sizing in the block axis that handles collapsed rows
-                    // by ignoring the sizing properties and instead relying on the content block size,
-                    // which should indirectly take sizing properties into account.
-                    // However, above we laid out the table with a SizeConstraint::default() block size,
-                    // so the content block size doesn't take sizing properties into account.
-                    // Therefore, pretending that it's never a table tends to provide a better result.
-                    false, /* is_table */
-                    get_ratio_dependent_block_size,
-                );
-                inner_block_size + pbm_auto_is_zero.main
+        // Sanderling: this is also the least size, which has room for the contents.
+        match get_ratio_dependent_block_size() {
+            Some(ratio_dependent)
+                if ratio_dependent.grows_with_contents &&
+                    content_box_sizes.block.min.is_initial() =>
+            {
+                ratio_dependent.size.max(content_block_size())
             },
-            IntrinsicSizingMode::Size => {
-                // Sanderling: this is also the least size, which has room for the contents.
-                match get_ratio_dependent_block_size() {
-                    Some(ratio_dependent)
-                        if ratio_dependent.grows_with_contents &&
-                            content_box_sizes.block.min.is_initial() =>
-                    {
-                        ratio_dependent.size.max(content_block_size())
-                    },
-                    Some(ratio_dependent) => ratio_dependent.size,
-                    None => content_block_size(),
-                }
-            },
+            Some(ratio_dependent) => ratio_dependent.size,
+            None => content_block_size(),
         }
     }
 

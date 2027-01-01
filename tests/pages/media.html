@@ -143,6 +143,9 @@ const tests = {
         await sleep(300);
         check(`time after starting again: ${video.currentTime}`,
             video.currentTime > 0.1 && video.currentTime < 1);
+        // The test looks at the screen next. Later the film has grey where it looks.
+        video.pause();
+        await next(video, 'pause');
     },
 
     async sound(name) {

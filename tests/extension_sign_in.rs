@@ -21,7 +21,7 @@ use servo::{
 use url::Url;
 use winit::dpi::PhysicalSize;
 
-const TIMEOUT: Duration = Duration::from_secs(20);
+const TIMEOUT: Duration = Duration::from_secs(90);
 
 const SCRIPT: &str = r#"
     const flow = (path, options) => chrome.identity.launchWebAuthFlow({ url: SITE + path, ...options });

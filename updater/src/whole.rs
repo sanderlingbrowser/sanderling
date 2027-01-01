@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use semver::Version;
 
-use crate::announcement::{Package, SYSTEM, WINDOWS_ARM64, is_translated, sha256};
+use crate::announcement::{FOR_ARM, Package, SYSTEM, is_translated, sha256};
 use crate::install::{
     IN_USE, Installation, MOST_TRIES, State, make_executable, open_lock, remove, unpack,
 };
@@ -141,7 +141,7 @@ impl Installation {
 
     /// The one of an announcement's packages that is for it. On an ARM computer the version for x64
     /// takes the one for ARM, if there is one: Windows can translate it, but its pages do not start
-    /// in the sandbox then.
+    /// in the sandbox then, and on a Mac it is slower, as long as macOS translates at all.
     pub fn package<'a>(&self, packages: &'a BTreeMap<String, Package>) -> Option<&'a Package> {
         self.package_on(packages, is_translated())
     }
@@ -152,7 +152,7 @@ impl Installation {
         packages: &'a BTreeMap<String, Package>,
         is_translated: bool,
     ) -> Option<&'a Package> {
-        let better = is_translated.then(|| packages.get(WINDOWS_ARM64)).flatten();
+        let better = is_translated.then(|| packages.get(FOR_ARM)).flatten();
         better.or_else(|| packages.get(self.system()))
     }
 

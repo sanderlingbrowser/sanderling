@@ -30,7 +30,7 @@ Sanderling runs on Wayland and X11. When it is started again, the window that is
 
 ## Building on macOS
 
-You need a Mac with Apple silicon, macOS 12 or later, Xcode's command line tools, CMake and rustup. `packaging/macos/package.py` makes the app; `.github/workflows/mac.yml` has the exact steps.
+You need a Mac with macOS 12 or later, Xcode's command line tools, CMake and rustup. `packaging/macos/package.py` makes the app for the kind of processor that the Mac has; `.github/workflows/mac.yml` has the exact steps.
 
 ## Building as for the downloads
 

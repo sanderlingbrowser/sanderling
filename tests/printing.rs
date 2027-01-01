@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use flate2::read::ZlibDecoder;
 
-const LONGEST: Duration = Duration::from_secs(90);
+/// GitHub's Macs with Intel processors need more than twice as long as the others, which take 50 s.
+const LONGEST: Duration =
+    Duration::from_secs(if cfg!(all(target_os = "macos", target_arch = "x86_64")) { 300 } else { 90 });
 const SECTIONS: usize = 24;
 const COLOR: [u8; 3] = [0, 128, 255];
 

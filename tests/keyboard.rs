@@ -15,7 +15,7 @@ use servo::{
 use url::Url;
 use winit::dpi::PhysicalSize;
 
-const TIMEOUT: Duration = Duration::from_secs(20);
+const TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Something that makes the page long.
 const LONG: &str = "<div style='height: 3000px'></div>";

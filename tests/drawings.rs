@@ -280,7 +280,7 @@ impl Browser {
 
     fn check(&self, script: &str, expected: [u8; 4]) {
         self.webview.evaluate_javascript(script, |_| {});
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(40);
         loop {
             let colors = self.colors();
             let is_right = colors

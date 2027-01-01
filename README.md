@@ -164,7 +164,7 @@ No extension is included. [You add the ones you want](docs/guide.md#extensions),
 | 🧪 | Playwright and Puppeteer | `sanderling --remote-debugging-port` speaks the main parts of Chrome's DevTools protocol, for [`connectOverCDP` and `connect`](docs/guide.md#playwright-and-puppeteer). Off unless you start it, only for this computer |
 | | **Systems** | |
 | ✅ | Windows 10 and 11 | Where we test the most |
-| 🧪 | macOS | macOS 12 or later, on Apple silicon |
+| 🧪 | macOS | macOS 12 or later, on Apple silicon and Intel processors |
 | 🧪 | Linux | Packages for Ubuntu, Debian and Fedora |
 | 🧪 | Installer and automatic updates | The installer is for Windows. Copies from it, the Mac app and the AppImage update themselves. Every update is signed |
 
@@ -177,7 +177,8 @@ Get it from [Releases](../../releases) and compare its SHA-256 with the one in `
 | Windows 10 and 11, 64-bit | `setup.exe` | Installs it for you alone, without an administrator, and will keep itself up to date |
 | | `.zip` | Unpack the whole folder and open `sanderling.exe`. Does not update itself |
 | Windows 11 on ARM | `windows-arm64-setup.exe`, `.zip` | The same two, for computers with an ARM processor |
-| macOS 12 or later, Apple silicon | `.dmg` | Drag Sanderling to Applications. It keeps itself up to date there |
+| macOS 12 or later, Apple silicon | `macos-arm64.dmg` | Drag Sanderling to Applications. It keeps itself up to date there |
+| macOS 12 or later, Intel processor | `macos-x64.dmg` | The same. In the Apple menu, About This Mac says which processor yours has |
 | Ubuntu 22.04, Debian 12, Mint and later | `.deb` | `sudo apt install ./FILE.deb` |
 | Fedora 36 and later | `.rpm` | `sudo dnf install ./FILE.rpm` |
 | Other Linux, glibc 2.35 or later | `.AppImage` | One file that runs without installing: `chmod +x FILE.AppImage`, then open it. Keeps itself up to date |

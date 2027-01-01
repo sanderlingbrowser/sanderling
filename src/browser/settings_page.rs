@@ -18,7 +18,7 @@ use super::windows::Shared;
 use super::{App, Browser};
 use crate::appearance::Appearance;
 use crate::settings::OnDisk;
-use crate::settings_page::{Question, address, is_own};
+use crate::settings_page::{Question, address, is_own, is_settings};
 use crate::updates::{Status, name_of_this_version};
 use crate::{address as addresses, default_browser, files, private};
 
@@ -53,6 +53,8 @@ enum Wish {
     /// What to do with one, see `extension_wish`.
     Extension(Value),
     CheckForUpdates,
+    /// Opens the page with what is new.
+    ShowNews,
     Restart,
 }
 
@@ -84,6 +86,7 @@ enum Change {
     HardwareDecoding(bool),
     Sandbox(bool),
     Updates(bool),
+    WhatsNew(bool),
     ExtensionUpdates(bool),
 }
 
@@ -129,7 +132,7 @@ impl Browser {
         if private::is_private() {
             return self.open_window(Some(url), false);
         }
-        let is_settings = |index: &usize| self.tabs.url_at(*index).is_some_and(|url| is_own(&url));
+        let is_settings = |index: &usize| self.tabs.url_at(*index).is_some_and(|url| is_settings(&url));
         let open = (0..self.tabs.count()).find(is_settings);
         if let Some(index) = open {
             self.tabs.activate(index);
@@ -142,6 +145,9 @@ impl Browser {
     }
 
     fn answer(&mut self, question: Question) {
+        if question.is_report {
+            return self.answer_report(question);
+        }
         let answer = match Wish::deserialize(&question.content) {
             Ok(Wish::Get) => {
                 self.refresh_default_browser();
@@ -191,6 +197,7 @@ impl Browser {
             }
             Wish::Import => self.show_import(),
             Wish::CheckForUpdates => self.check_for_updates(),
+            Wish::ShowNews => self.show_news(),
             Wish::Restart => self.restart(),
         }
         Ok(())
@@ -301,6 +308,10 @@ impl Browser {
                     updater.turn(is_on);
                 }
                 self.settings.extension_updates = (!is_on).then_some(false);
+                self.save_settings();
+            }
+            Change::WhatsNew(is_on) => {
+                self.settings.whats_new = (!is_on).then_some(false);
                 self.save_settings();
             }
             Change::Updates(is_on) => {
@@ -453,6 +464,7 @@ impl Browser {
         let updates = (self.shared.updates.as_ref()).filter(|updates| updates.is_possible());
         json!({
             "version": name_of_this_version(),
+            "whats_new": settings.whats_new.unwrap_or(true),
             // Null where the system cannot be asked.
             "default_browser": default_browser::state(),
             "engines": engines,

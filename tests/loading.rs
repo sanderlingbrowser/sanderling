@@ -16,7 +16,11 @@ use servo::{
 use url::Url;
 use winit::dpi::PhysicalSize;
 
-const TIMEOUT: Duration = Duration::from_secs(20);
+/// GitHub's Macs with Intel processors have no graphics card for OpenGL, and can need seconds to draw.
+/// What a picture has to come before takes longer there, or nobody would see that it came in time.
+const SLOWER: u64 = if cfg!(all(target_os = "macos", target_arch = "x86_64")) { 5 } else { 1 };
+
+const TIMEOUT: Duration = Duration::from_secs(20 * SLOWER);
 
 /// The server sends the rest of a page only when the test allows it.
 const PAUSE: &str = "<!-- pause -->";
@@ -38,7 +42,7 @@ const BUSY_PAGE: &str = "<!DOCTYPE html><body style='margin: 0'>
     function wait(time) { const end = Date.now() + time; while (Date.now() < end); }
     wait(1000);
 </script>
-<script>wait(2000); fetch('/scripts-done')</script>";
+<script>wait(2000 * SLOWER); fetch('/scripts-done')</script>";
 
 /// The image arrives during a layout that takes long, and twenty tasks wait already. It has to show
 /// before these are done.
@@ -48,7 +52,7 @@ const QUEUE_PAGE: &str = "<!DOCTYPE html><body style='margin: 0'>
 <script>
     let left = 20;
     onmessage = () => {
-        const end = Date.now() + 100;
+        const end = Date.now() + 100 * SLOWER;
         while (Date.now() < end);
         if (!--left) fetch('/tasks-done');
     };
@@ -58,6 +62,10 @@ const QUEUE_PAGE: &str = "<!DOCTYPE html><body style='margin: 0'>
         for (let i = 0; i < 20; i++) postMessage('', '*');
     }, 500);
 </script>";
+
+fn for_this_machine(page: &str) -> Vec<u8> {
+    page.replace("SLOWER", &SLOWER.to_string()).into_bytes()
+}
 
 const RED: &[u8] = b"<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>\
     <rect width='100' height='100' fill='red'/></svg>";
@@ -149,8 +157,8 @@ fn answer(mut stream: TcpStream, site: &Shared) -> std::io::Result<()> {
     site.lock().unwrap().asked.push(path.to_owned());
     let (kind, body) = match path {
         "/slow" => ("text/html", slow_page().into_bytes()),
-        "/busy" => ("text/html", BUSY_PAGE.as_bytes().to_vec()),
-        "/queue" => ("text/html", QUEUE_PAGE.as_bytes().to_vec()),
+        "/busy" => ("text/html", for_this_machine(BUSY_PAGE)),
+        "/queue" => ("text/html", for_this_machine(QUEUE_PAGE)),
         "/scripts" => ("text/html", page_of_scripts().into_bytes()),
         "/long.js" => ("text/javascript", long("log.push('file')").into_bytes()),
         "/red.svg" => ("image/svg+xml", RED.to_vec()),

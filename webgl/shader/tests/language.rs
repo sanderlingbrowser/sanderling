@@ -258,16 +258,24 @@ fn constructors() {
 
 #[test]
 fn operators() {
+    // The virtual graphics card of GitHub's Intel Macs divides wrongly if it knows the first number
+    // and not the second: 7 / 2 and -7 / 2 are both 3 there, in plain Metal without our translator.
+    let signed = if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        "ivec2(i1 * 7, i1 * -7)"
+    } else {
+        "ivec2(7, -7)"
+    };
     expect(
         "",
-        "mat2 a = mat2(1.0, 2.0, 3.0, 4.0) * one; mat2 b = mat2(5.0, 6.0, 7.0, 8.0);
+        &"mat2 a = mat2(1.0, 2.0, 3.0, 4.0) * one; mat2 b = mat2(5.0, 6.0, 7.0, 8.0);
         mat2x3 c = mat2x3(1.0, 2.0, 3.0, 4.0, 5.0, 6.0);
         vec2 v = vec2(one, two); vec4 q = vec4(1.0, 2.0, 3.0, 4.0);
         q.zx *= 2.0; q.yw = q.wy; vec3 left = vec3(1.0, 2.0, 3.0); left.xy *= a;
-        ivec2 i = ivec2(7, -7); i /= i2; int big = 2147483647; big += i1;
+        ivec2 i = SIGNED; i /= i2; int big = 2147483647; big += i1;
         uvec2 u = uvec2(7u, 9u); u %= 4u; ivec3 s = ivec3(1, 2, -8); s <<= i1; s >>= uvec3(1, 2, 1);
         vec4 z = vec4(0.0); z.yx[i1] = 5.0; z.zw[i0]++;
-        mat3 indexed = mat3(0.0); indexed[i1] = vec3(1.0); indexed[i2].y = 3.0; indexed[i0][i2] = 4.0;",
+        mat3 indexed = mat3(0.0); indexed[i1] = vec3(1.0); indexed[i2].y = 3.0; indexed[i0][i2] = 4.0;"
+            .replace("SIGNED", signed),
         &[
             "a * b == mat2(23.0, 34.0, 31.0, 46.0)",
             "a * v == vec2(7.0, 10.0)",

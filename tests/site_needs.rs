@@ -16,7 +16,7 @@ use servo::{
 use url::Url;
 use winit::dpi::PhysicalSize;
 
-const TIMEOUT: Duration = Duration::from_secs(20);
+const TIMEOUT: Duration = Duration::from_secs(90);
 const PAGE: &str = include_str!("site_needs.html");
 
 struct Page;

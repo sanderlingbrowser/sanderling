@@ -82,6 +82,30 @@ const BLUE: &str = r#"<!DOCTYPE html><style>
     };
     </script>"#;
 
+/// 1,000 parts of 590 by 590 pixels, nearly all below the window. Pictures of them take 1.3 GiB.
+const MANY: &str = r#"<!DOCTYPE html><style>
+    body { margin: 0 }
+    div { width: 590px; height: 590px; background: rgb(0, 0, 255) }
+    ::view-transition-group(*) { animation-play-state: paused }
+    ::view-transition-new(*) { animation: none; opacity: 0 }
+    ::view-transition-old(*) { animation: none; opacity: 1 }
+    </style><body><script>
+    for (let i = 0; i < 1000; i++) {
+        const part = document.createElement("div");
+        part.style.viewTransitionName = "part" + i;
+        document.body.append(part);
+    }
+    onload = async () => {
+        const transition = document.startViewTransition(() => {
+            for (const part of document.body.children) {
+                part.style.background = "red";
+            }
+        });
+        await transition.ready;
+        document.title = "many";
+    };
+    </script>"#;
+
 fn answer(stream: TcpStream) {
     let mut reader = BufReader::new(stream);
     let mut first = String::new();
@@ -99,6 +123,7 @@ fn answer(stream: TcpStream) {
         "/plain" => PLAIN,
         "/blue" => BLUE,
         "/red" => &red,
+        "/many" => MANY,
         _ => "",
     };
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length:";
@@ -209,4 +234,16 @@ fn a_page_shows_the_picture_of_the_one_before() {
         wait(&servo, &webview, "the red page again", |title| title == "red again");
         shows(&format!("the red page again, {round},"), [0, 128, 0]);
     }
+
+    // Not every system tells.
+    let Some(before) = servo_allocator::process_memory() else {
+        return;
+    };
+    webview.load(Url::parse(&format!("{site}/many")).unwrap());
+    wait(&servo, &webview, "the page with many parts", |title| title == "many");
+    shows("the page with many parts", [0, 0, 255]);
+    let after = servo_allocator::process_memory().unwrap();
+    let grown = after.saturating_sub(before) >> 20;
+    println!("the pictures took {grown} MiB");
+    assert!(grown < 900, "the pictures took {grown} MiB");
 }

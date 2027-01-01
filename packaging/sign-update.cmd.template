@@ -10,6 +10,7 @@ rem An empty one leaves its system without this update.
 set WINDOWS=FILL_IN
 set WINDOWS_ARM64=FILL_IN
 set MACOS=FILL_IN
+set MACOS_X64=FILL_IN
 set LINUX=FILL_IN
 set LINUX_ARM64=FILL_IN
 
@@ -24,6 +25,7 @@ echo Getting the published update...
 if defined WINDOWS call :get sanderling-%VERSION%-windows-x64.tar.zst %WINDOWS% || goto stopped
 if defined WINDOWS_ARM64 call :get sanderling-%VERSION%-windows-arm64.tar.zst %WINDOWS_ARM64% || goto stopped
 if defined MACOS call :get sanderling-%VERSION%-macos-arm64.tar.zst %MACOS% || goto stopped
+if defined MACOS_X64 call :get sanderling-%VERSION%-macos-x64.tar.zst %MACOS_X64% || goto stopped
 if defined LINUX call :get sanderling-%VERSION%-x86_64.AppImage %LINUX% || goto stopped
 if defined LINUX_ARM64 call :get sanderling-%VERSION%-aarch64.AppImage %LINUX_ARM64% || goto stopped
 "%KEYS%sanderling-release.exe" announce %VERSION% %VERSION% %PLACE% %PACKAGES% || goto failed

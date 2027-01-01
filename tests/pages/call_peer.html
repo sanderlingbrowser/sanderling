@@ -123,7 +123,7 @@ connection.ontrack = ({ track, streams }) => {
 
 (async () => {
     const since = performance.now();
-    const time = Number(parameters.get("time") ?? 20_000);
+    const time = Number(parameters.get("time") ?? 60_000);
     let found;
     const find = async () => {
         const report = [...(await connection.getStats()).values()];

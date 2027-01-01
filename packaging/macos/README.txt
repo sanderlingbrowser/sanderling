@@ -9,7 +9,7 @@ still happens outside of it. Nobody outside the project has reviewed its securit
 To install it, drag Sanderling to Applications. From there it keeps itself up to
 date, and every update is signed.
 
-It needs a Mac with Apple silicon (M1 or later) and macOS 12 or later.
+It needs a Mac with PROCESSOR and macOS 12 or later.
 
 It blocks ads and trackers with the public lists EasyList and EasyPrivacy. The
 shield next to the address bar allows ads on one site, or turns blocking off. The

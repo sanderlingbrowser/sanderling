@@ -37,7 +37,7 @@ use style::stylesheets::{AllowImportRules, Origin, Stylesheet};
 use style_traits::CSSPixel;
 use stylo_dom::ElementState;
 use webrender_api::ImageKey;
-use webrender_api::units::LayoutTransform;
+use webrender_api::units::{LayoutRect, LayoutTransform};
 
 use crate::dom::bindings::callback::ExceptionHandling;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
@@ -73,6 +73,12 @@ const LONGEST_WAIT_FOR_PICTURES_IN_MILLISECONDS: i64 = 1500;
 
 /// Another page is there already, and waits.
 const LONGEST_WAIT_BEFORE_LEAVING_IN_MILLISECONDS: i64 = 1000;
+
+/// How much memory the old pictures may take together, and the new ones once more.
+const MOST_BYTES_OF_PICTURES: f32 = 256. * 1024. * 1024.;
+
+/// WebRender paints no larger picture, but makes it coarser.
+const LARGEST_PICTURE_IN_PIXELS: f32 = 4096. * 4096.;
 
 /// They have to be in the shadow tree with the rules that name them.
 const KEYFRAMES: &str = "@keyframes -ua-view-transition-fade-out{to{opacity:0}}\
@@ -651,7 +657,12 @@ impl ViewTransition {
     ) -> Option<Vec<(Atom, DomRoot<Element>, TransitionCandidate)>> {
         let window = self.document.window();
         window.layout_reflow(cx, QueryMsg::FlushForUpdateTheRenderingQuery);
-        let candidates = window.layout().query_transition_candidates();
+        let mut candidates = window.layout().query_transition_candidates();
+        limit_pictures(
+            &mut candidates,
+            window.viewport_details().size,
+            window.device_pixel_ratio().get(),
+        );
         let mut names = FxHashSet::default();
         let mut nodes = FxHashSet::default();
         let mut states = Vec::with_capacity(candidates.len());
@@ -1242,5 +1253,41 @@ impl ViewTransitionMethods<crate::DomTypeHolder> for ViewTransition {
         let global = self.global();
         let handler = PromiseNativeHandler::new(cx, &global, Some(settled()), Some(settled()));
         promise.append_native_handler(cx, &handler);
+    }
+}
+
+/// A page can give a name to each row of a very long list. When all pictures together would take too
+/// much memory, those out of the window go without one first. Their groups still move.
+fn limit_pictures(
+    candidates: &mut [TransitionCandidate],
+    window_size: Size2D<f32, CSSPixel>,
+    device_pixels_per_pixel: f32,
+) {
+    let bytes_of = |candidate: &TransitionCandidate| {
+        let pixels = candidate.area.size.area() * device_pixels_per_pixel * device_pixels_per_pixel;
+        pixels.min(LARGEST_PICTURE_IN_PIXELS) * 4.
+    };
+    if candidates.iter().map(bytes_of).sum::<f32>() <= MOST_BYTES_OF_PICTURES {
+        return;
+    }
+    let window = LayoutRect::from_size(window_size.cast_unit());
+    let mut left = MOST_BYTES_OF_PICTURES;
+    for is_in_window in [true, false] {
+        for candidate in candidates.iter_mut() {
+            let area = candidate.area.to_box2d().cast_unit();
+            let is_seen = candidate
+                .transform
+                .outer_transformed_box2d(&area)
+                .is_some_and(|area| area.intersects(&window));
+            if is_seen != is_in_window {
+                continue;
+            }
+            let bytes = bytes_of(candidate);
+            if bytes <= left {
+                left -= bytes;
+            } else {
+                candidate.area = Rect::zero();
+            }
+        }
     }
 }
