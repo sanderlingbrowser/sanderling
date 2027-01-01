@@ -40,6 +40,12 @@ To apply this, a request has to know where it comes from: the address in the tab
 
 A page's `document.cookie` has to wait for the browser. The answer is remembered for the rest of a task, because [some pages ask 174 times](Processes-and-Sandbox.md#what-it-costs).
 
+## Asking not to be sold
+
+Since preview.30, Sanderling sends [Global Privacy Control](https://globalprivacycontrol.org/) from the start: `Sec-GPC: 1` with each request, and `navigator.globalPrivacyControl` for scripts. It blocks nothing. It is a wish, which companies have to respect under some laws, as in California, and can ignore elsewhere. The settings can turn it off.
+
+One header and one boolean are simple. The interesting question is what happens when you move the switch while pages are open. If each request looked at the current setting, a page's scripts would say one thing and its requests another. So [the answer is settled for each page](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-net-traits/page_policies.rs) before it can load and stays until it is gone. A frame takes the answer of the page around it. A service worker goes by the setting when it starts, so those that have nothing to do are ended when you move the switch.
+
 ## Storage
 
 ### One database

@@ -44,6 +44,8 @@ The second row was the lesson. An extension calls `chrome.something.onChanged.ad
 
 Signing in, side panels, proxies, `chrome.history` and recording are done by now.
 
+A later case shows a mistake of another kind. Some sites shut their own pages off from others with headers. We applied these to what an extension *fetches* from such a site as well, as if its own page had turned into that site's page. Its pop-up then said "Load cancelled". Since preview.30, the headers only count for [what becomes a page](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-net/fetch/methods.rs). What an extension may load is still decided by its permissions.
+
 ## Files, and where they come from
 
 A `.crx` is signed. We check the signature, so the id of an extension is the true one, and also limit the size of what is unpacked. A signature from the store says that it came from there, not that it is harmless. Before installing, a window says in words what the extension may do.

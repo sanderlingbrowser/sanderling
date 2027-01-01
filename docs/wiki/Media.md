@@ -31,7 +31,7 @@ Ordinary threads aren't punctual enough. Windows wakes them on a grid of 15.6 ms
 
 At other speeds the pitch should stay. The method, WSOLA, cuts sound into short overlapping pieces, looks for the place where the next one fits best, and moves them together. It is simple and good for speech.
 
-**Films without sound that can't keep up.** On pages with several background videos on a weak machine, each decoder produced pictures that were all too late and all dropped, so nothing ever showed. If that happens, only a third of the pictures is decoded, and they are shown. Silent films far outside the visible part aren't decoded at all, and in a hidden tab no film's pictures are after ten seconds. Its sound goes on, so music from a video site costs what music costs.
+**Films without sound that can't keep up.** On pages with several background videos on a weak machine, each decoder produced pictures that were all too late and all dropped, so nothing ever showed. If that happens, only a third of the pictures is decoded, and they are shown. Most decoders need several samples before their first picture, so a film that has jumped ahead to catch up must neither jump nor pause again until it has shown one. Without that rule, which came with preview.30, one could stay without a picture for seconds. Silent films far outside the visible part aren't decoded at all, and in a hidden tab no film's pictures are after ten seconds. Its sound goes on, so music from a video site costs what music costs.
 
 ## Films in pieces
 

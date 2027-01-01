@@ -131,6 +131,12 @@ A decision is only written down once something depends on it. "Chosen" means tha
 ### 39. Extensions may control pages, and a bar says so
 **Instead of** refusing `chrome.debugger`. **Because** assistants for the browser are built on it. **Cost:** an extension can act as you on the pages it controls. That is why the browser names it as long as it does. [Extensions that control pages](Extensions.md#extensions-that-control-pages)
 
+### 40. The parts of a view transition are real elements
+**Instead of** something that only layout and the painter know. **Because** the page may style and animate them like anything else, and that machinery exists. **Cost:** every piece of code that walks the page must leave out a tree that stands beside it. [Views that flow into each other](Painting-and-Frame-Pacing.md#views-that-flow-into-each-other)
+
+### 41. Ask every site not to sell data, from the start
+**Instead of** a switch that one has to find. **Because** it breaks nothing by itself, and few people would ever find the switch. **Cost:** one more header with every request. It is settled for each page, so that requests and scripts agree. [Asking not to be sold](Networking-Cookies-and-Storage.md#asking-not-to-be-sold)
+
 ## Open
 
 Not decided yet, with the arguments so far:

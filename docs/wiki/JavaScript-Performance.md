@@ -73,6 +73,15 @@ In preview.27, Speedometer 3.1 was about 10 % faster than in preview.25 on our L
 
 preview.29 added about 5 % more in Speedometer over preview.28, on GitHub's Windows machines. We haven't measured it on the PC from the top of this page.
 
+preview.30 brought another 1 to 3 % on the same kind of machine. What changed is mostly about waiting for memory, and about text:
+
+- **Asking for memory before it is needed.** Our allocator keeps free blocks in a list, and each one holds the address of the next. Reading it meant waiting for main memory, since such a block was often freed long ago. That was the most expensive single instruction in the whole browser. Now the processor is told to fetch the next block [while the current one is given out](https://github.com/sanderlingbrowser/sanderling/blob/main/memory/src/page.rs). The collector does [the same for dead objects](https://github.com/sanderlingbrowser/sanderling/blob/main/js/vendor/paragc/src/sweep.rs) whose native part has to be freed, four and eight objects ahead.
+- **Text that isn't English.** Our engine keeps strings in UTF-8, and those with other letters than ASCII in UTF-16 as well, since JavaScript counts in that. Counting and converting went letter by letter, and now [goes many bytes at a time](https://github.com/sanderlingbrowser/sanderling/blob/main/js/crates/j8framework/src/values/text.rs).
+- **Compare only what can differ.** With `transition: all`, every property of an element was compared after each change. But two styles of an element share most of their parts, and a part that is shared [needs no look](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/stylo/properties/helpers/animated_properties.mako.rs).
+- **The simplest letters first.** When text is laid out, each letter needs a font and a script, which decides where a piece of text ends. Most letters are ASCII and [go on with the piece before them](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-layout/flow/inline/text_run.rs). Asking only that saves the rest. It also counts no references to the font, over which several threads had been waiting for each other.
+
+Fetching early isn't a recipe. We tried it for the functions in a loop too, and it [made things slower](JavaScript-Compiler.md#what-we-tried-and-dropped).
+
 ## What a mail client taught us
 
 Large web apps are where people feel our speed the most. On one PC, Gmail took about 55 seconds after opening until it was quiet. With preview.25 it is about 32, a mail opens in 0.27 seconds and not in 0.39, and a list that wasn't open before comes in 1.3 and not in 2.3. These are clock times from two runs each. It is still slower than in Chrome.

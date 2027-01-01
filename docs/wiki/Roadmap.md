@@ -31,7 +31,7 @@ Decoding, WebGL and reading what servers send have processes of their own since 
 A review from outside. Continuous fuzzing of everything that reads foreign data. A clear process for reports, and quick updates on all systems. Without this, nobody should do their banking here, however good the rest is.
 
 ### 3. Web compatibility
-Push messages and notifications, view transitions, a PDF viewer, and a long list of small things. [What is missing](Web-Compatibility.md#what-is-missing)
+Push messages and notifications, a PDF viewer, and a long list of small things. [What is missing](Web-Compatibility.md#what-is-missing)
 
 ### 4. Sites that break
 Not features, but single sites, one after the other, from the rounds over 100 sites and from reports.

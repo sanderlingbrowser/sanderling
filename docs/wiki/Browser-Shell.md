@@ -32,6 +32,12 @@ At 100,000 pages it takes about 48 MB, which is why there is a limit.
 
 A completed address comes before a web search for the same letters. The search engine is Brave Search, set in one place and changeable.
 
+### Searching from a page
+
+Since preview.30, a right click on selected text offers to search for it, with whatever engine you have chosen. Selected text is always searched for and never opened, even if it looks like an address, since a search is what the menu promised.
+
+For pictures the same menu offers Google Lens, whatever your search engine is, as it was the only one of those on our list that we found to take a picture's address. Google learns that address when you click, and not before. It then fetches the picture itself, and that decides [when the entry is there](https://github.com/sanderlingbrowser/sanderling/blob/main/src/address.rs): not for a picture on your own network, not for one that exists only inside the page, and not if the address has a password in it.
+
 ## Several windows, one browser
 
 Normal windows are one process. What they share is in one place, and changes reach each window through one channel. If you start the browser a second time, the new process hands its link to the first and ends, since [the database belongs to one](Networking-Cookies-and-Storage.md#one-database).

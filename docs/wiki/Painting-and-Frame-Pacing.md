@@ -34,6 +34,29 @@ We had thought of it as a nicety. In chats it is more. A chat loads older messag
 
 It runs in every frame, so it [looks at the last layout](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-script/dom/animations/progress.rs) and never asks for a new one. Pages without such animations pay nothing.
 
+## Views that flow into each other
+
+With [view transitions](https://drafts.csswg.org/css-view-transitions-1/), a page says "I'm about to change", changes, and the browser shows one state flowing into the other: a small picture in a list grows into the large one on top. Since preview.30 that works within a page (`document.startViewTransition()`) and between two pages of a site (`@view-transition`).
+
+Each element with a `view-transition-name` is painted into a picture of its own, and so is the rest of the page. WebRender already had snapshots, pictures that a scene paints and that later scenes can show, so nothing has to be read back from the graphics card. Then:
+
+1. The old state is painted into pictures. The page's function that makes the change is called only *after* the painter says that they are done. Otherwise the change could overtake the picture of what was there before.
+2. Nothing new is shown while the page changes itself, for four seconds at most.
+3. The old and the new elements are matched by their names. For each pair there is a group with two pictures in it. The old one stays as it was. The new one is painted again in each frame, so what moves in it goes on moving.
+4. Ordinary CSS animations move the group from one place to the other and fade the pictures over each other.
+
+The standard describes these groups as pseudo-elements, such as `::view-transition-group(name)`. In ours they are real elements in a [closed shadow tree of the root](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-script/dom/viewtransitions/viewtransition.rs), and their places are written as a small stylesheet. So styles, layout and animations needed to learn little that is new, and a page can restyle the transition with the usual rules. The one unusual thing is that this tree is shown *beside* the children of the root and not in their place.
+
+Two elements with the same name, a window that changes its size or an element that disappears end a transition at once. The page then simply shows its new state.
+
+### From one page to the next
+
+Here two pages have to overlap that otherwise never meet. When the first part of the new page's answer arrives, and the old page has the rule for it, [that answer waits](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-script/event_loop/page_transitions.rs) until the old page is painted into pictures. This may take a second at most, then the new page goes on without a transition. The pictures in turn wait for the first rendering of the new page, for four seconds at most.
+
+It works only if both pages, and every redirect between them, have the same origin. Then both are on the same script thread, which keeps the pictures in between. A page without the rule waits for nothing, and neither does a reload.
+
+One case is missing. A page that was [kept for going back](Page-Loading.md) is shown at once, without a transition.
+
 ## Scroll bars
 
 For a long time there were none, which nobody expects of a browser. Now the page has them and everything in it that scrolls. They lie *on top* of the page and take no room, so layout needn't know about them. Layout only puts them at the right place in the order of things, with names instead of positions and colours, and [the painter](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-paint-api/scroll_bars.rs) fills these in. Scrolling or pointing at a bar therefore needs neither layout nor a new list. The price is that a page which reserves room for a wide bar of its own looks slightly different here.

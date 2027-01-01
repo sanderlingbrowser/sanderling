@@ -113,11 +113,10 @@ In the order of how often sites stumble over it, by our estimate:
 
 1. **Push messages, notifications and sync in the background**, the parts of service workers that are missing.
 2. **Location**, and permissions for sites in one place.
-3. **View transitions.**
-4. **Animations in SVG files** that are used as pictures.
-5. **Dragging out of a page**, into another frame, window or program, and dragging selected text.
-6. **`::first-line`**, parts of ruby and of masks, and a number of smaller selectors and properties.
-7. **A PDF viewer.**
-8. **Pasting formatted text** into editors that don't handle it themselves.
+3. **Animations in SVG files** that are used as pictures.
+4. **Dragging out of a page**, into another frame, window or program, and dragging selected text.
+5. **`::first-line`**, parts of ruby and of masks, and a number of smaller selectors and properties.
+6. **A PDF viewer.**
+7. **Pasting formatted text** into editors that don't handle it themselves.
 
 Beyond features there are single sites. If you want a task with a clear end, open one that you use, compare it with Chrome, and [report or fix](https://github.com/sanderlingbrowser/sanderling/blob/main/CONTRIBUTING.md) the first difference.

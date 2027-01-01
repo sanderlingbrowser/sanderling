@@ -1,6 +1,6 @@
 # The machine code compiler
 
-Functions that run often are compiled to machine code. The compiler lives in [js/crates/j8cranelift](https://github.com/sanderlingbrowser/sanderling/tree/main/js/crates/j8cranelift/src) and the rules for when it is used in [machine.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/js/crates/j8executor/src/machine.rs). It has one tier, it never deoptimizes in the usual sense, and it is built on [Cranelift](https://cranelift.dev/), the code generator of Wasmtime.
+Functions that run often are compiled to machine code. The compiler lives in [js/crates/j8cranelift](https://github.com/sanderlingbrowser/sanderling/tree/main/js/crates/j8cranelift/src) and the rules for when it is used in [machine.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/js/crates/j8executor/src/machine.rs). It has one tier, it never deoptimizes in the usual sense, and it is built on [Cranelift](https://cranelift.dev/), the code generator of Wasmtime. For a shorter telling, there is [a post on the blog](https://github.com/sanderlingbrowser/sanderling/blob/main/docs/blog/03-a-compiler-that-never-backs-out.md).
 
 ## The constraint that came first
 
