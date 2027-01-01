@@ -221,7 +221,10 @@ type LimitHook<'heap> = Box<dyn Fn() + Send + Sync + 'heap>;
 const NO_LIMIT: usize = usize::MAX;
 
 /// So many bytes in blocks that are partly used are worth another collection to [`Heap::shrink`].
-const MUCH_FREE: usize = 4 << 20;
+// Sanderling: under `whole`, raise the second full-GC slack floor from 4 MiB to 16 MiB so
+// post-load shrinking does not pay two consecutive stop-the-world passes when only a few MiB
+// remain uncompacted.
+const MUCH_FREE: usize = if cfg!(feature = "whole") { 16 << 20 } else { 4 << 20 };
 
 /// [`Heap::set_collect_threshold`] unset: the growth policy of [`Heap::collect_if_needed`] decides.
 const AUTO_THRESHOLD: usize = usize::MAX;
@@ -852,6 +855,11 @@ impl<'heap> Heap<'heap> {
         let live = self.sweeper.live();
         let before = core::mem::replace(&mut self.settled, live);
         self.ordered = self.ordered.min(live);
+        // Sanderling: skip full-heap reordering compaction while the embedder has requested
+        // loading/settling headroom via `set_least_collect_threshold`; the page is still building.
+        if *self.least_threshold.get_mut() > 0 {
+            return false;
+        }
         let due = self.orders && ORDER_LIVE.contains(&live) && live <= before + before / 8 && live > self.ordered + self.ordered / 4;
         if due {
             self.ordered = live;
@@ -1375,7 +1383,11 @@ impl<'heap> Heap<'heap> {
         // Blocks are picked for evacuation by what the last sweep found alive in them. When much died since, each may be left with a few objects, and there may be
         // no other collection for long. Another costs little then.
         let (held, live) = (self.pages.held() * BLOCK, self.sweeper.live());
-        if !has_words && held.saturating_sub(live) > live.max(MUCH_FREE) {
+        let free = held.saturating_sub(live);
+        // Sanderling: still run the second compaction pass if a tiny heap is severely fragmented
+        // (>4x overhead with >4 MiB wasted, e.g. after dropping nearly all objects in a heap).
+        let severe = cfg!(feature = "whole") && free > 4 << 20 && held > live.saturating_mul(4);
+        if !has_words && (free > live.max(MUCH_FREE) || severe) {
             self.collect();
         }
         *self.shrinking.get_mut() = false;
@@ -1808,6 +1820,8 @@ impl Tlab {
 
     /// Bump-allocate `bytes` bytes (lines with marks older than `epoch` are free; take a block with `acquire` when no hole is left).
     /// Objects larger than a line that do not fit the main hole use the overflow cursor (its blocks come from `roomy(bytes)`: they must have a hole that fits), without discarding the rest of the main hole.
+    // Sanderling: inline the fast bump-allocation path into `Scope::try_alloc_with`.
+    #[inline]
     fn bump(&self, bytes: usize, epoch: u32, acquire: impl Fn() -> Block, roomy: impl Fn(usize) -> Block) -> *mut u8 {
         if let Some(p) = self.main.fit(bytes) {
             return p;
@@ -1835,6 +1849,7 @@ impl Default for Bump {
 
 impl Bump {
     /// Cut it from the current hole if it fits.
+    #[inline]
     fn fit(&self, bytes: usize) -> Option<*mut u8> {
         let cursor = self.cursor.get();
         (self.limit.get().addr() - cursor.addr() >= bytes).then(|| {
@@ -1844,6 +1859,9 @@ impl Bump {
     }
 
     /// If the current hole is too small, find the next hole in the current block (skipping those too small), or take a new block with `acquire` when none is left.
+    // Sanderling: keep TLAB hole-search/block-acquire out of line so the bump fast path stays compact.
+    #[cold]
+    #[inline(never)]
     fn take(&self, bytes: usize, epoch: u32, acquire: &impl Fn() -> Block) -> *mut u8 {
         loop {
             if let Some(p) = self.fit(bytes) {
@@ -2231,15 +2249,23 @@ impl<'heap> Scope<'heap, '_> {
         }
         // Normally: young (mark 0 ≠ the last completed epoch; it lives in a block swept before being handed out, or a new one, so the sweep in progress never touches it).
         // During concurrent marking: black allocation (marked with this round right away, together with its lines)
-        let marking = self.marking.get();
-        let mark = marking.map_or(YOUNG, NonZeroU32::get);
-        if marking.is_some() {
-            if !large {
-                Block::containing(p).mark_lines(p, bytes, mark);
+        // Sanderling: under `whole` concurrent marking never starts (`self.marking` is always `None`),
+        // so dead-code-eliminate the marking branch on every GC allocation.
+        #[cfg(not(feature = "whole"))]
+        let mark = {
+            let marking = self.marking.get();
+            let mark = marking.map_or(YOUNG, NonZeroU32::get);
+            if marking.is_some() {
+                if !large {
+                    Block::containing(p).mark_lines(p, bytes, mark);
+                }
+                // Marking never scans black objects: record them so their edges are counted at the end (reference counting)
+                self.heap().black.push(p.expose_provenance());
             }
-            // Marking never scans black objects: record them so their edges are counted at the end (reference counting)
-            self.heap().black.push(p.expose_provenance());
-        }
+            mark
+        };
+        #[cfg(feature = "whole")]
+        let mark = YOUNG;
         // SAFETY: p is new memory of bytes bytes, granule aligned, owned by this allocation
         unsafe {
             p.cast::<Header>().write(header(bytes, large, mark));
@@ -2254,6 +2280,8 @@ impl<'heap> Scope<'heap, '_> {
         }
     }
 
+    // Sanderling: inline small TLAB allocation into `try_alloc_with`.
+    #[inline]
     fn alloc_small(&self, bytes: usize) -> *mut u8 {
         let heap = self.heap();
         let p = self.tlab().bump(bytes, heap.epoch, || heap.acquire(), |need| heap.acquire_for(need));
@@ -3770,6 +3798,8 @@ impl<'xheap> CrossHeapScope<'xheap, '_> {
         Stack::on(&self.heap.sup().mailbox).take_all(|i| &self.heap.entry(i).next)
     }
 
+    // Sanderling: inline small TLAB allocation on cross-heap scopes as well.
+    #[inline]
     fn alloc_small(&self, bytes: usize) -> *mut u8 {
         self.tlab.bump(bytes, self.epoch, || self.heap.acquire(), |_| self.heap.acquire())
     }

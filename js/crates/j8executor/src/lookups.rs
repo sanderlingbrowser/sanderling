@@ -1,9 +1,10 @@
 //! Where the named properties of objects of many shapes are, for the instructions whose own cache ([`crate::ic::Ic`]) holds one.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::cell::{Cell, OnceCell, RefCell};
+use core::hash::{BuildHasherDefault, Hasher};
+use std::collections::HashMap;
 
 use j8framework::{IndexText, JsObject, Mutation, Places, Scope, Slot, Trap, Value, ValueKind, Walk};
 
@@ -115,13 +116,54 @@ impl Default for Keyed {
     }
 }
 
+/// Sanderling: fast non-cryptographic FxHash-style hasher for property-name interning in
+/// `Lookups::names`, avoiding SipHash overhead and `BTreeMap` O(log n) `memcmp` chains.
+#[derive(Default)]
+struct NameHasher(u64);
+
+impl Hasher for NameHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        while let Some((chunk, rest)) = bytes.split_first_chunk::<8>() {
+            h = (h.rotate_left(5) ^ u64::from_ne_bytes(*chunk)).wrapping_mul(K);
+            bytes = rest;
+        }
+        if let Some((chunk, rest)) = bytes.split_first_chunk::<4>() {
+            h = (h.rotate_left(5) ^ u64::from(u32::from_ne_bytes(*chunk))).wrapping_mul(K);
+            bytes = rest;
+        }
+        if let Some((chunk, rest)) = bytes.split_first_chunk::<2>() {
+            h = (h.rotate_left(5) ^ u64::from(u16::from_ne_bytes(*chunk))).wrapping_mul(K);
+            bytes = rest;
+        }
+        if let Some(&b) = bytes.first() {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(K);
+    }
+}
+
 /// A table with a place for each lookup, which the last one there has. Addresses are only good until a collection, so it starts anew after each.
 #[derive(Default)]
 pub struct Lookups {
     table: Cell<Option<Box<[Cell<Lookup>]>>>,
     /// Made when machine code first runs.
     places: OnceCell<Box<Places>>,
-    names: RefCell<BTreeMap<Box<str>, Name>>,
+    // Sanderling: O(1) FxHash-backed `HashMap` replaces `BTreeMap` to eliminate log-n `memcmp` overhead.
+    names: RefCell<HashMap<Box<str>, Name, BuildHasherDefault<NameHasher>>>,
     /// The last of the names.
     last: Cell<u32>,
     stored: Cell<Option<Box<[Cell<Stored>]>>>,
@@ -169,8 +211,18 @@ impl Lookups {
     }
 
     /// The number of `name`.
-    #[cold]
+    // Sanderling: hot path for JIT/interpreter property-name interning; use shared `borrow()` +
+    // O(1) hash lookup inline and split first-time insertion into a `#[cold]` helper.
+    #[inline]
     pub fn name(&self, name: &str) -> Name {
+        if let Some(&known) = self.names.borrow().get(name) {
+            return known;
+        }
+        self.insert_name(name)
+    }
+
+    #[cold]
+    fn insert_name(&self, name: &str) -> Name {
         let mut names = self.names.borrow_mut();
         if let Some(&known) = names.get(name) {
             return known;
@@ -313,9 +365,20 @@ impl Lookups {
     }
 
     /// Has machine code find property `name` of `o` by itself, after [`Self::in_dict`] found it, if `o` is to stay a dictionary.
+    #[inline]
     pub fn share_in_dict(&self, o: JsObject<'_>, name: Name) {
+        let Some(places) = self.places.get() else { return };
+        // Sanderling: avoid borrowing the dictionary (`dict_stamp` + `len`) when `(dict, name)` is
+        // already cached live in `Shared`.
+        if places.shared.has_in_dict(o, name.0) {
+            return;
+        }
+        self.share_in_dict_miss(places, o, name);
+    }
+
+    fn share_in_dict_miss(&self, places: &Places, o: JsObject<'_>, name: Name) {
         let props = o.get().props();
-        if let (Some(places), Some(kept), Some(stamp)) = (self.places.get(), self.in_dicts.get(), props.dict_stamp())
+        if let (Some(kept), Some(stamp)) = (self.in_dicts.get(), props.dict_stamp())
             && props.len() > Self::MOST
             && let kept = kept[Self::in_dicts_place(stamp, name)].get()
             && (kept.stamp, kept.name) == (stamp, name)
@@ -394,6 +457,7 @@ impl Lookups {
     }
 
     /// Has machine code find property `text`, whose number is `name`, by itself in all objects of the shape of `o`, if it can.
+    #[inline]
     pub fn share(&self, o: JsObject<'_>, name: Name, text: &str) {
         if let Some(places) = self.places.get() {
             places.shared.look(o, name.0, text);

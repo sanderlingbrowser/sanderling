@@ -6,6 +6,7 @@
 
 use std::collections::hash_map::Entry;
 use std::fmt::{self, Debug, Display};
+use std::ops::Deref;
 use std::sync::OnceLock;
 use std::thread::{self, JoinHandle};
 
@@ -33,7 +34,7 @@ use serde_with::{FromInto, serde_as};
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::generic_channel::{
     self, CallbackSetter, GenericCallback, GenericOneshotSender, GenericSend, GenericSender,
-    SendResult,
+    GenericSharedMemory, SendResult,
 };
 use servo_base::id::{CookieStoreId, HistoryStateId, PipelineId, WebViewId};
 use servo_url::{ImmutableOrigin, ServoUrl};
@@ -271,6 +272,104 @@ impl From<ReferrerPolicy> for ReferrerPolicyHeader {
     }
 }
 
+/// Sanderling: response body chunk transported over [`FetchResponseMsg::ProcessResponseChunk`].
+/// Small chunks and single-process chunks stay inline as [`Bytes`]; chunks `>= 16 KiB` crossing
+/// IPC use [`GenericSharedMemory`] to avoid `bincode` payload serialization and pipe copies, and
+/// reconstruct a zero-copy [`Bytes`] via [`Bytes::from_owner`] on the receiving end.
+#[derive(Clone, Deserialize, Serialize)]
+pub enum ResponseChunk {
+    Inline(Bytes),
+    Shared(GenericSharedMemory),
+}
+
+const SHARED_RESPONSE_CHUNK_THRESHOLD: usize = 16 * 1024;
+
+impl ResponseChunk {
+    pub fn from_bytes(bytes: Bytes) -> Self {
+        if bytes.len() >= SHARED_RESPONSE_CHUNK_THRESHOLD && generic_channel::use_ipc() {
+            Self::Shared(GenericSharedMemory::from_bytes(&bytes))
+        } else {
+            Self::Inline(bytes)
+        }
+    }
+
+    pub fn from_slice(bytes: &[u8]) -> Self {
+        if bytes.len() >= SHARED_RESPONSE_CHUNK_THRESHOLD && generic_channel::use_ipc() {
+            Self::Shared(GenericSharedMemory::from_bytes(bytes))
+        } else {
+            Self::Inline(Bytes::copy_from_slice(bytes))
+        }
+    }
+
+    pub fn into_bytes(self) -> Bytes {
+        match self {
+            Self::Inline(bytes) => bytes,
+            Self::Shared(memory) => Bytes::from_owner(memory),
+        }
+    }
+}
+
+impl Debug for ResponseChunk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Inline(bytes) => f.debug_tuple("Inline").field(&bytes.len()).finish(),
+            Self::Shared(memory) => f.debug_tuple("Shared").field(&memory.len()).finish(),
+        }
+    }
+}
+
+impl Deref for ResponseChunk {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Inline(bytes) => bytes,
+            Self::Shared(memory) => memory,
+        }
+    }
+}
+
+impl AsRef<[u8]> for ResponseChunk {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
+impl From<Bytes> for ResponseChunk {
+    fn from(bytes: Bytes) -> Self {
+        Self::from_bytes(bytes)
+    }
+}
+
+impl From<Vec<u8>> for ResponseChunk {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::from_bytes(Bytes::from(bytes))
+    }
+}
+
+impl From<&[u8]> for ResponseChunk {
+    fn from(bytes: &[u8]) -> Self {
+        Self::from_slice(bytes)
+    }
+}
+
+impl From<ResponseChunk> for Bytes {
+    fn from(chunk: ResponseChunk) -> Self {
+        chunk.into_bytes()
+    }
+}
+
+impl IntoIterator for ResponseChunk {
+    type Item = u8;
+    type IntoIter = bytes::buf::IntoIter<Bytes>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.into_bytes().into_iter()
+    }
+}
+
 // FIXME: https://github.com/servo/servo/issues/34591
 #[expect(clippy::large_enum_variant)]
 #[derive(Debug, Deserialize, Serialize)]
@@ -279,7 +378,7 @@ pub enum FetchResponseMsg {
     ProcessRequestBody(RequestId),
     // todo: send more info about the response (or perhaps the entire Response)
     ProcessResponse(RequestId, Result<FetchMetadata, NetworkError>),
-    ProcessResponseChunk(RequestId, Bytes),
+    ProcessResponseChunk(RequestId, ResponseChunk),
     ProcessResponseEOF(RequestId, Result<(), NetworkError>, ResourceFetchTiming),
     ProcessCspViolations(RequestId, Vec<csp::Violation>),
     ProcessContentLength(RequestId, usize),
@@ -311,6 +410,13 @@ pub trait FetchTaskTarget {
 
     /// Fired when a chunk of response content is received
     fn process_response_chunk(&mut self, request: &Request, chunk: bytes::Bytes);
+
+    /// Sanderling: zero-copy fast path for borrowed slices (such as `ResponseBody::Done(vec)`
+    /// cache hits), avoiding an intermediate `Bytes::copy_from_slice` heap copy before shared
+    /// memory transfer.
+    fn process_response_chunk_slice(&mut self, request: &Request, chunk: &[u8]) {
+        self.process_response_chunk(request, Bytes::copy_from_slice(chunk));
+    }
 
     /// <https://fetch.spec.whatwg.org/#process-response-end-of-file>
     ///
@@ -393,6 +499,15 @@ impl FetchMetadata {
             CorsStatus::Safe
         }
     }
+
+    /// Sanderling: whether any `Set-Cookie` (or cookie-clearing `Clear-Site-Data`) header was
+    /// processed on this response or any redirect along its chain.
+    pub fn has_set_cookie(&self) -> bool {
+        match self {
+            Self::Unfiltered(metadata) => metadata.has_set_cookie,
+            Self::Filtered { unsafe_, .. } => unsafe_.has_set_cookie,
+        }
+    }
 }
 
 impl FetchTaskTarget for GenericCallback<FetchResponseMsg> {
@@ -408,7 +523,17 @@ impl FetchTaskTarget for GenericCallback<FetchResponseMsg> {
     }
 
     fn process_response_chunk(&mut self, request: &Request, chunk: bytes::Bytes) {
-        let _ = self.send(FetchResponseMsg::ProcessResponseChunk(request.id, chunk));
+        let _ = self.send(FetchResponseMsg::ProcessResponseChunk(
+            request.id,
+            ResponseChunk::from_bytes(chunk),
+        ));
+    }
+
+    fn process_response_chunk_slice(&mut self, request: &Request, chunk: &[u8]) {
+        let _ = self.send(FetchResponseMsg::ProcessResponseChunk(
+            request.id,
+            ResponseChunk::from_slice(chunk),
+        ));
     }
 
     fn process_response_eof(&mut self, request: &Request, response: &Response) {
@@ -811,6 +936,8 @@ pub enum FetchChannels {
     /// Added for Sanderling: the mouse is over a link to this page, since then. It is up to the
     /// network side whether to fetch the page, and when.
     Hover(CrossProcessInstant),
+    /// Sanderling: warm up DNS/TCP/TLS for `<link rel="preconnect">`.
+    Preconnect,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -1259,6 +1386,9 @@ pub struct Metadata {
     pub redirect_taint: RedirectTaint,
     /// Sanderling: whether this is for a page that is isolated, see [`page_policies::settle`].
     pub is_isolated: bool,
+    /// Sanderling: whether any `Set-Cookie` (or cookie-clearing `Clear-Site-Data`) header was
+    /// processed on this response or any redirect along its chain.
+    pub has_set_cookie: bool,
 }
 
 impl Metadata {
@@ -1278,6 +1408,7 @@ impl Metadata {
             tls_security_info: None,
             redirect_taint: Default::default(),
             is_isolated: false,
+            has_set_cookie: false,
         }
     }
 

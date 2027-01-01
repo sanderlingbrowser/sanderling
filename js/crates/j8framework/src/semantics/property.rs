@@ -101,6 +101,33 @@ fn same_object<'scope>(a: Option<JsObject<'scope>>, b: Option<JsObject<'scope>>)
     }
 }
 
+/// Sanderling: exact ECMAScript canonical array index check (`0 <= n < 2^32 - 1`).
+/// Rejects hex IDs (e.g. Gmail thread/message IDs `"18f4a2c..."`, `"0a3f..."`) in nanoseconds
+/// instead of bailing on any leading ASCII digit `'0'..='9'`.
+#[inline]
+fn array_index_str(s: &str) -> Option<u32> {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    if len == 0 || len > 10 {
+        return None;
+    }
+    let first = bytes[0];
+    if first == b'0' {
+        return (len == 1).then_some(0);
+    }
+    if !first.is_ascii_digit() {
+        return None;
+    }
+    let mut n = u64::from(first - b'0');
+    for &b in &bytes[1..] {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        n = n * 10 + u64::from(b - b'0');
+    }
+    (n < u64::from(u32::MAX)).then_some(n as u32)
+}
+
 pub fn validate<'scope>(extensible: bool, desc: &Descriptor<'scope>, current: Option<Property<'scope>>) -> Option<Property<'scope>> {
     let Some(cur) = current else {
         return extensible.then(|| desc.complete());
@@ -535,7 +562,7 @@ impl<'scope> Scope<'scope, '_> {
             }
             _ => {}
         }
-        d.object().props().each_key(|k, _| match index_of_str(k) {
+        d.object().props().each_key(|k, _| match array_index_str(k) {
             Some(i) => indices.push((i, None)),
             None => strings.push(PropertyKey::String(self.name_text(k))),
         });
@@ -552,15 +579,203 @@ impl<'scope> Scope<'scope, '_> {
             return None;
         }
         let props = o.props();
-        let mut names = Vec::with_capacity(props.len());
-        let mut plain = true;
-        props.each_key(|k, attrs| {
-            plain &= !k.as_bytes().first().is_some_and(u8::is_ascii_digit);
-            if plain && attrs.enumerable() {
-                names.push(self.name_text(k));
+        // Sanderling: fast path for shaped objects; check `array_index_str` instead of first-byte
+        // `'0'..='9'` so hex IDs stay on the fast path, and exit early on any true array index.
+        if let Some(shape) = props.shape_ref() {
+            let len = shape.len();
+            let mut names = Vec::with_capacity(len);
+            if !shape.digit_keys() {
+                for i in 0..len {
+                    if shape.attrs(i).enumerable() {
+                        names.push(self.name_text(shape.key(i)));
+                    }
+                }
+                return Some(names);
             }
+            for i in 0..len {
+                if shape.attrs(i).enumerable() {
+                    let k = shape.key(i);
+                    if array_index_str(k).is_some() {
+                        return None;
+                    }
+                    names.push(self.name_text(k));
+                }
+            }
+            return Some(names);
+        }
+        if !props.is_dict() {
+            return Some(Vec::new());
+        }
+        let mut names = Vec::with_capacity(props.len());
+        let plain = props.try_each_key(|k, attrs| {
+            if !attrs.enumerable() {
+                return true;
+            }
+            if array_index_str(k).is_some() {
+                return false;
+            }
+            names.push(self.name_text(k));
+            true
         });
         plain.then_some(names)
+    }
+
+    /// Sanderling: single-pass `Object.keys` fast path returning a fresh JS Array for ordinary
+    /// objects (shaped or dictionary, including hex-ID and array-index keys) and plain dense
+    /// arrays. Preserves exact ECMAScript key order without `Shape::find` re-lookups or double
+    /// array copies on dictionaries; returns `None` for Proxy / exotic / sparse objects.
+    pub fn own_enumerable_keys_array(&self, o: JsObject<'scope>) -> Option<JsObject<'scope>> {
+        if o.has_ordinary_properties() {
+            let props = o.props();
+            if let Some(shape) = props.shape_ref() {
+                let len = shape.len();
+                if len == 0 {
+                    return Some(self.array_from_slice(&[]));
+                }
+                let shape_id = shape.id();
+                if let Some(cached) = self.context.known_shapes.names(self.mc, shape_id) {
+                    let elems = cached.elements();
+                    let n = elems.len();
+                    let mut few = [Value::Undefined; 16];
+                    if n <= few.len() {
+                        for (i, slot) in few.iter_mut().enumerate().take(n) {
+                            *slot = elems.get(i).unwrap_or_default();
+                        }
+                        return Some(self.array_from_slice(&few[..n]));
+                    }
+                    return Some(self.array_from_slice(&elems.to_vec()));
+                }
+                if !shape.digit_keys() {
+                    let mut few = [Value::Undefined; 16];
+                    if len <= few.len() {
+                        let mut count = 0;
+                        for i in 0..len {
+                            if shape.attrs(i).enumerable() {
+                                few[count] = Value::String(self.name_text(shape.key(i)));
+                                count += 1;
+                            }
+                        }
+                        let slice = &few[..count];
+                        let out = self.array_from_slice(slice);
+                        let cached = self.array_from_slice(slice);
+                        self.context.known_shapes.keep_names(self.mc, shape_id, cached);
+                        return Some(out);
+                    }
+                    let mut values = Vec::with_capacity(len);
+                    for i in 0..len {
+                        if shape.attrs(i).enumerable() {
+                            values.push(Value::String(self.name_text(shape.key(i))));
+                        }
+                    }
+                    let out = self.array_from_slice(&values);
+                    let cached = self.array_from_slice(&values);
+                    self.context.known_shapes.keep_names(self.mc, shape_id, cached);
+                    return Some(out);
+                }
+                let mut indices: Vec<(u32, Value<'scope>)> = Vec::new();
+                if len <= 16 {
+                    let mut few = [Value::Undefined; 16];
+                    let mut count = 0;
+                    for i in 0..len {
+                        if !shape.attrs(i).enumerable() {
+                            continue;
+                        }
+                        let k = shape.key(i);
+                        let name = Value::String(self.name_text(k));
+                        match array_index_str(k) {
+                            Some(idx) => indices.push((idx, name)),
+                            None => {
+                                few[count] = name;
+                                count += 1;
+                            }
+                        }
+                    }
+                    if indices.is_empty() {
+                        let slice = &few[..count];
+                        let out = self.array_from_slice(slice);
+                        let cached = self.array_from_slice(slice);
+                        self.context.known_shapes.keep_names(self.mc, shape_id, cached);
+                        return Some(out);
+                    }
+                    indices.sort_unstable_by_key(|&(i, _)| i);
+                    let mut ordered = [Value::Undefined; 16];
+                    let mut pos = 0;
+                    for (_, v) in indices {
+                        ordered[pos] = v;
+                        pos += 1;
+                    }
+                    ordered[pos..pos + count].copy_from_slice(&few[..count]);
+                    // Do not cache under `shape_id`: `own_enumerable_data` assumes shape insertion order.
+                    return Some(self.array_from_slice(&ordered[..pos + count]));
+                }
+                let mut strings = Vec::with_capacity(len);
+                for i in 0..len {
+                    if !shape.attrs(i).enumerable() {
+                        continue;
+                    }
+                    let k = shape.key(i);
+                    let name = Value::String(self.name_text(k));
+                    match array_index_str(k) {
+                        Some(idx) => indices.push((idx, name)),
+                        None => strings.push(name),
+                    }
+                }
+                if indices.is_empty() {
+                    let out = self.array_from_slice(&strings);
+                    let cached = self.array_from_slice(&strings);
+                    self.context.known_shapes.keep_names(self.mc, shape_id, cached);
+                    return Some(out);
+                }
+                indices.sort_unstable_by_key(|&(i, _)| i);
+                let mut all = Vec::with_capacity(indices.len() + strings.len());
+                all.extend(indices.into_iter().map(|(_, v)| v));
+                all.extend(strings);
+                return Some(self.array_from_slice(&all));
+            }
+            if !props.is_dict() {
+                return Some(self.array_from_slice(&[]));
+            }
+            let mut indices: Vec<(u32, Value<'scope>)> = Vec::new();
+            let mut strings = Vec::with_capacity(props.len());
+            props.each_key(|k, attrs| {
+                if !attrs.enumerable() {
+                    return;
+                }
+                let name = Value::String(self.name_text(k));
+                match array_index_str(k) {
+                    Some(idx) => indices.push((idx, name)),
+                    None => strings.push(name),
+                }
+            });
+            if indices.is_empty() {
+                return Some(self.array_from_slice(&strings));
+            }
+            indices.sort_unstable_by_key(|&(i, _)| i);
+            let mut all = Vec::with_capacity(indices.len() + strings.len());
+            all.extend(indices.into_iter().map(|(_, v)| v));
+            all.extend(strings);
+            return Some(self.array_from_slice(&all));
+        }
+        if o.is_array() && !o.has_gaps() && o.sparse_length() == 0 && o.props().is_empty() {
+            let len = o.elements().len();
+            if len == 0 {
+                return Some(self.array_from_slice(&[]));
+            }
+            let count = u32::try_from(len).ok()?;
+            let mut few = [Value::Undefined; 16];
+            if len <= few.len() {
+                for (i, slot) in few.iter_mut().enumerate().take(len) {
+                    *slot = Value::String(self.name_text(IndexText::new(i as u32).as_str()));
+                }
+                return Some(self.array_from_slice(&few[..len]));
+            }
+            let mut values = Vec::with_capacity(len);
+            for i in 0..count {
+                values.push(Value::String(self.name_text(IndexText::new(i).as_str())));
+            }
+            return Some(self.array_from_slice(&values));
+        }
+        None
     }
 
     pub fn is_extensible(&mut self, o: JsObject<'scope>) -> Result<bool, Error> {

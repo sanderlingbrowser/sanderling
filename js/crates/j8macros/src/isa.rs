@@ -200,10 +200,13 @@ pub fn expand(attr: TokenStream, item: &ItemEnum) -> syn::Result<TokenStream> {
             pub const ALL: [Self; #count] = [#(Self::#all),*];
 
             /// The 12-bit opcode.
+            #[inline]
             pub const fn code(self) -> u16 {
                 self as u16
             }
 
+            // Sanderling: allow cross-crate inlining of `Op::from_code` into `Insn::op` hot loops.
+            #[inline]
             pub const fn from_code(code: u16) -> ::core::option::Option<Self> {
                 match code {
                     #(#from_code,)*

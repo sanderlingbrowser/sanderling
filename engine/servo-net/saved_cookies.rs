@@ -9,12 +9,12 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{OnceLock, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use log::error;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 
 use crate::cookie_storage::CookieStorage;
 use crate::http_loader::HttpState;
@@ -66,23 +66,68 @@ fn read(folder: &Path) -> Option<CookieStorage> {
 const LOOK_EVERY: Duration = Duration::from_secs(5);
 /// Some sites change a cookie with every request, and that must not wear out the disk.
 const SAVE_EVERY: Duration = Duration::from_secs(30);
+/// Sanderling: wait unconditionally before the first background cookie save so DPAPI encryption
+/// and `sync_all()` do not stall the initial page load (even when `IS_NEW_SESSION` is false, e.g.
+/// when `--extension` is passed or tabs are reopened).
+const INITIAL_SAVE_DELAY: Duration = Duration::from_secs(12);
+
+/// Sanderling: wakes the background cookie-saving thread immediately on clean shutdown so it exits
+/// promptly while `Exit` flushes cookies synchronously.
+pub(crate) struct SavedCookiesGuard {
+    stop: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Drop for SavedCookiesGuard {
+    fn drop(&mut self) {
+        let (lock, condvar) = &*self.stop;
+        *lock.lock() = true;
+        condvar.notify_all();
+    }
+}
+
+/// Sleeps for `duration` unless `stop` is signaled. Returns `false` if stopped.
+fn wait_or_stop(stop: &(Mutex<bool>, Condvar), duration: Duration) -> bool {
+    let (lock, condvar) = stop;
+    let mut stopped = lock.lock();
+    let deadline = Instant::now() + duration;
+    while !*stopped {
+        if condvar.wait_until(&mut stopped, deadline).timed_out() {
+            return !*stopped;
+        }
+    }
+    false
+}
 
 /// Saves the cookies soon after they have changed, as the browser may not get to close properly.
-/// Ends with the state.
-pub(crate) fn keep_saved(state: Weak<HttpState>, folder: PathBuf) {
+/// Ends with the state or when the returned [`SavedCookiesGuard`] is dropped.
+pub(crate) fn keep_saved(state: Weak<HttpState>, folder: PathBuf) -> SavedCookiesGuard {
+    let stop = Arc::new((Mutex::new(false), Condvar::new()));
+    let stop_thread = stop.clone();
     let result = thread::Builder::new()
         .name("Saved cookies".into())
         .spawn(move || {
             let mut saved = 0;
-            // Those left out would come back after a crash.
-            if IS_NEW_SESSION.load(Ordering::Relaxed)
-                && let Some(state) = state.upgrade()
-            {
-                save(&state.cookie_jar, &folder);
-            }
             let mut saved_at: Option<Instant> = None;
+            // Sanderling: always wait `INITIAL_SAVE_DELAY` before the first background save so
+            // DPAPI + `sync_all()` never contend with initial page load. Clean shutdown signals
+            // `stop_thread` and saves synchronously via `save()`.
+            if !wait_or_stop(&stop_thread, INITIAL_SAVE_DELAY) {
+                return;
+            }
+            let Some(upgraded) = state.upgrade() else {
+                return;
+            };
+            let changes = upgraded.cookie_jar.read().changes();
+            if IS_NEW_SESSION.load(Ordering::Relaxed) || changes != saved {
+                save(&upgraded.cookie_jar, &folder);
+                saved = changes;
+                saved_at = Some(Instant::now());
+            }
+            drop(upgraded);
             loop {
-                thread::sleep(LOOK_EVERY);
+                if !wait_or_stop(&stop_thread, LOOK_EVERY) {
+                    return;
+                }
                 let Some(state) = state.upgrade() else {
                     return;
                 };
@@ -98,6 +143,7 @@ pub(crate) fn keep_saved(state: Weak<HttpState>, folder: PathBuf) {
     if let Err(problem) = result {
         error!("Cookies are saved only when the browser closes: {problem}");
     }
+    SavedCookiesGuard { stop }
 }
 
 pub(crate) fn save(cookies: &RwLock<CookieStorage>, folder: &Path) {

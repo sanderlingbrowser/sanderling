@@ -9,6 +9,7 @@
 use std::cell::Cell;
 use std::marker::PhantomData;
 use std::rc::Rc;
+use std::sync::LazyLock;
 #[cfg(feature = "multiprocess")]
 use std::sync::atomic::Ordering;
 
@@ -19,6 +20,9 @@ use embedder_traits::ScriptToEmbedderChan;
 use embedder_traits::remote_page_filter;
 #[cfg(feature = "multiprocess")]
 use embedder_traits::resources::ResourceBytes;
+use embedder_traits::user_contents::{
+    InheritedAddresses, UserContents, UserScript, UserStyleSheet,
+};
 use layout_api::ScriptThreadFactory;
 use log::error;
 use media::WindowGLContext;
@@ -33,11 +37,154 @@ use servo_config::opts::Opts;
 use servo_config::prefs::{self, Preferences};
 use servo_constellation_traits::{LoadData, LoadOrigin, ServiceWorkerManagerFactory};
 use servo_url::ServoUrl;
+use servo_url::origin::{BROWSER_SCHEME, EXTENSION_SCHEME};
 
 use crate::Constellation;
 use crate::gateway::{self, Rights};
 #[cfg(feature = "multiprocess")]
 use crate::style_settings::StyleSettings;
+
+/// Sanderling: process kind for an [`EventLoop`], matching `gateway::Rights`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum EventLoopKind {
+    /// Web sites.
+    Web,
+    /// Local `file://` pages.
+    Files,
+    /// Pages of the extension with this id.
+    Extension(String),
+    /// The browser's own pages (`sanderling://`).
+    Browser,
+}
+
+impl EventLoopKind {
+    pub(crate) fn for_url(url: &ServoUrl) -> Self {
+        match url.scheme() {
+            "file" => Self::Files,
+            EXTENSION_SCHEME => Self::Extension(url.host_str().unwrap_or_default().to_owned()),
+            BROWSER_SCHEME => Self::Browser,
+            _ => Self::Web,
+        }
+    }
+}
+
+/// Sanderling: whether `script` is restricted to `chrome-extension://` pages (e.g. an
+/// extension's `own_pages` API prelude) and cannot match web pages.
+fn is_extension_only_script(script: &UserScript) -> bool {
+    let Some(world) = script.world() else {
+        return false;
+    };
+    if !world.in_page {
+        return false;
+    }
+    let inherited = InheritedAddresses::default();
+    let Ok(own_url) = ServoUrl::parse(&format!("{EXTENSION_SCHEME}://{}/", world.name)) else {
+        return false;
+    };
+    static HTTPS_PROBE: LazyLock<ServoUrl> =
+        LazyLock::new(|| ServoUrl::parse("https://example.com/").expect("valid probe URL"));
+    static HTTP_PROBE: LazyLock<ServoUrl> =
+        LazyLock::new(|| ServoUrl::parse("http://example.com/").expect("valid probe URL"));
+    script.applies_to(own_url.as_url(), &inherited, true) &&
+        !script.applies_to(HTTPS_PROBE.as_url(), &inherited, true) &&
+        !script.applies_to(HTTP_PROBE.as_url(), &inherited, true)
+}
+
+/// Sanderling: whether `script` can apply to any page in a process of `kind`.
+pub(crate) fn script_applies_to_kind(script: &UserScript, kind: &EventLoopKind) -> bool {
+    let inherited = InheritedAddresses::default();
+    match kind {
+        EventLoopKind::Extension(ext_id) => {
+            // Keep this extension's `own_pages` script (and any unfiltered embedder scripts),
+            // while excluding web content scripts and other extensions' `own_pages` scripts.
+            ServoUrl::parse(&format!("{EXTENSION_SCHEME}://{ext_id}/"))
+                .is_ok_and(|url| script.applies_to(url.as_url(), &inherited, true))
+        },
+        EventLoopKind::Web => !is_extension_only_script(script),
+        EventLoopKind::Files => {
+            static FILE_PROBE: LazyLock<ServoUrl> = LazyLock::new(|| {
+                ServoUrl::parse("file:///sanderling-probe").expect("valid probe URL")
+            });
+            script.applies_to(FILE_PROBE.as_url(), &inherited, true)
+        },
+        EventLoopKind::Browser => {
+            static BROWSER_PROBE: LazyLock<ServoUrl> = LazyLock::new(|| {
+                ServoUrl::parse(&format!("{BROWSER_SCHEME}://probe/")).expect("valid probe URL")
+            });
+            script.applies_to(BROWSER_PROBE.as_url(), &inherited, true)
+        },
+    }
+}
+
+/// Sanderling: whether `sheet` can apply to any page in a process of `kind`.
+pub(crate) fn stylesheet_applies_to_kind(sheet: &UserStyleSheet, kind: &EventLoopKind) -> bool {
+    let Some(filter) = sheet.filter() else {
+        return true;
+    };
+    let inherited = InheritedAddresses::default();
+    match kind {
+        EventLoopKind::Extension(ext_id) => {
+            ServoUrl::parse(&format!("{EXTENSION_SCHEME}://{ext_id}/")).is_ok_and(|url| {
+                let url = url.as_url();
+                filter
+                    .sites
+                    .as_ref()
+                    .is_none_or(|sites| sites.iter().any(|site| site.matches_site(url))) &&
+                    (filter.matches.iter().any(|pattern| pattern.matches_site(url)) ||
+                        (filter.globs_are_enough && !filter.include_globs.is_empty()))
+            })
+        },
+        EventLoopKind::Web => {
+            let sheet_url = sheet.url();
+            if !filter.globs_are_enough &&
+                !filter.matches.is_empty() &&
+                sheet_url.scheme() == EXTENSION_SCHEME &&
+                let Some(host) = sheet_url.host_str() &&
+                let Ok(own_url) = ServoUrl::parse(&format!("{EXTENSION_SCHEME}://{host}/")) &&
+                filter
+                    .matches
+                    .iter()
+                    .all(|pattern| pattern.matches_site(own_url.as_url()))
+            {
+                return false;
+            }
+            true
+        },
+        EventLoopKind::Files => {
+            static FILE_PROBE: LazyLock<ServoUrl> = LazyLock::new(|| {
+                ServoUrl::parse("file:///sanderling-probe").expect("valid probe URL")
+            });
+            filter.applies_to(FILE_PROBE.as_url(), &inherited, true)
+        },
+        EventLoopKind::Browser => {
+            static BROWSER_PROBE: LazyLock<ServoUrl> = LazyLock::new(|| {
+                ServoUrl::parse(&format!("{BROWSER_SCHEME}://probe/")).expect("valid probe URL")
+            });
+            filter.applies_to(BROWSER_PROBE.as_url(), &inherited, true)
+        },
+    }
+}
+
+/// Sanderling: filter `UserContents` to only scripts and stylesheets relevant to `kind`.
+pub(crate) fn filter_user_contents_for_kind(
+    contents: &UserContents,
+    kind: &EventLoopKind,
+) -> UserContents {
+    UserContents {
+        scripts: contents
+            .scripts
+            .iter()
+            .filter(|script| script_applies_to_kind(script, kind))
+            .cloned()
+            .collect(),
+        stylesheets: contents
+            .stylesheets
+            .iter()
+            .filter(|sheet| stylesheet_applies_to_kind(sheet, kind))
+            .cloned()
+            .collect(),
+    }
+}
 
 /// <https://html.spec.whatwg.org/multipage/#event-loop>
 pub struct EventLoop {
@@ -51,6 +198,10 @@ pub struct EventLoop {
     webviews: remote_page_filter::WebViews,
     /// Sanderling: what its process may ask for. `None` if it has no process of its own.
     rights: Option<Rights>,
+    /// Sanderling: what kind of pages run here (set in both single-process and multiprocess).
+    kind: EventLoopKind,
+    /// Sanderling: whether this event loop's process or script thread has crashed.
+    crashed: Cell<bool>,
     /// Sanderling: the first page here, and whether there have been others.
     pages: Cell<(Option<PipelineId>, bool)>,
     dont_send_or_sync: PhantomData<Rc<()>>,
@@ -102,6 +253,19 @@ impl EventLoop {
         let system_font_service = constellation.system_font_service.to_sender();
         let paint_api = &constellation.paint_proxy.cross_process_paint_api;
 
+        // Sanderling: filter initial UserContents by process kind and omit empty managers so
+        // extension processes do not receive/compile web content scripts and vice versa.
+        let kind = EventLoopKind::for_url(url);
+        let user_contents_for_manager_id = constellation
+            .user_contents_for_manager_id
+            .iter()
+            .filter_map(|(&id, contents)| {
+                let filtered = filter_user_contents_for_kind(contents, &kind);
+                (!filtered.scripts.is_empty() || !filtered.stylesheets.is_empty())
+                    .then_some((id, filtered))
+            })
+            .collect();
+
         let event_loop_id = ScriptEventLoopId::new();
         let initial_script_state = InitialScriptState {
             id: event_loop_id,
@@ -148,7 +312,7 @@ impl EventLoop {
             webxr_registry: constellation.webxr_registry.clone(),
             player_context: WindowGLContext::get(),
             privileged_urls: constellation.privileged_urls.clone(),
-            user_contents_for_manager_id: constellation.user_contents_for_manager_id.clone(),
+            user_contents_for_manager_id,
             online: constellation.online(),
         };
 
@@ -163,6 +327,7 @@ impl EventLoop {
 
         let mut event_loop = event_loop;
         event_loop.rights = checked_rights;
+        event_loop.kind = kind;
         let event_loop = Rc::new(event_loop);
         constellation.add_event_loop(&event_loop);
         Ok(event_loop)
@@ -192,6 +357,8 @@ impl EventLoop {
             background_hang_monitor_sender: None,
             webviews: Default::default(),
             rights: None,
+            kind: EventLoopKind::Web,
+            crashed: Cell::new(false),
             pages: Default::default(),
             dont_send_or_sync: PhantomData,
         }
@@ -242,6 +409,8 @@ impl EventLoop {
             background_hang_monitor_sender: Some(background_hand_monitor_sender),
             webviews,
             rights: None,
+            kind: EventLoopKind::Web,
+            crashed: Cell::new(false),
             pages: Default::default(),
             dont_send_or_sync: PhantomData,
         })
@@ -249,6 +418,16 @@ impl EventLoop {
 
     pub(crate) fn id(&self) -> ScriptEventLoopId {
         self.id
+    }
+
+    /// Sanderling: what kind of pages run in this event loop.
+    pub(crate) fn kind(&self) -> &EventLoopKind {
+        &self.kind
+    }
+
+    /// Sanderling: whether this event loop's process or script thread has crashed.
+    pub(crate) fn has_crashed(&self) -> bool {
+        self.crashed.get()
     }
 
     /// Sanderling: call this before the event loop hears of a page in this webview.
@@ -289,6 +468,7 @@ impl EventLoop {
 
     /// Sanderling: call this when the process has crashed.
     pub(crate) fn note_crash(&self) {
+        self.crashed.set(true);
         if let Some(rights) = &self.rights {
             rights.note_crash();
         }

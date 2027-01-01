@@ -12,7 +12,8 @@ use alloc::sync::{Arc, Weak};
 use core::cell::{RefCell, UnsafeCell};
 use core::num::NonZeroU64;
 use core::ptr::NonNull;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use core::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use j8bytecode::{Deferred, Function, Table, Unit};
 use j8framework::{Error, ScriptText, Source};
@@ -23,7 +24,7 @@ use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::scope::ScopeFlags;
 
-use super::{Compiler, DebugInfo, Frame, LEVELS_HERE, Level, STACK_BASE, STACK_PER_LEVEL, Tables, arena_for, stack_address};
+use super::{Compiler, DebugInfo, Frame, LEVELS_HERE, Level, STACK_BASE, STACK_PER_LEVEL, Tables, arena_for, available_stack_bytes, stack_address};
 use crate::class_info::ClassInfo;
 use crate::crew;
 use crate::eval::EvalCaller;
@@ -36,6 +37,15 @@ pub(super) const SHALLOW: usize = 512 << 10;
 
 /// The native stack a function is compiled in where it is called; one that takes more gets a thread.
 const STACK_HERE: usize = LEVELS_HERE * STACK_PER_LEVEL;
+
+/// Sanderling: native stack budget safely usable on the current thread for in-place lazy
+/// compilation, keeping at least `STACK_BASE` (1 MiB) headroom on large stacks (e.g. `Script#1`'s
+/// 32 MiB stack) while preserving the existing `STACK_HERE` floor on standard smaller threads.
+fn stack_budget_here() -> usize {
+    available_stack_bytes()
+        .saturating_sub(STACK_BASE)
+        .max(STACK_HERE)
+}
 
 /// The largest tree of a function parsed on its own that stays for the functions inside it, which are often called next.
 const KEEP: usize = 2 << 20;
@@ -90,7 +100,20 @@ pub(super) struct Shared {
     module: bool,
     /// The names that are not in the text as they are.
     names: Names,
+    /// Sanderling: count of urgent foreground (`Script#1`) callers waiting to acquire `state`,
+    /// checked by `StubPrecompile` background workers so foreground compilation never stalls.
+    urgent_waiters: AtomicUsize,
     state: Mutex<State>,
+}
+
+/// Sanderling: RAII guard ensuring `Shared::urgent_waiters` is always decremented on lock
+/// acquisition or unwind.
+struct UrgentGuard<'a>(&'a AtomicUsize);
+
+impl Drop for UrgentGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
 }
 
 struct Names(Allocator);
@@ -127,11 +150,31 @@ unsafe impl Send for Tree {}
 
 impl Shared {
     pub fn new(text: ScriptText, file: &str, levels: usize, module: bool) -> Arc<Self> {
-        Arc::new(Self { text, file: file.into(), levels, module, names: Names(Allocator::default()), state: Mutex::default() })
+        Arc::new(Self {
+            text,
+            file: file.into(),
+            levels,
+            module,
+            names: Names(Allocator::default()),
+            urgent_waiters: AtomicUsize::new(0),
+            state: Mutex::default(),
+        })
+    }
+
+    pub fn text_len(&self) -> usize {
+        self.text.len()
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sanderling: foreground lock acquisition for `Script#1`; signals background pre-compilers
+    /// to yield until this waiter acquires the mutex.
+    fn state_urgent(&self) -> MutexGuard<'_, State> {
+        self.urgent_waiters.fetch_add(1, Ordering::AcqRel);
+        let _guard = UrgentGuard(&self.urgent_waiters);
+        self.state()
     }
 
     /// Hands over the tree the stubs made so far point into, and what is known of its names.
@@ -202,15 +245,23 @@ impl core::fmt::Debug for Stub {
 
 impl Deferred for Stub {
     fn compile(&self) -> Unit {
-        let text = self.around.shared.text.read();
-        let src = Source { text: &text, file: &self.around.shared.file };
-        let mut state = self.around.shared.state();
+        let mut state = self.around.shared.state_urgent();
         // SAFETY: the lock is held for as long as this is used.
         let made = unsafe { &mut *self.made.get() };
+        if let Some(cached) = made.as_deref() {
+            // Sanderling: avoid locking/unpacking `ScriptText` when bytecode is already cached.
+            return Unit { functions: cached.to_vec() };
+        }
+        let text = self.around.shared.text.read();
+        let src = Source { text: &text, file: &self.around.shared.file };
         let trees = state.made;
-        let unit = Unit { functions: made.get_or_insert_with(|| Box::new(self.compile_now(&src, &mut state).functions.into())).to_vec() };
+        let unit = self.compile_now(&src, &mut state);
+        // Sanderling: return the freshly compiled `Vec<Function>` directly and clone once into
+        // `Table::from_slice` instead of moving into `Table` and `.to_vec()`-ing back out.
+        *made = Some(Box::new(Table::from_slice(&unit.functions)));
         let new = state.trees.last().filter(|t| t.id >= trees && t.whole.is_none()).map(|t| (t.id, t.alloc.used_bytes()));
         drop(state);
+        drop(text);
         if let Some((id, bytes)) = new {
             Late::add(&self.around.shared, id, bytes);
         }
@@ -251,11 +302,19 @@ impl Stub {
     }
 
     fn compile_now(&self, src: &Source<'_>, state: &mut State) -> Unit {
-        let what = match self.compile_within(src, state, stack_address().saturating_sub(STACK_HERE)) {
+        let stack = STACK_BASE.saturating_add(self.around.shared.levels.saturating_mul(STACK_PER_LEVEL));
+        // Sanderling: if the current thread already has enough native stack for this script's
+        // nesting (plus `STACK_BASE` reserve), compile directly in place without bouncing onto
+        // `crew::on_stack` + `Condvar::wait`.
+        let floor = if available_stack_bytes() >= stack {
+            0
+        } else {
+            stack_address().saturating_sub(stack_budget_here())
+        };
+        let what = match self.compile_within(src, state, floor) {
             Outcome::Done(unit) => return unit,
             Outcome::Refused(e) => e.to_string(),
             Outcome::TooDeep => {
-                let stack = STACK_BASE + self.around.shared.levels * STACK_PER_LEVEL;
                 match crew::on_stack(stack, || self.compile_within(src, state, 0)) {
                     Ok(Outcome::Done(unit)) => return unit,
                     Ok(Outcome::Refused(e)) => e.to_string(),
@@ -269,6 +328,12 @@ impl Stub {
 
     /// Compiles the function without taking the native stack below `floor`, or on a stack that is large enough when that is 0.
     fn compile_within(&self, src: &Source<'_>, state: &mut State, floor: usize) -> Outcome {
+        self.compile_within_collecting(src, state, floor, None)
+    }
+
+    /// Sanderling: as [`Self::compile_within`], optionally collecting inner deferred `Weak<Stub>`s
+    /// for background Tree 0 pre-compilation.
+    fn compile_within_collecting(&self, src: &Source<'_>, state: &mut State, floor: usize, deferred: Option<&mut Vec<Weak<Self>>>) -> Outcome {
         let before = state.made;
         let Some((at, found)) = self.find(src.text, state, floor) else { return Outcome::TooDeep };
         let tree = &mut state.trees[at];
@@ -276,7 +341,7 @@ impl Stub {
         // SAFETY: the arena is boxed and outlives the compiler, which is dropped before the lock on it is released.
         let alloc: &'static Allocator = unsafe { &*core::ptr::from_ref::<Allocator>(&tree.alloc) };
         let mut all = core::mem::take(&mut tree.found);
-        let made = self.write(src, alloc, &mut state.tables, id, found, floor, &mut all, &mut Vec::new());
+        let made = self.write(src, alloc, &mut state.tables, id, found, floor, &mut all, &mut Vec::new(), deferred);
         state.trees[at].found = all;
         // The tree of the first pass goes with `release`, and others with `Late`: more functions in them may wait.
         if let Outcome::Done(unit) = &made
@@ -291,7 +356,7 @@ impl Stub {
 
     /// Writes the code of the function found in tree `id`, in arena `alloc`. The functions in it that wait are added to `all` of the tree, and those that hold most of the script to `ahead`.
     #[expect(clippy::too_many_arguments, reason = "the parts of a compilation")]
-    fn write(&self, src: &Source<'_>, alloc: &'static Allocator, tables: &mut Tables, id: u32, found: Found<'static>, floor: usize, all: &mut Vec<Found<'static>>, ahead: &mut Vec<Arc<Self>>) -> Outcome {
+    fn write(&self, src: &Source<'_>, alloc: &'static Allocator, tables: &mut Tables, id: u32, found: Found<'static>, floor: usize, all: &mut Vec<Found<'static>>, ahead: &mut Vec<Arc<Self>>, mut deferred: Option<&mut Vec<Weak<Self>>>) -> Outcome {
         let before = all.len();
         for long in [self.around.long, true] {
             let mut c = Compiler::<'static, '_>::new(src, alloc, core::mem::take(tables), false, DebugInfo::Omit, long);
@@ -309,6 +374,9 @@ impl Stub {
                 Ok(()) if c.overflow => {}
                 Ok(()) => {
                     ahead.append(&mut c.ahead);
+                    if let Some(out) = deferred.as_deref_mut() {
+                        out.append(&mut c.deferred_stubs);
+                    }
                     // The first is this one.
                     c.unit[1..].iter_mut().filter(|f| f.deferred.is_none()).for_each(Function::settle);
                     return Outcome::Done(Unit { functions: c.unit });
@@ -334,10 +402,13 @@ impl Stub {
         // SAFETY: the arena is boxed, and what borrows from it is used only while it is in `state`.
         let arena: &'static Allocator = unsafe { &*core::ptr::from_ref::<Allocator>(&*alloc) };
         let mut whole = None;
+        // Sanderling: when `floor > 0`, allow nesting up to the current thread's usable stack
+        // budget instead of hardcoded `LEVELS_HERE = 100`.
+        let levels_here = if floor > 0 { stack_budget_here() / STACK_PER_LEVEL } else { usize::MAX };
         let found = match self.source().and_then(|at| Some((at, script.get(at.start as usize..at.end as usize)?))) {
             Some((at, text)) => {
                 // Each level takes a character at least, and no part of a script nests deeper than all of it.
-                if floor > 0 && text.len().min(shared.levels) > LEVELS_HERE && !matches!(Nesting::of(text), Nesting::Known(n) | Nesting::Loose(n) if n <= LEVELS_HERE) {
+                if floor > 0 && text.len().min(shared.levels) > levels_here && !matches!(Nesting::of(text), Nesting::Known(n) | Nesting::Loose(n) if n <= levels_here) {
                     return None;
                 }
                 let alone = matches!(self.flavor.kind, Kind::Normal | Kind::Arrow);
@@ -360,7 +431,7 @@ impl Stub {
         };
         let found = found.or_else(|| {
             // What the text means depends on what is around it: `new.target` in an arrow function.
-            if floor > 0 && shared.levels > LEVELS_HERE {
+            if floor > 0 && shared.levels > levels_here {
                 return None;
             }
             // SAFETY: `shared` keeps the text for longer than any tree, and it is there when somebody looks at one.
@@ -387,7 +458,8 @@ impl Stub {
 
 /// Compiles `stubs` of the first pass, and those in them that hold most of the script, without being asked: a bundle is one function, or a few in each other,
 /// that the script calls at once. While the script is still being checked on another thread this takes no time of its own.
-pub(super) fn ahead(shared: &Arc<Shared>, src: &Source<'_>, alloc: &Allocator, tables: &mut Tables, levels: usize, all: &mut Vec<Found<'static>>, mut stubs: Vec<Arc<Stub>>) {
+#[expect(clippy::too_many_arguments, reason = "the parts of eager stub compilation")]
+pub(super) fn ahead(shared: &Arc<Shared>, src: &Source<'_>, alloc: &Allocator, tables: &mut Tables, levels: usize, all: &mut Vec<Found<'static>>, mut stubs: Vec<Arc<Stub>>, deferred_stubs: &mut Vec<Weak<Stub>>) {
     // SAFETY: the tree and the scopes in it are used only here, while it is there: what is made keeps no more of it than the first pass does.
     let alloc: &'static Allocator = unsafe { &*core::ptr::from_ref(alloc) };
     // Deeper text is compiled on a stack made for it.
@@ -395,11 +467,134 @@ pub(super) fn ahead(shared: &Arc<Shared>, src: &Source<'_>, alloc: &Allocator, t
     while let Some(stub) = stubs.pop() {
         debug_assert!(Arc::ptr_eq(&stub.around.shared, shared));
         let found = all[stub.found as usize];
-        if let Outcome::Done(unit) = stub.write(src, alloc, tables, 0, found, floor, all, &mut stubs) {
+        if let Outcome::Done(unit) = stub.write(src, alloc, tables, 0, found, floor, all, &mut stubs, Some(deferred_stubs)) {
             let _state = shared.state();
             // SAFETY: the lock is held.
             unsafe { &mut *stub.made.get() }.get_or_insert_with(|| Box::new(unit.functions.into()));
         }
+    }
+}
+
+/// Sanderling: bounded 2-thread background pool that pre-compiles deferred stubs using Tree 0
+/// while `Script#1` executes top-level code, yielding immediately to foreground callers and
+/// stopping cleanly as soon as Tree 0 is released (never re-parsing).
+struct PrecompileJob {
+    shared: Weak<Shared>,
+    worklist: VecDeque<(Weak<Stub>, u8)>,
+}
+
+struct PrecompilePool {
+    queue: Mutex<VecDeque<PrecompileJob>>,
+    ready: Condvar,
+}
+
+const PRECOMPILE_WORKERS: usize = 2;
+const PRECOMPILE_QUEUE_MAX: usize = 64;
+const PRECOMPILE_MAX_DEPTH: u8 = 2;
+const PRECOMPILE_WORKER_STACK: usize = 8 << 20;
+
+fn precompile_pool() -> Option<&'static Arc<PrecompilePool>> {
+    static POOL: OnceLock<Option<Arc<PrecompilePool>>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let pool = Arc::new(PrecompilePool { queue: Mutex::default(), ready: Condvar::new() });
+        let mut spawned = 0usize;
+        for _ in 0..PRECOMPILE_WORKERS {
+            let worker_pool = Arc::clone(&pool);
+            if std::thread::Builder::new()
+                .name(String::from("StubPrecompile"))
+                .stack_size(PRECOMPILE_WORKER_STACK)
+                .spawn(move || precompile_worker(&worker_pool))
+                .is_ok()
+            {
+                spawned += 1;
+            }
+        }
+        (spawned > 0).then_some(pool)
+    })
+    .as_ref()
+}
+
+pub(super) fn precompile(shared: &Arc<Shared>, stubs: Vec<Weak<Stub>>) {
+    if cfg!(feature = "forget-trees") || stubs.is_empty() {
+        return;
+    }
+    let Some(pool) = precompile_pool() else { return };
+    let mut queue = pool.queue.lock().unwrap_or_else(PoisonError::into_inner);
+    if queue.len() >= PRECOMPILE_QUEUE_MAX {
+        return;
+    }
+    let worklist = stubs.into_iter().map(|s| (s, 0u8)).collect();
+    queue.push_back(PrecompileJob { shared: Arc::downgrade(shared), worklist });
+    drop(queue);
+    pool.ready.notify_one();
+}
+
+fn precompile_worker(pool: &PrecompilePool) {
+    loop {
+        let mut job = {
+            let mut queue = pool.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            while queue.is_empty() {
+                queue = pool.ready.wait(queue).unwrap_or_else(PoisonError::into_inner);
+            }
+            let Some(job) = queue.pop_front() else { continue };
+            job
+        };
+        run_precompile_job(&mut job);
+    }
+}
+
+fn run_precompile_job(job: &mut PrecompileJob) {
+    let mut inner_stubs = Vec::new();
+    while let Some((stub_weak, depth)) = job.worklist.pop_front() {
+        let Some(shared) = job.shared.upgrade() else { break };
+        while shared.urgent_waiters.load(Ordering::Acquire) > 0 {
+            std::thread::yield_now();
+        }
+        let Some(stub) = stub_weak.upgrade() else { continue };
+        let mut state = shared.state();
+        // Sanderling: stop immediately once Tree 0 has been released — NEVER re-parse!
+        if !state.trees.iter().any(|t| t.id == 0) {
+            break;
+        }
+        if stub.tree != 0 {
+            continue;
+        }
+        // SAFETY: `shared.state` lock is held for the entire access to `stub.made`.
+        if unsafe { (*stub.made.get()).is_some() } {
+            continue;
+        }
+        let text = shared.text.read();
+        let src = Source { text: &text, file: &shared.file };
+        let stack = STACK_BASE.saturating_add(shared.levels.saturating_mul(STACK_PER_LEVEL));
+        let floor = if available_stack_bytes() >= stack {
+            0
+        } else {
+            stack_address().saturating_sub(stack_budget_here())
+        };
+        inner_stubs.clear();
+        let collect = (depth < PRECOMPILE_MAX_DEPTH).then_some(&mut inner_stubs);
+        let outcome = stub.compile_within_collecting(&src, &mut state, floor, collect);
+        let unit_to_drop = if let Outcome::Done(unit) = outcome {
+            // SAFETY: `shared.state` is still held; no other thread can access `stub.made`.
+            let made = unsafe { &mut *stub.made.get() };
+            if made.is_none() {
+                *made = Some(Box::new(Table::from_slice(&unit.functions)));
+            }
+            Some(unit)
+        } else {
+            None
+        };
+        // Drop `state` after each stub so foreground `Script#1` can acquire it within < 0.2 ms.
+        drop(state);
+        drop(text);
+        drop(unit_to_drop);
+        if depth < PRECOMPILE_MAX_DEPTH && !inner_stubs.is_empty() {
+            for inner in inner_stubs.drain(..) {
+                job.worklist.push_back((inner, depth + 1));
+            }
+        }
+        drop(stub);
+        drop(shared);
     }
 }
 
@@ -512,6 +707,7 @@ impl<'a> Compiler<'a, '_> {
         let index = self.open_function();
         let strict = flavor.strict || self.strict_here();
         let stub = self.stub(name, flavor, this, self_name, params, body);
+        self.deferred_stubs.push(Arc::downgrade(&stub));
         self.next_home = None;
         let source = self.next_source.take();
         if source.is_some_and(|s| s.size() as usize > self.src.text.len() / 2) {

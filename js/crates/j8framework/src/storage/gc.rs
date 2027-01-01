@@ -272,18 +272,22 @@ struct Age {
 
 #[cfg(not(feature = "whole"))]
 impl Age {
+    #[inline]
     fn new(mc: &Mutation<'_>) -> Self {
         Self { generation: mc.generation(), moved: IsoCell::new(false) }
     }
 
+    #[inline]
     fn is_old(&self, mc: &Mutation<'_>) -> bool {
         self.generation != mc.generation()
     }
 
+    #[inline]
     fn moved(&self) -> bool {
         self.moved.get()
     }
 
+    #[inline]
     fn leave(&self) {
         self.moved.set(true);
     }
@@ -295,25 +299,29 @@ struct Age;
 
 #[cfg(feature = "whole")]
 impl Age {
+    #[inline]
     fn new(_: &Mutation<'_>) -> Self {
         Self
     }
 
+    #[inline]
     fn is_old(&self, _: &Mutation<'_>) -> bool {
         false
     }
 
+    #[inline]
     fn moved(&self) -> bool {
         false
     }
 
+    #[inline]
     fn leave(&self) {}
 }
 
 #[repr(C)]
 struct Snap<T> {
     age: Age,
-    /// How often it is borrowed, or [`WRITING`].
+    /// How often it is borrowed, or [`WRITING`], plus sticky [`WRITTEN`].
     state: IsoCell<usize>,
     data: UnsafeCell<ManuallyDrop<T>>,
 }
@@ -321,8 +329,9 @@ struct Snap<T> {
 unsafe impl<T: Send + Sync> Sync for Snap<T> {}
 
 impl<T> Drop for Snap<T> {
+    #[inline]
     fn drop(&mut self) {
-        if !self.age.moved() {
+        if core::mem::needs_drop::<T>() && !self.age.moved() {
             unsafe { ManuallyDrop::drop(self.data.get_mut()) };
         }
     }
@@ -331,24 +340,32 @@ impl<T> Drop for Snap<T> {
 unsafe impl<T: Trace> Trace for Snap<T> {
     const NO_EDGES: bool = T::NO_EDGES;
 
+    #[inline]
     fn trace(&self, t: &mut Tracer<'_>) {
         if !self.age.moved() {
             unsafe { &*self.data.get() }.trace(t);
         }
     }
 
+    #[inline]
     fn relocate(&mut self, t: &mut Tracer<'_>) {
         if !self.age.moved() {
             self.data.get_mut().relocate(t);
         }
     }
 
+    // Sanderling: fold drop-free `T` to `false` at compile time and inline directly into
+    // `paragc::Header::owns_as` so GC sweep avoids an extra call per dead `Snap<ObjectState>`.
+    #[expect(clippy::inline_always, reason = "called via paragc::Header::owns_as on every dead GcCell during GC sweep")]
+    #[inline(always)]
     fn owns(&self) -> bool {
-        !self.age.moved() && unsafe { &*self.data.get() }.owns()
+        core::mem::needs_drop::<T>() && !self.age.moved() && unsafe { &*self.data.get() }.owns()
     }
 }
 
 const WRITING: usize = 1 << (usize::BITS - 1);
+/// Sanderling: sticky bit set by mutable borrows so `ClearKeptObjects` can skip untouched realms in O(1).
+const WRITTEN: usize = 1 << (usize::BITS - 2);
 
 #[repr(C)]
 pub struct GcCell<'scope, T> {
@@ -377,6 +394,7 @@ impl<'scope, T: Trace + 'scope> GcCell<'scope, T> {
         Self { snap: Slot::default() }
     }
 
+    #[inline]
     fn snap(mc: &Mutation<'scope>, t: T, state: usize) -> ScopeLocal<'scope, Snap<T>> {
         mc.alloc(Snap { age: Age::new(mc), state: IsoCell::new(state), data: UnsafeCell::new(ManuallyDrop::new(t)) })
     }
@@ -401,6 +419,23 @@ impl<'scope, T: Trace + 'scope> GcCell<'scope, T> {
         self.snap.get().is_some()
     }
 
+    /// Sanderling: returns true if this cell has been mutably borrowed since creation or the last [`Self::clear_written`].
+    #[inline]
+    pub fn was_written(&self) -> bool {
+        self.snap.get().is_some_and(|snap| snap.get().state.get() & WRITTEN != 0)
+    }
+
+    /// Sanderling: resets the sticky [`WRITTEN`] flag when no mutable borrow is active.
+    #[inline]
+    pub fn clear_written(&self) {
+        if let Some(snap) = self.snap.get() {
+            let state = &snap.get().state;
+            debug_assert!(state.get() & WRITING == 0);
+            state.set(state.get() & !WRITTEN);
+        }
+    }
+
+    #[inline]
     fn current(&self) -> ScopeLocal<'scope, Snap<T>> {
         self.snap.get().expect("borrowed an empty GcCell (check has_value first)")
     }
@@ -414,6 +449,7 @@ impl<'scope, T: Trace + 'scope> GcCell<'scope, T> {
         self.snap.get().map(|snap| unsafe { &**(*snap.as_ptr()).data.get() })
     }
 
+    #[inline]
     pub fn try_borrow(&self) -> Option<CellRef<'_, T>> {
         let snap = self.current().get();
         let s = snap.state.get();
@@ -424,10 +460,12 @@ impl<'scope, T: Trace + 'scope> GcCell<'scope, T> {
         Some(CellRef { state: &snap.state, data: unsafe { &*snap.data.get() } })
     }
 
+    #[inline]
     pub fn borrow(&self) -> CellRef<'_, T> {
         self.try_borrow().expect("GcCell already mutably borrowed")
     }
 
+    #[inline]
     pub fn try_borrow_mut<'c>(&'c self, mc: &Mutation<'scope>) -> Option<CellMut<'c, T>> {
         self.try_borrow_mut_or(mc, || unreachable!("borrowed an empty GcCell mutably without an initial value"))
     }
@@ -435,32 +473,36 @@ impl<'scope, T: Trace + 'scope> GcCell<'scope, T> {
     #[inline]
     pub(crate) fn try_borrow_mut_or<'c>(&'c self, mc: &Mutation<'scope>, init: impl FnOnce() -> T) -> Option<CellMut<'c, T>> {
         let Some(mut snap) = self.snap.get() else {
-            let snap = Self::snap(mc, init(), WRITING);
+            let snap = Self::snap(mc, init(), WRITING | WRITTEN);
             self.snap.set(mc.gc_scope(), Some(snap));
             let snap = snap.get();
             return Some(CellMut { state: &snap.state, data: unsafe { &mut *snap.data.get() } });
         };
-        if snap.state.get() != 0 {
+        if snap.state.get() & !WRITTEN != 0 {
             return None;
         }
-        snap.state.set(WRITING);
+        snap.state.set(WRITING | WRITTEN);
         if snap.age.is_old(mc) {
             let data = unsafe { ManuallyDrop::take(&mut *snap.data.get()) };
             snap.age.leave();
-            snap = Self::snap(mc, data, WRITING);
+            snap = Self::snap(mc, data, WRITING | WRITTEN);
             self.snap.set(mc.gc_scope(), Some(snap));
         }
         let snap = snap.get();
         Some(CellMut { state: &snap.state, data: unsafe { &mut *snap.data.get() } })
     }
 
+    #[inline]
     pub fn borrow_mut<'c>(&'c self, mc: &Mutation<'scope>) -> CellMut<'c, T> {
         self.try_borrow_mut(mc).expect("GcCell already borrowed")
     }
 
+    #[inline]
     pub fn get_mut(&mut self) -> &mut T {
         let snap = self.current();
-        unsafe { &mut *snap.get().data.get() }
+        let snap = snap.get();
+        snap.state.set(snap.state.get() | WRITTEN);
+        unsafe { &mut *snap.data.get() }
     }
 }
 
@@ -494,12 +536,14 @@ pub struct CellRef<'c, T> {
 impl<T> Deref for CellRef<'_, T> {
     type Target = T;
 
+    #[inline]
     fn deref(&self) -> &T {
         self.data
     }
 }
 
 impl<T> Drop for CellRef<'_, T> {
+    #[inline]
     fn drop(&mut self) {
         self.state.set(self.state.get() - 1);
     }
@@ -513,20 +557,23 @@ pub struct CellMut<'c, T> {
 impl<T> Deref for CellMut<'_, T> {
     type Target = T;
 
+    #[inline]
     fn deref(&self) -> &T {
         self.data
     }
 }
 
 impl<T> DerefMut for CellMut<'_, T> {
+    #[inline]
     fn deref_mut(&mut self) -> &mut T {
         self.data
     }
 }
 
 impl<T> Drop for CellMut<'_, T> {
+    #[inline]
     fn drop(&mut self) {
-        self.state.set(0);
+        self.state.set(WRITTEN);
     }
 }
 

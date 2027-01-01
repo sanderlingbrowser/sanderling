@@ -94,7 +94,7 @@ impl FetchResponseListener for FaviconFetchContext {
     ) {
         self.image_cache.notify_pending_response(
             self.id,
-            FetchResponseMsg::ProcessResponseChunk(request_id, chunk),
+            FetchResponseMsg::ProcessResponseChunk(request_id, chunk.into()),
         );
     }
 

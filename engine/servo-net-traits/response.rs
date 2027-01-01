@@ -137,6 +137,10 @@ pub struct Response {
 
     /// Sanderling: whether this is for a page that is isolated, see [`crate::page_policies::settle`].
     pub is_isolated: bool,
+
+    /// Sanderling: whether any `Set-Cookie` (or cookie-clearing `Clear-Site-Data`) header was
+    /// processed on this response or any redirect along its chain.
+    pub has_set_cookie: bool,
 }
 
 impl Response {
@@ -163,6 +167,7 @@ impl Response {
             request_includes_credentials: true,
             redirect_taint: Default::default(),
             is_isolated: false,
+            has_set_cookie: false,
         }
     }
 
@@ -198,6 +203,7 @@ impl Response {
             request_includes_credentials: true,
             redirect_taint: Default::default(),
             is_isolated: false,
+            has_set_cookie: false,
         }
     }
 
@@ -354,6 +360,7 @@ impl Response {
                 .clone_from(&response.tls_security_info);
             metadata.redirect_taint = response.redirect_taint;
             metadata.is_isolated = response.is_isolated;
+            metadata.has_set_cookie = response.has_set_cookie;
             metadata
         }
 

@@ -35,7 +35,8 @@ const WORTH_A_THREAD: usize = 4096;
 
 /// Scripts that are not modules hold up the page while they compile, but going through a thread
 /// lets other work in between. From this length on, it takes about 5 ms to compile one.
-const LONG_SCRIPT: usize = 32 * 1024;
+// Sanderling: lowered from 32 KiB to 16 KiB so 16-32 KiB classic scripts also parse off `Script#1`.
+const LONG_SCRIPT: usize = 16 * 1024;
 
 const MAX_THREADS: usize = 4;
 

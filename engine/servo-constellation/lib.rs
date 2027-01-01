@@ -30,7 +30,8 @@ mod session_history;
 mod style_settings;
 
 pub use crate::code_store::{
-    forget_machine_code, processes_with_stored_machine_code, turn_off_stored_machine_code,
+    flush_code_store, forget_machine_code, processes_with_stored_machine_code,
+    set_code_store_folder, turn_off_stored_machine_code,
 };
 pub use crate::constellation::{Constellation, InitialConstellationState};
 pub use crate::embedder::ConstellationToEmbedderMsg;

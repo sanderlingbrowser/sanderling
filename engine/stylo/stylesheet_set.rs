@@ -224,15 +224,22 @@ where
         rev_pos.map(|i| self.entries.len() - i - 1)
     }
 
-    /// Removes a sheet from the collection, returning whether the sheet had
-    /// been committed (that is, whether it has been part of a flush).
-    fn remove(&mut self, sheet: &S) -> bool {
+    /// Removes a sheet from the collection, returning whether invalidations
+    /// should be collected for the removed sheet.
+    fn remove(
+        &mut self,
+        sheet: &S,
+        guard: &SharedRwLockReadGuard,
+        in_document: bool,
+    ) -> bool {
         let index = self.find_sheet_index(sheet);
         if cfg!(feature = "gecko") && index.is_none() {
             // FIXME(emilio): Make Gecko's PresShell::AddUserSheet not suck.
             return false;
         }
-        let sheet = self.entries.remove(index.unwrap());
+        let index = index.unwrap();
+        let was_last = index + 1 == self.entries.len();
+        let sheet = self.entries.remove(index);
         // Removing sheets makes us tear down the whole cascade and invalidation
         // data, but only if the sheet has been involved in at least one flush.
         // Checking whether the sheet has been committed allows us to avoid
@@ -241,11 +248,37 @@ where
         //
         // See bug 1434756.
         if sheet.committed {
-            self.set_data_validity_at_least(DataValidity::FullyInvalid);
+            let is_empty = sheet.sheet.contents(guard).rules(guard).is_empty();
+            // Sanderling: removing a committed stylesheet with 0 rules did not contribute any
+            // rules or invalidations to CascadeData, so preserve DataValidity instead of
+            // triggering an O(N) full rebuild of all stylesheets in the origin. In shadow trees
+            // (`!in_document`), removing a non-last sheet shifts cached `sheet_index` entries
+            // for implicit `@scope`, so only skip `FullyInvalid` for the last sheet there.
+            if !is_empty || (!in_document && !was_last) {
+                self.set_data_validity_at_least(DataValidity::FullyInvalid);
+            } else if !in_document {
+                self.dirty = true;
+            }
+            !is_empty
         } else {
             self.dirty = true;
+            false
         }
-        sheet.committed
+    }
+
+    fn is_uncommitted(&self, sheet: &S) -> bool {
+        self.find_sheet_index(sheet)
+            .is_some_and(|i| !self.entries[i].committed)
+    }
+
+    fn last_committed_index(&self, sheet: &S) -> Option<usize> {
+        if self.data_validity != DataValidity::Valid {
+            return None;
+        }
+        self.entries
+            .last()
+            .filter(|entry| entry.committed && entry.sheet == *sheet)
+            .map(|_| self.entries.len() - 1)
     }
 
     fn contains(&self, sheet: &S) -> bool {
@@ -348,7 +381,7 @@ where
 /// that would imply not sharing invalidations across origins of the same
 /// documents, which is slightly annoying.
 macro_rules! sheet_set_methods {
-    ($set_name:expr) => {
+    ($set_name:expr, $in_document:expr) => {
         fn collect_invalidations_for(
             &mut self,
             device: Option<&Device>,
@@ -397,9 +430,9 @@ macro_rules! sheet_set_methods {
         ) {
             debug!(concat!($set_name, "::remove_stylesheet"));
             let collection = self.collection_for(&sheet, guard);
-            // If the sheet never made it to a flush, it never affected the document styles, so
-            // nothing to invalidate.
-            if collection.remove(&sheet) {
+            // If the sheet never made it to a flush, or had 0 rules, it never affected the
+            // document styles, so nothing to invalidate.
+            if collection.remove(&sheet, guard, $in_document) {
                 self.collect_invalidations_for(device, custom_media, &sheet, guard);
             }
         }
@@ -416,6 +449,17 @@ macro_rules! sheet_set_methods {
             change_kind: RuleChangeKind,
             ancestors: &[CssRuleRef],
         ) {
+            {
+                let collection = self.collection_for(&sheet, guard);
+                if collection.is_uncommitted(sheet) {
+                    // Sanderling: this sheet has not been flushed into CascadeData yet, so its
+                    // rules and invalidations will be processed on the next flush without
+                    // marking already-committed stylesheets `FullyInvalid`.
+                    collection.dirty = true;
+                    return;
+                }
+            }
+
             if let Some(device) = device {
                 let quirks_mode = device.quirks_mode();
                 self.invalidations.rule_changed(
@@ -492,7 +536,45 @@ where
         self.collections.borrow_mut_for_origin(&origin)
     }
 
-    sheet_set_methods!("DocumentStylesheetSet");
+    sheet_set_methods!("DocumentStylesheetSet", true);
+
+    /// Sanderling: returns the sheet index if `sheet` is the last committed entry in its
+    /// origin and that origin currently has `DataValidity::Valid`.
+    pub(crate) fn last_committed_sheet_index(
+        &self,
+        sheet: &S,
+        guard: &SharedRwLockReadGuard,
+    ) -> Option<usize> {
+        let origin = sheet.contents(guard).origin;
+        self.collections
+            .borrow_for_origin(&origin)
+            .last_committed_index(sheet)
+    }
+
+    /// Sanderling: records element invalidations for an incrementally applied top-level rule
+    /// change without marking the origin `DataValidity::FullyInvalid`.
+    pub(crate) fn record_rule_change_invalidation(
+        &mut self,
+        device: &Device,
+        custom_media: &CustomMediaMap,
+        sheet: &S,
+        rule: &CssRule,
+        guard: &SharedRwLockReadGuard,
+        change_kind: RuleChangeKind,
+        ancestors: &[CssRuleRef],
+    ) {
+        let quirks_mode = device.quirks_mode();
+        self.invalidations.rule_changed(
+            sheet,
+            rule,
+            guard,
+            device,
+            quirks_mode,
+            custom_media,
+            change_kind,
+            ancestors,
+        );
+    }
 
     /// Returns the number of stylesheets in the set.
     pub fn len(&self) -> usize {
@@ -661,7 +743,7 @@ where
         &mut self.collection
     }
 
-    sheet_set_methods!("AuthorStylesheetSet");
+    sheet_set_methods!("AuthorStylesheetSet", false);
 
     /// Iterate over the list of stylesheets.
     pub fn iter(&self) -> impl Iterator<Item = &S> {

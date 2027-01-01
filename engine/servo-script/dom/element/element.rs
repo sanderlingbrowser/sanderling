@@ -55,6 +55,7 @@ use style::applicable_declarations::ApplicableDeclarationBlock;
 use style::attr::{AttrValue, LengthOrPercentageOrAuto};
 use style::computed_values::visibility::T as Visibility;
 use style::context::QuirksMode;
+use style::error_reporting::ParseErrorReporter;
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::properties::longhands::{
     self, background_image, border_spacing, font_family, font_size,
@@ -131,6 +132,7 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::characterdata::CharacterData;
 use crate::dom::csp::{CspReporting, InlineCheckType, SourcePosition};
 use crate::dom::css::styleblock::StyleBlock;
+use crate::dom::css::stylesheetcontentscache::active_css_error_reporter;
 use crate::dom::customelementregistry::{
     CallbackReaction, CustomElementDefinition, CustomElementReaction, CustomElementRegistry,
     CustomElementState, is_valid_custom_element_name,
@@ -1261,8 +1263,11 @@ pub(crate) fn is_valid_shadow_host_name(name: &LocalName) -> bool {
 #[inline]
 pub(crate) fn subtree_filter_bits<Static: StaticAtomSet>(name: &string_cache::Atom<Static>) -> u64 {
     // This must be the hash that Stylo looks for, `AtomExt::get_hash32` in its bloom.rs.
+    // Sanderling: mix folded 32-bit atom hash identically to `AtomExt::get_hash32` so short
+    // inline Atoms (<= 7 bytes) spread evenly across subtree filter bits.
     let hash = name.get_hash();
-    hash_for_subtree_filter((hash >> 32) as u32 ^ hash as u32)
+    let h = ((hash >> 32) as u32 ^ (hash as u32)).wrapping_mul(0x9e37_79b9);
+    hash_for_subtree_filter(h ^ (h >> 16))
 }
 
 #[inline]
@@ -2985,7 +2990,9 @@ impl Element {
                         ServoArc::new(doc.style_shared_author_lock().wrap(parse_style_attribute(
                             source,
                             &UrlExtraData(doc.base_url().get_arc()),
-                            Some(win.css_error_reporter()),
+                            // Sanderling: gate CSS error reporting when DevTools/info logs are off.
+                            active_css_error_reporter(&win)
+                                .map(|reporter| reporter as &dyn ParseErrorReporter),
                             doc.quirks_mode(),
                             CssRuleType::Style,
                         )))
@@ -6408,6 +6415,13 @@ impl Element {
                 self.downcast::<SVGStyleElement>()
                     .map(SVGStyleElement::style_block)
             })
+    }
+
+    /// Sanderling: resolves any asynchronous `<style>` parse in flight on `STYLE_THREAD_POOL`.
+    pub(crate) fn resolve_pending_style_block(&self) {
+        if let Some(style_block) = self.style_block() {
+            style_block.resolve_pending();
+        }
     }
 
     pub(crate) fn as_stylesheet_owner(&self) -> Option<&dyn StylesheetOwner> {

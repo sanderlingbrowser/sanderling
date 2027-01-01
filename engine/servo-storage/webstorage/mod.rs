@@ -402,6 +402,9 @@ impl WebStorageManager {
                 WebStorageThreadMsg::GetItem(sender, storage_type, webview_id, url, name) => {
                     self.request_item(sender, storage_type, webview_id, url, name)
                 },
+                WebStorageThreadMsg::GetAll(sender, storage_type, webview_id, url, max_bytes) => {
+                    self.get_all(sender, storage_type, webview_id, url, max_bytes)
+                },
                 WebStorageThreadMsg::RemoveItem(sender, storage_type, webview_id, url, name) => {
                     self.remove_item(sender, storage_type, webview_id, url, name);
                 },
@@ -764,6 +767,31 @@ impl WebStorageManager {
         sender
             .send(data.and_then(|entry| entry.inner().get(&name)).cloned())
             .unwrap();
+    }
+
+    /// Sanderling: returns all `(key, value)` pairs in sorted key order when the origin's total
+    /// stored bytes are at most `max_bytes`, or `None` if it exceeds that limit.
+    fn get_all(
+        &mut self,
+        sender: GenericSender<Option<Vec<(String, String)>>>,
+        storage_type: WebStorageType,
+        webview_id: WebViewId,
+        origin: ImmutableOrigin,
+        max_bytes: usize,
+    ) {
+        let data = self.select_data(storage_type, webview_id, origin);
+        let response = match data {
+            None => Some(Vec::new()),
+            Some(entry) if entry.size() <= max_bytes => Some(
+                entry
+                    .inner()
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect(),
+            ),
+            Some(_) => None,
+        };
+        sender.send(response).unwrap();
     }
 
     /// Sends Some(old_value) in case there was a previous value with the key name, otherwise sends None

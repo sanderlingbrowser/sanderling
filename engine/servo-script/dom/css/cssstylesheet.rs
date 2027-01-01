@@ -15,15 +15,19 @@ use script_bindings::reflector::{reflect_dom_object, reflect_dom_object_with_pro
 use script_bindings::root::Dom;
 use servo_arc::Arc;
 use servo_url::ServoUrl;
+use style::error_reporting::ParseErrorReporter;
 use style::invalidation::stylesheets::RuleChangeKind;
 use style::shared_lock::{SharedRwLock, SharedRwLockReadGuard};
 use style::stylesheets::{
-    AllowImportRules, CssRule, Origin, Stylesheet as StyleStyleSheet, StylesheetContents,
-    StylesheetInDocument, UrlExtraData,
+    AllowImportRules, CssRule, Origin, Stylesheet as StyleStyleSheet, StylesheetInDocument,
+    UrlExtraData,
 };
 
 use super::cssrulelist::{CSSRuleList, RulesSource};
 use super::stylesheet::StyleSheet;
+use super::stylesheetcontentscache::{
+    StylesheetContentsCache, StylesheetContentsCacheKey, active_css_error_reporter,
+};
 use super::stylesheetlist::StyleSheetListOwner;
 use crate::dom::bindings::codegen::Bindings::CSSStyleSheetBinding::{
     CSSStyleSheetInit, CSSStyleSheetMethods,
@@ -38,6 +42,7 @@ use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::document::Document;
 use crate::dom::element::Element;
+use crate::dom::html::htmllinkelement::HTMLLinkElement;
 use crate::dom::medialist::MediaList;
 use crate::dom::node::NodeTraits;
 use crate::dom::promise::RootedPromise;
@@ -82,6 +87,11 @@ pub(crate) struct CSSStyleSheet {
     /// Documents or shadow DOMs thats adopt this stylesheet, they will be notified whenever
     /// the stylesheet is modified.
     adopters: DomRefCell<Vec<StyleSheetListOwner>>,
+
+    /// Sanderling: cache key when this constructed stylesheet shares cached `StylesheetContents`
+    /// in `StylesheetContentsCache` (e.g. via `replaceSync()` / `replace()`).
+    #[no_trace]
+    stylesheetcontents_cache_key: DomRefCell<Option<StylesheetContentsCacheKey>>,
 }
 
 impl CSSStyleSheet {
@@ -103,6 +113,7 @@ impl CSSStyleSheet {
             adopters: Default::default(),
             disallow_modification: Cell::new(false),
             stylesheet_base_url: Default::default(),
+            stylesheetcontents_cache_key: DomRefCell::new(None),
         }
     }
 
@@ -260,12 +271,46 @@ impl CSSStyleSheet {
     }
 
     pub(crate) fn will_modify(&self, no_gc: &NoGC) {
-        let Some(node) = self.owner_node.get() else {
+        if let Some(node) = self.owner_node.get() {
+            if let Some(style_block) = node.style_block() {
+                style_block.will_modify(no_gc, &node);
+            } else if let Some(link) = node.downcast::<HTMLLinkElement>() {
+                // Sanderling: copy-on-write for cached external `<link>` stylesheets.
+                link.will_modify(no_gc);
+            }
+            return;
+        }
+
+        // Sanderling: copy-on-write for constructed stylesheets (`replaceSync` / `replace`)
+        // backed by shared `StylesheetContents` in `StylesheetContentsCache`.
+        let Some(cache_key) = self
+            .stylesheetcontents_cache_key
+            .safe_borrow_mut(no_gc)
+            .take()
+        else {
             return;
         };
+        if StylesheetContentsCache::take_unique_ownership(&cache_key) {
+            return;
+        }
 
-        if let Some(style_block) = node.style_block() {
-            style_block.will_modify(no_gc, &node);
+        let cloned_contents = {
+            let sheet = self.style_stylesheet.borrow();
+            let guard = self.style_shared_lock.read();
+            sheet
+                .contents(&guard)
+                .deep_clone(&self.style_shared_lock, None, &guard)
+        };
+        {
+            let sheet = self.style_stylesheet.borrow();
+            let mut write_guard = self.style_shared_lock.write();
+            *sheet.contents.write_with(&mut write_guard) = cloned_contents;
+        }
+        if let Some(rulelist) = self.rule_list.get() {
+            let sheet = self.style_stylesheet.borrow();
+            let guard = self.style_shared_lock.read();
+            let rules = sheet.contents(&guard).rules.clone();
+            rulelist.update_rules(RulesSource::Rules(rules), &guard);
         }
     }
 
@@ -335,7 +380,17 @@ impl CSSStyleSheet {
         let global = self.global();
         let window = global.as_window();
 
-        self.will_modify(no_gc);
+        // Sanderling: if existing CSSOM rule wrappers could still reference the old shared
+        // `StylesheetContents`, perform copy-on-write first; otherwise just drop the old key
+        // since `sheet.contents` is about to be replaced wholesale.
+        if self.owner_node.get().is_some() || self.rule_list.get().is_some() {
+            self.will_modify(no_gc);
+        } else {
+            let _ = self
+                .stylesheetcontents_cache_key
+                .safe_borrow_mut(no_gc)
+                .take();
+        }
 
         let _span = profile_traits::trace_span!("ParseStylesheet").entered();
         let sheet = self.style_stylesheet();
@@ -345,22 +400,22 @@ impl CSSStyleSheet {
             .clone()
             .unwrap_or(window.get_url());
 
-        let new_contents = StylesheetContents::from_str(
+        let error_reporter =
+            active_css_error_reporter(window).map(|reporter| reporter as &dyn ParseErrorReporter);
+        // Step 3. If rules contains one or more @import rules, remove those rules from rules.
+        let (cache_key, new_contents) = StylesheetContentsCache::get_or_insert_for_replace_sync(
             &text,
-            UrlExtraData(stylesheet_base_url.get_arc()),
-            Origin::Author,
             &self.style_shared_lock,
-            None,
-            Some(window.css_error_reporter()),
+            UrlExtraData(stylesheet_base_url.get_arc()),
             window.Document().quirks_mode(),
-            AllowImportRules::No, // Step 3.If rules contains one or more @import rules, remove those rules from rules.
-            /* sanitization_data = */ None,
+            error_reporter,
         );
 
         {
             let mut write_guard = self.style_shared_lock.write();
             *sheet.contents.write_with(&mut write_guard) = new_contents;
         }
+        *self.stylesheetcontents_cache_key.safe_borrow_mut(no_gc) = cache_key;
 
         // Step 4. Set sheet’s CSS rules to rules.
         // We reset our rule list, which will be initialized properly
@@ -394,7 +449,7 @@ impl CSSStyleSheetMethods<crate::DomTypeHolder> for CSSStyleSheet {
             media,
             shared_lock,
             None,
-            Some(window.css_error_reporter()),
+            None,
             doc.quirks_mode(),
             AllowImportRules::No,
         ));

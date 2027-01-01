@@ -325,8 +325,14 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
             return o;
         }
         let o = self.a.object_with(n);
-        for (k, v) in pairs {
-            o.define(self.a.mc, k, Property::data(*v));
+        // Sanderling: build the final `Shape` in one shot (`O(N)`) for medium/large JSON objects
+        // (`9..=MAX_FAST`) with distinct non-index non-`__proto__` keys.
+        if let Some(shape) = j8framework::Shape::try_build_plain(self.a.mc, self.a.context.object_proto, pairs.iter().map(|(k, _)| k.as_ref())) {
+            o.fill(self.a.mc, shape, pairs.iter().map(|&(_, v)| Slot::Data(v)));
+        } else {
+            for (k, v) in pairs {
+                o.define(self.a.mc, k, Property::data(*v));
+            }
         }
         if self.shapes.len() < SHAPES_CACHED
             && let Some(shape) = o.get().props().shape().filter(|s| s.len() == n)

@@ -50,7 +50,7 @@ use sanderling::ad_block::AdBlocker;
 use sanderling::ad_block::lists::{self, Folders};
 use sanderling::downloads::{self, Downloads, State};
 use sanderling::extensions::{
-    Candidate, Extension, Extensions, Icon, PROXY_FILE, Shortcut,
+    Candidate, Extension, Extensions, Icon, LoadedInstalled, PROXY_FILE, Shortcut,
 };
 use sanderling::measure::Measurement;
 use sanderling::memory;
@@ -504,12 +504,21 @@ impl Browser {
     ) -> Result<Self, Box<dyn Error>> {
         let is_first = shared.is_none();
         let is_private = private::is_private();
-        // Before the window, so that a mistake in an extension is reported right away.
-        let extensions = match &shared {
-            Some(shared) => shared.extensions.clone(),
+        // Before the window, so that a mistake in a CLI extension is reported right away.
+        // Sanderling: read installed extensions on a background thread so disk I/O overlaps with
+        // window creation, OpenGL context setup, and `ServoBuilder::build()`.
+        let (extensions, installed_extensions) = match &shared {
+            Some(shared) => (shared.extensions.clone(), None),
             // They could keep what they see. As in Chrome, private windows have none.
-            None if is_private => Rc::new(load_extensions(&[], false)?),
-            None => Rc::new(load_extensions(&options.extensions, !options.is_hidden())?),
+            None if is_private => {
+                let (extensions, handle) = start_loading_extensions(&[], false)?;
+                (Rc::new(extensions), handle)
+            }
+            None => {
+                let (extensions, handle) =
+                    start_loading_extensions(&options.extensions, !options.is_hidden())?;
+                (Rc::new(extensions), handle)
+            }
         };
 
         // Where the browser's files are. A measurement starts out empty, and leaves nothing behind.
@@ -522,6 +531,33 @@ impl Browser {
         };
         let is_first_start = data.is_some() && saved_settings.is_none();
         let settings = saved_settings.unwrap_or_default();
+        // Sanderling: queue early preconnect before window/GL creation when no extension proxy
+        // file exists. On the first window this queues into `preconnect::PENDING` and drains as
+        // soon as `ResourceManager` creates the public client (warming both the origin and its
+        // companion CDNs); on subsequent windows it starts connecting immediately.
+        let preconnect_url = (!is_private)
+            .then(|| {
+                start
+                    .url
+                    .as_ref()
+                    .or_else(|| settings.start_pages.first())
+                    .or_else(|| {
+                        start
+                            .saved
+                            .as_ref()
+                            .and_then(|saved| saved.tabs.get(saved.active).map(|tab| &tab.url))
+                    })
+            })
+            .flatten();
+        let has_extension_proxy = is_first
+            && files
+                .as_ref()
+                .is_some_and(|files| files.join("extensions").join(PROXY_FILE).exists());
+        if !has_extension_proxy
+            && let Some(url) = preconnect_url
+        {
+            preconnect(url);
+        }
         // Before the window, so that the answer is there when it is needed.
         let system_theme = (is_first).then(|| {
             let follows = settings.appearance.is_none() && !options.is_hidden();
@@ -663,6 +699,8 @@ impl Browser {
                     &files,
                     &settings,
                     extensions.clone(),
+                    installed_extensions,
+                    preconnect_url,
                     text_size,
                     system_theme.expect("only the first window starts the engine"),
                 )?
@@ -697,6 +735,23 @@ impl Browser {
             reopened = OpenTabs::take(file);
         }
         let has_reopened = reopened.is_some();
+        // Sanderling: defer non-blocking extension service-worker wakeups while the initial page
+        // loads so background processes do not compete for CPU/IPC with startup navigation. Only
+        // enabled for interactive launches without CLI `--extension` flags.
+        let has_initial_page = first.is_some()
+            || has_reopened
+            || (is_first
+                && !has_crashed
+                && settings.reopen_tabs
+                && session.as_ref().is_some_and(Session::has_last));
+        if is_first
+            && !options.is_hidden()
+            && !is_private
+            && options.extensions.is_empty()
+            && has_initial_page
+        {
+            extensions.defer_startup_wakeups();
+        }
         let others = match reopened {
             Some(reopened) => reopened.open(&tabs),
             None if start.is_for_tab => Vec::new(),
@@ -3129,6 +3184,8 @@ impl App {
             .collect();
         self.windows.clear();
         drop(shared);
+        // Sanderling: flush any pending async machine-code disk writes before exit.
+        servo::flush_code_store();
         drop(canvases);
     }
 }
@@ -3364,12 +3421,15 @@ fn view<'a>(
 }
 
 /// Starts what all windows share. `files` is the folder of the browser.
+#[allow(clippy::too_many_arguments)]
 fn start_engine(
     waker: &Waker,
     options: &Options,
     files: &Option<PathBuf>,
     settings: &Settings,
     extensions: Rc<Extensions>,
+    installed_extensions: Option<std::thread::JoinHandle<LoadedInstalled>>,
+    preconnect_url: Option<&Url>,
     text_size: Rc<TextSize>,
     system_theme: SystemTheme,
 ) -> Result<Rc<Shared>, Box<dyn Error>> {
@@ -3404,15 +3464,17 @@ fn start_engine(
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o700));
     }
-    let history = files.as_ref().map(|files| {
-        let waker = waker.clone();
-        let path = files.join("history.redb");
-        Rc::new(RefCell::new(History::open(path, move || waker.wake())))
-    });
     if let Some(profile) = &profile {
-        for earlier in EARLIER_DISK_CACHES {
-            sanderling_store::earlier::delete(&profile.join(earlier));
-        }
+        // Sanderling: delete legacy disk caches on a background thread so filesystem operations
+        // do not delay `ServoBuilder::build()` or `tabs.open()`.
+        let profile = profile.clone();
+        let _ = std::thread::Builder::new()
+            .name("Cleanup caches".into())
+            .spawn(move || {
+                for earlier in EARLIER_DISK_CACHES {
+                    sanderling_store::earlier::delete(&profile.join(earlier));
+                }
+            });
     }
     let disk_cache = profile.as_ref().map(|profile| profile.join(DISK_CACHE));
     let disk_cache = disk_cache.as_ref().and_then(|path| path.to_str());
@@ -3424,6 +3486,9 @@ fn start_engine(
     }
     if private::is_private() || !settings.machine_code.unwrap_or(true) {
         servo::turn_off_stored_machine_code();
+    } else if let Some(data) = &data {
+        // Sanderling: persist per-site and extension machine code under `<data>/code/{sites,ext}`.
+        servo::set_code_store_folder(data.join("code"));
     }
     let preferences = Preferences {
         network_http_disk_cache: disk_cache.unwrap_or_default().to_owned(),
@@ -3463,7 +3528,6 @@ fn start_engine(
         // The normal windows' extensions say which.
         proxies.choose_from(files.join("extensions").join(PROXY_FILE));
     }
-    extensions.set_proxies(proxies.clone());
     proxies.use_for_all();
     ad_blocker.set_waker(waker.clone_box());
     servo::page_filter::set(Some(ad_blocker.clone()));
@@ -3482,11 +3546,33 @@ fn start_engine(
         .build();
     servo.setup_logging();
     servo.keep_left_pages_for(KEEP_LEFT_PAGES_FOR);
-    proxies.set_downloader(servo.network_manager().downloader());
+    let downloader = servo.network_manager().downloader();
+    // Sanderling: if no extension proxy choice file exists, preconnect the initial URL right after
+    // `ServoBuilder::build()` so DNS + TCP + TLS overlap with remaining extension load & install.
+    let has_extension_proxy = files
+        .as_ref()
+        .is_some_and(|files| files.join("extensions").join(PROXY_FILE).exists());
+    if !has_extension_proxy {
+        proxies.set_downloader(downloader.clone());
+        if let Some(url) = preconnect_url {
+            preconnect(url);
+        }
+    }
+    if let Some(loaded) = installed_extensions.and_then(|handle| handle.join().ok()) {
+        extensions.install_loaded(loaded);
+    }
+    extensions.set_proxies(proxies.clone());
+    if has_extension_proxy {
+        proxies.set_downloader(downloader.clone());
+        if let Some(url) = preconnect_url {
+            preconnect(url);
+        }
+    }
+    let content = Rc::new(UserContentManager::new(&servo));
+    extensions.install(&content)?;
     // The normal windows see to it.
     let (mut updates, mut usage) = (None, None);
     if let Some(data) = &data {
-        let downloader = servo.network_manager().downloader();
         lists::keep_up_to_date(&ad_blocker, list_folders.clone(), downloader.clone());
         let is_on = settings.updates.unwrap_or(true);
         if options.is_plain() {
@@ -3495,9 +3581,14 @@ fn start_engine(
         }
         updates = Updates::start(is_on, downloader, waker.clone_box());
     }
-
-    let content = Rc::new(UserContentManager::new(&servo));
-    extensions.install(&content)?;
+    // Sanderling: spawn the background `"History"` thread after `ServoBuilder::build()` and
+    // `preconnect()` so opening `history.redb` does not contend on disk I/O with `DiskCache` and
+    // `saved_cookies` during early startup.
+    let history = files.as_ref().map(|files| {
+        let waker = waker.clone();
+        let path = files.join("history.redb");
+        Rc::new(RefCell::new(History::open(path, move || waker.wake())))
+    });
     Ok(Rc::new(Shared {
         servo,
         extensions,
@@ -3850,12 +3941,19 @@ pub fn preferences(has_webgl: bool) -> Preferences {
     }
 }
 
-/// Loads the given folders and, if `installed`, those that the user has added.
-fn load_extensions(folders: &[PathBuf], installed: bool) -> Result<Extensions, Box<dyn Error>> {
+/// Loads CLI `--extension` folders synchronously (so mistakes fail before opening a window) and,
+/// if `installed`, spawns a background thread to read installed extensions in parallel with
+/// window creation, GL setup, and engine startup.
+fn start_loading_extensions(
+    folders: &[PathBuf],
+    installed: bool,
+) -> Result<(Extensions, Option<std::thread::JoinHandle<LoadedInstalled>>), Box<dyn Error>> {
     let language = sys_locale::get_locale().unwrap_or_else(|| "en-US".into());
+    let data = data_folder()?;
     // Extensions run the same scripts at each start.
-    js::keep_machine_code(data_folder()?.join("code"), "chrome-extension://");
-    let extensions = Extensions::new(data_folder()?.join("extensions"), language.clone());
+    js::keep_machine_code(data.join("code"), "chrome-extension://");
+    let storage_folder = data.join("extensions");
+    let extensions = Extensions::new(storage_folder.clone(), language.clone());
     for folder in folders {
         let extension = Extension::load(folder, &language)?;
         if !extension.unsupported.is_empty() {
@@ -3867,10 +3965,12 @@ fn load_extensions(folders: &[PathBuf], installed: bool) -> Result<Extensions, B
         }
         extensions.add(extension)?;
     }
-    if installed {
-        extensions.load_installed(copied_extensions());
-    }
-    Ok(extensions)
+    let handle = installed.then(|| {
+        std::thread::spawn(move || {
+            LoadedInstalled::read(&storage_folder, copied_extensions(), &language)
+        })
+    });
+    Ok((extensions, handle))
 }
 
 /// Those in the folder `extensions` next to the program, and in the data folder.

@@ -7,7 +7,7 @@ use super::errors::ErrorKind;
 use super::numbers::{integer_digits, number_text};
 use super::operators::BinaryOp;
 use crate::ValueKind;
-use crate::{Error, Handle, JsString, Mutation, Scope, Trace, Tracer, Value};
+use crate::{Error, Handle, JsString, Scope, ScopeLocal, Trace, Tracer, Value};
 
 impl<'scope> Scope<'scope, '_> {
     pub fn unit_string(&self, u: u16) -> JsString<'scope> {
@@ -165,7 +165,16 @@ impl<'scope> Scope<'scope, '_> {
             }
             _ => Self::primitive_bytes(part).is_some_and(&mut add),
         });
-        if fits { core::str::from_utf8(&text[..len]).ok().map(|text| self.known_text(text)) } else { None }
+        if !fits {
+            return None;
+        }
+        // Sanderling: template strings are overwhelmingly ephemeral (HTML/CSS/URLs/IDs);
+        // allocate directly instead of polluting `KnownShapes::texts` and evicting hot keys.
+        match len {
+            0 => Some(self.context.empty),
+            1 => Some(self.context.chars[usize::from(text[0])]),
+            _ => core::str::from_utf8(&text[..len]).ok().map(|text| crate::JsStr::alloc_known(self.mc, text, true)),
+        }
     }
 
     /// The string with this text, for a name: if it is short, the same one as the last time.
@@ -174,8 +183,36 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     /// As [`Self::name_text`] for a string constant of a program, which its function keeps in `kept` from the first use on.
+    #[inline]
     pub fn kept_name(&self, kept: &KeptString, text: &str) -> JsString<'scope> {
-        kept.get_or_make(self.mc, || self.name_text(text))
+        if let Some(s) = kept.get() {
+            return s;
+        }
+        self.kept_name_miss(kept, text)
+    }
+
+    #[cold]
+    fn kept_name_miss(&self, kept: &KeptString, text: &str) -> JsString<'scope> {
+        match text.as_bytes() {
+            [] => {
+                kept.set_handle(self.context.empty_handle);
+                return self.context.empty;
+            }
+            &[b] if b < 128 => {
+                let i = usize::from(b);
+                kept.set_handle(self.context.char_handles[i]);
+                return self.context.chars[i];
+            }
+            _ => {}
+        }
+        if text.is_ascii() && text.len() <= crate::JsStr::SHORT {
+            let (h, s) = self.context.known_shapes.const_handle(self.mc, text);
+            kept.set_handle(h);
+            return s;
+        }
+        let s = crate::JsStr::alloc_known(self.mc, text, text.is_ascii());
+        kept.set_handle(self.mc.gc_scope().handle_to(s));
+        s
     }
 
     /// The string with this ASCII text, if it is short the same one as the last time.
@@ -213,7 +250,15 @@ impl<'scope> Scope<'scope, '_> {
     /// The text of `v` if that is `null`, `undefined`, `true` or `false`, the same string each time.
     #[inline]
     pub fn primitive_text(&self, v: Value<'scope>) -> Option<JsString<'scope>> {
-        Some(self.known_text(core::str::from_utf8(Self::primitive_bytes(v)?).ok()?))
+        // Sanderling: return pre-allocated primitive string singletons directly instead of
+        // hashing and probing `KnownShapes::texts`.
+        match v.kind() {
+            ValueKind::Bool(true) => Some(self.context.true_str),
+            ValueKind::Bool(false) => Some(self.context.false_str),
+            ValueKind::Null => Some(self.context.null_str),
+            ValueKind::Undefined | ValueKind::Uninit => Some(self.context.type_names[0]),
+            _ => None,
+        }
     }
 
     fn primitive_bytes(v: Value<'scope>) -> Option<&'static [u8]> {
@@ -264,21 +309,70 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     /// A string constant of a program. Its function keeps it in `kept` from the first use on.
+    #[inline]
     pub fn constant_string(&self, kept: &KeptString, text: &str) -> JsString<'scope> {
-        kept.get_or_make(self.mc, || match text.as_bytes() {
-            [] => self.context.empty,
-            &[b] if b < 128 => self.context.chars[usize::from(b)],
-            _ => self.type_name(text).unwrap_or_else(|| self.string(text)),
-        })
+        if let Some(s) = kept.get() {
+            return s;
+        }
+        self.constant_string_miss(kept, text)
+    }
+
+    #[cold]
+    fn constant_string_miss(&self, kept: &KeptString, text: &str) -> JsString<'scope> {
+        // Sanderling: reuse pre-allocated singleton handles (`empty`, ASCII `chars`, `TYPE_NAMES`)
+        // and the realm's 2-way `const_handles` cache so repeated constants across functions share
+        // one GC handle entry instead of claiming duplicates or re-interning.
+        match text.as_bytes() {
+            [] => {
+                kept.set_handle(self.context.empty_handle);
+                return self.context.empty;
+            }
+            &[b] if b < 128 => {
+                let i = usize::from(b);
+                kept.set_handle(self.context.char_handles[i]);
+                return self.context.chars[i];
+            }
+            _ => {}
+        }
+        if matches!(text.len(), 6..=9)
+            && let Some(s) = self.type_name(text)
+            && let Some(at) = self.context.type_names[..Self::TYPE_NAMES.len()].iter().position(|&t| ScopeLocal::ptr_eq(t, s))
+        {
+            kept.set_handle(self.context.type_name_handles[at]);
+            return s;
+        }
+        if text.is_ascii() && text.len() <= crate::JsStr::SHORT {
+            let (h, s) = self.context.known_shapes.const_handle(self.mc, text);
+            kept.set_handle(h);
+            return s;
+        }
+        let s = crate::JsStr::alloc_known(self.mc, text, text.is_ascii());
+        kept.set_handle(self.mc.gc_scope().handle_to(s));
+        s
     }
 
     /// As [`Scope::constant_string`], for one with half of a surrogate pair.
+    #[inline]
     pub fn constant_units(&self, kept: &KeptString, units: &[u16]) -> JsString<'scope> {
-        kept.get_or_make(self.mc, || match units {
-            [] => self.context.empty,
-            &[u] if u < 128 => self.context.chars[usize::from(u)],
-            _ => self.string_units(units),
-        })
+        if let Some(s) = kept.get() {
+            return s;
+        }
+        match units {
+            [] => {
+                kept.set_handle(self.context.empty_handle);
+                self.context.empty
+            }
+            &[u] if u < 128 => {
+                let i = usize::from(u);
+                kept.set_handle(self.context.char_handles[i]);
+                self.context.chars[i]
+            }
+            _ => {
+                let s = self.string_units(units);
+                kept.set_handle(self.mc.gc_scope().handle_to(s));
+                s
+            }
+        }
     }
 }
 
@@ -287,6 +381,7 @@ impl<'scope> Scope<'scope, '_> {
 pub struct KeptString(Cell<Option<NonZeroUsize>>);
 
 impl KeptString {
+    #[inline]
     fn handle<'scope>(&self) -> Option<Handle<'scope, crate::JsStr<'scope>>> {
         // SAFETY: the id of a handle, which lives for as long as this is traced.
         self.0.get().map(|id| unsafe { Handle::from_id(id.get()) })
@@ -299,15 +394,8 @@ impl KeptString {
     }
 
     #[inline]
-    fn get_or_make<'scope>(&self, mc: &Mutation<'scope>, make: impl FnOnce() -> JsString<'scope>) -> JsString<'scope> {
-        self.handle().map_or_else(
-            || {
-                let s = make();
-                self.0.set(NonZeroUsize::new(mc.gc_scope().handle_to(s).id()));
-                s
-            },
-            Handle::get,
-        )
+    fn set_handle<'scope>(&self, h: Handle<'scope, crate::JsStr<'scope>>) {
+        self.0.set(NonZeroUsize::new(h.id()));
     }
 
     pub fn trace(&self, t: &mut Tracer<'_>) {

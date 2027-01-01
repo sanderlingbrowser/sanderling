@@ -4,11 +4,9 @@
 
 use std::iter::Filter;
 use std::str::Split;
-use std::sync::LazyLock;
 
 use base64::Engine;
 use net_traits::response::{Response, ResponseBody, ResponseType};
-use regex::Regex;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 
 type StaticCharVec = &'static [char];
@@ -60,8 +58,19 @@ impl<'a> SriEntry<'a> {
     }
 }
 
-static BASE64_GRAMMAR: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9+/_-]+={0,2}$").unwrap());
+/// Sanderling: exact ASCII byte validation matching `^[A-Za-z0-9+/_-]+={0,2}$` so SRI parsing
+/// never compiles a `regex::Regex` at runtime.
+fn is_valid_base64_value(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let pad = bytes.iter().rev().take_while(|&&b| b == b'=').count();
+    if pad > 2 {
+        return false;
+    }
+    let body = &bytes[..bytes.len() - pad];
+    !body.is_empty() &&
+        body.iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'_' | b'-'))
+}
 
 fn parse_token<'a>(token: &'a str) -> Option<SriEntry<'a>> {
     // Step 2.1. Let expression-and-options be the result of splitting item on U+003F (?).
@@ -84,7 +93,7 @@ fn parse_token<'a>(token: &'a str) -> Option<SriEntry<'a>> {
     let digest = algorithm_and_value
         .next()
         // check if digest follows the base64 grammar defined by CSP spec
-        .filter(|value| BASE64_GRAMMAR.is_match(value))?;
+        .filter(|value| is_valid_base64_value(value))?;
 
     let opt = expression_and_option.next();
     Some(SriEntry::new(algorithm, digest, opt))

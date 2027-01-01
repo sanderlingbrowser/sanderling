@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::ffi::c_void;
 
 use j8framework::paragc::Words;
-use sanderling_memory::{is_ours, size_of_block};
+use sanderling_memory::{block_info, is_ours};
 
 const WORD: usize = size_of::<usize>();
 
@@ -31,10 +31,11 @@ struct Search<'a> {
     /// Whether the memory at an address is the collector's own.
     is_heap: &'a dyn Fn(usize) -> bool,
     words: Words,
-    /// Where the blocks begin that are still to be read, or somewhere in them, with their sizes.
+    /// Where the blocks begin that are still to be read, with their sizes.
     blocks: Vec<(usize, usize)>,
     seen: HashSet<usize>,
-    /// The pages of large blocks that have been read. Many words may point into one such block, each somewhere else.
+    /// The 4 KiB pages that have been read: `at` for scanned (`follow == false`), `at | 1` for
+    /// scanned with `follow == true`.
     pages: HashSet<usize>,
 }
 
@@ -60,7 +61,10 @@ impl Held {
         }
         while at.addr() < stack.top {
             // SAFETY: from here to the top the stack is there. What it holds may be anything, also nothing yet.
-            held.add(unsafe { at.read_volatile() });
+            let addr = unsafe { at.read_volatile() } & ADDRESS;
+            if addr >= LOWEST {
+                held.add(addr);
+            }
             at = at.wrapping_add(1);
         }
         for depth in 1..=DEPTH {
@@ -85,58 +89,105 @@ impl Search<'_> {
         })
     }
 
-    fn add(&mut self, word: usize) {
-        let address = word & ADDRESS;
-        if address < LOWEST {
-            return;
-        }
-        if !self.add_heap(address) {
-            self.blocks.extend(Self::block(address));
+    #[inline]
+    fn add(&mut self, address: usize) {
+        if !self.add_heap(address)
+            && let Some(block) = Self::block(address)
+        {
+            self.blocks.push(block);
         }
     }
 
     /// Adds `address` if it is in the collector's memory, or right behind it.
+    #[inline]
     fn add_heap(&mut self, address: usize) -> bool {
         let is = (self.is_heap)(address);
-        if is || (self.is_heap)(address - 1) {
+        // Sanderling: every GC block (`32 KiB`), large object (`LINE = 256`-rounded), and
+        // handle/root table segment in `Places` starts and ends on a 256-byte boundary, so
+        // `address - 1` can only fall inside the heap when `address` is 256-byte aligned.
+        if is || (address & 255 == 0 && (self.is_heap)(address - 1)) {
             self.words.push(address);
         }
         is
     }
 
-    /// The size of the block that `address` is in, if the allocator gave it out.
+    /// The exact start and size of the block that `address` is in, if the allocator gave it out.
+    #[inline]
     fn block(address: usize) -> Option<(usize, usize)> {
-        let size = size_of_block(address);
-        (size > 0).then_some((address, size))
+        // Sanderling: use `block_info` to get exact `[block_start, block_start + size)` so we scan
+        // 2x less memory than `[address - size, address + size)` and deduplicate by `block_start`.
+        block_info(address).map(|(start, size, _)| (start, size))
     }
 
-    /// Reads the block that `address` is in. It may be in the middle, as with the tables of hash maps, so as much is read before it as after it.
-    fn read(&mut self, address: usize, size: usize, follow: bool) {
+    /// Reads the exact allocator block `[block_start, block_start + size)`.
+    fn read(&mut self, block_start: usize, size: usize, follow: bool) {
         const PAGE: usize = 4 << 10;
-        let address = address & !(WORD - 1);
-        if !self.seen.insert(address) {
+        let start = block_start & !(WORD - 1);
+        if !self.seen.insert(start) {
             return;
         }
-        let end = address + size.next_multiple_of(WORD);
-        let mut at = address.saturating_sub(size) & !(WORD - 1);
+        // Sanderling: skip blocks belonging to the GC heap or its root/handle tables up front
+        // instead of reading them and calling `(self.is_heap)` on every word.
+        if (self.is_heap)(start) {
+            return;
+        }
+        let end = start.saturating_add(size.next_multiple_of(WORD));
+        let mut at = start;
         let mut buffer = [0usize; PAGE / WORD];
         while at < end {
-            // To the end of the page: the next may not be there.
+            // To the end of the page: the next may not be there if another thread owns it.
             let bytes = ((at + PAGE) & !(PAGE - 1)).min(end) - at;
-            if bytes == PAGE && !follow && !self.pages.insert(at) {
-                at += bytes;
-                continue;
-            }
-            let read = Memory::read(at, &mut buffer[..bytes / WORD]);
-            for (i, &word) in buffer[..read].iter().enumerate() {
-                // What the collector keeps for itself may lie next to the block.
-                if (self.is_heap)(word & ADDRESS) && (self.is_heap)(at + i * WORD) {
+            // Sanderling: deduplicate full 4 KiB pages across all depths (encoding `follow` in
+            // bit 0 of the 4 KiB-aligned page address so pages already scanned with `follow = true`
+            // are never re-read at any depth).
+            if bytes == PAGE {
+                if self.pages.contains(&(at | 1)) || (!follow && !self.pages.insert(at)) {
+                    at += bytes;
                     continue;
                 }
                 if follow {
-                    self.add(word);
-                } else if word & ADDRESS >= LOWEST {
-                    self.add_heap(word & ADDRESS);
+                    self.pages.insert(at | 1);
+                }
+            }
+            // Sanderling: check `(self.is_heap)(at)` once per 4 KiB page rather than per word.
+            if at != start && (self.is_heap)(at) {
+                at += bytes;
+                continue;
+            }
+            let words = bytes / WORD;
+            // Sanderling: re-check `block_info(at)` immediately before copying (after any
+            // `seen`/`pages` allocations above, with zero allocations before the copy). When the
+            // chunk lies in a committed, whole page owned exclusively by this thread's heap, read
+            // directly from user-space memory instead of invoking `ReadProcessMemory` /
+            // `process_vm_readv` (`ZwReadVirtualMemory` syscall).
+            let read = match block_info(at) {
+                Some((info_start, info_size, true))
+                    if at >= info_start
+                        && info_start
+                            .checked_add(info_size)
+                            .is_some_and(|info_end| at.checked_add(bytes).is_some_and(|chunk_end| chunk_end <= info_end)) =>
+                {
+                    let src = core::ptr::with_exposed_provenance::<usize>(at);
+                    for (i, dst) in buffer[..words].iter_mut().enumerate() {
+                        // SAFETY: `block_info(at)` verified `[info_start, info_start + info_size)`
+                        // is in a committed, whole (`given == 0`) page owned exclusively by this
+                        // thread's heap, no allocator calls ran since that check, and `at` is
+                        // `WORD`-aligned.
+                        *dst = unsafe { src.add(i).read_volatile() };
+                    }
+                    words
+                }
+                _ => Memory::read(at, &mut buffer[..words]),
+            };
+            for &word in &buffer[..read] {
+                let addr = word & ADDRESS;
+                if addr < LOWEST {
+                    continue;
+                }
+                if follow {
+                    self.add(addr);
+                } else {
+                    self.add_heap(addr);
                 }
             }
             at += bytes;

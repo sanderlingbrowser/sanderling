@@ -4,6 +4,8 @@
 use std::collections::HashSet;
 use std::thread;
 
+use serde::{Deserialize, Serialize};
+
 use super::hiding::{Hiding, HidingFilter};
 use super::page_script::START;
 use super::sorted::Hashes;
@@ -14,6 +16,65 @@ const OWN: &str = include_str!("own.txt");
 
 /// Into how many parts a list is split, to read them at the same time.
 const PARTS: usize = 3;
+
+/// Sanderling: magic and format version for compiled binary filter list caches.
+/// Distinguishes `#[cfg(test)]` builds because `rules::Rule` carries an extra `id` field under test.
+const CACHE_MAGIC: [u8; 8] = *b"SNDFILT1";
+const CACHE_FORMAT: u32 = if cfg!(test) { 0x8000_0001 } else { 1 };
+
+/// Sanderling: pre-parsed domain hashes and hiding filters captured alongside compiled `RuleSet`s
+/// so `Filters::to_cache_bytes` can write a binary cache after publishing filters to readers.
+pub(super) struct CacheData {
+    domains: Vec<u64>,
+    third_party_domains: Vec<u64>,
+    window_domains: Vec<u64>,
+    hiding_text: String,
+    hiding_entries: Vec<(u32, u32, u32, u32, bool)>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct CacheHeader {
+    magic: [u8; 8],
+    format: u32,
+    own_hash: u64,
+    fingerprint: Vec<u8>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct CacheBody {
+    domains: Vec<u64>,
+    third_party_domains: Vec<u64>,
+    window_domains: Vec<u64>,
+    block: Vec<u8>,
+    block_always: Vec<u8>,
+    answer: Vec<u8>,
+    allow: Vec<u8>,
+    block_windows: Vec<u8>,
+    block_windows_always: Vec<u8>,
+    allow_windows: Vec<u8>,
+    allowed_pages: Vec<u8>,
+    no_hiding: Vec<u8>,
+    no_generic_hiding: Vec<u8>,
+    hiding_text: String,
+    hiding_entries: Vec<(u32, u32, u32, u32, bool)>,
+}
+
+fn pack_hiding(filters: &[HidingFilter<'_>]) -> Option<(String, Vec<(u32, u32, u32, u32, bool)>)> {
+    let total_bytes: usize = filters.iter().map(|f| f.sites.len() + f.selector.len()).sum();
+    u32::try_from(total_bytes).ok()?;
+    let mut text = String::with_capacity(total_bytes);
+    let mut entries = Vec::with_capacity(filters.len());
+    for filter in filters {
+        let sites_start = text.len() as u32;
+        text.push_str(filter.sites);
+        let sites_end = text.len() as u32;
+        let sel_start = text.len() as u32;
+        text.push_str(filter.selector);
+        let sel_end = text.len() as u32;
+        entries.push((sites_start, sites_end, sel_start, sel_end, filter.is_exception));
+    }
+    Some((text, entries))
+}
 
 /// Everything from the lists, ready to be asked.
 #[derive(Default)]
@@ -54,6 +115,16 @@ pub enum Answer {
 
 impl Filters {
     pub fn read(lists: &[&str]) -> Self {
+        Self::read_inner(lists, false).0
+    }
+
+    /// Sanderling: parses filter lists and also returns the pre-parsed domain/hiding data needed
+    /// to persist a compiled binary cache without re-reading raw lists on subsequent startups.
+    pub(super) fn read_for_cache(lists: &[&str]) -> (Self, Option<CacheData>) {
+        Self::read_inner(lists, true)
+    }
+
+    fn read_inner(lists: &[&str], capture_cache: bool) -> (Self, Option<CacheData>) {
         // The first page waits for this, so all processors help.
         let parts: Vec<&str> = lists
             .iter()
@@ -80,17 +151,35 @@ impl Filters {
                     .map(|(_, filter)| filter),
             )
         };
+        let mut domains_vec = lines.domains;
+        let mut third_party_vec = lines.third_party_domains;
         let mut window_domains = lines.window_domains;
         for domain in lines.removed.iter().filter_map(|line| window_domain(line)) {
             let removed = hash(domain);
             window_domains.retain(|domain| *domain != removed);
         }
+        let (cache_domains, cache_third_party, cache_windows) = if capture_cache {
+            domains_vec.sort_unstable();
+            domains_vec.dedup();
+            third_party_vec.sort_unstable();
+            third_party_vec.dedup();
+            window_domains.sort_unstable();
+            window_domains.dedup();
+            (
+                Some(domains_vec.clone()),
+                Some(third_party_vec.clone()),
+                Some(window_domains.clone()),
+            )
+        } else {
+            (None, None, None)
+        };
+        let packed_hiding = capture_cache.then(|| pack_hiding(&lines.hiding)).flatten();
         let hiding = lines.hiding;
         let block = lines.block;
         let (hiding, block, domains) = thread::scope(|scope| {
             let hiding = scope.spawn(|| Hiding::new(hiding));
             let block = scope.spawn(|| rules(block));
-            let domains = Hashes::new(lines.domains);
+            let domains = Hashes::new(domains_vec);
             let failed = "a filter list could not be read";
             (
                 hiding.join().expect(failed),
@@ -98,9 +187,9 @@ impl Filters {
                 domains,
             )
         });
-        Self {
+        let filters = Self {
             domains,
-            third_party_domains: Hashes::new(lines.third_party_domains),
+            third_party_domains: Hashes::new(third_party_vec),
             block,
             block_always: rules(lines.block_always),
             answer: rules(lines.answer),
@@ -113,7 +202,161 @@ impl Filters {
             no_hiding: rules(lines.no_hiding),
             no_generic_hiding: rules(lines.no_generic_hiding),
             hiding,
+        };
+        let cache_data = match (
+            cache_domains,
+            cache_third_party,
+            cache_windows,
+            packed_hiding,
+        ) {
+            (
+                Some(domains),
+                Some(third_party_domains),
+                Some(window_domains),
+                Some((hiding_text, hiding_entries)),
+            ) => Some(CacheData {
+                domains,
+                third_party_domains,
+                window_domains,
+                hiding_text,
+                hiding_entries,
+            }),
+            _ => None,
+        };
+        (filters, cache_data)
+    }
+
+    /// Sanderling: serializes compiled `RuleSet`s and pre-parsed domain/hiding tables into a
+    /// binary cache blob keyed by `fingerprint` and the baked-in `OWN` list hash.
+    pub(super) fn to_cache_bytes(&self, data: CacheData, fingerprint: Vec<u8>) -> Option<Vec<u8>> {
+        let header = CacheHeader {
+            magic: CACHE_MAGIC,
+            format: CACHE_FORMAT,
+            own_hash: hash(OWN),
+            fingerprint,
+        };
+        let body = CacheBody {
+            domains: data.domains,
+            third_party_domains: data.third_party_domains,
+            window_domains: data.window_domains,
+            block: self.block.to_bytes()?,
+            block_always: self.block_always.to_bytes()?,
+            answer: self.answer.to_bytes()?,
+            allow: self.allow.to_bytes()?,
+            block_windows: self.block_windows.to_bytes()?,
+            block_windows_always: self.block_windows_always.to_bytes()?,
+            allow_windows: self.allow_windows.to_bytes()?,
+            allowed_pages: self.allowed_pages.to_bytes()?,
+            no_hiding: self.no_hiding.to_bytes()?,
+            no_generic_hiding: self.no_generic_hiding.to_bytes()?,
+            hiding_text: data.hiding_text,
+            hiding_entries: data.hiding_entries,
+        };
+        let mut out = postcard::to_allocvec(&header).ok()?;
+        let body_bytes = postcard::to_allocvec(&body).ok()?;
+        out.extend_from_slice(&body_bytes);
+        Some(out)
+    }
+
+    /// Sanderling: loads compiled filters from a cached binary blob if its header, format, `OWN`
+    /// hash, and source list fingerprint all match. Rebuilds `RuleSet`s, `Hashes`, and `Hiding`
+    /// in parallel while validating every span and table.
+    pub(super) fn from_cache_bytes(bytes: &[u8], expected_fingerprint: &[u8]) -> Option<Self> {
+        let (header, rest) = postcard::take_from_bytes::<CacheHeader>(bytes).ok()?;
+        if header.magic != CACHE_MAGIC
+            || header.format != CACHE_FORMAT
+            || header.own_hash != hash(OWN)
+            || header.fingerprint.as_slice() != expected_fingerprint
+        {
+            return None;
         }
+        let CacheBody {
+            domains,
+            third_party_domains,
+            window_domains,
+            block,
+            block_always,
+            answer,
+            allow,
+            block_windows,
+            block_windows_always,
+            allow_windows,
+            allowed_pages,
+            no_hiding,
+            no_generic_hiding,
+            hiding_text,
+            hiding_entries,
+        } = postcard::from_bytes(rest).ok()?;
+
+        let text = hiding_text.as_str();
+        let mut hiding_filters = Vec::with_capacity(hiding_entries.len());
+        for (sites_start, sites_end, sel_start, sel_end, is_exception) in hiding_entries {
+            let sites = text.get(sites_start as usize..sites_end as usize)?;
+            let selector = text.get(sel_start as usize..sel_end as usize)?;
+            hiding_filters.push(HidingFilter {
+                sites,
+                selector,
+                is_exception,
+            });
+        }
+
+        let (hiding, block, domains, rest_rules) = thread::scope(|scope| {
+            let hiding = scope.spawn(|| Hiding::new(hiding_filters));
+            let block = scope.spawn(|| RuleSet::from_bytes(&block));
+            let domains = Hashes::new(domains);
+            let rest_rules = (|| -> Option<_> {
+                Some((
+                    Hashes::new(third_party_domains),
+                    RuleSet::from_bytes(&block_always)?,
+                    RuleSet::from_bytes(&answer)?,
+                    RuleSet::from_bytes(&allow)?,
+                    Hashes::new(window_domains),
+                    RuleSet::from_bytes(&block_windows)?,
+                    RuleSet::from_bytes(&block_windows_always)?,
+                    RuleSet::from_bytes(&allow_windows)?,
+                    RuleSet::from_bytes(&allowed_pages)?,
+                    RuleSet::from_bytes(&no_hiding)?,
+                    RuleSet::from_bytes(&no_generic_hiding)?,
+                ))
+            })();
+            (
+                hiding.join().ok(),
+                block.join().ok().flatten(),
+                domains,
+                rest_rules,
+            )
+        });
+        let (hiding, block) = (hiding?, block?);
+        let (
+            third_party_domains,
+            block_always,
+            answer,
+            allow,
+            window_domains,
+            block_windows,
+            block_windows_always,
+            allow_windows,
+            allowed_pages,
+            no_hiding,
+            no_generic_hiding,
+        ) = rest_rules?;
+
+        Some(Self {
+            domains,
+            third_party_domains,
+            block,
+            block_always,
+            answer,
+            allow,
+            window_domains,
+            block_windows,
+            block_windows_always,
+            allow_windows,
+            allowed_pages,
+            no_hiding,
+            no_generic_hiding,
+            hiding,
+        })
     }
 
     #[cfg(test)]

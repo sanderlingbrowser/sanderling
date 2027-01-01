@@ -210,6 +210,19 @@ impl Store {
         Ok(())
     }
 
+    /// Sanderling: commits with `Durability::None` without scheduling a periodic `StoreSaver`
+    /// `FlushFileBuffers` (`fsync`). Changes are visible to readers immediately and become durable
+    /// when `save()` is called or when the `Store` is cleanly closed/dropped. Intended for
+    /// throwaway caches such as the HTTP disk cache.
+    pub fn commit_non_durable(&self, mut change: WriteTransaction) -> Result<()> {
+        if self.is_in_memory() || change.set_durability(Durability::None).is_err() {
+            return self.commit_now(change);
+        }
+        change.commit()?;
+        self.has_changes.store(true, Ordering::Release);
+        Ok(())
+    }
+
     /// Returns once the change is on the disk.
     pub fn commit_now(&self, mut change: WriteTransaction) -> Result<()> {
         // This is the default, so there is nothing to do if it fails.

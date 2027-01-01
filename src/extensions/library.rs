@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use base64::prelude::{BASE64_STANDARD, Engine};
 use serde::{Deserialize, Serialize};
@@ -85,6 +86,14 @@ pub struct InstallQuestion {
     pub title: String,
     pub message: String,
     pub icon: Option<PathBuf>,
+}
+
+/// Sanderling: installed extensions read from disk off the main thread so startup can overlap
+/// extension I/O with window creation, GL setup, and `ServoBuilder::build()`.
+pub struct LoadedInstalled {
+    library: Library,
+    copied: Vec<(PathBuf, Result<Extension, String>)>,
+    programs: Vec<(String, Option<Result<Extension, String>>)>,
 }
 
 impl Library {
@@ -218,37 +227,151 @@ impl Drop for Candidate {
     }
 }
 
-impl Extensions {
-    /// Loads the extensions that the user has added, and those in the folders `copied`. One that
-    /// does not work is left out.
-    pub fn load_installed(&self, copied: Vec<PathBuf>) {
-        let library = Library::open(&self.storage_folder, copied);
-        library.clean_up(&self.storage_folder);
-        if let Some(error) = &library.error {
-            eprintln!("sanderling: {error}");
-        }
+impl LoadedInstalled {
+    /// Sanderling: opens the extension library, cleans up obsolete folders, and reads all enabled
+    /// extensions from disk (in parallel across scoped threads when multiple are installed).
+    pub fn read(storage_folder: &Path, copied: Vec<PathBuf>, language: &str) -> Self {
+        let library = Library::open(storage_folder, copied);
+        library.clean_up(storage_folder);
         let is_off = |folder: &PathBuf| {
-            let mut records = library.saved.extensions.values();
-            records
+            library
+                .saved
+                .extensions
+                .values()
                 .any(|it| !it.is_on && matches!(&it.place, Place::Folder(path) if path == folder))
         };
-        for folder in library.copied.iter().filter(|folder| !is_off(folder)) {
-            let extension = Extension::load(folder, &self.language);
-            if let Err(error) = extension.and_then(|extension| self.add(extension)) {
+        let copied_to_load: Vec<PathBuf> = library
+            .copied
+            .iter()
+            .filter(|folder| !is_off(folder))
+            .cloned()
+            .collect();
+        let programs_meta: Vec<(String, Option<PathBuf>)> = library
+            .saved
+            .extensions
+            .iter()
+            .filter(|(_, record)| record.is_program())
+            .map(|(id, record)| {
+                let folder = record.is_on.then(|| record.folder(storage_folder));
+                (id.clone(), folder)
+            })
+            .collect();
+
+        enum Task {
+            Copied(PathBuf),
+            Program(String, PathBuf),
+        }
+        let mut tasks = Vec::new();
+        for folder in &copied_to_load {
+            tasks.push(Task::Copied(folder.clone()));
+        }
+        for (id, folder) in &programs_meta {
+            if let Some(folder) = folder {
+                tasks.push(Task::Program(id.clone(), folder.clone()));
+            }
+        }
+
+        let run_task = |task: &Task| -> Result<Extension, String> {
+            match task {
+                Task::Copied(folder) => {
+                    Extension::load(folder, language).map_err(|error| error.to_string())
+                }
+                Task::Program(id, folder) => {
+                    Extension::load_program(folder, Some(id.clone()), language)
+                        .map_err(|error| error.to_string())
+                }
+            }
+        };
+
+        let results: Vec<Result<Extension, String>> = if tasks.len() <= 1 {
+            tasks.iter().map(run_task).collect()
+        } else {
+            let workers = tasks
+                .len()
+                .min(std::thread::available_parallelism().map_or(4, |n| n.get()))
+                .min(8);
+            let next_index = AtomicUsize::new(0);
+            let outputs: Vec<Mutex<Option<Result<Extension, String>>>> =
+                (0..tasks.len()).map(|_| Mutex::new(None)).collect();
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| loop {
+                        let idx = next_index.fetch_add(1, Ordering::Relaxed);
+                        let Some(task) = tasks.get(idx) else {
+                            break;
+                        };
+                        let result = run_task(task);
+                        *outputs[idx]
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner) = Some(result);
+                    });
+                }
+            });
+            outputs
+                .into_iter()
+                .map(|slot| {
+                    slot.into_inner()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .expect("every extension load task completed")
+                })
+                .collect()
+        };
+
+        let mut results = results.into_iter();
+        let copied = copied_to_load
+            .into_iter()
+            .map(|folder| (folder, results.next().expect("result for copied extension")))
+            .collect();
+        let programs = programs_meta
+            .into_iter()
+            .map(|(id, folder)| {
+                let loaded = folder.map(|_| results.next().expect("result for program extension"));
+                (id, loaded)
+            })
+            .collect();
+
+        Self {
+            library,
+            copied,
+            programs,
+        }
+    }
+}
+
+impl Extensions {
+    /// Sanderling: installs extensions previously read from disk by [`LoadedInstalled::read`].
+    pub fn install_loaded(&self, loaded: LoadedInstalled) {
+        if let Some(error) = &loaded.library.error {
+            eprintln!("sanderling: {error}");
+        }
+        for (folder, extension) in loaded.copied {
+            let added = extension
+                .map_err(|error| -> Box<dyn std::error::Error> { error.into() })
+                .and_then(|extension| self.add(extension));
+            if let Err(error) = added {
                 eprintln!("sanderling: could not load {}: {error}", folder.display());
             }
         }
-        for (id, record) in &library.saved.extensions {
-            if record.is_program() && self.is_unfinished(id) {
-                self.unfinished.borrow_mut().push(id.clone());
-            } else if record.is_on
-                && record.is_program()
-                && let Err(error) = self.load_record(id, record).and_then(|it| self.add(it))
-            {
-                eprintln!("sanderling: could not load the extension {id}: {error}");
+        for (id, extension) in loaded.programs {
+            if self.is_unfinished(&id) {
+                self.unfinished.borrow_mut().push(id);
+            } else if let Some(extension) = extension {
+                let added = extension
+                    .map_err(|error| -> Box<dyn std::error::Error> { error.into() })
+                    .and_then(|extension| self.add(extension));
+                if let Err(error) = added {
+                    eprintln!("sanderling: could not load the extension {id}: {error}");
+                }
             }
         }
-        *self.library.borrow_mut() = library;
+        *self.library.borrow_mut() = loaded.library;
+    }
+
+    /// Loads the extensions that the user has added, and those in the folders `copied`. One that
+    /// does not work is left out.
+    pub fn load_installed(&self, copied: Vec<PathBuf>) {
+        let loaded = LoadedInstalled::read(&self.storage_folder, copied, &self.language);
+        self.install_loaded(loaded);
     }
 
     fn load_record(

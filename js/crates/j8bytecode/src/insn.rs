@@ -215,9 +215,19 @@ impl Insn {
         self.0
     }
 
+    /// Sanderling: raw 12-bit opcode field without enum decoding, for hot comparisons.
+    #[expect(clippy::inline_always, reason = "single shift-and-mask bitfield extraction")]
+    #[inline(always)]
+    pub const fn raw_op(self) -> u16 {
+        ((self.0 >> 4) & 0xFFF) as u16
+    }
+
     /// The opcode, unchecked: `None` when the field names no instruction.
+    // Sanderling: force-inline `Insn::op` so hot decode loops fold `raw_op` + `Op::from_code`.
+    #[expect(clippy::inline_always, reason = "hot instruction opcode decode")]
+    #[inline(always)]
     pub const fn op(self) -> Option<Op> {
-        Op::from_code(((self.0 >> 4) & 0xFFF) as u16)
+        Op::from_code(self.raw_op())
     }
 
     /// Checks the opcode, the format bits and the reserved bits against the opcode's declaration.

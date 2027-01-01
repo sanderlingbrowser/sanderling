@@ -13,6 +13,7 @@ use embedder_traits::InputEventResult;
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use keyboard_types::{Key, NamedKey};
+use script_bindings::callback::HasCallbackHolder;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::PointerEventBinding::PointerEventMethods;
 use script_bindings::domstring::TracedDOMString;
@@ -41,7 +42,8 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::document::Document;
 use crate::dom::element::Element;
 use crate::dom::eventtarget::{
-    EventListeners, EventTarget, HAS_BUBBLING_LISTENER, HAS_CAPTURING_LISTENER, ListenerPhase,
+    CommonEventHandler, CompiledEventListener, EventListeners, EventTarget,
+    HAS_BUBBLING_LISTENER, HAS_CAPTURING_LISTENER, ListenerPhase,
 };
 use crate::dom::focusevent::FocusEvent;
 use crate::dom::globalscope::GlobalScope;
@@ -1626,11 +1628,33 @@ fn inner_invoke(
         };
 
         // Step 2.6 Let global be listener callback’s associated realm’s global object.
-        let global = compiled_listener.associated_global();
+        // Sanderling: reuse the listener's already-rooted incumbent `GlobalScope` on the
+        // same-realm fast path instead of calling `GlobalScope::from_object` + `DomRoot` churn.
+        let holder = match compiled_listener {
+            CompiledEventListener::Listener(listener) => listener.callback_holder(),
+            CompiledEventListener::Handler(CommonEventHandler::EventHandler(handler)) => {
+                handler.callback_holder()
+            },
+            CompiledEventListener::Handler(CommonEventHandler::ErrorEventHandler(handler)) => {
+                handler.callback_holder()
+            },
+            CompiledEventListener::Handler(CommonEventHandler::BeforeUnloadEventHandler(
+                handler,
+            )) => handler.callback_holder(),
+        };
+        let fallback_global;
+        let global: &GlobalScope = match holder.same_realm_global(cx) {
+            Some(same_realm) => same_realm,
+            None => {
+                fallback_global = compiled_listener.associated_global();
+                &fallback_global
+            },
+        };
 
         // Step 2.7-2.8 If global is a Window object, save its current event and (when not in a
         // shadow tree) set it to `event` in a single `set_current_event` call.
-        let current_event = global.downcast::<Window>().and_then(|window| {
+        let window = global.downcast::<Window>();
+        let current_event = window.and_then(|window| {
             if !invocation_target_in_shadow_tree {
                 window.set_current_event(Some(event))
             } else {
@@ -1666,7 +1690,7 @@ fn inner_invoke(
         event.set_in_passive_listener(false);
 
         // Step 2.13 If global is a Window object, then set global’s current event to currentEvent.
-        if let Some(window) = global.downcast::<Window>() {
+        if let Some(window) = window {
             window.set_current_event(current_event.as_deref());
         }
 

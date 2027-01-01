@@ -198,9 +198,10 @@ fn the_code_of_an_earlier_process_does_the_same() {
     let once = format!("{url}once");
     let (result, has_code) = visit(&once);
     assert!(!has_code);
-    // One that loaded its script once leaves none, so that it has code made for it alone.
-    assert_eq!(visit(&once), (result.clone(), false));
-    assert_eq!(visit(&url), (result.clone(), false));
+    // Sanderling: first-visit persistence saves compiled code on the first visit, so the second
+    // visit to `/once` already receives stored machine code.
+    assert_eq!(visit(&once), (result.clone(), true));
+    assert_eq!(visit(&url), (result.clone(), true));
     assert_eq!(visit(&once), (result.clone(), true));
     for _ in 0..3 {
         assert_eq!(visit(&url), (result.clone(), true));

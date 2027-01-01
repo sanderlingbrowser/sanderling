@@ -10,7 +10,7 @@ use servo::Downloader;
 use url::Url;
 
 use super::AdBlocker;
-use super::filters::{Filters, is_list};
+use super::filters::{CacheData, Filters, is_list};
 use crate::whole_file;
 
 const FOLDER: &str = "lists";
@@ -21,6 +21,8 @@ const LISTS: [(&str, &str); 2] = [
         "https://easylist.to/easylist/easyprivacy.txt",
     ),
 ];
+/// Sanderling: compiled binary cache of `Filters` stored in the writable data folder.
+const CACHE: &str = "filters.bin";
 /// What the lists themselves ask for.
 const UPDATE_AFTER: Duration = Duration::from_secs(4 * 24 * 3600);
 /// How long to wait after a failure.
@@ -58,13 +60,70 @@ impl Folders {
         }
     }
 
-    fn read(&self) -> Option<Filters> {
+    fn cache_path(&self) -> Option<PathBuf> {
+        self.data.as_ref().map(|folder| folder.join(CACHE))
+    }
+
+    /// Sanderling: fingerprints every candidate list file (existence, byte length, and mtime)
+    /// so any update or new bundled release invalidates the compiled cache automatically.
+    fn fingerprint(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(LISTS.len() * 2 * 24);
+        for folder in [&self.program, &self.data] {
+            for (name, _) in LISTS {
+                match folder
+                    .as_ref()
+                    .and_then(|dir| fs::metadata(dir.join(name)).ok())
+                {
+                    Some(meta) if meta.is_file() => {
+                        out.push(1);
+                        out.extend_from_slice(&meta.len().to_le_bytes());
+                        let (secs, nanos) = meta
+                            .modified()
+                            .ok()
+                            .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+                            .map_or((0u64, 0u32), |d| (d.as_secs(), d.subsec_nanos()));
+                        out.extend_from_slice(&secs.to_le_bytes());
+                        out.extend_from_slice(&nanos.to_le_bytes());
+                    }
+                    _ => out.push(0),
+                }
+            }
+        }
+        out
+    }
+
+    /// Sanderling: tries loading compiled filters from the binary cache first, falling back to
+    /// raw text parsing and returning data to persist the cache after waking waiting requests.
+    fn load_with_cache(&self) -> (Option<Filters>, Option<(PathBuf, CacheData, Vec<u8>)>) {
+        let fingerprint = self.fingerprint();
+        if let Some(cache_path) = self.cache_path()
+            && let Ok(bytes) = whole_file::read(&cache_path)
+            && let Some(filters) = Filters::from_cache_bytes(&bytes, &fingerprint)
+        {
+            return (Some(filters), None);
+        }
+        self.read_for_cache(fingerprint)
+    }
+
+    fn read_for_cache(
+        &self,
+        fingerprint: Vec<u8>,
+    ) -> (Option<Filters>, Option<(PathBuf, CacheData, Vec<u8>)>) {
         let texts: Vec<String> = LISTS
             .iter()
             .filter_map(|(name, _)| self.newest(name))
             .collect();
         let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
-        (!texts.is_empty()).then(|| Filters::read(&texts))
+        if texts.is_empty() {
+            return (None, None);
+        }
+        if let Some(cache_path) = self.cache_path() {
+            let (filters, cache_data) = Filters::read_for_cache(&texts);
+            let to_save = cache_data.map(|data| (cache_path, data, fingerprint));
+            (Some(filters), to_save)
+        } else {
+            (Some(Filters::read(&texts)), None)
+        }
     }
 
     /// The version that is newer, as a new release can come with newer ones.
@@ -118,9 +177,25 @@ fn version(text: &str) -> u64 {
         .unwrap_or_default()
 }
 
+/// Sanderling: publishes compiled filters to `AdBlocker` first (waking any waiting requests) and
+/// then writes the binary cache atomically in the background.
+fn publish_and_save(
+    blocker: &AdBlocker,
+    filters: Option<Filters>,
+    to_save: Option<(PathBuf, CacheData, Vec<u8>)>,
+) {
+    let shared = filters.map(Arc::new);
+    blocker.set_shared_filters(shared.clone());
+    if let (Some(filters), Some((cache_path, cache_data, fingerprint))) = (shared, to_save)
+        && let Some(bytes) = filters.to_cache_bytes(cache_data, fingerprint)
+    {
+        let _ = whole_file::write(&cache_path, &bytes);
+    }
+}
+
 /// Reads the lists on another thread.
 pub fn load(blocker: &Arc<AdBlocker>, folders: &Folders) {
-    if !blocker.is_on() || super::lock(&blocker.loaded).filters.is_some() {
+    if !blocker.is_on() || blocker.has_filters() {
         return;
     }
     blocker.begin_loading();
@@ -128,11 +203,12 @@ pub fn load(blocker: &Arc<AdBlocker>, folders: &Folders) {
     let thread = thread::Builder::new()
         .name("Filter lists".into())
         .spawn(move || {
-            let filters = std::panic::catch_unwind(|| folders.read()).unwrap_or_default();
+            let (filters, to_save) =
+                std::panic::catch_unwind(|| folders.load_with_cache()).unwrap_or_default();
             if filters.is_none() {
                 eprintln!("sanderling: there are no filter lists, so ads are not blocked");
             }
-            reader.set_filters(filters);
+            publish_and_save(&reader, filters, to_save);
         });
     if thread.is_err() {
         // Pages must not wait for ever.
@@ -156,7 +232,11 @@ pub fn keep_up_to_date(blocker: &Arc<AdBlocker>, folders: Folders, downloader: D
                     continue;
                 }
                 match folders.update(|url| downloader.get(url, LARGEST)) {
-                    Ok(true) => blocker.set_filters(folders.read()),
+                    Ok(true) => {
+                        let fingerprint = folders.fingerprint();
+                        let (filters, to_save) = folders.read_for_cache(fingerprint);
+                        publish_and_save(&blocker, filters, to_save);
+                    }
                     Ok(false) => {}
                     Err(error) => eprintln!("sanderling: filter lists: {error}"),
                 }

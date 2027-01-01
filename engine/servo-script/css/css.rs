@@ -13,6 +13,7 @@ use style::stylesheets::{CssRuleType, Origin, UrlExtraData};
 use style_traits::ParsingMode;
 use url::Url;
 
+use crate::dom::css::stylesheetcontentscache::active_css_error_reporter;
 use crate::dom::document::Document;
 
 pub(crate) static ANONYMOUS_CONTENT_URL_DATA: LazyLock<UrlExtraData> =
@@ -28,7 +29,9 @@ pub(crate) fn parser_context_for_document<'a>(
     url_data: &'a UrlExtraData,
 ) -> ParserContext<'a> {
     let quirks_mode = document.quirks_mode();
-    let error_reporter = document.window().css_error_reporter();
+    // Sanderling: gate CSS error reporting when DevTools/info logs are off.
+    let error_reporter = active_css_error_reporter(document.window())
+        .map(|reporter| reporter as &dyn ParseErrorReporter);
 
     ParserContext::new(
         Origin::Author,
@@ -37,7 +40,7 @@ pub(crate) fn parser_context_for_document<'a>(
         parsing_mode,
         quirks_mode,
         /* namespaces = */ Default::default(),
-        Some(error_reporter),
+        error_reporter,
         None,
         /* attr_taint = */ Default::default(),
     )

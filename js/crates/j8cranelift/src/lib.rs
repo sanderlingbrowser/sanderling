@@ -47,7 +47,9 @@ impl Default for Cranelift {
     fn default() -> Self {
         // A page whose scripts run for a moment only is done before the compiler helps, and while it works the scripts are slower. With 30, pages that make
         // thousands of elements in one go took a tenth longer.
-        Self { threshold: 400, patience: 1000, waits: false, behind: false }
+        // Sanderling: lower initial compile threshold (200 -> 100) and patience (150 -> 40 -> 16) so
+        // warm-up Closure helpers also JIT on Pass 1 and persist into Pass 2.
+        Self { threshold: 100, patience: 16, waits: false, behind: false }
     }
 }
 
@@ -118,26 +120,33 @@ impl Tier for Cranelift {
 
     fn script(&self, job: MachineJob) -> bool {
         // Compiling takes memory for each instruction. What is longer is mostly the outermost code of a whole library.
-        const LONGEST: usize = 8000;
-        if job.source.code.insns.len() > LONGEST {
+        // Sanderling: allow up to 16_000 instructions for linear-time Tier-1 Fastalloc (`!job.again`),
+        // while keeping 8_000 for backtracking Tier-2 Ion (`job.again`).
+        const LONGEST_FAST: usize = 16_000;
+        const LONGEST_OPT: usize = 8000;
+        let longest = if job.again { LONGEST_OPT } else { LONGEST_FAST };
+        if job.source.code.insns.len() > longest {
             return false;
         }
-        let Some(isa) = isa(true) else { return false };
+        // Sanderling: Use single-pass fastalloc for Tier-1 JS (`!job.again`) to cut JIT compile CPU,
+        // and backtracking Ion for Tier-2 JS (`job.again`) so hot functions get optimal codegen.
+        let Some(isa) = isa_for(if job.again { IsaKind::ScriptOpt } else { IsaKind::ScriptFast }) else { return false };
         /// What matters less counts as so many times as much work: that of a thread nobody waits for, and better code for what has some.
         const LATER: usize = 4;
         let key = job.key();
         let insns = job.source.code.insns.len() + job.callees.iter().map(|c| c.source.code.insns.len()).sum::<usize>();
         let work = insns * if self.behind { LATER } else { 1 } * if job.again { LATER } else { 1 };
+        let opted = job.again;
         let job: Job = Box::new(move |c: &mut Compiler, batch: &mut Batch| match job.is_wanted().then(|| c.script(isa, &job)).flatten() {
             Some((code, entries)) => {
                 let size = code.len();
                 batch.add([code, Vec::new()], move |at, memory| {
                     if let Some(shelf) = job.shelf.clone().and_then(|s| s.as_any().downcast::<Kept>().ok()) {
-                        shelf.keep(&job.source, &entries, job.sites, &script::merged(&job), &memory, at[0] - memory.base(), size);
+                        shelf.keep(&job.source, &entries, job.sites, &script::merged(&job), &memory, at[0] - memory.base(), size, opted);
                     }
                     let sites = script::merged(&job).iter().map(|m| Site::new(m.called.pc, Arc::clone(&m.called.source.code), m.up)).collect();
                     // SAFETY: the code is a function of that kind, and `Script` keeps to the rules.
-                    job.install(launcher().and_then(|launcher| unsafe { Machine::new(launcher, at[0], &entries, sites, Box::new(memory)) }));
+                    job.install(launcher().and_then(|launcher| unsafe { Machine::new(launcher, at[0], &entries, sites, Box::new(memory)) }).map(|m| m.with_opted(opted)));
                 });
             }
             None => job.install(None),
@@ -197,8 +206,8 @@ impl Batch {
     /// Functions wait for others only up to here.
     const FULL: usize = 64 << 10;
 
-    /// Or for so long after the first of them was taken on.
-    const SOON: Duration = Duration::from_millis(5);
+    /// Sanderling: publish Tier-1 batches within 2 ms (down from 5 ms) to reduce JIT latency.
+    const SOON: Duration = Duration::from_millis(2);
 
     fn add(&mut self, codes: [Vec<u8>; 2], install: impl FnOnce([usize; 2], Arc<Executable>) + 'static) {
         self.size += codes.iter().map(|c| c.len().next_multiple_of(Executable::ALIGN)).sum::<usize>();
@@ -340,30 +349,53 @@ impl Workers {
     }
 }
 
+/// Sanderling: Cranelift target ISA profiles. Tier-1 JS uses `single_pass` (Fastalloc)
+/// while Tier-2 JS, launcher stubs, and Wasm keep `backtracking` (Ion).
+#[derive(Clone, Copy)]
+enum IsaKind {
+    Wasm = 0,
+    ScriptOpt = 1,
+    ScriptFast = 2,
+}
+
 /// Code for this machine, or none if Cranelift has none for it: of WebAssembly, or of JavaScript (`script`).
 fn isa(script: bool) -> Option<&'static OwnedTargetIsa> {
-    static ISAS: [OnceLock<Option<OwnedTargetIsa>>; 2] = [const { OnceLock::new() }; 2];
+    isa_for(if script { IsaKind::ScriptOpt } else { IsaKind::Wasm })
+}
+
+/// Sanderling: Dual-ISA target lookup. `ScriptFast` and `ScriptOpt` share identical ABI,
+/// calling convention, frame pointers, pinned register, probestack, and CPU ISA flags;
+/// only `regalloc_algorithm` differs (`single_pass` vs `backtracking`).
+fn isa_for(kind: IsaKind) -> Option<&'static OwnedTargetIsa> {
+    static ISAS: [OnceLock<Option<OwnedTargetIsa>>; 3] = [const { OnceLock::new() }; 3];
+    let script = !matches!(kind, IsaKind::Wasm);
     // The code of scripts is as fast without the optimizer, which takes a third of the time: `Script` knows better what need not be done twice.
     let level = if script { "none" } else { "speed" };
-    ISAS[usize::from(script)].get_or_init(|| {
-        let mut flags = settings::builder();
-        for (name, value) in [
-            ("opt_level", level),
-            ("enable_verifier", if cfg!(debug_assertions) { "true" } else { "false" }),
-            // Windows gives a thread its stack page by page.
-            ("enable_probestack", "true"),
-            ("probestack_strategy", "inline"),
-            ("unwind_info", "false"),
-            // A tail call needs it.
-            ("preserve_frame_pointers", if script { "true" } else { "false" }),
-            // It holds the address of the registers of the function that runs.
-            ("enable_pinned_reg", if script { "true" } else { "false" }),
-        ] {
-            flags.set(name, value).ok()?;
-        }
-        cranelift_native::builder().ok()?.finish(settings::Flags::new(flags)).ok()
-    })
-    .as_ref()
+    let regalloc = match kind {
+        IsaKind::ScriptFast => "single_pass",
+        IsaKind::Wasm | IsaKind::ScriptOpt => "backtracking",
+    };
+    ISAS[kind as usize]
+        .get_or_init(|| {
+            let mut flags = settings::builder();
+            for (name, value) in [
+                ("opt_level", level),
+                ("regalloc_algorithm", regalloc),
+                ("enable_verifier", if cfg!(debug_assertions) { "true" } else { "false" }),
+                // Windows gives a thread its stack page by page.
+                ("enable_probestack", "true"),
+                ("probestack_strategy", "inline"),
+                ("unwind_info", "false"),
+                // A tail call needs it.
+                ("preserve_frame_pointers", if script { "true" } else { "false" }),
+                // It holds the address of the registers of the function that runs.
+                ("enable_pinned_reg", if script { "true" } else { "false" }),
+            ] {
+                flags.set(name, value).ok()?;
+            }
+            cranelift_native::builder().ok()?.finish(settings::Flags::new(flags)).ok()
+        })
+        .as_ref()
 }
 
 static LAUNCHER: OnceLock<Option<(Launcher, Executable)>> = OnceLock::new();
@@ -377,9 +409,12 @@ fn launcher() -> Option<&'static Launcher> {
 fn launcher_code() -> Option<&'static (Launcher, Executable)> {
     let made = LAUNCHER.get_or_init(|| {
         let isa = isa(true)?;
-        let make = |build: fn(&mut Function, &mut FunctionBuilderContext, CallConv, TargetFrontendConfig)| {
-            let mut context = Context::new();
-            build(&mut context.func, &mut FunctionBuilderContext::new(), convention(isa), isa.frontend_config());
+        // Sanderling: Reuse a single Context and FunctionBuilderContext across all launcher stubs.
+        let mut context = Context::new();
+        let mut frontend = FunctionBuilderContext::new();
+        let mut make = |build: fn(&mut Function, &mut FunctionBuilderContext, CallConv, TargetFrontendConfig)| {
+            context.clear();
+            build(&mut context.func, &mut frontend, convention(isa), isa.frontend_config());
             Compiler::finish(isa, &mut context)
         };
         let codes = [make(script::launch)?, make(script::careful)?, make(script::call)?, make(script::construct)?, make(script::getter)?, make(script::direct)?, make(script::direct_far)?, make(script::append)?, make(script::reach)?];
@@ -401,12 +436,33 @@ fn convention(isa: &OwnedTargetIsa) -> CallConv {
     if cfg!(target_arch = "x86_64") { CallConv::SystemV } else { isa.default_call_conv() }
 }
 
-#[derive(Default)]
 struct Compiler {
     frontend: FunctionBuilderContext,
+    /// Sanderling: Reused across compilations on this worker thread via `Context::clear()`
+    /// to avoid reallocating Cranelift's IR, CFG, dominator tree, loop analysis, and
+    /// `regalloc2::Ctx` arenas for every function.
+    context: Context,
+}
+
+impl Default for Compiler {
+    fn default() -> Self {
+        Self { frontend: FunctionBuilderContext::new(), context: Context::new() }
+    }
 }
 
 impl Compiler {
+    /// Sanderling: Reset reused compilation buffers after unusually large functions so a single
+    /// outlier compilation does not pin tens of MiB on a worker thread.
+    const MAX_RETAINED_CODE: usize = 256 << 10;
+    const MAX_RETAINED_INSTS: usize = 32_768;
+
+    fn trim_context(&mut self, code_len: usize) {
+        if code_len > Self::MAX_RETAINED_CODE || self.context.func.dfg.num_insts() > Self::MAX_RETAINED_INSTS {
+            self.context = Context::new();
+            self.frontend = FunctionBuilderContext::new();
+        }
+    }
+
     /// The machine code of `f` for calls, and that for entering its loops.
     fn compile(&mut self, isa: &OwnedTargetIsa, f: &WasmJitFunction<'_>) -> Option<[Vec<u8>; 2]> {
         let blocks = blocks::Blocks::new(f)?;
@@ -416,33 +472,41 @@ impl Compiler {
     }
 
     fn code(&mut self, isa: &OwnedTargetIsa, f: &WasmJitFunction<'_>, blocks: &blocks::Blocks, kind: Kind) -> Option<Vec<u8>> {
-        let mut context = Context::new();
-        context.func.signature = translate::entry(convention(isa));
-        let made = Translator::new(&mut context.func, &mut self.frontend, f, blocks, isa.frontend_config()).run(kind);
+        // Sanderling: Reuse the worker's Cranelift `Context` across compilations.
+        self.context.clear();
+        self.context.func.signature = translate::entry(convention(isa));
+        let made = Translator::new(&mut self.context.func, &mut self.frontend, f, blocks, isa.frontend_config()).run(kind);
         if made.is_none() {
             // It was left in the middle of a function.
             self.frontend = FunctionBuilderContext::new();
+            self.trim_context(0);
             return None;
         }
-        Self::finish(isa, &mut context)
+        let code = Self::finish(isa, &mut self.context);
+        self.trim_context(code.as_ref().map_or(0, Vec::len));
+        code
     }
 
     /// The machine code of a function of JavaScript, and the instructions it can be entered at.
     fn script(&mut self, isa: &OwnedTargetIsa, job: &MachineJob) -> Option<(Vec<u8>, Box<[u32]>)> {
-        let mut context = Context::new();
-        let entries = script::Script::new(&mut context.func, &mut self.frontend, job, convention(isa), isa.frontend_config()).and_then(script::Script::run);
+        // Sanderling: Reuse the worker's Cranelift `Context` across compilations.
+        self.context.clear();
+        let entries = script::Script::new(&mut self.context.func, &mut self.frontend, job, convention(isa), isa.frontend_config()).and_then(script::Script::run);
         let Some((entries, marks)) = entries else {
             // It may have been left in the middle of a function.
             self.frontend = FunctionBuilderContext::new();
+            self.trim_context(0);
             return None;
         };
-        tidy::shorten(&mut context.func);
-        let counts = window::carry(&mut context.func, &marks.counts, &marks.reads);
-        sink::sink(&mut context.func, &marks);
-        whole::whole(&mut context.func, counts);
-        tidy::tidy(&mut context.func);
-        tidy::unload(&mut context.func);
-        Some((Self::finish(isa, &mut context)?, entries))
+        tidy::shorten(&mut self.context.func);
+        let counts = window::carry(&mut self.context.func, &marks.counts, &marks.reads);
+        sink::sink(&mut self.context.func, &marks);
+        whole::whole(&mut self.context.func, counts);
+        tidy::tidy(&mut self.context.func);
+        tidy::unload(&mut self.context.func);
+        let code = Self::finish(isa, &mut self.context);
+        self.trim_context(code.as_ref().map_or(0, Vec::len));
+        Some((code?, entries))
     }
 
     fn finish(isa: &OwnedTargetIsa, context: &mut Context) -> Option<Vec<u8>> {
@@ -452,7 +516,11 @@ impl Compiler {
         }
         let code = context.compile(&**isa, &mut ControlPlane::default()).ok()?;
         // All addresses are constants: a relocation would be for a helper that this machine needs and we do not have.
-        code.buffer.relocs().is_empty().then(|| code.code_buffer().to_vec())
+        let bytes = code.buffer.relocs().is_empty().then(|| code.code_buffer().to_vec());
+        // Sanderling: Release `CompiledCode` immediately so a reused `Context` does not retain
+        // the emitted code buffer across jobs or while the worker thread is idle.
+        let _ = context.take_compiled_code();
+        bytes
     }
 }
 

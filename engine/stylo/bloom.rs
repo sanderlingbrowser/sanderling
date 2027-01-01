@@ -483,8 +483,13 @@ pub(crate) trait AtomExt {
 impl<Static: string_cache::StaticAtomSet> AtomExt for string_cache::Atom<Static> {
     #[inline]
     fn get_hash32(&self) -> u32 {
+        // Sanderling: mix folded 32-bit atom hash so short inline Atoms (<= 7 bytes) distribute
+        // uniformly across BloomFilter slots and subtree_filter bit positions. Must stay
+        // identical to `collect_selector_hashes` in `selectors/parser.rs` and
+        // `subtree_filter_bits` in `servo-script/dom/element/element.rs`.
         let hash64 = self.get_hash();
-        (hash64 >> 32) as u32 ^ (hash64 as u32)
+        let h = ((hash64 >> 32) as u32 ^ (hash64 as u32)).wrapping_mul(0x9e37_79b9);
+        h ^ (h >> 16)
     }
 }
 

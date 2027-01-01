@@ -98,10 +98,11 @@ impl<'scope> Scope<'scope, '_> {
     pub fn to_string(&mut self, v: Value<'scope>) -> Result<JsString<'scope>, Error> {
         Ok(match v.kind() {
             ValueKind::String(s) => s,
-            ValueKind::Undefined | ValueKind::Uninit => self.context.known_shapes.text(self.mc, "undefined"),
-            ValueKind::Null => self.context.known_shapes.text(self.mc, "null"),
-            ValueKind::Bool(true) => self.context.known_shapes.text(self.mc, "true"),
-            ValueKind::Bool(false) => self.context.known_shapes.text(self.mc, "false"),
+            // Sanderling: use pre-allocated primitive string singletons instead of probing `KnownShapes::texts`.
+            ValueKind::Undefined | ValueKind::Uninit => self.context.type_names[0],
+            ValueKind::Null => self.context.null_str,
+            ValueKind::Bool(true) => self.context.true_str,
+            ValueKind::Bool(false) => self.context.false_str,
             ValueKind::Number(x) => self.number_string(x),
             ValueKind::Symbol(_) => return Err(self.throw(ErrorKind::Type, "Cannot convert a Symbol value to a string")),
             ValueKind::BigInt(b) => self.string(&format!("{}", b.0)),

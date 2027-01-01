@@ -214,62 +214,103 @@ struct ResourceChannelManager {
     early_pages: Vec<(WebViewId, ServoUrl, Weak<CancellationListener>)>,
 }
 
-/// This returns a tuple HttpState and a private HttpState.
-fn create_http_states(
+/// Sanderling: creates the public `HttpState` and loads link guesses. `create_public_http_client`
+/// publishes the client to `preconnect` immediately so queued early preconnects run in parallel
+/// with `DiskCache`, `saved_cookies`, `HstsList`, and `LinkGuesses`. The private `HttpState` is
+/// created lazily on the first private-channel message.
+fn create_public_http_state(
     config_dir: Option<&Path>,
     ca_certificates: CACertificates<'static>,
     ignore_certificate_errors: bool,
     embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
-) -> (Arc<HttpState>, Arc<HttpState>) {
+) -> (Arc<HttpState>, Option<LinkGuesses>) {
     // Changed for Sanderling: passwords for HTTP sign-in are not kept on disk, as in Chrome.
     let auth_cache = AuthCache::default();
-    let hsts_list = config_dir
-        .and_then(|config_dir| servo_base::read_json_from_file(config_dir, "hsts_list.json").ok())
-        .unwrap_or_default();
-    let cookie_jar = config_dir
-        .and_then(crate::saved_cookies::load)
-        .unwrap_or_else(|| CookieStorage::new(MAX_COOKIES))
-        .watched();
-
     let override_manager = CertificateErrorOverrideManager::new();
+
+    // Sanderling: overlap DiskCache open, cookie jar decrypt/parse, HSTS + LinkGuesses load,
+    // and public TLS/client initialization (which drains queued preconnects via `make_public`
+    // immediately without waiting for disk/cookie loading or an unused private client).
+    let ((hsts_list, link_guesses), cookie_jar, public_http_cache, public_client) =
+        thread::scope(|scope| {
+            let cookies_handle = scope.spawn(|| {
+                config_dir
+                    .and_then(crate::saved_cookies::load)
+                    .unwrap_or_else(|| CookieStorage::new(MAX_COOKIES))
+                    .watched()
+            });
+            let disk_cache_handle = scope.spawn(|| HttpCache::new(HttpCacheAssignment::Public));
+            let small_files_handle = scope.spawn(|| {
+                let hsts = config_dir
+                    .and_then(|config_dir| {
+                        servo_base::read_json_from_file(config_dir, "hsts_list.json").ok()
+                    })
+                    .unwrap_or_default();
+                let guesses = LinkGuesses::load(config_dir);
+                (hsts, guesses)
+            });
+            let public_client = create_public_http_client(create_tls_config(
+                ca_certificates,
+                ignore_certificate_errors,
+                override_manager.clone(),
+            ));
+            (
+                small_files_handle
+                    .join()
+                    .unwrap_or_else(|_| (HstsList::default(), None)),
+                cookies_handle
+                    .join()
+                    .unwrap_or_else(|_| CookieStorage::new(MAX_COOKIES).watched()),
+                disk_cache_handle
+                    .join()
+                    .unwrap_or_else(|_| HttpCache::new(HttpCacheAssignment::Public)),
+                public_client,
+            )
+        });
+
     let http_state = HttpState {
         hsts_list: RwLock::new(hsts_list),
         cookie_jar: RwLock::new(cookie_jar),
         auth_cache: RwLock::new(auth_cache),
         cors_cache: RwLock::new(CorsCache::default()),
         history_states: RwLock::new(FxHashMap::default()),
-        http_cache: HttpCache::new(HttpCacheAssignment::Public),
-        client: create_public_http_client(create_tls_config(
-            ca_certificates.clone(),
-            ignore_certificate_errors,
-            override_manager.clone(),
-        )),
+        http_cache: public_http_cache,
+        client: public_client,
         override_manager,
-        embedder_proxy: embedder_proxy.clone(),
+        embedder_proxy,
         is_private: false,
     };
 
-    let override_manager = CertificateErrorOverrideManager::new();
-    let private_http_state = HttpState {
+    let http_state = Arc::new(http_state);
+    crate::cookie_access::use_state(&http_state);
+    (http_state, link_guesses)
+}
+
+/// Sanderling: created lazily on first private-channel message so public window startup never
+/// pays to build a second TLS config / HTTP client.
+fn create_private_http_state(
+    ca_certificates: CACertificates<'static>,
+    ignore_certificate_errors: bool,
+    embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
+) -> Arc<HttpState> {
+    let private_override_manager = CertificateErrorOverrideManager::new();
+    let private_client = create_http_client(create_tls_config(
+        ca_certificates,
+        ignore_certificate_errors,
+        private_override_manager.clone(),
+    ));
+    Arc::new(HttpState {
         hsts_list: RwLock::new(HstsList::default()),
         cookie_jar: RwLock::new(CookieStorage::new(MAX_COOKIES)),
         auth_cache: RwLock::new(AuthCache::default()),
         cors_cache: RwLock::new(CorsCache::default()),
         history_states: RwLock::new(FxHashMap::default()),
         http_cache: HttpCache::new(HttpCacheAssignment::Private),
-        client: create_http_client(create_tls_config(
-            ca_certificates,
-            ignore_certificate_errors,
-            override_manager.clone(),
-        )),
-        override_manager,
+        client: private_client,
+        override_manager: private_override_manager,
         embedder_proxy,
         is_private: true,
-    };
-
-    let http_state = Arc::new(http_state);
-    crate::cookie_access::use_state(&http_state);
-    (http_state, Arc::new(private_http_state))
+    })
 }
 
 impl ResourceChannelManager {
@@ -284,17 +325,18 @@ impl ResourceChannelManager {
         protocols: Arc<ProtocolRegistry>,
         embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
     ) {
-        let (public_http_state, private_http_state) = create_http_states(
+        let (public_http_state, link_guesses) = create_public_http_state(
             self.config_dir.as_deref(),
             self.ca_certificates.clone(),
             self.ignore_certificate_errors,
-            embedder_proxy,
+            embedder_proxy.clone(),
         );
-        if let Some(folder) = &self.config_dir {
-            crate::saved_cookies::keep_saved(Arc::downgrade(&public_http_state), folder.clone());
-        }
+        let mut private_http_state: Option<Arc<HttpState>> = None;
+        let _saved_cookies_guard = self.config_dir.as_ref().map(|folder| {
+            crate::saved_cookies::keep_saved(Arc::downgrade(&public_http_state), folder.clone())
+        });
 
-        self.link_guesses = LinkGuesses::load(self.config_dir.as_deref())
+        self.link_guesses = link_guesses
             .map(|guesses| (Arc::new(Mutex::new(guesses)), public_http_state.clone()));
 
         let mut rx_set = GenericReceiverSet::new();
@@ -344,15 +386,21 @@ impl ResourceChannelManager {
                                 self.process_report(
                                     report_chan,
                                     &public_http_state,
-                                    &private_http_state,
+                                    private_http_state.as_ref(),
                                 );
                                 continue;
                             } else {
                                 log::error!("memory reporter should only send CollectMemoryReport");
                             }
                         } else {
-                            let group = if id == private_id {
-                                &private_http_state
+                            let group: &Arc<HttpState> = if id == private_id {
+                                &*private_http_state.get_or_insert_with(|| {
+                                    create_private_http_state(
+                                        self.ca_certificates.clone(),
+                                        self.ignore_certificate_errors,
+                                        embedder_proxy.clone(),
+                                    )
+                                })
                             } else {
                                 assert_eq!(id, public_id);
                                 &public_http_state
@@ -372,11 +420,13 @@ impl ResourceChannelManager {
         &mut self,
         msg: ReportsChan,
         public_http_state: &Arc<HttpState>,
-        private_http_state: &Arc<HttpState>,
+        private_http_state: Option<&Arc<HttpState>>,
     ) {
         perform_memory_report(|ops| {
             let mut reports = public_http_state.memory_reports("public", ops);
-            reports.extend(private_http_state.memory_reports("private", ops));
+            if let Some(private_http_state) = private_http_state {
+                reports.extend(private_http_state.memory_reports("private", ops));
+            }
             reports.extend(vec![
                 Report {
                     path: path!["hsts-preload-list"],
@@ -549,6 +599,16 @@ impl ResourceChannelManager {
                         None,
                     )
                 },
+                FetchChannels::Preconnect => {
+                    // Sanderling: warm up DNS/TCP/TLS for `<link rel="preconnect">` in public
+                    // windows; private windows stay isolated from the global public pool.
+                    if !http_state.is_private {
+                        let url = request_builder.url.url();
+                        if matches!(url.scheme(), "http" | "https") {
+                            crate::preconnect::preconnect(url.as_url());
+                        }
+                    }
+                },
             },
             CoreResourceMsg::LeaveLink(tab, time) => {
                 if let Some(guesses) = self.link_guesses(http_state) {
@@ -657,47 +717,106 @@ impl ResourceChannelManager {
             },
             CoreResourceMsg::GetCookieStringForUrl(url, consumer, source, place) => {
                 let context = CookieContext::for_place(&place, &url);
-                let mut cookie_jar = http_state.cookie_jar.write();
-                cookie_jar.remove_expired_cookies_for_url(&url);
-                consumer.send_or_ignore(cookie_jar.cookies_for_url(&url, source, &context));
+                // Sanderling: shared-read fast path avoids serializing against HTTP requests.
+                let cookies = {
+                    let cookie_jar = http_state.cookie_jar.read();
+                    cookie_jar.cookies_for_url_readonly(&url, source, &context)
+                };
+                let cookies = match cookies {
+                    Some(cookies) => cookies,
+                    None => {
+                        let mut cookie_jar = http_state.cookie_jar.write();
+                        cookie_jar.remove_expired_cookies_for_url(&url);
+                        cookie_jar.cookies_for_url(&url, source, &context)
+                    },
+                };
+                consumer.send_or_ignore(cookies);
             },
             CoreResourceMsg::GetCookiesForUrl(url, consumer, source) => {
-                let mut cookie_jar = http_state.cookie_jar.write();
-                cookie_jar.remove_expired_cookies_for_url(&url);
-                let cookies = cookie_jar
-                    .cookies_data_for_url(&url, source, &CookieContext::unrestricted())
-                    .map(Serde)
-                    .collect();
+                let cookies = {
+                    let cookie_jar = http_state.cookie_jar.read();
+                    cookie_jar.cookies_data_for_url_readonly(
+                        &url,
+                        source,
+                        &CookieContext::unrestricted(),
+                    )
+                };
+                let cookies = match cookies {
+                    Some(cookies) => cookies.into_iter().map(Serde).collect(),
+                    None => {
+                        let mut cookie_jar = http_state.cookie_jar.write();
+                        cookie_jar.remove_expired_cookies_for_url(&url);
+                        cookie_jar
+                            .cookies_data_for_url(&url, source, &CookieContext::unrestricted())
+                            .map(Serde)
+                            .collect()
+                    },
+                };
                 consumer.send_or_ignore(cookies);
             },
             CoreResourceMsg::GetCookieDataForUrlAsync(cookie_store_id, url, name, place) => {
                 let context = CookieContext::for_place(&place, &url);
-                let mut cookie_jar = http_state.cookie_jar.write();
-                cookie_jar.remove_expired_cookies_for_url(&url);
-                let cookie = cookie_jar
-                    .query_cookies(&url, name, &context)
-                    .into_iter()
-                    .map(Serde)
-                    .next();
-                cookie_jar.send_response(cookie_store_id, CookieData::Get(cookie));
+                let fast = {
+                    let cookie_jar = http_state.cookie_jar.read();
+                    cookie_jar
+                        .query_cookies_readonly(&url, name.as_deref(), &context)
+                        .map(|cookies| {
+                            let cookie = cookies.into_iter().map(Serde).next();
+                            cookie_jar.send_response(cookie_store_id, CookieData::Get(cookie));
+                        })
+                };
+                if fast.is_none() {
+                    let mut cookie_jar = http_state.cookie_jar.write();
+                    cookie_jar.remove_expired_cookies_for_url(&url);
+                    let cookie = cookie_jar
+                        .query_cookies(&url, name, &context)
+                        .into_iter()
+                        .map(Serde)
+                        .next();
+                    cookie_jar.send_response(cookie_store_id, CookieData::Get(cookie));
+                }
             },
             CoreResourceMsg::GetAllCookieDataForUrlAsync(cookie_store_id, url, name, place) => {
                 let context = CookieContext::for_place(&place, &url);
-                let mut cookie_jar = http_state.cookie_jar.write();
-                cookie_jar.remove_expired_cookies_for_url(&url);
-                let cookies = cookie_jar
-                    .query_cookies(&url, name, &context)
-                    .into_iter()
-                    .map(Serde)
-                    .collect();
-                cookie_jar.send_response(cookie_store_id, CookieData::GetAll(cookies));
+                let fast = {
+                    let cookie_jar = http_state.cookie_jar.read();
+                    cookie_jar
+                        .query_cookies_readonly(&url, name.as_deref(), &context)
+                        .map(|cookies| {
+                            let cookies = cookies.into_iter().map(Serde).collect();
+                            cookie_jar.send_response(cookie_store_id, CookieData::GetAll(cookies));
+                        })
+                };
+                if fast.is_none() {
+                    let mut cookie_jar = http_state.cookie_jar.write();
+                    cookie_jar.remove_expired_cookies_for_url(&url);
+                    let cookies = cookie_jar
+                        .query_cookies(&url, name, &context)
+                        .into_iter()
+                        .map(Serde)
+                        .collect();
+                    cookie_jar.send_response(cookie_store_id, CookieData::GetAll(cookies));
+                }
             },
             CoreResourceMsg::EmbedderGetCookiesForUrl(operation_id, url, source) => {
-                let mut cookie_jar = http_state.cookie_jar.write();
-                cookie_jar.remove_expired_cookies_for_url(&url);
-                let cookies: Vec<Cookie<'static>> = cookie_jar
-                    .cookies_data_for_url(&url, source, &CookieContext::unrestricted())
-                    .collect();
+                let cookies = {
+                    let cookie_jar = http_state.cookie_jar.read();
+                    cookie_jar.cookies_data_for_url_readonly(
+                        &url,
+                        source,
+                        &CookieContext::unrestricted(),
+                    )
+                };
+                let cookies: Vec<Cookie<'static>> = match cookies {
+                    Some(cookies) => cookies,
+                    None => {
+                        let mut cookie_jar = http_state.cookie_jar.write();
+                        cookie_jar.remove_expired_cookies_for_url(&url);
+                        cookie_jar
+                            .cookies_data_for_url(&url, source, &CookieContext::unrestricted())
+                            .collect()
+                    },
+                };
                 http_state.embedder_proxy.send(
                     NetToEmbedderMsg::EmbedderCookieOperationResponseWithCookies(
                         operation_id,

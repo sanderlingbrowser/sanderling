@@ -2,8 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::Cell;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use dom_struct::dom_struct;
 use embedder_traits::{EmbedderMsg, ScreenMetrics};
@@ -22,15 +21,12 @@ pub(crate) struct Screen {
     reflector_: Reflector,
     window: Dom<Window>,
     orientation: MutNullableDom<ScreenOrientation>,
-    /// Sanderling: the last answer of the embedder, and when it came.
-    #[no_trace]
-    #[ignore_malloc_size_of = "Holds nothing on the heap"]
-    metrics: Cell<Option<(ScreenMetrics, Instant)>>,
 }
 
-/// Sanderling: scripts read these properties one after the other, and each question goes to another
-/// process and back.
-const METRICS_ARE_NEW: Duration = Duration::from_secs(1);
+/// Sanderling: scripts read these properties one after the other across frames, and each question
+/// goes to another process and back. Shared per `WebView` on [`Window`] and invalidated immediately
+/// on resize/move.
+const METRICS_ARE_NEW: Duration = Duration::from_secs(10);
 
 impl Screen {
     fn new_inherited(window: &Window) -> Screen {
@@ -38,7 +34,6 @@ impl Screen {
             reflector_: Reflector::new(),
             window: Dom::from_ref(window),
             orientation: Default::default(),
-            metrics: Default::default(),
         }
     }
 
@@ -48,9 +43,7 @@ impl Screen {
 
     /// Retrives [`ScreenMetrics`] from the embedder.
     fn screen_metrics(&self) -> ScreenMetrics {
-        if let Some((metrics, since)) = self.metrics.get() &&
-            since.elapsed() < METRICS_ARE_NEW
-        {
+        if let Some(metrics) = self.window.cached_screen_metrics(METRICS_ARE_NEW) {
             return metrics;
         }
         let (sender, receiver) = generic_channel::channel().expect("Failed to create IPC channel!");
@@ -61,13 +54,13 @@ impl Screen {
         ));
 
         let metrics = receiver.recv().unwrap_or_default();
-        self.metrics.set(Some((metrics, Instant::now())));
+        self.window.set_cached_screen_metrics(metrics);
         metrics
     }
 
     /// Sanderling: the window may be on another screen now.
     pub(crate) fn forget_metrics(&self) {
-        self.metrics.set(None);
+        self.window.forget_window_and_screen_metrics();
     }
 }
 

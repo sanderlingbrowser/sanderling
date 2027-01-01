@@ -14,6 +14,7 @@ use servo_arc::Arc;
 use servo_url::ServoUrl;
 use smallvec::SmallVec;
 use style::context::QuirksMode;
+use style::error_reporting::ParseErrorReporter;
 use style::properties::{
     Importance, LonghandId, PropertyDeclaration, PropertyDeclarationBlock, PropertyDeclarationId,
     PropertyId, ShorthandId, SourcePropertyDeclaration, parse_one_declaration_into,
@@ -26,6 +27,7 @@ use style_traits::ParsingMode;
 
 use super::cssrule::CSSRule;
 use super::fast_parse::{self, FastParseResult};
+use super::stylesheetcontentscache::active_css_error_reporter;
 use crate::dom::bindings::codegen::Bindings::CSSStyleDeclarationBinding::CSSStyleDeclarationMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
@@ -751,7 +753,8 @@ impl CSSStyleDeclaration {
             &value.str(),
             Origin::Author,
             &base_url,
-            Some(window.css_error_reporter()),
+            // Sanderling: gate CSS error reporting when DevTools/info logs are off.
+            active_css_error_reporter(&window).map(|reporter| reporter as &dyn ParseErrorReporter),
             ParsingMode::DEFAULT,
             quirks_mode,
             CssRuleType::Style,
@@ -1117,7 +1120,9 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
                     parse_style_attribute(
                         &value.str(),
                         &base_url,
-                        Some(window.css_error_reporter()),
+                        // Sanderling: gate CSS error reporting when DevTools/info logs are off.
+                        active_css_error_reporter(&window)
+                            .map(|reporter| reporter as &dyn ParseErrorReporter),
                         quirks_mode,
                         CssRuleType::Style,
                     )
@@ -1178,7 +1183,9 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
                 let new_pdb = parse_style_attribute(
                     &value.str(),
                     &base_url,
-                    Some(window.css_error_reporter()),
+                    // Sanderling: gate CSS error reporting when DevTools/info logs are off.
+                    active_css_error_reporter(&window)
+                        .map(|reporter| reporter as &dyn ParseErrorReporter),
                     quirks_mode,
                     CssRuleType::Style,
                 );

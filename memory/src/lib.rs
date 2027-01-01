@@ -152,6 +152,16 @@ pub fn size_of_block(address: usize) -> usize {
     REGION.find(address).map_or(0, |page| page.size_at(address))
 }
 
+/// Sanderling: returns `(block_start, block_size, is_mine_committed)` for the block containing
+/// `address`, or `None` if `address` is outside allocated memory. When `is_mine_committed` is
+/// `true`, the block lies inside a fully committed, whole (`given == 0`) page owned exclusively
+/// by this thread's heap, so this thread can read it directly without a kernel probe provided no
+/// allocator calls occur between this check and the read.
+#[inline]
+pub fn block_info(address: usize) -> Option<(usize, usize, bool)> {
+    REGION.find(address).and_then(|page| page.block_info(address))
+}
+
 /// Whether an address is in memory that this allocator has given out, or could.
 #[inline]
 pub fn is_ours(address: usize) -> bool {

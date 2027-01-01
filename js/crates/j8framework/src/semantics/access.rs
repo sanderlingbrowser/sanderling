@@ -168,7 +168,98 @@ impl<'scope> Scope<'scope, '_> {
 
     /// `o[key] = v` for an object that is no array, if that runs no script and there is no error: true if it is done.
     pub fn put_quietly(&mut self, o: JsObject<'scope>, key: Value<'scope>, v: Value<'scope>) -> bool {
-        if !o.is_plain() || o.is_array() || !matches!(self.find_keyed(o, key), Some(None | Some(Slot::Data(_)))) {
+        if !o.is_plain() || o.is_array() {
+            return false;
+        }
+        // Sanderling: single-pass fast path for string keys on ordinary objects (avoids the
+        // triple/quadruple property lookup + double prototype walk of `find_keyed` + `object_set`
+        // + `ordinary_put`). `has_ordinary_properties()` excludes Proxy, Exotic, Resolving,
+        // Unmade, Array, TypedArray, namespaces, Arguments, and boxed String objects.
+        if let ValueKind::String(s) = key.kind()
+            && o.has_ordinary_properties()
+        {
+            let k: &str = &s;
+            let not_proto = k.len() != 9 || k != "__proto__";
+            let protos_allow = |o: JsObject<'scope>| -> bool {
+                let mut cur = o.proto();
+                while let Some(proto) = cur {
+                    if !proto.has_ordinary_properties() {
+                        return false;
+                    }
+                    let p_props = proto.props();
+                    // Sanderling: skip searching ordinary shaped prototypes that have no
+                    // non-writable/accessor property other than `"__proto__"` (e.g. `Object.prototype`).
+                    let skip = match p_props.shape_ref() {
+                        Some(shape) => not_proto && !shape.has_other_non_writable(),
+                        None => !p_props.is_dict(),
+                    };
+                    if !skip
+                        && let Some((_, p)) = p_props.lookup(k)
+                    {
+                        if !p.writable || !matches!(p.slot, Slot::Data(_)) {
+                            return false;
+                        }
+                        break;
+                    }
+                    cur = proto.proto();
+                }
+                true
+            };
+            let props = o.props();
+            if let Some(shape) = props.shape_ref() {
+                if let Some(i) = shape.find(k) {
+                    return shape.attrs(i).writable() && props.write_data(self.mc, i, v);
+                }
+                if o.non_extensible() || !protos_allow(o) {
+                    return false;
+                }
+                // Sanderling: push directly to the child shape without re-running `Shape::find(k)`
+                // via `o.store_str` -> `o.define` while within `Shape::MAX_FAST`.
+                if shape.len() < crate::Shape::MAX_FAST {
+                    let to = shape.child(self.mc, k, crate::Attrs::PLAIN);
+                    o.push_to(self.mc, to, Slot::Data(v));
+                    return true;
+                }
+                o.store_str(self.mc, k, Property::data(v));
+                return true;
+            }
+            if props.is_dict() {
+                // Sanderling: single-pass `Dict::put_data` (one `borrow_mut` + one hash) when
+                // inserting a new key is permitted and needs no digit/watch bookkeeping.
+                if !o.non_extensible()
+                    && o.flags() & (crate::Object::FLAG_WATCHED | crate::Object::FLAG_GLOBAL) == 0
+                    && (o.digit_keys() || !k.as_bytes().first().is_some_and(u8::is_ascii_digit))
+                    && protos_allow(o)
+                {
+                    return props.put_dict_data(self.mc, k, v).unwrap_or(false);
+                }
+                if let Some((i, prop)) = props.lookup(k) {
+                    if prop.writable && matches!(prop.slot, Slot::Data(_)) {
+                        props.set_slot(self.mc, i, Slot::Data(v));
+                        return true;
+                    }
+                    return false;
+                }
+                if o.non_extensible() || !protos_allow(o) {
+                    return false;
+                }
+                o.store_str(self.mc, k, Property::data(v));
+                return true;
+            }
+            // Empty non-dict plain object (`shape == None && !is_dict()`): no own properties yet.
+            if o.non_extensible() || !protos_allow(o) {
+                return false;
+            }
+            if let Some(proto) = o.proto() {
+                let root = proto.get().root_shape(self.mc);
+                let to = root.get().get().child(self.mc, k, crate::Attrs::PLAIN);
+                o.push_to(self.mc, to, Slot::Data(v));
+                return true;
+            }
+            o.store_str(self.mc, k, Property::data(v));
+            return true;
+        }
+        if !matches!(self.find_keyed(o, key), Some(None | Some(Slot::Data(_)))) {
             return false;
         }
         match key.kind() {

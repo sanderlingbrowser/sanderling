@@ -24,6 +24,9 @@ use crate::dom::storageevent::StorageEvent;
 use crate::dom::window::Window;
 use crate::event_loop::known_storage::{self, Area};
 
+/// Sanderling: maximum origin storage size (bytes) to snapshot in a single `GetAll` IPC.
+const GET_ALL_MAX_BYTES: usize = 512 * 1024;
+
 #[dom_struct]
 pub(crate) struct Storage {
     reflector_: Reflector,
@@ -68,11 +71,46 @@ impl Storage {
         }
     }
 
+    /// Sanderling: populate `known_storage` with a full origin snapshot in a single IPC if this
+    /// area is not yet snapshotted and has not exceeded `GET_ALL_MAX_BYTES`.
+    fn try_snapshot_all(&self, area: &Area) -> bool {
+        if !known_storage::should_snapshot(area) {
+            return false;
+        }
+
+        let (sender, receiver) =
+            generic_channel::channel(self.global().time_profiler_chan().clone()).unwrap();
+        self.send_storage_msg(WebStorageThreadMsg::GetAll(
+            sender,
+            self.storage_type,
+            self.webview_id(),
+            self.get_immutable_origin(),
+            GET_ALL_MAX_BYTES,
+        ))
+        .unwrap();
+        match receiver.recv().unwrap() {
+            Some(entries) => {
+                known_storage::keep_all(area, entries);
+                true
+            },
+            None => {
+                known_storage::note_too_large(area);
+                false
+            },
+        }
+    }
+
     /// Sanderling: the names of all items, sorted. The number of items and single names come from
     /// this too, as scripts mostly go through all of them.
     fn with_names<R>(&self, get: impl Fn(&[String]) -> R) -> R {
         let area = self.area();
         if let Some(result) = known_storage::names(&area, &get) {
+            return result;
+        }
+
+        if self.try_snapshot_all(&area) &&
+            let Some(result) = known_storage::names(&area, &get)
+        {
             return result;
         }
 
@@ -113,6 +151,12 @@ impl StorageMethods<crate::DomTypeHolder> for Storage {
         let name = String::from(name);
         let area = self.area();
         if let Some(value) = known_storage::item(&area, &name) {
+            return value.map(DOMString::from);
+        }
+
+        if self.try_snapshot_all(&area) &&
+            let Some(value) = known_storage::item(&area, &name)
+        {
             return value.map(DOMString::from);
         }
 
@@ -169,9 +213,17 @@ impl StorageMethods<crate::DomTypeHolder> for Storage {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-storage-removeitem>
     fn RemoveItem(&self, name: DOMString) {
+        let name = String::from(name);
+        let area = self.area();
+        // Sanderling: if `known_storage` already knows `name` is absent (directly or via a
+        // complete snapshot / cached key list), skip the synchronous IPC — per spec, removing a
+        // non-existent key does nothing and broadcasts no `storage` event.
+        if matches!(known_storage::item(&area, &name), Some(None)) {
+            return;
+        }
+
         let (sender, receiver) =
             generic_channel::channel(self.global().time_profiler_chan().clone()).unwrap();
-        let name = String::from(name);
 
         let msg = WebStorageThreadMsg::RemoveItem(
             sender,
@@ -182,7 +234,7 @@ impl StorageMethods<crate::DomTypeHolder> for Storage {
         );
         self.send_storage_msg(msg).unwrap();
         let old_value = receiver.recv().unwrap();
-        known_storage::note_change(&self.area(), name.clone(), None);
+        known_storage::note_change(&area, name.clone(), None);
         if let Some(old_value) = old_value {
             self.broadcast_change_notification(Some(name), Some(old_value), None);
         }
@@ -190,6 +242,13 @@ impl StorageMethods<crate::DomTypeHolder> for Storage {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-storage-clear>
     fn Clear(&self) {
+        let area = self.area();
+        // Sanderling: skip the synchronous storage IPC when `known_storage` already knows this
+        // storage area is empty (nothing changes and no `storage` event would be broadcast).
+        if known_storage::is_empty(&area) {
+            return;
+        }
+
         let (sender, receiver) =
             generic_channel::channel(self.global().time_profiler_chan().clone()).unwrap();
 
@@ -201,7 +260,7 @@ impl StorageMethods<crate::DomTypeHolder> for Storage {
         ))
         .unwrap();
         let has_changed = receiver.recv().unwrap();
-        known_storage::note_clear(&self.area());
+        known_storage::note_clear(&area);
         if has_changed {
             self.broadcast_change_notification(None, None, None);
         }

@@ -15,8 +15,10 @@ use net_traits::cookie_context::FramePlace;
 use servo_base::id::WebViewId;
 use servo_url::ServoUrl;
 
-/// A script that runs for long may wait for a cookie of another page.
-const LONGEST: Duration = Duration::from_millis(50);
+/// Sanderling: upper bound on cookie cache freshness across tasks (HTTP `Set-Cookie` responses,
+/// navigation/constellation messages, and local `document.cookie` / `CookieStore` writes
+/// invalidate immediately).
+const LONGEST: Duration = Duration::from_millis(250);
 
 struct Known {
     webview_id: WebViewId,

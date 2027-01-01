@@ -462,10 +462,10 @@ impl<'scope> JsStr<'scope> {
         .map_err(|_| StringTooLong)
     }
 
+    #[inline]
     fn write(to: Tail<'_>, from: &[u8]) -> usize {
-        for (t, &b) in to.iter_mut().zip(from) {
-            t.write(b);
-        }
+        // Sanderling: bulk-copy bytes with `write_copy_of_slice` instead of a byte loop.
+        to[..from.len()].write_copy_of_slice(from);
         from.len()
     }
 
@@ -500,7 +500,10 @@ impl<'scope> JsStr<'scope> {
         let units = if ascii { s.len() } else { s.encode_utf16().count() };
         Self::try_own(mc, s.len(), units, s.len(), false, max_units, |bytes, wide| {
             Self::write(bytes, s.as_bytes());
-            Self::write_units(wide, s.encode_utf16());
+            // Sanderling: for ASCII strings `wide` is empty, so skip `write_units`/`encode_utf16`.
+            if !ascii && !wide.is_empty() {
+                Self::write_units(wide, s.encode_utf16());
+            }
         })
     }
 

@@ -12,9 +12,10 @@ use std::ptr::NonNull;
 use js::context::JSContext;
 use js::glue::{CreateJobQueue, DeleteJobQueue, JobQueueTraps, RustJobQueue};
 use js::jsapi::{
-    GetExecutionGlobalFromJSMicroTask, GetPromiseUserInputEventHandlingState, IsJSMicroTask,
-    JSContext as RawJSContext, JSTracer, MaybeGetPromiseFromJSMicroTask, MutableHandleObject,
-    PromiseUserInputEventHandlingState, ToMaybeWrappedJSMicroTask,
+    GetExecutionGlobalFromJSMicroTask, GetPromiseUserInputEventHandlingState,
+    GetScriptedCallerGlobal, IsJSMicroTask, JSContext as RawJSContext, JSTracer,
+    MaybeGetPromiseFromJSMicroTask, MutableHandleObject, PromiseUserInputEventHandlingState,
+    ToMaybeWrappedJSMicroTask,
 };
 use js::jsval::{JSVal, PrivateValue};
 use js::panic::wrap_panic;
@@ -107,9 +108,21 @@ unsafe extern "C" fn get_host_defined_data(
 #[allow(unsafe_code)]
 /// <https://searchfox.org/firefox-main/rev/446c6e609dbd7c355c2fb27209dfe4833211991f/xpcom/base/CycleCollectedJSContext.cpp#199>
 unsafe extern "C" fn get_host_defined_global(
-    _cx: *mut RawJSContext,
+    cx: *mut RawJSContext,
     out: MutableHandleObject,
 ) -> bool {
+    // Sanderling: fast path for non-isolated-world JS on the stack (99.9% of Promises).
+    // `GlobalScope::incumbent()` would just call `GetScriptedCallerGlobal`, push/pop a
+    // `DomRoot<GlobalScope>`, and return the exact same reflector `JSObject`. Isolated-world
+    // globals still fall back so they resolve to the page's `GlobalScope` reflector.
+    if !cx.is_null() {
+        let global = unsafe { GetScriptedCallerGlobal(cx) };
+        if !global.is_null() && !script_bindings::isolated_world::is_world_global(global) {
+            out.set(global);
+            return true;
+        }
+    }
+
     wrap_panic(&mut || {
         let Some(incumbent_global) = GlobalScope::incumbent() else {
             return;
@@ -285,11 +298,16 @@ pub(crate) fn job_queue_microtask_checkpoint(
                 let mut realm = AutoRealm::new_from_handle(cx, execution_global.handle());
                 let _ = unsafe { RunJSMicroTask(&mut realm, js_micro_task.handle()) };
             };
-            if incumbent_global.get().is_null() {
+            let incumbent = incumbent_global.get();
+            if incumbent.is_null() {
                 r();
-            } else {
-                let global_scope = unsafe { GlobalScope::from_object(incumbent_global.get()) };
+            } else if incumbent == execution_global.get() {
+                // Sanderling: 99.9% of microtasks run in the same realm that queued them; reuse
+                // `&global_scope` instead of calling `GlobalScope::from_object` a second time.
                 run_a_callback::<DomTypeHolder, _>(&global_scope, r);
+            } else {
+                let incumbent_scope = unsafe { GlobalScope::from_object(incumbent) };
+                run_a_callback::<DomTypeHolder, _>(&incumbent_scope, r);
             }
         });
     }

@@ -3,6 +3,7 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::TypeId;
@@ -171,6 +172,7 @@ impl ExecutionData {
             *count += 1;
             i
         };
+        // Sanderling: decode `w.op()` once per instruction (eliminating the redundant `Self::is_call(w)` decode).
         let feedback = code
             .insns
             .iter()
@@ -186,24 +188,23 @@ impl ExecutionData {
                     Some(Op::LoadNewTarget) => asks_target = true,
                     _ => {}
                 }
-                if Self::is_call(w) {
+                if matches!(op, Some(Op::Call | Op::CallNamed | Op::CallGlobal | Op::Construct)) {
                     calls += 1;
                 }
-                (op, calls)
-            })
-            .map(|(op, calls)| match op {
-                Some(Op::Call) => calls - 1,
-                Some(Op::GetNamed | Op::SetNamed | Op::SetNamedSloppy | Op::DefineNamed | Op::CallNamed) => next(&mut properties),
-                Some(Op::LoadGlobal | Op::LoadGlobalTypeof | Op::StoreGlobal | Op::StoreGlobalSloppy | Op::CallGlobal) => next(&mut globals),
-                Some(Op::LoadModule) => next(&mut imports),
-                Some(Op::GetKeyed | Op::SetKeyed | Op::SetKeyedSloppy) => next(&mut kinds),
-                Some(Op::NewClosure | Op::NewObject | Op::NewObjectEmpty | Op::NewArray | Op::NewArrayEmpty | Op::NewFunctionContext | Op::NewBlockContext | Op::Construct) => next(&mut images),
-                Some(op) => match op.spec().feedback() {
-                    FeedbackKind::TypeHistory => next(&mut types),
-                    FeedbackKind::LoopCounter => next(&mut loops),
-                    _ => NO_IC,
-                },
-                None => NO_IC,
+                match op {
+                    Some(Op::Call) => calls - 1,
+                    Some(Op::GetNamed | Op::SetNamed | Op::SetNamedSloppy | Op::DefineNamed | Op::CallNamed) => next(&mut properties),
+                    Some(Op::LoadGlobal | Op::LoadGlobalTypeof | Op::StoreGlobal | Op::StoreGlobalSloppy | Op::CallGlobal) => next(&mut globals),
+                    Some(Op::LoadModule) => next(&mut imports),
+                    Some(Op::GetKeyed | Op::SetKeyed | Op::SetKeyedSloppy) => next(&mut kinds),
+                    Some(Op::NewClosure | Op::NewObject | Op::NewObjectEmpty | Op::NewArray | Op::NewArrayEmpty | Op::NewFunctionContext | Op::NewBlockContext | Op::Construct) => next(&mut images),
+                    Some(op) => match op.spec().feedback() {
+                        FeedbackKind::TypeHistory => next(&mut types),
+                        FeedbackKind::LoopCounter => next(&mut loops),
+                        _ => NO_IC,
+                    },
+                    None => NO_IC,
+                }
             })
             .collect();
         let forwards = forwards_args
@@ -212,7 +213,7 @@ impl ExecutionData {
                 let checks = matches!(w.op(), Some(Op::FindConstructor | Op::CheckSuperConstructor | Op::CheckSuperNotCalled | Op::CheckSuperCalled | Op::JumpIfTrue | Op::JumpIfUndefined | Op::JumpIfNotUndefined | Op::JumpIfReceiver | Op::ConstructForward | Op::Return));
                 checks || matches!(w.op(), Some(Op::LoadNewTarget | Op::LoadHole | Op::LoadUndefined | Op::Mov | Op::ContextOf))
             });
-        let generator = code.insns.iter().take(4).find(|w| w.op() == Some(Op::LoadNewTarget)).map(|w| w.d());
+        let generator = code.insns.iter().take(4).find(|w| w.raw_op() == Op::LoadNewTarget.code()).map(|w| w.d());
         Self {
             code: Arc::clone(code),
             feedback,
@@ -267,8 +268,14 @@ impl ExecutionData {
     }
 
     /// Whether there is call feedback for the instruction.
+    // Sanderling: compare raw 12-bit opcodes directly to avoid `Op::from_code` table decode.
+    #[inline]
     fn is_call(w: &j8bytecode::Insn) -> bool {
-        matches!(w.op(), Some(Op::Call | Op::CallNamed | Op::CallGlobal | Op::Construct))
+        const CALL: u16 = Op::Call.code();
+        const CALL_NAMED: u16 = Op::CallNamed.code();
+        const CALL_GLOBAL: u16 = Op::CallGlobal.code();
+        const CONSTRUCT: u16 = Op::Construct.code();
+        matches!(w.raw_op(), CALL | CALL_NAMED | CALL_GLOBAL | CONSTRUCT)
     }
 
     /// Of the instruction at `pc`, which makes something.
@@ -1173,6 +1180,92 @@ impl Executor<'_> {
     }
 }
 
+/// Sanderling: maximum approximate AST memory retained across script turns so async callbacks
+/// (Promises, XHRs, timers) can emit bytecode from Tree 0 without re-parsing JS source text.
+/// Dropped immediately on full GC, `shrink()`, memory pressure, or `Executor` drop.
+const MAX_RETAINED_TREE_BYTES: usize = 64 << 20;
+
+/// Sanderling: approximate oxc AST bytes per source byte (see `arena_for` in `j8compiler`)
+/// with a floor for small scripts so tiny inline scripts cannot accumulate unboundedly.
+const TREE_BYTES_PER_SOURCE_BYTE: usize = 8;
+const MIN_RETAINED_TREE_BYTES: usize = 4 << 10;
+
+struct FreshTree {
+    main: FuncId,
+    deferred: Arc<dyn j8bytecode::Deferred>,
+    estimated_bytes: usize,
+}
+
+#[derive(Default)]
+struct FreshTrees {
+    /// Scripts whose top-level `main` has not run yet (never evicted before first execution).
+    pending: Vec<FreshTree>,
+    /// Scripts whose `main` has already run, retained in FIFO order up to [`MAX_RETAINED_TREE_BYTES`].
+    retained: VecDeque<FreshTree>,
+    retained_bytes: usize,
+}
+
+impl FreshTrees {
+    fn estimate_bytes(text_len: usize) -> usize {
+        text_len.saturating_mul(TREE_BYTES_PER_SOURCE_BYTE).max(MIN_RETAINED_TREE_BYTES)
+    }
+
+    fn push_pending(&mut self, main: FuncId, deferred: Arc<dyn j8bytecode::Deferred>, text_len: usize) {
+        self.pending.push(FreshTree {
+            main,
+            deferred,
+            estimated_bytes: Self::estimate_bytes(text_len),
+        });
+    }
+
+    /// Moves `entry` into the bounded FIFO retention queue and appends any evicted entries
+    /// (plus `entry` itself if it alone exceeds the budget) to `to_release`.
+    fn retain_or_evict(&mut self, entry: FreshTree, to_release: &mut Vec<Arc<dyn j8bytecode::Deferred>>) {
+        if entry.estimated_bytes > MAX_RETAINED_TREE_BYTES {
+            to_release.push(entry.deferred);
+            return;
+        }
+        // Sanderling: if the same script (`Shared` / `Stub`) is already retained (e.g. reloaded
+        // in the same runtime), refresh its FIFO position without double-counting its AST bytes.
+        let addr = Arc::as_ptr(&entry.deferred).cast::<()>();
+        if let Some(pos) = self.retained.iter().position(|e| Arc::as_ptr(&e.deferred).cast::<()>() == addr) {
+            if let Some(existing) = self.retained.remove(pos) {
+                self.retained.push_back(existing);
+            }
+            return;
+        }
+        self.retained_bytes = self.retained_bytes.saturating_add(entry.estimated_bytes);
+        self.retained.push_back(entry);
+        while self.retained_bytes > MAX_RETAINED_TREE_BYTES {
+            let Some(oldest) = self.retained.pop_front() else {
+                self.retained_bytes = 0;
+                break;
+            };
+            self.retained_bytes = self.retained_bytes.saturating_sub(oldest.estimated_bytes);
+            to_release.push(oldest.deferred);
+        }
+    }
+
+    fn take_retained(&mut self, to_release: &mut Vec<Arc<dyn j8bytecode::Deferred>>) {
+        self.retained_bytes = 0;
+        to_release.extend(self.retained.drain(..).map(|e| e.deferred));
+    }
+}
+
+impl Drop for FreshTrees {
+    fn drop(&mut self) {
+        // Sanderling: ensure any retained ASTs are released when the executor is dropped,
+        // even if a script cache (`Scripts` / `SharedScript`) still holds `Arc<Stub>`.
+        self.retained_bytes = 0;
+        for entry in self.retained.drain(..) {
+            entry.deferred.release();
+        }
+        for entry in self.pending.drain(..) {
+            entry.deferred.release();
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Executor<'p> {
     code: SegVec<(j8framework::Weak<'p, LoadedBrand>, Code)>,
@@ -1209,8 +1302,9 @@ pub struct Executor<'p> {
     /// The scripts that made others by `eval`, if the embedder has an import hook.
     origins: RefCell<alloc::collections::BTreeMap<u32, u32>>,
     evals: RefCell<evals::Evals>,
-    /// The scripts with functions left for their first call that have not run yet.
-    fresh: RefCell<Vec<(FuncId, Arc<dyn j8bytecode::Deferred>)>>,
+    /// Scripts with functions left for their first call: pending first execution or retained
+    /// under [`MAX_RETAINED_TREE_BYTES`] across async turns until GC / shrink.
+    fresh: RefCell<FreshTrees>,
     /// How an embedder that loads modules itself takes part in them.
     pub module_hooks: Cell<ModuleHooks>,
     /// What an embedder without an event loop runs when it asks for an interrupt.
@@ -1378,24 +1472,58 @@ impl Executor<'_> {
         let base = self.next_function();
         let waiting = unit.functions.iter().find(|f| f.waits()).and_then(|f| f.deferred.clone());
         let shelf = self.wasm_tier.as_ref().and_then(|t| t.shelf(file, &text));
+        let text_len = text.len();
         self.load_functions(mc, base, base, unit.functions, Arc::new(source::Script::new(text, shelf)));
         let main = FuncId(base + CodeUnit::MAIN);
         if let Some(deferred) = waiting {
-            self.fresh.borrow_mut().push((main, deferred));
+            self.fresh.borrow_mut().push_pending(main, deferred, text_len);
         }
         main
     }
 
-    /// Nothing runs: the scripts that have run call few of their other functions now, so what helps to compile those goes.
+    /// Sanderling: moves finished scripts from `pending` into the bounded 64 MiB AST retention
+    /// queue (`FreshTrees::retained`), evicting oldest retained trees FIFO when over budget and
+    /// immediately releasing trees of scripts collected before ever running.
     fn forget_trees(&self) {
-        self.fresh.borrow_mut().retain(|(main, deferred)| match self.live_function(*main) {
-            Some(loaded) if loaded.prepared.get().is_none() => true,
-            // It has run, or never will. Others of its functions may still be there.
-            _ => {
-                deferred.release();
-                false
+        let mut to_release = Vec::new();
+        {
+            let mut fresh = self.fresh.borrow_mut();
+            let pending = core::mem::take(&mut fresh.pending);
+            for entry in pending {
+                match self.live_function(entry.main) {
+                    Some(loaded) if loaded.prepared.get().is_none() => fresh.pending.push(entry),
+                    Some(_) => fresh.retain_or_evict(entry, &mut to_release),
+                    // Never ran and already collected: drop Tree 0 right away.
+                    None => to_release.push(entry.deferred),
+                }
             }
-        });
+        }
+        for deferred in to_release {
+            deferred.release();
+        }
+    }
+
+    /// Sanderling: drops all retained parsed ASTs (and optionally prunes dead pending entries)
+    /// on full GC, `shrink()`, memory pressure, or `forget_code()`.
+    fn release_retained_trees(&self, prune_dead_pending: bool) {
+        let mut to_release = Vec::new();
+        {
+            let mut fresh = self.fresh.borrow_mut();
+            fresh.take_retained(&mut to_release);
+            if prune_dead_pending && !fresh.pending.is_empty() {
+                let pending = core::mem::take(&mut fresh.pending);
+                for entry in pending {
+                    if self.live_function(entry.main).is_some() {
+                        fresh.pending.push(entry);
+                    } else {
+                        to_release.push(entry.deferred);
+                    }
+                }
+            }
+        }
+        for deferred in to_release {
+            deferred.release();
+        }
     }
 
     fn next_function(&self) -> u32 {
@@ -1457,6 +1585,8 @@ impl Executor<'_> {
         if self.tier.is_some() || self.debug.is_some() {
             return;
         }
+        // Sanderling: drop any retained ASTs whenever code is forgotten (host shrink GC or `forget-code`).
+        self.release_retained_trees(false);
         self.lookups.forget();
         self.bindings.forget();
         // SAFETY: nothing runs.
@@ -1946,21 +2076,41 @@ impl Executor<'_> {
 
     /// The constructor that `class` hands all of its work to: itself unless it is a derived one without anything of its own, or that is not known yet. No
     /// script sees that the others in between are left out.
+    // Sanderling: `prepared.forwards` is only ever true for derived constructors (`Op::ConstructForward`),
+    // so short-circuit on `!loaded.derived` (inline bool on `Loaded`) without chasing `prepared` or `proto`.
+    #[inline]
     fn maker<'scope>(&self, class: Value<'scope>) -> Value<'scope> {
-        let mut at = class;
-        while let Some(o) = at.as_object()
-            && let Some(closure) = o.closure()
-            && self.debug.is_none()
-            && self.code(&closure).prepared.get().is_some_and(|prepared| prepared.forwards)
-            && let Some(parent) = o.get().proto()
-            && match parent.closure() {
-                Some(closure) => self.code(&closure).constructs || self.code(&closure).class_constructor,
-                None => parent.native().is_some_and(|native| native.constructor),
-            }
-        {
-            at = parent.into();
+        if self.debug.is_some() {
+            return class;
         }
-        at
+        let Some(o) = class.as_object() else { return class };
+        let Some(closure) = o.closure() else { return class };
+        let loaded = self.code(&closure);
+        if !loaded.derived {
+            return class;
+        }
+        self.maker_derived(o, loaded)
+    }
+
+    fn maker_derived<'a, 'scope>(&'a self, mut o: JsObject<'scope>, mut loaded: &'a Loaded) -> Value<'scope> {
+        loop {
+            if !loaded.derived || !loaded.prepared.get().is_some_and(|prepared| prepared.forwards) {
+                return o.into();
+            }
+            let Some(parent) = o.get().proto() else { return o.into() };
+            match parent.closure() {
+                Some(closure) => {
+                    let parent_loaded = self.code(&closure);
+                    if !parent_loaded.constructs && !parent_loaded.class_constructor {
+                        return o.into();
+                    }
+                    o = parent;
+                    loaded = parent_loaded;
+                }
+                None if parent.native().is_some_and(|native| native.constructor) => return parent.into(),
+                None => return o.into(),
+            }
+        }
     }
 
     fn function_object<'scope>(&self, a: &Scope<'scope, '_>, mut closure: Closure<'scope>) -> JsObject<'scope> {
@@ -2038,8 +2188,14 @@ impl Executor<'_> {
                 return ob;
             }
             None => {
-                for ((key, v), text) in b.properties.iter().zip(texts) {
-                    ob.define(a.mc, key, Property::data(value((v, text))));
+                // Sanderling: build the final `Shape` in one shot (`O(N)`) for medium/large
+                // boilerplates (`9..=MAX_FAST`) with distinct non-index non-`__proto__` keys.
+                if let Some(shape) = j8framework::Shape::try_build_plain(a.mc, a.context.object_proto, b.properties.iter().map(|(key, _)| &**key)) {
+                    ob.fill(a.mc, shape, b.properties.iter().map(|(_, v)| v).zip(texts).map(|v| Slot::Data(value(v))));
+                } else {
+                    for ((key, v), text) in b.properties.iter().zip(texts) {
+                        ob.define(a.mc, key, Property::data(value((v, text))));
+                    }
                 }
             }
         }
@@ -2634,7 +2790,7 @@ impl Executor<'_> {
         let r = self.run_out(a, st, &mut b, Ok(Flow::Turn));
         self.active.0.set(running.outer);
         if !matches!(r, Ok(None)) {
-            if running.outer.is_none() && !self.fresh.borrow().is_empty() {
+            if running.outer.is_none() && !self.fresh.borrow().pending.is_empty() {
                 self.forget_trees();
             }
             // To test that functions can be compiled again.
@@ -2894,7 +3050,14 @@ impl Executor<'_> {
         let codes = a.mc.stash::<FrameCodesBrand>(a.mc.alloc(FrameCodes(codes)));
         let used = self.hold_roots(a, &values);
         let answers = a.stop.take_reclaim();
-        let full = a.stop.take_full_collect() | (what == Collecting::All) | a.heap_limit_pending() | answers.is_some();
+        let heap_limit = a.heap_limit_pending();
+        let full = a.stop.take_full_collect() | (what == Collecting::All) | heap_limit | answers.is_some();
+        let release_trees = matches!(what, Collecting::Shrink) || heap_limit || answers.is_some();
+        if release_trees {
+            // Sanderling: only drop retained Tree 0 ASTs on `Shrink`, heap-limit pressure, or
+            // explicit reclaim so routine non-pressure GCs during page load preserve Tree 0.
+            self.release_retained_trees(false);
+        }
         let collected = if what == Collecting::Shrink {
             unsafe { a.mc.shrink_here() };
             true
@@ -2934,6 +3097,10 @@ impl Executor<'_> {
         a.recheck_heap_limit();
         if collected {
             a.settle_heap_room(answers.is_some());
+            if release_trees {
+                // Sanderling: prune any pending scripts whose `main` was collected before running.
+                self.release_retained_trees(true);
+            }
         }
         for answer in answers.into_iter().flatten() {
             answer();
@@ -4627,5 +4794,94 @@ impl<'p> Executor<'p> {
                 return Ok(g);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod fresh_trees_tests {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct CountingDeferred {
+        releases: Arc<AtomicUsize>,
+    }
+
+    impl j8bytecode::Deferred for CountingDeferred {
+        fn compile(&self) -> CodeUnit {
+            CodeUnit::default()
+        }
+
+        fn release(&self) {
+            self.releases.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn entry(id: u32, text_len: usize) -> (FreshTree, Arc<AtomicUsize>) {
+        let releases = Arc::new(AtomicUsize::new(0));
+        let deferred: Arc<dyn j8bytecode::Deferred> = Arc::new(CountingDeferred { releases: Arc::clone(&releases) });
+        (FreshTree { main: FuncId(id), deferred, estimated_bytes: FreshTrees::estimate_bytes(text_len) }, releases)
+    }
+
+    #[test]
+    fn retains_within_budget_and_evicts_fifo() {
+        let mut trees = FreshTrees::default();
+        let mut to_release = Vec::new();
+        // Each 4 MiB source estimates to 32 MiB AST; two fit exactly in the 64 MiB budget.
+        let (a, rel_a) = entry(1, 4 << 20);
+        let (b, rel_b) = entry(2, 4 << 20);
+        let (c, rel_c) = entry(3, 1 << 20);
+        trees.retain_or_evict(a, &mut to_release);
+        trees.retain_or_evict(b, &mut to_release);
+        assert!(to_release.is_empty());
+        assert_eq!(trees.retained_bytes, 64 << 20);
+
+        // Adding a 3rd script (8 MiB estimated) exceeds 64 MiB and evicts oldest (`a`).
+        trees.retain_or_evict(c, &mut to_release);
+        assert_eq!(to_release.len(), 1);
+        for d in to_release.drain(..) {
+            d.release();
+        }
+        assert_eq!(rel_a.load(Ordering::Relaxed), 1);
+        assert_eq!(rel_b.load(Ordering::Relaxed), 0);
+        assert_eq!(rel_c.load(Ordering::Relaxed), 0);
+        assert_eq!(trees.retained_bytes, 40 << 20);
+
+        // Oversized single script (> 64 MiB estimated) is released immediately without evicting existing entries.
+        let (huge, rel_huge) = entry(4, 9 << 20);
+        trees.retain_or_evict(huge, &mut to_release);
+        for d in to_release.drain(..) {
+            d.release();
+        }
+        assert_eq!(rel_huge.load(Ordering::Relaxed), 1);
+        assert_eq!(rel_b.load(Ordering::Relaxed), 0);
+        assert_eq!(rel_c.load(Ordering::Relaxed), 0);
+
+        // Dropping `FreshTrees` releases all remaining retained trees.
+        drop(trees);
+        assert_eq!(rel_b.load(Ordering::Relaxed), 1);
+        assert_eq!(rel_c.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn deduplicates_reloaded_script_and_clears_on_take_retained() {
+        let mut trees = FreshTrees::default();
+        let mut to_release = Vec::new();
+        let releases = Arc::new(AtomicUsize::new(0));
+        let deferred: Arc<dyn j8bytecode::Deferred> = Arc::new(CountingDeferred { releases: Arc::clone(&releases) });
+        let bytes = FreshTrees::estimate_bytes(1 << 20);
+        trees.retain_or_evict(FreshTree { main: FuncId(1), deferred: Arc::clone(&deferred), estimated_bytes: bytes }, &mut to_release);
+        trees.retain_or_evict(FreshTree { main: FuncId(2), deferred, estimated_bytes: bytes }, &mut to_release);
+        assert!(to_release.is_empty());
+        assert_eq!(trees.retained.len(), 1);
+        assert_eq!(trees.retained_bytes, bytes);
+
+        trees.take_retained(&mut to_release);
+        assert!(trees.retained.is_empty());
+        assert_eq!(trees.retained_bytes, 0);
+        assert_eq!(to_release.len(), 1);
+        to_release.pop().expect("one retained entry").release();
+        assert_eq!(releases.load(Ordering::Relaxed), 1);
     }
 }

@@ -7,7 +7,7 @@
 //! Each instruction has its common case here, and the interpreter runs the others, one at a time. That the operands of
 //! arithmetic are numbers is not tested first: any other value is, as a number, not a number, and so is what comes out.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
@@ -939,14 +939,18 @@ const _: () = assert!(tag(ValueTag::UNDEFINED) == ValueBits::UNDEFINED >> ValueB
 
 /// Where the code of a function can be entered and what jumps where.
 struct Shape {
-    starts: BTreeSet<usize>,
+    // Sanderling: use FxHash collections for O(1) lookup tables; keep `entries` in `BTreeSet`
+    // because `Machine::new` and shelf persistence require ascending entry order.
+    starts: HashSet<usize>,
     entries: BTreeSet<usize>,
     /// The starts where control also comes from elsewhere than from instructions before them.
-    fresh: BTreeSet<usize>,
+    fresh: HashSet<usize>,
     /// What is true of the registers at the starts.
-    facts: BTreeMap<usize, Facts>,
+    facts: HashMap<usize, Facts>,
     /// The registers that are of no use there.
-    unused: BTreeMap<usize, Vec<usize>>,
+    unused: HashMap<usize, Vec<usize>>,
+    /// Sanderling: sorted PCs of call/construct instructions matching `ExecutionData`'s portable `Direct` table.
+    directs: Vec<u32>,
     /// Whether anything is run more than once.
     loops: bool,
 }
@@ -972,12 +976,15 @@ impl Shape {
     /// `apart` says whether the code is that of a function of its own, not of one merged into another.
     fn new(source: &Source, apart: bool) -> Option<Self> {
         let insns = &source.code.insns;
-        let (mut starts, mut entries, mut jumps) = (BTreeSet::new(), BTreeSet::from([0]), BTreeMap::<usize, Vec<usize>>::new());
+        let (mut starts, mut entries, mut jumps, mut directs) = (HashSet::default(), BTreeSet::from([0]), HashMap::<usize, Vec<usize>>::default(), Vec::new());
         let mut loops = false;
         for (pc, &w) in insns.iter().enumerate() {
             let op = w.op()?;
             if !MachineJob::has_step(op) {
                 return None;
+            }
+            if matches!(op, Op::Call | Op::CallNamed | Op::CallGlobal | Op::Construct) {
+                directs.push(u32::try_from(pc).ok()?);
             }
             if let Some(t) = Self::target(pc, w, op) {
                 starts.insert(t);
@@ -1010,16 +1017,16 @@ impl Shape {
         entries.extend(source.code.handlers.iter().map(|h| h.handler as usize));
         entries.remove(&insns.len());
         starts.extend(&entries);
-        let fresh = entries.clone();
+        let fresh: HashSet<usize> = entries.iter().copied().collect();
         // The interpreter goes on there by itself.
         entries.retain(|&pc| pc == 0 || !source.is_unrun(pc));
-        if starts.last().is_none_or(|&t| t >= insns.len()) {
+        if starts.is_empty() || starts.iter().any(|&t| t >= insns.len()) {
             return None;
         }
         let roots = source.code.handlers.iter().map(|h| h.handler as usize).chain([0]);
         let facts = Facts::at_starts(source, &starts, &jumps, roots);
         let unused = crate::facts::unused(source, &starts, &jumps);
-        Some(Self { starts, entries, fresh, facts, unused, loops })
+        Some(Self { starts, entries, fresh, facts, unused, directs, loops })
     }
 }
 
@@ -1027,7 +1034,7 @@ impl Shape {
 #[derive(Clone, Copy)]
 pub struct Merged<'a> {
     pub called: &'a Called,
-    /// The function that calls it, as [`MachineJob::calls`] has it, and its own number of that kind.
+    /// The function that calls it (0 for the outer function, else 1 + place among `callees`), and its own number of that kind.
     by: u32,
     number: u32,
     /// How many of these before this one its caller is, or 0.
@@ -1144,10 +1151,10 @@ pub struct Script<'a> {
     b: FunctionBuilder<'a>,
     /// The function whose instructions come next.
     source: &'a Source,
-    /// Which one that is, as [`MachineJob::calls`] has it.
+    /// Which one that is (0 for the outer function, else 1 + place among `callees`).
     which: u32,
     /// The calls to make without a frame, by the function and the instruction, with the number of the site.
-    merged: BTreeMap<(u32, usize), Vec<(usize, Merged<'a>)>>,
+    merged: HashMap<(u32, usize), Vec<(usize, Merged<'a>)>>,
     /// What there is of the function that is being merged into another.
     inner: Option<Inner>,
     /// The merged functions that it is in, the outermost first.
@@ -1172,7 +1179,7 @@ pub struct Script<'a> {
     leaves: [Option<Block>; 2],
     shape: Shape,
     target: TargetFrontendConfig,
-    at: BTreeMap<usize, Block>,
+    at: HashMap<usize, Block>,
     known: HashMap<usize, Known>,
     /// Numbers that are integers, and what they are made from, where that is not to be seen in the instructions.
     whole: HashMap<Value, Whole>,
@@ -1186,15 +1193,15 @@ pub struct Script<'a> {
     places: usize,
     changes: usize,
     /// What is known where control goes to an instruction further on, and by [`RETURNED`] where it leaves a merged function.
-    arrived: BTreeMap<usize, State>,
+    arrived: HashMap<usize, State>,
     /// What is true before the instruction at hand.
     facts: Facts,
     copies: Copies,
     /// By register and kind, a typed array that was there, or [`NO_VALUE`], and where it was found among [`Views`]. With the kind [`LENGTH`] it is known
     /// that its `length` is what the view says.
-    views: BTreeMap<(usize, u8), [Variable; 2]>,
+    views: HashMap<(usize, u8), [Variable; 2]>,
     /// By the place of its name among the constants, a global variable, or [`NO_VALUE`] if it is to be looked for.
-    globals: BTreeMap<usize, Variable>,
+    globals: HashMap<usize, Variable>,
     /// How many instructions ran in loops that are not taken off what is granted yet.
     turns: Variable,
     /// If one of the functions has such a loop.
@@ -1216,8 +1223,6 @@ pub struct Script<'a> {
     next: SigRef,
     caller: SigRef,
     seeker: SigRef,
-    /// See [`MachineJob::calls`].
-    calls: &'a (usize, Vec<(u32, u32)>),
     /// Of what [`MachineCtx::CAREFUL`] is.
     careful: SigRef,
     find: SigRef,
@@ -1288,7 +1293,7 @@ impl<'a> Script<'a> {
             b.append_block_param(done, ty);
         }
         b.set_cold_block(exit);
-        let (mut views, mut globals) = (BTreeMap::new(), BTreeMap::new());
+        let (mut views, mut globals) = (HashMap::default(), HashMap::default());
         let mut copies = Copies::default();
         for (pc, &w) in source.code.insns.iter().enumerate().filter(|_| shape.loops) {
             if shape.starts.contains(&pc) {
@@ -1329,7 +1334,7 @@ impl<'a> Script<'a> {
             Named { object, name, place }
         });
         let facts = Facts::of_none();
-        let mut by_call = BTreeMap::<_, Vec<_>>::new();
+        let mut by_call = HashMap::<_, Vec<_>>::default();
         for (merged, site) in callees.into_iter().zip(job.sites..) {
             by_call.entry((merged.by, merged.called.pc as usize)).or_default().push((site, merged));
         }
@@ -1360,7 +1365,7 @@ impl<'a> Script<'a> {
             reaches: job.reaches,
             places: job.places,
             changes: job.changes,
-            arrived: BTreeMap::new(),
+            arrived: HashMap::default(),
             facts,
             copies: Copies::default(),
             views,
@@ -1380,7 +1385,6 @@ impl<'a> Script<'a> {
             next,
             caller,
             seeker,
-            calls: &job.calls,
             careful,
             find,
             answer,
@@ -2066,8 +2070,8 @@ impl<'a> Script<'a> {
     fn arrive(&mut self, to: usize) {
         let state = self.state();
         match self.arrived.entry(to) {
-            std::collections::btree_map::Entry::Occupied(mut there) => there.get_mut().meet(&state),
-            std::collections::btree_map::Entry::Vacant(place) => {
+            std::collections::hash_map::Entry::Occupied(mut there) => there.get_mut().meet(&state),
+            std::collections::hash_map::Entry::Vacant(place) => {
                 place.insert(state);
             }
         }
@@ -3972,9 +3976,10 @@ impl<'a> Script<'a> {
         out
     }
 
-    /// The property of the object `word` whose name has the number `name`, if it is known where that is for objects of its shape: see [`Shared`]. Goes to
-    /// `other` if not.
-    fn shared(&mut self, word: Value, name: u32, other: Block) -> Value {
+    /// The property of the object `word` whose name has the number `name` (either a compile-time constant
+    /// or a dynamic runtime `I64` loaded from `prepared.names`), if it is known where that is for objects
+    /// of its shape: see [`Shared`]. Goes to `other` if not.
+    fn shared(&mut self, word: Value, name: Result<u32, Value>, other: Block) -> Value {
         let object = match self.seen.get(&word).and_then(|seen| seen.address) {
             Some(object) => object,
             None => {
@@ -4004,11 +4009,30 @@ impl<'a> Script<'a> {
         self.b.switch_to_block(shaped);
         let shape = kind;
         let from = self.b.ins().ishl_imm_u(shape, i64::from(Shared::SHAPE_SHIFT));
-        let from = self.b.ins().iadd_imm_s(from, Shared::from(name) as i64);
+        let (from, number) = match name {
+            Ok(name) => (
+                self.b.ins().iadd_imm_s(from, Shared::from(name) as i64),
+                self.b.ins().iconst(I64, (u64::from(name) << Shared::NAME_SHIFT).cast_signed()),
+            ),
+            Err(name) => {
+                // Sanderling: dynamic portable `Shared::from(name)` hash and key shift for shelf code:
+                // `(name.wrapping_mul(0x9E37_79B1) >> 7) * Shared::PAIR & Shared::MASK`.
+                const {
+                    assert!(Shared::PAIR.is_power_of_two());
+                    assert!(Shared::MASK < (1 << 25));
+                    assert!((((1u64.wrapping_mul(0x9E37_79B1) >> 7) << Shared::PAIR.trailing_zeros()) as usize & Shared::MASK) == Shared::from(1));
+                    assert!((((0x1234u64.wrapping_mul(0x9E37_79B1) >> 7) << Shared::PAIR.trailing_zeros()) as usize & Shared::MASK) == Shared::from(0x1234));
+                    assert!(((((Shared::NAMES - 1) as u64).wrapping_mul(0x9E37_79B1) >> 7) << Shared::PAIR.trailing_zeros()) as usize & Shared::MASK == Shared::from(Shared::NAMES - 1));
+                }
+                let hash = self.b.ins().imul_imm_s(name, i64::from(0x9E37_79B1_u32));
+                let hash = self.b.ins().ushr_imm_u(hash, 7);
+                let hash = self.b.ins().ishl_imm_u(hash, i64::from(Shared::PAIR.trailing_zeros()));
+                (self.b.ins().iadd(from, hash), self.b.ins().ishl_imm_u(name, i64::from(Shared::NAME_SHIFT)))
+            }
+        };
         let from = self.b.ins().band_imm_s(from, Shared::MASK as i64);
         let places = self.places();
         let pair = self.b.ins().iadd(places, from);
-        let number = self.b.ins().iconst(I64, (u64::from(name) << Shared::NAME_SHIFT).cast_signed());
         let key = self.b.ins().bor(shape, number);
         let (first, found, second) = (self.more(), self.more(), self.cold());
         let at = self.b.append_block_param(found, I64);
@@ -4065,21 +4089,44 @@ impl<'a> Script<'a> {
     /// The property that the instruction is for of the object `word`, if it is known where that is: see [`Places`].
     fn near(&mut self, word: Value, other: Block) -> Option<Value> {
         if let Some(name) = self.source.shared_name(self.pc) {
-            let word = self.shared(word, name, other);
+            let word = self.shared(word, Ok(name), other);
             if !self.raw {
                 self.data(word, other);
             }
             return Some(word);
         }
         let w = self.source.code.insns[self.pc];
-        let name = if w.op() == Some(Op::CallNamed) { w.d() } else { w.b() };
-        let place = if matches!(w.op(), Some(Op::CallNamed | Op::GetNamed)) && Self::is_length(self.source, usize::from(name)) {
+        let op = w.op();
+        let name = if op == Some(Op::CallNamed) { w.d() } else { w.b() };
+        if matches!(op, Some(Op::CallNamed | Op::GetNamed)) && Self::is_length(self.source, usize::from(name)) {
             let tag = self.b.ins().iconst(I64, Places::LENGTH_READ.cast_signed());
-            self.place_of(word, tag, Layout::OBJECT_ORDINARY_BIT, true, other)
-        } else {
-            let tag = self.tag_here()?;
-            self.place_of(word, tag, Layout::OBJECT_PLAIN_BIT, true, other)
-        };
+            let place = self.place_of(word, tag, Layout::OBJECT_ORDINARY_BIT, true, other);
+            let word = self.load(I64, place, 0);
+            if !self.raw {
+                self.data(word, other);
+            }
+            return Some(word);
+        }
+        // Sanderling: for portable shelf-cached code (`!trusts`), load `prepared.names[ic_idx]`
+        // dynamically via `CallLayout::NAMES` and probe `Places::SHARED` so >1024-key Dicts and
+        // polymorphic property reads hit in JIT without baking process-local name IDs or pointers.
+        if !self.source.guesses() && matches!(op, Some(Op::CallNamed | Op::GetNamed)) {
+            let at = i32::try_from(self.source.cache(self.pc)? as usize * size_of::<u32>()).ok()?;
+            let data = self.inner.map_or(self.prepared, |inner| inner.data);
+            let names = self.load(I64, data, CallLayout::NAMES);
+            let number = self.b.ins().uload32(MemFlagsData::trusted(), names, at);
+            // Unsigned `(number - 1) < (Shared::NAMES - 1)` checks `number != 0 && number < Shared::NAMES`.
+            let shifted = self.b.ins().iadd_imm_s(number, -1);
+            let valid = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, shifted, i64::from(Shared::NAMES - 1));
+            self.need(valid, other);
+            let word = self.shared(word, Err(number), other);
+            if !self.raw {
+                self.data(word, other);
+            }
+            return Some(word);
+        }
+        let tag = self.tag_here()?;
+        let place = self.place_of(word, tag, Layout::OBJECT_PLAIN_BIT, true, other);
         let word = self.load(I64, place, 0);
         if !self.raw {
             self.data(word, other);
@@ -4533,6 +4580,17 @@ impl<'a> Script<'a> {
         self.element_in(x, y, to, other).map(|(place, _)| place)
     }
 
+    /// Sanderling: as [`Self::element`] for [`Use::Write`], routing `i == arr.len` directly to `append`
+    /// and other array misses directly to `slowly` (skipping string/object `tag_of` + `set_known`).
+    fn element_write(&mut self, x: usize, y: usize, other: Block, append: Block, slowly: Block) -> Option<Value> {
+        let (i, whole) = self.index(y);
+        self.word(x);
+        if let Some(whole) = whole {
+            self.need(whole, other);
+        }
+        self.element_at_split(x, i, false, Use::Write, other, Some((append, slowly))).map(|(place, _)| place)
+    }
+
     /// As [`Self::element`], with what [`Self::element_at`] says of the others.
     fn element_in(&mut self, x: usize, y: usize, to: Use, other: Block) -> Option<(Value, (Value, Value))> {
         // Read before the common case parts from the others, so that it is there after both.
@@ -4611,13 +4669,28 @@ impl<'a> Script<'a> {
     /// The address of element `i` of the array in register `x`, and that of its first one with how many there are after that, which is none if they are in pieces. The
     /// last is only for a `list`.
     fn element_at(&mut self, x: usize, i: Value, list: bool, to: Use, other: Block) -> Option<(Value, (Value, Value))> {
+        self.element_at_split(x, i, list, to, other, None)
+    }
+
+    /// As [`Self::element_at`], optionally splitting write misses on writable arrays into `append` (`i == len`) and `slowly` (other array misses).
+    fn element_at_split(&mut self, x: usize, i: Value, list: bool, to: Use, other: Block, split: Option<(Block, Block)>) -> Option<(Value, (Value, Value))> {
         let (object, is) = self.address(x, ValueTag::OBJECT);
         if let Some(is) = is {
             self.need(is, other);
         }
         self.list(object, to, other);
+        // Once `self.list` succeeds, `object` is an array (lacks `OBJECT_ORDINARY_BIT`), so any
+        // further write miss skips `set_known` and goes straight to `slowly`.
+        let miss = split.map_or(other, |(_, slowly)| slowly);
         let (index, reach) = (i, self.cold());
-        let beyond = if to == Use::Read { reach } else { other };
+        let check_append = split.map(|_| self.cold());
+        let beyond = if to == Use::Read {
+            reach
+        } else if let Some(check) = check_append {
+            check
+        } else {
+            other
+        };
         let length = self.load(I32, object, Layout::ARRAY_LEN);
         // No array has as many elements as a number below zero is without its sign.
         let i = match self.b.func.dfg.value_def(i) {
@@ -4636,7 +4709,7 @@ impl<'a> Script<'a> {
                 i
             }
         };
-        let root = self.reference(object, Layout::ARRAY_ROOT, other);
+        let root = self.reference(object, Layout::ARRAY_ROOT, miss);
         let head = self.load(I64, root, 0);
         let (node, found) = (self.block(), self.block());
         let [piece, at, count] = [(); 3].map(|()| self.b.append_block_param(found, I64));
@@ -4663,14 +4736,14 @@ impl<'a> Script<'a> {
         let which = self.b.ins().ushr_imm_u(i, 2 * bits);
         let which = self.b.ins().ishl_imm_u(which, 3);
         let kid = self.b.ins().iadd(root, which);
-        let kid = self.reference(kid, Layout::STORE_CELLS, other);
+        let kid = self.reference(kid, Layout::STORE_CELLS, miss);
         let rest = self.b.ins().band_imm_s(i, whole * whole - 1);
         self.b.ins().jump(last, &[kid, rest].map(BlockArg::Value));
         self.b.switch_to_block(last);
         let which = self.b.ins().ushr_imm_u(place, bits);
         let which = self.b.ins().ishl_imm_u(which, 3);
         let kid = self.b.ins().iadd(above, which);
-        let kid = self.reference(kid, Layout::STORE_CELLS, other);
+        let kid = self.reference(kid, Layout::STORE_CELLS, miss);
         let rest = self.b.ins().band_imm_s(place, whole - 1);
         let none = self.b.ins().iconst(I64, 0);
         self.b.ins().jump(found, &[kid, rest, none].map(BlockArg::Value));
@@ -4680,9 +4753,15 @@ impl<'a> Script<'a> {
         let call = self.b.ins().call_indirect(self.next, to, &[object, nothing, index, index]);
         self.reads(call);
         let place = self.b.inst_results(call)[0];
-        self.need(place, other);
+        self.need(place, miss);
         let none = self.b.ins().iconst(I64, 0);
         self.b.ins().jump(found, &[place, none, none].map(BlockArg::Value));
+        if let (Some(check), Some((append, slowly))) = (check_append, split) {
+            self.b.switch_to_block(check);
+            let len = self.b.ins().uextend(I64, length);
+            let at_end = self.b.ins().icmp(IntCC::Equal, index, len);
+            self.b.ins().brif(at_end, append, &[], slowly, &[]);
+        }
         self.b.switch_to_block(found);
         let at = self.b.ins().ishl_imm_u(at, CELL);
         Some((self.b.ins().iadd(piece, at), (piece, count)))
@@ -5233,22 +5312,38 @@ impl<'a> Script<'a> {
     /// Makes the block `from` store what is in register `d` for the key in `y` in the object in `x` by way of the executor, and go on at `done`. Gives the
     /// block that control goes to if it takes the interpreter to do that.
     fn set_keyed(&mut self, [d, x, y]: [usize; 3], literal: bool, from: Block, done: Block) -> Block {
-        let Some(places) = Helpers::set_places(d, x).filter(|_| !self.sticks()) else { return from };
-        self.b.switch_to_block(from);
-        let (places, key) = (self.b.ins().iconst(I32, i64::from(places)), self.b.ins().iconst(I64, i64::try_from(y).unwrap_or(0)));
-        if Layout::PLAIN_WRITES {
-            // Most often it is the next element of a list.
-            let made = self.append(places, key);
-            let slowly = self.cold();
-            self.b.ins().brif(made, done, &[], slowly, &[]);
-            self.b.switch_to_block(slowly);
+        let slowly = self.cold();
+        self.set_keyed_split([d, x, y], literal, Some(from), slowly, done)
+    }
+
+    /// Sanderling: split slow path for `Op::SetKeyed`: `append` (when given) tries [`Self::append`]
+    /// first and falls through to `slowly`, while `slowly` calls [`Helpers::SET_KEYED`] directly
+    /// (skipping `Launcher::append` for string/private/non-append keys).
+    fn set_keyed_split(&mut self, [d, x, y]: [usize; 3], literal: bool, append: Option<Block>, slowly: Block, done: Block) -> Block {
+        let Some(places) = Helpers::set_places(d, x).filter(|_| !self.sticks()) else {
+            if let Some(append) = append {
+                self.b.switch_to_block(append);
+                self.b.ins().jump(slowly, &[]);
+            }
+            return slowly;
+        };
+        if let Some(append) = append {
+            self.b.switch_to_block(append);
+            if Layout::PLAIN_WRITES {
+                let (places, key) = (self.b.ins().iconst(I32, i64::from(places)), self.b.ins().iconst(I64, i64::try_from(y).unwrap_or(0)));
+                // Most often it is the next element of a list.
+                let made = self.append(places, key);
+                self.b.ins().brif(made, done, &[], slowly, &[]);
+            } else {
+                self.b.ins().jump(slowly, &[]);
+            }
         }
         if literal {
             // What the others do is an assignment, which asks what the list inherits from.
-            let ask = self.cold();
-            self.b.ins().jump(ask, &[]);
-            return ask;
+            return slowly;
         }
+        self.b.switch_to_block(slowly);
+        let (places, key) = (self.b.ins().iconst(I32, i64::from(places)), self.b.ins().iconst(I64, i64::try_from(y).unwrap_or(0)));
         let helper = self.helper(Helpers::SET_KEYED);
         let call = self.b.ins().call_indirect(self.next, helper, &[self.ctx, places, self.window, key]);
         let made = self.b.inst_results(call)[0];
@@ -5697,18 +5792,31 @@ impl<'a> Script<'a> {
         Some(true)
     }
 
+    /// Sanderling: loads the address of the portable [`Direct`] slot for `self.pc` from
+    /// `prepared + CallLayout::DIRECTS` (zero raw heap pointers baked into machine code).
+    fn direct_call(&mut self) -> Option<Value> {
+        let pc = u32::try_from(self.pc).ok()?;
+        let at = self.shape.directs.binary_search(&pc).ok()?;
+        let byte_offset = i64::try_from(at.checked_mul(Direct::SIZE)?).ok()?;
+        let data = self.inner.map_or(self.prepared, |inner| inner.data);
+        let directs = self.load(I64, data, CallLayout::DIRECTS);
+        Some(if byte_offset == 0 { directs } else { self.b.ins().iadd_imm_s(directs, byte_offset) })
+    }
+
     /// Calls what is in the first register of the window of the call `w`, and puts the result in register `ret`.
     fn call_function(&mut self, w: Insn, ret: u16) {
-        match u32::try_from(self.pc).ok().and_then(|pc| self.calls.1.binary_search(&(self.which, pc)).ok()) {
-            Some(at) => {
-                self.open();
-                let to = self.of_context(I64, MachineCtx::DIRECT);
-                let call = self.bits((self.calls.0 + at * Direct::SIZE) as u64);
-                let call = self.b.ins().call_indirect(self.seeker, to, &[self.ctx, call]);
-                self.returned(call, w.b(), ret);
-            }
-            None => self.call_window(MachineCtx::CALL, w.b(), w.a(), ret),
+        // Sanderling: use portable `ExecutionData::directs` for non-native call sites so shelf-cached
+        // code bypasses `Launcher::call` and `Callees` probing just like `trusts` code.
+        if self.source.native(self.pc).is_none()
+            && let Some(call) = self.direct_call()
+        {
+            self.open();
+            let to = self.of_context(I64, MachineCtx::DIRECT);
+            let call = self.b.ins().call_indirect(self.seeker, to, &[self.ctx, call]);
+            self.returned(call, w.b(), ret);
+            return;
         }
+        self.call_window(MachineCtx::CALL, w.b(), w.a(), ret);
     }
 
     /// A call one of whose arguments is spread, or that passes on arguments of this one.
@@ -6595,7 +6703,10 @@ impl<'a> Script<'a> {
             return None;
         }
         let (at, form) = self.source.image(self.pc)?;
-        let site = u32::try_from(self.pc).ok().and_then(|pc| self.calls.1.binary_search(&(self.which, pc)).ok())?;
+        // Sanderling: index the portable per-function `Direct` table by bytecode call-site rank so
+        // `Script::construct` works in Pass-2 shelf-cached code without baking raw heap pointers.
+        let site = u32::try_from(self.pc).ok().and_then(|pc| self.shape.directs.binary_search(&pc).ok())?;
+        let call_offset = i64::try_from(site.checked_mul(Direct::SIZE)?).ok()?;
         let first = self.first();
         let (win, d) = (first + usize::from(w.b()), first + usize::from(w.d()));
         let (ask, next) = (self.cold(), self.block());
@@ -6642,7 +6753,9 @@ impl<'a> Script<'a> {
         self.store(target, self.window, (win + 2 + usize::from(w.a())) * 8);
         self.open();
         let to = self.of_context(I64, MachineCtx::DIRECT);
-        let call = self.bits((self.calls.0 + site * Direct::SIZE) as u64);
+        let data = self.inner.map_or(self.prepared, |inner| inner.data);
+        let directs = self.load(I64, data, CallLayout::DIRECTS);
+        let call = if call_offset == 0 { directs } else { self.b.ins().iadd_imm_s(directs, call_offset) };
         let call = self.b.ins().call_indirect(self.seeker, to, &[self.ctx, call]);
         // What it returned is only looked at here, as nothing else knows that it was to construct something.
         let word = self.b.inst_results(call)[1];
@@ -7185,7 +7298,8 @@ impl<'a> Script<'a> {
                 let key = self.word(y);
                 let tag = self.b.ins().bxor_imm_s(key, Places::WRITTEN_KEY.cast_signed());
                 self.set_known(x, tag, Layout::OBJECT_ORDINARY_BIT, true, word, done, ask);
-                let ask = self.set_keyed([d, x, y], false, ask, done);
+                // Sanderling: private keys are symbols, never array indices — skip `Launcher::append`.
+                let ask = self.set_keyed_split([d, x, y], false, None, ask, done);
                 self.b.switch_to_block(done);
                 // The object keeps its shape, and no other property may be the same.
                 self.word_or_ask(op, None, None, ask);
@@ -7198,22 +7312,24 @@ impl<'a> Script<'a> {
                 self.word_or_ask(op, None, None, ask);
             }
             Op::SetKeyed | Op::SetKeyedSloppy | Op::SetInArrayLiteral if Layout::PLAIN_WRITES => {
-                let (ask, other, done) = (self.cold(), self.cold(), self.block());
+                let (append, slowly, other, done) = (self.cold(), self.cold(), self.cold(), self.block());
                 let word = self.word(d);
                 self.word(x);
                 self.word(y);
-                let place = self.element(x, y, Use::Write, other)?;
+                // Sanderling: route `i == arr.len` straight to `Launcher::append` and string/object
+                // `set_known` misses straight to `Helpers::SET_KEYED` (skipping redundant work on both paths).
+                let place = self.element_write(x, y, other, append, slowly)?;
                 self.store(word, place, Layout::STORE_CELLS);
                 self.b.ins().jump(done, &[]);
                 self.b.switch_to_block(other);
                 if op == Op::SetInArrayLiteral {
-                    self.b.ins().jump(ask, &[]);
+                    self.b.ins().jump(slowly, &[]);
                 } else {
-                    let tag = self.tag_of(y, ask);
+                    let tag = self.tag_of(y, slowly);
                     let tag = self.b.ins().bxor_imm_s(tag, Places::WRITTEN_KEY.cast_signed());
-                    self.set_known(x, tag, Layout::OBJECT_ORDINARY_BIT, true, word, done, ask);
+                    self.set_known(x, tag, Layout::OBJECT_ORDINARY_BIT, true, word, done, slowly);
                 }
-                let ask = self.set_keyed([d, x, y], op == Op::SetInArrayLiteral, ask, done);
+                let ask = self.set_keyed_split([d, x, y], op == Op::SetInArrayLiteral, Some(append), slowly, done);
                 self.b.switch_to_block(done);
                 // It may have got the property, and others may be the same object.
                 self.seen.values_mut().for_each(|seen| (seen.shape, seen.store, seen.marks) = (None, None, None));

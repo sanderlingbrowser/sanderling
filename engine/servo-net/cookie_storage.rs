@@ -54,25 +54,954 @@ struct Listener {
     callback: GenericCallback<CookieAsyncResponse>,
 }
 
-/// Sanderling: leaves out what it cannot read. One such cookie must not end all sign-ins.
+/// Sanderling: leaves out what it cannot read, directly via serde Visitors without buffering
+/// every cookie through `#[serde(untagged)]`'s intermediate `Content` AST.
 fn readable_cookies<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<HashMap<String, Vec<ServoCookie>>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Saved {
-        Cookie(Box<ServoCookie>),
-        Unreadable(IgnoredAny),
+    use std::fmt;
+    use std::time::Duration;
+
+    use net_traits::cookie_text::parse_cookie;
+    use serde::de::{MapAccess, SeqAccess, Visitor};
+
+    fn drain_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(())
     }
-    let saved = HashMap::<String, Vec<Saved>>::deserialize(deserializer)?;
-    let readable = |cookie| match cookie {
-        Saved::Cookie(cookie) => Some(*cookie),
-        Saved::Unreadable(_) => None,
-    };
-    Ok(saved
-        .into_iter()
-        .map(|(site, cookies)| (site, cookies.into_iter().filter_map(readable).collect()))
-        .collect())
+
+    fn drain_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<(), A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
+
+    struct MaybeBool(Option<bool>);
+    impl<'de> Deserialize<'de> for MaybeBool {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = MaybeBool;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("a bool or ignored value")
+                }
+                fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                    Ok(MaybeBool(Some(v)))
+                }
+                fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(MaybeBool(None))
+                }
+                fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(MaybeBool(None))
+                }
+                fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(MaybeBool(None))
+                }
+                fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(MaybeBool(None))
+                }
+                fn visit_bytes<E: serde::de::Error>(self, _: &[u8]) -> Result<Self::Value, E> {
+                    Ok(MaybeBool(None))
+                }
+                fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(MaybeBool(None))
+                }
+                fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(MaybeBool(None))
+                }
+                fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+                    IgnoredAny::deserialize(d)?;
+                    Ok(MaybeBool(None))
+                }
+                fn visit_newtype_struct<D: Deserializer<'de>>(
+                    self,
+                    d: D,
+                ) -> Result<Self::Value, D::Error> {
+                    IgnoredAny::deserialize(d)?;
+                    Ok(MaybeBool(None))
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                    drain_seq(seq)?;
+                    Ok(MaybeBool(None))
+                }
+                fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                    drain_map(map)?;
+                    Ok(MaybeBool(None))
+                }
+            }
+            deserializer.deserialize_any(V)
+        }
+    }
+
+    struct MaybeU64(Option<u64>);
+    impl<'de> Deserialize<'de> for MaybeU64 {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = MaybeU64;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("a u64 or ignored value")
+                }
+                fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                    Ok(MaybeU64(Some(v)))
+                }
+                fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                    Ok(MaybeU64(u64::try_from(v).ok()))
+                }
+                fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(MaybeU64(None))
+                }
+                fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(MaybeU64(None))
+                }
+                fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(MaybeU64(None))
+                }
+                fn visit_bytes<E: serde::de::Error>(self, _: &[u8]) -> Result<Self::Value, E> {
+                    Ok(MaybeU64(None))
+                }
+                fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(MaybeU64(None))
+                }
+                fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(MaybeU64(None))
+                }
+                fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+                    IgnoredAny::deserialize(d)?;
+                    Ok(MaybeU64(None))
+                }
+                fn visit_newtype_struct<D: Deserializer<'de>>(
+                    self,
+                    d: D,
+                ) -> Result<Self::Value, D::Error> {
+                    IgnoredAny::deserialize(d)?;
+                    Ok(MaybeU64(None))
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                    drain_seq(seq)?;
+                    Ok(MaybeU64(None))
+                }
+                fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                    drain_map(map)?;
+                    Ok(MaybeU64(None))
+                }
+            }
+            deserializer.deserialize_any(V)
+        }
+    }
+
+    struct MaybeU32(Option<u32>);
+    impl<'de> Deserialize<'de> for MaybeU32 {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = MaybeU32;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("a u32 or ignored value")
+                }
+                fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                    Ok(MaybeU32(u32::try_from(v).ok()))
+                }
+                fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                    Ok(MaybeU32(u32::try_from(v).ok()))
+                }
+                fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(MaybeU32(None))
+                }
+                fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(MaybeU32(None))
+                }
+                fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(MaybeU32(None))
+                }
+                fn visit_bytes<E: serde::de::Error>(self, _: &[u8]) -> Result<Self::Value, E> {
+                    Ok(MaybeU32(None))
+                }
+                fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(MaybeU32(None))
+                }
+                fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(MaybeU32(None))
+                }
+                fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+                    IgnoredAny::deserialize(d)?;
+                    Ok(MaybeU32(None))
+                }
+                fn visit_newtype_struct<D: Deserializer<'de>>(
+                    self,
+                    d: D,
+                ) -> Result<Self::Value, D::Error> {
+                    IgnoredAny::deserialize(d)?;
+                    Ok(MaybeU32(None))
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                    drain_seq(seq)?;
+                    Ok(MaybeU32(None))
+                }
+                fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                    drain_map(map)?;
+                    Ok(MaybeU32(None))
+                }
+            }
+            deserializer.deserialize_any(V)
+        }
+    }
+
+    struct MaybeString(Option<String>);
+    impl<'de> Deserialize<'de> for MaybeString {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = MaybeString;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("a string or ignored value")
+                }
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    Ok(MaybeString(Some(v.to_owned())))
+                }
+                fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                    Ok(MaybeString(Some(v)))
+                }
+                fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(MaybeString(None))
+                }
+                fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(MaybeString(None))
+                }
+                fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(MaybeString(None))
+                }
+                fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(MaybeString(None))
+                }
+                fn visit_bytes<E: serde::de::Error>(self, _: &[u8]) -> Result<Self::Value, E> {
+                    Ok(MaybeString(None))
+                }
+                fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(MaybeString(None))
+                }
+                fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(MaybeString(None))
+                }
+                fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+                    IgnoredAny::deserialize(d)?;
+                    Ok(MaybeString(None))
+                }
+                fn visit_newtype_struct<D: Deserializer<'de>>(
+                    self,
+                    d: D,
+                ) -> Result<Self::Value, D::Error> {
+                    IgnoredAny::deserialize(d)?;
+                    Ok(MaybeString(None))
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                    drain_seq(seq)?;
+                    Ok(MaybeString(None))
+                }
+                fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                    drain_map(map)?;
+                    Ok(MaybeString(None))
+                }
+            }
+            deserializer.deserialize_any(V)
+        }
+    }
+
+    struct MaybeCookieValue(Option<Cookie<'static>>);
+    impl<'de> Deserialize<'de> for MaybeCookieValue {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = MaybeCookieValue;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("a cookie string or ignored value")
+                }
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    Ok(MaybeCookieValue(parse_cookie(v)))
+                }
+                fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(MaybeCookieValue(None))
+                }
+                fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(MaybeCookieValue(None))
+                }
+                fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(MaybeCookieValue(None))
+                }
+                fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(MaybeCookieValue(None))
+                }
+                fn visit_bytes<E: serde::de::Error>(self, _: &[u8]) -> Result<Self::Value, E> {
+                    Ok(MaybeCookieValue(None))
+                }
+                fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(MaybeCookieValue(None))
+                }
+                fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(MaybeCookieValue(None))
+                }
+                fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+                    IgnoredAny::deserialize(d)?;
+                    Ok(MaybeCookieValue(None))
+                }
+                fn visit_newtype_struct<D: Deserializer<'de>>(
+                    self,
+                    d: D,
+                ) -> Result<Self::Value, D::Error> {
+                    IgnoredAny::deserialize(d)?;
+                    Ok(MaybeCookieValue(None))
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                    drain_seq(seq)?;
+                    Ok(MaybeCookieValue(None))
+                }
+                fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                    drain_map(map)?;
+                    Ok(MaybeCookieValue(None))
+                }
+            }
+            deserializer.deserialize_any(V)
+        }
+    }
+
+    enum TimeField {
+        Secs,
+        Nanos,
+        Unknown,
+    }
+    impl<'de> Deserialize<'de> for TimeField {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = TimeField;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("`secs_since_epoch` or `nanos_since_epoch`")
+                }
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    Ok(match v {
+                        "secs_since_epoch" => TimeField::Secs,
+                        "nanos_since_epoch" => TimeField::Nanos,
+                        _ => TimeField::Unknown,
+                    })
+                }
+                fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                    Ok(match v {
+                        b"secs_since_epoch" => TimeField::Secs,
+                        b"nanos_since_epoch" => TimeField::Nanos,
+                        _ => TimeField::Unknown,
+                    })
+                }
+            }
+            deserializer.deserialize_identifier(V)
+        }
+    }
+
+    fn parse_system_time_map<'de, A: MapAccess<'de>>(
+        mut map: A,
+    ) -> Result<Option<SystemTime>, A::Error> {
+        let mut secs: Option<u64> = None;
+        let mut nanos: Option<u32> = None;
+        let mut valid = true;
+        while let Some(field) = map.next_key::<TimeField>()? {
+            match field {
+                TimeField::Secs => {
+                    let val = map.next_value::<MaybeU64>()?.0;
+                    if secs.is_some() || val.is_none() {
+                        valid = false;
+                    } else {
+                        secs = val;
+                    }
+                },
+                TimeField::Nanos => {
+                    let val = map.next_value::<MaybeU32>()?.0;
+                    if nanos.is_some() || val.is_none() {
+                        valid = false;
+                    } else {
+                        nanos = val;
+                    }
+                },
+                TimeField::Unknown => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                    valid = false;
+                },
+            }
+        }
+        if !valid {
+            return Ok(None);
+        }
+        let (Some(secs), Some(nanos)) = (secs, nanos) else {
+            return Ok(None);
+        };
+        if secs.checked_add((nanos / 1_000_000_000) as u64).is_none() {
+            return Ok(None);
+        }
+        Ok(SystemTime::UNIX_EPOCH.checked_add(Duration::new(secs, nanos)))
+    }
+
+    fn parse_system_time_seq<'de, A: SeqAccess<'de>>(
+        mut seq: A,
+    ) -> Result<Option<SystemTime>, A::Error> {
+        let secs = match seq.next_element::<MaybeU64>()? {
+            Some(v) => v.0,
+            None => return Ok(None),
+        };
+        let nanos = match seq.next_element::<MaybeU32>()? {
+            Some(v) => v.0,
+            None => return Ok(None),
+        };
+        let mut extra = false;
+        while seq.next_element::<IgnoredAny>()?.is_some() {
+            extra = true;
+        }
+        if extra {
+            return Ok(None);
+        }
+        let (Some(secs), Some(nanos)) = (secs, nanos) else {
+            return Ok(None);
+        };
+        if secs.checked_add((nanos / 1_000_000_000) as u64).is_none() {
+            return Ok(None);
+        }
+        Ok(SystemTime::UNIX_EPOCH.checked_add(Duration::new(secs, nanos)))
+    }
+
+    struct MaybeSystemTime(Option<SystemTime>);
+    impl<'de> Deserialize<'de> for MaybeSystemTime {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = MaybeSystemTime;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("a SystemTime or ignored value")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                    Ok(MaybeSystemTime(parse_system_time_map(map)?))
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                    Ok(MaybeSystemTime(parse_system_time_seq(seq)?))
+                }
+                fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(MaybeSystemTime(None))
+                }
+                fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(MaybeSystemTime(None))
+                }
+                fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(MaybeSystemTime(None))
+                }
+                fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(MaybeSystemTime(None))
+                }
+                fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(MaybeSystemTime(None))
+                }
+                fn visit_bytes<E: serde::de::Error>(self, _: &[u8]) -> Result<Self::Value, E> {
+                    Ok(MaybeSystemTime(None))
+                }
+                fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(MaybeSystemTime(None))
+                }
+                fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(MaybeSystemTime(None))
+                }
+                fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+                    IgnoredAny::deserialize(d)?;
+                    Ok(MaybeSystemTime(None))
+                }
+                fn visit_newtype_struct<D: Deserializer<'de>>(
+                    self,
+                    d: D,
+                ) -> Result<Self::Value, D::Error> {
+                    IgnoredAny::deserialize(d)?;
+                    Ok(MaybeSystemTime(None))
+                }
+            }
+            deserializer.deserialize_any(V)
+        }
+    }
+
+    /// `None` = invalid type; `Some(None)` = `null`; `Some(Some(t))` = valid `SystemTime`.
+    struct MaybeOptSystemTime(Option<Option<SystemTime>>);
+    impl<'de> Deserialize<'de> for MaybeOptSystemTime {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = MaybeOptSystemTime;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("an optional SystemTime or ignored value")
+                }
+                fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(MaybeOptSystemTime(Some(None)))
+                }
+                fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(MaybeOptSystemTime(Some(None)))
+                }
+                fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+                    Ok(MaybeOptSystemTime(MaybeSystemTime::deserialize(d)?.0.map(Some)))
+                }
+                fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                    Ok(MaybeOptSystemTime(parse_system_time_map(map)?.map(Some)))
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                    Ok(MaybeOptSystemTime(parse_system_time_seq(seq)?.map(Some)))
+                }
+                fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(MaybeOptSystemTime(None))
+                }
+                fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(MaybeOptSystemTime(None))
+                }
+                fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(MaybeOptSystemTime(None))
+                }
+                fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(MaybeOptSystemTime(None))
+                }
+                fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(MaybeOptSystemTime(None))
+                }
+                fn visit_bytes<E: serde::de::Error>(self, _: &[u8]) -> Result<Self::Value, E> {
+                    Ok(MaybeOptSystemTime(None))
+                }
+                fn visit_newtype_struct<D: Deserializer<'de>>(
+                    self,
+                    d: D,
+                ) -> Result<Self::Value, D::Error> {
+                    IgnoredAny::deserialize(d)?;
+                    Ok(MaybeOptSystemTime(None))
+                }
+            }
+            deserializer.deserialize_any(V)
+        }
+    }
+
+    enum PartitionField {
+        TopLevelSite,
+        HasCrossSiteAncestor,
+        Ignore,
+    }
+    impl<'de> Deserialize<'de> for PartitionField {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = PartitionField;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("CookiePartition field name")
+                }
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    Ok(match v {
+                        "top_level_site" => PartitionField::TopLevelSite,
+                        "has_cross_site_ancestor" => PartitionField::HasCrossSiteAncestor,
+                        _ => PartitionField::Ignore,
+                    })
+                }
+                fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                    Ok(match v {
+                        b"top_level_site" => PartitionField::TopLevelSite,
+                        b"has_cross_site_ancestor" => PartitionField::HasCrossSiteAncestor,
+                        _ => PartitionField::Ignore,
+                    })
+                }
+            }
+            deserializer.deserialize_identifier(V)
+        }
+    }
+
+    fn parse_partition_map<'de, A: MapAccess<'de>>(
+        mut map: A,
+    ) -> Result<Option<CookiePartition>, A::Error> {
+        let mut top_level_site: Option<String> = None;
+        let mut has_cross_site_ancestor: Option<bool> = None;
+        let mut valid = true;
+        while let Some(field) = map.next_key::<PartitionField>()? {
+            match field {
+                PartitionField::TopLevelSite => {
+                    let val = map.next_value::<MaybeString>()?.0;
+                    if top_level_site.is_some() || val.is_none() {
+                        valid = false;
+                    } else {
+                        top_level_site = val;
+                    }
+                },
+                PartitionField::HasCrossSiteAncestor => {
+                    let val = map.next_value::<MaybeBool>()?.0;
+                    if has_cross_site_ancestor.is_some() || val.is_none() {
+                        valid = false;
+                    } else {
+                        has_cross_site_ancestor = val;
+                    }
+                },
+                PartitionField::Ignore => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                },
+            }
+        }
+        if !valid {
+            return Ok(None);
+        }
+        Ok(match (top_level_site, has_cross_site_ancestor) {
+            (Some(top_level_site), Some(has_cross_site_ancestor)) => Some(CookiePartition {
+                top_level_site,
+                has_cross_site_ancestor,
+            }),
+            _ => None,
+        })
+    }
+
+    struct MaybePartition(Option<CookiePartition>);
+    impl<'de> Deserialize<'de> for MaybePartition {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = MaybePartition;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("a CookiePartition or ignored value")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                    Ok(MaybePartition(parse_partition_map(map)?))
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                    drain_seq(seq)?;
+                    Ok(MaybePartition(None))
+                }
+                fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(MaybePartition(None))
+                }
+                fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(MaybePartition(None))
+                }
+                fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(MaybePartition(None))
+                }
+                fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(MaybePartition(None))
+                }
+                fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(MaybePartition(None))
+                }
+                fn visit_bytes<E: serde::de::Error>(self, _: &[u8]) -> Result<Self::Value, E> {
+                    Ok(MaybePartition(None))
+                }
+                fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(MaybePartition(None))
+                }
+                fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(MaybePartition(None))
+                }
+                fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+                    IgnoredAny::deserialize(d)?;
+                    Ok(MaybePartition(None))
+                }
+                fn visit_newtype_struct<D: Deserializer<'de>>(
+                    self,
+                    d: D,
+                ) -> Result<Self::Value, D::Error> {
+                    IgnoredAny::deserialize(d)?;
+                    Ok(MaybePartition(None))
+                }
+            }
+            deserializer.deserialize_any(V)
+        }
+    }
+
+    /// `None` = invalid type; `Some(None)` = `null`; `Some(Some(p))` = valid `CookiePartition`.
+    struct MaybeOptPartition(Option<Option<CookiePartition>>);
+    impl<'de> Deserialize<'de> for MaybeOptPartition {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = MaybeOptPartition;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("an optional CookiePartition or ignored value")
+                }
+                fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(MaybeOptPartition(Some(None)))
+                }
+                fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(MaybeOptPartition(Some(None)))
+                }
+                fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+                    Ok(MaybeOptPartition(MaybePartition::deserialize(d)?.0.map(Some)))
+                }
+                fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                    Ok(MaybeOptPartition(parse_partition_map(map)?.map(Some)))
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                    drain_seq(seq)?;
+                    Ok(MaybeOptPartition(None))
+                }
+                fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(MaybeOptPartition(None))
+                }
+                fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(MaybeOptPartition(None))
+                }
+                fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(MaybeOptPartition(None))
+                }
+                fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(MaybeOptPartition(None))
+                }
+                fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(MaybeOptPartition(None))
+                }
+                fn visit_bytes<E: serde::de::Error>(self, _: &[u8]) -> Result<Self::Value, E> {
+                    Ok(MaybeOptPartition(None))
+                }
+                fn visit_newtype_struct<D: Deserializer<'de>>(
+                    self,
+                    d: D,
+                ) -> Result<Self::Value, D::Error> {
+                    IgnoredAny::deserialize(d)?;
+                    Ok(MaybeOptPartition(None))
+                }
+            }
+            deserializer.deserialize_any(V)
+        }
+    }
+
+    enum CookieField {
+        Cookie,
+        HostOnly,
+        Persistent,
+        CreationTime,
+        LastAccess,
+        ExpiryTime,
+        Partition,
+        Ignore,
+    }
+    impl<'de> Deserialize<'de> for CookieField {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = CookieField;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("ServoCookie field name")
+                }
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    Ok(match v {
+                        "cookie" => CookieField::Cookie,
+                        "host_only" => CookieField::HostOnly,
+                        "persistent" => CookieField::Persistent,
+                        "creation_time" => CookieField::CreationTime,
+                        "last_access" => CookieField::LastAccess,
+                        "expiry_time" => CookieField::ExpiryTime,
+                        "partition" => CookieField::Partition,
+                        _ => CookieField::Ignore,
+                    })
+                }
+                fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                    Ok(match v {
+                        b"cookie" => CookieField::Cookie,
+                        b"host_only" => CookieField::HostOnly,
+                        b"persistent" => CookieField::Persistent,
+                        b"creation_time" => CookieField::CreationTime,
+                        b"last_access" => CookieField::LastAccess,
+                        b"expiry_time" => CookieField::ExpiryTime,
+                        b"partition" => CookieField::Partition,
+                        _ => CookieField::Ignore,
+                    })
+                }
+            }
+            deserializer.deserialize_identifier(V)
+        }
+    }
+
+    struct MaybeServoCookie(Option<ServoCookie>);
+    impl<'de> Deserialize<'de> for MaybeServoCookie {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = MaybeServoCookie;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("a ServoCookie object or unreadable entry")
+                }
+                fn visit_map<A: MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut cookie: Option<Cookie<'static>> = None;
+                    let mut host_only: Option<bool> = None;
+                    let mut persistent: Option<bool> = None;
+                    let mut creation_time: Option<SystemTime> = None;
+                    let mut last_access: Option<SystemTime> = None;
+                    let mut expiry_time: Option<Option<SystemTime>> = None;
+                    let mut partition: Option<Option<CookiePartition>> = None;
+                    let mut valid = true;
+
+                    while let Some(field) = map.next_key::<CookieField>()? {
+                        match field {
+                            CookieField::Cookie => {
+                                let val = map.next_value::<MaybeCookieValue>()?.0;
+                                if cookie.is_some() || val.is_none() {
+                                    valid = false;
+                                } else {
+                                    cookie = val;
+                                }
+                            },
+                            CookieField::HostOnly => {
+                                let val = map.next_value::<MaybeBool>()?.0;
+                                if host_only.is_some() || val.is_none() {
+                                    valid = false;
+                                } else {
+                                    host_only = val;
+                                }
+                            },
+                            CookieField::Persistent => {
+                                let val = map.next_value::<MaybeBool>()?.0;
+                                if persistent.is_some() || val.is_none() {
+                                    valid = false;
+                                } else {
+                                    persistent = val;
+                                }
+                            },
+                            CookieField::CreationTime => {
+                                let val = map.next_value::<MaybeSystemTime>()?.0;
+                                if creation_time.is_some() || val.is_none() {
+                                    valid = false;
+                                } else {
+                                    creation_time = val;
+                                }
+                            },
+                            CookieField::LastAccess => {
+                                let val = map.next_value::<MaybeSystemTime>()?.0;
+                                if last_access.is_some() || val.is_none() {
+                                    valid = false;
+                                } else {
+                                    last_access = val;
+                                }
+                            },
+                            CookieField::ExpiryTime => {
+                                let val = map.next_value::<MaybeOptSystemTime>()?.0;
+                                if expiry_time.is_some() || val.is_none() {
+                                    valid = false;
+                                } else {
+                                    expiry_time = val;
+                                }
+                            },
+                            CookieField::Partition => {
+                                let val = map.next_value::<MaybeOptPartition>()?.0;
+                                if partition.is_some() || val.is_none() {
+                                    valid = false;
+                                } else {
+                                    partition = val;
+                                }
+                            },
+                            CookieField::Ignore => {
+                                let _ = map.next_value::<IgnoredAny>()?;
+                            },
+                        }
+                    }
+
+                    if !valid {
+                        return Ok(MaybeServoCookie(None));
+                    }
+                    Ok(MaybeServoCookie(
+                        match (cookie, host_only, persistent, creation_time, last_access) {
+                            (
+                                Some(cookie),
+                                Some(host_only),
+                                Some(persistent),
+                                Some(creation_time),
+                                Some(last_access),
+                            ) => Some(ServoCookie {
+                                cookie,
+                                host_only,
+                                persistent,
+                                creation_time,
+                                last_access,
+                                expiry_time: expiry_time.flatten(),
+                                partition: partition.flatten(),
+                            }),
+                            _ => None,
+                        },
+                    ))
+                }
+                fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(MaybeServoCookie(None))
+                }
+                fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(MaybeServoCookie(None))
+                }
+                fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(MaybeServoCookie(None))
+                }
+                fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(MaybeServoCookie(None))
+                }
+                fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(MaybeServoCookie(None))
+                }
+                fn visit_bytes<E: serde::de::Error>(self, _: &[u8]) -> Result<Self::Value, E> {
+                    Ok(MaybeServoCookie(None))
+                }
+                fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(MaybeServoCookie(None))
+                }
+                fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(MaybeServoCookie(None))
+                }
+                fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+                    IgnoredAny::deserialize(d)?;
+                    Ok(MaybeServoCookie(None))
+                }
+                fn visit_newtype_struct<D: Deserializer<'de>>(
+                    self,
+                    d: D,
+                ) -> Result<Self::Value, D::Error> {
+                    IgnoredAny::deserialize(d)?;
+                    Ok(MaybeServoCookie(None))
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                    drain_seq(seq)?;
+                    Ok(MaybeServoCookie(None))
+                }
+            }
+            deserializer.deserialize_any(V)
+        }
+    }
+
+    struct CookieList(Vec<ServoCookie>);
+    impl<'de> Deserialize<'de> for CookieList {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = CookieList;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("a sequence of cookies")
+                }
+                fn visit_seq<A: SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut cookies = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                    while let Some(MaybeServoCookie(cookie)) = seq.next_element()? {
+                        if let Some(cookie) = cookie {
+                            cookies.push(cookie);
+                        }
+                    }
+                    Ok(CookieList(cookies))
+                }
+            }
+            deserializer.deserialize_seq(V)
+        }
+    }
+
+    struct CookiesMapVisitor;
+    impl<'de> Visitor<'de> for CookiesMapVisitor {
+        type Value = HashMap<String, Vec<ServoCookie>>;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a map of sites to cookie lists")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut result = HashMap::with_capacity(map.size_hint().unwrap_or(0));
+            while let Some((site, CookieList(cookies))) = map.next_entry::<String, CookieList>()? {
+                result.insert(site, cookies);
+            }
+            Ok(result)
+        }
+    }
+
+    deserializer.deserialize_map(CookiesMapVisitor)
 }
 
 struct ServoCookieChange {
@@ -573,6 +1502,101 @@ impl CookieStorage {
         }
     }
 
+    /// Sanderling: shared-read fast path for retrieving the `Cookie` header without taking a
+    /// write lock. Returns `None` if any cookie for this domain is expired and needs eviction
+    /// under a write lock; otherwise returns `Some(cookie_header)`.
+    pub fn cookies_for_url_readonly(
+        &self,
+        url: &ServoUrl,
+        source: CookieSource,
+        context: &CookieContext,
+    ) -> Option<Option<String>> {
+        let domain = reg_host(url.host_str().unwrap_or(""));
+        let Some(cookies) = self.cookies_map.get(&domain) else {
+            return Some(None);
+        };
+        let now = SystemTime::now();
+        if cookies.iter().any(|c| is_cookie_expired_at(c, now)) {
+            return None;
+        }
+        let mut matching: Vec<&ServoCookie> = cookies
+            .iter()
+            .filter(|c| c.appropriate_for_url(url, source) && c.is_for(context))
+            .collect();
+        if matching.is_empty() {
+            return Some(None);
+        }
+        matching.sort_by(|a, b| Self::cookie_comparator(a, b));
+        let capacity: usize = matching
+            .iter()
+            .map(|c| {
+                let name_len = c.cookie.name().len();
+                name_len + usize::from(name_len > 0) + c.cookie.value().len()
+            })
+            .sum::<usize>() +
+            matching.len().saturating_sub(1) * 2;
+        let mut result = String::with_capacity(capacity);
+        for (i, c) in matching.into_iter().enumerate() {
+            if i > 0 {
+                result.push_str("; ");
+            }
+            let name = c.cookie.name();
+            if !name.is_empty() {
+                result.push_str(name);
+                result.push('=');
+            }
+            result.push_str(c.cookie.value());
+        }
+        if result.is_empty() {
+            Some(None)
+        } else {
+            Some(Some(result))
+        }
+    }
+
+    /// Sanderling: shared-read fast path for retrieving cloned cookies for a URL without taking a
+    /// write lock. Returns `None` if any cookie for this domain is expired and needs eviction.
+    pub fn cookies_data_for_url_readonly(
+        &self,
+        url: &ServoUrl,
+        source: CookieSource,
+        context: &CookieContext,
+    ) -> Option<Vec<Cookie<'static>>> {
+        let domain = reg_host(url.host_str().unwrap_or(""));
+        let Some(cookies) = self.cookies_map.get(&domain) else {
+            return Some(Vec::new());
+        };
+        let now = SystemTime::now();
+        if cookies.iter().any(|c| is_cookie_expired_at(c, now)) {
+            return None;
+        }
+        let mut matching: Vec<&ServoCookie> = cookies
+            .iter()
+            .filter(|c| c.appropriate_for_url(url, source) && c.is_for(context))
+            .collect();
+        matching.sort_by(|a, b| Self::cookie_comparator(a, b));
+        Some(matching.into_iter().map(|c| c.cookie.clone()).collect())
+    }
+
+    /// Sanderling: shared-read fast path for `CookieStore` queries without taking a write lock.
+    /// Returns `None` if any cookie for this domain is expired and needs eviction.
+    pub fn query_cookies_readonly(
+        &self,
+        url: &ServoUrl,
+        name: Option<&str>,
+        context: &CookieContext,
+    ) -> Option<Vec<Cookie<'static>>> {
+        let cookies = self.cookies_data_for_url_readonly(url, CookieSource::NonHTTP, context)?;
+        Some(
+            cookies
+                .into_iter()
+                .filter(|cookie| {
+                    !cookie.name().is_empty() && name.is_none_or(|n| cookie.name() == n)
+                })
+                .collect(),
+        )
+    }
+
     /// <https://cookiestore.spec.whatwg.org/#query-cookies>
     pub fn query_cookies(
         &mut self,
@@ -673,8 +1697,12 @@ fn reg_host(url: &str) -> String {
     reg_suffix(url).to_lowercase()
 }
 
+fn is_cookie_expired_at(cookie: &ServoCookie, now: SystemTime) -> bool {
+    matches!(cookie.expiry_time, Some(date_time) if date_time <= now)
+}
+
 fn is_cookie_expired(cookie: &ServoCookie) -> bool {
-    matches!(cookie.expiry_time, Some(date_time) if date_time <= SystemTime::now())
+    is_cookie_expired_at(cookie, SystemTime::now())
 }
 
 fn evict_one_cookie(new: &ServoCookie, cookies: &mut Vec<ServoCookie>) -> Option<ServoCookie> {

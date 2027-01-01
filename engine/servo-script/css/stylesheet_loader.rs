@@ -5,7 +5,7 @@
 #![cfg_attr(crown, expect(crown::jscontext_first_arg))]
 
 use std::io::{Read, Seek, Write};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bytes::{Bytes, BytesMut};
 use cssparser::SourceLocation;
@@ -21,12 +21,14 @@ use servo_arc::Arc;
 use servo_config::pref;
 use servo_url::ServoUrl;
 use style::context::QuirksMode;
+use style::error_reporting::ParseErrorReporter;
 use style::global_style_data::STYLE_THREAD_POOL;
 use style::media_queries::MediaList;
 use style::shared_lock::{Locked, SharedRwLock};
 use style::stylesheets::import_rule::{ImportLayer, ImportSheet, ImportSupportsCondition};
 use style::stylesheets::{
-    ImportRule, Origin, Stylesheet, StylesheetLoader as StyleStylesheetLoader, UrlExtraData,
+    AllowImportRules, ImportRule, Origin, Stylesheet, StylesheetContents,
+    StylesheetLoader as StyleStylesheetLoader, UrlExtraData,
 };
 use style::values::CssUrl;
 
@@ -34,6 +36,9 @@ use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::csp::{GlobalCspReporting, Violation};
+use crate::dom::css::stylesheetcontentscache::{
+    StylesheetContentsCache, StylesheetContentsCacheKey, active_css_error_reporter,
+};
 use crate::dom::document::Document;
 use crate::dom::element::Element;
 use crate::dom::eventtarget::EventTarget;
@@ -169,32 +174,58 @@ impl StylesheetContext {
         &self,
         quirks_mode: QuirksMode,
         shared_lock: SharedRwLock,
-        css_error_reporter: &CSSErrorReporter,
+        css_error_reporter: Option<&CSSErrorReporter>,
         loader: ElementStylesheetLoader<'_>,
-    ) -> Arc<Stylesheet> {
+        lock_id: u64,
+    ) -> (Arc<Stylesheet>, Option<StylesheetContentsCacheKey>) {
         let metadata = self
             .metadata
             .as_ref()
             .expect("Should never call parse without metadata.");
 
         let _span = profile_traits::trace_span!("ParseStylesheet").entered();
-        Arc::new(Stylesheet::from_bytes(
-            &self.data,
-            UrlExtraData(metadata.final_url.get_arc()),
-            metadata.charset.as_deref(),
-            // The CSS environment encoding is the result of running the following steps: [CSSSYNTAX]
-            // If el has a charset attribute, get an encoding from that attribute's value. If that succeeds, return the resulting encoding. [ENCODING]
-            // Otherwise, return the document's character encoding. [DOM]
-            //
-            // TODO: Need to implement encoding http://dev.w3.org/csswg/css-syntax/#environment-encoding
-            Some(UTF_8),
-            Origin::Author,
-            self.media.clone(),
+        let url_data = UrlExtraData(metadata.final_url.get_arc());
+        let error_reporter =
+            css_error_reporter.map(|reporter| reporter as &dyn ParseErrorReporter);
+        // The CSS environment encoding is the result of running the following steps: [CSSSYNTAX]
+        // If el has a charset attribute, get an encoding from that attribute's value. If that succeeds, return the resulting encoding. [ENCODING]
+        // Otherwise, return the document's character encoding. [DOM]
+        //
+        // TODO: Need to implement encoding http://dev.w3.org/csswg/css-syntax/#environment-encoding
+        let css = Stylesheet::decode_bytes(&self.data, metadata.charset.as_deref(), Some(UTF_8));
+        let (cache_key, contents) = if matches!(self.source, StylesheetContextSource::LinkElement) {
+            // Sanderling: share parsed `StylesheetContents` across external `<link>`, inline
+            // `<style>`, and `CSSStyleSheet::replaceSync()` via the thread-safe cache.
+            StylesheetContentsCache::get_or_insert_external(
+                lock_id,
+                &css,
+                &shared_lock,
+                url_data,
+                quirks_mode,
+                &loader,
+                error_reporter,
+            )
+        } else {
+            let contents = StylesheetContents::from_str(
+                &css,
+                url_data,
+                Origin::Author,
+                &shared_lock,
+                Some(&loader),
+                error_reporter,
+                quirks_mode,
+                AllowImportRules::Yes,
+                /* sanitized_output = */ None,
+            );
+            (None, contents)
+        };
+        let sheet = Arc::new(Stylesheet {
+            contents: shared_lock.wrap(contents),
             shared_lock,
-            Some(&loader),
-            Some(css_error_reporter),
-            quirks_mode,
-        ))
+            media: self.media.clone(),
+            disabled: AtomicBool::new(false),
+        });
+        (sheet, cache_key)
     }
 
     fn contributes_to_the_styling_processing_model(&self, element: &Element) -> bool {
@@ -262,6 +293,7 @@ impl StylesheetContext {
         self,
         success: bool,
         stylesheet: Arc<Stylesheet>,
+        cache_key: Option<StylesheetContentsCacheKey>,
         cx: &mut js::context::JSContext,
     ) {
         let element = self.element.root();
@@ -298,7 +330,7 @@ impl StylesheetContext {
                 //
                 // Note that even in the failure case, we should create an empty stylesheet.
                 // That's why `set_stylesheet` also removes the previous stylesheet
-                link.set_stylesheet(cx.no_gc(), stylesheet);
+                link.set_stylesheet(cx.no_gc(), stylesheet, cache_key);
             },
             StylesheetContextSource::Import(import_rule) => {
                 let mut guard = document.style_shared_author_lock().write();
@@ -381,14 +413,14 @@ impl FetchResponseListener for StylesheetContext {
         let document = self.document.root();
         let Some(metadata) = self.metadata.as_ref() else {
             let empty_stylesheet = self.empty_stylesheet(&document);
-            self.do_post_parse_tasks(false, empty_stylesheet, cx);
+            self.do_post_parse_tasks(false, empty_stylesheet, None, cx);
             return;
         };
 
         // Sanderling: rules that were cut off would style the page differently than its author wrote.
         if status.is_err() {
             let empty_stylesheet = self.empty_stylesheet(&document);
-            self.do_post_parse_tasks(false, empty_stylesheet, cx);
+            self.do_post_parse_tasks(false, empty_stylesheet, None, cx);
             return;
         }
 
@@ -411,7 +443,7 @@ impl FetchResponseListener for StylesheetContext {
 
             if !is_css {
                 let empty_stylesheet = self.empty_stylesheet(&document);
-                self.do_post_parse_tasks(false, empty_stylesheet, cx);
+                self.do_post_parse_tasks(false, empty_stylesheet, None, cx);
                 return;
             }
 
@@ -427,7 +459,7 @@ impl FetchResponseListener for StylesheetContext {
 
         if metadata.status != http::StatusCode::OK {
             let empty_stylesheet = self.empty_stylesheet(&document);
-            self.do_post_parse_tasks(false, empty_stylesheet, cx);
+            self.do_post_parse_tasks(false, empty_stylesheet, None, cx);
             return;
         }
 
@@ -565,15 +597,21 @@ impl ElementStylesheetLoader<'_> {
         let shared_lock = document.style_shared_author_lock().clone();
         let quirks_mode = document.quirks_mode();
         let window = element.owner_window();
+        let lock_id = StylesheetContentsCache::current_lock_id();
 
         match self {
             ElementStylesheetLoader::Synchronous { .. } => {
-                let stylesheet =
-                    listener.parse(quirks_mode, shared_lock, window.css_error_reporter(), self);
-                listener.do_post_parse_tasks(true, stylesheet, cx);
+                let (stylesheet, cache_key) = listener.parse(
+                    quirks_mode,
+                    shared_lock,
+                    active_css_error_reporter(&window),
+                    self,
+                    lock_id,
+                );
+                listener.do_post_parse_tasks(true, stylesheet, cache_key, cx);
             },
             ElementStylesheetLoader::Asynchronous(asynchronous_loader) => {
-                let css_error_reporter = window.css_error_reporter().clone();
+                let css_error_reporter = active_css_error_reporter(&window).cloned();
                 let task_source = window
                     .as_global_scope()
                     .task_manager()
@@ -582,12 +620,17 @@ impl ElementStylesheetLoader<'_> {
 
                 let parse_stylesheet = move || {
                     let loader = ElementStylesheetLoader::Asynchronous(asynchronous_loader);
-                    let stylesheet =
-                        listener.parse(quirks_mode, shared_lock, &css_error_reporter, loader);
+                    let (stylesheet, cache_key) = listener.parse(
+                        quirks_mode,
+                        shared_lock,
+                        css_error_reporter.as_ref(),
+                        loader,
+                        lock_id,
+                    );
 
                     task_source.queue(
                         task!(finish_parsing_of_stylesheet_on_main_thread: move |cx| {
-                            listener.do_post_parse_tasks(true, stylesheet, cx);
+                            listener.do_post_parse_tasks(true, stylesheet, cache_key, cx);
                         }),
                     );
                 };

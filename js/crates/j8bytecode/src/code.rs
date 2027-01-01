@@ -43,9 +43,28 @@ pub struct Code {
     pub registers: u16,
     /// Safepoints where some register is not a boxed value, sorted by `pc`; a safepoint not listed has only values.
     pub kinds: Table<KindMap>,
+    /// Sanderling: lazily cached bytecode digest (`(tag, sha256)`) for `j8cranelift::kept`.
+    #[doc(hidden)]
+    pub digest: std::sync::OnceLock<(u8, [u8; 32])>,
 }
 
 impl Code {
+    /// Sanderling: returns the cached 32-byte digest for `tag` (e.g. `Nature` bits), computing and
+    /// caching it once on first call. If the same `Code` is ever queried with a different `tag`,
+    /// recomputes cleanly without returning a mismatched digest.
+    #[inline]
+    pub fn cached_digest(&self, tag: u8, compute: impl FnOnce() -> [u8; 32]) -> [u8; 32] {
+        if let Some(&(cached_tag, digest)) = self.digest.get() {
+            if cached_tag == tag {
+                return digest;
+            }
+            return compute();
+        }
+        let digest = compute();
+        let _ = self.digest.set((tag, digest));
+        digest
+    }
+
     /// The register, if any [`Op::SetNamed`] or [`Op::SetKeyed`] is there, that no instruction reads or writes: the last. What a setter returns can go there.
     pub fn unread(&self) -> u16 {
         self.registers.saturating_sub(1)

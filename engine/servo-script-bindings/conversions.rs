@@ -12,8 +12,7 @@ use js::conversions::{
 use js::error::throw_type_error;
 use js::glue::{GetProxyReservedSlot, IsProxyHandlerFamily, IsWrapper};
 use js::jsapi::{
-    GetNonCCWObjectGlobal, GetScriptedCallerGlobal, Heap, IsWindowProxy,
-    JS_DeprecatedStringHasLatin1Chars, JSObject,
+    GetNonCCWObjectGlobal, Heap, IsWindowProxy, JS_DeprecatedStringHasLatin1Chars, JSObject,
 };
 use js::jsval::{JSVal, ObjectValue, StringValue, UndefinedValue};
 use js::realm::AutoRealm;
@@ -463,26 +462,34 @@ pub unsafe fn fast_this_from_vp_or_throw<T>(
     unsafe { fast_this_from_vp_or_throw_slow(cx, vp, thisv, depth, proto_id) }
 }
 
-/// Sanderling: isolated-world realm-restoration cold path for direct-native DOM methods.
+/// Sanderling: isolated-world realm-restoration check for direct-native DOM methods.
 /// Mirrors `crate::isolated_world::call_method` when wrap callbacks are installed on `cx`.
 ///
 /// # Safety
 /// `vp` must point to a valid call frame `[callee, this, arg0..arg_{argc-1}]`.
-#[cold]
-#[inline(never)]
+#[inline]
 pub unsafe fn maybe_call_method_in_world(
     cx: &mut JSContext,
     argc: libc::c_uint,
     vp: *mut JSVal,
     method: unsafe extern "C" fn(*mut RawJSContext, libc::c_uint, *mut JSVal) -> bool,
 ) -> Option<bool> {
-    if crate::isolated_world::in_world(cx) {
+    if !crate::isolated_world::callbacks_installed() {
         return None;
     }
-    let global = unsafe { GetScriptedCallerGlobal(cx.raw_cx_no_gc()) };
-    if !crate::isolated_world::is_world_global(global) {
-        return None;
-    }
+    let world = crate::isolated_world::world_left_by_call(cx)?;
+    Some(unsafe { call_method_in_world_slow(cx, world.as_ptr(), argc, vp, method) })
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn call_method_in_world_slow(
+    cx: &mut JSContext,
+    global: *mut JSObject,
+    argc: libc::c_uint,
+    vp: *mut JSVal,
+    method: unsafe extern "C" fn(*mut RawJSContext, libc::c_uint, *mut JSVal) -> bool,
+) -> bool {
     let values = unsafe { slice::from_raw_parts(vp, argc as usize + 2) };
     rooted!(&in(cx) let world = global);
     rooted!(&in(cx) let mut values = values.to_vec());
@@ -490,20 +497,17 @@ pub unsafe fn maybe_call_method_in_world(
         let mut realm = AutoRealm::new_from_handle(cx, world.handle());
         for index in 0..values.len() {
             if !unsafe { JS_WrapValue(&mut realm, values.handle_mut_at(index)) } {
-                return Some(false);
+                return false;
             }
         }
         let inner_vp = unsafe { (*values.as_ptr()).as_mut_ptr() };
         if !unsafe { method(realm.raw_cx(), argc, inner_vp) } {
-            return Some(false);
+            return false;
         }
     }
     unsafe {
         *vp = values[0];
-        Some(JS_WrapValue(
-            cx,
-            MutableHandleValue::from_marked_location(vp),
-        ))
+        JS_WrapValue(cx, MutableHandleValue::from_marked_location(vp))
     }
 }
 

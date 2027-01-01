@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use dom_struct::dom_struct;
 use encoding_rs::Encoding;
 use html5ever::{LocalName, Prefix, local_name};
@@ -45,6 +45,7 @@ use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
+use crate::dom::characterdata::CharacterData;
 use crate::dom::csp::{CspReporting, GlobalCspReporting, InlineCheckType, Violation};
 use crate::dom::document::Document;
 use crate::dom::domtokenlist::DOMTokenList;
@@ -60,6 +61,7 @@ use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{ChildrenMutation, CloneChildrenFlag, Node, NodeTraits, UnbindContext};
 use crate::dom::performance::performanceresourcetiming::InitiatorType;
+use crate::dom::text::Text;
 use crate::dom::trustedtypes::trustedscript::TrustedScript;
 use crate::dom::trustedtypes::trustedscripturl::TrustedScriptURL;
 use crate::dom::window::Window;
@@ -319,7 +321,9 @@ struct ClassicContext {
     /// script" algorithm.
     character_encoding: &'static Encoding,
     /// The response body received to date.
-    data: BytesMut,
+    /// Sanderling: stored as `Vec<u8>` so valid UTF-8 external scripts convert to `String`
+    /// in-place via `String::from_utf8` with zero copy.
+    data: Vec<u8>,
     /// The response metadata received to date.
     metadata: Option<Metadata>,
     /// The initial URL requested.
@@ -380,7 +384,9 @@ impl FetchResponseListener for ClassicContext {
 
         match (response.as_ref(), self.status.as_ref()) {
             (Err(error), _) | (_, Err(error)) => {
-                error!(
+                // Sanderling: ad-blocked/aborted classic scripts are normal; avoid noisy stderr
+                // pipe writes on `Script#1`.
+                debug!(
                     "Fetching classic script failed {:?} ({:?})",
                     error, self.url
                 );
@@ -403,7 +409,22 @@ impl FetchResponseListener for ClassicContext {
             .unwrap_or(self.character_encoding);
 
         // Step 5.5. Let sourceText be the result of decoding bodyBytes to Unicode, using encoding as the fallback encoding.
-        let (mut source_text, _, _) = encoding.decode(&self.data);
+        // Sanderling: fast-path valid BOM-less UTF-8 (99.9% of JS bundles) by moving the owned
+        // `Vec<u8>` directly into `String` via `String::from_utf8` instead of decoding into a
+        // borrowed `Cow` and copying the whole multi-MB bundle again in `into_owned()`.
+        let mut source_text: Cow<'_, str> = if encoding == encoding_rs::UTF_8 &&
+            !self.data.starts_with(&[0xEF, 0xBB, 0xBF])
+        {
+            match String::from_utf8(std::mem::take(&mut self.data)) {
+                Ok(text) => Cow::Owned(text),
+                Err(err) => {
+                    self.data = err.into_bytes();
+                    encoding.decode(&self.data).0
+                },
+            }
+        } else {
+            encoding.decode(&self.data).0
+        };
 
         let global = elem.global();
 
@@ -431,7 +452,7 @@ impl FetchResponseListener for ClassicContext {
                 1,
             );
 
-            let src = Arc::new(source_text.to_string());
+            let src = Arc::new(source_text.into_owned());
 
             let task_source = global
                 .task_manager()
@@ -578,7 +599,7 @@ fn fetch_a_classic_script(
         elem: Trusted::new(script),
         kind,
         character_encoding,
-        data: BytesMut::new(),
+        data: Vec::new(),
         metadata: None,
         url,
         status: Ok(()),
@@ -594,12 +615,30 @@ impl HTMLScriptElement {
         *self.script_text.borrow_mut() = self.text().traced();
     }
 
+    /// Sanderling: compares `self.script_text` against child text content without concatenating
+    /// a temporary `DOMString` on every inline `<script>` preparation.
+    fn script_text_matches_child_text_content(&self) -> bool {
+        let script_text = self.script_text.borrow();
+        let script_str = script_text.str();
+        let mut remaining: &str = &script_str;
+        for child in self.upcast::<Node>().children() {
+            if let Some(text) = child.downcast::<Text>() {
+                let data = text.upcast::<CharacterData>().data();
+                let Some(rest) = remaining.strip_prefix(data.as_str()) else {
+                    return false;
+                };
+                remaining = rest;
+            }
+        }
+        remaining.is_empty()
+    }
+
     /// <https://w3c.github.io/trusted-types/dist/spec/#prepare-script-text>
     fn prepare_the_script_text(&self, cx: &mut JSContext) -> Fallible<()> {
         // Step 1. If script’s script text value is not equal to its child text content,
         // set script’s script text to the result of executing
         // Get Trusted Type compliant string, with the following arguments:
-        if *self.script_text.borrow() != *self.text() {
+        if !self.script_text_matches_child_text_content() {
             let result = TrustedScript::get_trusted_type_compliant_string(
                 cx,
                 &self.owner_global(),
@@ -660,6 +699,7 @@ impl HTMLScriptElement {
         // Step 4.
         // If parser document is non-null and el does not have an async attribute, then set el's force async to true.
         let element = self.upcast::<Element>();
+        let has_src = element.has_attribute(&local_name!("src"));
         let asynch = element.has_attribute(&local_name!("async"));
         // Note: confusingly, this is done if the element does *not* have an "async" attribute.
         if was_parser_inserted && !asynch {
@@ -668,14 +708,16 @@ impl HTMLScriptElement {
 
         // Step 5. Execute the Prepare the script text algorithm on el.
         // If that algorithm threw an error, then return.
-        if self.prepare_the_script_text(cx).is_err() {
-            return;
-        }
-        // Step 5a. Let source text be el’s script text value.
-        let text: Cow<'_, str> = Cow::Owned(String::from(self.script_text.borrow().str()));
-        // Step 6. If el has no src attribute, and source text is the empty string, then return.
-        if text.is_empty() && !element.has_attribute(&local_name!("src")) {
-            return;
+        // Sanderling: external `<script src="...">` elements never execute their child text, so
+        // skip `prepare_the_script_text()` and avoid cloning child text content.
+        if !has_src {
+            if self.prepare_the_script_text(cx).is_err() {
+                return;
+            }
+            // Step 6. If el has no src attribute, and source text is the empty string, then return.
+            if !element.has_attribute(&local_name!("src")) && self.script_text.borrow().is_empty() {
+                return;
+            }
         }
 
         // Step 7. If el is not connected, then return.
@@ -721,9 +763,21 @@ impl HTMLScriptElement {
         }
 
         let global = &doc.global();
+        let has_src = element.has_attribute(&local_name!("src"));
+
+        // Step 5a. Let source text be el’s script text value.
+        // Sanderling: defer extraction until after Step 14 (`already_started = true`) so we can
+        // move the owned `String` out of `script_text` without cloning, and skip it for `src`.
+        let text: Cow<'_, str> = if !has_src {
+            Cow::Owned(String::from(std::mem::take(
+                &mut *self.script_text.safe_borrow_mut(cx.no_gc()),
+            )))
+        } else {
+            Cow::Borrowed("")
+        };
 
         // Step 19. CSP.
-        if !element.has_attribute(&local_name!("src")) &&
+        if !has_src &&
             global.call_on_csp_list(|csp_list| {
                 csp_list.should_elements_inline_type_behavior_be_blocked(
                     cx,
@@ -740,7 +794,7 @@ impl HTMLScriptElement {
         }
 
         // Sanderling: the ad blocker has filters for some.
-        if !element.has_attribute(&local_name!("src")) && doc.window().is_script_blocked(&text) {
+        if !has_src && doc.window().is_script_blocked(&text) {
             return;
         }
 
@@ -932,10 +986,16 @@ impl HTMLScriptElement {
                 ScriptType::Classic => {
                     // Changed for Sanderling: a long script compiles on another thread. The parser
                     // waits for it, as for a script from the network, and other things go on.
+                    // Sanderling: for parser-blocking inline scripts, `Script#1` immediately
+                    // suspends the HTML parser while waiting for `ModuleCompiler`, so keep scripts
+                    // `<= 64 KiB` synchronous on `Script#1` to avoid thread-handoff/wake latency
+                    // while external/async/defer scripts stay at `LONG_SCRIPT = 16 KiB`.
+                    const LONG_INLINE_PARSER_BLOCKING_SCRIPT: usize = 64 * 1024;
                     if was_parser_inserted &&
                         doc.get_current_parser()
                             .is_some_and(|parser| parser.script_nesting_level() <= 1) &&
                         !doc.has_pending_parsing_blocking_script() &&
+                        text.len() > LONG_INLINE_PARSER_BLOCKING_SCRIPT &&
                         global.is_long_script(&text)
                     {
                         doc.set_pending_parsing_blocking_script(self, None);

@@ -45,6 +45,13 @@ pub const BUF_SIZE: usize = 32768;
 pub const ALPN_H2: &str = "h2";
 
 const HTTP2_MAX_HEADER_LIST_SIZE: u32 = 64 * 1024;
+/// Sanderling: larger initial HTTP/2 flow-control windows (matching Chromium's 6 MiB stream /
+/// 15 MiB connection defaults) avoid flow-control stalls when fetching multi-megabyte bundles on
+/// fresh connections. Note: hyper's `http2_adaptive_window(true)` resets both initial windows to
+/// 64 KiB (`SPEC_WINDOW_SIZE`) and conflicts with explicit initial window sizes, so we configure
+/// generous initial windows directly.
+const HTTP2_INITIAL_STREAM_WINDOW_SIZE: u32 = 6 * 1024 * 1024;
+const HTTP2_INITIAL_CONNECTION_WINDOW_SIZE: u32 = 15 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct ServoHttpConnector {
@@ -800,6 +807,10 @@ fn create_http_client_with_connector(connector: EarlyConnector) -> ServoClient {
         .http1_title_case_headers(true)
         // The default 16 KiB size is insufficient for certain sites like YouTube
         .http2_max_header_list_size(HTTP2_MAX_HEADER_LIST_SIZE)
+        // Sanderling: match Chromium's initial HTTP/2 flow-control windows so large responses
+        // stream at full bandwidth from the first RTT without waiting for window updates.
+        .http2_initial_stream_window_size(HTTP2_INITIAL_STREAM_WINDOW_SIZE)
+        .http2_initial_connection_window_size(HTTP2_INITIAL_CONNECTION_WINDOW_SIZE)
         // This is necessary to allow hyper to perform various background tasks for HTTP/2.
         .timer(TokioTimer::new())
         // This is necessary for hyper to reap unused idle keep-alive connections.

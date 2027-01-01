@@ -1,22 +1,24 @@
 //! Where the blocks and loops of a function are.
 
-use std::collections::{BTreeMap, BTreeSet};
+// Sanderling: use FxHash collections for O(1) block/loop lookups instead of BTreeMap/BTreeSet.
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use j8bytecode::{Arg, Constant, Fmt, Op};
 use j8executor::WasmJitFunction;
 
 pub struct Blocks {
     /// The first instructions of the blocks.
-    pub starts: BTreeSet<usize>,
+    pub starts: HashSet<usize>,
     /// The instructions from the header of each loop, by which it is known, to its last back edge.
-    pub loops: BTreeMap<usize, usize>,
+    pub loops: HashMap<usize, usize>,
 }
 
 impl Blocks {
     /// None when the code goes where there is none.
     pub fn new(f: &WasmJitFunction<'_>) -> Option<Self> {
         let n = f.code.insns.len();
-        let (mut starts, mut loops) = (BTreeSet::from([0]), BTreeMap::new());
+        let (mut starts, mut loops) = (HashSet::default(), HashMap::default());
+        starts.insert(0);
         for pc in 0..n {
             let targets = Self::targets(f, pc)?;
             let op = f.code.insns[pc].op()?;

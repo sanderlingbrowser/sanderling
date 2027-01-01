@@ -66,11 +66,13 @@ pub const UNITS_PER_WORKER: usize = 8;
 
 /// Collection trigger floor: no collection while fewer bytes than this were taken since the last one. A page that builds its content in one go often stays below it,
 /// and then its load pays for no collection at all
-pub const MIN_TRIGGER: usize = 16 * 1024 * 1024;
+// Sanderling: under `whole` (full stop-the-world GCs), raise `MIN_TRIGGER` (16 -> 32 MiB) and
+// `GROWTH_LIVE` (64 -> 128 MiB) so heavy SPAs do not enter frequent full-GC cascades during boot.
+pub const MIN_TRIGGER: usize = if cfg!(feature = "whole") { 32 * 1024 * 1024 } else { 16 * 1024 * 1024 };
 /// Collection trigger factor: collect once newly taken bytes exceed "last live bytes × this"
 pub const GROWTH: usize = 2;
 /// Up to so many live bytes [`GROWTH`] holds in full
-pub const GROWTH_LIVE: usize = 64 * 1024 * 1024;
+pub const GROWTH_LIVE: usize = if cfg!(feature = "whole") { 128 * 1024 * 1024 } else { 64 * 1024 * 1024 };
 /// Up to so many bytes that live objects own outside the heap [`GROWTH`] holds in full
 pub const GROWTH_EXTERNAL: usize = 32 * 1024 * 1024;
 /// collect_if_needed: while reference counts are untrustworthy, one full collection after this many young ones (reclaiming dead old objects and recounting)
@@ -868,6 +870,15 @@ impl Block {
 /// How much to map from the system at once and cut into blocks (Linux, macOS and Windows)
 #[cfg(all(mapped, not(miri)))]
 const CHUNK: usize = 2 * 1024 * 1024;
+/// Blocks per reserved chunk on Windows (one `u64` cold-block bitmap per chunk).
+#[cfg(all(mapped, windows, not(miri)))]
+const BLOCKS_PER_CHUNK: usize = CHUNK / BLOCK;
+/// Sanderling: commit up to 16 contiguous uncommitted blocks (512 KiB) per `VirtualAlloc(MEM_COMMIT)`
+/// call on Windows, aligned to 16-block boundaries within a reserved chunk.
+#[cfg(all(mapped, windows, not(miri)))]
+const COMMIT_BATCH: usize = 16;
+#[cfg(all(mapped, windows, not(miri)))]
+const _: () = assert!(BLOCKS_PER_CHUNK == 64 && BLOCKS_PER_CHUNK.is_multiple_of(COMMIT_BATCH));
 
 #[cfg(windows)]
 #[link(name = "kernel32")]
@@ -920,10 +931,24 @@ pub struct Pages {
     /// At most this many blocks kept warm
     #[cfg(all(mapped, not(miri)))]
     warm_cap: core::sync::atomic::AtomicUsize,
+    /// Sanderling: free blocks pre-committed in a batch by [`Pages::take`] on Windows, ready for
+    /// immediate allocation without another `VirtualAlloc(MEM_COMMIT)` syscall.
+    #[cfg(all(mapped, windows, not(miri)))]
+    ready: Injector<usize>,
+}
+
+/// Sanderling: one reserved 2 MiB chunk on Windows, with a 64-bit bitmap of cold (uncommitted,
+/// exclusively owned) blocks. Bit `i == 1` means block `base + i * BLOCK` is free and uncommitted;
+/// bit `i == 0` means it is committed (in use, `warm`, `leaving`, or `ready`) or currently being
+/// decommitted by `discard_here`.
+#[cfg(all(mapped, windows, not(miri)))]
+struct Chunk {
+    base: usize,
+    cold: u64,
 }
 
 /// The mapped chunks of a [`Pages`], and which blocks in them have no memory. The thread that gives memory back holds on to them while it does.
-#[cfg(all(mapped, not(miri)))]
+#[cfg(all(mapped, unix, not(miri)))]
 #[derive(Default)]
 struct Chunks {
     /// Start addresses, unmapped on drop
@@ -932,13 +957,64 @@ struct Chunks {
     free: Injector<usize>,
 }
 
+/// The reserved chunks of a [`Pages`] on Windows, sorted by base address, with per-block cold bitmaps.
+#[cfg(all(mapped, windows, not(miri)))]
+#[derive(Default)]
+struct Chunks {
+    /// Reserved chunks sorted by `base`, released on drop
+    all: std::sync::Mutex<Vec<Chunk>>,
+}
+
 #[cfg(all(mapped, not(miri)))]
 impl Chunks {
-    /// From this many blocks on (2 MiB), another thread gives the memory back: that takes the system a tenth of a millisecond for each MiB, and longer on some.
-    const MANY: usize = 64;
+    /// From this many blocks on (2 MiB on Unix; 1 block on Windows), another thread gives the memory back: that takes the system a tenth of a millisecond for each MiB, and longer on some.
+    // Sanderling: on Windows, even a small `VirtualFree(MEM_DECOMMIT)` causes kernel TLB
+    // shootdowns that stall `Script#1`, so always hand decommits off asynchronously to `paragc-give`.
+    const MANY: usize = if cfg!(windows) { 1 } else { 64 };
 
+    #[cfg(unix)]
     fn all(&self) -> std::sync::MutexGuard<'_, Vec<usize>> {
         self.all.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg(windows)]
+    fn all(&self) -> std::sync::MutexGuard<'_, Vec<Chunk>> {
+        self.all.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Sanderling: claim up to [`COMMIT_BATCH`] contiguous uncommitted blocks aligned within a
+    /// `COMMIT_BATCH`-block (512 KiB) boundary inside a single reserved chunk. Clears their cold
+    /// bits before unlocking so no other thread or `discard_here` can touch them concurrently.
+    #[cfg(windows)]
+    fn take_cold_batch(&self) -> Option<(usize, usize)> {
+        let mut all = self.all();
+        for chunk in &mut *all {
+            if chunk.cold == 0 {
+                continue;
+            }
+            let first = chunk.cold.trailing_zeros() as usize;
+            let group_end = (first / COMMIT_BATCH + 1) * COMMIT_BATCH;
+            let run = ((chunk.cold >> first).trailing_ones() as usize).min(group_end - first);
+            let mask = ((1u64 << run) - 1) << first;
+            debug_assert_eq!(chunk.cold & mask, mask);
+            chunk.cold &= !mask;
+            return Some((chunk.base + first * BLOCK, run));
+        }
+        None
+    }
+
+    /// Sanderling: return `count` (`1..=COMMIT_BATCH`) uncommitted contiguous blocks starting at
+    /// `start` back to their chunk's cold bitmap (used on `VirtualAlloc` fallback).
+    #[cfg(windows)]
+    fn mark_cold_range(&self, start: usize, count: usize) {
+        let mut all = self.all();
+        let idx = all.partition_point(|c| c.base <= start) - 1;
+        let chunk = &mut all[idx];
+        let first = (start - chunk.base) / BLOCK;
+        debug_assert!(first + count <= BLOCKS_PER_CHUNK && (start - chunk.base).is_multiple_of(BLOCK));
+        let mask = ((1u64 << count) - 1) << first;
+        debug_assert_eq!(chunk.cold & mask, 0);
+        chunk.cold |= mask;
     }
 
     /// Give the physical memory of `blocks` back to the system and make them free. SAFETY (caller): they are blocks of these chunks that nobody uses or gets before.
@@ -972,6 +1048,7 @@ impl Chunks {
     }
 
     /// [`Chunks::discard`] on this thread, with one call for all blocks that lie one after the other. SAFETY (caller): the same.
+    #[cfg(unix)]
     unsafe fn discard_here(&self, mut blocks: Vec<usize>) {
         #[cfg(target_os = "linux")]
         const ADVICE: libc::c_int = libc::MADV_DONTNEED;
@@ -988,18 +1065,40 @@ impl Chunks {
         for run in blocks.chunk_by(|&a, &b| a + BLOCK == b && chunk(a) == chunk(b)) {
             let (p, bytes) = (core::ptr::with_exposed_provenance_mut::<core::ffi::c_void>(run[0]), run.len() * BLOCK);
             // SAFETY: the blocks lie in a chunk mapped for this object; the advice only drops the contents (blocks never rely on them), the addresses stay usable
-            #[cfg(unix)]
             unsafe {
-                libc::madvise(p, bytes, ADVICE)
-            };
-            // SAFETY: as above, and `take` commits them again
-            #[cfg(windows)]
-            unsafe {
-                VirtualFree(p, bytes, MEM_DECOMMIT)
-            };
+                libc::madvise(p, bytes, ADVICE);
+            }
         }
         for block in blocks {
             self.free.push(block);
+        }
+    }
+
+    /// Sanderling: Windows version of [`Chunks::discard`] on this thread. Decommits contiguous runs
+    /// within each reserved chunk and marks them cold in the chunk bitmaps only after `VirtualFree`
+    /// completes so concurrent `Pages::take` calls cannot race on a block being decommitted.
+    /// SAFETY (caller): the blocks belong to these chunks and nobody uses or can acquire them.
+    #[cfg(windows)]
+    unsafe fn discard_here(&self, mut blocks: Vec<usize>) {
+        blocks.sort_unstable();
+        // Two chunks may lie next to each other, but VirtualFree takes back parts of one reservation only.
+        let starts: Vec<usize> = self.all().iter().map(|c| c.base).collect();
+        let chunk_idx = |block: usize| starts.partition_point(|&start| start <= block);
+        for run in blocks.chunk_by(|&a, &b| a + BLOCK == b && chunk_idx(a) == chunk_idx(b)) {
+            let (p, bytes) = (core::ptr::with_exposed_provenance_mut::<core::ffi::c_void>(run[0]), run.len() * BLOCK);
+            // SAFETY: the blocks lie in one chunk reserved by this object, nobody accesses them,
+            // and their cold bits stay 0 until after `VirtualFree` returns so `take` cannot race.
+            unsafe {
+                VirtualFree(p, bytes, MEM_DECOMMIT);
+            }
+        }
+        let mut all = self.all();
+        for block in blocks {
+            let idx = all.partition_point(|c| c.base <= block) - 1;
+            let chunk = &mut all[idx];
+            let bit = (block - chunk.base) / BLOCK;
+            debug_assert!(bit < BLOCKS_PER_CHUNK && (block - chunk.base).is_multiple_of(BLOCK) && chunk.cold & (1u64 << bit) == 0);
+            chunk.cold |= 1u64 << bit;
         }
     }
 }
@@ -1007,13 +1106,18 @@ impl Chunks {
 #[cfg(all(mapped, not(miri)))]
 impl Drop for Chunks {
     fn drop(&mut self) {
+        #[cfg(unix)]
         for &addr in &*self.all() {
             // SAFETY: the chunk is CHUNK bytes mapped by map_chunk; every block was returned when the heap was dropped, nobody uses them
             unsafe {
-                #[cfg(unix)]
                 libc::munmap(core::ptr::with_exposed_provenance_mut::<libc::c_void>(addr), CHUNK);
-                #[cfg(windows)]
-                VirtualFree(core::ptr::with_exposed_provenance_mut(addr), 0, MEM_RELEASE);
+            }
+        }
+        #[cfg(windows)]
+        for chunk in &*self.all() {
+            // SAFETY: the chunk is CHUNK bytes reserved by map_chunk; every block was returned when the heap was dropped, nobody uses them
+            unsafe {
+                VirtualFree(core::ptr::with_exposed_provenance_mut(chunk.base), 0, MEM_RELEASE);
             }
         }
     }
@@ -1050,6 +1154,14 @@ impl Pages {
             self.warm_len.fetch_sub(1, Ordering::Relaxed);
             self.leaving.push(p.as_ptr().expose_provenance());
         }
+        // Sanderling: on `shrink()` / direct `collect()` (`cap == 0`), also release unused blocks
+        // that were pre-committed in a batch so they are decommitted by `settle()`.
+        #[cfg(windows)]
+        if cap == 0 {
+            while let Some(p) = Self::steal(&self.ready) {
+                self.leaving.push(p.as_ptr().expose_provenance());
+            }
+        }
     }
 
     /// Give the memory of the blocks back to the system that came back since the last time and are not kept warm, and were not taken again.
@@ -1058,6 +1170,12 @@ impl Pages {
         /// 32 MiB. The list of them is freed on the other thread, and what holds native memory while it is searched for addresses (`Held` in `j8platform`) does
         /// not know of that. The allocator keeps the memory of a short list, but gives that of a long one back to the system at once.
         const MOST: usize = 1024;
+        #[cfg(windows)]
+        if self.warm_cap.load(Ordering::Relaxed) == 0 {
+            while let Some(p) = Self::steal(&self.ready) {
+                self.leaving.push(p.as_ptr().expose_provenance());
+            }
+        }
         loop {
             let blocks: Vec<usize> = core::iter::from_fn(|| Self::steal(&self.leaving)).take(MOST).map(|p| p.as_ptr().expose_provenance()).collect();
             if blocks.is_empty() {
@@ -1076,7 +1194,7 @@ impl Pages {
     #[expect(clippy::unused_self, reason = "same signature as the mapped version")]
     pub fn set_warm_cap(&self, _cap: usize) {}
 
-    #[cfg(all(mapped, not(miri)))]
+    #[cfg(all(mapped, unix, not(miri)))]
     fn take(&self) -> NonNull<Meta> {
         if let Some(p) = Self::steal(&self.warm) {
             self.warm_len.fetch_sub(1, Ordering::Relaxed);
@@ -1089,10 +1207,8 @@ impl Pages {
             // SAFETY: the block lies in a chunk mapped by this object and is unused; REUSE only counts its pages in the footprint again (harmless for a block never discarded)
             #[cfg(target_os = "macos")]
             unsafe {
-                libc::madvise(p.as_ptr().cast(), BLOCK, libc::MADV_FREE_REUSE)
-            };
-            #[cfg(windows)]
-            Self::commit(p.as_ptr().cast());
+                libc::madvise(p.as_ptr().cast(), BLOCK, libc::MADV_FREE_REUSE);
+            }
             return p;
         }
         let base = self.map_chunk();
@@ -1100,32 +1216,72 @@ impl Pages {
         for i in 1..CHUNK / BLOCK {
             self.chunks.free.push(base.wrapping_add(i * BLOCK).expose_provenance());
         }
-        #[cfg(windows)]
-        Self::commit(base);
         // SAFETY: a successful mapping has a non-zero address
         unsafe { NonNull::new_unchecked(base.cast()) }
     }
 
-    /// Reserve [`CHUNK`] bytes. The system aligns what it reserves to 64 KiB, which is a multiple of [`BLOCK`].
+    /// Sanderling: Windows block acquisition with batched 512 KiB (`COMMIT_BATCH * BLOCK`)
+    /// `VirtualAlloc(MEM_COMMIT)`. Checks already-faulted pools (`warm`, `leaving`) first, then
+    /// pre-committed `ready` blocks, before committing a contiguous cold batch in one syscall.
     #[cfg(all(mapped, windows, not(miri)))]
-    fn map_chunk(&self) -> *mut u8 {
+    fn take(&self) -> NonNull<Meta> {
+        if let Some(p) = Self::steal(&self.warm) {
+            self.warm_len.fetch_sub(1, Ordering::Relaxed);
+            return p;
+        }
+        if let Some(p) = Self::steal(&self.leaving) {
+            return p;
+        }
+        if let Some(p) = Self::steal(&self.ready) {
+            return p;
+        }
+        let (base, run) = self.chunks.take_cold_batch().unwrap_or_else(|| (self.map_chunk(), COMMIT_BATCH));
+        let p = core::ptr::with_exposed_provenance_mut::<u8>(base);
+        if !Self::try_commit(p, run * BLOCK) {
+            // Sanderling: under a tight commit limit, fall back to committing just the one block
+            // needed right now and return the remaining blocks to the cold bitmap.
+            if run > 1 {
+                self.chunks.mark_cold_range(base + BLOCK, run - 1);
+            }
+            if !Self::try_commit(p, BLOCK) {
+                self.chunks.mark_cold_range(base, 1);
+                handle_alloc_error(Block::LAYOUT);
+            }
+            // SAFETY: a reserved chunk has a non-zero address
+            return unsafe { NonNull::new_unchecked(p.cast()) };
+        }
+        for i in 1..run {
+            self.ready.push(base + i * BLOCK);
+        }
+        // SAFETY: a reserved chunk has a non-zero address
+        unsafe { NonNull::new_unchecked(p.cast()) }
+    }
+
+    /// Reserve [`CHUNK`] bytes, insert it sorted into `chunks.all`, and claim its first
+    /// [`COMMIT_BATCH`] blocks as owned (cold bits `0..COMMIT_BATCH` cleared).
+    /// The system aligns what it reserves to 64 KiB, which is a multiple of [`BLOCK`].
+    #[cfg(all(mapped, windows, not(miri)))]
+    fn map_chunk(&self) -> usize {
         // SAFETY: the system chooses the address
         let base = unsafe { VirtualAlloc(core::ptr::null(), CHUNK, MEM_RESERVE, PAGE_READWRITE) }.cast::<u8>();
         if base.is_null() {
             handle_alloc_error(Block::LAYOUT);
         }
         debug_assert!(base.addr().is_multiple_of(BLOCK));
-        self.chunks.all().push(base.expose_provenance());
-        base
+        let addr = base.expose_provenance();
+        let mut all = self.chunks.all();
+        let pos = all.partition_point(|c| c.base < addr);
+        all.insert(pos, Chunk { base: addr, cold: !((1u64 << COMMIT_BATCH) - 1) });
+        addr
     }
 
-    /// Give the block at `p`, which lies in a reserved chunk, memory.
+    /// Commit `bytes` bytes starting at `p`, which must lie inside a single reserved chunk and be
+    /// exclusively owned by the caller.
     #[cfg(all(mapped, windows, not(miri)))]
-    fn commit(p: *mut u8) {
-        // SAFETY: the block is unused, and in a chunk that this object reserved
-        if unsafe { VirtualAlloc(p.cast(), BLOCK, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
-            handle_alloc_error(Block::LAYOUT);
-        }
+    fn try_commit(p: *mut u8, bytes: usize) -> bool {
+        // SAFETY: `[p, p + bytes)` lies within a single chunk reserved by this object and its
+        // cold bits were cleared exclusively by the caller so no concurrent decommit can race.
+        !unsafe { VirtualAlloc(p.cast(), bytes, MEM_COMMIT, PAGE_READWRITE) }.is_null()
     }
 
     /// Map [`CHUNK`] bytes aligned to [`BLOCK`] (map one extra block, then unmap the excess at both ends after aligning).

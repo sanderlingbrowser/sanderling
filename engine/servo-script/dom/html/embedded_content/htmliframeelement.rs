@@ -11,6 +11,7 @@ use content_security_policy::sandboxing_directive::{
 use dom_struct::dom_struct;
 use embedder_traits::ViewportDetails;
 use embedder_traits::page_filter::Content;
+use embedder_traits::user_contents::UserScriptRunAt;
 use euclid::default::Size2D;
 use html5ever::{LocalName, Prefix, local_name, ns};
 use js::context::{JSContext, NoGC};
@@ -540,9 +541,21 @@ impl HTMLIFrameElement {
         // Step 2.3. If url matches about:blank and initialInsertion is true, then:
         if url.matches_about_blank() && mode == ProcessingMode::FirstTime {
             // Sanderling: the empty document stays, so it gets the extensions' scripts, before the
-            // page's own can use it.
+            // page's own can use it. Keep `DocumentStart`, `DocumentEnd`, and lightweight
+            // `DocumentIdle` scripts synchronous, while deferring heavy `DocumentIdle` bundles
+            // (> 32 KiB) so hidden helper `about:blank` iframes created during SPA boot do not
+            // block the main script thread.
             if let Some(document) = self.pipeline_id().and_then(ScriptThread::find_document) {
-                document.window().run_all_user_scripts(cx);
+                let frame_window = document.window();
+                if frame_window.matching_script_bytes(UserScriptRunAt::DocumentIdle) <=
+                    Document::HEAVY_DOCUMENT_IDLE_BYTES
+                {
+                    frame_window.run_all_user_scripts(cx);
+                } else {
+                    frame_window.run_user_scripts(cx, UserScriptRunAt::DocumentStart);
+                    frame_window.run_user_scripts(cx, UserScriptRunAt::DocumentEnd);
+                    document.schedule_document_idle_after_load();
+                }
             }
             // Step 2.3.1. Run the iframe load event steps given element.
             self.run_iframe_load_event_steps(cx);

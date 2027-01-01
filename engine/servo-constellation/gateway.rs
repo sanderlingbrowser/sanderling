@@ -175,6 +175,8 @@ struct Code {
     has_asked: bool,
     /// Whether it got some.
     is_given: bool,
+    /// Sanderling: whether background disk prefetch has already been queued for this process.
+    prefetched: bool,
     /// When it stored some last.
     stored: Option<Instant>,
 }
@@ -368,7 +370,15 @@ impl Rights {
         let mut known = self.known.write();
         // An empty page that nobody made runs no scripts.
         let is_empty = is_blank && script_origin(load).is_none();
-        known.code.is_barred |= is_sandboxed || !is_empty && !is_untouched(&origin);
+        // Sanderling: pages belonging to this process's own installed extension are local and
+        // untouched by the network, so they may participate in machine-code caching.
+        let is_own_extension = matches!(
+            &origin,
+            ImmutableOrigin::Tuple(scheme, host, _)
+                if scheme == EXTENSION_SCHEME && self.is_extension(Some(&host.to_string()))
+        );
+        known.code.is_barred |=
+            is_sandboxed || !is_empty && !is_untouched(&origin) && !is_own_extension;
         // The kind of the process says all about extensions and files.
         if matches!(&origin, ImmutableOrigin::Tuple(scheme, ..) if matches!(&**scheme, "http" | "https")) &&
             let Some(site) = site(&origin)
@@ -385,6 +395,18 @@ impl Rights {
             is_in_frame: load.parent_place.is_some(),
         };
         known.starters.insert(page, starter);
+        let already_prefetched = known.code.prefetched;
+        drop(known);
+        // Sanderling: prefetch persisted machine code off the router-proxy thread as soon as
+        // this process's verified `CodeKey` is established, overlapping disk I/O with navigation.
+        if !already_prefetched && let Some(key) = self.code_site() {
+            let mut known = self.known.write();
+            if !known.code.prefetched {
+                known.code.prefetched = true;
+                drop(known);
+                code_store::prefetch(key);
+            }
+        }
     }
 
     /// For the pages of private windows: see [`Self::code_site`].
@@ -392,43 +414,96 @@ impl Rights {
         self.known.write().code.is_barred = true;
     }
 
-    /// The site whose machine code the process may have and leave. One that had pages of a second
-    /// site, or any that are not to be trusted with it, gets nothing for the rest of its time.
-    fn code_site(&self) -> Option<Host> {
+    /// The site or installed extension whose machine code the process may have and leave. One that
+    /// had pages of a second site, or any that are not to be trusted with it, gets nothing for the
+    /// rest of its time.
+    fn code_site(&self) -> Option<code_store::CodeKey> {
         let known = self.known.read();
-        let mut sites = known.sites.iter();
-        let site = sites.next().filter(|_| sites.next().is_none())?;
-        let is_barred = known.code.is_barred ||
-            !known.sandboxed_sites.is_empty() ||
-            doubted_sites::has(site);
-        (self.kind == Kind::Web && !is_barred).then(|| site.clone())
-    }
-
-    fn store_code(&self, code: &[u8]) {
-        let Some(site) = self.code_site() else {
-            return;
-        };
-        let stored = &mut self.known.write().code.stored;
-        if stored.is_none_or(|stored| stored.elapsed() >= CODE_TIME) {
-            code_store::put(site, code);
-            *stored = Some(Instant::now());
+        if known.code.is_barred || !known.sandboxed_sites.is_empty() {
+            return None;
+        }
+        match &self.kind {
+            Kind::Web => {
+                let mut sites = known.sites.iter();
+                let site = sites.next().filter(|_| sites.next().is_none())?;
+                (!doubted_sites::has(site)).then(|| code_store::CodeKey::Site(site.clone()))
+            },
+            // Sanderling: scope extension machine code strictly to the verified extension id of
+            // this `Kind::Extension` process.
+            Kind::Extension(id) if !id.is_empty() && known.sites.is_empty() => {
+                Some(code_store::CodeKey::Extension(id.clone()))
+            },
+            _ => None,
         }
     }
 
+    #[cfg(test)]
+    fn store_code(&self, code: &[u8]) {
+        self.store_code_shared(GenericSharedMemory::from_bytes(code));
+    }
+
+    /// Sanderling: stores shared-memory machine code without copying large payloads on
+    /// `browser/router-proxy`.
+    fn store_code_shared(&self, code: GenericSharedMemory) {
+        let Some(site) = self.code_site() else {
+            return;
+        };
+        let mut known = self.known.write();
+        if known
+            .code
+            .stored
+            .is_none_or(|stored| stored.elapsed() >= CODE_TIME)
+        {
+            known.code.stored = Some(Instant::now());
+            drop(known);
+            code_store::put_shared(site, code);
+        }
+    }
+
+    /// Sanderling: replies to `GetMachineCode` asynchronously via `code_store::get_async` so
+    /// `browser/router-proxy` never blocks on disk I/O or checksum verification.
+    fn send_stored_code(&self, answer: GenericSender<Option<GenericSharedMemory>>) {
+        if std::mem::replace(&mut self.known.write().code.has_asked, true) {
+            _ = answer.send(None);
+            return;
+        }
+        let Some(site) = self.code_site() else {
+            _ = answer.send(None);
+            return;
+        };
+        let rights = self.clone();
+        code_store::get_async(site, answer, move || {
+            rights.known.write().code.is_given = true;
+        });
+    }
+
+    #[cfg(test)]
     fn stored_code(&self) -> Option<GenericSharedMemory> {
         if std::mem::replace(&mut self.known.write().code.has_asked, true) {
             return None;
         }
         let code = code_store::get(&self.code_site()?)?;
         self.known.write().code.is_given = true;
-        Some(GenericSharedMemory::from_bytes(&code))
+        Some(code)
     }
 
     /// The process has crashed.
     pub(crate) fn note_crash(&self) {
         let known = self.known.read();
         if known.code.is_given {
-            known.sites.iter().cloned().for_each(code_store::distrust);
+            match &self.kind {
+                Kind::Web => {
+                    known
+                        .sites
+                        .iter()
+                        .cloned()
+                        .for_each(|site| code_store::distrust(code_store::CodeKey::Site(site)));
+                },
+                Kind::Extension(id) if !id.is_empty() => {
+                    code_store::distrust(code_store::CodeKey::Extension(id.clone()));
+                },
+                _ => {},
+            }
         }
     }
 
@@ -691,6 +766,7 @@ impl Rights {
             WebStorageThreadMsg::Key(_, _, _, origin, _) |
             WebStorageThreadMsg::Keys(_, _, _, origin) |
             WebStorageThreadMsg::GetItem(_, _, _, origin, _) |
+            WebStorageThreadMsg::GetAll(_, _, _, origin, _) |
             WebStorageThreadMsg::SetItem(_, _, _, origin, _, _) |
             WebStorageThreadMsg::RemoveItem(_, _, _, origin, _) |
             WebStorageThreadMsg::Clear(_, _, _, origin) => self.can_have(origin),
@@ -1041,26 +1117,24 @@ pub(crate) fn constellation(
     let (sender, receiver) = generic_channel::channel().expect("could not make a channel");
     let rights = rights.clone();
     receiver.route_to(
-        move |message: Result<(_, _, ScriptToConstellationMessage), SendError>| {
-            match &message {
-                Ok((_, _, ScriptToConstellationMessage::StoreMachineCode(code))) => {
-                    return rights.store_code(code);
-                },
-                Ok((_, _, ScriptToConstellationMessage::GetMachineCode(answer))) => {
-                    _ = answer.send(rights.stored_code());
-                    return;
-                },
-                Ok((webview, _, message @ ScriptToConstellationMessage::InputEventsHandled(_)))
-                    if !rights.has_webview(*webview) =>
-                {
-                    return refuse(&rights, message.into());
-                },
-                Ok((_, _, message)) if !rights.check_script_message(message) => {
-                    return refuse(&rights, message.into());
-                },
-                _ => {},
-            }
-            _ = to.send(message.map(|message| (event_loop, message)));
+        move |message: Result<(_, _, ScriptToConstellationMessage), SendError>| match message {
+            Ok((_, _, ScriptToConstellationMessage::StoreMachineCode(code))) => {
+                rights.store_code_shared(code);
+            },
+            Ok((_, _, ScriptToConstellationMessage::GetMachineCode(answer))) => {
+                rights.send_stored_code(answer);
+            },
+            Ok((webview, _, ref msg @ ScriptToConstellationMessage::InputEventsHandled(_)))
+                if !rights.has_webview(webview) =>
+            {
+                refuse(&rights, msg.into());
+            },
+            Ok((_, _, ref msg)) if !rights.check_script_message(msg) => {
+                refuse(&rights, msg.into());
+            },
+            other => {
+                _ = to.send(other.map(|message| (event_loop, message)));
+            },
         },
     );
     sender
@@ -1305,6 +1379,36 @@ mod tests {
         assert!(site(&doubted).is_some());
         doubted_sites::note("www.doubted.test");
         assert_eq!(site(&doubted), None);
+        // Sanderling: extension processes get machine code scoped to their own verified id.
+        let ext = process_at("chrome-extension://extalpha/background.html");
+        assert_eq!(site(&ext).as_deref(), Some("chrome-extension://extalpha"));
+        let ext_private = process_at("chrome-extension://extalpha/background.html");
+        ext_private.store_no_code();
+        assert_eq!(site(&ext_private), None);
+        assert_eq!(
+            with("chrome-extension://extalpha/bg.html", load("https://a.com/")),
+            None
+        );
+    }
+
+    #[test]
+    fn machine_code_stays_with_its_extension() {
+        let [first, second, other] = [
+            "chrome-extension://extone/bg.html",
+            "chrome-extension://extone/popup.html",
+            "chrome-extension://exttwo/bg.html",
+        ]
+        .map(process_at);
+        assert!(first.stored_code().is_none());
+        first.store_code(&[9, 8]);
+        assert_eq!(*second.stored_code().unwrap(), [9, 8]);
+        assert!(other.stored_code().is_none());
+        second.note_crash();
+        assert!(
+            process_at("chrome-extension://extone/bg.html")
+                .stored_code()
+                .is_none()
+        );
     }
 
     #[test]

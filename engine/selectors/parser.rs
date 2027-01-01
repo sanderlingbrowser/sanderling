@@ -724,6 +724,11 @@ where
             _ => continue,
         };
 
+        // Sanderling: mix raw 32-bit precomputed hashes (especially string_cache inline Atoms
+        // whose low tag nibble is constant) before masking for BloomFilter slot indexing.
+        // Must stay identical to `AtomExt::get_hash32` in `stylo/bloom.rs`.
+        let hash = hash.wrapping_mul(0x9e37_79b9);
+        let hash = hash ^ (hash >> 16);
         hashes[*len] = hash & BLOOM_HASH_MASK;
         *len += 1;
         if *len == hashes.len() {

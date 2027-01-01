@@ -63,6 +63,16 @@ pub enum WebStorageThreadMsg {
         String,
     ),
 
+    /// Sanderling: returns all `(key, value)` pairs in sorted key order when the origin's total
+    /// stored bytes are at most `max_bytes`, or `None` if it exceeds that limit.
+    GetAll(
+        GenericSender<Option<Vec<(String, String)>>>,
+        WebStorageType,
+        WebViewId,
+        ImmutableOrigin,
+        usize,
+    ),
+
     /// sets the value of the given key in the associated storage data
     SetItem(
         GenericSender<Result<(bool, Option<String>), ()>>,

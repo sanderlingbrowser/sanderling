@@ -489,7 +489,8 @@ impl AnimationManager {
                         descriptor,
                     ))
                 } else {
-                    error!("Doing normal image update which will be slow!");
+                    // Sanderling: avoid noisy synchronous stderr writes on animation ticks.
+                    debug!("Doing normal image update which will be slow!");
                     None
                 }
             })

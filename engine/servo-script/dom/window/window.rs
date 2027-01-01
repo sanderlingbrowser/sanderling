@@ -28,8 +28,9 @@ use embedder_traits::user_contents::{
     InheritedAddresses, UserContentManagerId, UserScript, UserScriptRunAt,
 };
 use embedder_traits::{
-    AlertResponse, ConfirmResponse, EmbedderMsg, LoadStatus, PromptResponse, ScriptToEmbedderChan,
-    SimpleDialogRequest, Theme, UntrustedNodeAddress, ViewportDetails, WorldDocumentId,
+    AlertResponse, ConfirmResponse, EmbedderMsg, LoadStatus, PromptResponse, ScreenMetrics,
+    ScriptToEmbedderChan, SimpleDialogRequest, Theme, UntrustedNodeAddress, ViewportDetails,
+    WorldDocumentId,
 };
 use euclid::{Point2D, Rect, Scale, Size2D, Vector2D};
 use fonts::{CspViolationHandler, FontContext, NetworkTimingHandler, WebFontSetDifference};
@@ -326,8 +327,36 @@ const IDLE_CALLBACK_DELAY: Duration = Duration::from_millis(4);
 /// How long it waits again while the user types.
 const IDLE_CALLBACK_PAUSE: Duration = Duration::from_millis(50);
 
-/// Sanderling: how long the embedder's `GetWindowRect` answer stays cached on `Window`.
-const CLIENT_WINDOW_CACHE_TTL: Duration = Duration::from_millis(250);
+/// Sanderling: how long the embedder's `GetWindowRect` answer stays cached per `WebView`.
+const CLIENT_WINDOW_CACHE_TTL: Duration = Duration::from_millis(5000);
+
+/// Sanderling: per-`WebView` cached window rect and screen metrics shared across all same-process
+/// `Window`s (top-level + iframes) of a tab on this `ScriptThread`.
+/// (`script_traits::WebViewState` is IPC-serialized, so non-serializable `Instant` caches live
+/// alongside it in this per-thread `Rc`/`Weak` table.)
+#[derive(Default)]
+struct WebViewMetricsCache {
+    client_window: Cell<Option<(DeviceIndependentIntRect, Instant)>>,
+    screen_metrics: Cell<Option<(ScreenMetrics, Instant)>>,
+}
+
+thread_local! {
+    static WEBVIEW_METRICS: RefCell<FxHashMap<WebViewId, Weak<WebViewMetricsCache>>> =
+        RefCell::new(FxHashMap::default());
+}
+
+fn shared_webview_metrics(webview_id: WebViewId) -> Rc<WebViewMetricsCache> {
+    WEBVIEW_METRICS.with(|map| {
+        let mut map = map.borrow_mut();
+        map.retain(|_, cache| cache.upgrade().is_some());
+        if let Some(existing) = map.get(&webview_id).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let cache = Rc::new(WebViewMetricsCache::default());
+        map.insert(webview_id, Rc::downgrade(&cache));
+        cache
+    })
+}
 
 #[dom_struct]
 pub(crate) struct Window {
@@ -413,10 +442,11 @@ pub(crate) struct Window {
     #[no_trace]
     viewport_details: Cell<ViewportDetails>,
 
-    /// Sanderling: cached answer of `EmbedderMsg::GetWindowRect` and when it arrived.
+    /// Sanderling: shared per-`WebView` cache of `EmbedderMsg::GetWindowRect` and
+    /// `EmbedderMsg::GetScreenMetrics` answers across all same-process frames of this tab.
     #[no_trace]
-    #[ignore_malloc_size_of = "Holds nothing on the heap"]
-    client_window_cache: Cell<Option<(DeviceIndependentIntRect, Instant)>>,
+    #[ignore_malloc_size_of = "Shared tiny cache"]
+    webview_metrics: Rc<WebViewMetricsCache>,
 
     /// A handle for communicating messages to the bluetooth thread.
     #[no_trace]
@@ -2536,7 +2566,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
 
         let dpr = self.device_pixel_ratio();
         let size = Size2D::new(width, height).to_f32() * dpr;
-        self.client_window_cache.set(None);
+        self.forget_window_and_screen_metrics();
         self.send_to_embedder(EmbedderMsg::ResizeTo(self.webview_id(), size.to_i32()));
     }
 
@@ -2553,7 +2583,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         // TODO determine if this operation is allowed
         let dpr = self.device_pixel_ratio();
         let point = Point2D::new(x, y).to_f32() * dpr;
-        self.client_window_cache.set(None);
+        self.forget_window_and_screen_metrics();
         let msg = EmbedderMsg::MoveTo(self.webview_id(), point.to_i32());
         self.send_to_embedder(msg);
     }
@@ -3024,9 +3054,10 @@ impl Window {
     }
 
     fn client_window(&self) -> DeviceIndependentIntRect {
-        // Sanderling: scripts read outerWidth/outerHeight/screenX/screenY back-to-back;
-        // cache briefly to avoid repeated synchronous IPC roundtrips to the embedder.
-        if let Some((rect, since)) = self.client_window_cache.get() &&
+        // Sanderling: scripts read outerWidth/outerHeight/screenX/screenY back-to-back across
+        // frames; share a per-WebView cache to avoid repeated synchronous IPC roundtrips to the
+        // embedder.
+        if let Some((rect, since)) = self.webview_metrics.client_window.get() &&
             since.elapsed() < CLIENT_WINDOW_CACHE_TTL
         {
             return rect;
@@ -3037,8 +3068,33 @@ impl Window {
         self.send_to_embedder(EmbedderMsg::GetWindowRect(self.webview_id(), sender));
 
         let rect = receiver.recv().unwrap_or_default();
-        self.client_window_cache.set(Some((rect, Instant::now())));
+        self.webview_metrics
+            .client_window
+            .set(Some((rect, Instant::now())));
         rect
+    }
+
+    /// Sanderling: shared per-`WebView` `ScreenMetrics` cache lookup for [`Screen`].
+    pub(crate) fn cached_screen_metrics(&self, ttl: Duration) -> Option<ScreenMetrics> {
+        self.webview_metrics
+            .screen_metrics
+            .get()
+            .filter(|(_, since)| since.elapsed() < ttl)
+            .map(|(metrics, _)| metrics)
+    }
+
+    /// Sanderling: populate the shared per-`WebView` `ScreenMetrics` cache for [`Screen`].
+    pub(crate) fn set_cached_screen_metrics(&self, metrics: ScreenMetrics) {
+        self.webview_metrics
+            .screen_metrics
+            .set(Some((metrics, Instant::now())));
+    }
+
+    /// Sanderling: immediately invalidate both cached `GetWindowRect` and `GetScreenMetrics`
+    /// answers for every same-process `Window` of this `WebView`.
+    pub(crate) fn forget_window_and_screen_metrics(&self) {
+        self.webview_metrics.client_window.set(None);
+        self.webview_metrics.screen_metrics.set(None);
     }
 
     /// Prepares to tick animations and then does a reflow which also advances the
@@ -4114,9 +4170,10 @@ impl Window {
     /// Handle a potential change to the [`ViewportDetails`] of this [`Window`],
     /// triggering a reflow if any change occurred.
     pub(crate) fn set_viewport_details(&self, viewport_details: ViewportDetails) {
-        self.viewport_details.set(viewport_details);
-        // Sanderling: viewport/scale changes invalidate the cached outer window rect.
-        self.client_window_cache.set(None);
+        if self.viewport_details.replace(viewport_details) != viewport_details {
+            // Sanderling: viewport/scale changes invalidate the shared outer window/screen caches.
+            self.forget_window_and_screen_metrics();
+        }
         if !self.layout_mut().set_viewport_details(viewport_details) {
             return;
         }
@@ -4211,6 +4268,9 @@ impl Window {
         // Apply the new viewport, since the new size needs to be observable immediately.
         self.set_viewport_details(event);
 
+        // Sanderling: invalidate both shared webview caches immediately on resize even if this
+        // frame has not instantiated `self.screen` yet.
+        self.forget_window_and_screen_metrics();
         if let Some(screen) = self.screen.get() {
             screen.forget_metrics();
         }
@@ -4243,10 +4303,12 @@ impl Window {
         // or unattached DOM nodes. Attached DOM nodes can't be GCd yet,
         // as the document might be reactivated later.
         //
-        // Changed for Sanderling: for a page in a tab this is mostly done later.
+        // Changed for Sanderling: for a page in a tab this is mostly done later. Also skip
+        // `JS_MaybeGC` on hidden subframe teardowns while the script thread is loading or
+        // settling so iframe churn does not trigger mid-load GC/AST wipes.
         if self.is_top_level() {
             with_script_thread(|script_thread| script_thread.tidy_up_left_page(cx));
-        } else {
+        } else if !with_script_thread(|script_thread| script_thread.is_loading_or_settling()) {
             self.maybe_gc(cx);
         }
     }
@@ -4846,6 +4908,8 @@ impl Window {
             script_chan: control_chan,
         };
 
+        let webview_metrics = shared_webview_metrics(webview_state.id);
+
         let win = Box::new(Self {
             webview_state,
             globalscope: GlobalScope::new_inherited(
@@ -4895,7 +4959,7 @@ impl Window {
             unhandled_resize_event: Default::default(),
             viewport_details_at_last_resize_steps: Cell::new(viewport_details),
             viewport_details: Cell::new(viewport_details),
-            client_window_cache: Cell::new(None),
+            webview_metrics,
             layout_blocker: Cell::new(LayoutBlocker::WaitingForParse),
             current_state: Cell::new(WindowState::Alive),
             #[cfg(feature = "devtools")]

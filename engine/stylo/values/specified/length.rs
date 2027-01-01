@@ -587,18 +587,21 @@ impl NoCalcLength {
         Self::parse_dimension_with_flags(context.parsing_mode, context.in_page_rule(), value, unit)
     }
 
+    #[inline]
     pub(crate) fn try_op<O>(&self, other: &Self, op: O) -> Result<Self, ()>
     where
         O: Fn(f32, f32) -> f32,
     {
+        // Sanderling: fast-path matching canonical units (`px` or any non-absolute unit) to avoid
+        // calling `to_px_if_absolute()` twice on every calc simplification.
+        if self.unit == other.unit && (self.unit == LengthUnit::Px || !self.unit.is_absolute()) {
+            return Ok(Self::new(self.unit, op(self.value, other.value)));
+        }
         // For absolute lengths, normalize both to px and produce a px result.
         if let (Some(a), Some(b)) = (self.to_px_if_absolute(), other.to_px_if_absolute()) {
             return Ok(Self::new(LengthUnit::Px, op(a, b)));
         }
-        if self.unit != other.unit {
-            return Err(());
-        }
-        Ok(Self::new(self.unit, op(self.value, other.value)))
+        Err(())
     }
 
     pub(crate) fn map(&self, mut op: impl FnMut(f32) -> f32) -> Self {

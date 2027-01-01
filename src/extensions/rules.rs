@@ -820,9 +820,13 @@ pub fn regex(text: &str, is_case_sensitive: bool) -> Result<Regex, regex::Error>
 }
 
 fn build(text: &str) -> Result<Regex, regex::Error> {
+    // Sanderling: disable the lazy/hybrid DFA cache (`dfa_size_limit(0)`) so compiling ad-block
+    // regexes on first match avoids expensive DFA/onepass build overhead while preserving
+    // identical match semantics.
     RegexBuilder::new(text)
         .unicode(false)
         .size_limit(2 << 20)
+        .dfa_size_limit(0)
         .build()
 }
 
@@ -1265,7 +1269,9 @@ impl Rules {
 
 impl Rules {
     /// None if no rules are for this request.
-    fn facts(&self, request: &Request) -> Option<Facts> {
+    /// Sanderling: callers check `active.is_empty()` first so we avoid calling `self.active()`
+    /// twice per request and never run `Facts::new` when no extension rules are active.
+    fn build_facts(&self, request: &Request) -> Option<Facts> {
         let url = request.current_url();
         if !matches!(url.scheme(), "http" | "https" | "ws" | "wss") {
             return None;
@@ -1274,9 +1280,6 @@ impl Rules {
         if let Origin::Origin(origin) = &request.origin
             && origin.scheme() == Some(SCHEME)
         {
-            return None;
-        }
-        if self.active().is_empty() {
             return None;
         }
         let pages = lock(&self.pages);
@@ -1307,13 +1310,14 @@ impl Rules {
     fn check_response(&self, request: &Request, headers: &HeaderMap) -> Reply {
         let mut reply = Reply::default();
         let active = self.active();
-        if !active
-            .iter()
-            .any(|rules| rules.sets().any(|set| set.for_responses.is_some()))
+        if active.is_empty()
+            || !active
+                .iter()
+                .any(|rules| rules.sets().any(|set| set.for_responses.is_some()))
         {
             return reply;
         }
-        let Some(facts) = self.facts(request) else {
+        let Some(facts) = self.build_facts(request) else {
             return reply;
         };
         let url = request.current_url();
@@ -1426,13 +1430,15 @@ impl RequestFilter for Rules {
                 ..Verdict::default()
             };
         }
-        let mut verdict = self.check_for_extensions(request, true);
+        // Sanderling: share a single `Facts` across extension rules and the ad blocker so
+        // requests do not run `Facts::new` twice.
+        let (mut verdict, facts) = self.check_for_extensions(request, true);
         // An extension may have a script to put in place of a tracker's, which is better than
         // nothing at all.
         if matches!(verdict.action, Action::Continue)
             && let Some(blocker) = self.ad_blocker.get()
         {
-            verdict.action = match blocker.check(request) {
+            verdict.action = match blocker.check_with_facts(request, facts.as_ref()) {
                 Answer::Pass => Action::Continue,
                 Answer::Block => Action::Block,
                 Answer::Empty => Action::Empty,
@@ -1455,7 +1461,7 @@ impl RequestFilter for Rules {
                 ..Verdict::default()
             };
         }
-        self.check_for_extensions(request, false)
+        self.check_for_extensions(request, false).0
     }
 
     fn check_addresses(&self, host: &str, addresses: &mut Vec<SocketAddr>) {
@@ -1473,11 +1479,15 @@ impl RequestFilter for Rules {
 
 impl Rules {
     /// Nothing is noted about the tab if `is_opened` is false.
-    fn check_for_extensions(&self, request: &Request, is_opened: bool) -> Verdict {
-        let Some(facts) = self.facts(request) else {
-            return Verdict::default();
-        };
+    fn check_for_extensions(&self, request: &Request, is_opened: bool) -> (Verdict, Option<Facts>) {
+        // Sanderling: skip `Facts::new` completely when no extension rule sets are active.
         let active = self.active();
+        if active.is_empty() {
+            return (Verdict::default(), None);
+        }
+        let Some(facts) = self.build_facts(request) else {
+            return (Verdict::default(), None);
+        };
         let url = request.current_url();
         let webview = request.target_webview_id;
         let is_page = facts.kind == MAIN_FRAME;
@@ -1538,7 +1548,7 @@ impl Rules {
                     Kind::Block => {
                         self.count_blocked(webview.filter(|_| is_opened), extension);
                         verdict.action = Action::Block;
-                        return verdict;
+                        return (verdict, Some(facts));
                     }
                     Kind::UpgradeScheme => {
                         let mut url = url.as_url().clone();
@@ -1580,7 +1590,7 @@ impl Rules {
                 change_headers(headers, &header_changes)
             }));
         }
-        verdict
+        (verdict, Some(facts))
     }
 }
 

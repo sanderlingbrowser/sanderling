@@ -427,7 +427,7 @@ impl CascadeDataCacheEntry for UserAgentCascadeData {
             )?;
         }
 
-        new_data.cascade_data.did_finish_rebuild();
+        new_data.cascade_data.did_finish_rebuild(true);
         difference.update(&old.cascade_data, &new_data.cascade_data);
 
         Ok(new_data.shareable())
@@ -1135,6 +1135,23 @@ impl Stylist {
     /// Rebuild custom properties with their registered initial values.
     /// https://drafts.css-houdini.org/css-properties-values-api-1/#determining-registration
     pub fn rebuild_initial_values_for_custom_properties(&mut self) {
+        // Sanderling: fast-exit when there are no registered custom properties (`@property` or
+        // `CSS.registerProperty`) and no previously computed initial values/flags to clear,
+        // avoiding per-flush hash set / `computed::Context` setup and a redundant epoch bump.
+        let has_registrations = !self
+            .custom_property_script_registry()
+            .properties()
+            .is_empty()
+            || self
+                .iter_origins()
+                .any(|(data, _)| !data.custom_property_registrations.is_empty());
+        if !has_registrations
+            && self.initial_values_for_custom_properties.is_empty()
+            && self.initial_values_for_custom_properties_flags.is_empty()
+        {
+            return;
+        }
+
         let mut initial_values = ComputedCustomProperties::default();
         let initial_values_flags;
         {
@@ -1352,6 +1369,67 @@ impl Stylist {
         change_kind: RuleChangeKind,
         ancestors: &[CssRuleRef],
     ) {
+        // Sanderling: fast path for appending a flat `CssRule::Style` at the end of the last
+        // committed author stylesheet (e.g. CSS-in-JS `sheet.insertRule(..., len)`). Inserts the
+        // single rule directly into `CascadeData` instead of marking the origin `FullyInvalid`.
+        if matches!(change_kind, RuleChangeKind::Insertion)
+            && ancestors.is_empty()
+            && let CssRule::Style(inserted_style_rule) = rule
+            && inserted_style_rule.read_with(guard).rules.is_none()
+            && sheet.enabled()
+        {
+            let contents = sheet.contents(guard);
+            if contents.origin == Origin::Author
+                && !self.cascade_data.author.layers.has_layers()
+                && let Some(sheet_index) = self.stylesheets.last_committed_sheet_index(sheet, guard)
+                && matches!(
+                    contents.rules(guard).last(),
+                    Some(CssRule::Style(last_rule)) if Arc::ptr_eq(last_rule, inserted_style_rule)
+                )
+                && sheet.is_effective_for_device(
+                    &self.device,
+                    &self.cascade_data.author.custom_media,
+                    guard,
+                )
+            {
+                let mut state = ContainingRuleState::default();
+                if self
+                    .cascade_data
+                    .author
+                    .add_rule_list(
+                        std::slice::from_ref(rule).iter(),
+                        &self.device,
+                        self.quirks_mode,
+                        sheet,
+                        sheet_index,
+                        Origin::Author,
+                        guard,
+                        SheetRebuildKind::Full,
+                        &mut state,
+                        None,
+                        None,
+                    )
+                    .is_ok()
+                {
+                    self.cascade_data
+                        .author
+                        .effective_media_query_results
+                        .saw_effective(contents);
+                    self.stylesheets.record_rule_change_invalidation(
+                        &self.device,
+                        &self.cascade_data.author.custom_media,
+                        sheet,
+                        rule,
+                        guard,
+                        change_kind,
+                        ancestors,
+                    );
+                    self.bump_style_cache_epoch();
+                    return;
+                }
+            }
+        }
+
         let custom_media = self.cascade_data.custom_media_for_sheet(sheet, guard);
         self.stylesheets.rule_changed(
             Some(&self.device),
@@ -3885,7 +3963,7 @@ impl CascadeData {
             result.is_ok()
         });
 
-        self.did_finish_rebuild();
+        self.did_finish_rebuild(validity == DataValidity::FullyInvalid);
 
         // For DataValidity::Valid, we pass the difference down to `add_stylesheet` so that we
         // populate it with new data. Otherwise we need to diff with the old data.
@@ -4147,8 +4225,12 @@ impl CascadeData {
         ScopeProximity::infinity()
     }
 
-    fn did_finish_rebuild(&mut self) {
-        self.shrink_maps_if_needed();
+    fn did_finish_rebuild(&mut self, should_shrink: bool) {
+        // Sanderling: only shrink maps after a full rebuild (e.g. sheet removals), never after
+        // incremental `DataValidity::Valid` stylesheet appends where maps only grow.
+        if should_shrink {
+            self.shrink_maps_if_needed();
+        }
         self.compute_layer_order();
     }
 
@@ -4967,9 +5049,50 @@ impl CascadeData {
             return Ok(());
         }
 
+        let rules = contents.rules(guard);
+        // Sanderling: pre-reserve public hash maps proportionally for large author stylesheets
+        // to reduce repeated growth rehashes during insertion.
+        if contents.origin == Origin::Author && rules.len() >= 64 {
+            let est_classes = (rules.len() / 2).min(4096);
+            let est_ids = (rules.len() / 16).min(256);
+            let est_attrs = (rules.len() / 8).min(512);
+            let _ = self
+                .normal_rules
+                .element_map
+                .class_hash
+                .try_reserve(est_classes);
+            let _ = self.normal_rules.element_map.id_hash.try_reserve(est_ids);
+            let _ = self
+                .normal_rules
+                .element_map
+                .local_name_hash
+                .try_reserve(est_attrs.min(64));
+            let _ = self
+                .normal_rules
+                .element_map
+                .attribute_hash
+                .try_reserve(est_attrs);
+            if rebuild_kind.should_rebuild_invalidation() {
+                let _ = self
+                    .invalidation_map
+                    .class_to_selector
+                    .try_reserve(est_classes);
+                let _ = self
+                    .invalidation_map
+                    .id_to_selector
+                    .try_reserve(est_ids);
+                let _ = self
+                    .invalidation_map
+                    .other_attribute_affecting_selectors
+                    .try_reserve(est_attrs);
+                let _ = self.attribute_dependencies.try_reserve(est_attrs);
+                let _ = self.mapped_ids.try_reserve(est_ids);
+            }
+        }
+
         let mut state = ContainingRuleState::default();
         self.add_rule_list(
-            contents.rules(guard).iter(),
+            rules.iter(),
             device,
             quirks_mode,
             stylesheet,

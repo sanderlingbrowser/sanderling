@@ -24,26 +24,40 @@ const LISTS: usize = 64 + 32;
 /// How much of the table is made usable at once.
 const TABLE_STEP: usize = SLICE;
 
-pub struct Region {
+/// Sanderling: isolate write-once region metadata from mutable allocator state (`used`, `runs`)
+/// onto separate 128-byte cache-line pairs so locking `runs` or growing `used` does not cause
+/// cross-thread false sharing on hot `base`/`table`/`secret` loads.
+#[repr(align(128))]
+struct ReadMostly {
     /// Where the slices begin. The first one is never given out, so 0 can stand for none.
     base: AtomicUsize,
     table: AtomicUsize,
     /// Links between free blocks are stored mixed with this, so that a page cannot make one up.
     secret: AtomicU64,
-    /// How many slices have ever been given out. Entries of the table beyond may not be there.
-    used: AtomicUsize,
     /// How many slices there are.
     all: AtomicUsize,
-    runs: Lock<Runs>,
+}
+
+#[repr(align(128))]
+struct CachePadded<T>(T);
+
+#[repr(C)]
+pub struct Region {
+    ro: ReadMostly,
+    /// How many slices have ever been given out. Entries of the table beyond may not be there.
+    used: CachePadded<AtomicUsize>,
+    runs: CachePadded<Lock<Runs>>,
 }
 
 pub static REGION: Region = Region {
-    base: AtomicUsize::new(0),
-    table: AtomicUsize::new(0),
-    secret: AtomicU64::new(0),
-    used: AtomicUsize::new(0),
-    all: AtomicUsize::new(0),
-    runs: Lock::new(Runs { table_bytes: 0, filled: 0, first: [0; LISTS] }),
+    ro: ReadMostly {
+        base: AtomicUsize::new(0),
+        table: AtomicUsize::new(0),
+        secret: AtomicU64::new(0),
+        all: AtomicUsize::new(0),
+    },
+    used: CachePadded(AtomicUsize::new(0)),
+    runs: CachePadded(Lock::new(Runs { table_bytes: 0, filled: 0, first: [0; LISTS] })),
 };
 
 struct Runs {
@@ -57,18 +71,18 @@ struct Runs {
 impl Region {
     #[inline(always)]
     pub fn base(&self) -> usize {
-        self.base.load(Relaxed)
+        self.ro.base.load(Relaxed)
     }
 
     #[inline(always)]
     pub fn secret(&self) -> usize {
-        self.secret.load(Relaxed) as usize
+        self.ro.secret.load(Relaxed) as usize
     }
 
     /// The entry of a slice, which must have been given out once.
     #[inline(always)]
     fn entry(&self, slice: usize) -> *mut Page {
-        let table = std::ptr::with_exposed_provenance_mut::<Page>(self.table.load(Relaxed));
+        let table = std::ptr::with_exposed_provenance_mut::<Page>(self.ro.table.load(Relaxed));
         table.wrapping_add(slice)
     }
 
@@ -87,7 +101,7 @@ impl Region {
     /// The page at any address, if there is one.
     pub fn find(&self, address: usize) -> Option<&Page> {
         let slice = address.wrapping_sub(self.base()) / SLICE;
-        if slice >= self.used.load(Acquire) {
+        if slice >= self.used.0.load(Acquire) {
             return None;
         }
         // SAFETY: slices below `used` have entries, which stay. They only hold atomics and cells
@@ -105,11 +119,13 @@ impl Region {
         matches!(page.kind(), Kind::Blocks | Kind::Large).then_some(page)
     }
 
+    #[inline(always)]
     fn slice(&self, page: *const Page) -> usize {
-        (page.addr() - self.table.load(Relaxed)) / size_of::<Page>()
+        (page.addr() - self.ro.table.load(Relaxed)) / size_of::<Page>()
     }
 
     /// Where the memory of a page begins.
+    #[inline(always)]
     pub fn start(&self, page: *const Page) -> *mut u8 {
         std::ptr::with_exposed_provenance_mut(self.base() + self.slice(page) * SLICE)
     }
@@ -118,7 +134,7 @@ impl Region {
     /// [`system::commit`]. They are zero if [`system::RETURNS_ZERO`].
     pub fn take(&self, slices: usize, kind: Kind) -> *mut Page {
         let first = {
-            let mut runs = self.runs.lock();
+            let mut runs = self.runs.0.lock();
             if self.base() == 0 && !self.reserve() {
                 return null_mut();
             }
@@ -144,7 +160,7 @@ impl Region {
         let first = self.slice(page);
         let start = self.base() + first * SLICE;
         let before = (start.next_multiple_of(align) - start) / SLICE;
-        let mut runs = self.runs.lock();
+        let mut runs = self.runs.0.lock();
         if before > 0 {
             runs.give(self, first, before);
         }
@@ -179,7 +195,7 @@ impl Region {
             // SAFETY: the caller's.
             unsafe { &*self.entry(first + i) }.set_kind(Kind::Free);
         }
-        self.runs.lock().give(self, first, slices);
+        self.runs.0.lock().give(self, first, slices);
     }
 
     /// Changes how many slices a page has, if those behind it are free. What is given up has gone
@@ -192,7 +208,7 @@ impl Region {
         // SAFETY: the caller's.
         let had = unsafe { &*page }.slices.load(Relaxed) as usize;
         if slices > had {
-            if !self.runs.lock().take_behind(self, first + had, slices - had) {
+            if !self.runs.0.lock().take_behind(self, first + had, slices - had) {
                 return false;
             }
             for i in had..slices {
@@ -206,7 +222,7 @@ impl Region {
                 // SAFETY: the caller's.
                 unsafe { &*self.entry(first + i) }.set_kind(Kind::Free);
             }
-            self.runs.lock().give(self, first + slices, had - slices);
+            self.runs.0.lock().give(self, first + slices, had - slices);
         }
         // SAFETY: the caller's.
         unsafe { &*page }.slices.store(slices as u32, Relaxed);
@@ -223,10 +239,10 @@ impl Region {
             if !table.is_null() && !memory.is_null() {
                 // With the system's random numbers. It takes no memory from this allocator.
                 let secret = RandomState::new().hash_one(memory.addr());
-                self.secret.store(secret & !7, Relaxed);
-                self.table.store(table.expose_provenance().next_multiple_of(SLICE), Relaxed);
-                self.all.store(slices, Relaxed);
-                self.base.store(memory.expose_provenance().next_multiple_of(SLICE), Release);
+                self.ro.secret.store(secret & !7, Relaxed);
+                self.ro.table.store(table.expose_provenance().next_multiple_of(SLICE), Relaxed);
+                self.ro.all.store(slices, Relaxed);
+                self.ro.base.store(memory.expose_provenance().next_multiple_of(SLICE), Release);
                 return true;
             }
             // Whatever was set aside stays so. It costs nothing, and this hardly ever happens.
@@ -263,7 +279,7 @@ impl Runs {
             return Some(self.cut(region, self.first[list] as usize, slices));
         }
         // The first slice stays free for ever, and in no list.
-        let used = region.used.load(Relaxed).max(1);
+        let used = region.used.0.load(Relaxed).max(1);
         // The last run may only be too short because nothing has been used beyond it.
         let first =
             if used > 1 { Self::run_before(region, used).unwrap_or(used) } else { used };
@@ -291,7 +307,7 @@ impl Runs {
 
     /// Lets slices up to `end` be given out.
     fn grow(&mut self, region: &Region, end: usize) -> bool {
-        if end > region.all.load(Relaxed) {
+        if end > region.ro.all.load(Relaxed) {
             return false;
         }
         let needed = (end * size_of::<Page>()).next_multiple_of(TABLE_STEP);
@@ -303,7 +319,7 @@ impl Runs {
             }
             self.table_bytes = needed;
         }
-        region.used.store(end, Release);
+        region.used.0.store(end, Release);
         true
     }
 
@@ -320,7 +336,7 @@ impl Runs {
 
     /// Takes exactly those slices that begin at `first`.
     fn take_behind(&mut self, region: &Region, first: usize, slices: usize) -> bool {
-        let used = region.used.load(Relaxed);
+        let used = region.used.0.load(Relaxed);
         if first == used {
             return self.grow(region, first + slices);
         }
@@ -349,7 +365,7 @@ impl Runs {
             first = start;
         }
         let behind = first + slices;
-        if behind < region.used.load(Relaxed) {
+        if behind < region.used.0.load(Relaxed) {
             // SAFETY: see above.
             let entry = unsafe { &*region.entry(behind) };
             if entry.is_listed.get() {

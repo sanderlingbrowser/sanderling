@@ -8,9 +8,10 @@
 //! script apart from any page, as a "stencil" that all threads can read. A page only makes its own
 //! functions from it, and shares the source text with the other pages.
 
+use std::hash::{Hash, Hasher};
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
 use js::context::JSContext;
@@ -21,7 +22,7 @@ use js::rust::wrappers2::{Compile1, InstantiateGlobalStencil};
 use js::rust::{
     CompileOptionsWrapper, OwningCompileOptionsWrapper, Stencil, transform_str_to_source_text,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHasher};
 
 use crate::scripting::script_execution::{ScriptOptions, fill_compile_options};
 
@@ -33,8 +34,13 @@ const WORTH_A_THREAD: usize = 4096;
 
 const MAX_THREADS: usize = 4;
 
-/// By the address of the source text, which the weak reference keeps from being used again.
-type Scripts = FxHashMap<usize, (Weak<String>, Arc<SharedScript>)>;
+/// Sanderling: upper bound on compiled shared scripts retained in the stencil cache before
+/// pruning entries with no external references.
+const MAX_CACHED_SCRIPTS: usize = 128;
+
+/// Sanderling: keyed by `(content_hash, byte_len)` rather than `Arc` pointer address so
+/// IPC-deserialized copies with identical source text reuse the same compiled stencil.
+type Scripts = FxHashMap<(u64, usize), Vec<(Arc<String>, Arc<SharedScript>)>>;
 
 static SCRIPTS: LazyLock<Mutex<Scripts>> = LazyLock::new(Mutex::default);
 
@@ -64,16 +70,42 @@ struct SharedStencil(Stencil);
 #[expect(unsafe_code)]
 unsafe impl Sync for SharedStencil {}
 
+fn content_key(source: &str) -> (u64, usize) {
+    let mut hasher = FxHasher::default();
+    source.as_bytes().hash(&mut hasher);
+    (hasher.finish(), source.len())
+}
+
 impl SharedScript {
     fn of(source: &Arc<String>) -> Arc<Self> {
+        let key = content_key(source.as_str());
         let mut scripts = SCRIPTS.lock().unwrap();
-        let address = Arc::as_ptr(source) as usize;
-        if let Some((_, script)) = scripts.get(&address) {
-            return script.clone();
+        if let Some(bucket) = scripts.get_mut(&key) {
+            for (cached_source, script) in bucket.iter_mut() {
+                if Arc::ptr_eq(cached_source, source) || cached_source.as_str() == source.as_str() {
+                    // Sanderling: share the latest `Arc<String>` allocation so superseded IPC
+                    // buffers can be freed and subsequent lookups hit the pointer fast path.
+                    if !Arc::ptr_eq(cached_source, source) {
+                        *cached_source = Arc::clone(source);
+                    }
+                    return script.clone();
+                }
+            }
         }
-        scripts.retain(|_, (source, _)| source.strong_count() > 0);
+        let total: usize = scripts.values().map(Vec::len).sum();
+        if total >= MAX_CACHED_SCRIPTS {
+            scripts.retain(|_, bucket| {
+                bucket.retain(|(cached_source, script)| {
+                    Arc::strong_count(cached_source) > 1 || Arc::strong_count(script) > 1
+                });
+                !bucket.is_empty()
+            });
+        }
         let script = Arc::<Self>::default();
-        scripts.insert(address, (Arc::downgrade(source), script.clone()));
+        scripts
+            .entry(key)
+            .or_default()
+            .push((Arc::clone(source), script.clone()));
         script
     }
 

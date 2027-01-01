@@ -488,7 +488,9 @@ impl FetchResponseListener for ModuleContext {
         // Step 1. If any of the following are true: bodyBytes is null or failure; or response's
         // status is not an ok status, then:
         if let (Err(error), _) | (_, Err(error)) = (response.as_ref(), self.status.as_ref()) {
-            error!("Fetching module script failed {:?}", error);
+            // Sanderling: ad-blocked/aborted module scripts are normal; avoid noisy stderr
+            // pipe writes on `Script#1`.
+            debug!("Fetching module script failed {:?}", error);
             return self.give_up(cx, global);
         }
 

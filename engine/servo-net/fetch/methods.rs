@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::mem;
 
-use bytes::Bytes;
 use content_security_policy as csp;
 use embedder_traits::resources::{self, Resource};
 use headers::{AccessControlExposeHeaders, ContentType, HeaderMapExt};
@@ -1342,7 +1341,10 @@ async fn wait_for_response(
                 // in case there was no channel to wait for, the body was
                 // obtained synchronously via scheme_fetch for data/file/about/etc
                 // We should still send the body across as a chunk
-                target.process_response_chunk(request, Bytes::copy_from_slice(vec));
+                // Sanderling: use `process_response_chunk_slice` so cached responses `>= 16 KiB`
+                // crossing IPC go directly into `GenericSharedMemory` without an intermediate
+                // `Bytes::copy_from_slice` heap copy.
+                target.process_response_chunk_slice(request, vec);
                 #[cfg(feature = "devtools")]
                 if context.devtools_chan.is_some() {
                     // Now that we've replayed the entire cached body,
@@ -1353,7 +1355,7 @@ async fn wait_for_response(
                         context,
                         response,
                         Some(devtools_traits::HttpResponseBody {
-                            data: Bytes::from(data),
+                            data: bytes::Bytes::from(data),
                             truncated,
                             content_size,
                         }),

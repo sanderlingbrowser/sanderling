@@ -307,9 +307,15 @@ pub(crate) unsafe fn RunJSMicroTask(
 
 pub(crate) unsafe fn ClearKeptObjects(cx: *mut root::JSContext) {
     let mc = Cx::from_raw(cx).scope().mc;
-    // Sanderling: iterate live realms in-place without allocating a `Vec` or scanning dead slots.
+    // Sanderling: iterate live realms in-place and skip realms whose `WeakState` was never
+    // mutably borrowed (`WeakRef` construction/deref) since the last checkpoint, avoiding
+    // `GcCell::borrow_mut` + `forget_kept` when zero kept objects exist.
     for_each_realm(|realm| unsafe {
-        (*realm).context().get().weak.borrow_mut(mc).forget_kept();
+        let weak = &(*realm).context().get().weak;
+        if weak.was_written() {
+            weak.borrow_mut(mc).forget_kept();
+            weak.clear_written();
+        }
     });
 }
 

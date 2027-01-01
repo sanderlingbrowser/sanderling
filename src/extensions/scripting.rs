@@ -65,13 +65,15 @@ pub struct Content {
 pub type Prepare<'a> = &'a dyn Fn(&ContentScript) -> Result<Content, String>;
 
 impl Content {
-    pub fn add_to(&self, manager: &UserContentManager) {
-        for sheet in &self.stylesheets {
-            manager.add_stylesheet(sheet.clone());
-        }
-        for script in &self.scripts {
-            manager.add_script(script.clone());
-        }
+    /// Sanderling: appends this script's resources to caller-owned buffers for a single batched
+    /// `UserContentManager::add_all` IPC.
+    pub fn extend_into(
+        &self,
+        scripts: &mut Vec<Rc<UserScript>>,
+        stylesheets: &mut Vec<Rc<UserStyleSheet>>,
+    ) {
+        scripts.extend(self.scripts.iter().cloned());
+        stylesheets.extend(self.stylesheets.iter().cloned());
     }
 
     pub fn remove_from(&self, manager: &UserContentManager) {
@@ -122,9 +124,15 @@ impl Registered {
         })
     }
 
-    /// Adds all of them, in place of those that it has added before. None while the extension does
-    /// not have the permission.
-    pub fn install(&mut self, manager: &UserContentManager, prepare: Prepare) {
+    /// Sanderling: prepares registered scripts into caller-owned buffers so startup and permission
+    /// changes can install everything in one `UserContentManager::add_all` IPC.
+    pub fn collect_install(
+        &mut self,
+        manager: &UserContentManager,
+        prepare: Prepare,
+        scripts: &mut Vec<Rc<UserScript>>,
+        stylesheets: &mut Vec<Rc<UserStyleSheet>>,
+    ) {
         let permission = match self.origin {
             Origin::Extension => "scripting",
             Origin::User => "userScripts",
@@ -136,12 +144,23 @@ impl Registered {
             let details = self.scripts[index].details.clone();
             match self.prepare(details, prepare) {
                 Ok(script) => {
-                    script.content.add_to(manager);
+                    script.content.extend_into(scripts, stylesheets);
                     self.scripts[index].content.remove_from(manager);
                     self.scripts[index] = script;
                 }
                 Err(error) => eprintln!("sanderling: {}: {error}", self.extension.name),
             }
+        }
+    }
+
+    /// Adds all of them, in place of those that it has added before. None while the extension does
+    /// not have the permission.
+    pub fn install(&mut self, manager: &UserContentManager, prepare: Prepare) {
+        let mut scripts = Vec::new();
+        let mut stylesheets = Vec::new();
+        self.collect_install(manager, prepare, &mut scripts, &mut stylesheets);
+        if !scripts.is_empty() || !stylesheets.is_empty() {
+            manager.add_all(scripts, stylesheets);
         }
     }
 
@@ -184,8 +203,13 @@ impl Registered {
                     }
                     new.push(script);
                 }
+                let mut scripts = Vec::new();
+                let mut stylesheets = Vec::new();
                 for script in &new {
-                    script.content.add_to(manager);
+                    script.content.extend_into(&mut scripts, &mut stylesheets);
+                }
+                if !scripts.is_empty() || !stylesheets.is_empty() {
+                    manager.add_all(scripts, stylesheets);
                 }
                 self.scripts.extend(new);
             }
@@ -205,10 +229,15 @@ impl Registered {
                     }
                     new.push((index, self.prepare(details, prepare)?));
                 }
+                let mut scripts = Vec::new();
+                let mut stylesheets = Vec::new();
                 for (index, script) in new {
                     self.scripts[index].content.remove_from(manager);
-                    script.content.add_to(manager);
+                    script.content.extend_into(&mut scripts, &mut stylesheets);
                     self.scripts[index] = script;
+                }
+                if !scripts.is_empty() || !stylesheets.is_empty() {
+                    manager.add_all(scripts, stylesheets);
                 }
             }
             "unregisterContentScripts" | "unregister" => {
@@ -364,7 +393,9 @@ pub struct Target {
 
 impl Target {
     pub fn is_only_top(&self) -> bool {
-        !self.all_frames && self.frame_ids.is_none() && self.document_ids.is_none()
+        !self.all_frames
+            && self.document_ids.is_none()
+            && self.frame_ids.as_deref().is_none_or(|ids| ids == [0])
     }
 }
 

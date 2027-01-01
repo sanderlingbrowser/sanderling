@@ -36,7 +36,7 @@ use servo_base::id::{PipelineId, WebViewId};
 use servo_config::pref;
 use servo_url::{ImmutableOrigin, ServoUrl};
 use tokio::sync::mpsc::{UnboundedSender as TokioSender, unbounded_channel as unbounded};
-use tokio::sync::{Notify, OwnedRwLockWriteGuard, RwLock as TokioRwLock};
+use tokio::sync::{Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock as TokioRwLock};
 use tokio::time::timeout;
 
 use crate::async_runtime::spawn_task;
@@ -1579,6 +1579,34 @@ impl HttpCache {
         if let Some(entry) = self.entries.get(key) {
             let mut guarded_resources = entry.write().await;
             invalidate_cached_resources(guarded_resources.as_mut_slice());
+        }
+    }
+
+    /// Sanderling: look up a cached entry with a shared read lock (promoting from disk cache on a
+    /// memory miss), so concurrent cache hits never serialize on an exclusive write lock.
+    #[servo_tracing::instrument(skip(self))]
+    pub(crate) async fn get_read(
+        &self,
+        entry_key: CacheKey,
+    ) -> Option<OwnedRwLockReadGuard<Vec<CachedResource>>> {
+        if let Some(value) = self.entries.get(&entry_key) {
+            return Some(value.read_owned().await);
+        }
+        if self.disk_cache.is_none() {
+            return None;
+        }
+        match self.entries.get_value_or_guard_async(&entry_key).await {
+            Ok(value) => Some(value.read_owned().await),
+            Err(guard) => {
+                let disk_cache = self.disk_cache.as_ref()?;
+                let response = disk_cache.get(entry_key).await?;
+                if guard.insert(response.clone()).is_err() {
+                    error!(
+                        "Cache guard is invalid. This should not happen. Cache will be in inconsistent state."
+                    );
+                }
+                Some(response.read_owned().await)
+            },
         }
     }
 

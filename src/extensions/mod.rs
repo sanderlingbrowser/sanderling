@@ -47,9 +47,7 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use servo::extension_clipboard::set_clipboard_access;
 use servo::protocol_handler::ProtocolRegistry;
-use servo::user_contents::{
-    UserScriptFallback, UserScriptFilter, UserScriptRunAt, UserScriptWorld, UserStyleSheet,
-};
+use servo::user_contents::{UserScriptFilter, UserScriptRunAt, UserScriptWorld, UserStyleSheet};
 use servo::{
     ConsoleLogLevel, ContextMenuElementInformation, EventLoopWaker, LoadStatus, RenderingContext,
     Servo, StringRequest, UserContentManager, UserScript, WebView, WebViewDelegate, WebViewId,
@@ -64,7 +62,7 @@ use self::bookmarks::Bookmarks;
 pub use self::bookmarks::{BookmarkChange, BookmarkItem};
 use self::companions::Companions;
 use self::cookies::CookieChanges;
-pub use self::library::{Candidate, InstallQuestion, Opener};
+pub use self::library::{Candidate, InstallQuestion, LoadedInstalled, Opener};
 use self::library::{Library, short_name};
 pub use self::manifest::Extension;
 use self::manifest::{Access, CLIPBOARD_READ, ContentScript, ScriptPlace, SourceFile};
@@ -88,6 +86,13 @@ use self::storage::{Changes, Items, Limits, StorageArea};
 
 /// How long the first page has to load before extensions that want to run at startup do.
 const STARTUP_DELAY: Duration = Duration::from_secs(3);
+/// Sanderling: maximum time to defer non-blocking extension service-worker wakeups while waiting
+/// for the initial page to finish loading.
+const STARTUP_DEFER_LIMIT: Duration = Duration::from_secs(5);
+/// Sanderling: brief settle grace window after `LoadStatus::Complete` before flushing deferred
+/// extension service-worker wakeups so SPAs (e.g. Gmail) can finish hydrating without CPU
+/// contention from background pages.
+const STARTUP_SETTLE_GRACE: Duration = Duration::from_secs(2);
 
 /// How long a background page stays open with nothing to do. The same as in Chrome.
 const IDLE_LIMIT: Duration = Duration::from_secs(30);
@@ -160,6 +165,9 @@ pub struct Extensions {
     last_tab_id: Cell<u64>,
     /// When to tell extensions that the browser has started. None once they know.
     startup_at: Cell<Option<Instant>>,
+    /// Sanderling: while `Some(deadline)`, non-blocking passive events are queued instead of
+    /// waking sleeping background pages until the first real page completes or `deadline` elapses.
+    defer_wakeups_until: Cell<Option<Instant>>,
     idle_limit: Cell<Duration>,
     /// When to give the memory of a closed background page back to the system.
     release_at: Cell<Option<Instant>>,
@@ -258,7 +266,7 @@ struct Installed {
     world: UserScriptWorld,
     /// For the scripts that `api.js` adds to the background page.
     nonce: String,
-    /// The scripts of [`Installed::install_worlds`].
+    /// The scripts of [`Installed::collect_worlds`].
     worlds: RefCell<Vec<Rc<UserScript>>>,
     /// The scripts and stylesheets of the manifest, once pages get them.
     content: RefCell<Vec<Content>>,
@@ -451,6 +459,7 @@ impl Extensions {
             tab_ids: RefCell::default(),
             last_tab_id: Cell::default(),
             startup_at: Cell::default(),
+            defer_wakeups_until: Cell::new(None),
             idle_limit: Cell::new(IDLE_LIMIT),
             release_at: Cell::new(None),
             rules,
@@ -621,10 +630,42 @@ impl Extensions {
     /// Gives the content scripts and stylesheets to every page that uses this content manager,
     /// and the API to the extensions' own pages.
     pub fn install(&self, content: &UserContentManager) -> Result<(), Box<dyn Error>> {
+        // Sanderling: collect every extension's scripts and stylesheets first so startup pushes
+        // all of them in a single `UserContentManager::add_all` IPC instead of N separate copies.
+        let mut scripts = Vec::new();
+        let mut stylesheets = Vec::new();
         for installed in self.all().iter() {
-            installed.install(content, &self.language)?;
+            installed.collect_install(content, &self.language, &mut scripts, &mut stylesheets)?;
+        }
+        if !scripts.is_empty() || !stylesheets.is_empty() {
+            content.add_all(scripts, stylesheets);
         }
         Ok(())
+    }
+
+    /// Sanderling: opts in to deferring non-blocking extension service-worker wakeups until the
+    /// first non-`about:` page finishes loading (or `STARTUP_DEFER_LIMIT` elapses).
+    pub fn defer_startup_wakeups(&self) {
+        self.defer_wakeups_until
+            .set(Some(Instant::now() + STARTUP_DEFER_LIMIT));
+    }
+
+    /// Sanderling: permanently ends startup wakeup deferral and delivers any queued passive events.
+    pub fn flush_deferred_wakeups(&self) {
+        if self.defer_wakeups_until.take().is_none() {
+            return;
+        }
+        self.browser_started();
+        for installed in self.all().iter() {
+            installed
+                .session
+                .borrow_mut()
+                .flush_deferred(&|e| self.open(e));
+        }
+    }
+
+    fn is_deferring_wakeups(&self) -> bool {
+        self.defer_wakeups_until.get().is_some()
     }
 
     /// Lets extensions save files, and know about others that are saved.
@@ -668,6 +709,7 @@ impl Extensions {
 
     /// Closes the background pages. Call this before Servo is dropped.
     pub fn stop(&self) {
+        self.defer_wakeups_until.set(None);
         for installed in self.all().iter() {
             installed.close_offscreen(self);
             installed.companions.borrow_mut().stop();
@@ -686,6 +728,13 @@ impl Extensions {
         self.pass_on_proxies();
         self.pass_on_tabs();
         let now = Instant::now();
+        let defer_until = self.defer_wakeups_until.get().filter(|deadline| {
+            let is_due = *deadline <= now;
+            if is_due {
+                self.flush_deferred_wakeups();
+            }
+            !is_due
+        });
         let startup_at = self.startup_at.get().filter(|startup_at| {
             let is_due = *startup_at <= now;
             if is_due {
@@ -701,13 +750,15 @@ impl Extensions {
             }
             !is_due
         });
+        let defer_wakeups = self.is_deferring_wakeups();
         self.all()
             .iter()
             .filter_map(|installed| {
                 let heard = installed.hear_programs(now);
                 let mut session = installed.session.borrow_mut();
                 let was_awake = session.is_awake();
-                let next = session.tick(now, self.idle_limit.get(), &|e| self.open(e));
+                let next =
+                    session.tick(now, self.idle_limit.get(), defer_wakeups, &|e| self.open(e));
                 let next = next.into_iter().chain(heard).min();
                 if was_awake && !session.is_awake() {
                     self.release_at.set(Some(now + RELEASE_DELAY));
@@ -719,12 +770,14 @@ impl Extensions {
             .chain(self.look_for_user(now))
             .chain(self.look_at_moves(now))
             .chain(startup_at)
+            .chain(defer_until)
             .chain(release_at)
             .min()
     }
 
     /// Tells extensions about requests, and the network's threads who listens.
     fn pass_on_requests(&self) {
+        let defer_wakeups = self.is_deferring_wakeups();
         for event in self.rules.web_requests.take_events() {
             let Some(installed) = self.get(&event.extension_id) else {
                 continue;
@@ -747,6 +800,7 @@ impl Extensions {
                 &event.name,
                 &details,
                 event.answer,
+                defer_wakeups,
                 &|e| self.open(e),
             );
         }
@@ -893,10 +947,12 @@ impl Extensions {
     /// Call this for each new load status of a tab.
     pub fn tab_load_status(&self, tab: &WebView, status: LoadStatus) {
         self.navigation_events(tab, status);
-        let status = match status {
+        let status_text = match status {
             LoadStatus::Started => "loading",
             LoadStatus::Complete | LoadStatus::Stopped => {
-                self.browser_started();
+                if !self.is_deferring_wakeups() {
+                    self.browser_started();
+                }
                 "complete"
             }
             LoadStatus::HeadParsed => return,
@@ -904,8 +960,19 @@ impl Extensions {
         self.tab_event(
             tab,
             "tabs.onUpdated",
-            |id, tab| json!([id, { "status": status }, tab]),
+            |id, tab| json!([id, { "status": status_text }, tab]),
         );
+        // Sanderling: tighten the deferred-wakeup deadline to a brief SPA-settle grace window
+        // when the first real page hits `LoadStatus::Complete`, letting `tick()` flush wakeups
+        // and fire `browser_started()` once the SPA finishes hydrating (or earlier if the startup
+        // limit expires).
+        if status == LoadStatus::Complete
+            && let Some(deadline) = self.defer_wakeups_until.get()
+            && tab.url().is_some_and(|url| url.scheme() != "about")
+        {
+            self.defer_wakeups_until
+                .set(Some(deadline.min(Instant::now() + STARTUP_SETTLE_GRACE)));
+        }
     }
 
     /// The user or an extension has pinned a tab, or made it an ordinary one again.
@@ -1269,10 +1336,15 @@ impl Extensions {
         self.use_permissions(extension);
         self.stop_what_is_not_permitted(installed);
         if let Some(environment) = self.environment() {
+            let mut scripts = Vec::new();
+            let mut stylesheets = Vec::new();
             installed
-                .install_worlds(&environment.content, &self.language)
+                .collect_worlds(&environment.content, &self.language, &mut scripts)
                 .map_err(|error| error.to_string())?;
-            installed.install_registered(&environment.content);
+            installed.collect_registered(&environment.content, &mut scripts, &mut stylesheets);
+            if !scripts.is_empty() || !stylesheets.is_empty() {
+                environment.content.add_all(scripts, stylesheets);
+            }
         }
         Ok(())
     }
@@ -1587,16 +1659,37 @@ impl Installed {
         Ok(content)
     }
 
-    fn install(&self, content: &UserContentManager, language: &str) -> Result<(), Box<dyn Error>> {
-        self.install_worlds(content, language)?;
-        self.install_registered(content);
-        let scripts = self.extension.content_scripts.iter();
-        let prepared = scripts.map(|script| self.prepare(script));
-        let prepared = prepared.collect::<Result<Vec<_>, _>>()?;
+    /// Sanderling: collects this extension's own-page world, registered scripts, and manifest
+    /// content scripts/stylesheets so callers can install them via one `add_all` IPC.
+    fn collect_install(
+        &self,
+        content: &UserContentManager,
+        language: &str,
+        scripts: &mut Vec<Rc<UserScript>>,
+        stylesheets: &mut Vec<Rc<UserStyleSheet>>,
+    ) -> Result<(), Box<dyn Error>> {
+        self.collect_worlds(content, language, scripts)?;
+        self.collect_registered(content, scripts, stylesheets);
+        let prepared = self
+            .extension
+            .content_scripts
+            .iter()
+            .map(|script| self.prepare(script))
+            .collect::<Result<Vec<_>, _>>()?;
         for script in &prepared {
-            script.add_to(content);
+            script.extend_into(scripts, stylesheets);
         }
         *self.content.borrow_mut() = prepared;
+        Ok(())
+    }
+
+    fn install(&self, content: &UserContentManager, language: &str) -> Result<(), Box<dyn Error>> {
+        let mut scripts = Vec::new();
+        let mut stylesheets = Vec::new();
+        self.collect_install(content, language, &mut scripts, &mut stylesheets)?;
+        if !scripts.is_empty() || !stylesheets.is_empty() {
+            content.add_all(scripts, stylesheets);
+        }
         Ok(())
     }
 
@@ -1616,38 +1709,35 @@ impl Installed {
     }
 
     /// Gives the scripts that the extension has added to pages, in place of those from before.
-    fn install_registered(&self, content: &UserContentManager) {
+    fn collect_registered(
+        &self,
+        content: &UserContentManager,
+        scripts: &mut Vec<Rc<UserScript>>,
+        stylesheets: &mut Vec<Rc<UserStyleSheet>>,
+    ) {
         for registered in [&self.registered, &self.user_scripts] {
             if let Some(registered) = &mut *registered.borrow_mut() {
-                registered.install(content, &|script| self.prepare(script));
+                registered.collect_install(
+                    content,
+                    &|script| self.prepare(script),
+                    scripts,
+                    stylesheets,
+                );
             }
         }
     }
 
-    /// Gives the API to the extension's own pages, and to those where it may run scripts when it
-    /// wants to. Takes the place of what this did before.
-    fn install_worlds(
+    /// Gives the API to the extension's own pages, taking the place of what this did before.
+    /// Sanderling: no longer injects an eager empty isolated world on every web origin for
+    /// `scripting` extensions; worlds for `executeScript`/`insertCSS` are created lazily in
+    /// [`Installed::inject`] via `now_in(tab)`.
+    fn collect_worlds(
         &self,
         content: &UserContentManager,
         language: &str,
+        scripts: &mut Vec<Rc<UserScript>>,
     ) -> Result<(), Box<dyn Error>> {
         let extension = &self.extension;
-        let mut scripts = Vec::new();
-        if self.registered.borrow().is_some() && extension.has_permission("scripting") {
-            // Makes a world in each page, so that there is one when the extension wants to run a
-            // script in it.
-            let everywhere = UserScriptFilter {
-                matches: manifest::parse_patterns(&extension.access().origins)?,
-                all_frames: true,
-                fallback: UserScriptFallback::Origin,
-                ..UserScriptFilter::default()
-            };
-            scripts.push(Rc::new(
-                UserScript::new(String::new(), None)
-                    .with_filter(everywhere)
-                    .in_world(self.world.clone()),
-            ));
-        }
 
         // The API for the extension's own pages comes with an empty script.
         let base = Url::parse(&format!("{SCHEME}://{}/", extension.id))?;
@@ -1664,7 +1754,7 @@ impl Installed {
             all_frames: true,
             ..UserScriptFilter::default()
         };
-        scripts.push(Rc::new(
+        let own_world = Rc::new(
             UserScript::new(String::new(), None)
                 .with_run_at(UserScriptRunAt::DocumentStart)
                 .with_filter(own_pages)
@@ -1673,11 +1763,9 @@ impl Installed {
                     prelude: Arc::new(extension.api(language, details)?),
                     in_page: true,
                 }),
-        ));
-        for script in &scripts {
-            content.add_script(script.clone());
-        }
-        for script in self.worlds.replace(scripts) {
+        );
+        scripts.push(own_world.clone());
+        for script in self.worlds.replace(vec![own_world]) {
             content.remove_script(script);
         }
         Ok(())
@@ -1685,7 +1773,8 @@ impl Installed {
 
     fn fire(&self, extensions: &Extensions, event: &str, args: &str) {
         let mut session = self.session.borrow_mut();
-        session.fire(event, args, &|e| extensions.open(e));
+        let defer = extensions.is_deferring_wakeups() && is_deferrable_startup_event(event);
+        session.fire_deferred(event, args, defer, &|e| extensions.open(e));
     }
 
     fn handle(
@@ -1944,12 +2033,15 @@ impl Installed {
             Ok(tab) => tab.id(),
             Err(error) => return request.failure(error),
         };
-        if session.has_script_in(tab, target.user_world)
-            || !extensions.may_use_tab(&self.extension, target.tab_id)
-        {
+        // Sanderling: without eager empty worlds, lazily create the world in `tab` whenever any
+        // targeted document (including subframes for `allFrames`/`frameIds`/`documentIds`) is not
+        // yet registered.
+        let can_inject = extensions.may_use_tab(&self.extension, target.tab_id)
+            || (!target.is_only_top() && !self.extension.access().origins.is_empty());
+        if session.has_targets_in(tab, &target) || !can_inject {
             return session.execute(tab, &target, task, request);
         }
-        // The page has none of the extension's scripts yet that could do this.
+        // At least one targeted document does not have a script of this world yet.
         if let Some(environment) = extensions.environment() {
             environment.content.add_script(Rc::new(
                 UserScript::new(String::new(), None)
@@ -2084,6 +2176,17 @@ impl Installed {
         }
         Ok(())
     }
+}
+
+/// Sanderling: passive observational events that can be queued instead of waking sleeping
+/// extension background pages while the initial page loads.
+fn is_deferrable_startup_event(name: &str) -> bool {
+    name == "runtime.onStartup"
+        || name == "cookies.onChanged"
+        || name == "idle.onStateChanged"
+        || name.starts_with("tabs.")
+        || name.starts_with("windows.")
+        || name.starts_with("webNavigation.")
 }
 
 fn to_json(value: &impl serde::Serialize) -> Result<String, String> {

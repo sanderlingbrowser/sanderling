@@ -888,6 +888,11 @@ pub(crate) fn load_whole_resource(
         match action_receiver.recv().unwrap() {
             FetchResponseMsg::ProcessRequestBody(..) => {},
             FetchResponseMsg::ProcessResponse(_, Ok(m)) => {
+                // Sanderling: invalidate cached `document.cookie` if a synchronous fetch
+                // received `Set-Cookie`.
+                if m.has_set_cookie() {
+                    crate::event_loop::known_cookies::forget();
+                }
                 muted_errors = m.cors_status() == CorsStatus::Unsafe;
                 metadata = Some(m.into());
             },

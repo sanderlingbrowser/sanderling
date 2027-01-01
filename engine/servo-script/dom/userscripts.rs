@@ -7,7 +7,7 @@
 
 use std::cell::Cell;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use embedder_traits::user_contents::{
@@ -34,7 +34,7 @@ use servo_url::ServoUrl;
 use style::context::QuirksMode;
 use style::media_queries::MediaList;
 use style::properties::{LonghandId, PropertyDeclarationId};
-use style::stylesheets::{AllowImportRules, Origin, Stylesheet};
+use style::stylesheets::{Stylesheet, UrlExtraData};
 use style::values::computed::Image;
 use style_traits::ToCss;
 use url::Url;
@@ -44,6 +44,7 @@ use crate::dom::bindings::conversions::{StringificationBehavior, root_from_objec
 use crate::dom::bindings::error::{Error, throw_dom_exception};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::str::DOMString;
+use crate::dom::css::stylesheetcontentscache::StylesheetContentsCache;
 use crate::dom::element::Element;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::embedded_content::htmliframeelement::HTMLIFrameElement;
@@ -160,9 +161,15 @@ fn compile_scripts_for(
     inherited: &InheritedAddresses,
     is_top_level: bool,
 ) {
+    // Sanderling: skip eager compilation of `DocumentIdle` scripts during process startup,
+    // `SetUserContents`, and page parse start; they compile lazily via `SharedScript::of`
+    // when `DocumentIdle` actually fires after the page finishes loading.
     let scripts = scripts
         .iter()
-        .filter(|script| script.applies_to(url, inherited, is_top_level))
+        .filter(|script| {
+            script.run_at() != UserScriptRunAt::DocumentIdle &&
+                script.applies_to(url, inherited, is_top_level)
+        })
         .flat_map(|script| {
             let prelude = script
                 .world()
@@ -175,11 +182,29 @@ fn compile_scripts_for(
 }
 
 impl Window {
-    fn has_scripts_to_run(&self, run_at: UserScriptRunAt) -> bool {
+    pub(crate) fn has_scripts_to_run(&self, run_at: UserScriptRunAt) -> bool {
         !self.user_script_stages_run().borrow().contains(&run_at) &&
             self.userscripts()
                 .iter()
                 .any(|script| script.run_at() == run_at)
+    }
+
+    /// Sanderling: total source bytes of matching user scripts for `run_at` on this window.
+    pub(crate) fn matching_script_bytes(&self, run_at: UserScriptRunAt) -> usize {
+        if !self.has_scripts_to_run(run_at) {
+            return 0;
+        }
+        let url = self.Document().url();
+        let is_top_level = self.is_top_level();
+        let inherited = self.inherited_addresses();
+        self.userscripts()
+            .iter()
+            .filter(|script| {
+                script.run_at() == run_at &&
+                    script.applies_to(url.as_url(), &inherited, is_top_level)
+            })
+            .map(|script| script.shared_script().len())
+            .sum()
     }
 
     /// Runs the scripts for this moment in the life of the page. Does nothing the second time.
@@ -331,17 +356,19 @@ impl Window {
         match (add, position) {
             (true, None) => {
                 let lock = &document.shared_style_locks().ua_or_user;
-                let stylesheet = ServoArc::new(Stylesheet::from_str(
+                // Sanderling: cache parsed extension user stylesheets across main doc and iframes.
+                let contents = StylesheetContentsCache::get_or_insert_user(
                     css,
-                    document.url().into_url().into(),
-                    Origin::User,
-                    ServoArc::new(lock.wrap(MediaList::empty())),
-                    lock.clone(),
-                    None,
-                    None,
+                    lock,
+                    UrlExtraData(document.url().get_arc()),
                     QuirksMode::NoQuirks,
-                    AllowImportRules::No,
-                ));
+                );
+                let stylesheet = ServoArc::new(Stylesheet {
+                    contents: lock.wrap(contents),
+                    shared_lock: lock.clone(),
+                    media: ServoArc::new(lock.wrap(MediaList::empty())),
+                    disabled: AtomicBool::new(false),
+                });
                 document.add_stylesheet_to_stylist(stylesheet.clone(), None);
                 world.stylesheets.push((css.into(), stylesheet));
             },

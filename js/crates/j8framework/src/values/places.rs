@@ -289,14 +289,45 @@ impl Shared {
         (name.wrapping_mul(0x9E37_79B1) >> 7) as usize * Self::PAIR & Self::MASK
     }
 
+    #[inline]
     fn pair(&self, shape: usize, name: u32) -> usize {
         ((shape << Self::SHAPE_SHIFT).wrapping_add(Self::from(name)) & Self::MASK) / Self::PAIR
     }
 
+    /// Sanderling: whether `(id, name)` is already cached in `self.pairs`, promoting a second-slot
+    /// hit to the first slot without touching `self.used` (`b.key != 0` implies `a.key != 0`).
+    #[inline]
+    fn has(&self, id: usize, name: u32) -> bool {
+        let want = id as u64 | u64::from(name) << Self::NAME_SHIFT;
+        let [first, second] = &self.pairs[self.pair(id, name)];
+        let a = first.get();
+        if a.key == want {
+            return true;
+        }
+        let b = second.get();
+        if b.key == want {
+            first.set(b);
+            second.set(a);
+            return true;
+        }
+        false
+    }
+
     /// Finds property `text`, whose number is `name`, for `o` and all of its shape, if it is a value in `o`, or no object has it. Says whether it is here
     /// now.
+    #[inline]
     pub fn look(&self, o: JsObject<'_>, name: u32, text: &str) -> bool {
         let Some(id) = Self::id(o, name) else { return false };
+        // Sanderling: `Shared` is eagerly emptied by `changed()` on GC or watched prototype
+        // mutation, so an existing `(id, name)` entry is guaranteed valid — skip re-walking the
+        // prototype chain and re-probing shapes.
+        if self.has(id, name) {
+            return true;
+        }
+        self.look_miss(o, id, name, text)
+    }
+
+    fn look_miss(&self, o: JsObject<'_>, id: usize, name: u32, text: &str) -> bool {
         let Some(found) = Self::search(o, text) else { return false };
         let own = if let Spot::Own(slot) = found { Some(slot) } else { None };
         let Some(at) = found.at(o) else { return false };
@@ -307,12 +338,57 @@ impl Shared {
         true
     }
 
+    /// Sanderling: whether property `name` of dictionary `o` is already cached in `self.pairs`
+    /// with a live (non-hole) slot cell, avoiding `dict_cell` and `used` borrows on hits.
+    #[inline]
+    pub fn has_in_dict(&self, o: JsObject<'_>, name: u32) -> bool {
+        if name == 0 || name >= Self::NAMES {
+            return false;
+        }
+        let d = o.get();
+        let props = d.props();
+        if !d.is_plain() || !props.is_dict() {
+            return false;
+        }
+        let Some(dict) = props.store_address() else { return false };
+        let dict = dict.addr();
+        let want = dict as u64 | u64::from(name) << Self::NAME_SHIFT;
+        let [first, second] = &self.pairs[self.pair(dict, name)];
+        let a = first.get();
+        if a.key == want {
+            // SAFETY: `Shared` is emptied on GC and whenever a dictionary reallocates or compacts
+            // (`Dict::moves`), so `a.at` points to a live `ValueCell` inside this dictionary's
+            // `slots`. If the property was deleted and re-added elsewhere, the old slot holds
+            // `ValueBits::NOTHING` (`Dict::hole()`) and must be refreshed.
+            return unsafe { &*core::ptr::with_exposed_provenance::<ValueCell<'_>>(a.at as usize) }.get().bits() != ValueBits::NOTHING;
+        }
+        let b = second.get();
+        if b.key == want {
+            // SAFETY: as above.
+            if unsafe { &*core::ptr::with_exposed_provenance::<ValueCell<'_>>(b.at as usize) }.get().bits() != ValueBits::NOTHING {
+                first.set(b);
+                second.set(a);
+                return true;
+            }
+        }
+        false
+    }
+
     /// As [`Self::look`], for what `o` has at `place` in its dictionary with the number `stamp`: see [`crate::Props::dict_place`]. That address stands for
     /// the shape, which there is none of.
+    #[inline]
     pub fn keep_in_dict(&self, o: JsObject<'_>, name: u32, stamp: u64, place: usize) {
         if name == 0 || name >= Self::NAMES || !o.get().is_plain() {
             return;
         }
+        // Sanderling: skip `dict_cell` borrow and `used.borrow_mut()` if already cached live.
+        if self.has_in_dict(o, name) {
+            return;
+        }
+        self.keep_in_dict_miss(o, name, stamp, place);
+    }
+
+    fn keep_in_dict_miss(&self, o: JsObject<'_>, name: u32, stamp: u64, place: usize) {
         if let Some((dict, cell)) = o.get().props().dict_place(stamp, place) {
             self.keep(dict, name, cell.expose_provenance() as u64);
         }
@@ -322,6 +398,10 @@ impl Shared {
     /// that is what is here for `text` then.
     pub fn look_given(&self, o: JsObject<'_>, name: u32, text: &str, getter: JsObject<'_>, inner: &str) -> bool {
         let Some(id) = Self::id(o, name) else { return false };
+        // Sanderling: fast-path out when `(id, name)` is already cached.
+        if self.has(id, name) {
+            return true;
+        }
         let Some(Spot::Above(holder, slot)) = Self::search(o, text) else { return false };
         if !matches!(holder.get().props().slot(slot), crate::Slot::Accessor { get: Some(get), .. } if get.as_ptr().addr() == getter.as_ptr().addr()) {
             return false;
@@ -332,6 +412,7 @@ impl Shared {
     }
 
     /// What `o` is known by here, if it can be.
+    #[inline]
     fn id(o: JsObject<'_>, name: u32) -> Option<usize> {
         let d = o.get();
         if name == 0 || name >= Self::NAMES || d.props().is_dict() || !d.is_plain() {

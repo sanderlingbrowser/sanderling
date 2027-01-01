@@ -7,23 +7,26 @@ use std::cell::Cell;
 use std::default::Default;
 use std::rc::Rc;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::BytesMut;
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
+use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::image_cache::{
     ImageCacheResult, ImageOrMetadataAvailable, ImageResponse, PendingImageId,
 };
-use net_traits::request::{Destination, Initiator, ParserMetadata, RequestBuilder};
-use net_traits::{NetworkError, ReferrerPolicy};
+use net_traits::request::{Destination, Initiator, ParserMetadata, Referrer, RequestBuilder};
+use net_traits::{CoreResourceMsg, FetchChannels, NetworkError, ReferrerPolicy};
 use script_bindings::cell::DomRefCell;
 use script_bindings::root::Dom;
 use servo_arc::Arc;
+use servo_base::generic_channel::GenericSend;
 use style::attr::AttrValue;
 use style::media_queries::MediaList as StyleMediaList;
-use style::stylesheets::Stylesheet;
+use style::stylesheets::{Stylesheet, StylesheetInDocument};
 use stylo_atoms::Atom;
 
 use crate::css::stylesheet_loader::{
@@ -41,6 +44,9 @@ use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::css::cssstylesheet::CSSStyleSheet;
 use crate::dom::css::stylesheet::StyleSheet as DOMStyleSheet;
+use crate::dom::css::stylesheetcontentscache::{
+    StylesheetContentsCache, StylesheetContentsCacheKey,
+};
 use crate::dom::css::stylesheetlist::StyleSheetListOwner;
 use crate::dom::document::Document;
 use crate::dom::document::favicon::FaviconFetchContext;
@@ -92,6 +98,9 @@ pub(crate) struct HTMLLinkElement {
     #[conditional_malloc_size_of]
     #[no_trace]
     stylesheet: DomRefCell<Option<Arc<Stylesheet>>>,
+    /// Sanderling: cache key when `stylesheet` shares cached `StylesheetContents`.
+    #[no_trace]
+    stylesheetcontents_cache_key: DomRefCell<Option<StylesheetContentsCacheKey>>,
     cssom_stylesheet: MutNullableDom<CSSStyleSheet>,
 
     /// <https://html.spec.whatwg.org/multipage/#a-style-sheet-that-is-blocking-scripts>
@@ -133,6 +142,7 @@ impl HTMLLinkElement {
             relations: Cell::new(LinkRelations::empty()),
             parser_inserted: Cell::new(creator.is_parser_created()),
             stylesheet: DomRefCell::new(None),
+            stylesheetcontents_cache_key: DomRefCell::new(None),
             cssom_stylesheet: MutNullableDom::new(None),
             pending_loads: Cell::new(0),
             any_failed_load: Cell::new(false),
@@ -171,13 +181,17 @@ impl HTMLLinkElement {
 
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     fn remove_stylesheet(&self, no_gc: &NoGC) {
+        self.clean_stylesheet_ownership(no_gc);
         if let Some(stylesheet) = self.stylesheet.safe_borrow_mut(no_gc).take() {
+            let _ = self
+                .stylesheetcontents_cache_key
+                .safe_borrow_mut(no_gc)
+                .take();
             let owner = self.stylesheet_list_owner();
             owner.remove_stylesheet(
                 StylesheetSource::Element(Dom::from_ref(self.upcast())),
                 &stylesheet,
             );
-            self.clean_stylesheet_ownership();
             match owner {
                 StyleSheetListOwner::Document(document) => document.note_stylesheet_change(no_gc),
                 StyleSheetListOwner::ShadowRoot(root) => root.invalidate_stylesheets(no_gc),
@@ -188,7 +202,15 @@ impl HTMLLinkElement {
     // FIXME(emilio): These methods are duplicated with
     // HTMLStyleElement::set_stylesheet.
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
-    pub(crate) fn set_stylesheet(&self, no_gc: &NoGC, new_stylesheet: Arc<Stylesheet>) {
+    pub(crate) fn set_stylesheet(
+        &self,
+        no_gc: &NoGC,
+        new_stylesheet: Arc<Stylesheet>,
+        cache_key: Option<StylesheetContentsCacheKey>,
+    ) {
+        if self.stylesheet.borrow().is_some() {
+            self.clean_stylesheet_ownership(no_gc);
+        }
         let owner = self.stylesheet_list_owner();
         if let Some(old_stylesheet) = self
             .stylesheet
@@ -200,7 +222,62 @@ impl HTMLLinkElement {
                 &old_stylesheet,
             );
         }
+        *self.stylesheetcontents_cache_key.safe_borrow_mut(no_gc) = cache_key;
         owner.add_owned_stylesheet(no_gc, self.upcast(), new_stylesheet);
+    }
+
+    /// Sanderling: copy-on-write before CSSOM mutation when this `<link>` shares cached
+    /// `StylesheetContents` in `StylesheetContentsCache`.
+    pub(crate) fn will_modify(&self, no_gc: &NoGC) {
+        if let Some(stylesheet_with_owned_contents) = self.create_owned_contents_stylesheet(no_gc) {
+            if let Some(old_stylesheet) = self.stylesheet.safe_borrow_mut(no_gc).take() {
+                self.stylesheet_list_owner().remove_stylesheet(
+                    StylesheetSource::Element(Dom::from_ref(self.upcast())),
+                    &old_stylesheet,
+                );
+            }
+            if let Some(cssom_stylesheet) = self.cssom_stylesheet.get() {
+                let guard = stylesheet_with_owned_contents.shared_lock.read();
+                cssom_stylesheet.update_style_stylesheet(&stylesheet_with_owned_contents, &guard);
+            }
+            *self.stylesheet.safe_borrow_mut(no_gc) = Some(stylesheet_with_owned_contents.clone());
+            *self.stylesheetcontents_cache_key.safe_borrow_mut(no_gc) = None;
+            self.stylesheet_list_owner().add_owned_stylesheet(
+                no_gc,
+                self.upcast(),
+                stylesheet_with_owned_contents,
+            );
+        }
+    }
+
+    fn create_owned_contents_stylesheet(&self, no_gc: &NoGC) -> Option<Arc<Stylesheet>> {
+        let cache_key = self
+            .stylesheetcontents_cache_key
+            .safe_borrow_mut(no_gc)
+            .take()?;
+        if StylesheetContentsCache::take_unique_ownership(&cache_key) {
+            return None;
+        }
+
+        let stylesheet_with_shared_contents = self.stylesheet.borrow().clone()?;
+        let lock = stylesheet_with_shared_contents.shared_lock.clone();
+        let guard = stylesheet_with_shared_contents.shared_lock.read();
+        let stylesheet_with_owned_contents = Arc::new(Stylesheet {
+            contents: lock.wrap(
+                stylesheet_with_shared_contents
+                    .contents(&guard)
+                    .deep_clone(&lock, None, &guard),
+            ),
+            shared_lock: lock,
+            media: stylesheet_with_shared_contents.media.clone(),
+            disabled: AtomicBool::new(
+                stylesheet_with_shared_contents
+                    .disabled
+                    .load(Ordering::SeqCst),
+            ),
+        });
+
+        Some(stylesheet_with_owned_contents)
     }
 
     pub(crate) fn get_stylesheet(&self) -> Option<Arc<Stylesheet>> {
@@ -240,8 +317,15 @@ impl HTMLLinkElement {
                 .has_attribute(&local_name!("disabled"))
     }
 
-    fn clean_stylesheet_ownership(&self) {
+    fn clean_stylesheet_ownership(&self, no_gc: &NoGC) {
         if let Some(cssom_stylesheet) = self.cssom_stylesheet.get() {
+            // Sanderling: ensure a detached CSSOM `CSSStyleSheet` gets owned `StylesheetContents`
+            // if it was backed by a shared cache entry, preventing later mutations from corrupting
+            // other documents or the cache.
+            if let Some(stylesheet) = self.create_owned_contents_stylesheet(no_gc) {
+                let guard = stylesheet.shared_lock.read();
+                cssom_stylesheet.update_style_stylesheet(&stylesheet, &guard);
+            }
             cssom_stylesheet.set_owner_node(None);
         }
         self.cssom_stylesheet.set(None);
@@ -314,6 +398,11 @@ impl VirtualMethods for HTMLLinkElement {
                 if self.relations.get().contains(LinkRelations::ICON) {
                     self.owner_document().set_ever_had_favicon_link(true);
                 }
+
+                // Sanderling: <https://html.spec.whatwg.org/multipage/#link-type-preconnect>
+                if self.relations.get().contains(LinkRelations::PRECONNECT) {
+                    self.handle_preconnect_url();
+                }
             },
             local_name!("href") => {
                 // https://html.spec.whatwg.org/multipage/#attr-link-href
@@ -352,6 +441,11 @@ impl VirtualMethods for HTMLLinkElement {
                 // https://html.spec.whatwg.org/multipage/#link-type-modulepreload
                 if self.relations.get().contains(LinkRelations::MODULE_PRELOAD) {
                     self.fetch_and_process_modulepreload(cx);
+                }
+
+                // Sanderling: <https://html.spec.whatwg.org/multipage/#link-type-preconnect>
+                if self.relations.get().contains(LinkRelations::PRECONNECT) {
+                    self.handle_preconnect_url();
                 }
             },
             local_name!("imagesrcset") => {
@@ -499,6 +593,11 @@ impl VirtualMethods for HTMLLinkElement {
 
                 if relations.contains(LinkRelations::PREFETCH) {
                     self.fetch_and_process_prefetch_link(&href);
+                }
+
+                // Sanderling: <https://html.spec.whatwg.org/multipage/#link-type-preconnect>
+                if relations.contains(LinkRelations::PRECONNECT) {
+                    self.handle_preconnect_url();
                 }
 
                 // https://html.spec.whatwg.org/multipage/#link-type-modulepreload
@@ -708,6 +807,39 @@ impl HTMLLinkElement {
         };
 
         document.fetch_background(request, fetch_context);
+    }
+
+    /// Sanderling: <https://html.spec.whatwg.org/multipage/#link-type-preconnect>
+    /// Warms up DNS/TCP/TLS for `<link rel="preconnect" href="...">`.
+    fn handle_preconnect_url(&self) {
+        let document = self.owner_document();
+        if document.browsing_context().is_none() {
+            return;
+        }
+        let href = self
+            .upcast::<Element>()
+            .get_string_attribute(&local_name!("href"));
+        if href.is_empty() {
+            return;
+        }
+        let Ok(url) = document.encoding_parse_a_url(&href.str()) else {
+            return;
+        };
+        if !matches!(url.scheme(), "http" | "https") {
+            return;
+        }
+        let window = document.window();
+        let request = RequestBuilder::new(
+            Some(window.webview_id()),
+            UrlWithBlobClaim::from_url_without_having_claimed_blob(url),
+            Referrer::NoReferrer,
+        )
+        .origin(document.origin().immutable().clone())
+        .pipeline_id(Some(window.pipeline_id()));
+        let _ = window
+            .as_global_scope()
+            .resource_threads()
+            .send(CoreResourceMsg::Fetch(request, FetchChannels::Preconnect));
     }
 
     /// <https://html.spec.whatwg.org/multipage/#concept-link-obtain>

@@ -2,7 +2,10 @@
 //!
 //! It holds whether the interpreter or machine code ran what came before, so also where one takes over from the other.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+
+// Sanderling: use FxHash collections for O(1) lookup tables while keeping the worklist sorted in `BTreeSet`.
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use j8bytecode::{Constant, Insn, Op};
 use j8executor::Source;
@@ -222,19 +225,19 @@ impl Facts {
     }
 
     /// What is true at each of `starts`, where control goes from `jumps` (by instruction, those it may jump to), and by itself. At `roots` it also comes from elsewhere.
-    pub fn at_starts(source: &Source, starts: &BTreeSet<usize>, jumps: &BTreeMap<usize, Vec<usize>>, roots: impl IntoIterator<Item = usize>) -> BTreeMap<usize, Self> {
+    pub fn at_starts(source: &Source, starts: &HashSet<usize>, jumps: &HashMap<usize, Vec<usize>>, roots: impl IntoIterator<Item = usize>) -> HashMap<usize, Self> {
         /// The most work to do for a function: registers times places.
         const MOST: usize = 1 << 20;
         let registers = usize::from(source.code.registers);
         let nothing = Self::new(registers);
-        let mut found: BTreeMap<usize, Self> = roots.into_iter().map(|pc| (pc, nothing.clone())).collect();
+        let mut found: HashMap<usize, Self> = roots.into_iter().map(|pc| (pc, nothing.clone())).collect();
         if registers * starts.len() > MOST {
-            return BTreeMap::new();
+            return HashMap::default();
         }
         let mut open: BTreeSet<usize> = found.keys().copied().collect();
         while let Some(start) = open.pop_first() {
             let mut facts = found[&start].clone();
-            let reach = |to: usize, facts: &Self, found: &mut BTreeMap<usize, Self>, open: &mut BTreeSet<usize>| {
+            let reach = |to: usize, facts: &Self, found: &mut HashMap<usize, Self>, open: &mut BTreeSet<usize>| {
                 let less = match found.get_mut(&to) {
                     Some(known) => known.meet(facts),
                     None => found.insert(to, facts.clone()).is_none(),
@@ -264,7 +267,7 @@ impl Facts {
 
 /// The registers of no use at each of `starts`: whatever comes next, each is written before anybody reads it. `jumps` is as in [`Facts::at_starts`]. Nothing is
 /// known of a function that catches what is thrown, and of the first two registers, which have the function and `this`.
-pub fn unused(source: &Source, starts: &BTreeSet<usize>, jumps: &BTreeMap<usize, Vec<usize>>) -> BTreeMap<usize, Vec<usize>> {
+pub fn unused(source: &Source, starts: &HashSet<usize>, jumps: &HashMap<usize, Vec<usize>>) -> HashMap<usize, Vec<usize>> {
     /// The most work to do for a function: registers times instructions, and how often to go through it.
     const MOST: usize = 1 << 21;
     const ROUNDS: usize = 8;
@@ -272,15 +275,15 @@ pub fn unused(source: &Source, starts: &BTreeSet<usize>, jumps: &BTreeMap<usize,
     let insns = &source.code.insns;
     let registers = usize::from(source.code.registers);
     if !source.code.handlers.is_empty() || registers * insns.len() > MOST {
-        return BTreeMap::new();
+        return HashMap::default();
     }
     // Whether each is of use, at first at none; there are more in each round.
-    let mut used: BTreeMap<usize, Vec<bool>> = starts.iter().map(|&pc| (pc, vec![false; registers])).collect();
+    let mut used: HashMap<usize, Vec<bool>> = starts.iter().map(|&pc| (pc, vec![false; registers])).collect();
     for _ in 0..ROUNDS {
         let mut more = false;
         let mut now = vec![false; registers];
         for (pc, &w) in insns.iter().enumerate().rev() {
-            let Some(op) = w.op() else { return BTreeMap::new() };
+            let Some(op) = w.op() else { return HashMap::default() };
             if matches!(op, Op::Jump | Op::JumpLong | Op::JumpLoop | Op::Return) {
                 now.fill(false);
             }
@@ -322,5 +325,5 @@ pub fn unused(source: &Source, starts: &BTreeSet<usize>, jumps: &BTreeMap<usize,
             return used.into_iter().map(|(pc, used)| (pc, used.iter().enumerate().skip(OURS).filter(|(_, used)| !**used).map(|(r, _)| r).collect())).collect();
         }
     }
-    BTreeMap::new()
+    HashMap::default()
 }

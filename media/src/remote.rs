@@ -30,11 +30,39 @@ const MOST_CHANNELS: u32 = 64;
 
 /// Where a page process gets decoders and sound from. Each process gets one of its own.
 #[derive(Clone, Deserialize, Serialize)]
-pub struct Host(GenericCallback<Request>);
+pub struct Host {
+    requests: GenericCallback<Request>,
+    /// Sanderling: bitmask of [`Codec`]s supported by this host (`1 << (codec as u8)`), probed
+    /// once in the browser process so page processes answer `supports()` in O(1) without sync
+    /// IPCs or `"MediaHost"` thread spawns.
+    supported_codecs: u8,
+}
+
+const ALL_CODECS: [Codec; 7] = [
+    Codec::H264,
+    Codec::Vp8,
+    Codec::Vp9,
+    Codec::Av1,
+    Codec::Aac,
+    Codec::Opus,
+    Codec::Pcm,
+];
+
+fn supported_codecs_mask() -> u8 {
+    static SUPPORTED_MASK: OnceLock<u8> = OnceLock::new();
+    *SUPPORTED_MASK.get_or_init(|| {
+        let mut mask = 0u8;
+        for codec in ALL_CODECS {
+            if decode::supports_here(codec) {
+                mask |= 1u8 << (codec as u8);
+            }
+        }
+        mask
+    })
+}
 
 #[derive(Deserialize, Serialize)]
 enum Request {
-    Supports(Codec, GenericSender<bool>),
     Video {
         track: Track,
         by_processor: bool,
@@ -103,11 +131,9 @@ pub(crate) fn host() -> Option<Host> {
 
 impl Host {
     pub(crate) fn supports(&self, codec: Codec) -> bool {
-        let Some((sender, receiver)) = generic_channel::channel() else {
-            return false;
-        };
-        let sent = self.0.send(Request::Supports(codec, sender));
-        sent.is_ok() && receiver.recv().unwrap_or(false)
+        // Sanderling: read the pre-probed host codec bitmask directly in O(1) with zero IPCs
+        // and zero `"MediaHost"` thread spawns.
+        (self.supported_codecs & (1u8 << (codec as u8))) != 0
     }
 
     pub(crate) fn video(
@@ -117,7 +143,7 @@ impl Host {
     ) -> Result<Box<dyn VideoDecoder>, Failed> {
         let (remote, commands, replies) = Remote::new().ok_or_else(gone)?;
         let track = track.clone();
-        self.0
+        self.requests
             .send(Request::Video { track, by_processor, commands, replies })
             .map_err(|_| gone())?;
         let (_, error) = remote.reply().ok_or_else(gone)?;
@@ -130,7 +156,7 @@ impl Host {
     pub(crate) fn audio(&self, track: &Track) -> Result<Box<dyn AudioDecoder>, Failed> {
         let (remote, commands, replies) = Remote::new().ok_or_else(gone)?;
         let track = track.clone();
-        self.0
+        self.requests
             .send(Request::Audio { track, commands, replies })
             .map_err(|_| gone())?;
         let opened: AudioReply = remote.reply().ok_or_else(gone)?;
@@ -141,7 +167,7 @@ impl Host {
     /// None if the host does not allow any more of them.
     pub(crate) fn output(&self, rate: u32) -> Option<Box<dyn Output>> {
         let (remote, commands, replies) = Remote::new()?;
-        self.0.send(Request::Output { rate, commands, replies }).ok()?;
+        self.requests.send(Request::Output { rate, commands, replies }).ok()?;
         matches!(remote.reply()?, OutputReply::Opened).then(|| Box::new(remote) as _)
     }
 }
@@ -256,6 +282,7 @@ impl Output for Remote<OutputCommand, OutputReply> {
 impl Host {
     /// Makes this process the host of one page process. Costs next to nothing until it is used.
     pub fn new() -> Option<Self> {
+        let supported_codecs = supported_codecs_mask();
         let threads = Arc::new(AtomicUsize::new(0));
         GenericCallback::new(move |request| {
             // What cannot be read is not from a working page. Its channels close, and it hears that.
@@ -271,7 +298,7 @@ impl Host {
             });
         })
         .ok()
-        .map(Self)
+        .map(|requests| Self { requests, supported_codecs })
     }
 }
 
@@ -293,9 +320,6 @@ impl Drop for Place {
 
 fn serve(request: Request) {
     match request {
-        Request::Supports(codec, answer) => {
-            let _ = answer.send(decode::supports_here(codec));
-        },
         Request::Video { track, by_processor, commands, replies } => {
             let decoder = check(&track, Kind::Video)
                 .and_then(|()| decode::video_here(&track, by_processor));

@@ -1613,14 +1613,23 @@ where
 #[cfg(feature = "multiprocess")]
 fn set_logger(script_to_constellation_sender: ScriptToConstellationSender) {
     let con_logger = FromScriptLogger::new(script_to_constellation_sender);
-    let env = env_logger::Env::default();
-    let env_logger = EnvLoggerBuilder::from_env(env).build();
+    // Sanderling: only attach `env_logger` to stderr in content processes when `RUST_LOG` is set;
+    // otherwise let `FromScriptLogger` handle logs without synchronous Windows sandbox stderr pipe
+    // writes blocking `Script#1`.
+    if std::env::var_os("RUST_LOG").is_some() {
+        let env = env_logger::Env::default();
+        let env_logger = EnvLoggerBuilder::from_env(env).build();
 
-    let filter = max(env_logger.filter(), con_logger.filter());
-    let logger = BothLogger(env_logger, con_logger);
+        let filter = max(env_logger.filter(), con_logger.filter());
+        let logger = BothLogger(env_logger, con_logger);
 
-    log::set_boxed_logger(Box::new(logger)).expect("Failed to set logger.");
-    log::set_max_level(filter);
+        log::set_boxed_logger(Box::new(logger)).expect("Failed to set logger.");
+        log::set_max_level(filter);
+    } else {
+        let filter = con_logger.filter();
+        log::set_boxed_logger(Box::new(con_logger)).expect("Failed to set logger.");
+        log::set_max_level(filter);
+    }
 }
 
 /// Sanderling: ends this process when the browser is gone, also when it crashed or was killed. The

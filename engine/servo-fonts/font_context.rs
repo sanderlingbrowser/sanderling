@@ -1754,7 +1754,8 @@ impl RemoteWebFontDownloader {
                     self.web_font_family_name, new_bytes
                 );
                 if self.response_valid {
-                    self.response_data.extend(new_bytes)
+                    // Sanderling: copy directly from slice so this works with ResponseChunk's Deref<Target = [u8]>.
+                    self.response_data.extend_from_slice(&new_bytes);
                 }
                 DownloaderResponseResult::InProcess
             },

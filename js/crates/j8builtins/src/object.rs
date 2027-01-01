@@ -66,12 +66,13 @@ impl Objects {
 
     fn enumerable_own<'scope>(a: &mut Scope<'scope, '_>, v: Value<'scope>, kind: IterKind) -> Result<Value<'scope>, Error> {
         let o = a.to_object(v)?;
-        if matches!(kind, IterKind::Keys)
-            && let Some(names) = a.own_enumerable_array(o)
-        {
-            return Ok(Self::copy_of(a, names).into());
-        }
-        if let Some(properties) = a.own_enumerable_data(o) {
+        // Sanderling: single-pass `Object.keys` fast path (avoids `Shape::find` re-lookups,
+        // double array copy on dictionaries, and redundant `own_enumerable_data` probes).
+        if matches!(kind, IterKind::Keys) {
+            if let Some(arr) = a.own_enumerable_keys_array(o) {
+                return Ok(arr.into());
+            }
+        } else if let Some(properties) = a.own_enumerable_data(o) {
             let items = properties.into_iter().map(|(name, value)| if matches!(kind, IterKind::Values) { value } else { a.array_from_slice(&[name, value]).into() }).collect();
             return Ok(a.array(items).into());
         }
@@ -224,10 +225,10 @@ impl Objects {
         a.array_from_slice(&names.to_vec())
     }
 
-    /// `Object.keys` if the names are known from the shape.
+    /// `Object.keys` if the names can be gathered without running script.
     fn quick_keys<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Option<Value<'scope>> {
-        let names = a.own_enumerable_array(args.at(0).as_object()?)?;
-        Some(Self::copy_of(a, names).into())
+        // Sanderling: single-pass fast path for ordinary (shaped or dictionary) objects and dense arrays.
+        Some(a.own_enumerable_keys_array(args.at(0).as_object()?)?.into())
     }
 
     /// `Object.getOwnPropertySymbols` if there are none.

@@ -40,6 +40,26 @@ impl UserContentManager {
         );
     }
 
+    /// Sanderling: add multiple scripts and stylesheets in a single constellation IPC.
+    pub fn add_all(
+        &self,
+        scripts: Vec<Rc<UserScript>>,
+        stylesheets: Vec<Rc<UserStyleSheet>>,
+    ) {
+        if scripts.is_empty() && stylesheets.is_empty() {
+            return;
+        }
+        self.servo.constellation_proxy().send(
+            EmbedderToConstellationMessage::UserContentManagerAction(
+                self.id,
+                UserContentManagerAction::AddUserContents(
+                    scripts.into_iter().map(|s| (*s).clone()).collect(),
+                    stylesheets.into_iter().map(|s| (*s).clone()).collect(),
+                ),
+            ),
+        );
+    }
+
     pub fn remove_script(&self, user_script: Rc<UserScript>) {
         self.servo.constellation_proxy().send(
             EmbedderToConstellationMessage::UserContentManagerAction(

@@ -26,6 +26,11 @@ const CLOSED: &str = "The message channel closed before a response was received.
 
 /// How many events wait for a document before it is taken to be gone.
 const MAX_WAITING_EVENTS: usize = 16384;
+/// Sanderling: maximum passive events buffered per extension while startup wakeups are deferred.
+const MAX_DEFERRED_EVENTS: usize = 256;
+/// Sanderling: cap for non-blocking `webRequest.*` events inside `deferred` so noisy initial loads
+/// cannot evict lifecycle events (`runtime.onStartup`, `tabs.*`, `webNavigation.*`).
+const MAX_DEFERRED_REQUESTS: usize = 128;
 /// How long a background page may take to load.
 const START_LIMIT: Duration = Duration::from_secs(30);
 /// How long a page may take to get its first script of the extension's.
@@ -66,6 +71,10 @@ pub struct Session {
     saved: StorageArea,
     /// Whether what `request_events` returns may have changed.
     request_events_changed: bool,
+    /// Sanderling: passive events queued while startup service-worker wakeups are deferred.
+    deferred: Vec<Event>,
+    /// Sanderling: number of non-blocking `webRequest.*` events currently in `deferred`.
+    deferred_requests: usize,
 }
 
 /// Tells a service worker that a page has messages for it.
@@ -240,6 +249,8 @@ impl Session {
             alarms: load(&items, "alarms"),
             saved,
             request_events_changed: true,
+            deferred: Vec::new(),
+            deferred_requests: 0,
         })
     }
 
@@ -285,6 +296,15 @@ impl Session {
         }
     }
 
+    /// Sanderling: like `fire`, but when `defer` is true and the background page is asleep, queues
+    /// the event instead of spawning the background page during initial page load.
+    pub fn fire_deferred(&mut self, name: &str, args: &str, defer: bool, open: Open) {
+        if defer && self.defer_if_asleep(name, Event::named(name, args), false) {
+            return;
+        }
+        self.fire(name, args, open);
+    }
+
     /// Like `fire`, for content scripts too.
     pub fn fire_everywhere(&mut self, name: &str, args: &str, open: Open) {
         self.fire(name, args, open);
@@ -305,8 +325,21 @@ impl Session {
         name: &str,
         details: &str,
         answer: Option<requests::Answer>,
+        defer: bool,
         open: Open,
     ) {
+        // Sanderling: never defer blocking requests (`answer.is_some()`), only passive observation.
+        if answer.is_none() && defer {
+            let quoted = json!(name);
+            let json = format!(r#"{{"type":"event","name":{quoted},"args":[{details}]}}"#);
+            let event = Event {
+                kind: Kind::Named(name.to_owned()),
+                json,
+            };
+            if self.defer_if_asleep(name, event, true) {
+                return;
+            }
+        }
         let targets = self.listeners(name, None, &Audience::Pages, open);
         if targets.is_empty() {
             return;
@@ -327,6 +360,70 @@ impl Session {
             let kind = Kind::Message(id, name.to_owned());
             let json = json.clone();
             self.send(target, Event { kind, json });
+        }
+    }
+
+    /// Sanderling: if the background page is asleep, delivers `event` to any already-open
+    /// extension pages and queues it for the background page without waking it. Returns `true`
+    /// when deferral handled the event.
+    fn defer_if_asleep(&mut self, name: &str, event: Event, is_request: bool) -> bool {
+        if !matches!(self.background, Background::Asleep) {
+            return false;
+        }
+        if !self.extension.may_call(name) {
+            return true;
+        }
+        let pages: Vec<_> = self
+            .documents
+            .iter()
+            .filter(|(_, document)| document.is_page && document.events.contains(name))
+            .map(|(id, _)| Target::Document(*id))
+            .collect();
+        for target in pages {
+            self.send(target, event.clone());
+        }
+        if self.extension.background.is_some() && self.background_events.contains(name) {
+            let has_room = if is_request {
+                self.deferred_requests < MAX_DEFERRED_REQUESTS
+                    && self.deferred.len() < MAX_DEFERRED_EVENTS
+            } else {
+                self.deferred.len() < MAX_DEFERRED_EVENTS
+            };
+            if has_room {
+                if is_request {
+                    self.deferred_requests += 1;
+                }
+                self.deferred.push(event);
+            }
+        }
+        true
+    }
+
+    /// Sanderling: wakes the background page (if asleep) to deliver passive events queued while
+    /// startup wakeups were deferred.
+    pub fn flush_deferred(&mut self, open: Open) {
+        if self.deferred.is_empty() {
+            return;
+        }
+        match &mut self.background {
+            Background::Asleep => {
+                if !self.wake(open) {
+                    self.deferred.clear();
+                    self.deferred_requests = 0;
+                }
+            }
+            Background::Starting { waiting, .. } => {
+                waiting.extend(std::mem::take(&mut self.deferred));
+                self.deferred_requests = 0;
+            }
+            Background::Awake { document, .. } => {
+                let document = *document;
+                let events = std::mem::take(&mut self.deferred);
+                self.deferred_requests = 0;
+                for event in events {
+                    self.send(Target::Document(document), event);
+                }
+            }
         }
     }
 
@@ -630,6 +727,43 @@ impl Session {
         })
     }
 
+    /// Sanderling: whether any frame (top-level or subframe) of `webview` already has a script for
+    /// this world registered.
+    fn has_any_script_in(&self, webview: WebViewId, user_world: Option<usize>) -> bool {
+        self.documents.iter().any(|(id, document)| {
+            document.webview == webview && !document.is_page && id.user_world == user_world
+        })
+    }
+
+    /// Sanderling: whether every frame/document targeted by `target` already has a script world in
+    /// `webview`. `all_frames: true` returns false because subframes may need lazy world creation.
+    pub fn has_targets_in(&self, webview: WebViewId, target: &scripting::Target) -> bool {
+        if target.all_frames {
+            return false;
+        }
+        if let Some(frame_ids) = &target.frame_ids {
+            return frame_ids.iter().all(|wanted| {
+                self.documents.iter().any(|(id, document)| {
+                    document.webview == webview
+                        && !document.is_page
+                        && id.user_world == target.user_world
+                        && frame_id(id.document, document.is_top_level) == *wanted
+                })
+            });
+        }
+        if let Some(document_ids) = &target.document_ids {
+            return document_ids.iter().all(|wanted| {
+                self.documents.iter().any(|(id, document)| {
+                    document.webview == webview
+                        && !document.is_page
+                        && id.user_world == target.user_world
+                        && document_id(id.document) == *wanted
+                })
+            });
+        }
+        self.has_script_in(webview, target.user_world)
+    }
+
     /// The number of a world for `chrome.userScripts`.
     pub fn user_world(&mut self, name: &str) -> usize {
         let known = self.user_worlds.iter().position(|known| known == name);
@@ -647,27 +781,40 @@ impl Session {
         task: Value,
         request: StringRequest,
     ) {
+        let now = Instant::now();
+        // Sanderling: if a frame already has this world (e.g. top frame ran a content script) and
+        // we are lazily creating worlds in subframes via `now_in`, wait a brief window for
+        // subframes to evaluate `api.js` and register via `listen`.
+        let already_has_frame =
+            !target.is_only_top() && self.has_any_script_in(webview, target.user_world);
+        let (until, is_there) = if already_has_frame {
+            (now + FRAMES_DELAY * 2, true)
+        } else {
+            (now + SCRIPT_LIMIT, false)
+        };
         self.delayed.push(Delayed {
             webview,
             target,
             task,
             request,
-            until: Instant::now() + SCRIPT_LIMIT,
-            is_there: false,
+            until,
+            is_there,
         });
     }
 
     /// Returns when to call this again.
     fn execute_delayed(&mut self, now: Instant) -> Option<Instant> {
         for mut delayed in std::mem::take(&mut self.delayed) {
-            if !delayed.is_there && self.has_script_in(delayed.webview, delayed.target.user_world) {
+            if self.has_targets_in(delayed.webview, &delayed.target) {
+                delayed.is_there = true;
+                delayed.until = now;
+            } else if !delayed.is_there
+                && !delayed.target.is_only_top()
+                && self.has_any_script_in(delayed.webview, delayed.target.user_world)
+            {
                 delayed.is_there = true;
                 // The frames in the page can take a little longer.
-                delayed.until = if delayed.target.is_only_top() {
-                    now
-                } else {
-                    now + FRAMES_DELAY
-                };
+                delayed.until = now + FRAMES_DELAY;
             }
             if delayed.until <= now {
                 self.execute(
@@ -945,10 +1092,14 @@ impl Session {
         if matches!(self.background, Background::Asleep)
             && let Some(webview) = open(&self.extension)
         {
+            // Sanderling: prepend any passive events queued while startup wakeups were deferred so
+            // the background page receives them in order when waking for any reason.
+            let waiting = std::mem::take(&mut self.deferred);
+            self.deferred_requests = 0;
             self.background = Background::Starting {
                 webview,
                 since: Instant::now(),
-                waiting: Vec::new(),
+                waiting,
             };
         }
         matches!(self.background, Background::Starting { .. })
@@ -1018,6 +1169,8 @@ impl Session {
 
     /// Closes the background page.
     pub fn sleep(&mut self) {
+        self.deferred.clear();
+        self.deferred_requests = 0;
         let (Background::Starting { webview, .. } | Background::Awake { webview, .. }) =
             std::mem::replace(&mut self.background, Background::Asleep)
         else {
@@ -1046,7 +1199,13 @@ impl Session {
     }
 
     /// Does what is due, and returns when to call this again.
-    pub fn tick(&mut self, now: Instant, idle_limit: Duration, open: Open) -> Option<Instant> {
+    pub fn tick(
+        &mut self,
+        now: Instant,
+        idle_limit: Duration,
+        defer_wakeups: bool,
+        open: Open,
+    ) -> Option<Instant> {
         let next_execution = self.execute_delayed(now);
         let deadline = match &self.background {
             Background::Asleep => None,
@@ -1082,7 +1241,12 @@ impl Session {
             .cloned()
             .collect();
         for alarm in &due {
-            self.fire("alarms.onAlarm", &json!([alarm]).to_string(), open);
+            self.fire_deferred(
+                "alarms.onAlarm",
+                &json!([alarm]).to_string(),
+                defer_wakeups,
+                open,
+            );
             match alarm.period_in_minutes {
                 Some(minutes) => {
                     // Not once for each time that was missed.

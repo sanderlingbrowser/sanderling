@@ -32,8 +32,15 @@ const MOST_COUNTED: usize = 9_999;
 
 #[derive(Default)]
 pub struct AdBlocker {
+    /// Sanderling: atomic mirror of the user's on/off choice so hot-path checks take no lock.
+    is_on: AtomicBool,
     choices: RwLock<Choices>,
-    loaded: Mutex<Loaded>,
+    /// Sanderling: shared read lock for steady-state filter lookups so concurrent network threads
+    /// never serialize on a Mutex once startup loading finishes.
+    filters: RwLock<Option<Arc<Filters>>>,
+    /// Sanderling: mirrors `loading` so `filters()` skips the Mutex/Condvar after startup.
+    is_loading: AtomicBool,
+    loading: Mutex<bool>,
     /// Requests wait for this, so that the first page is filtered too.
     has_loaded: Condvar,
     pages: Mutex<HashMap<WebViewId, Page>>,
@@ -45,17 +52,8 @@ pub struct AdBlocker {
 /// What the user has chosen.
 #[derive(Default)]
 struct Choices {
-    is_on: bool,
     /// See [`site`].
     allowed_sites: HashSet<String>,
-}
-
-#[derive(Default)]
-struct Loaded {
-    /// None if there are no lists.
-    filters: Option<Arc<Filters>>,
-    /// Only while there are no filters to go on with.
-    is_loading: bool,
 }
 
 /// What is known about a tab's page.
@@ -82,10 +80,14 @@ pub fn site(url: &Url) -> Option<String> {
 impl AdBlocker {
     /// Changes what the user has chosen. Pages that are open stay as they are.
     pub fn choose(&self, is_on: bool, allowed_sites: impl IntoIterator<Item = String>) {
+        self.is_on.store(is_on, Ordering::Release);
         *write(&self.choices) = Choices {
-            is_on,
             allowed_sites: allowed_sites.into_iter().collect(),
         };
+        if !is_on {
+            let _guard = lock(&self.loading);
+            self.has_loaded.notify_all();
+        }
     }
 
     /// How to have the button drawn again.
@@ -94,7 +96,7 @@ impl AdBlocker {
     }
 
     pub fn is_on(&self) -> bool {
-        read(&self.choices).is_on
+        self.is_on.load(Ordering::Acquire)
     }
 
     /// Whether the user lets this page have ads.
@@ -118,33 +120,63 @@ impl AdBlocker {
         lock(&self.pages).remove(&webview);
     }
 
+    fn has_filters(&self) -> bool {
+        read(&self.filters).is_some()
+    }
+
     /// Requests wait from here until there are filters, or [`AdBlocker::set_filters`] says that
     /// there are none.
     fn begin_loading(&self) {
-        lock(&self.loaded).is_loading = true;
+        *lock(&self.loading) = true;
+        self.is_loading.store(true, Ordering::Release);
     }
 
-    fn set_filters(&self, filters: Option<Filters>) {
-        *lock(&self.loaded) = Loaded {
-            filters: filters.map(Arc::new),
-            is_loading: false,
-        };
+    fn set_shared_filters(&self, filters: Option<Arc<Filters>>) {
+        *write(&self.filters) = filters;
+        let mut loading = lock(&self.loading);
+        *loading = false;
+        self.is_loading.store(false, Ordering::Release);
         self.has_loaded.notify_all();
     }
 
+    fn set_filters(&self, filters: Option<Filters>) {
+        self.set_shared_filters(filters.map(Arc::new));
+    }
+
     fn filters(&self) -> Option<Arc<Filters>> {
-        let mut loaded = lock(&self.loaded);
-        while loaded.is_loading && self.is_on() {
-            loaded = self
-                .has_loaded
-                .wait(loaded)
-                .unwrap_or_else(PoisonError::into_inner);
+        // Sanderling: fast path once lists have loaded takes only a shared RwLock read.
+        if !self.is_loading.load(Ordering::Acquire) {
+            return read(&self.filters).clone();
         }
-        loaded.filters.clone()
+        // Sanderling: if called on a multi-threaded Tokio worker during startup, wrap the
+        // Condvar wait in `block_in_place` so other async tasks can keep progressing.
+        let wait = || {
+            let mut loading = lock(&self.loading);
+            while *loading && self.is_on() {
+                loading = self
+                    .has_loaded
+                    .wait(loading)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+        if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+            handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        }) {
+            tokio::task::block_in_place(wait);
+        } else {
+            wait();
+        }
+        read(&self.filters).clone()
     }
 
     /// What to do with a request. Called on the network's threads.
     pub fn check(&self, request: &Request) -> Answer {
+        self.check_with_facts(request, None)
+    }
+
+    /// Sanderling: reuses pre-built [`Facts`] when extension rules already computed them for this
+    /// request, avoiding a duplicate URL clone/lowercase/token-hash pass.
+    pub(crate) fn check_with_facts(&self, request: &Request, facts: Option<&Facts>) -> Answer {
         let url = request.current_url();
         if !matches!(url.scheme(), "http" | "https" | "ws" | "wss") {
             return Answer::Pass;
@@ -168,7 +200,10 @@ impl AdBlocker {
         let Some(filters) = self.filters() else {
             return Answer::Pass;
         };
-        let answer = filters.check(&Facts::new(request, url.as_url(), 0));
+        let answer = match facts {
+            Some(facts) => filters.check(facts),
+            None => filters.check(&Facts::new(request, url.as_url(), 0)),
+        };
         if answer != Answer::Pass {
             self.count(webview, url.as_url());
         }
@@ -184,7 +219,7 @@ impl AdBlocker {
         {
             return false;
         }
-        let filters = lock(&self.loaded).filters.clone();
+        let filters = read(&self.filters).clone();
         filters.is_some_and(|filters| {
             filters.blocks_window(&Facts::of_frame(url, opener))
                 && !filters.is_allowed_page(&Facts::of_page(opener))

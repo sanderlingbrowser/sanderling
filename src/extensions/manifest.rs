@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{PoisonError, RwLock, RwLockReadGuard};
 
 use base64::Engine;
@@ -546,10 +546,11 @@ impl Extension {
         messages.extend(text_direction(language));
         localize(&mut json, &messages);
 
+        let mut verified_dirs = HashSet::new();
         let content_scripts = manifest
             .content_scripts
             .into_iter()
-            .map(|script| script.load(&folder, &messages))
+            .map(|script| script.load_cached(&folder, &messages, &mut verified_dirs))
             .collect::<Result<_, _>>()?;
         // Version 2 has the sites among the permissions.
         let Access {
@@ -600,7 +601,9 @@ impl Extension {
             .as_ref()
             .and_then(|action| best_icon(&action.default_icon))
             .or_else(|| best_icon(&serde_json::json!(manifest.icons)))
-            .and_then(|path| resolve(&folder, path.trim_start_matches('/')).ok());
+            .and_then(|path| {
+                resolve_cached(&folder, path.trim_start_matches('/'), Some(&mut verified_dirs)).ok()
+            });
         let title = action
             .as_ref()
             .and_then(|action| action.default_title.as_ref())
@@ -759,7 +762,17 @@ impl ManifestContentScript {
         folder: &Path,
         messages: &BTreeMap<String, String>,
     ) -> Result<ContentScript, Box<dyn Error>> {
-        let mut css = read_sources(folder, &self.css)?;
+        let mut verified_dirs = HashSet::new();
+        self.load_cached(folder, messages, &mut verified_dirs)
+    }
+
+    fn load_cached(
+        self,
+        folder: &Path,
+        messages: &BTreeMap<String, String>,
+        verified_dirs: &mut HashSet<PathBuf>,
+    ) -> Result<ContentScript, Box<dyn Error>> {
+        let mut css = read_sources_cached(folder, &self.css, verified_dirs)?;
         for file in &mut css {
             file.text = fill_in_messages(&file.text, messages);
         }
@@ -800,7 +813,7 @@ impl ManifestContentScript {
                 World::Isolated => ScriptPlace::Isolated,
                 World::Main => ScriptPlace::Page,
             },
-            js: read_sources(folder, &self.js)?,
+            js: read_sources_cached(folder, &self.js, verified_dirs)?,
             css,
         })
     }
@@ -843,11 +856,20 @@ pub(super) fn read_sources(
     folder: &Path,
     names: &[String],
 ) -> Result<Vec<SourceFile>, Box<dyn Error>> {
+    let mut verified_dirs = HashSet::new();
+    read_sources_cached(folder, names, &mut verified_dirs)
+}
+
+fn read_sources_cached(
+    folder: &Path,
+    names: &[String],
+    verified_dirs: &mut HashSet<PathBuf>,
+) -> Result<Vec<SourceFile>, Box<dyn Error>> {
     names
         .iter()
         .map(|name| {
             let name = name.trim_start_matches('/');
-            let text = resolve(folder, name)
+            let text = resolve_cached(folder, name, Some(verified_dirs))
                 .and_then(|path| read_text(&path))
                 .map_err(|error| format!("{name}: {error}"))?;
             Ok(SourceFile {
@@ -860,12 +882,74 @@ pub(super) fn read_sources(
 
 /// The path of a file in the extension. Fails if it is anywhere else, also through a link.
 pub(super) fn resolve(folder: &Path, name: &str) -> Result<PathBuf, Box<dyn Error>> {
+    resolve_cached(folder, name, None)
+}
+
+/// Sanderling: resolves a relative path under an already-canonicalized extension `folder` without
+/// per-file `Path::canonicalize()` (`NtCreateFile` + `GetFinalPathNameByHandleW` on Windows).
+/// Rejects prefixes/root paths, checks each component with `symlink_metadata`, and falls back to
+/// `canonicalize()` + `starts_with(folder)` if `..` or any symlink/reparse point is encountered.
+fn resolve_cached(
+    folder: &Path,
+    name: &str,
+    mut verified_dirs: Option<&mut HashSet<PathBuf>>,
+) -> Result<PathBuf, Box<dyn Error>> {
+    let mut parts = Vec::new();
+    for component in Path::new(name).components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => parts.push(part),
+            Component::ParentDir => return resolve_canonical(folder, name),
+            Component::Prefix(_) | Component::RootDir => {
+                return Err("this file is outside the extension's folder".into());
+            }
+        }
+    }
+    let mut current = folder.to_path_buf();
+    let last = parts.len().saturating_sub(1);
+    for (index, part) in parts.into_iter().enumerate() {
+        current.push(part);
+        let is_last = index == last;
+        if !is_last
+            && verified_dirs
+                .as_ref()
+                .is_some_and(|dirs| dirs.contains(&current))
+        {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(&current)?;
+        if is_link(&metadata) {
+            return resolve_canonical(folder, name);
+        }
+        if !is_last
+            && metadata.is_dir()
+            && let Some(dirs) = verified_dirs.as_deref_mut()
+        {
+            dirs.insert(current.clone());
+        }
+    }
+    Ok(current)
+}
+
+fn resolve_canonical(folder: &Path, name: &str) -> Result<PathBuf, Box<dyn Error>> {
     let path = folder.join(name).canonicalize()?;
     if path.starts_with(folder) {
         Ok(path)
     } else {
         Err("this file is outside the extension's folder".into())
     }
+}
+
+#[cfg(windows)]
+fn is_link(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    // FILE_ATTRIBUTE_REPARSE_POINT (0x0400) covers symlinks, junctions, and mount points.
+    metadata.file_type().is_symlink() || (metadata.file_attributes() & 0x0400) != 0
+}
+
+#[cfg(not(windows))]
+fn is_link(metadata: &fs::Metadata) -> bool {
+    metadata.file_type().is_symlink()
 }
 
 fn read_text(path: &Path) -> Result<String, Box<dyn Error>> {

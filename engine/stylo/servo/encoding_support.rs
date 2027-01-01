@@ -32,7 +32,8 @@ impl EncodingSupport for EncodingRs {
     }
 }
 
-fn decode_stylesheet_bytes<'a>(
+/// Sanderling: decode stylesheet network bytes into a UTF-8 string following CSS encoding rules.
+pub fn decode_stylesheet_bytes<'a>(
     css: &'a [u8],
     protocol_encoding_label: Option<&str>,
     environment_encoding: Option<&'static encoding_rs::Encoding>,
@@ -48,6 +49,15 @@ fn decode_stylesheet_bytes<'a>(
 }
 
 impl Stylesheet {
+    /// Sanderling: decode stylesheet network bytes into a UTF-8 string using CSS encoding rules.
+    pub fn decode_bytes<'a>(
+        bytes: &'a [u8],
+        protocol_encoding_label: Option<&str>,
+        environment_encoding: Option<&'static encoding_rs::Encoding>,
+    ) -> Cow<'a, str> {
+        decode_stylesheet_bytes(bytes, protocol_encoding_label, environment_encoding)
+    }
+
     /// Parse a stylesheet from a set of bytes, potentially received over the
     /// network.
     ///

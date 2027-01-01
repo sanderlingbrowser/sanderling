@@ -18,7 +18,9 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use j8pages::Pages;
 
 /// The size of a chunk, and what tables are aligned to at most.
-const CHUNK: usize = 32 << 10;
+// Sanderling: 64 KiB matches Windows's `VirtualAlloc` reservation granularity, halving kernel
+// transitions and eliminating 50% virtual address space waste on Windows.
+const CHUNK: usize = 64 << 10;
 const ALIGN: usize = 16;
 
 /// Larger tables are apart.
@@ -53,7 +55,9 @@ impl Head {
 static SPARE: Mutex<Vec<Pages>> = Mutex::new(Vec::new());
 
 /// How many are kept.
-const SPARES: usize = 8;
+// Sanderling: retain up to 128 chunks (8 MiB max process-wide) so bytecode chunk drops during
+// heavy SPA compilation bursts (e.g. Gmail) do not invoke synchronous `VirtualFree` on `Script#1`.
+const SPARES: usize = 128;
 
 fn spare() -> MutexGuard<'static, Vec<Pages>> {
     SPARE.lock().unwrap_or_else(PoisonError::into_inner)
@@ -280,9 +284,41 @@ impl<'t, T> IntoIterator for &'t Table<T> {
     }
 }
 
+impl<T: Clone> Table<T> {
+    /// Sanderling: clones elements directly into a single table allocation without an intermediate `Vec`.
+    pub fn from_slice(from: &[T]) -> Self {
+        const { assert!(align_of::<T>() <= ALIGN) };
+        let len = from.len();
+        let layout = Layout::for_value(from);
+        let start = take(layout, false).cast::<T>();
+        struct Guard<T> {
+            start: NonNull<T>,
+            written: usize,
+            layout: Layout,
+        }
+        impl<T> Drop for Guard<T> {
+            fn drop(&mut self) {
+                // SAFETY: `self.written` elements were initialized at `self.start`, and `self.start` came from `take(self.layout, false)`.
+                unsafe {
+                    core::ptr::drop_in_place(NonNull::slice_from_raw_parts(self.start, self.written).as_ptr());
+                    give(self.start.cast(), self.layout);
+                }
+            }
+        }
+        let mut guard = Guard { start, written: 0, layout };
+        for item in from {
+            // SAFETY: `guard.written < len`, so `start.add(guard.written)` lies within the allocation of `layout`.
+            unsafe { guard.start.add(guard.written).write(item.clone()) };
+            guard.written += 1;
+        }
+        core::mem::forget(guard);
+        Self { start, len, _owns: PhantomData }
+    }
+}
+
 impl<T: Clone> Clone for Table<T> {
     fn clone(&self) -> Self {
-        self.iter().cloned().collect()
+        Self::from_slice(self)
     }
 }
 
@@ -337,8 +373,15 @@ impl<T> Drop for Kept<T> {
 }
 
 /// A short text, kept as a [`Table`] is.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct Text(Table<u8>);
+
+impl Clone for Text {
+    fn clone(&self) -> Self {
+        // Sanderling: copy raw bytes directly into a chunk without allocating an intermediate `Vec<u8>`.
+        Self::from(&**self)
+    }
+}
 
 impl Text {
     /// As [`Table::settle`].
@@ -425,7 +468,12 @@ mod tests {
         assert!(words.as_ptr().addr().is_multiple_of(16));
         assert_eq!((&bytes[..], &words[..]), (&[1, 2, 3][..], &[4, 5][..]));
         let mut text = Text::from("naïve");
+        assert_eq!(text.clone(), text);
         text.settle();
         assert_eq!((&*text, &*Text::default()), ("naïve", ""));
+        let empty: Table<u64> = Table::from_slice(&[]);
+        assert!(empty.is_empty());
+        let direct = Table::from_slice(&[10u64, 20, 30]);
+        assert_eq!(&*direct, &[10, 20, 30]);
     }
 }

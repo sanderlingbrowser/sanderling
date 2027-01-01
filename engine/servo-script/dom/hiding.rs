@@ -7,6 +7,7 @@
 use std::cell::RefCell;
 use std::fmt::Write;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use embedder_traits::page_filter::{self, Content, Feature, Hiding, Names};
 use html5ever::{LocalName, local_name};
@@ -20,9 +21,10 @@ use style::Atom;
 use style::attr::AttrValue;
 use style::context::QuirksMode;
 use style::media_queries::MediaList;
-use style::stylesheets::{AllowImportRules, Origin, Stylesheet};
+use style::stylesheets::{Stylesheet, UrlExtraData};
 
 use crate::dom::bindings::inheritance::Castable;
+use crate::dom::css::stylesheetcontentscache::StylesheetContentsCache;
 use crate::dom::element::Element;
 use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::globalscope::GlobalScope;
@@ -136,17 +138,19 @@ impl Window {
         };
         let css = std::mem::take(&mut self.hiding().borrow_mut().new_css);
         let lock = &document.shared_style_locks().ua_or_user;
-        let stylesheet = ServoArc::new(Stylesheet::from_str(
+        // Sanderling: cache parsed cosmetic hiding stylesheets across main doc and iframes.
+        let contents = StylesheetContentsCache::get_or_insert_user(
             &css,
-            document.url().into_url().into(),
-            Origin::User,
-            ServoArc::new(lock.wrap(MediaList::empty())),
-            lock.clone(),
-            None,
-            None,
+            lock,
+            UrlExtraData(document.url().get_arc()),
             QuirksMode::NoQuirks,
-            AllowImportRules::No,
-        ));
+        );
+        let stylesheet = ServoArc::new(Stylesheet {
+            contents: lock.wrap(contents),
+            shared_lock: lock.clone(),
+            media: ServoArc::new(lock.wrap(MediaList::empty())),
+            disabled: AtomicBool::new(false),
+        });
         document.add_stylesheet_to_stylist(stylesheet, None);
         root.upcast::<Node>().dirty(no_gc, NodeDamage::Style);
     }

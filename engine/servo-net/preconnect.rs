@@ -48,13 +48,61 @@ const IDLE: Duration = Duration::from_secs(90);
 /// Servers that nearly always send on to another one: the stylesheets of Google Fonts, which a
 /// large part of all sites use, name files on a second server. Pages only ask for those after their
 /// first layout, and would wait for that connection before their text can show.
-const COMPANIONS: [(&str, &str); 1] = [("fonts.googleapis.com", "https://fonts.gstatic.com")];
+/// Sanderling: also warm static JS/CSS CDNs for Gmail (`mail.google.com`).
+const COMPANIONS: [(&str, &[&str]); 2] = [
+    ("fonts.googleapis.com", &["https://fonts.gstatic.com"]),
+    (
+        "mail.google.com",
+        &["https://www.gstatic.com/", "https://ssl.gstatic.com/"],
+    ),
+];
 
 /// The connections for everything but private pages.
 static PUBLIC: OnceLock<Arc<Clients>> = OnceLock::new();
 
+/// Sanderling: URLs queued by [`preconnect`] before `ResourceManager` finishes initializing the
+/// public HTTP client, drained immediately once [`make_public`] runs.
+const MAX_PENDING_PRECONNECTS: usize = 16;
+static PENDING: Mutex<Vec<Url>> = Mutex::new(Vec::new());
+
+fn preconnect_with(clients: &Arc<Clients>, url: &Url) {
+    if !matches!(url.scheme(), "http" | "https") {
+        return;
+    }
+    let Ok(uri) = url[..Position::BeforePath].parse::<Uri>() else {
+        return;
+    };
+    match proxy::choose(url) {
+        Choice::Now(routes) => {
+            let connector = clients.connector(&routes);
+            connector.prepare(uri.clone());
+            // Sanderling: also warm companion CDNs (e.g. `www.gstatic.com`, `ssl.gstatic.com`)
+            // before the initial HTML request starts.
+            connector.prepare_companion(&uri);
+        },
+        // It may take a script to say which proxy.
+        Choice::Later(routes) => {
+            let clients = clients.clone();
+            spawn_task(async move {
+                if let Ok(routes) = routes.await {
+                    let connector = clients.connector(&routes);
+                    connector.prepare(uri.clone());
+                    connector.prepare_companion(&uri);
+                }
+            });
+        },
+    }
+}
+
 pub(crate) fn make_public(clients: &Arc<Clients>) {
-    let _ = PUBLIC.set(clients.clone());
+    if PUBLIC.set(clients.clone()).is_ok() {
+        // Sanderling: drain any URLs queued before `PUBLIC` was ready and warm both each
+        // origin and its companion CDNs immediately.
+        let pending = std::mem::take(&mut *PENDING.lock());
+        for url in pending {
+            preconnect_with(clients, &url);
+        }
+    }
 }
 
 /// Connects with [`HttpsConnector`], or hands out a connection that was started early.
@@ -192,25 +240,32 @@ impl EarlyConnector {
         })
     }
 
-    /// Connects to the server that comes after this one, unless that was done before.
+    /// Connects to the servers that come after this one, unless that was done before.
     fn prepare_companion(&self, uri: &Uri) {
-        let companion = COMPANIONS
+        let Some((_, companions)) = COMPANIONS
             .iter()
-            .find(|(host, _)| uri.host() == Some(host))
-            .and_then(|(_, companion)| Url::parse(companion).ok());
-        if let Some(url) = companion &&
-            // It may have another proxy.
-            matches!(proxy::choose(&url), Choice::Now(routes) if routes == self.routes) &&
-            let Ok(companion) = url[..Position::BeforePath].parse::<Uri>() &&
-            let Some(site) = site(&companion) &&
-            !self.is_connected(&site)
-        {
-            self.prepare(companion);
+            .find(|(host, _)| uri.host() == Some(*host))
+        else {
+            return;
+        };
+        for companion in *companions {
+            if let Ok(url) = Url::parse(companion) &&
+                // It may have another proxy.
+                matches!(proxy::choose(&url), Choice::Now(routes) if routes == self.routes) &&
+                let Ok(companion) = url[..Position::BeforePath].parse::<Uri>() &&
+                let Some(site) = site(&companion) &&
+                !self.is_connected(&site)
+            {
+                self.prepare(companion);
+            }
         }
     }
 
     fn prepare(&self, uri: Uri) {
         let Some(site) = site(&uri) else { return };
+        if self.is_connected(&site) {
+            return;
+        }
         let mut early = self.early.lock();
         early.retain(|_, (since, connecting)| {
             let is_fresh = since.elapsed() < LIFETIME;
@@ -269,24 +324,23 @@ fn site(uri: &Uri) -> Option<Site> {
 }
 
 /// Starts connecting to the site of an address that is likely to be opened next, unless there is a
-/// connection already. Does nothing before Servo has started.
+/// connection already. Queues the URL if Servo's public HTTP client has not finished starting yet.
 pub fn preconnect(url: &Url) {
-    let Some(clients) = PUBLIC.get() else {
-        return;
-    };
     if !matches!(url.scheme(), "http" | "https") {
         return;
     }
-    let Ok(uri) = url[..Position::BeforePath].parse::<Uri>() else {
+    if let Some(clients) = PUBLIC.get() {
+        preconnect_with(clients, url);
         return;
-    };
-    match proxy::choose(url) {
-        Choice::Now(routes) => clients.connector(&routes).prepare(uri),
-        // It may take a script to say which proxy.
-        Choice::Later(routes) => spawn_task(async move {
-            if let Ok(routes) = routes.await {
-                clients.connector(&routes).prepare(uri);
-            }
-        }),
+    }
+    let mut pending = PENDING.lock();
+    // Sanderling: re-check `PUBLIC` under `PENDING` lock so we cannot race with `make_public`.
+    if let Some(clients) = PUBLIC.get() {
+        drop(pending);
+        preconnect_with(clients, url);
+        return;
+    }
+    if pending.len() < MAX_PENDING_PRECONNECTS && !pending.contains(url) {
+        pending.push(url.clone());
     }
 }

@@ -157,7 +157,7 @@ impl Emitter {
             self.constants.append(&mut self.far);
         }
         let debug = (!self.statements.is_empty() || !self.variables.is_empty()).then(|| Box::new(DebugTable { statements: self.statements, locals: self.variables }));
-        Ok(Code { insns: self.insns.into(), constants: self.constants.into(), handlers: self.handlers.into(), positions: self.positions.into(), debug, params: self.params, registers, kinds: Table::default() })
+        Ok(Code { insns: self.insns.into(), constants: self.constants.into(), handlers: self.handlers.into(), positions: self.positions.into(), debug, params: self.params, registers, kinds: Table::default(), digest: std::sync::OnceLock::new() })
     }
 
     /// The index of the next instruction.

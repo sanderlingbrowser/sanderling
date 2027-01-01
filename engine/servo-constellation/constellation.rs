@@ -205,7 +205,10 @@ use crate::browsingcontext::{
     NewBrowsingContextInfo,
 };
 use crate::constellation_webview::{ConstellationWebView, OngoingHistoryTraversalRequest};
-use crate::event_loop::EventLoop;
+use crate::event_loop::{
+    EventLoop, EventLoopKind, filter_user_contents_for_kind, script_applies_to_kind,
+    stylesheet_applies_to_kind,
+};
 use crate::gateway::{self, FromScript};
 use crate::pipeline::Pipeline;
 use crate::serviceworker::ServiceWorkerUnprivilegedContent;
@@ -375,6 +378,10 @@ pub struct Constellation<STF, SWF> {
     /// This will be cleaned up periodically. This stores weak references so that [`EventLoop`]s
     /// can be stopped when they are no longer used.
     event_loops: Vec<Weak<EventLoop>>,
+
+    /// Sanderling: shared [`EventLoop`] per `(extension_id, is_private)` so an extension's
+    /// background page, offscreen documents, popups, and tabs share a single OS process.
+    extension_event_loops: HashMap<(String, bool), Weak<EventLoop>>,
 
     /// Added for Sanderling: a process that waits for the next site, and whether it is for private
     /// windows. Without it, each new site would wait until a process has started. It has the rights
@@ -814,6 +821,7 @@ where
 
                 let mut constellation: Constellation<STF, SWF> = Constellation {
                     event_loops: Default::default(),
+                    extension_event_loops: Default::default(),
                     spare_event_loop: None,
                     sw_manager_sender,
                     sw_manager_receiver,
@@ -936,6 +944,11 @@ where
             .retain(|join_handle| !join_handle.is_finished());
         self.event_loops
             .retain(|event_loop| event_loop.upgrade().is_some());
+        self.extension_event_loops.retain(|_, event_loop| {
+            event_loop
+                .upgrade()
+                .is_some_and(|event_loop| !event_loop.has_crashed())
+        });
     }
 
     /// The main event loop for the constellation.
@@ -1099,10 +1112,10 @@ where
         load_data: &LoadData,
         is_private: bool,
     ) -> Result<Rc<EventLoop>, SendError> {
-        let registered_domain_name = if load_data
+        let is_sandboxed = load_data
             .creation_sandboxing_flag_set
-            .contains(SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG)
-        {
+            .contains(SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG);
+        let registered_domain_name = if is_sandboxed {
             None
         } else {
             match (load_data.url.as_str(), &load_data.load_origin) {
@@ -1124,10 +1137,34 @@ where
             return Ok(event_loop);
         }
 
-        let event_loop = match self.take_spare_event_loop(is_private, &load_data.url) {
-            Some(event_loop) => event_loop,
-            None => EventLoop::spawn(self, is_private, &load_data.url)?,
+        // Sanderling: share one EventLoop across WebViews of the same extension and privacy
+        // mode (never sharing across different extensions, private vs public, or sandboxed frames).
+        let extension_key = if is_sandboxed {
+            None
+        } else {
+            match EventLoopKind::for_url(&load_data.url) {
+                EventLoopKind::Extension(id) if !id.is_empty() => Some((id, is_private)),
+                _ => None,
+            }
         };
+        let reused_extension = extension_key.as_ref().and_then(|key| {
+            self.extension_event_loops
+                .get(key)
+                .and_then(Weak::upgrade)
+                .filter(|event_loop| !event_loop.has_crashed())
+        });
+
+        let event_loop = match reused_extension {
+            Some(event_loop) => event_loop,
+            None => match self.take_spare_event_loop(is_private, &load_data.url) {
+                Some(event_loop) => event_loop,
+                None => EventLoop::spawn(self, is_private, &load_data.url)?,
+            },
+        };
+        if let Some(key) = extension_key {
+            self.extension_event_loops
+                .insert(key, Rc::downgrade(&event_loop));
+        }
         if let Some(registered_domain_name) = registered_domain_name {
             self.set_event_loop(&event_loop, registered_domain_name, group);
         }
@@ -1834,23 +1871,23 @@ where
         }
     }
 
-    fn mutate_user_contents_for_manager_id_and_notify_script_threads(
-        &mut self,
+    fn notify_script_threads_for_user_contents(
+        event_loops: Vec<Rc<EventLoop>>,
         user_content_manager_id: UserContentManagerId,
-        callback: impl FnOnce(&mut UserContents),
+        user_contents: &UserContents,
+        affects_kind: impl Fn(&EventLoopKind) -> bool,
     ) {
-        let event_loops = self.event_loops();
-        let user_contents = self
-            .user_contents_for_manager_id
-            .entry(user_content_manager_id)
-            .or_default();
-
-        callback(user_contents);
-
+        // Sanderling: filter UserContents by process kind and only send IPC to EventLoops
+        // whose filtered contents actually changed.
         for event_loop in event_loops {
+            let kind = event_loop.kind();
+            if !affects_kind(kind) {
+                continue;
+            }
+            let filtered = filter_user_contents_for_kind(user_contents, kind);
             let _ = event_loop.send(ScriptThreadMessage::SetUserContents(
                 user_content_manager_id,
-                user_contents.clone(),
+                filtered,
             ));
         }
     }
@@ -1877,40 +1914,140 @@ where
                 }
             },
             UserContentManagerAction::AddUserScript(user_script) => {
-                self.mutate_user_contents_for_manager_id_and_notify_script_threads(
+                let event_loops = self.event_loops();
+                let user_contents = self
+                    .user_contents_for_manager_id
+                    .entry(user_content_manager_id)
+                    .or_default();
+                let added_index = user_contents.scripts.len();
+                user_contents.scripts.push(user_script);
+                let user_contents = &*user_contents;
+                let added = &user_contents.scripts[added_index];
+                Self::notify_script_threads_for_user_contents(
+                    event_loops,
                     user_content_manager_id,
-                    |user_contents| {
-                        user_contents.scripts.push(user_script);
-                    },
+                    user_contents,
+                    |kind| script_applies_to_kind(added, kind),
                 );
+            },
+            UserContentManagerAction::AddUserContents(scripts, stylesheets) => {
+                // Sanderling: separate one-shot `now_in` scripts (if any) from persistent contents,
+                // then extend all persistent scripts/stylesheets and broadcast once per relevant loop.
+                let (now_scripts, persistent_scripts): (Vec<_>, Vec<_>) = scripts
+                    .into_iter()
+                    .partition(|script| script.wanted_now_in().is_some());
+                if !now_scripts.is_empty() {
+                    let user_contents = UserContents {
+                        scripts: now_scripts,
+                        stylesheets: Vec::new(),
+                    };
+                    for event_loop in self.event_loops() {
+                        let _ = event_loop.send(ScriptThreadMessage::SetUserContents(
+                            user_content_manager_id,
+                            user_contents.clone(),
+                        ));
+                    }
+                }
+                if !persistent_scripts.is_empty() || !stylesheets.is_empty() {
+                    let event_loops = self.event_loops();
+                    let user_contents = self
+                        .user_contents_for_manager_id
+                        .entry(user_content_manager_id)
+                        .or_default();
+                    let first_script = user_contents.scripts.len();
+                    let first_sheet = user_contents.stylesheets.len();
+                    user_contents.scripts.extend(persistent_scripts);
+                    user_contents.stylesheets.extend(stylesheets);
+                    let user_contents = &*user_contents;
+                    let added_scripts = &user_contents.scripts[first_script..];
+                    let added_sheets = &user_contents.stylesheets[first_sheet..];
+                    Self::notify_script_threads_for_user_contents(
+                        event_loops,
+                        user_content_manager_id,
+                        user_contents,
+                        |kind| {
+                            added_scripts
+                                .iter()
+                                .any(|script| script_applies_to_kind(script, kind)) ||
+                                added_sheets
+                                    .iter()
+                                    .any(|sheet| stylesheet_applies_to_kind(sheet, kind))
+                        },
+                    );
+                }
             },
             UserContentManagerAction::RemoveUserScript(user_script_id) => {
-                self.mutate_user_contents_for_manager_id_and_notify_script_threads(
-                    user_content_manager_id,
-                    |user_contents| {
-                        user_contents
-                            .scripts
-                            .retain(|user_script| user_script.id() != user_script_id);
-                    },
-                );
+                let event_loops = self.event_loops();
+                let user_contents = self
+                    .user_contents_for_manager_id
+                    .entry(user_content_manager_id)
+                    .or_default();
+                let mut removed = Vec::new();
+                user_contents.scripts.retain(|user_script| {
+                    if user_script.id() == user_script_id {
+                        removed.push(user_script.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if !removed.is_empty() {
+                    Self::notify_script_threads_for_user_contents(
+                        event_loops,
+                        user_content_manager_id,
+                        user_contents,
+                        |kind| {
+                            removed
+                                .iter()
+                                .any(|script| script_applies_to_kind(script, kind))
+                        },
+                    );
+                }
             },
             UserContentManagerAction::AddUserStyleSheet(user_stylesheet) => {
-                self.mutate_user_contents_for_manager_id_and_notify_script_threads(
+                let event_loops = self.event_loops();
+                let user_contents = self
+                    .user_contents_for_manager_id
+                    .entry(user_content_manager_id)
+                    .or_default();
+                let added_index = user_contents.stylesheets.len();
+                user_contents.stylesheets.push(user_stylesheet);
+                let user_contents = &*user_contents;
+                let added = &user_contents.stylesheets[added_index];
+                Self::notify_script_threads_for_user_contents(
+                    event_loops,
                     user_content_manager_id,
-                    |user_contents| {
-                        user_contents.stylesheets.push(user_stylesheet);
-                    },
+                    user_contents,
+                    |kind| stylesheet_applies_to_kind(added, kind),
                 );
             },
             UserContentManagerAction::RemoveUserStyleSheet(user_stylesheet_id) => {
-                self.mutate_user_contents_for_manager_id_and_notify_script_threads(
-                    user_content_manager_id,
-                    |user_contents| {
-                        user_contents
-                            .stylesheets
-                            .retain(|user_stylesheet| user_stylesheet.id() != user_stylesheet_id);
-                    },
-                );
+                let event_loops = self.event_loops();
+                let user_contents = self
+                    .user_contents_for_manager_id
+                    .entry(user_content_manager_id)
+                    .or_default();
+                let mut removed = Vec::new();
+                user_contents.stylesheets.retain(|user_stylesheet| {
+                    if user_stylesheet.id() == user_stylesheet_id {
+                        removed.push(user_stylesheet.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if !removed.is_empty() {
+                    Self::notify_script_threads_for_user_contents(
+                        event_loops,
+                        user_content_manager_id,
+                        user_contents,
+                        |kind| {
+                            removed
+                                .iter()
+                                .any(|sheet| stylesheet_applies_to_kind(sheet, kind))
+                        },
+                    );
+                }
             },
             UserContentManagerAction::DestroyUserContentManager => {
                 self.user_contents_for_manager_id
@@ -5577,11 +5714,22 @@ where
             .get(&BrowsingContextId::from(webview_id))
             .is_some_and(|ctx| ctx.pipeline_id == pipeline_id);
         if pipeline_is_top_level_pipeline {
-            let is_private = self
-                .browsing_contexts
-                .get(&BrowsingContextId::from(webview_id))
-                .is_some_and(|context| context.is_private);
-            self.prepare_spare_event_loop(is_private);
+            // Sanderling: do not spawn extra spare web processes when hidden or extension
+            // WebViews (e.g. background pages / offscreen documents) finish loading.
+            let is_hidden = self
+                .webviews
+                .get(&webview_id)
+                .is_some_and(|webview| webview.hidden());
+            let is_extension = self.pipelines.get(&pipeline_id).is_some_and(|pipeline| {
+                matches!(pipeline.event_loop.kind(), EventLoopKind::Extension(_))
+            });
+            if !is_hidden && !is_extension {
+                let is_private = self
+                    .browsing_contexts
+                    .get(&BrowsingContextId::from(webview_id))
+                    .is_some_and(|context| context.is_private);
+                self.prepare_spare_event_loop(is_private);
+            }
             if !self.webview_is_navigating(webview_id) {
                 self.send_webdriver_load_status(
                     webview_id,

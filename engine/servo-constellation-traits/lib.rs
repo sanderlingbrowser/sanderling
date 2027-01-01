@@ -149,6 +149,8 @@ pub enum EmbedderToConstellationMessage {
 
 pub enum UserContentManagerAction {
     AddUserScript(UserScript),
+    /// Sanderling: add multiple scripts and stylesheets in a single constellation IPC.
+    AddUserContents(Vec<UserScript>, Vec<UserStyleSheet>),
     DestroyUserContentManager,
     RemoveUserScript(UserScriptId),
     AddUserStyleSheet(UserStyleSheet),

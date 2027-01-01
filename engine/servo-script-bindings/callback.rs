@@ -9,13 +9,10 @@ use std::ffi::CStr;
 use std::rc::Rc;
 
 use js::context::JSContext;
-use js::jsapi::{Heap, IsCallable, JSObject};
+use js::jsapi::{GetNonCCWObjectGlobal, Heap, IsCallable, JSObject};
 use js::jsval::{JSVal, NullValue, ObjectValue, UndefinedValue};
 use js::rust::wrappers2::{EnterRealm, JS_WrapObject, LeaveRealm};
-use js::rust::{
-    HandleObject, MutableHandleValue, has_wrap_callbacks, is_current_global,
-    is_same_realm_non_global,
-};
+use js::rust::{HandleObject, MutableHandleValue, is_current_global, is_same_realm_non_global};
 
 use crate::codegen::GenericBindings::WindowBinding::Window_Binding::WindowMethods;
 use crate::error::{Error, Fallible};
@@ -194,6 +191,34 @@ impl<D: DomTypes> CallbackObject<D> {
         self.callback.get()
     }
 
+    /// Sanderling: returns the stored incumbent global when it is guaranteed to match
+    /// `GlobalScope::from_object(self.callback)`, letting event dispatch skip TLS realm
+    /// lookups and per-listener `DomRoot` push/pop on the same-realm fast path.
+    #[inline]
+    pub fn same_realm_global<'a>(&'a self, cx: &JSContext) -> Option<&'a D::GlobalScope> {
+        let incumbent = self.incumbent.as_deref()?;
+        let callback_obj = self.callback.get();
+        if callback_obj.is_null() {
+            return None;
+        }
+        let incumbent_js = incumbent.reflector().get_jsobject().get();
+        // Fast path: `cx` is already entered in `incumbent`'s realm (never an isolated world,
+        // because `incumbent_js` is a `GlobalScope` reflector) and `callback_obj` lives in that
+        // exact realm.
+        if unsafe {
+            is_current_global(cx, incumbent_js) && is_same_realm_non_global(cx, callback_obj)
+        } {
+            return Some(incumbent);
+        }
+        // Secondary fast path when `cx` is not yet entered in `incumbent`'s realm (e.g. events
+        // fired from Rust tasks): compare `callback_obj`'s global directly against `incumbent_js`
+        // so we still skip `get_object_class`, `root_from_object_static`, and `DomRoot` churn.
+        if unsafe { GetNonCCWObjectGlobal(callback_obj) } == incumbent_js {
+            return Some(incumbent);
+        }
+        None
+    }
+
     #[expect(unsafe_code)]
     unsafe fn init_callback(&mut self, callback: *mut JSObject) {
         self.callback.set(callback);
@@ -339,9 +364,10 @@ pub(crate) fn wrap_call_this_value<T: ThisReflector>(
         return true;
     }
 
-    // Sanderling: fast path when `p` is already a non-global object in `cx`'s current realm
-    // and no wrap callbacks (e.g. isolated worlds) are active, avoiding rooting and `JS_WrapObject`.
-    if !has_wrap_callbacks(cx) && unsafe { is_same_realm_non_global(cx, raw) } {
+    // Sanderling: fast path when `cx` is not in an isolated world and `p` is already a
+    // non-global object in `cx`'s current realm, avoiding rooting and `JS_WrapObject` even when
+    // extensions have installed wrap callbacks on `cx`.
+    if !crate::isolated_world::in_world(cx) && unsafe { is_same_realm_non_global(cx, raw) } {
         rval.set(ObjectValue(raw));
         return true;
     }
@@ -414,7 +440,9 @@ pub(crate) fn call_setup<D: DomTypes, T: HasCallbackHolder<D = D>, R>(
 
     // Step 8-9: Prepare to run script with relevant settings (and optional stored callback settings).
     run_a_script_and_callback::<D, R>(cx, global, incumbent, move |cx| {
-        let same_realm = unsafe { is_current_global(cx, global.reflector().get_jsobject().get()) };
+        // Sanderling: check `callback_obj`'s own realm, not `global`'s reflector — an isolated
+        // world callback shares the page's `GlobalScope` but lives in a separate realm.
+        let same_realm = unsafe { is_same_realm_non_global(cx, callback_obj) };
         let old_realm = if same_realm {
             None
         } else {

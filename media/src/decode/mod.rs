@@ -221,12 +221,15 @@ pub fn supports(codec: Codec) -> bool {
     codec == Codec::Pcm
         || *ANSWERS[codec as usize].get_or_init(|| match remote::host() {
             Some(host) => host.supports(codec),
-            None => system::supports(codec),
+            None => supports_here(codec),
         })
 }
 
+/// Sanderling: cache local codec support probes in-process so repeated host-side queries
+/// never re-probe system decoders.
 pub fn supports_here(codec: Codec) -> bool {
-    codec == Codec::Pcm || system::supports(codec)
+    static ANSWERS: [OnceLock<bool>; 7] = [const { OnceLock::new() }; 7];
+    codec == Codec::Pcm || *ANSWERS[codec as usize].get_or_init(|| system::supports(codec))
 }
 
 struct Pcm {

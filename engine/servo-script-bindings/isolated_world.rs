@@ -179,9 +179,16 @@ fn world_slots(global: *mut JSObject) -> (u32, u32) {
     (slots - 2, slots - 1)
 }
 
-/// Whether `global` is the global of an isolated world.
-pub fn is_world_global(global: *mut JSObject) -> bool {
-    if global.is_null() || !CALLBACKS_INSTALLED.get() {
+/// Sanderling: whether wrap callbacks (at least one isolated world) are installed on this thread.
+#[inline]
+pub fn callbacks_installed() -> bool {
+    CALLBACKS_INSTALLED.get()
+}
+
+/// Sanderling: inner check for `is_world_global` when `CALLBACKS_INSTALLED` is already verified.
+#[inline]
+fn is_world_global_unchecked(global: *mut JSObject) -> bool {
+    if global.is_null() {
         return false;
     }
     let class = unsafe { get_object_class(global) };
@@ -191,21 +198,46 @@ pub fn is_world_global(global: *mut JSObject) -> bool {
     })
 }
 
+/// Whether `global` is the global of an isolated world.
+#[inline]
+pub fn is_world_global(global: *mut JSObject) -> bool {
+    if !CALLBACKS_INSTALLED.get() {
+        return false;
+    }
+    is_world_global_unchecked(global)
+}
+
 /// Whether `cx` is running code of an isolated world.
+#[inline]
 pub fn in_world(cx: &JSContext) -> bool {
     CALLBACKS_INSTALLED.get() &&
-        is_world_global(unsafe { js::rust::wrappers2::CurrentGlobalOrNull(cx) })
+        is_world_global_unchecked(unsafe { js::rust::wrappers2::CurrentGlobalOrNull(cx) })
 }
 
 /// The isolated world whose script made the current call, if the call left that world. Windows
 /// have no views, so a function of another window, such as `postMessage`, runs in the realm of
 /// that window, where the script's objects cannot be read.
-fn world_left_by_call(cx: &JSContext) -> Option<NonNull<JSObject>> {
-    if !CALLBACKS_INSTALLED.get() || in_world(cx) {
+#[inline]
+pub(crate) fn world_left_by_call(cx: &JSContext) -> Option<NonNull<JSObject>> {
+    if !CALLBACKS_INSTALLED.get() {
         return None;
     }
-    let global = unsafe { GetScriptedCallerGlobal(cx.raw_cx_no_gc()) };
-    NonNull::new(global).filter(|global| is_world_global(global.as_ptr()))
+    // Sanderling: when `caller == current`, either both are the page global (no world left) or
+    // both are the same world global (already in world), skipping `get_object_class` on 99.9%+
+    // of main-world DOM calls even when extensions are installed.
+    let caller = unsafe { GetScriptedCallerGlobal(cx.raw_cx_no_gc()) };
+    if caller.is_null() {
+        return None;
+    }
+    let current = unsafe { js::rust::wrappers2::CurrentGlobalOrNull(cx) };
+    if caller == current {
+        return None;
+    }
+    if is_world_global_unchecked(caller) && !is_world_global_unchecked(current) {
+        NonNull::new(caller)
+    } else {
+        None
+    }
 }
 
 /// The object in `value` if it belongs to another isolated world than the one `cx` runs in, and is
@@ -217,7 +249,7 @@ pub fn object_closed_to(cx: &JSContext, value: &JSVal) -> Option<*mut JSObject> 
     unsafe {
         let object = UncheckedUnwrapObject(value.to_object(), true);
         let global = GetNonCCWObjectGlobal(object);
-        let is_closed = is_world_global(global) &&
+        let is_closed = is_world_global_unchecked(global) &&
             global != js::rust::wrappers2::CurrentGlobalOrNull(cx) &&
             original_of(object).is_null();
         is_closed.then_some(object)
@@ -265,8 +297,9 @@ pub(crate) unsafe fn call_method(
 ///
 /// # Safety
 /// `object` must point to a valid, non-null DOM object.
+#[inline]
 pub unsafe fn is_view(object: *mut JSObject) -> bool {
-    CALLBACKS_INSTALLED.get() && is_world_global(unsafe { GetNonCCWObjectGlobal(object) })
+    CALLBACKS_INSTALLED.get() && is_world_global_unchecked(unsafe { GetNonCCWObjectGlobal(object) })
 }
 
 /// The `ObservableArray` of a view, which `make` makes the first time. Kept in the same map as the
