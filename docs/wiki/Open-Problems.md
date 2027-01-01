@@ -24,7 +24,7 @@ A pulsing dot wakes the script thread 60 times a second. The compositor of other
 Web apps ask for sizes in the middle of changing things, and each question means a layout. In Speedometer's news site tests, there are about 150 in each round. preview.27 made each of them [cheaper](JavaScript-Performance.md#speed-that-isnt-in-the-engine), not fewer. Layout is already limited to what has changed. But "what has changed" is coarse: a changed text invalidates the sizes of all its ancestors, although a box with fixed size could stop that.
 
 ### Moving to a newer Servo
-Twenty-six crates, with changes in the most active files. The project hasn't done it yet. A tool that shows which of our changes touches which upstream change would help more than muscle. [The plan](Working-on-the-Servo-Fork.md)
+Twenty-six crates, with changes in the most active files. The project hasn't done it yet. A tool that shows which of our changes touches which upstream change would help more than muscle. We have [counted](Working-on-the-Servo-Fork.md#a-rehearsal) how often both sides change the same file: about half of ours. [The plan](Working-on-the-Servo-Fork.md#moving-to-a-newer-servo)
 
 ### Drawing in a process of its own
 [It is written](Processes-and-Sandbox.md#helpers-that-know-one-thing) and off. Try it with `SANDERLING_DRAW_APART=1`. It hasn't been tried with real graphics cards, and what it costs per frame on them is the question to begin with.
