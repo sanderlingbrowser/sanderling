@@ -38,6 +38,7 @@ The last row changed how we work. In Speedometer, the C library's functions, the
 |---|---|
 | Prepare WebGL pipelines by guessing | 11 of 48 right, up to 280 MB, no fewer hitches. [More](WebGL-on-wgpu.md#pipelines-and-why-games-stutter) |
 | Drop WebGL calls that change nothing | They are 12 % of calls and 1 to 2 % of the time |
+| Prepare the painter's shaders for the OpenGL that Windows really uses | Until preview.31 they were prepared for another kind and not used. It is right now, and we measured no gain |
 | Find the graphics memory leak | There was none. [More](WebGL-on-wgpu.md#a-leak-that-wasnt-one) |
 | Drawing charts on another thread | Not finished. No certain gain, and pages may ask for the result at any time |
 

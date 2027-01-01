@@ -36,7 +36,7 @@ What isn't in the record gets treated as seldom used. Generators weren't, and go
 
 **Linux.** Built on Ubuntu 22.04, since a program needs at least the glibc that it was built with, and 2.35 covers Debian 12, Fedora 36 and later. There are `.deb`, `.rpm`, AppImage and a plain archive, for x64 and since preview.29 for ARM. There is also a Flatpak, for x64, which gets each version a little later. FFmpeg isn't included because of patents.
 
-**macOS.** Apple silicon, macOS 12 or later. We have no Mac of our own. Everything is built and tested on GitHub's, which are virtual machines without a real graphics card. Homebrew installs it too. What we know about real Macs comes from people who write to us.
+**macOS.** macOS 12 or later, on Apple silicon and since preview.31 on Intel processors too. These are two downloads. One app for both would double every download and every update. We have no Mac of our own. Everything is built and tested on GitHub's, which are virtual machines without a real graphics card. Homebrew installs it too. What we know about real Macs comes from people who write to us.
 
 ### What a second processor brings up
 
@@ -48,6 +48,16 @@ Rust, Cranelift and Graviola all support ARM, and we had an ARM version all alon
 - **The wrong version runs, almost.** Windows on ARM translates programs for x64, so the earlier version started and its window looked right. Its pages stayed empty. From preview.29 on, the version for x64 takes the one for ARM with its next update if it finds itself on such a computer.
 
 All of this was tested on GitHub's ARM machines, which have no graphics card.
+
+### Test machines that allow too much
+
+Intel Macs came last, when we already had versions for x64 and for macOS. One thing was still different, and GitHub's Intel Macs would not have told us: the way we got memory for machine code works there, and on most other Intel Macs the system ends a program that does it.
+
+A signed program on a Mac may only run machine code from memory that was [asked for with that purpose](https://github.com/sanderlingbrowser/sanderling/blob/main/js/crates/j8cranelift/src/executable.rs) from the start. The crate that we get such memory from does this on Apple silicon only. GitHub's Intel Macs don't check, as System Integrity Protection is off there. So [the workflow](https://github.com/sanderlingbrowser/sanderling/blob/main/.github/workflows/mac.yml) now signs a copy of the app with a flag that turns the check on for it, and opens pages with that. It also runs one test without the permission and expects it to *fail*. Otherwise a check that isn't on would look like one that passes.
+
+Those machines have no graphics card either, and wake a waiting thread up to a tenth of a second late. Each run had other tests that didn't finish in time. There, and only there, a failed test is [repeated alone](https://github.com/sanderlingbrowser/sanderling/blob/main/packaging/macos/again.sh), up to three times. What is broken fails each time, and after a crash nothing is repeated.
+
+If the version for Intel runs translated on Apple silicon, its next update is the one for Apple silicon, as on Windows.
 
 ## Updates
 
@@ -97,6 +107,5 @@ What these have in common is that the tests did what we thought of, on machines 
 - **Builds that others can reproduce** bit for bit. The signatures change the files, and paths are in there.
 - **A channel for finished versions** next to the one for previews.
 - **Public tests**: running the tests for pull requests in the public repository.
-- **Real ARM computers.** We would like to hear from anyone with an ARM laptop or a Raspberry Pi 5.
-- **Intel Macs.**
+- **Real computers.** We would like to hear from anyone with an ARM laptop, a Raspberry Pi 5 or an Intel Mac. GitHub has Intel Macs only until the fall of 2027.
 - **The systems' own stores**, and a Flatpak for ARM.

@@ -49,6 +49,8 @@ The standard describes these groups as pseudo-elements, such as `::view-transiti
 
 Two elements with the same name, a window that changes its size or an element that disappears end a transition at once. The page then simply shows its new state.
 
+A page may give a name to each row of a list with thousands. Then each row gets a picture, also those far below the window. So since preview.31 there is a [limit of 256 MB](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-script/dom/viewtransitions/viewtransition.rs) for the old pictures and as much for the new ones. What is in the window gets its pictures first. The rest goes without, and its groups still move.
+
 ### From one page to the next
 
 Here two pages have to overlap that otherwise never meet. When the first part of the new page's answer arrives, and the old page has the rule for it, [that answer waits](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-script/event_loop/page_transitions.rs) until the old page is painted into pictures. This may take a second at most, then the new page goes on without a transition. The pictures in turn wait for the first rendering of the new page, for four seconds at most.

@@ -124,7 +124,22 @@ It isn't anonymous in every sense. The company that runs our server sees network
 
 ## Crashes
 
-If a page's process dies, the tab says so and offers to load it again. If the browser dies, the next start offers the tabs. A note about the crash stays on the computer. Nothing is sent, which is good for privacy and bad for finding faults. We depend on people telling us.
+If a page's process dies, the tab says so and offers to load it again. If the browser dies, the next start offers the tabs. A note about the crash stays on the computer. Nothing is sent by itself, which is good for privacy and bad for finding faults. We depend on people telling us.
+
+## Telling us about a problem
+
+So telling us should be easy. Since preview.31, "Report a problem…" in the menu and "Report it…" after a crash open a page that shows [the whole report](https://github.com/sanderlingbrowser/sanderling/blob/main/reports/README.md): what you write, the address of the page, the version, the system, whether ads were blocked, and the last lines of the notes about crashes, if there are any. You can take out all but the version and the kind of problem, and nothing leaves the computer before you press the button.
+
+What it does *not* say matters as much:
+
+- **The address** goes without what follows `?` or `#`, since that part often holds something personal. After a crash it is out until you put it in, as the report is then not about the site.
+- **From a private window**, the report opens in a normal one and doesn't know the page.
+- **If something is too long, it is refused** and not cut off silently. What you see is what is sent.
+- **The server** takes a report only if it has exactly these fields. It notes the day and not the time, writes down no network address, and deletes reports after 90 days. The company that runs the server sees network addresses, as with any request, and the README says for how long.
+
+## What is new
+
+After an update, `sanderling://whats-new` opens once and says what has changed since the version that you had. The notes [are in the program](https://github.com/sanderlingbrowser/sanderling/blob/main/src/whats_new/mod.rs), so no server learns who has updated. The page can't ask the browser anything. A build for a release stops in its first minutes if nobody has written the notes, so nobody has to remember it.
 
 ## What is left
 
@@ -134,5 +149,4 @@ If a page's process dies, the tab says so and offers to load it again. If the br
 - **Passwords**: saving and filling in.
 - **Spell checking.**
 - **Portable mode**: all data in the program's folder.
-- **Crash reports** that someone can send after having read them.
 - **Real printing.**

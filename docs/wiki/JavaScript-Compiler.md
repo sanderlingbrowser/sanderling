@@ -91,6 +91,8 @@ What is slow is the border. Calls between JavaScript and WebAssembly are far mor
 
 Code is written to fresh pages which are then made executable and never writable again ([executable.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/js/crates/j8cranelift/src/executable.rs)). Finished functions wait up to 5 ms or 64 KiB for each other and share pages, because on Windows such regions start 64 KiB apart, and code spread out like this also competes for the same few places in the processor's caches.
 
+On a Mac such memory has to be asked for in a special way, and a test machine may not tell you if it isn't. [That story](Build-and-Releases.md#test-machines-that-allow-too-much) is told elsewhere.
+
 The code contains no addresses. Whatever belongs to the function is reached through a context. This was a safety choice, since the collector moves objects, but it made something else possible: machine code can be stored and used by another process.
 
 ## Code that outlives its process

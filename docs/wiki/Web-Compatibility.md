@@ -15,6 +15,7 @@ Servo is written from the standards, carefully. The web is written against Chrom
 - **`document.all`** has to be falsy although it is an object. A large video site's search page stayed empty because it tests for it.
 - **`table-layout: fixed` with a width in percent** has, in Chrome, a preferred width of a million pixels. No specification says so. A booking calendar was one column wide without it.
 - **The minimum width of a flex row** isn't what the specification computes. A news portal's columns lay on top of each other.
+- **The height of a flex column** isn't either. The specification asks how far each item would like to grow. Then a list with `flex-basis: 0` that is meant to scroll makes its column as high as all of its contents, and nothing is left to scroll. In Chrome the column only adds up the sizes that its items start from. Since preview.31 [ours does too](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-layout/flexbox/layout.rs), by leaving out about 150 lines that followed the specification. Of 1,200 flexboxes made up at random, 446 had some size that differed from Chromium before, and 67 have one now.
 - **A `nowrap` line next to a float** stays there even if it doesn't fit, rather than moving below. In a mail client's list, every long subject dropped to the next line.
 - **Line names of a subgrid** should determine how many tracks it spans. In Chromium they don't.
 - **`webkitAnimationEnd`**, the old name of an event, is still what some libraries wait for. In one game no button worked after a pop-up had closed.

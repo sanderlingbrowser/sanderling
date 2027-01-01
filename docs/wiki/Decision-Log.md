@@ -137,6 +137,12 @@ A decision is only written down once something depends on it. "Chosen" means tha
 ### 41. Ask every site not to sell data, from the start
 **Instead of** a switch that one has to find. **Because** it breaks nothing by itself, and few people would ever find the switch. **Cost:** one more header with every request. It is settled for each page, so that requests and scripts agree. [Asking not to be sold](Networking-Cookies-and-Storage.md#asking-not-to-be-sold)
 
+### 42. Reports are sent by people, never by the browser
+**Instead of** sending crashes automatically. **Because** a report can hold what someone was reading, and only they can judge that. **Cost:** most crashes stay unknown to us. [Telling us about a problem](Browser-Shell.md#telling-us-about-a-problem)
+
+### 43. Two downloads for Macs, not one for both
+**Instead of** a universal app. **Because** everybody would fetch twice as much, with every update too. **Cost:** people have to know which processor they have. Who picks the one for Intel by mistake gets the right one with the next update. [Each system](Build-and-Releases.md#each-system)
+
 ## Open
 
 Not decided yet, with the arguments so far:

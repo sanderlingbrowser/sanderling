@@ -60,12 +60,11 @@ Besides the above:
 - Portable mode, with all data in the program's folder
 - Warnings about known phishing sites, without telling anyone where you go
 - A limit on memory for each page
-- Crash reports that you can read before you send them
 - Taking in a newer Servo
 
 ## After 1.0
 
-Profiles, sync, translation, WebGPU, hardware video on Linux, Intel Macs, phones, and perhaps protected video, if there is a way that we can stand behind.
+Profiles, sync, translation, WebGPU, hardware video on Linux, phones, and perhaps protected video, if there is a way that we can stand behind.
 
 ## What isn't planned
 
