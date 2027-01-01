@@ -71,4 +71,4 @@ ads = window.ads || (window.ads = [])
 
 By the standard, this throws an error if `ads` did not exist before the line began. V8 looks for the variable only when it writes to it, and by then the right side has created it. Scripts on real sites rely on that, so they stopped in our browser and ran in Chrome. Now we do what V8 does, and fail that one test on purpose.
 
-**Next:** A compiler that never has to back out (coming soon)
+**Next:** [A compiler that never has to back out](03-a-compiler-that-never-backs-out.md)
