@@ -280,6 +280,8 @@ An extension that uses the same keys gets them first.
 
 Sanderling describes pages and its own window to assistive programs, through UI Automation on Windows, the accessibility interface of macOS and AT-SPI on Linux. There is nothing to switch on: it starts once such a program asks, and costs nothing before. The programs can also act for you, such as press a button, move a slider or put the caret somewhere.
 
+They also get the address of the page in the tab, so that a password manager outside of the browser knows which site it is. The address comes from the browser and not from the page, and has no user name or password in it. Frames, side panels, windows of extensions and private windows give none.
+
 This is new. It was tried on Linux through AT-SPI, but not yet with NVDA, Narrator, JAWS, VoiceOver or Orca themselves. Known gaps: the caret and the selection in rich text boxes, text that stylesheets add with `::before` and `::after`, and the parts of date fields are not told. If something is not read, or read wrongly, please report it.
 
 To see what a screen reader gets from a page, press F12 and enter `:a11y` in the console. It lists the roles, names, values and states of what is on the page.

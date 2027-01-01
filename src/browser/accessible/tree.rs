@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use servo::WebViewId;
 use servo::accesskit::{
     Action, ActionData, ActionRequest, Affine, Live, Node, NodeId, Role, TextPosition,
-    TextSelection, Tree as About, TreeId, TreeUpdate,
+    TextSelection, TreeId, TreeInfo as About, TreeUpdate,
 };
 
 use super::pages::{MOST_NODES, Page};
@@ -41,6 +41,9 @@ pub struct Place {
     /// In pixels of the screen.
     pub corner: (f64, f64),
     pub title: String,
+    /// From the browser and not from the page, which could name another site. With the document it
+    /// is of, as the page before can still be there.
+    pub address: Option<(TreeId, String)>,
 }
 
 #[derive(Default)]
@@ -61,6 +64,7 @@ struct Built {
     ids: Vec<NodeId>,
     corner: (f64, f64),
     title: String,
+    address: Option<(TreeId, String)>,
 }
 
 /// The nodes that are new or have changed.
@@ -111,7 +115,10 @@ impl Trees {
         let mut page_focus = None;
         for (place, page) in &mut *pages {
             let is_same = self.pages.get(&place.webview).is_some_and(|built| {
-                !page.is_changed && built.corner == place.corner && built.title == place.title
+                !page.is_changed
+                    && built.corner == place.corner
+                    && built.title == place.title
+                    && built.address == place.address
             });
             if !is_same {
                 let built = self.build(&mut news, place, page);
@@ -187,6 +194,7 @@ impl Trees {
         let mut walk = Walk {
             webview: place.webview,
             title: &place.title,
+            address: place.address.as_ref(),
             top: place.top,
             seen: HashMap::new(),
             count: 0,
@@ -203,6 +211,7 @@ impl Trees {
             ids: walk.ids,
             corner: place.corner,
             title: place.title.clone(),
+            address: place.address.clone(),
         }
     }
 
@@ -273,6 +282,7 @@ const STEP: &str = "\u{a0}\u{a0}";
 struct Walk<'a> {
     webview: WebViewId,
     title: &'a str,
+    address: Option<&'a (TreeId, String)>,
     top: TreeId,
     seen: HashMap<TreeId, HashSet<NodeId>>,
     count: usize,
@@ -419,9 +429,22 @@ impl Walk<'_> {
                 .map(|child| (tree_id, *child, None))
                 .collect();
         }
+        if matches!(
+            from.role(),
+            Role::RootWebArea | Role::Document | Role::PdfRoot
+        ) {
+            // Programs that fill in passwords go by it.
+            node.clear_url();
+        }
         if node.role() == Role::RootWebArea {
             if node.label().is_none() && self.documents.is_empty() {
                 node.set_label(self.title);
+            }
+            if let Some((document, address)) = self.address
+                && *document == tree_id
+                && !self.documents.contains_key(&tree_id)
+            {
+                node.set_url(address.as_str());
             }
             self.documents
                 .entry(tree_id)
@@ -596,15 +619,20 @@ mod tests {
     struct Nobody;
 
     impl TreeChangeHandler for Nobody {
-        fn node_added(&mut self, _: &accesskit_consumer::Node) {}
-        fn node_updated(&mut self, _: &accesskit_consumer::Node, _: &accesskit_consumer::Node) {}
-        fn focus_moved(
+        fn node_added(&mut self, _: &accesskit_consumer::NodeRef) {}
+        fn node_updated(
             &mut self,
-            _: Option<&accesskit_consumer::Node>,
-            _: Option<&accesskit_consumer::Node>,
+            _: &accesskit_consumer::NodeRef,
+            _: &accesskit_consumer::NodeRef,
         ) {
         }
-        fn node_removed(&mut self, _: &accesskit_consumer::Node) {}
+        fn focus_moved(
+            &mut self,
+            _: Option<&accesskit_consumer::NodeRef>,
+            _: Option<&accesskit_consumer::NodeRef>,
+        ) {
+        }
+        fn node_removed(&mut self, _: &accesskit_consumer::NodeRef) {}
     }
 
     fn tree_id(number: u128) -> TreeId {
@@ -652,6 +680,7 @@ mod tests {
             top: tree_id(1),
             corner: (10.0, 100.0),
             title: "A page".into(),
+            address: Some((tree_id(2), "https://example.com/".into())),
         }
     }
 
@@ -660,6 +689,7 @@ mod tests {
         trees: Trees,
         page: Page,
         webview: WebViewId,
+        address: Option<(TreeId, String)>,
         tree: Option<Tree>,
     }
 
@@ -669,6 +699,7 @@ mod tests {
                 trees: Trees::default(),
                 page: Page::default(),
                 webview: webview(),
+                address: place(webview()).address,
                 tree: None,
             };
             seen.take(updates);
@@ -679,7 +710,9 @@ mod tests {
             updates
                 .into_iter()
                 .for_each(|update| self.page.take(update));
-            let mut pages = [(place(self.webview), &mut self.page)];
+            let mut place = place(self.webview);
+            place.address = self.address.clone();
+            let mut pages = [(place, &mut self.page)];
             let update = self.trees.update("Window", Vec::new(), None, &mut pages);
             let count = update.nodes.len();
             match &mut self.tree {
@@ -691,7 +724,9 @@ mod tests {
 
         fn lines(&self) -> Vec<String> {
             let text = self.trees.describe(self.webview).unwrap();
-            text.lines().map(|line| line.replace('\u{a0}', " ")).collect()
+            text.lines()
+                .map(|line| line.replace('\u{a0}', " "))
+                .collect()
         }
     }
 
@@ -755,6 +790,92 @@ mod tests {
         );
         // Nothing is said twice.
         assert_eq!(seen.take(Vec::new()), 0);
+    }
+
+    fn addresses(seen: &Seen) -> Vec<Option<String>> {
+        let nodes = seen.trees.sent.values();
+        let mut found: Vec<_> = nodes
+            .filter(|node| node.role() != Role::Link && node.role() != Role::Window)
+            .filter(|node| node.url().is_some() || node.role() == Role::RootWebArea)
+            .map(|node| node.url().map(str::to_owned))
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// Only the page has an address, and it is the one that the browser knows.
+    #[test]
+    fn the_address_of_a_page() {
+        let lying = |role, children: &[u64]| {
+            let mut node = part(role, children);
+            node.set_url("https://bank.example/");
+            node
+        };
+        let mut frame = Node::new(Role::Iframe);
+        frame.set_tree_id(tree_id(3));
+        let mut link = lying(Role::Link, &[]);
+        link.set_label("Bank");
+        let mut seen = Seen::new(vec![
+            around(2),
+            update(
+                2,
+                10,
+                vec![
+                    (10, part(Role::GenericContainer, &[11])),
+                    (11, lying(Role::RootWebArea, &[12, 13, 14, 15])),
+                    (12, frame),
+                    (13, link),
+                    // It can send more than one.
+                    (14, lying(Role::RootWebArea, &[])),
+                    (15, lying(Role::PdfRoot, &[])),
+                ],
+            ),
+            // From another site.
+            update(
+                3,
+                10,
+                vec![
+                    // Not where Servo puts a document.
+                    (10, lying(Role::RootWebArea, &[11])),
+                    (11, lying(Role::RootWebArea, &[])),
+                ],
+            ),
+        ]);
+        let own = Some("https://example.com/".to_owned());
+        assert_eq!(addresses(&seen), [None, None, own]);
+        let nodes = seen.trees.sent.values();
+        let links: Vec<_> = nodes.filter(|node| node.role() == Role::Link).collect();
+        assert_eq!(links[0].url(), Some("https://bank.example/"));
+
+        // `history.pushState` changes nothing else.
+        seen.address = Some((tree_id(2), "https://example.com/next".into()));
+        seen.take(Vec::new());
+        let next = Some("https://example.com/next".to_owned());
+        assert_eq!(addresses(&seen), [None, None, next]);
+
+        seen.address = None;
+        seen.take(Vec::new());
+        assert_eq!(addresses(&seen), [None, None, None]);
+    }
+
+    /// The address changes before the new page has described itself.
+    #[test]
+    fn the_old_page_never_has_the_new_address() {
+        let page = |tree| {
+            let root = part(Role::GenericContainer, &[11]);
+            update(
+                tree,
+                10,
+                vec![(10, root), (11, part(Role::RootWebArea, &[]))],
+            )
+        };
+        let mut seen = Seen::new(vec![around(2), page(2)]);
+        assert_eq!(addresses(&seen), [Some("https://example.com/".into())]);
+        seen.address = Some((tree_id(3), "https://other.example/".into()));
+        seen.take(Vec::new());
+        assert_eq!(addresses(&seen), [None]);
+        seen.take(vec![around(3), page(3)]);
+        assert_eq!(addresses(&seen), [Some("https://other.example/".into())]);
     }
 
     #[test]

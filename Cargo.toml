@@ -15,7 +15,7 @@ test-updates = ["sanderling-updater/test-updates"]
 
 [dependencies]
 # Hands what is in the window to screen readers. Its version has to fit the engine's `accesskit`.
-accesskit_winit = { version = "0.33.2", default-features = false, features = ["accesskit_unix", "rwh_06", "tokio"] }
+accesskit_winit = { version = "0.34.3", default-features = false, features = ["accesskit_unix", "rwh_06", "tokio"] }
 arboard = { version = "3", default-features = false }
 # For programs that speak Chrome's protocol. The versions that Servo uses.
 async-tungstenite = { version = "0.35", default-features = false, features = ["tokio-runtime"] }
@@ -187,7 +187,7 @@ harness = false
 
 [dev-dependencies]
 # What screen readers see, for src/browser/accessible/tree.rs.
-accesskit_consumer = "0.38"
+accesskit_consumer = "0.39"
 # For the ids of tabs.
 servo-base = "=0.9.0"
 # For tests/channels.rs.

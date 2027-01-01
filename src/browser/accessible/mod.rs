@@ -18,6 +18,7 @@ use servo::accesskit::{
     ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler, TreeUpdate,
 };
 use servo::{EventLoopWaker, WebView, WebViewId};
+use url::Url;
 use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 
@@ -171,6 +172,16 @@ impl Accessible {
     }
 }
 
+/// What other programs may know of the address of a page.
+fn public_address(mut url: Url, is_private: bool) -> Option<String> {
+    if is_private || !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    Some(url.into())
+}
+
 impl Browser {
     /// Does what assistive programs ask for, and tells them what has changed. Returns when it wants
     /// to do so again.
@@ -263,17 +274,24 @@ impl Browser {
         let focus = self.interface_focus();
         let items = self.interface_items();
         let title = self.title.clone();
+        let in_tab = self.tabs.page().map(|webview| webview.id());
         let mut places = Vec::new();
         for (webview, corner) in in_sight {
             let Some(top) = webview.accesskit_tree_id() else {
                 continue;
             };
             let title = webview.page_title().unwrap_or_default();
+            // Side panels and the windows of extensions have none.
+            let address = (webview.url())
+                .filter(|_| in_tab == Some(webview.id()))
+                .and_then(|url| public_address(url, crate::private::is_private()))
+                .and_then(|address| Some((webview.url_accesskit_tree_id()?, address)));
             places.push(Place {
                 webview: webview.id(),
                 top,
                 corner,
                 title,
+                address,
             });
         }
         let accessible = &mut self.accessible;
@@ -325,5 +343,28 @@ impl Browser {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_for_other_programs() {
+        let address = |url, is_private| public_address(Url::parse(url).unwrap(), is_private);
+        assert_eq!(
+            address("https://me:secret@example.com:81/a?b#c", false).as_deref(),
+            Some("https://example.com:81/a?b#c")
+        );
+        assert_eq!(address("https://example.com/", true), None);
+        for url in [
+            "file:///home/me",
+            "about:blank",
+            "data:text/html,a",
+            "chrome-extension://a/b",
+        ] {
+            assert_eq!(address(url, false), None, "{url}");
+        }
     }
 }

@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 
 use accesskit::{
-    Affine as AccesskitAffine, Node as AccesskitNode, NodeId, Rect as AccesskitRect, Role, Tree,
-    TreeId, TreeUpdate, Uuid as AccesskitUuid,
+    Affine as AccesskitAffine, Node as AccesskitNode, NodeId, Rect as AccesskitRect, Role, TreeId,
+    TreeInfo, TreeUpdate, Uuid as AccesskitUuid,
 };
 use dpi::PhysicalSize;
 use embedder_traits::{
@@ -25,7 +25,7 @@ use paint_api::WebViewTrait;
 use paint_api::rendering_context::RenderingContext;
 use servo_base::Epoch;
 use servo_base::generic_channel::GenericSender;
-use servo_base::id::WebViewId;
+use servo_base::id::{PipelineId, WebViewId};
 use servo_config::pref;
 use servo_constellation_traits::{
     EmbedderToConstellationMessage, HistoryTraversalSource, SessionHistoryTraversalRequest,
@@ -147,6 +147,8 @@ pub(crate) struct WebViewInner {
 
     /// The current index in the back / forward list.
     back_forward_list_index: usize,
+    /// Sanderling: the accessibility tree of the document that [`WebView::url()`] is of.
+    url_accesskit_tree_id: Option<TreeId>,
 
     /// The current opened context menu.
     open_context_menu: Cell<Option<EmbedderControlId>>,
@@ -209,6 +211,7 @@ impl WebView {
             cursor_beside_bar: None,
             back_forward_list: Default::default(),
             back_forward_list_index: 0,
+            url_accesskit_tree_id: None,
             user_content_manager: builder.user_content_manager.clone(),
             open_context_menu: Default::default(),
             dropped_files: Vec::new(),
@@ -898,9 +901,21 @@ impl WebView {
             .request_screenshot(self.id(), rect, Box::new(callback));
     }
 
-    pub(crate) fn set_history(self, new_back_forward_list: Vec<ServoUrl>, new_index: usize) {
+    /// Sanderling: the accessibility tree of the document that [`Self::url()`] is of. After a
+    /// navigation the tree of the page before stays until the new page has described itself.
+    pub fn url_accesskit_tree_id(&self) -> Option<TreeId> {
+        self.inner().url_accesskit_tree_id
+    }
+
+    pub(crate) fn set_history(
+        self,
+        pipeline_id: PipelineId,
+        new_back_forward_list: Vec<ServoUrl>,
+        new_index: usize,
+    ) {
         {
             let mut inner_mut = self.inner_mut();
+            inner_mut.url_accesskit_tree_id = Some(pipeline_id.into());
             inner_mut.back_forward_list_index = new_index;
             inner_mut.back_forward_list = new_back_forward_list
                 .into_iter()
@@ -1136,7 +1151,7 @@ impl WebView {
             self.clone(),
             TreeUpdate {
                 nodes: vec![(root_node_id, root_node), (graft_node_id, graft_node)],
-                tree: Some(Tree {
+                tree: Some(TreeInfo {
                     root: root_node_id,
                     toolkit_name: None,
                     toolkit_version: None,
@@ -1160,7 +1175,7 @@ impl WebView {
             self.clone(),
             TreeUpdate {
                 nodes: vec![],
-                tree: Some(Tree {
+                tree: Some(TreeInfo {
                     root: root_node_id,
                     toolkit_name: None,
                     toolkit_version: None,

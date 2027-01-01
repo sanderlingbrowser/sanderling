@@ -1074,11 +1074,12 @@ impl ServoInner {
             },
             ConstellationToEmbedderMsg::HistoryChanged(
                 webview_id,
+                pipeline_id,
                 new_back_forward_list,
                 current_list_index,
             ) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
-                    webview.set_history(new_back_forward_list, current_list_index);
+                    webview.set_history(pipeline_id, new_back_forward_list, current_list_index);
                 }
             },
             ConstellationToEmbedderMsg::LeftPagesGone(webview_id) => {

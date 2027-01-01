@@ -58,8 +58,8 @@ pub enum ConstellationToEmbedderMsg {
     AllowNavigationRequest(WebViewId, PipelineId, NavigationRequestId, ServoUrl, bool),
     /// Sanderling: a page wants to go to an address that is for another app. The page stays.
     OutsideLink(WebViewId, OutsideLink),
-    /// The history state has changed.
-    HistoryChanged(WebViewId, Vec<ServoUrl>, usize),
+    /// The history state has changed. Sanderling: with the page that the current entry is of.
+    HistoryChanged(WebViewId, PipelineId, Vec<ServoUrl>, usize),
     /// Added for Sanderling: pages that were left long ago are not kept any more.
     LeftPagesGone(WebViewId),
     /// A pipeline exited, whether cleanly or because its content process died.
