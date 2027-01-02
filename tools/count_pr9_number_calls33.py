@@ -41,6 +41,9 @@ def main():
         offset = int(start, 16) - layout["vma"] + layout["offset"]
         require(layout["offset"] <= offset < layout["offset"] + layout["size"], label)
         probes[label] = dict(name=raw_name, file_offset=offset, size=int(size,16))
+    header=subprocess.check_output(["readelf","-h",app],text=True)
+    entry=int(re.search(r"Entry point address:\s+(0x[0-9a-f]+)",header).group(1),16)
+    probes["elf_entry"]=dict(name="ELF entry",file_offset=entry-layout["vma"]+layout["offset"],size=1)
     (out / "number-probes.json").write_text(json.dumps({"executable":exact,"probes":probes},indent=2))
     trace = Path("/sys/kernel/tracing/uprobe_events")
     subprocess.run(["sudo","-n","test","-e",trace],check=True)
@@ -55,13 +58,17 @@ def main():
         for label,item in probes.items():
             # Ask perf to create the event at the verified ELF virtual address. On kernels which no
             # longer accept the historical tracefs spelling it chooses the kernel's supported form.
-            vma=item["file_offset"] - layout["offset"] + layout["vma"]
-            cmd=["sudo","-n",os.environ["PERF"],"probe","-x",str(app),"--add",f"sanderling33:{label}=0x{vma:x}"]
+            offset=item["file_offset"]
+            cmd=["sudo","-n",os.environ["PERF"],"probe","-x",str(app),"--add",f"sanderling33:{label}=0x{offset:x}"]
             made=subprocess.run(cmd,text=True,capture_output=True)
             print(made.stdout, made.stderr,flush=True)
             if made.returncode:
                 register(f"p:sanderling33/{label} {app}:0x{item['file_offset']:x}")
             installed.append(label)
+            registered=subprocess.check_output(["sudo","-n","cat",trace],text=True)
+            actual, = [line for line in registered.splitlines() if f"sanderling33/{label} " in line]
+            print(actual,flush=True)
+            require(int(actual.split()[1].rsplit(":",1)[1],16)==offset,("incorrect mapped file offset",actual,offset))
         with HTTPServer(("127.0.0.1",0),Page) as server:
             threading.Thread(target=server.serve_forever,daemon=True).start()
             url=f"http://127.0.0.1:{server.server_port}/suite"
@@ -92,6 +99,7 @@ def main():
                         if len(fields)>2 and fields[2].startswith("sanderling33:"):
                             counts[fields[2].split(":")[1]]=int(fields[0].strip())
                     require(set(counts)==set(probes),counts)
+                    require(counts["elf_entry"]>0,("process entry was missed",counts))
                     logs.append(dict(block=block,case=case,counts=counts))
                     print(block,case,counts,flush=True)
             server.shutdown()
