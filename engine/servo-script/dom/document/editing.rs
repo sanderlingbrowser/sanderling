@@ -1246,6 +1246,15 @@ pub(crate) fn editing_action_from_keyboard_event(
             Key::Character(character) if modifiers.is_empty() => {
                 Some(EditingAction::InsertText(character.to_string()))
             },
+            // Added for Sanderling: on a Mac, Option is part of how the keyboard makes characters.
+            // On a Spanish or Latin American one, @ is Option+Q, and other symbols need it too.
+            // Windows and Linux take AltGr off the modifiers their own way, so there only these
+            // two kinds type.
+            Key::Character(character)
+                if cfg!(target_os = "macos") && modifiers == Modifiers::ALT =>
+            {
+                Some(EditingAction::InsertText(character.to_string()))
+            },
             _ => None,
         })
         .flatten()

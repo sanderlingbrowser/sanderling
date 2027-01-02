@@ -358,6 +358,18 @@ six seven eight nine ten eleven</textarea>",
             "[getSelection().focusOffset, a.textContent]",
             &[("Tab ArrowRight", "a 1 one two"), ("x", "a 2 oxne two")],
         ),
+        // On a Mac, Option is part of how the keyboard makes characters: on a Latin American or
+        // Spanish one, @ is Option+Q. Elsewhere Alt is not for typing.
+        case(
+            "option",
+            "<input id=a>",
+            "a.value",
+            if cfg!(target_os = "macos") {
+                &[("Tab", "a "), ("Alt+@", "a @"), ("Shift+Alt+@", "a @@")]
+            } else {
+                &[("Tab", "a "), ("Alt+@", "a "), ("Shift+Alt+@", "a ")]
+            },
+        ),
         case(
             "context menu",
             "<button id=a>a</button><script>var heard = [];
@@ -473,7 +485,10 @@ impl Browser {
             "Space" => (Key::Character(" ".into()), Code::Space),
             letter if letter.len() == 1 => (
                 Key::Character(letter.into()),
-                format!("Key{}", letter.to_uppercase()).parse().unwrap(),
+                // A character that has no key of its own in the standard, such as @.
+                format!("Key{}", letter.to_uppercase())
+                    .parse()
+                    .unwrap_or(Code::Unidentified),
             ),
             name => (
                 Key::Named(name.parse::<NamedKey>().unwrap()),
