@@ -1,0 +1,76 @@
+name: Check short-circuit comparison lowering in eager and deferred pricing validators
+on:
+  push:
+    branches: [bench/pr9-native-training33]
+    paths: [.github/workflows/prove-pr9-short-comparison33.yml, tools/prove_pr9_short_comparison.rs]
+permissions:
+  contents: read
+jobs:
+  prove:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: tools
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: d4270d57c0a9f8d58529a6982aceaf3c03a9c487
+          path: base
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 90cb653cada6fd4def78af5cf6b345b546c67750
+          path: candidate
+      - name: Compare ordinary instructions and all debug tables
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir proof
+          root=$PWD
+          PYTHONPATH=base/tools python3 - <<'PY'
+          from pathlib import Path
+          from hashlib import sha256
+          from bench_engine import workload
+          html=workload("pricing")[0]
+          assert sha256(html).hexdigest()=="10fc2b7c6aa5a4ff9ec836329adee49843a5e95c4159e98ab8542c9fce320b90"
+          assert html.count(b"<script>")==html.count(b"</script>")==1
+          Path("proof/pricing.js").write_bytes(html.partition(b"<script>")[2].partition(b"</script>")[0])
+          PY
+          cp candidate/tests/j8-literal-arithmetic.js proof/parity.js
+          node -e 'if(eval(require("fs").readFileSync("proof/parity.js","utf8"))!=="literal arithmetic ok") throw Error("parity");'
+          for src in base candidate; do
+            cp "$src/Cargo.lock" "$src/js/Cargo.lock"
+            mkdir -p "$src/js/crates/j8compiler/examples"
+            cp tools/prove_pr9_short_comparison.rs "$src/js/crates/j8compiler/examples/literal_ops.rs"
+            export CARGO_TARGET_DIR="$root/build-$src"
+            (cd "$src/js" && cargo build -p j8compiler --features j8framework/whole,hashbrown/default-hasher --example literal_ops)
+            exe="$CARGO_TARGET_DIR/debug/examples/literal_ops"
+            for page in pricing parity; do
+              "$exe" "$root/proof/$page.js" "$root/proof/$src-$page" "$page" "$src" > "proof/$src-$page.tsv"
+            done
+          done
+          for page in pricing parity; do
+            cmp "proof/base-$page.debug.txt" "proof/candidate-$page.debug.txt"
+          done
+          python3 - <<'PY'
+          from pathlib import Path
+          from hashlib import sha256
+          d=Path("proof")
+          b,c=[{n:(ins,regs,pos) for n,ins,regs,pos in (map(int,l.split()) for l in (d/(s+"-pricing.tsv")).read_text().splitlines())} for s in ("base","candidate")]
+          assert set(b)==set(c)==set(range(128))
+          for i in b:
+              assert b[i][0]-c[i][0]==1 and c[i][1]<=b[i][1] and b[i][2]==c[i][2],(i,b[i],c[i])
+          lines=[f"{p.name} {sha256(p.read_bytes()).hexdigest()}" for p in sorted(d.iterdir())]
+          (d/"checksums.txt").write_text("\n".join(lines)+"\n")
+          print("All 128 validators have matching comparison source positions and one fewer instruction in ordinary code.")
+          PY
+          gzip proof/*.debug.txt proof/*.ordinary.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr9-short-comparison-bytecode33
+          path: proof
+          retention-days: 14
