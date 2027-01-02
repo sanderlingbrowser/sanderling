@@ -48,6 +48,24 @@ return [totals.daily,totals.monthly,totals.platforms.linux,totals.versions['0.1.
     return results, expected
 
 
+def predicate_pages():
+    stages, expected = pages()
+    control = stages['validate']
+    checks = {
+        'keys': b'Object.keys(report).length === KEYS.length',
+        'flags': b'FLAGS.every((flag) => typeof report[flag] === "boolean")',
+        'platform': b'SYSTEMS.includes(report.platform)',
+        'version': b'VERSION.test(report.version)',
+    }
+    fixtures = {'original': stages['original'], 'validate': control}
+    for name, check in checks.items():
+        assert control.count(check) == 1
+        # These pages contain only the benchmark's known-valid rows. The production
+        # validator and the unmodified page control still exercise all predicates.
+        fixtures['skip_' + name] = control.replace(check, b'true')
+    return fixtures, expected
+
+
 def main(host):
     if os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted':
         raise RuntimeError('Use the hosted Linux runner.')
@@ -57,7 +75,7 @@ def main(host):
     spec['builds'] = {key:spec['builds'][key] for key in ('W','3')}
     apps = {key:Path('engines')/key/'sanderling' for key in spec['builds']}
     stage_binaries(spec, apps)
-    fixtures, expected = pages()
+    fixtures, expected = predicate_pages() if os.environ.get('PREDICATE_STUDY') else pages()
     (out/'fixtures.json').write_text(json.dumps({k:hashlib.sha256(v).hexdigest() for k,v in fixtures.items()}))
     names = list(fixtures)
     ratios = {name:[] for name in names}
