@@ -1,9 +1,11 @@
 """Linux anonymous-memory attribution on a synthetic MCP workload.
 
-PSS values in KiB. A large private no-reserve region is a proxy for the
+All values in KiB. Keys ending in pss are proportional, the remaining
+mapping categories count anonymous resident bytes in KiB. A large private no-reserve region is a proxy for the
 allocator in memory/src/region.rs, not a per-object allocation trace.
 Only compare filter modes on these local pages, inside a disposable runner.
 """
+import argparse
 import collections
 import json
 import os
@@ -48,8 +50,10 @@ def maps(lines):
             if 'LLVM' in name or 'libgallium' in name:
                 totals['driver_pss'] += fields['Pss']
             # Anonymous is RSS. Keep this separate from proportional metrics.
+            kind = classify(name, perms, fields, line.split())
+            if kind not in ('file_cow', 'special'):
+                totals[kind + '_pss'] += fields['Pss']
             if fields['Anonymous']:
-                kind = classify(name, perms, fields, line.split())
                 totals[kind] += fields['Anonymous']
                 if kind == 'other_anon':
                     sizes[fields['Size']] += fields['Anonymous']
@@ -137,10 +141,20 @@ def trial(binary, port, mode, iteration):
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('binary')
+    parser.add_argument('--pending', action='store_true', help='measure before a parser-blocking script completes')
+    args = parser.parse_args()
+    if args.pending:
+        import agent_maps
+        for i in range(4):
+            agent_maps.measure(args.binary, lambda pid, stage: measure(pid, stage, 'normal', i))
+        sys.exit(0)
+
     with ThreadingHTTPServer(('127.0.0.1', 0), Page) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             for i, mode in enumerate(['normal', 'control', 'control', 'normal', 'normal', 'control']):
-                trial(sys.argv[1], server.server_port, mode, i)
+                trial(args.binary, server.server_port, mode, i)
         finally:
             server.shutdown()
