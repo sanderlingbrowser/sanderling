@@ -16,19 +16,27 @@ function size(bytes) {
   return megabytes < 1 ? "under 1 MB" : `${Math.round(megabytes).toLocaleString("en")} MB`;
 }
 
-function tabs({ awake, asleep }) {
-  if (!asleep) return awake ? String(awake) : "–";
-  return awake ? `${awake + asleep} (${asleep} asleep)` : `${asleep} (asleep)`;
+function count(tabs) {
+  const asleep = tabs.filter((tab) => tab.is_asleep).length;
+  if (!asleep) return tabs.length ? String(tabs.length) : "–";
+  return tabs.length > asleep ? `${tabs.length} (${asleep} asleep)` : `${asleep} (asleep)`;
 }
 
 /** Why a site without a tab is here. */
-function reason({ awake, asleep, inside, left }) {
-  if (awake || asleep) return "";
+function reason({ tabs, inside, left }) {
+  if (tabs.length) return "";
   if (inside.length) return `In a tab of ${inside.join(", ")}`;
   return left ? "Kept for going back to it" : "";
 }
 
-function newRow() {
+async function ask(question) {
+  const answer = await fetch("/_ask?" + encodeURIComponent(JSON.stringify(question)));
+  const content = await answer.json();
+  if (content.error) throw new Error(content.error);
+  return content;
+}
+
+function newSite() {
   const row = document.createElement("tr");
   const site = document.createElement("th");
   site.scope = "row";
@@ -39,25 +47,116 @@ function newRow() {
   return row;
 }
 
-function show({ sites, browser }) {
+function fillSite(row, site) {
+  const [name, tabCount, memory] = row.cells;
+  write(name.firstElementChild, site.name);
+  write(name.lastElementChild, reason(site));
+  write(tabCount, count(site.tabs));
+  write(memory, size(site.bytes));
+}
+
+/** What the buttons of a tab do, what they say, and what is said once it is done. */
+const ACTIONS = [
+  ["show", "Go to", ""],
+  ["sleep", "Sleep", "sleeps now."],
+  ["close", "Close", "is closed."],
+];
+
+function newTab() {
+  const row = document.createElement("tr");
+  row.className = "tab";
+  const cell = document.createElement("td");
+  cell.colSpan = 3;
+  const line = document.createElement("div");
+  line.append(document.createElement("span"));
+  for (const [action, label, done] of ACTIONS) {
+    const button = document.createElement("button");
+    button.name = action;
+    button.textContent = label;
+    button.onclick = () => act(action, JSON.parse(row.dataset.key), row.dataset.name, done, button);
+    line.append(button);
+  }
+  cell.append(line);
+  row.append(cell);
+  return row;
+}
+
+function fillTab(row, { name, is_asleep }) {
+  write(row.querySelector("span"), is_asleep ? `${name} (asleep)` : name);
+  if (row.dataset.name !== name) {
+    row.dataset.name = name;
+    for (const button of row.querySelectorAll("button")) {
+      button.setAttribute("aria-label", `${button.textContent}: ${name}`);
+    }
+  }
+  // One that is really disabled would lose the focus.
+  row.querySelector("[name=sleep]").setAttribute("aria-disabled", is_asleep);
+}
+
+async function act(action, place, name, done, button) {
+  if (button.getAttribute("aria-disabled") === "true") return;
+  write(byId("done"), "");
+  try {
+    await ask({ [action]: place });
+    write(byId("done"), done && `“${name}” ${done}`);
+  } catch (error) {
+    write(byId("done"), `“${name}”: ${error.message}`);
+  }
+  await look().catch(() => {});
+}
+
+/** The names of the sites, as they are on the page. */
+let order = [];
+
+/** While somebody points at the list or goes through it with the keyboard, no button may move. */
+function sort(sites) {
   const list = byId("sites");
-  while (list.rows.length > sites.length) list.lastElementChild.remove();
-  while (list.rows.length < sites.length) list.append(newRow());
-  sites.forEach((site, index) => {
-    const [name, tabCount, memory] = list.rows[index].cells;
-    write(name.firstElementChild, site.name);
-    write(name.lastElementChild, reason(site));
-    write(tabCount, tabs(site));
-    write(memory, size(site.bytes));
+  if (list.matches(":hover") || list.querySelector(":focus-visible")) {
+    const place = ({ name }) => (order.includes(name) ? order.indexOf(name) : order.length);
+    sites.sort((one, other) => place(one) - place(other));
+  }
+  order = sites.map((site) => site.name);
+}
+
+function show({ sites, browser }) {
+  sort(sites);
+  const list = byId("sites");
+  const before = new Map([...list.rows].map((row) => [row.dataset.key, row]));
+  const focused = list.querySelector(":focus");
+  const alike = () => [...list.querySelectorAll(`[name=${focused.name}]`)];
+  const index = focused && alike().indexOf(focused);
+
+  const rows = [];
+  const add = (key, make, fill, content) => {
+    const row = before.get(key) ?? make();
+    row.dataset.key = key;
+    fill(row, content);
+    rows.push(row);
+  };
+  for (const site of sites) {
+    // No place of a tab looks like that.
+    add(`site ${site.name}`, newSite, fillSite, site);
+    for (const tab of site.tabs) add(JSON.stringify(tab.place), newTab, fillTab, tab);
+  }
+  for (const row of before.values()) if (!rows.includes(row)) row.remove();
+  rows.forEach((row, at) => {
+    if (list.rows[at] !== row) list.insertBefore(row, list.rows[at] ?? null);
   });
+  if (focused && document.activeElement !== focused) {
+    // Its row has moved or gone. Then the next one takes its place.
+    const next = focused.isConnected ? focused : alike()[index] ?? alike().at(-1) ?? byId("title");
+    next.focus();
+  }
   write(byId("browser"), size(browser));
 }
 
+let looks = 0;
+
 async function look() {
-  const answer = await fetch("/_ask?" + encodeURIComponent('"list"'));
-  const content = await answer.json();
-  if (content.error) throw new Error(content.error);
-  show(content);
+  const number = ++looks;
+  const content = await ask("list");
+  // Otherwise a newer look is on its way, which knows what a button has done.
+  if (number === looks) show(content);
 }
 
 /** One look after the other, and none while nobody can see it. */
