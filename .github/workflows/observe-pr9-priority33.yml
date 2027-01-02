@@ -1,0 +1,57 @@
+name: Count alternate page-local compiler queue decisions on Preview 33
+on:
+  push:
+    branches: [bench/pr9-native-training33]
+    paths: [.github/workflows/observe-pr9-priority33.yml]
+permissions:
+  contents: read
+jobs:
+  observe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 115
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 1ad955cee212ed056e0666e54e1c7f52713c2bf2
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: |
+            tools
+            tests
+            pages
+            metrics
+          persist-credentials: false
+      - name: Build original scheduling with counters for competing admissions
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir results
+          python3 -B harness/tools/observe_pr9_priority33.py overlay
+          cd source
+          echo '55ddc4f8201d9e8909f1c6b31691c93ce6980593a42e5e1a3d0e02be7a9601af  Cargo.lock' | sha256sum -c -
+          git diff --exit-code -- Cargo.lock js/Cargo.toml Cargo.toml
+          git diff > ../results/observer.patch
+          python3 packaging/profile/build.py --profile preview --locked --bin sanderling
+          cmp target/profile/often.profdata <(xz -dc packaging/profile/linux.profdata.xz)
+          sha256sum target/preview/sanderling > ../results/executable.sha256
+          cp -a lists target/preview/
+          mkdir -p target/preview/extensions
+          cp packaging/extensions.txt target/preview/extensions/README.txt
+      - name: Record choices in fresh processes on the original pages
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+          xvfb-run -a -s '-screen 0 1440x1000x24' python3 -uB harness/tools/observe_pr9_priority33.py observe
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr9-compiler-queue33
+          path: results/
+          if-no-files-found: error
+          retention-days: 14
