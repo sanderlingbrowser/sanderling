@@ -1,0 +1,70 @@
+name: Count fixed named property slots across independent real applications
+on:
+  push:
+    branches: [bench/pr9-cpu33]
+    paths:
+      - .github/workflows/count-pr9-named-reads33.yml
+      - tools/count_pr9_named_reads33.py
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: |
+            tools
+            pages
+            metrics
+            tests
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: source
+          ref: 1a2a40a1699d8a8e1d2599d49b96869e168baec9
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: WebKit/Speedometer
+          ref: 1386415be8fef2f6b6bbdbe1828872471c5d802a
+          path: benchmark
+          sparse-checkout: |
+            resources/todomvc
+          persist-credentials: false
+      - name: Build the counter observer on the exact named-read candidate
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir results
+          python3 -B harness/tools/count_pr9_named_reads33.py overlay
+          cd source
+          git rev-parse HEAD > ../results/revision.txt
+          rustc -vV | tee ../results/rust.txt | grep 09a4ad6b65feb4e363c5625faf96a1e53db026b5
+          echo '3dc26160db332153f8a411c10d9668c2c80dbeb7a59b93bbbd2e4069ba0f89e1  packaging/profile/linux.profdata.xz' | sha256sum -c -
+          python3 packaging/profile/build.py --profile preview --locked --bin sanderling
+          cmp target/profile/often.profdata <(xz -dc packaging/profile/linux.profdata.xz)
+          git diff --exit-code -- Cargo.toml Cargo.lock js/Cargo.toml
+          sha256sum target/preview/sanderling Cargo.lock > ../results/observer.sha256
+          cp -a lists target/preview/
+          mkdir -p target/preview/extensions
+          cp packaging/extensions.txt target/preview/extensions/README.txt
+      - name: Inspect property-read counts on original workloads, VanillaJS, React and Vue
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+          xvfb-run -a -s '-screen 0 1440x1000x24' python3 -uB harness/tools/count_pr9_named_reads33.py measure
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr9-runtime-named-read-census33
+          path: results/
+          retention-days: 14
+          if-no-files-found: error
