@@ -1,0 +1,14 @@
+name: Build PR 9 plain ad-filter rule classifier
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/build-pr9-filters33.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '33'
+      revision: 3d91e2f968285672b9b14392797fe86fd903f285
+      artifact: linux-pr9-filters33

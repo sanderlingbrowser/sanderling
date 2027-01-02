@@ -1,0 +1,14 @@
+name: Build PR 9 current main with JSON transitions
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/build-pr9-base33.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '33'
+      revision: ca73d742a269f540bfb250790c11bf6b3ba94d6a
+      artifact: linux-pr9-base33
