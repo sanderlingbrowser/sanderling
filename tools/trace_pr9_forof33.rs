@@ -70,6 +70,8 @@ fn main() {
     }
     fs::write(dir.join("counts.tsv"), counts).unwrap();
     println!("per-op {ops:?}");
-    assert_eq!(PR9_ADD_PC[0].load(std::sync::atomic::Ordering::Relaxed), 6000);
+    // Later calls may enter past ContextOf. Every call starts this iterator and returns.
+    assert_eq!(ops["IteratorStart"], 6000);
+    assert_eq!(ops["Return"], 6000);
     assert_eq!(ops["IteratorNext"], 36000);
 }
