@@ -564,6 +564,8 @@ pub struct Helpers {
     view: Answer,
     /// [`j8framework::Reads::WORKS`].
     works: [Work; j8framework::Reads::WORKS.len()],
+    /// Cached Object.keys length for this callee and argument, or UNINIT to run the call and read normally.
+    keys_length: Answer,
 }
 
 impl Helpers {
@@ -623,6 +625,7 @@ impl Helpers {
     pub const AHEAD_OF: usize = core::mem::offset_of!(Self, ahead_of);
     pub const VIEW: usize = core::mem::offset_of!(Self, view);
     pub const WORKS: usize = core::mem::offset_of!(Self, works);
+    pub const KEYS_LENGTH: usize = core::mem::offset_of!(Self, keys_length);
     pub const ARGUMENT: usize = core::mem::offset_of!(Self, argument);
     pub const NAMES: usize = core::mem::offset_of!(Self, names);
     /// Where the instruction is in what [`Self::find_in`] gets, above the address of the function's data.
@@ -649,7 +652,7 @@ impl Helpers {
     }
 }
 
-static HELPERS: Helpers = Helpers { same_text, call: Executor::machine_call, construct: Executor::machine_construct, getter: Executor::machine_getter, find: Executor::machine_find, find_in: Executor::machine_find_in, import, leave: Executor::machine_return, global, global_of, site: Executor::machine_site, apart: Executor::machine_apart, stray: Executor::machine_stray, missed: Executor::machine_missed, misses: Executor::machine_misses, length: Executor::machine_length, spread: Executor::machine_spread, quick: Executor::machine_quick, next: Executor::machine_next, join, add, order, entry, yields: Executor::machine_yields, waits: Executor::machine_waits, keyed: Executor::machine_keyed::<true>, keyed_other: Executor::machine_keyed::<false>, argument: Executor::machine_argument, names, owns, set_keyed: Executor::machine_set_keyed, room: Executor::machine_room, has, instance, loosely, answers: [answer::<0>, answer::<1>, answer::<2>, answer::<3>, answer::<4>, answer::<5>, answer::<6>, answer::<7>, answer::<8>, answer::<9>, answer::<10>, answer::<11>, answer::<12>, answer::<13>], reach, direct, ahead, ahead_of, view, works: [work::<0>, work::<1>, work::<2>, work::<3>, work::<4>, work::<5>, work::<6>, work::<7>, work::<8>, work::<9>, work::<10>, work::<11>, work::<12>, work::<13>, work::<14>, work::<15>] };
+static HELPERS: Helpers = Helpers { same_text, call: Executor::machine_call, construct: Executor::machine_construct, getter: Executor::machine_getter, find: Executor::machine_find, find_in: Executor::machine_find_in, import, leave: Executor::machine_return, global, global_of, site: Executor::machine_site, apart: Executor::machine_apart, stray: Executor::machine_stray, missed: Executor::machine_missed, misses: Executor::machine_misses, length: Executor::machine_length, spread: Executor::machine_spread, quick: Executor::machine_quick, next: Executor::machine_next, join, add, order, entry, yields: Executor::machine_yields, waits: Executor::machine_waits, keyed: Executor::machine_keyed::<true>, keyed_other: Executor::machine_keyed::<false>, argument: Executor::machine_argument, names, owns, set_keyed: Executor::machine_set_keyed, room: Executor::machine_room, has, instance, loosely, answers: [answer::<0>, answer::<1>, answer::<2>, answer::<3>, answer::<4>, answer::<5>, answer::<6>, answer::<7>, answer::<8>, answer::<9>, answer::<10>, answer::<11>, answer::<12>, answer::<13>], reach, direct, ahead, ahead_of, view, works: [work::<0>, work::<1>, work::<2>, work::<3>, work::<4>, work::<5>, work::<6>, work::<7>, work::<8>, work::<9>, work::<10>, work::<11>, work::<12>, work::<13>, work::<14>, work::<15>], keys_length };
 
 native! {
     /// See [`Helpers::answers`]: the one with number `WHICH`. It runs no script, collects nothing and changes nothing that a script can see.
@@ -671,6 +674,15 @@ native! {
         }
         let known = exe.lookups.has_keyed(a, of, key).or_else(|| a.find_keyed(of.as_object()?, key).map(|found| found.is_some()));
         known.map_or(ValueBits::UNINIT, |has| j8framework::Value::from(has).bits())
+    }
+}
+
+native! {
+    /// See [`Helpers::keys_length`].
+    fn keys_length[](ctx: *mut MachineCtx, callee: u64, argument: u64) -> u64 {
+        // SAFETY: generated code passes two live values. The cache lookup neither runs script nor collects.
+        let (a, callee, value) = unsafe { (&*(*ctx).a.cast::<Scope<'_, '_>>(), j8framework::Value::from_bits(callee), j8framework::Value::from_bits(argument)) };
+        a.cached_object_keys_length(callee, value).map_or(ValueBits::UNINIT, |n| j8framework::Value::Number(f64::from(n)).bits())
     }
 }
 

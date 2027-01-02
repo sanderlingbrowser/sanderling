@@ -144,6 +144,8 @@ pub struct Context<'scope> {
     pub regexp_pristine: Cow<'scope, Option<RegExpPristine<'scope>>>,
     pub regexp_literal: Cow<'scope, crate::Static<Option<RegExpLiteral>>>,
     pub fast_builtins: Cow<'scope, crate::Static<FastTable>>,
+    /// The original Object.keys function of this realm.
+    pub object_keys: Cow<'scope, Option<JsObject<'scope>>>,
     /// `Array.prototype[Symbol.iterator]` as it was made.
     pub array_values: Cow<'scope, Option<JsObject<'scope>>>,
     /// `[Symbol.iterator]` of the prototypes of strings, maps and sets as it was made.
@@ -623,6 +625,7 @@ impl<'scope> Context<'scope> {
             regexp_pristine: Cow::new(mc, None),
             regexp_literal: Cow::new(mc, crate::Static(None)),
             fast_builtins: Cow::new(mc, crate::Static(FastTable::default())),
+            object_keys: Cow::new(mc, None),
             array_values: Cow::new(mc, None),
             walkers: Cow::new(mc, [None; 3]),
             twins: Cow::new(mc, None),

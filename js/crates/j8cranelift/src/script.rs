@@ -996,6 +996,10 @@ impl Shape {
                     jumps.entry(pc).or_default().push(t);
                 }
             }
+            if Script::consumes_keys_length(source, pc, w) {
+                starts.insert(pc + 2);
+                jumps.entry(pc).or_default().push(pc + 2);
+            }
             if op == Op::SuspendGenerator && apart {
                 // Whoever resumes the function does the instruction after this one, which takes the registers back.
                 entries.insert(pc + 2);
@@ -5821,6 +5825,18 @@ impl<'a> Script<'a> {
         w.a() > 0 && Self::method(source, pc, w) == Some("charCodeAt")
     }
 
+    /// The immediately following instruction consumes and overwrites the entire result of this call.
+    fn consumes_keys_length(source: &Source, pc: usize, w: Insn) -> bool {
+        let result = match w.op() {
+            Some(Op::Call) => w.d(),
+            Some(Op::CallNamed) => w.b(),
+            _ => return false,
+        };
+        let Some(&read) = source.code.insns.get(pc + 1) else { return false };
+        w.a() == 1 && pc + 2 < source.code.insns.len() && read.op() == Some(Op::GetNamed) && read.a() == result && read.d() == result
+            && Self::text_of(source, read.b()) == Some("length") && Self::method(source, pc, w) == Some("keys")
+    }
+
     /// The name of the method that the call `w` at `pc` is likely to be of. If its arguments take more than a few moves, the method was read before them.
     fn method<'s>(source: &'s Source, pc: usize, w: Insn) -> Option<&'s str> {
         let name = match w.op()? {
@@ -6210,6 +6226,19 @@ impl<'a> Script<'a> {
     /// Does what the call `w` is for, without the call, if `callee` is a native that can. Else control goes on at `other`.
     fn quick(&mut self, w: Insn, callee: Value, ret: usize, other: Block) -> Option<()> {
         let win = self.first() + usize::from(w.b());
+        if Self::consumes_keys_length(self.source, self.pc, w) {
+            let ordinary = self.block();
+            let argument = self.word(win + 2);
+            let helper = self.helper(Helpers::KEYS_LENGTH);
+            let length = self.native(self.answer, helper, callee, Some(argument));
+            let known = self.b.ins().icmp_imm_s(IntCC::NotEqual, length, ValueBits::UNINIT.cast_signed());
+            self.need(known, ordinary);
+            let before = self.state();
+            self.put(ret, length, Known { word: Some(length), ..Known::default() });
+            self.goto(self.pc + 2)?;
+            self.b.switch_to_block(ordinary);
+            self.restore(before);
+        }
         let quick = self.source.shapes(self.pc).map_or(0, |shapes| shapes.quick);
         if quick > 0 {
             let known = self.reach(quick);
