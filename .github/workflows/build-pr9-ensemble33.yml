@@ -1,0 +1,16 @@
+name: Build PR 9 combined sealed image and JavaScript improvements
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/build-pr9-ensemble33.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '33'
+      revision: d36c7cf50ab0eadad0db7a84943a40ac4b703279
+      artifact: linux-pr9-ensemble33
+      bundle_filter_image: true
+      seal_filter_image: true
