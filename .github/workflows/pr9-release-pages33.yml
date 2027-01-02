@@ -1,0 +1,37 @@
+name: Locate pricing and reports changes across eight shipped Linux previews
+on:
+  push:
+    branches: [bench/pr9-native-training33]
+    paths: [.github/workflows/pr9-release-pages33.yml]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        worker: [0, 1]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            tools
+            tests
+            metrics
+            pages
+          persist-credentials: false
+      - name: Compare exact release downloads on the same worker
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+          xvfb-run -a -s '-screen 0 1440x1000x24' python3 -uB tools/pr9_release_pages33.py "${{ matrix.worker }}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr9-release-timeline-${{ matrix.worker }}
+          path: results/
+          if-no-files-found: error
+          retention-days: 30
