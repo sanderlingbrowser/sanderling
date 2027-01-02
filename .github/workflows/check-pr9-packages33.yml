@@ -1,0 +1,72 @@
+name: Extract actual x64 release formats and verify their installed filter seal
+on:
+  push:
+    branches: [bench/pr9-package-proof33]
+    paths: [.github/workflows/check-pr9-packages33.yml, tools/check_pr9_package_formats33.py]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: tools
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 04a64089864d85d966aae7f9469cf58de1c894b8
+          path: base
+          persist-credentials: false
+      - name: Install the real packaging utilities and fetch the pinned ELF
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir results input
+          git -C base diff --exit-code ab78daef3f912a43a65c4b240ba32f567aae01fc HEAD -- src Cargo.toml Cargo.lock || {
+            git -C base fetch --depth=1 origin ab78daef3f912a43a65c4b240ba32f567aae01fc
+            git -C base diff --exit-code ab78daef3f912a43a65c4b240ba32f567aae01fc HEAD -- src Cargo.toml Cargo.lock
+          }
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18452189888/zip" > input.zip
+          echo '4423ea386c7845330d6fe3f77f7704c76b5a920f1cfaa829f99bcc6d2cc5ddc8  input.zip' | sha256sum -c -
+          unzip -q input.zip -d input
+          (cd input && sha256sum -c filter-image.sha256 && sha256sum -c builds.sha256)
+          echo '44f7b9f54f038fdd0998c0cccb664a4c1ac49f3bb114f5e5938d813193539cf6  input/sanderling' | sha256sum -c -
+          git -C base rev-parse HEAD > results/packaging-revision.txt
+          cp input/{revision.txt,filter-image.sha256} results/
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends rpm rpm2cpio cpio squashfs-tools flatpak flatpak-builder ostree dbus-x11 gnupg
+      - name: Fetch the release's license inventory tool when available
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/EmbarkStudios/cargo-about/releases/tags/0.9.3 > "$RUNNER_TEMP/about-release.json"
+          selection=$(jq -c '[.assets[] | select(.name|test("^cargo-about-0.9.3-x86_64-unknown-linux-(gnu|musl)\\.tar\\.gz$"))][0] // empty' "$RUNNER_TEMP/about-release.json")
+          if [ -n "$selection" ] && jq -e '.digest | startswith("sha256:")' <<< "$selection" >/dev/null; then
+            gh api -H "Accept: application/octet-stream" "repos/EmbarkStudios/cargo-about/releases/assets/$(jq -r .id <<< "$selection")" > "$RUNNER_TEMP/about.tar.gz"
+            echo "$(jq -r '.digest|sub("^sha256:";"")' <<< "$selection")  $RUNNER_TEMP/about.tar.gz" | sha256sum -c -
+            mkdir "$RUNNER_TEMP/about" "$RUNNER_TEMP/about-bin"
+            tar -xzf "$RUNNER_TEMP/about.tar.gz" -C "$RUNNER_TEMP/about"
+            cp "$(find "$RUNNER_TEMP/about" -type f -name cargo-about -print -quit)" "$RUNNER_TEMP/about-bin/cargo-about"
+            chmod +x "$RUNNER_TEMP/about-bin/cargo-about"
+            echo "$RUNNER_TEMP/about-bin" >> "$GITHUB_PATH"
+          fi
+      - name: Build, extract and check native packages from release inputs
+        run: python3 -uB harness/tools/check_pr9_package_formats33.py
+      - name: Verify the Flatpak export and try the full release manifest
+        run: |
+          set -euo pipefail
+          dbus-run-session -- bash harness/tools/check_pr9_flatpak33.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr9-native-installed-package-proof33
+          path: results/
+          retention-days: 14
+          if-no-files-found: error
