@@ -107,6 +107,7 @@ pub use servo_constellation::{
     processes_with_stored_machine_code, save_machine_code, stop_keeping_machine_code,
     turn_off_stored_machine_code,
 };
+pub use servo_constellation_traits::{PageRole, ProcessOwner, ProcessUse};
 pub use servo_geometry::{
     DeviceIndependentIntRect, DeviceIndependentPixel, convert_rect_to_css_pixel,
 };

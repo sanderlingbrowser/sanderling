@@ -70,6 +70,8 @@ Files can be dragged from other programs onto a page that takes them, such as an
 
 Ctrl+, or "Settings" in the menu button opens the settings, a page at `sanderling://settings`. What it changes is in `settings.json`, in the data folder. `src/settings_page/` has the page and `src/browser/settings_page.rs` what it does. Web pages and extensions can neither open nor ask it.
 
+"Memory used by sites" in the menu button opens `sanderling://memory`. It lists the open sites with their tabs and the memory that belongs to their processes alone, the largest first. That is by site and not by tab, because tabs of a site can share a process. A site that is only in a frame, or only kept for going back to it, is there too, and says so. "Browser" is all the rest. It measures every two seconds, and only while the page is in view. Private windows are never listed. `src/memory_page/` has the page and `src/browser/memory_page.rs` what it shows.
+
 A new start opens a window as large as the one that was used last, and maximized if that one was (`window_size` and `is_maximized` in `settings.json`). On a smaller screen it is no larger than the screen. The very first window is 1280 x 800, or maximized if the screen is no larger than that.
 
 "Privacy and security" there lists the sites that keep something on this computer. It deletes the cookies, storage, databases, caches and service workers of one site or of all, also from the disk. That signs you out. Extensions keep their data. A page that is still open can store something again.

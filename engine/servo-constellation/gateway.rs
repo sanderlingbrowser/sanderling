@@ -91,7 +91,8 @@ use servo_base::generic_channel::{
 use servo_base::id::{BrowsingContextId, PipelineId, ScriptEventLoopId, WebViewId};
 use servo_config::pref;
 use servo_constellation_traits::{
-    IFrameLoadInfoWithData, LoadData, LoadOrigin, ScriptToConstellationMessage, StoredMachineCode,
+    IFrameLoadInfoWithData, LoadData, LoadOrigin, ProcessOwner, ScriptToConstellationMessage,
+    StoredMachineCode,
 };
 use servo_url::origin::{BROWSER_SCHEME, EXTENSION_SCHEME};
 use servo_url::{Host, ImmutableOrigin, ServoUrl};
@@ -317,6 +318,21 @@ impl Rights {
                 ..Default::default()
             })),
             webviews: WebViews::default(),
+        }
+    }
+
+    /// Whose pages the process has, for the user.
+    pub(crate) fn owner(&self) -> ProcessOwner {
+        match &self.kind {
+            Kind::Extension(id) => ProcessOwner::Extension(id.clone()),
+            Kind::Files => ProcessOwner::Files,
+            Kind::Browser => ProcessOwner::Browser,
+            Kind::Web => {
+                let known = self.known.read();
+                // There is never more than one, see `has_room_for`.
+                let site = known.sites.iter().chain(&known.sandboxed_sites).next();
+                site.map_or(ProcessOwner::Nobody, |site| ProcessOwner::Site(site.to_string()))
+            },
         }
     }
 

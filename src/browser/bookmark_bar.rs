@@ -84,6 +84,8 @@ pub enum Choice {
     Forget(String),
     /// Opens the page for reporting a problem.
     Report,
+    /// Opens the page with the memory of each site.
+    ShowMemory,
     ToggleUpdates,
     WhatsNew,
     /// Ends the browser and starts the new version with the same tabs.
@@ -555,6 +557,7 @@ impl Browser {
             Choice::ToggleUpdates => self.toggle_updates(),
             Choice::WhatsNew => self.show_news(),
             Choice::Report => self.report_problem(Kind::Site),
+            Choice::ShowMemory => self.open_memory(),
             Choice::Restart => self.restart(),
             Choice::OpenSettings(part) => self.open_settings(part),
             Choice::ShowDownloads => self.show_downloads(),

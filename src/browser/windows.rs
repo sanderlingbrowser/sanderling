@@ -91,7 +91,8 @@ pub struct Shared {
     pub bookmarks_from: Cell<Option<u64>>,
     /// What pages for reporting a problem are about, by the number in their address.
     pub problems: RefCell<Vec<(u64, Problem)>>,
-    /// What pages with the settings ask, and those for reporting a problem.
+    /// What pages with the settings ask, those for reporting a problem, and those with the
+    /// memory of each site.
     pub questions: Receiver<Question>,
     /// Whether they show something that has changed since.
     pub are_settings_stale: Cell<bool>,

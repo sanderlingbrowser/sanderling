@@ -88,7 +88,7 @@ use servo_constellation::{
 };
 #[cfg(feature = "multiprocess")]
 use servo_constellation::{FromScriptLogger, NewScriptEventLoopProcessInfo};
-use servo_constellation_traits::EmbedderToConstellationMessage;
+use servo_constellation_traits::{EmbedderToConstellationMessage, ProcessUse};
 #[cfg(feature = "multiprocess")]
 use servo_constellation_traits::ScriptToConstellationSender;
 use servo_geometry::{
@@ -1526,6 +1526,16 @@ impl Servo {
         self.0
             .constellation_proxy
             .send(EmbedderToConstellationMessage::CreateMemoryReport(snd));
+    }
+
+    /// Added for Sanderling: asks which processes there are, and whose pages they have. The answer
+    /// comes later.
+    pub fn list_processes(&self) -> std::sync::mpsc::Receiver<Vec<ProcessUse>> {
+        let (sender, processes) = std::sync::mpsc::channel();
+        self.0
+            .constellation_proxy
+            .send(EmbedderToConstellationMessage::ListProcesses(sender));
+        processes
     }
 
     pub fn execute_webdriver_command(&self, command: WebDriverCommandMsg) {

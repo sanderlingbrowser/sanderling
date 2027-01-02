@@ -505,7 +505,7 @@ pub struct Decoders {
 
 /// Starts such a process, which has to call [`serve_decoders`] with the other end of
 /// [`Decoders::jobs`].
-pub type StartDecoders = fn() -> Option<Decoders>;
+pub type StartDecoders = Box<dyn Fn() -> Option<Decoders> + Send + Sync>;
 
 /// Something that a process with decoders has to do.
 #[derive(Deserialize, Serialize)]
