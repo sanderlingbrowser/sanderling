@@ -571,7 +571,7 @@ impl<'scope> Scope<'scope, '_> {
 
     /// The length the original Object.keys would return if its private cache already has the names.
     pub fn cached_object_keys_length(&self, callee: Value<'scope>, value: Value<'scope>) -> Option<u32> {
-        let original = (*self.context.object_keys.get())?;
+        let original = self.mc.upgrade(self.context.object_keys.get().as_ref()?)?;
         let object = value.as_object()?;
         if Value::from(original).bits() != callee.bits() || !object.has_ordinary_properties() || object.get().owner() != self.mc.owner() {
             return None;
