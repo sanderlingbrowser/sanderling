@@ -44,7 +44,10 @@ def stage():
     with ZipFile("fixed.zip") as z:
         assert z.read("revision.txt").decode().strip()=="1a2a40a1699d8a8e1d2599d49b96869e168baec9"
         assert z.read("builds.sha256").decode().split()==[F,"sanderling"]
-        assert "3dc26160db332153f8a411c10d9668c2c80dbeb7a59b93bbbd2e4069ba0f89e1" in z.read("inputs.sha256").decode()
+        selected = [row.split() for row in z.read("selected-profile.sha256").decode().splitlines()]
+        assert ["3dc26160db332153f8a411c10d9668c2c80dbeb7a59b93bbbd2e4069ba0f89e1","packaging/profile/linux.profdata.xz"] in selected
+        assert z.read("inputs.sha256")==Path("inputs/X/inputs.sha256").read_bytes()
+        assert z.read("selected-profile.sha256")==Path("inputs/X/selected-profile.sha256").read_bytes()
         target=Path("engines/F/sanderling");shutil.copytree(apps["X"].parent,target.parent)
         target.write_bytes(z.read("sanderling"));target.chmod(0o755);apps["F"]=target
     assert {k:digest(v) for k,v in apps.items()}==HASHES
