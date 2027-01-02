@@ -1,0 +1,50 @@
+name: Filter index checks
+on:
+  push:
+    branches: [codex/compact-filter-index]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: src/ad_block
+          fetch-depth: 3
+      - name: Test the exact module and measure index storage
+        run: |
+          set -euo pipefail
+          rustc -V
+          rustc --edition=2024 --test -O src/ad_block/sorted.rs -o "$RUNNER_TEMP/tests"
+          "$RUNNER_TEMP/tests"
+          git show 8dd6e6d32545c5a175ae324498587f419057a8ca:src/ad_block/sorted.rs > "$RUNNER_TEMP/before.rs"
+          cp src/ad_block/sorted.rs "$RUNNER_TEMP/after.rs"
+          cd "$RUNNER_TEMP"
+          for version in before after; do
+            cat >> "$version.rs" <<'RS'
+          fn main() {
+              for n in [0u64, 1, 32, 256, 1024, 5000, 32768, 100000] {
+                  let keys: Vec<_> = (0..n).map(|i| i.wrapping_mul(0x9e3779b97f4a7c15)).collect();
+                  let index = Hashes::new(keys.clone());
+                  let mut hits = 0;
+                  let mut samples = Vec::new();
+                  for _ in 0..9 {
+                      let started = std::time::Instant::now();
+                      for i in 0..500_000u64 {
+                          let hash = (i % (n.max(1) * 2)).wrapping_mul(0x9e3779b97f4a7c15);
+                          hits += std::hint::black_box(index.contains(std::hint::black_box(hash))) as usize;
+                      }
+                      samples.push(started.elapsed().as_micros());
+                  }
+                  samples.sort();
+                  println!("rows={n} index_bytes={} lookup_us={} hits={hits}", std::mem::size_of_val(&*index.starts), samples[4]);
+              }
+          }
+          RS
+            rustc --edition=2024 -O "$version.rs" -o "$version"
+            echo "$version"
+            "./$version"
+          done
