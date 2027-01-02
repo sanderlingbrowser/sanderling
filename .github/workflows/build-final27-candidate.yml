@@ -118,6 +118,9 @@ jobs:
             28)
               lock=55a0aa7e318067394f41f738e4e914f324034e66068656bd397c62eb8076e2e7
               profile=6f9329f7f2642feee2ecc37947545700a0c054ab062c945addd07052ce57dc59 ;;
+            33)
+              lock=55ddc4f8201d9e8909f1c6b31691c93ce6980593a42e5e1a3d0e02be7a9601af
+              profile=570aac9e89838b72dc7472216a6597bfc586f5b1d7b31a3e8d74afe0653b0d51 ;;
             *) echo "Unsupported preview $RELEASE" >&2; exit 1 ;;
           esac
           grep -Fqx "$lock  Cargo.lock" output/inputs.sha256
@@ -194,7 +197,7 @@ jobs:
           export RUSTC_WRAPPER="$PWD/target/profile/wrapper"
           export PROFILE_USE="$PWD/target/profile/often.profdata"
           suites=(agent line_clamp root_container debugger recording selectors stylesheets moves)
-          if [[ "$RELEASE" == 28 ]]; then suites+=(fixed_tables resting_tabs); fi
+          if [[ "$RELEASE" == 28 || "$RELEASE" == 33 ]]; then suites+=(fixed_tables resting_tabs); fi
           test_args=()
           for suite in "${suites[@]}"; do test_args+=(--test "$suite"); done
           export TEST_SUITES="${suites[*]}"

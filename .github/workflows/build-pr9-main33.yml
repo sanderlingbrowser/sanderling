@@ -1,0 +1,14 @@
+name: Build unmodified main for PR 9
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/build-pr9-main33.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '33'
+      revision: c7c8cb551d60ea53be5d2e0e5adff9bd6ed862bd
+      artifact: linux-pr9-main33
