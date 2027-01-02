@@ -18,14 +18,14 @@ def wait(data, mode, deadline):
         receipt = get("runs/" + run)
         if receipt["id"] != data["run"]:
             raise ValueError("Wrong build receipt")
-        if receipt["status"] == "completed":
-            if receipt["conclusion"] != "success":
-                raise RuntimeError(f"Build {run} ended with {receipt['conclusion']}")
-            return
         if mode == "artifact":
             artifacts = get(f"runs/{run}/artifacts?per_page=100")["artifacts"]
             if any(a["name"] == data["artifact"] and not a["expired"] for a in artifacts):
                 return
+        if receipt["status"] == "completed":
+            if receipt["conclusion"] != "success" or mode == "artifact":
+                raise RuntimeError(f"Build {run} ended with {receipt['conclusion']} without the requested gate")
+            return
         time.sleep(30)
     raise TimeoutError(f"Build {run} did not reach {mode}")
 

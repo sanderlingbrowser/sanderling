@@ -1,0 +1,18 @@
+name: Verify the original json binary on a fresh VM
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/recover-pr9-json33.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  test:
+    uses: ./.github/workflows/check-archived-preview28.yml
+    with:
+      revision: 84c0848d2227b0e2e91da464c8b3f98ac490f205
+      archive_id: '18445913271'
+      archive_sha256: b0f64778874a221c069bf788383c7db623ad596a8d1dc1f7ea54e09d9b81aa80
+      binary_sha256: 1e6563c63ac1a38b4eb403f6d1d4dde6e2a97184ebcf2f1beff470babf842f9a
+      artifact: linux-pr9-json33-recovered
+      linux_profile: 3dc26160db332153f8a411c10d9668c2c80dbeb7a59b93bbbd2e4069ba0f89e1

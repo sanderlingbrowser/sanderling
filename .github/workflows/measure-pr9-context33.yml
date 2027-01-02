@@ -1,4 +1,4 @@
-name: Compare PR 9 native compiler context reuse on Preview 33
+name: Compare PR 9 compiler contexts using the original packaged browsers
 on:
   push:
     branches: [bench/pr9-measure33]

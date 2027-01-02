@@ -17,6 +17,9 @@ on:
       artifact:
         required: true
         type: string
+      linux_profile:
+        type: string
+        default: ''
 permissions:
   contents: read
   actions: read
@@ -41,6 +44,7 @@ jobs:
           ARCHIVE_ID: ${{ inputs.archive_id }}
           ARCHIVE_SHA256: ${{ inputs.archive_sha256 }}
           BINARY_SHA256: ${{ inputs.binary_sha256 }}
+          LINUX_PROFILE: ${{ inputs.linux_profile }}
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -55,7 +59,13 @@ jobs:
           sha256sum -c output/inputs.sha256
           rustc -vV | grep 09a4ad6b65feb4e363c5625faf96a1e53db026b5
           mkdir -p target/profile
-          xz -dc packaging/profile/often.profdata.xz > target/profile/often.profdata
+          if [[ -n "$LINUX_PROFILE" ]]; then
+            echo "$LINUX_PROFILE  packaging/profile/linux.profdata.xz" | sha256sum -c -
+            xz -dc packaging/profile/linux.profdata.xz > target/profile/often.profdata
+            sha256sum -c output/selected-profile.sha256
+          else
+            xz -dc packaging/profile/often.profdata.xz > target/profile/often.profdata
+          fi
           rustc --edition 2024 -O -o target/profile/wrapper packaging/profile/wrapper.rs
       - name: Run the compiler and executor unit suites
         run: cargo test --manifest-path js/crates/j8framework/Cargo.toml --release -p j8builtins -p j8framework -p j8compiler -p j8executor --features j8framework/whole,hashbrown/default-hasher --lib
