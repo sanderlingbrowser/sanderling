@@ -1,15 +1,15 @@
-name: Read the JIT inline selection for the original report predicate
+name: Inspect the JIT inline decisions on existing report binaries
 on:
   push:
     branches: [bench/pr9-keys-sites33]
-    paths: [.github/workflows/probe-pr9-inline-metadata33.yml, tools/probe_pr9_inline_metadata.py, tools/probe_pr9_merge_layout.rs]
+    paths: [.github/workflows/probe-pr9-inline-metadata33.yml, tools/probe_pr9_inline_metadata.py, tools/pr9_read_inline_gdb.py]
 permissions:
   contents: read
   actions: read
 jobs:
   observe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 100
+    timeout-minutes: 85
     steps:
       - uses: actions/checkout@v4
         with:
@@ -21,58 +21,22 @@ jobs:
             tests
             pages
             metrics
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          ref: dc2930fe09e2e50e0d48304d973e8e6dfdf3e859
-          path: product
-      - name: Record compiler metadata layout and exact bytecode identities
-        run: |
-          set -euo pipefail
-          mkdir receipt
-          PYTHONPATH=tools python3 - <<'PY'
-          from pathlib import Path
-          from bench_engine import workload
-          html=workload("reports")[0]
-          Path("receipt/report.js").write_bytes(html.partition(b"<script>")[2].partition(b"</script>")[0])
-          PY
-          cat tools/probe_pr9_merge_layout.rs >> product/js/crates/j8cranelift/src/script.rs
-          echo '[dev-dependencies]' >> product/js/crates/j8cranelift/Cargo.toml
-          echo 'j8compiler.workspace = true' >> product/js/crates/j8cranelift/Cargo.toml
-          cp product/Cargo.lock product/js/Cargo.lock
-          export TWIN_SOURCE="$PWD/product/js/crates/j8executor/src/twins.js"
-          export REPORT_SOURCE="$PWD/receipt/report.js"
-          export CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
-          (cd product/js && cargo test -p j8cranelift -p j8framework -p j8executor --features j8framework/whole,hashbrown/default-hasher --lib -- script::pr9_merge_layout::exact --exact --nocapture) | tee receipt/layout.txt
-      - name: Install the release runtime and locate Linux perf
+      - name: Install the packaged runtime and native debugger
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install --no-install-recommends -y libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
-          find_perf() {
-            for p in /usr/lib/linux-tools/*/perf /usr/lib/linux-tools-*/perf /usr/lib/linux-azure-tools-*/perf; do
-              if [[ -x "$p" ]] && "$p" --version >/dev/null; then readlink -f "$p"; return 0; fi
-            done
-            return 1
-          }
-          if ! perf=$(find_perf); then
-            sudo apt-get install -y --no-install-recommends linux-tools-generic
-            perf=$(find_perf)
-          fi
-          test "$(stat -c %u "$perf")" = 0
-          sudo -n "$perf" stat -e cpu-clock:u -- true 2> /tmp/pr9-perf-stat.txt
-          "$perf" --version > /tmp/pr9-perf-version.txt
-          echo "PERF=$perf" >> "$GITHUB_ENV"
-      - name: Read the selector from the ordinary packages on the unmodified report
+          sudo apt-get install --no-install-recommends -y gdb libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+      - name: Read selected source identities at the compiled callee-slice boundary
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir receipt
           xvfb-run -a -s '-screen 0 1440x1000x24' python3 -Bu tools/probe_pr9_inline_metadata.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: pr9-every-inline-selection33
+          name: pr9-inline-decisions33
           path: receipt
           retention-days: 14
