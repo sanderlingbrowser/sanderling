@@ -1,0 +1,16 @@
+name: Build PR 9 combined native callbacks and pricing updates
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/build-pr9-combined33.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '33'
+      revision: 170743ec298c4beb7e69db9164181dd4500f2683
+      artifact: linux-pr9-combined33
+      bundle_filter_image: true
+      seal_filter_image: true
