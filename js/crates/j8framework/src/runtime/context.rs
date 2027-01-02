@@ -174,9 +174,8 @@ pub struct Context<'scope> {
     pub outer_global: Cow<'scope, Option<JsObject<'scope>>>,
     /// The shape of what `next` gives, `{ value, done }`, once there was one.
     pub(crate) result_shape: crate::HandleSlot<'scope, crate::Shape<'scope>>,
-    /// Last small JSON record in this realm. The traced slot keeps only the
-    /// immutable property layout, never a parsed object or its field values.
-    pub json_shape: crate::HandleSlot<'scope, crate::Shape<'scope>>,
+    /// A recent small JSON record layout whose keys can be matched literally, between quotes.
+    pub plain_json_shape: crate::HandleSlot<'scope, crate::Shape<'scope>>,
     /// The shape of the functions that [`Self::name_with`] made, once there was one.
     named_shape: crate::HandleSlot<'scope, crate::Shape<'scope>>,
     pub indexed_cache: AtomicU64,
@@ -639,7 +638,7 @@ impl<'scope> Context<'scope> {
             host: Cow::new(mc, None),
             outer_global: Cow::new(mc, None),
             result_shape: crate::HandleSlot::default(),
-            json_shape: crate::HandleSlot::default(),
+            plain_json_shape: crate::HandleSlot::default(),
             named_shape: crate::HandleSlot::default(),
             indexed_cache: AtomicU64::new(0),
             async_evaluation_order: AtomicU64::new(0),
