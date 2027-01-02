@@ -1905,6 +1905,41 @@ fn light['c, 'p, 'scope, 'x, 'b, const OP: u16](
 }
 }
 
+#[cfg(tail_calls)]
+impl<'scope> Core<'_, '_, 'scope, '_, '_> {
+    /// The next handler would read the length of a new, otherwise unobserved array.
+    /// Other entries to that bytecode still execute the original property load.
+    #[inline]
+    fn consume_keys_length(&mut self, st: &mut State<'scope>, prepared: &ExecutionData, w: Insn, dest: u16, insns: &[Insn], window: &Window<'scope>) -> bool {
+        let at = st.f().pc;
+        let Some(&read) = insns.get(at) else { return false };
+        if w.a() != 1 || read.op() != Some(Op::GetNamed) || read.d() != dest || read.a() != dest {
+            return false;
+        }
+        if self.exe.meter.is_some() || self.budget.left.is_some() || self.budget.tick <= 1
+            || self.budget.interrupted || self.budget.terminated
+            || self.exe.debug.is_some() || self.exe.tier.is_some() || self.a.profiler.is_enabled()
+            || self.generation != self.a.mc.generation() || prepared.records.get()
+            || prepared.handlers[at].get() != HandlerIndex::of(read, false) || !prepared.property_ic(at).met_list()
+            || !matches!(prepared.code.constants.get(usize::from(read.b())), Some(Constant::String(s)) if &**s == "length")
+        {
+            return false;
+        }
+        let callee = window.get(w.b());
+        let Some(n) = self.a.cached_object_keys_length(callee, window.get(w.b() + 2)) else { return false };
+        if self.budget.stop.is_set() {
+            return false;
+        }
+        Executor::record_call(self.a.mc.owner(), prepared, st.f().insn, callee, window.get(w.b() + 1));
+        window.set(dest, Value::Number(f64::from(n)));
+        let frame = st.f_mut();
+        frame.insn = at;
+        frame.pc = at + 1;
+        self.budget.tick -= 1;
+        true
+    }
+}
+
 /// A call of an engine's function with a quick way, which is in the first register of the window, by [`Op::Call`] or [`Op::CallNamed`]: that way. If it does
 /// not answer it did nothing, and [`handler`] goes on.
 #[cfg(tail_calls)]
@@ -1919,6 +1954,14 @@ fn quick_call['c, 'p, 'scope, 'x, 'b, const OP: u16](
     window: Window<'scope>,
     insns: &[Insn],
 ) -> Result<Flow<'scope>, Error> {
+    let dest = if const { OP == Op::Call.code() } { w.d() } else { w.b() };
+    if core.consume_keys_length(st, prepared, w, dest, insns, &window) {
+        if core.budget.poll_soon() {
+            return Ok(Flow::Frame);
+        }
+        next_in!(core, st, prepared, f, window, insns);
+        return Ok(Flow::Next);
+    }
     let (callee, this) = (window.get(w.b()), window.get(w.b() + 1));
     if let Some(native) = callee.as_object().filter(|&o| !core.a.is_elsewhere(o)).and_then(|o| o.get().fast_native())
         && let Some(quick) = native.quick
@@ -1926,7 +1969,7 @@ fn quick_call['c, 'p, 'scope, 'x, 'b, const OP: u16](
     {
         // SAFETY: it is the running frame, which nobody else looks at now. The function ran no script and collected nothing.
         Executor::record_call(core.a.mc.owner(), prepared, unsafe { f.as_ref() }.insn, callee, this);
-        window.set(if const { OP == Op::Call.code() } { w.d() } else { w.b() }, answer);
+        window.set(dest, answer);
         // As `Executor::served`.
         if core.budget.poll_soon() {
             return Ok(Flow::Frame);
