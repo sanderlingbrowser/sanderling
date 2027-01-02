@@ -2,7 +2,7 @@ name: Reduce the three completed fixed-slot pricing receipts
 on:
   push:
     branches: [bench/pr9-cpu33]
-    paths: [.github/workflows/review-pr9-fixed-pricing33.yml]
+    paths: [.github/workflows/review-pr9-fixed-pricing33.yml, tools/measure_pr9_fixed_pricing33.py]
 permissions:
   contents: read
   actions: read

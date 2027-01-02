@@ -91,7 +91,7 @@ def summarize():
     identities=[]
     for index in (1,2,3):
         job,=(j for j in jobs if j["name"]==f"price ({index})" and j["conclusion"]=="success")
-        logs=subprocess.check_output(["gh","api",repo+f"jobs/{job['id']}/logs"]).decode(errors="replace")
+        logs=subprocess.check_output(["gh","api","--allow-escape-sequences",repo+f"jobs/{job['id']}/logs"]).decode(errors="replace")
         guid,=re.findall(r"Worker ID: \{([a-f0-9-]{36})\}",logs)
         identities.append(dict(worker=index,job=job["id"],provisioner=guid,start=job["started_at"],end=job["completed_at"]))
     assert len({j["provisioner"] for j in identities})==3
