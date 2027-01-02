@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use servo::{EventLoopWaker as _, Sites};
 use url::Url;
+use winit::event_loop::ActiveEventLoop;
 
 use super::updating::{MOVE_IT, status_line};
 use super::windows::Shared;
@@ -136,11 +137,16 @@ fn passkeys() -> Value {
 
 impl App {
     /// Answers what pages with the settings have asked, and tells them if something has changed.
-    pub(super) fn answer_settings_pages(&mut self, shared: &Shared, has_update_news: bool) {
+    pub(super) fn answer_settings_pages(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        shared: &Shared,
+        has_update_news: bool,
+    ) {
         while let Ok(question) = shared.questions.try_recv() {
             if question.asker == Asker::Memory {
                 // About the tabs of all windows.
-                self.answer_memory(shared, question);
+                self.answer_memory(event_loop, shared, question);
                 continue;
             }
             let window = self
