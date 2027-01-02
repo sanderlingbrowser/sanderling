@@ -177,6 +177,7 @@ pub struct Context<'scope> {
     /// Last small JSON record in this realm. The traced slot keeps only the
     /// immutable property layout, never a parsed object or its field values.
     pub json_shape: crate::HandleSlot<'scope, crate::Shape<'scope>>,
+    pub(super) json_records: Slot<'scope, super::json_record::Records<'scope>>,
     /// The shape of the functions that [`Self::name_with`] made, once there was one.
     named_shape: crate::HandleSlot<'scope, crate::Shape<'scope>>,
     pub indexed_cache: AtomicU64,
@@ -640,6 +641,7 @@ impl<'scope> Context<'scope> {
             outer_global: Cow::new(mc, None),
             result_shape: crate::HandleSlot::default(),
             json_shape: crate::HandleSlot::default(),
+            json_records: Slot::default(),
             named_shape: crate::HandleSlot::default(),
             indexed_cache: AtomicU64::new(0),
             async_evaluation_order: AtomicU64::new(0),

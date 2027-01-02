@@ -4,6 +4,7 @@ mod context;
 mod engine;
 mod error;
 mod isolate;
+mod json_record;
 mod parallel;
 mod platform;
 mod profiler;
@@ -17,6 +18,7 @@ pub use engine::{ScriptKind, Source};
 pub use error::Error;
 pub(crate) use isolate::HeapLimit;
 pub use isolate::{CreateParams, HeapLimitCallback, HeapRoomCallback, Isolate, Parked};
+pub use json_record::JsonRecordProbe;
 #[cfg(all(target_os = "linux", feature = "crossheap"))]
 pub use isolate::{ErasedBrand, Shares};
 pub use parallel::Par;

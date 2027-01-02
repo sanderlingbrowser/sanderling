@@ -1234,11 +1234,23 @@ impl Json {
     fn parse<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let text = a.to_string(args.at(0))?;
         a.work(text.len() / 4)?;
+        let remember = if args.len() == 1 {
+            match a.json_record(&text)? {
+                j8framework::JsonRecordProbe::Hit(value) => return Ok(value),
+                j8framework::JsonRecordProbe::Repeated(place) => Some(place),
+                j8framework::JsonRecordProbe::Miss => None,
+            }
+        } else {
+            None
+        };
         let words = if text.len() < WORDS_FROM { Vec::new() } else { alloc::vec![None; WORDS_KEPT] };
         let mut p = Parser { a, text: &text, pos: 0, shapes: Vec::with_capacity(SHAPES_CACHED), expected: None, spare_pairs: Vec::new(), spare_items: Vec::new(), scratch: String::new(), words, lone: false };
         let v = p.value()?;
         if p.pos != text.len() {
             return Err(p.error("unexpected trailing input"));
+        }
+        if let Some(place) = remember {
+            place.remember(a, &text, v);
         }
         let reviver = args.at(1);
         if !a.is_callable(reviver) {
