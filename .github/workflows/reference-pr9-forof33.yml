@@ -1,0 +1,37 @@
+name: Verify synchronous and asynchronous for-of expectations in Node
+on:
+  push:
+    branches: [bench/pr9-package-proof33]
+    paths: [.github/workflows/reference-pr9-forof33.yml]
+permissions:
+  contents: read
+jobs:
+  reference:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 501baccf91a17ee2a180b2bfbdbdfe0ddc2c00f0
+          persist-credentials: false
+          sparse-checkout: tests
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Run the same fixture and allow real promise jobs to finish
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = 501baccf91a17ee2a180b2bfbdbdfe0ddc2c00f0
+          sha256sum tests/j8-for-of.js
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import {readFileSync} from 'node:fs';
+          import {runInThisContext} from 'node:vm';
+          globalThis.document = {};
+          const source = readFileSync("tests/j8-for-of.js", "utf8");
+          assert.equal(runInThisContext(source), "for of steps ok");
+          await new Promise(resolve => setImmediate(resolve));
+          assert.equal(globalThis.forOfAsyncState, "ok");
+          console.log(JSON.stringify({runtime:process.version, synchronous:"for of steps ok", asynchronous:globalThis.forOfAsyncState}));
+          JS
