@@ -170,6 +170,13 @@ impl Start {
                 let pace = Rc::new(Pace::new(is_working.clone())?);
                 let context = SoftwareRenderingContext::new_with_refresh_driver(size, pace)
                     .map_err(|error| format!("could not set up drawing: {error:?}"))?;
+                let context = if std::env::var_os("SANDERLING_DEFER_COMPOSITE").as_deref()
+                    == Some(std::ffi::OsStr::new("1"))
+                {
+                    context.defer_until_screenshot()
+                } else {
+                    context
+                };
                 (Rc::new(context), 1.0)
             }
         };
