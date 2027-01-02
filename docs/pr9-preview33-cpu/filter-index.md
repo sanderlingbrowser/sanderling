@@ -12,6 +12,21 @@ The process trace observed nine parser threads on ordinary text fallback and zer
 
 All eleven scenarios returned the expected JavaScript values and element heights, fetched the expected scripts, and produced a byte-identical 1280 × 900 RGB frame for their respective rule sets. The fixture included a blocked script, an allowed script, visible content and a box hidden by a real EasyList selector. Editing the list hid a second box and blocked another script. [Frames and syscall receipts](https://github.com/sanderlingbrowser/sanderling/actions/runs/53268351440/artifacts/18452828868)
 
-The native packager regenerated the 2,389,304-byte index in 0.196 seconds. Compressed independently with xz at level 6, it occupied 1,199,056 bytes. The original EasyList and EasyPrivacy text files also ship. The exact packaged executable has SHA-256 `44f7b9f54f038fdd0998c0cccb664a4c1ac49f3bb114f5e5938d813193539cf6`; the index has SHA-256 `89cc579e2df2425cc6da7d765515d55cdabf1f23bf6d1cf1dcf0a61f6b2fb081`. [Source](https://github.com/sanderlingbrowser/sanderling/commit/ab78daef3f912a43a65c4b240ba32f567aae01fc) · [Packaged executable and lists](https://github.com/sanderlingbrowser/sanderling/actions/runs/53266165791/artifacts/18452189888)
+The native packager regenerated the 2,389,304-byte index in 0.196 seconds. Compressed independently with xz at level 6, it occupied 1,199,056 bytes. The original EasyList and EasyPrivacy text files also ship. The exact packaged executable has SHA-256 `44f7b9f54f038fdd0998c0cccb664a4c1ac49f3bb114f5e5938d813193539cf6`. The index has SHA-256 `89cc579e2df2425cc6da7d765515d55cdabf1f23bf6d1cf1dcf0a61f6b2fb081`. [Source](https://github.com/sanderlingbrowser/sanderling/commit/ab78daef3f912a43a65c4b240ba32f567aae01fc) · [Packaged executable and lists](https://github.com/sanderlingbrowser/sanderling/actions/runs/53266165791/artifacts/18452189888)
 
 The earlier two-worker study using `--allow-ads` measured the potential cost of filtering on the original pricing and report pages. It showed a substantial removable navigation cost while report aggregation itself remained slower than the published PR. The unflagged business-page study compares the packaged index with both the shipped browser and the current PR. [Filter-cost diagnostic](https://github.com/sanderlingbrowser/sanderling/actions/runs/53264145418/artifacts/18452381123) · [Unflagged pricing and reports comparison](https://github.com/sanderlingbrowser/sanderling/actions/runs/53268494511)
+
+## Installed package verification
+
+The Ubuntu 24.04 host built each x64 format using the repository's writers and actual packaging tools. After extraction, each executable ran and reported its version. The executable, the packaged index and the original list files matched the inputs byte for byte. The license generator also ran on both the default x64 path and the explicit ARM64 path. The shipped ARM64 executable, staged on the x64 host, passed the release ABI check and retained SHA-256 `8325c41710d863b827a823b571647cb22d70026ebe5f8748a5fb9a2147435746`. The ARM package used its two source lists. [Extraction and ABI receipts](https://github.com/sanderlingbrowser/sanderling/actions/runs/53269084947/artifacts/18454256362)
+
+| x64 format | Extracted entry point | Package bytes |
+| --- | --- | ---: |
+| tar.xz | Sanderling binary in the archive directory | 58,523,632 |
+| Debian | `/usr/bin/sanderling` → `/usr/lib/sanderling/sanderling` | 59,050,444 |
+| RPM | `/usr/bin/sanderling` → `/usr/lib/sanderling/sanderling` | 63,497,630 |
+| AppImage | `AppRun` → `usr/lib/sanderling/sanderling` | 74,742,264 |
+
+Sanderling's release floor is glibc 2.35. The x64 executable used in these format and timing checks requires glibc 2.39. A separate native Ubuntu 22.04 job builds the integrated candidate with the locked release profile and runs the full release packager's compatibility gate. [Ubuntu 22.04 release build](https://github.com/sanderlingbrowser/sanderling/actions/runs/53270191267)
+
+Using the actual release Flatpak manifest and SDK 26.08, the catalog deployment script built a signed local repository and generated its static deltas. Checking out the resulting `x86_64/preview` ref at OSTree commit `673ff88aaf2c9fe06dd50715bf922edbe6615426a5c81111c98af1ab828ab701` recovered the same ELF and index digests. The deployment script's own check verified the seal against the installed files. [Signed Flatpak export and installed-byte receipts](https://github.com/sanderlingbrowser/sanderling/actions/runs/53270336917/artifacts/18454219150)
