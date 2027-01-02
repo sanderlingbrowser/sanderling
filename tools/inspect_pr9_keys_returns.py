@@ -124,7 +124,13 @@ def main():
             base_cmd = ["setpriv",f"--reuid={os.getuid()}",f"--regid={os.getgid()}","--init-groups","env","-i",*env,str(target),"--measure",url]
             report,_,expected = workload("reports")
             assert sha256(report).hexdigest()=="f1020c58a62618bd8376b1fd2d49837d79e8695e112fbe429f18302e550e0edb"
-            warm = b"<!doctype html><script>function f(x){return Object.keys(x).length}const q={a:1,b:2,c:3};let sum=0;for(let i=0;i<50000;++i)sum+=f(q);document.title=String(sum)</script>"
+            # The tiny expression may be compiled as an escaping result. This calibration retains both
+            # real consumers and changes only the width of validated records. Scored report bytes stay unchanged.
+            before = b'const KEYS = [...FLAGS, "platform", "version"];'
+            row = b"daily:true, monthly:i%6===0, new:false, day7:false, day30:false,"
+            assert report.count(before) == report.count(row) == 1
+            warm = report.replace(before, b'const KEYS = [...FLAGS, "platform", "version", "audit"];').replace(row,row + b" audit:true,")
+            (OUT/"calibration.sha256").write_text(sha256(warm).hexdigest())
             blank = b"<!doctype html><title>blank</title>"
             observations = []
             for block in range(3):
@@ -136,7 +142,7 @@ def main():
                     (OUT/f"{name}-{block}.log").write_text(proc.stderr)
                     assert proc.returncode==0,(name,proc.stderr[-800:])
                     title=json.loads(proc.stdout)["title"]
-                    assert ({"blank":"blank","known":"150000"}.get(name) == title if name!="reports" else [v for _,v in json.loads(title)]==expected),title
+                    assert (title=="blank" if name=="blank" else [v for _,v in json.loads(title)]==expected),title
                     raw=subprocess.check_output(["sudo","-n",perf,"script","-i",path,"--show-lost-events","-F","event,trace"],text=True)
                     assert "PERF_RECORD_LOST" not in raw and " LOST " not in raw, "lost tracepoint records"
                     vals=[int(v,0) for v in re.findall(r"\bvalue=(0x[0-9a-fA-F]+|[0-9]+)",raw)]
@@ -152,7 +158,14 @@ def main():
                     (OUT/"counts.json").write_text(json.dumps(observations,indent=2))
                     print(observations[-1],flush=True)
                     Path(path).unlink()
-            assert all(r["hits"].get(3,0)>0 for r in observations if r["page"]=="known"), "no positive control hits"
+            for entry in observations:
+                counts=entry["hits"]
+                if entry["page"]=="blank":
+                    assert entry["returns"]==0,entry
+                else:
+                    expected_width = 8 if entry["page"]=="known" else 7
+                    assert counts.get(expected_width,0)>25 and counts.get(10,0)>25,entry
+                    assert all(0<=width<=10 for width in counts),entry
         finally:
             for event in reversed(events):
                 subprocess.run(["sudo","-n",perf,"probe","--del",event],check=True)
