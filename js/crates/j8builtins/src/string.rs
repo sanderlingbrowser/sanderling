@@ -810,7 +810,10 @@ impl Installer<'_, '_> {
         let ctor = self.constructor("Number", Strings::number, proto, 1);
         self.quick_call(ctor, |a, _, args| match args.first()?.kind() {
             ValueKind::Number(n) => Some(n.into()),
-            ValueKind::String(_) | ValueKind::Undefined | ValueKind::Null | ValueKind::Bool(_) => a.to_number(args[0]).ok().map(Value::from),
+            ValueKind::Bool(b) => Some(f64::from(u8::from(b)).into()),
+            ValueKind::Null => Some(0.0.into()),
+            ValueKind::Undefined => Some(f64::NAN.into()),
+            ValueKind::String(_) => a.to_number(args[0]).ok().map(Value::from),
             _ => None,
         });
         self.method(ctor, "isInteger", Strings::is_integer, 1);
