@@ -5,7 +5,7 @@
 use std::cell::{Cell, LazyCell};
 use std::cmp::Ordering;
 
-use app_units::Au;
+use app_units::{Au, MAX_AU};
 use atomic_refcell::AtomicRef;
 use itertools::izip;
 use rayon::iter::{
@@ -407,6 +407,16 @@ impl FlexLineItem<'_> {
         let old_content_size = self.layout_result.old_content_size;
         let old_baselines = self.layout_result.raw_baselines;
         let old_depends_on_block_constraints = self.layout_result.depends_on_block_constraints;
+        // Without an answer, no later layout gives the same, so everything is laid out.
+        let content_block_size = if ifc.reports_used_block_size() {
+            ifc.base
+                .cached_content_block_size_under_default_constraint_if_applicable(
+                    containing_block_for_children_size.inline_size,
+                )
+                .unwrap_or(MAX_AU)
+        } else {
+            content_block_size
+        };
         *ifc.layout_root_layout_inputs.borrow_mut() = is_in_flow_layout_root.then(|| {
             Box::new(LayoutRootInputs::InFlow(InFlowLayoutRootInputs {
                 containing_block_for_children_size,
@@ -589,6 +599,10 @@ struct FlexItemBoxInlineContentSizesInfo {
 }
 
 impl ComputeInlineContentSizes for FlexContainer {
+    fn lays_out_contents_for_sizes(&self) -> bool {
+        self.is_column() && !self.config.container_is_single_line
+    }
+
     #[servo_tracing::instrument(name = "FlexContainer::compute_inline_content_sizes", skip_all)]
     fn compute_inline_content_sizes(
         &self,

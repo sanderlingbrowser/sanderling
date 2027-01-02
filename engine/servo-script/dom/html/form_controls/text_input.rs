@@ -27,6 +27,7 @@ use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::editing::MouseButtonSelectionAction;
 use crate::dom::event::Event;
+use crate::dom::html::form_controls::text_history::TextHistory;
 use crate::dom::inputevent::HitTestResult;
 use crate::dom::mouseevent::MouseEvent;
 use crate::dom::text_control::TextControlElement;
@@ -158,6 +159,10 @@ pub struct TextInput<T: ClipboardProvider> {
     pub(crate) previous_selection_range: Range<RopeIndex>,
     #[no_trace]
     pub(crate) selection_for_layout: Option<RangeAny<Utf32CodeUnits>>,
+
+    /// Sanderling: For undo. Most fields are never typed into and have none.
+    #[no_trace]
+    history: Option<Box<TextHistory>>,
 }
 
 /// <https://www.w3.org/TR/input-events-2/#interface-InputEvent-Attributes>
@@ -165,6 +170,8 @@ pub struct TextInput<T: ClipboardProvider> {
 pub enum InputEventType {
     InsertText,
     InsertLineBreak,
+    /// Sanderling: for the command of scripts.
+    InsertParagraph,
     InsertFromPaste,
     /// Sanderling: for corrected spelling.
     InsertReplacementText,
@@ -172,6 +179,9 @@ pub enum InputEventType {
     DeleteByCut,
     DeleteContentBackward,
     DeleteContentForward,
+    /// Sanderling: for undo.
+    HistoryUndo,
+    HistoryRedo,
 }
 
 impl InputEventType {
@@ -179,12 +189,15 @@ impl InputEventType {
         match *self {
             Self::InsertText => "insertText",
             Self::InsertLineBreak => "insertLineBreak",
+            Self::InsertParagraph => "insertParagraph",
             Self::InsertFromPaste => "insertFromPaste",
             Self::InsertReplacementText => "insertReplacementText",
             Self::InsertCompositionText => "insertCompositionText",
             Self::DeleteByCut => "deleteByCut",
             Self::DeleteContentBackward => "deleteContentBackward",
             Self::DeleteContentForward => "deleteContentForward",
+            Self::HistoryUndo => "historyUndo",
+            Self::HistoryRedo => "historyRedo",
         }
     }
 
@@ -222,6 +235,7 @@ impl<T: ClipboardProvider> TextInput<T> {
             was_last_change_by_set_content: true,
             previous_selection_range: Default::default(),
             selection_for_layout: None,
+            history: None,
         }
     }
 
@@ -285,7 +299,11 @@ impl<T: ClipboardProvider> TextInput<T> {
                 EditingDirection::Forward => 1,
                 EditingDirection::Backward => -1,
             };
+            let caret = self.rope.index_to_utf8_offset(self.edit_point).0;
             self.modify_selection(amount, unit);
+            if self.has_uncollapsed_selection() {
+                self.history.get_or_insert_default().caret_before = Some(caret);
+            }
         }
         self.delete_selection()
     }
@@ -414,6 +432,10 @@ impl<T: ClipboardProvider> TextInput<T> {
     /// single line mode this *will* strip newlines, as opposed to [`Self::set_content`],
     /// which does not.
     pub fn replace_selection(&mut self, insert: &DOMString) {
+        self.replace_selection_and_note(insert, false);
+    }
+
+    fn replace_selection_and_note(&mut self, insert: &DOMString, composes: bool) {
         let string_to_insert = if let Some(max_length) = self.max_length {
             let utf16_length_without_selection =
                 self.len_utf16().saturating_sub(self.selection_utf16_len());
@@ -432,11 +454,64 @@ impl<T: ClipboardProvider> TextInput<T> {
 
         let start = self.selection_start();
         let end = self.selection_end();
+        // Sanderling: for undo.
+        self.history.get_or_insert_default().note(
+            self.rope.index_to_utf8_offset(start).0,
+            self.rope.slice(Some(start), Some(end)).into(),
+            string_to_insert.clone(),
+            composes,
+        );
         let end_index_of_insertion = self.rope.replace_range(start..end, string_to_insert);
 
         self.was_last_change_by_set_content = false;
         self.clear_selection();
         self.edit_point = end_index_of_insertion;
+    }
+
+    /// Sanderling: Whether there is something to undo or redo.
+    pub(crate) fn can_undo(&self, is_redo: bool) -> bool {
+        self.history
+            .as_ref()
+            .is_some_and(|history| history.can(is_redo))
+    }
+
+    /// Sanderling: Takes back the last change of the user, or makes it again. Returns whether the
+    /// text has changed.
+    pub(crate) fn undo(&mut self, is_redo: bool) -> bool {
+        let Some(step) = self
+            .history
+            .as_mut()
+            .and_then(|history| history.take(is_redo))
+        else {
+            return false;
+        };
+        let (old, new) = if is_redo {
+            (&step.removed, &step.inserted)
+        } else {
+            (&step.inserted, &step.removed)
+        };
+        let old_end = Utf8CodeUnits(step.start + old.len() as u32);
+        let fits = old_end.0 as usize <= self.rope.contents().len();
+        let range = self.rope.utf8_offset_to_rope_index(Utf8CodeUnits(step.start))..
+            self.rope.utf8_offset_to_rope_index(old_end);
+        let found: String = self.rope.slice(Some(range.start), Some(range.end)).into();
+        if !fits || found != *old {
+            self.history = None;
+            return false;
+        }
+        let end = self.rope.replace_range(range, new.clone());
+        self.was_last_change_by_set_content = false;
+        self.clear_selection();
+        self.edit_point = end;
+        if !is_redo {
+            let (start, end) = step.selected;
+            self.set_selection_range_utf8(
+                Utf8CodeUnits(start),
+                Utf8CodeUnits(end),
+                SelectionDirection::None,
+            );
+        }
+        true
     }
 
     pub fn modify_edit_point(&mut self, amount: isize, movement: RopeMovement) {
@@ -615,6 +690,9 @@ impl<T: ClipboardProvider> TextInput<T> {
                 KeyReaction::DispatchInput(Some(text), InputEventType::InsertCompositionText)
             },
             EditingAction::EndComposition(..) => {
+                if let Some(history) = &mut self.history {
+                    history.end_composition();
+                }
                 self.clear_selection();
                 KeyReaction::RedrawSelection
             },
@@ -649,6 +727,12 @@ impl<T: ClipboardProvider> TextInput<T> {
                     KeyReaction::Nothing
                 }
             },
+            EditingAction::Undo if self.undo(false) => {
+                KeyReaction::DispatchInput(None, InputEventType::HistoryUndo)
+            },
+            EditingAction::Redo if self.undo(true) => {
+                KeyReaction::DispatchInput(None, InputEventType::HistoryRedo)
+            },
             EditingAction::SelectAll |
             EditingAction::Clipboard(..) |
             EditingAction::Redo |
@@ -660,7 +744,10 @@ impl<T: ClipboardProvider> TextInput<T> {
     fn insert_for_composition<S: Into<String>>(&mut self, insertion: S) {
         let start = self.selection_start_offset();
         let insertion = insertion.into();
-        self.insert(&insertion);
+        if self.selection_origin.is_none() {
+            self.selection_origin = Some(self.edit_point);
+        }
+        self.replace_selection_and_note(&DOMString::from(&*insertion), true);
         self.set_selection_range_utf8(
             start,
             start + Utf8CodeUnits(insertion.len() as u32),
@@ -786,6 +873,8 @@ impl<T: ClipboardProvider> TextInput<T> {
             };
         }
 
+        // Sanderling: The steps are about the text before.
+        self.history = None;
         self.edit_point = self.rope.normalize_index(self.edit_point());
         self.selection_origin = self
             .selection_origin

@@ -106,13 +106,13 @@ where
             .droppable
             .channel
             .0
-            .send(WebGPURequest::ComputePassCommand {
-                compute_pass_id: self.droppable.compute_pass.0,
-                compute_command: command,
-                device_id: self.command_encoder.device_id().0,
-            })
+            .send_command(
+                self.droppable.compute_pass.0,
+                self.command_encoder.device_id().0,
+                &command,
+            )
         {
-            warn!("Error sending WebGPURequest::ComputePassCommand: {e:?}")
+            warn!("Error sending a command of a compute pass: {e:?}")
         }
     }
 }

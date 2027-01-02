@@ -46,7 +46,9 @@ pub enum NetToEmbedderMsg {
     /// never name another origin's data. Scoped per origin, so a sibling subdomain is untouched.
     /// The bool is whether the response belongs to a private (incognito) window, so only that
     /// window's store is cleared and a private sign-out never wipes normal-window data.
-    ClearStorageForOrigin(ServoUrl, bool),
+    /// The sender says that the storage is gone: the response waits for that, so that its page
+    /// never finds what it asked to clear.
+    ClearStorageForOrigin(ServoUrl, bool, TokioOneshotSender<()>),
     /// Sanderling: a response asked, via `Clear-Site-Data` with `"cache"` or `"storage"`, to keep no compiled
     /// scripts of its site. Not sent for private windows, which keep none.
     ForgetCompiledScripts(ServoUrl),

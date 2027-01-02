@@ -13,6 +13,7 @@ use servo_base::generic_channel::{self, GenericCallback, GenericSharedMemory};
 use servo_base::id::PipelineId;
 use servo_malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use servo_media::MediaInstanceError;
+use servo_media::audio::sink::Speaker;
 use servo_media::traits::MediaInstance;
 use servo_media_player::metadata::Metadata;
 use servo_media_player::video::{
@@ -24,7 +25,7 @@ use servo_media_streams::registry::MediaStreamId;
 use crate::decode::{self, AudioDecoder, Picture, Sound, VideoDecoder};
 use crate::file::{File, Report, Reporter};
 use crate::format::{Kind, Micros, SECOND, Track, micros, seconds};
-use crate::output::{self, Output};
+use crate::output::{self, Choice, Output};
 use crate::source::{Cursor, MediaSource, Next};
 use crate::stretch::{Frame, Stretch};
 use crate::tap::Tap;
@@ -54,6 +55,7 @@ pub type Renderer = Arc<Mutex<dyn VideoFrameRenderer>>;
 struct Shared {
     /// Whose sound it is.
     page: Option<PipelineId>,
+    speaker: Choice,
     source: Arc<MediaSource>,
     file: Option<Arc<File>>,
     control: Mutex<Control>,
@@ -956,7 +958,7 @@ impl AudioThread {
                 Err(reason) => return self.shared.fail(reason),
             };
             if playing && self.output.is_none() && self.rate != 0 {
-                self.output = Some((self.rate, output::open(self.rate, self.shared.page)));
+                self.output = Some((self.rate, output::open(self.rate, self.shared.page, &self.shared.speaker)));
                 self.started = false;
                 if clock.running {
                     // The pictures went on in the meantime.
@@ -1058,7 +1060,7 @@ impl AudioThread {
             return;
         }
         if !matches!(&self.output, Some((rate, _)) if *rate == self.rate) {
-            self.output = Some((self.rate, output::open(self.rate, self.shared.page)));
+            self.output = Some((self.rate, output::open(self.rate, self.shared.page, &self.shared.speaker)));
             self.started = false;
         }
         let Some((_, output)) = &mut self.output else {
@@ -1163,6 +1165,7 @@ impl MediaPlayer {
         tap.on_wanted(move || wakes.wake());
         let shared = Arc::new(Shared {
             page,
+            speaker: Choice::default(),
             source,
             file,
             control: Mutex::new(Control {
@@ -1385,6 +1388,10 @@ impl Player for MediaPlayer {
         if self.shared.control().out_of_sight != out_of_sight {
             self.shared.change(|control| control.out_of_sight = out_of_sight);
         }
+    }
+
+    fn set_speaker(&self, speaker: Option<String>) {
+        self.shared.speaker.set(speaker.map_or(Speaker::Default, Speaker::Named));
     }
 
     fn set_in_hidden_tab(&self, is_hidden: bool) {

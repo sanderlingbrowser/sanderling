@@ -1,0 +1,123 @@
+{
+  "title": "Rocket engine",
+  "about": "Burns fuel with its own oxygen and throws the hot gas out of the back. The push in the other direction lifts the rocket, and works in empty space too.",
+  "simplified": "A liquid-fuel engine with a gas generator, cut open at the front. Real engines have many more valves and pipes, the proportions are rough, and the colors only tell parts apart.",
+  "parts": [
+    {
+      "name": "Injector", "color": "#c9ced3", "finish": "metal", "apart": [0, 0.75, 0],
+      "note": "A plate with hundreds of fine holes. It sprays fuel and oxidizer into the chamber so that they mix and burn evenly.",
+      "shapes": [
+        {"shape": "turned", "profile": [[0, 1.74], [0.5, 1.74], [0.58, 1.7], [0.58, 1.62], [0, 1.62]]},
+        {"shape": "rod", "from": [0, 1.63, 0.14], "to": [0, 1.57, 0.14], "radius": 0.02, "copies": {"count": 8, "around": "y"}},
+        {"shape": "rod", "from": [0, 1.63, 0.26], "to": [0, 1.57, 0.26], "radius": 0.02, "copies": {"count": 16, "around": "y"}},
+        {"shape": "rod", "from": [0, 1.63, 0.38], "to": [0, 1.57, 0.38], "radius": 0.02, "copies": {"count": 24, "around": "y"}}
+      ]
+    },
+    {
+      "name": "Oxidizer dome", "color": "#3f8fd6", "finish": "metal", "apart": [0, 1.35, 0],
+      "note": "Spreads the liquid oxygen over the whole injector.",
+      "shapes": [
+        {"shape": "turned", "curved": true, "wall": 0.04, "cut": 110, "profile": [[0, 2.06], [0.2, 2.03], [0.4, 1.92], [0.5, 1.75]]},
+        {"shape": "turned", "profile": [[0, 2.28], [0.13, 2.28], [0.16, 2.04], [0, 2.04]]}
+      ]
+    },
+    {
+      "name": "Combustion chamber", "color": "#c27544", "finish": "metal", "apart": [0, 0, 0],
+      "note": "Fuel and oxygen burn here at over 3,000 °C. The narrow throat below speeds the gas up to the speed of sound.",
+      "shapes": [{"shape": "turned", "curved": true, "wall": 0.04, "cut": 110, "profile": [[0.5, 1.62], [0.5, 1.3], [0.5, 1.0], [0.44, 0.75], [0.3, 0.52], [0.25, 0.38], [0.29, 0.23], [0.41, -0.02]]}]
+    },
+    {
+      "name": "Cooling channels", "color": "#e0a13c", "finish": "metal", "apart": [0, 0, -1.3],
+      "note": "Cold fuel flows up through these before it burns. Without that, the chamber would melt.",
+      "shapes": [
+        {"shape": "tube", "radius": 0.022, "points": [[0, 1.58, 0.53], [0, 1.0, 0.53], [0, 0.75, 0.47], [0, 0.52, 0.33], [0, 0.38, 0.28], [0, 0.23, 0.32], [0, 0.0, 0.43]], "copies": {"count": 46, "around": "y", "cut": 112}}
+      ]
+    },
+    {
+      "name": "Nozzle", "color": "#8b959e", "finish": "metal", "apart": [0, -0.75, 0],
+      "note": "The bell lets the gas spread out and go faster than sound. That turns heat into thrust.",
+      "shapes": [
+        {"shape": "turned", "curved": true, "wall": 0.03, "cut": 110, "profile": [[0.42, -0.04], [0.56, -0.35], [0.7, -0.7], [0.82, -1.05], [0.92, -1.4]]},
+        {"shape": "turned", "wall": 0.05, "cut": 110, "profile": [[0.625, -0.44], [0.645, -0.5]]},
+        {"shape": "turned", "wall": 0.05, "cut": 110, "profile": [[0.755, -0.79], [0.775, -0.85]]},
+        {"shape": "turned", "wall": 0.05, "cut": 110, "profile": [[0.875, -1.14], [0.895, -1.2]]},
+        {"shape": "turned", "wall": 0.07, "cut": 110, "profile": [[0.95, -1.36], [0.955, -1.42]]}
+      ]
+    },
+    {
+      "name": "Hot gas", "color": "#ff8a2a", "finish": "glow", "apart": [0, -2.1, 0],
+      "note": "Leaves the nozzle at 2.5 to 4.5 km/s, depending on the fuel. Every kilogram thrown down pushes the rocket up.",
+      "shapes": [{"shape": "turned", "curved": true, "profile": [[0.0, 1.5], [0.36, 1.45], [0.4, 1.1], [0.34, 0.75], [0.2, 0.5], [0.16, 0.38], [0.2, 0.2], [0.36, -0.15], [0.54, -0.6], [0.68, -1.05], [0.72, -1.5], [0.6, -2.0], [0.32, -2.5], [0, -2.8]]}]
+    },
+    {
+      "name": "Fuel pump", "color": "#d9822b", "finish": "metal", "at": [1.2, 0.8, 0], "apart": [1.0, 0, 0.5],
+      "spin": {"around": "y", "speed": 150},
+      "note": "A spinning wheel that flings the fuel outwards into the pipe, at far more than the pressure in the chamber.",
+      "shapes": [
+        {"shape": "turned", "profile": [[0, 0.09], [0.08, 0.08], [0.26, -0.03], [0.26, -0.07], [0, -0.07]]},
+        {"shape": "box", "size": [0.02, 0.1, 0.19], "at": [0, 0.02, 0.15], "turn": [0, 0, 0], "copies": {"count": 9, "around": "y"}}
+      ]
+    },
+    {
+      "name": "Oxidizer pump", "color": "#3f8fd6", "finish": "metal", "at": [1.2, 1.32, 0], "apart": [1.0, 0.5, 0.5],
+      "spin": {"around": "y", "speed": 150},
+      "note": "The same for the liquid oxygen, which is colder than −183 °C.",
+      "shapes": [
+        {"shape": "turned", "profile": [[0, 0.09], [0.08, 0.08], [0.26, -0.03], [0.26, -0.07], [0, -0.07]]},
+        {"shape": "box", "size": [0.02, 0.1, 0.19], "at": [0, 0.02, 0.15], "copies": {"count": 9, "around": "y"}}
+      ]
+    },
+    {
+      "name": "Turbine", "color": "#b9c0c7", "finish": "metal", "at": [1.2, 0.3, 0], "apart": [1.0, -0.5, 0.5],
+      "spin": {"around": "y", "speed": 150},
+      "note": "Hot gas blows against its blades and turns it. It drives both pumps through the shaft.",
+      "shapes": [
+        {"shape": "turned", "profile": [[0, 0.05], [0.18, 0.04], [0.18, -0.04], [0, -0.05]]},
+        {"shape": "box", "size": [0.012, 0.09, 0.1], "at": [0, 0, 0.22], "copies": {"count": 28, "around": "y"}},
+        {"shape": "rod", "from": [0, -0.08, 0], "to": [0, 1.2, 0], "radius": 0.035}
+      ]
+    },
+    {
+      "name": "Pump housing", "color": "#dfe3e6", "finish": "metal", "at": [1.2, 0, 0], "apart": [1.0, 0, -0.7],
+      "note": "Holds the pumps and the turbine, and guides what flows through them. The pumps of a large engine take as much power as many racing cars have.",
+      "shapes": [
+        {"shape": "turned", "wall": 0.035, "cut": 170, "profile": [[0.1, 1.6], [0.14, 1.5], [0.33, 1.42], [0.36, 1.32], [0.33, 1.2], [0.14, 1.12], [0.12, 1.06], [0.14, 0.98], [0.33, 0.9], [0.36, 0.8], [0.33, 0.68], [0.14, 0.6], [0.12, 0.54], [0.3, 0.44], [0.32, 0.3], [0.3, 0.18], [0.14, 0.1]]}
+      ]
+    },
+    {
+      "name": "Gas generator", "color": "#a8442f", "finish": "metal", "apart": [1.5, -0.9, 0],
+      "note": "A small burner. It uses a little of the fuel and oxygen only to drive the turbine.",
+      "shapes": [
+        {"shape": "ball", "radius": 0.17, "at": [1.78, 0.12, 0]},
+        {"shape": "rod", "from": [1.78, 0.12, 0], "to": [1.78, 0.38, 0], "radius": 0.09},
+        {"shape": "tube", "radius": 0.06, "points": [[1.78, 0.02, 0], [1.7, 0.2, 0], [1.5, 0.3, 0]]}
+      ]
+    },
+    {
+      "name": "Turbine exhaust", "color": "#6d6560", "finish": "metal", "apart": [0.7, -1.2, 0],
+      "note": "The gas that has turned the turbine leaves here. It adds only a little thrust.",
+      "shapes": [{"shape": "tube", "radius": 0.085, "end_radius": 0.12, "points": [[1.2, 0.12, 0], [1.2, -0.3, 0], [1.24, -0.8, 0], [1.3, -1.25, 0]]}]
+    },
+    {
+      "name": "Fuel line", "color": "#d9822b", "apart": [0.5, -0.35, 0.7],
+      "note": "Brings fuel under high pressure to the ring around the nozzle. From there it goes up through the cooling channels.",
+      "shapes": [
+        {"shape": "tube", "radius": 0.06, "points": [[0.86, 0.8, -0.05], [0.72, 0.72, -0.05], [0.66, 0.45, -0.05], [0.62, 0.15, -0.05], [0.5, -0.02, -0.05]]},
+        {"shape": "tube", "radius": 0.05, "points": [[0.408, -0.02, 0.286], [0.498, -0.02, 0], [0.352, -0.02, -0.352], [0, -0.02, -0.498], [-0.352, -0.02, -0.352], [-0.498, -0.02, 0], [-0.408, -0.02, 0.286]]}
+      ]
+    },
+    {
+      "name": "Oxidizer line", "color": "#3f8fd6", "apart": [0.5, 1.35, 0.4],
+      "note": "Brings the liquid oxygen from its pump to the dome above the injector.",
+      "shapes": [{"shape": "tube", "radius": 0.06, "points": [[0.86, 1.32, -0.05], [0.74, 1.42, -0.05], [0.74, 1.9, -0.03], [0.62, 2.14, 0], [0.3, 2.18, 0], [0.1, 2.18, 0]]}]
+    },
+    {
+      "name": "Gimbal mount", "color": "#6f7a85", "finish": "metal", "apart": [0, 2.0, 0],
+      "note": "Joins the engine to the rocket. The whole engine can tilt here to steer.",
+      "shapes": [
+        {"shape": "ball", "radius": 0.13, "at": [0, 2.36, 0]},
+        {"shape": "turned", "profile": [[0, 2.56], [0.3, 2.56], [0.3, 2.48], [0.12, 2.44], [0, 2.44]]}
+      ]
+    }
+  ]
+}

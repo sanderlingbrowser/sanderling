@@ -203,7 +203,7 @@ pub(crate) unsafe fn JS_DestroyContext(cx: *mut root::JSContext) {
     (*cx).realms.borrow_mut().clear();
     (*cx).tasks.clear();
     let scope = *Box::from_raw((*cx).scope.get());
-    f::Isolate::close(scope);
+    f::Isolate::close((*cx).isolate, scope);
     drop(Box::from_raw((*cx).executor));
     if !(*cx).hook.is_null() {
         drop(Box::from_raw((*cx).hook.cast_mut()));

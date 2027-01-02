@@ -12,7 +12,7 @@ use super::bookmark_bar::Choice;
 use super::windows::{Shared, Wish};
 use super::{App, Browser};
 use crate::menu::Row;
-use crate::private;
+use crate::{private, profiles};
 use crate::session::SavedTab;
 use crate::settings_page::is_own;
 use crate::strip::{self, UpdateView};
@@ -98,7 +98,7 @@ impl Restart {
         if let Some(tabs) = self.tabs {
             self.command.arg("--reopen").arg(tabs);
         }
-        self.command
+        profiles::on_current(&mut self.command)
             .spawn()
             .map_err(|error| format!("{NAME} could not start again: {error}"))?;
         Ok(())

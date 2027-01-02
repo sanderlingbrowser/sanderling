@@ -383,6 +383,13 @@ impl Executor<'_> {
         main
     }
 
+    /// As [`Self::load_script`] for a script of the engine itself.
+    pub(crate) fn load_own(&self, mc: &j8framework::Mutation<'_>, module: j8bytecode::Unit, text: j8framework::ScriptText) -> j8framework::FuncId {
+        let main = self.load_with(mc, module, text, self.wasm_tier.as_ref().and_then(|t| t.own_shelf()));
+        self.script_files.borrow_mut().insert(main.0 - j8bytecode::Unit::MAIN, "".into());
+        main
+    }
+
     pub fn source_url(src: &str) -> Option<&str> {
         let at = src.rfind(SOURCE_URL)? + SOURCE_URL.len();
         let url = src[at..].split(char::is_whitespace).next()?;

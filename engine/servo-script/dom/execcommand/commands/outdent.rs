@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::collections::HashSet;
+use std::collections::VecDeque;
 
 use html5ever::local_name;
 use js::context::JSContext;
@@ -138,7 +138,8 @@ pub(crate) fn outdent(cx: &mut JSContext, context_object: &Document, node: &Node
         node_as_element.remove_attribute_by_name(cx, &local_name!("type"));
 
         // Step 8.2. Let children be the children of node.
-        let children = node.children();
+        // Sanderling: Servo also took what follows the list, after this had taken the list away.
+        let children: Vec<_> = node.children().collect();
 
         // Step 8.3. If node has attributes, and its parent is not an ol or ul, set the tag name of node to "div".
         if !node_as_element.attrs().borrow().is_empty() &&
@@ -215,7 +216,9 @@ pub(crate) fn outdent(cx: &mut JSContext, context_object: &Document, node: &Node
 
         // Step 12.5. Let preceding siblings be the precedings siblings of target, and let
         //            following siblings be the followings siblings of target.
-        let preceding_siblings = target.preceding_siblings().collect();
+        let mut preceding_siblings: VecDeque<_> = target.preceding_siblings().collect();
+        // Sanderling: In tree order. Servo reversed them.
+        preceding_siblings.make_contiguous().reverse();
         let following_siblings = target.following_siblings().collect();
 
         // Step 12.6. Indent preceding siblings.
@@ -240,15 +243,10 @@ pub(crate) fn execute_outdent_command(
     selection: &Selection,
 ) -> bool {
     let mut active_range = selection
-        .active_range(cx)
-        .expect("Must always have an active range.");
+        .expect_active_range(cx);
     // Step 1. Let items be a list of all lis that are inclusive ancestors of the active range's start and/or end node.
-    let items: HashSet<DomRoot<Node>> = active_range
-        .start_container()
-        .ancestors()
-        .chain(active_range.end_container().ancestors())
-        .filter(|ancestor| ancestor.is::<HTMLLIElement>())
-        .collect();
+    // Sanderling: In tree order. Servo took them in any order, and left out the containers.
+    let items = active_range.list_items_around();
 
     // Step 2. For each item in items, normalize sublists of item.
     for item in items {
@@ -257,8 +255,7 @@ pub(crate) fn execute_outdent_command(
 
     // Normalizing sublists probably messes up the range
     active_range = selection
-        .active_range(cx)
-        .expect("Must always have an active range.");
+        .expect_active_range(cx);
 
     // Step 3. Block-extend the active range, and let new range be the result.
     let new_range = active_range.block_extend(cx, document);
@@ -286,8 +283,10 @@ pub(crate) fn execute_outdent_command(
             .last()
             .is_some_and(|last: &DomRootNode| last.is_ancestor_of(&node)) &&
             node.is_editable(cx) &&
+            // Sanderling: Without the node itself, or nothing but lists was ever outdented.
             (!node
                 .traverse_preorder(ShadowIncluding::No)
+                .skip(1)
                 .any(|node| node.is_editable(cx)) ||
                 node.is::<HTMLOListElement>() ||
                 node.is::<HTMLUListElement>() ||

@@ -21,6 +21,8 @@ static SENDER: LazyLock<Mutex<Option<Sender<Box<dyn Send>>>>> = LazyLock::new(||
     let (sender, receiver) = channel::<Box<dyn Send>>();
     let thread = thread::Builder::new()
         .name("LayoutDisposal".into())
+        // Boxes in boxes are freed with recursion.
+        .stack_size(16 * 1024 * 1024)
         .spawn(move || {
             for garbage in receiver {
                 let _busy = BUSY.lock().unwrap_or_else(PoisonError::into_inner);

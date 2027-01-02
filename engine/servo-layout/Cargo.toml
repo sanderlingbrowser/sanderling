@@ -259,6 +259,9 @@ features = [
 [dependencies.web_atoms]
 version = "0.3.0"
 
+[dependencies.resvg]
+version = "0.50.0"
+
 [dependencies.webrender_api]
 version = "0.70"
 

@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use app_units::Au;
 use embedder_traits::{
-    ClipboardAction, ClipboardFiles, EditingAction, EditingDirection, EditingMotion,
+    ClipboardAction, ClipboardContents, ClipboardFiles, EditingAction, EditingDirection, EditingMotion,
     EmbedderControlResponse, EmbedderMsg, FilePickerRequest, InputEventResult, ModifySelection,
     MouseButton, SelectedFile,
 };
@@ -23,6 +23,7 @@ use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
 use script_bindings::codegen::GenericBindings::EventBinding::EventMethods;
 use script_bindings::codegen::GenericBindings::HTMLElementBinding::HTMLElementMethods;
 use script_bindings::codegen::GenericBindings::MouseEventBinding::MouseEventMethods;
+use script_bindings::codegen::GenericBindings::NodeBinding::NodeMethods;
 use script_bindings::codegen::GenericBindings::SelectionBinding::SelectionMethods;
 use script_bindings::codegen::GenericBindings::UIEventBinding::UIEventMethods as _;
 use script_bindings::dom::UnrootedDom;
@@ -31,18 +32,21 @@ use script_bindings::root::DomRoot;
 use script_bindings::str::DOMString;
 use servo_base::generic_channel::{GenericCallback, GenericSend};
 
+use crate::dom::clipboard::clean_html::{clean_html, clean_html_to_paste};
+use crate::dom::clipboard::copied_html::copied_html;
 use crate::dom::clipboardevent::ClipboardEventType;
 use crate::dom::event::{EventBubbles, EventCancelable};
 use crate::dom::execcommand::basecommand::CommandName;
+use crate::dom::execcommand::commands::inserthtml::can_paste_html;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::rich_text::Input;
 use crate::dom::inputevent::HitTestResult;
 use crate::dom::selection_range::{RootedSelectionBoundary, SelectionRange};
 use crate::dom::text_control::TextControlElement;
-use crate::dom::text_input::InputEventType;
+use crate::dom::text_input::{InputEventType, KeyReaction, Lines};
 use crate::dom::types::{
-    ClipboardEvent, DataTransfer, Event, EventTarget, HTMLInputElement, HTMLTextAreaElement,
-    MouseEvent, UIEvent,
+    ClipboardEvent, DataTransfer, Event, EventTarget, HTMLHtmlElement, HTMLInputElement,
+    HTMLTextAreaElement, MouseEvent, UIEvent,
 };
 use crate::dom::{Document, Node, NodeTraits};
 use crate::drag::document_selection_drag::{
@@ -60,6 +64,15 @@ pub(crate) const CMD_OR_CONTROL: Modifiers = Modifiers::CONTROL;
 pub(crate) const ALT_OR_CONTROL: Modifiers = Modifiers::ALT;
 #[cfg(not(target_os = "macos"))]
 pub(crate) const ALT_OR_CONTROL: Modifiers = Modifiers::CONTROL;
+
+/// Sanderling: What is pasted.
+pub(crate) struct Content {
+    text: String,
+    /// The same with formats, which has nothing in it that could do something.
+    html: Option<String>,
+    /// Whether it is inserted with them. The events tell about them in any case.
+    takes_formats: bool,
+}
 
 /// A selection action to use when handling mouse button events.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -124,7 +137,7 @@ impl Document {
         let clipboard_event_type = match action {
             ClipboardAction::Copy => ClipboardEventType::Copy,
             ClipboardAction::Cut => ClipboardEventType::Cut,
-            ClipboardAction::Paste => ClipboardEventType::Paste,
+            ClipboardAction::Paste | ClipboardAction::PastePlain => ClipboardEventType::Paste,
         };
 
         // The script_triggered flag is set if the action runs because of a script, e.g. document.execCommand()
@@ -142,7 +155,9 @@ impl Document {
 
         // Step 2. Fire a clipboard event
         let event_target = editing_context.event_target();
-        let clipboard_event = self.fire_clipboard_event(cx, &event_target, clipboard_event_type);
+        let is_plain = action == ClipboardAction::PastePlain;
+        let clipboard_event =
+            self.fire_clipboard_event(cx, &event_target, clipboard_event_type, is_plain);
 
         let event = clipboard_event.upcast::<Event>();
         if !event.DefaultPrevented() {
@@ -153,13 +168,11 @@ impl Document {
                     // Implementations should create alternate text/html and text/plain
                     // clipboard formats when content in a web page is selected.
                     if let Some(selection) = editing_context.selection_content(cx) {
-                        self.send_to_embedder(EmbedderMsg::SetClipboardText(
-                            self.webview_id(),
-                            selection,
-                        ));
+                        let html = editing_context.selection_as_html(cx, &selection);
+                        self.write_to_clipboard(Some(selection), html);
                     }
                     // Step 3.2. Fire a clipboard event named clipboardchange
-                    self.fire_clipboard_event(cx, &event_target, ClipboardEventType::Change);
+                    self.fire_clipboard_event(cx, &event_target, ClipboardEventType::Change, false);
 
                     // This is how `true` is returned from this function.
                     event.mark_as_handled();
@@ -168,6 +181,7 @@ impl Document {
                     if let Some(selection) = editing_context.selection_content(cx) &&
                         editing_context.cutting_enabled()
                     {
+                        let html = editing_context.selection_as_html(cx, &selection);
                         let canceled = editing_context.fire_cut_beforeinput_event(cx);
                         if canceled {
                             return InputEventResult::empty();
@@ -178,17 +192,14 @@ impl Document {
                         // Step 3.1.1. Copy the selected contents, if any, to the clipboard.
                         // Implementations should create alternate text/html and text/plain
                         // clipboard formats when content in a web page is selected.
-                        self.send_to_embedder(EmbedderMsg::SetClipboardText(
-                            self.webview_id(),
-                            selection,
-                        ));
+                        self.write_to_clipboard(Some(selection), html);
 
                         // Step 3.1.2. Remove the contents of the selection from the document
                         // and collapse the selection.
                         editing_context.remove_the_contents_of_the_selection(cx);
 
                         // Step 3.1.3. Fire a clipboard event named clipboardchange
-                        self.fire_clipboard_event(cx, &event_target, ClipboardEventType::Change);
+                        self.fire_clipboard_event(cx, &event_target, ClipboardEventType::Change, false);
 
                         // Step 3.1.4. Queue tasks to fire any events that should fire due to
                         // the modification, see §5.3 Integration with other scripts and
@@ -202,10 +213,9 @@ impl Document {
                 ClipboardEventType::Paste => {
                     if editing_context.has_selection_or_cursor() &&
                         editing_context.pasting_enabled() &&
-                        let Some(text_content) = clipboard_event.text_content()
+                        let Some(content) = self.content_to_paste(cx, &clipboard_event)
                     {
-                        let canceled =
-                            editing_context.fire_paste_beforeinput_event(cx, &text_content);
+                        let canceled = editing_context.fire_paste_beforeinput_event(cx, &content);
                         if canceled {
                             return InputEventResult::empty();
                         }
@@ -214,12 +224,12 @@ impl Document {
                         // where pasting is enabled, then
                         // Step 3.1.1. Insert the most suitable content found on the
                         // clipboard, if any, into the context.
-                        editing_context.insert_content(cx, &text_content);
+                        editing_context.insert_content(cx, &content);
 
                         // Step 3.1.2. Queue tasks to fire any events that should fire due to
                         // the modification, see §5.3 Integration with other scripts and
                         // events for details.
-                        editing_context.fire_paste_events(cx, &text_content);
+                        editing_context.fire_paste_events(cx, &content.text);
 
                         // This is how `true` is returned from this function.
                         event.mark_as_handled();
@@ -236,7 +246,7 @@ impl Document {
                     if let Some(clipboard_data) = clipboard_event.clipboard_data() {
                         let drag_data_store =
                             clipboard_data.data_store().expect("This shouldn't fail");
-                        self.write_content_to_the_clipboard(&drag_data_store);
+                        self.write_content_to_the_clipboard(cx, &drag_data_store);
                     }
                 },
                 ClipboardEventType::Cut => {
@@ -245,11 +255,11 @@ impl Document {
                     if let Some(clipboard_data) = clipboard_event.clipboard_data() {
                         let drag_data_store =
                             clipboard_data.data_store().expect("This shouldn't fail");
-                        self.write_content_to_the_clipboard(&drag_data_store);
+                        self.write_content_to_the_clipboard(cx, &drag_data_store);
                     }
 
                     // Step 4.2 Fire a clipboard event named clipboardchange
-                    self.fire_clipboard_event(cx, &event_target, ClipboardEventType::Change);
+                    self.fire_clipboard_event(cx, &event_target, ClipboardEventType::Change, false);
                 },
                 // Step 4.1 Return false.
                 ClipboardEventType::Paste => (),
@@ -268,6 +278,7 @@ impl Document {
         cx: &mut JSContext,
         target: &EventTarget,
         clipboard_event_type: ClipboardEventType,
+        is_plain: bool,
     ) -> DomRoot<ClipboardEvent> {
         let clipboard_event = ClipboardEvent::new(
             cx,
@@ -304,7 +315,11 @@ impl Document {
                     .recv()
                     .map(Result::unwrap_or_default)
                     .unwrap_or_default();
-                let files = self.files_in_clipboard();
+                // Sanderling: The user can also ask for only the text.
+                let files = match is_plain {
+                    false => self.files_in_clipboard(),
+                    true => ClipboardFiles::None,
+                };
 
                 // Step 7.1.1
                 drag_data_store.set_mode(Mode::ReadOnly);
@@ -318,6 +333,18 @@ impl Document {
                     if !text_contents.is_empty() && files != ClipboardFiles::Files {
                         let data = DOMString::from(text_contents);
                         let type_ = DOMString::from_static("text/plain");
+                        let _ = drag_data_store.add(Kind::Text { data, type_ });
+                    }
+
+                    // Step 7.1.2.1.3 If clipboard-part contains HTML- or XHTML-formatted text then
+                    // Sanderling: Pages get it as it is, as in other browsers. What the browser
+                    // itself inserts is clean, see `content_to_paste`.
+                    if !is_plain &&
+                        files != ClipboardFiles::Files &&
+                        let Some(html) = self.html_in_clipboard()
+                    {
+                        let data = DOMString::from(html);
+                        let type_ = DOMString::from_static("text/html");
                         let _ = drag_data_store.add(Kind::Text { data, type_ });
                     }
 
@@ -338,8 +365,6 @@ impl Document {
                                 .add_files(cx, &mut drag_data_store, files);
                         },
                     }
-                    // Step 7.1.2.1.3 TODO If clipboard-part contains HTML- or XHTML-formatted text then
-
                     // Step 7.1.3 Update clipboard-event-data’s files to match clipboard-event-data’s items
                     // Step 7.1.4 Update clipboard-event-data’s types to match clipboard-event-data’s items
                 }
@@ -378,6 +403,61 @@ impl Document {
         receiver.recv().unwrap_or_default()
     }
 
+    /// Sanderling: The browser answers only once after the user has pasted into this page.
+    fn html_in_clipboard(&self) -> Option<String> {
+        let (callback, receiver) =
+            GenericCallback::new_blocking().expect("Could not create callback");
+        self.send_to_embedder(EmbedderMsg::GetClipboardHtml(self.webview_id(), callback));
+        let html = receiver.recv().ok()?.ok()?;
+        (!html.is_empty()).then_some(html)
+    }
+
+    /// Sanderling: What the browser inserts itself if the page does not handle a paste. Returns
+    /// `None` if there is nothing.
+    fn content_to_paste(&self, cx: &mut JSContext, event: &ClipboardEvent) -> Option<Content> {
+        let text = event.content("text/plain").unwrap_or_default();
+        // The outermost editable element decides, if there is nothing between that is not editable.
+        let mut host = self.selected_editing_host();
+        while let Some(outer) = (host.as_ref())
+            .and_then(|host| host.GetParentNode())
+            .and_then(|parent| parent.editing_host_of())
+        {
+            host = Some(outer);
+        }
+        let takes_formats = host.as_ref().is_some_and(|host| {
+            !host
+                .downcast::<HTMLElement>()
+                .is_some_and(|host| host.ContentEditable().str() == "plaintext-only")
+        });
+        let html = event
+            .content("text/html")
+            .filter(|_| host.is_some())
+            .map(|html| clean_html_to_paste(cx, self.window(), html))
+            .filter(|html| !html.trim().is_empty());
+        (!text.is_empty() || html.is_some() && takes_formats).then_some(Content {
+            text,
+            html,
+            takes_formats,
+        })
+    }
+
+    /// Sanderling: Writes what the user copies.
+    fn write_to_clipboard(&self, text: Option<String>, html: Option<String>) {
+        let webview = self.webview_id();
+        let contents = ClipboardContents {
+            text,
+            html,
+            picture: None,
+        };
+        if contents.html.is_some() && contents.is_fine() {
+            let (callback, _) = GenericCallback::new_blocking().expect("Could not create callback");
+            self.send_to_embedder(EmbedderMsg::BeginClipboardWrite(webview));
+            self.send_to_embedder(EmbedderMsg::SetClipboard(webview, contents, callback));
+        } else if let Some(text) = contents.text {
+            self.send_to_embedder(EmbedderMsg::SetClipboardText(webview, text));
+        }
+    }
+
     /// Sanderling: The files after [`ClipboardFiles::Files`]. Their content stays where it is until
     /// the page reads it.
     fn pasted_files(&self) -> Vec<SelectedFile> {
@@ -414,39 +494,30 @@ impl Document {
     }
 
     /// <https://www.w3.org/TR/clipboard-apis/#write-content-to-the-clipboard>
-    fn write_content_to_the_clipboard(&self, drag_data_store: &DragDataStore) {
+    fn write_content_to_the_clipboard(&self, cx: &mut JSContext, drag_data_store: &DragDataStore) {
         // Step 1
         if drag_data_store.list_len() > 0 {
             // Step 1.1 Clear the clipboard.
-            // Sanderling: Not if there is a new text, which replaces the old one anyway. On Linux,
-            // the text could get lost when it came right after that.
-            if drag_data_store
-                .find_matching_text(&DOMString::from_static("text/plain"))
-                .is_none()
-            {
-                self.send_to_embedder(EmbedderMsg::ClearClipboard(self.webview_id()));
-            }
+            // Sanderling: New contents replace the old ones anyway. On Linux, a text could get lost
+            // when it came right after that.
             // Step 1.2
-            for item in drag_data_store.iter_item_list() {
-                match item {
-                    // Sanderling: The embedder only takes plain text. Editors also add HTML and their
-                    // own formats, and the last of them would have replaced the text.
-                    Kind::Text { type_, .. } if *type_ != "text/plain" => {},
-                    Kind::Text { data, .. } => {
-                        // Step 1.2.1.1 Ensure encoding is correct per OS and locale conventions
-                        // Step 1.2.1.2 Normalize line endings according to platform conventions
-                        // Step 1.2.1.3
-                        self.send_to_embedder(EmbedderMsg::SetClipboardText(
-                            self.webview_id(),
-                            data.to_string(),
-                        ));
-                    },
-                    _ => {
-                        // Step 1.2.2 If data is of a type listed in the mandatory data types list, then
-                        // Step 1.2.2.1 Place part on clipboard with the appropriate OS clipboard format description
-                        // Step 1.2.3 Else this is left to the implementation
-                    },
-                }
+            // Sanderling: Text and HTML go there together, because the last one would replace the
+            // others. Editors also add their own formats, which no other program knows.
+            let item = |wanted: &str| {
+                let mut items = drag_data_store.iter_item_list();
+                items.find_map(|item| match item {
+                    Kind::Text { data, type_ } if *type_ == wanted => Some(data.to_string()),
+                    _ => None,
+                })
+            };
+            let text = item("text/plain");
+            let html = item("text/html")
+                .filter(|html| html.len() <= ClipboardContents::MOST_TEXT)
+                .map(|html| clean_html(cx, self.window(), html));
+            if text.is_none() && html.is_none() {
+                self.send_to_embedder(EmbedderMsg::ClearClipboard(self.webview_id()));
+            } else {
+                self.write_to_clipboard(text, html);
             }
         } else {
             // Step 2.1
@@ -461,8 +532,8 @@ impl Document {
 
     /// Sanderling: What `beforeinput` and `input` tell about a paste. For elements with
     /// `contenteditable`, the text is in `dataTransfer`.
-    fn input_for_paste(&self, cx: &mut JSContext, text: &str) -> Input {
-        self.input_with_text(cx, "insertFromPaste", text)
+    fn input_for_paste(&self, cx: &mut JSContext, content: &Content) -> Input {
+        self.input_with_content(cx, "insertFromPaste", &content.text, content.html.as_deref())
     }
 
     /// What events tell about an edit whose text is in their `dataTransfer`.
@@ -472,18 +543,127 @@ impl Document {
         input_type: &'static str,
         text: &str,
     ) -> Input {
+        self.input_with_content(cx, input_type, text, None)
+    }
+
+    fn input_with_content(
+        &self,
+        cx: &mut JSContext,
+        input_type: &'static str,
+        text: &str,
+        html: Option<&str>,
+    ) -> Input {
         let mut store = DragDataStore::new();
         store.set_mode(Mode::ReadWrite);
         let _ = store.add(Kind::Text {
             data: DOMString::from(text),
             type_: DOMString::from_static("text/plain"),
         });
+        if let Some(html) = html {
+            let _ = store.add(Kind::Text {
+                data: DOMString::from(html),
+                type_: DOMString::from_static("text/html"),
+            });
+        }
         store.set_mode(Mode::ReadOnly);
         let store = Rc::new(RefCell::new(Some(store)));
         Input {
             data_transfer: Some(DataTransfer::new(cx, self.window(), store)),
             ..Input::new(input_type, None)
         }
+    }
+
+    /// Sanderling: The element that is edited with `designMode`. By the specification that is the
+    /// root element, but the commands would then split the body into two.
+    pub(crate) fn edited_body(&self) -> Option<DomRoot<Node>> {
+        if !self.is_in_design_mode() {
+            return None;
+        }
+        self.GetBody()
+            .filter(|body| body.is_editing_host())
+            .map(DomRoot::upcast)
+    }
+
+    /// Sanderling: With `designMode`, one can type without a click. The caret goes to the start of
+    /// the document, unless it is in there already.
+    pub(crate) fn put_caret_in_edited_document(&self, cx: &mut JSContext) {
+        let Some(body) = self.edited_body() else {
+            return;
+        };
+        let is_focus_elsewhere = self
+            .focus_handler()
+            .focused_area()
+            .element()
+            .is_some_and(|focused| {
+                !focused
+                    .upcast::<Node>()
+                    .is_shadow_including_inclusive_ancestor_of(&body)
+            });
+        if is_focus_elsewhere {
+            return;
+        }
+        let Some(selection) = self.GetSelection(cx) else {
+            return;
+        };
+        let is_inside = selection
+            .composed_focus_position()
+            .is_some_and(|place| body.is_shadow_including_inclusive_ancestor_of(&place.container));
+        if !is_inside {
+            let _ = selection.Collapse(cx, Some(&body), 0);
+        }
+    }
+
+    /// Sanderling: Whether the editable content that gets the keys takes text only, or `None` if
+    /// there is none.
+    fn is_focused_editing_host_plain(&self, cx: &mut JSContext) -> Option<bool> {
+        self.put_caret_in_edited_document(cx);
+        let host = self.selected_editing_host()?;
+        // The caret can still be in there while something else has the focus, and the keys are for
+        // that.
+        let is_focus_elsewhere = self
+            .focus_handler()
+            .focused_area()
+            .element()
+            .is_some_and(|focused| {
+                !host.is_shadow_including_inclusive_ancestor_of(focused.upcast())
+            });
+        (!is_focus_elsewhere).then(|| {
+            host.downcast::<HTMLElement>()
+                .is_some_and(|host| host.ContentEditable().str() == "plaintext-only")
+        })
+    }
+
+    /// Sanderling: The keys for bold, italic and underlined text in editable content, unless the
+    /// page has its own.
+    pub(crate) fn perform_formatting_key(
+        &self,
+        cx: &mut JSContext,
+        event: &KeyboardTypesEvent,
+    ) -> bool {
+        let Some(Some((command, input_type))) =
+            ShortcutMatcher::new(event.state, event.key.clone(), event.modifiers)
+                .shortcut(CMD_OR_CONTROL, 'B', || {
+                    Some((CommandName::Bold, "formatBold"))
+                })
+                .shortcut(CMD_OR_CONTROL, 'I', || {
+                    Some((CommandName::Italic, "formatItalic"))
+                })
+                .shortcut(CMD_OR_CONTROL, 'U', || {
+                    Some((CommandName::Underline, "formatUnderline"))
+                })
+                .otherwise(|| None)
+        else {
+            return false;
+        };
+        servo_config::pref!(dom_exec_command_enabled) &&
+            self.is_focused_editing_host_plain(cx) == Some(false) &&
+            self.edit(
+                cx,
+                command,
+                DOMString::new(),
+                Input::new(input_type, None),
+                None,
+            )
     }
 
     /// <https://w3c.github.io/editing/docs/execCommand/#additional-requirements>
@@ -500,24 +680,9 @@ impl Document {
             return false;
         }
         // Sanderling: What a person does, see `rich_text.rs`.
-        let Some(host) = self.selected_editing_host() else {
+        let Some(is_plain) = self.is_focused_editing_host_plain(cx) else {
             return false;
         };
-        // The caret can still be in there while something else has the focus, and the keys are for
-        // that.
-        let is_focus_elsewhere = self
-            .focus_handler()
-            .focused_area()
-            .element()
-            .is_some_and(|focused| {
-                !host.is_shadow_including_inclusive_ancestor_of(focused.upcast())
-            });
-        if is_focus_elsewhere {
-            return false;
-        }
-        let is_plain = host
-            .downcast::<HTMLElement>()
-            .is_some_and(|host| host.ContentEditable().str() == "plaintext-only");
 
         use EditingDirection::{Backward, Forward};
         let (command, input_type, text, deletion) = match editing_action {
@@ -544,7 +709,7 @@ impl Document {
                 (CommandName::InsertLineBreak, "insertLineBreak", None, None)
             },
             EditingAction::InsertParagraph if is_plain => {
-                (CommandName::InsertLineBreak, "insertParagraph", None, None)
+                (CommandName::InsertLineBreak, "insertLineBreak", None, None)
             },
             EditingAction::InsertParagraph => {
                 (CommandName::InsertParagraph, "insertParagraph", None, None)
@@ -621,7 +786,13 @@ impl Document {
             .unwrap_or_else(|| RootedSelectionBoundary::start_of(&hit_test_result.node));
         // Sanderling: In an editable element, a click beside or below the text belongs to the text
         // that is closest.
-        let editing_host = hit_test_result.node.editing_host_of();
+        let editing_host = hit_test_result.node.editing_host_of().or_else(|| {
+            // With `designMode`, this is a click below a short text.
+            hit_test_result
+                .node
+                .is::<HTMLHtmlElement>()
+                .then(|| self.edited_body())?
+        });
         let boundary = editing_host
             .as_ref()
             .and_then(|host| {
@@ -768,6 +939,17 @@ impl EditingContext {
         }
     }
 
+    /// Sanderling: The selection with its formats. `text` is what it has without them.
+    pub(crate) fn selection_as_html(&self, cx: &mut JSContext, text: &str) -> Option<String> {
+        match self {
+            EditingContext::TextControl(_) => None,
+            EditingContext::Document(document) => {
+                let selection = document.selection()?;
+                copied_html(cx, &selection, text)
+            },
+        }
+    }
+
     pub(crate) fn has_uncollapsed_selection(&self) -> bool {
         match self {
             EditingContext::TextControl(element) => {
@@ -821,6 +1003,33 @@ impl EditingContext {
         }
     }
 
+    /// Sanderling: Whether a command works in the text field that has the focus. `None` if there is
+    /// none, or for commands that are not about text.
+    pub(crate) fn is_enabled_in_text_control(&self, command: CommandName) -> Option<bool> {
+        let EditingContext::TextControl(element) = self else {
+            return None;
+        };
+        let element = element.text_control_element();
+        match command {
+            CommandName::Copy => Some(element.has_uncollapsed_selection()),
+            CommandName::Cut => {
+                Some(element.has_uncollapsed_selection() && !element.is_read_only_or_disabled())
+            },
+            CommandName::InsertText | CommandName::Delete | CommandName::ForwardDelete => {
+                Some(!element.is_read_only_or_disabled())
+            },
+            CommandName::Undo | CommandName::Redo => Some(
+                !element.is_read_only_or_disabled() &&
+                    element.text_input().can_undo(command == CommandName::Redo),
+            ),
+            CommandName::InsertParagraph | CommandName::InsertLineBreak => Some(
+                !element.is_read_only_or_disabled() &&
+                    element.text_input().mode() == Lines::Multiple,
+            ),
+            _ => None,
+        }
+    }
+
     /// Sanderling: Changes a text field for a script. `None` if this is not one.
     pub(crate) fn edit_text_control(
         &self,
@@ -834,6 +1043,42 @@ impl EditingContext {
         let element = element.text_control_element();
         if element.is_read_only_or_disabled() {
             return Some(false);
+        }
+        // Other browsers don't fire "beforeinput" for scripts.
+        let run = |cx: &mut JSContext, action| {
+            // The page may just have hidden the field.
+            let node = element.as_element().upcast::<Node>();
+            node.owner_window()
+                .layout_reflow(cx, QueryMsg::BoxTreeQuery);
+            if !node.is_being_rendered_or_delegates_rendering(None) {
+                return false;
+            }
+            let reaction = element.text_input_mut().perform_editing_action(action);
+            let has_effect = reaction != KeyReaction::Nothing;
+            element.handle_key_reaction(cx, reaction);
+            has_effect
+        };
+        match command {
+            CommandName::Undo => {
+                return Some(run(cx, EditingAction::Undo));
+            },
+            CommandName::Redo => {
+                return Some(run(cx, EditingAction::Redo));
+            },
+            CommandName::InsertParagraph | CommandName::InsertLineBreak => {
+                if element.text_input().mode() != Lines::Multiple {
+                    return Some(false);
+                }
+                element.insert_content(cx, "\n");
+                let input_type = if command == CommandName::InsertParagraph {
+                    InputEventType::InsertParagraph
+                } else {
+                    InputEventType::InsertLineBreak
+                };
+                element.fire_input_event(cx, None, input_type);
+                return Some(true);
+            },
+            _ => {},
         }
         if command == CommandName::InsertText {
             element.insert_content(cx, &text.str());
@@ -853,7 +1098,7 @@ impl EditingContext {
             element.fire_input_event(cx, None, input_type);
             return Some(true);
         }
-        Some(element.perform_editing_action(cx, action))
+        Some(run(cx, action))
     }
 
     pub(crate) fn remove_the_contents_of_the_selection(&self, cx: &mut JSContext) {
@@ -885,13 +1130,13 @@ impl EditingContext {
     }
 
     /// Returns true if and only if the paste should be canceled.
-    pub(crate) fn fire_paste_beforeinput_event(&self, cx: &mut JSContext, text: &str) -> bool {
+    pub(crate) fn fire_paste_beforeinput_event(&self, cx: &mut JSContext, content: &Content) -> bool {
         match self {
             EditingContext::TextControl(element) => element
                 .text_control_element()
-                .fire_beforeinput_event(cx, Some(text), InputEventType::InsertFromPaste),
+                .fire_beforeinput_event(cx, Some(&content.text), InputEventType::InsertFromPaste),
             EditingContext::Document(document) => {
-                let input = document.input_for_paste(cx, text);
+                let input = document.input_for_paste(cx, content);
                 !document.prepare_edit(cx, &input)
             },
         }
@@ -908,16 +1153,24 @@ impl EditingContext {
         }
     }
 
-    pub(crate) fn insert_content(&self, cx: &mut JSContext, text_content: &str) {
+    pub(crate) fn insert_content(&self, cx: &mut JSContext, content: &Content) {
         match self {
             EditingContext::TextControl(element) => {
                 element
                     .text_control_element()
-                    .insert_content(cx, text_content);
+                    .insert_content(cx, &content.text);
             },
             EditingContext::Document(document) => {
-                let input = document.input_for_paste(cx, text_content);
-                let text = text_content.replace("\r\n", "\n").replace('\r', "\n");
+                let input = document.input_for_paste(cx, content);
+                if content.takes_formats &&
+                    let Some(html) = &content.html &&
+                    let Some(selection) = document.selection() &&
+                    can_paste_html(cx, &selection)
+                {
+                    let html = DOMString::from(&**html);
+                    return document.apply_prepared_edit(cx, CommandName::InsertHtml, html, &input);
+                }
+                let text = content.text.replace("\r\n", "\n").replace('\r', "\n");
                 document.apply_prepared_edit(
                     cx,
                     CommandName::InsertText,
@@ -1028,9 +1281,8 @@ pub(crate) fn editing_action_from_keyboard_event(
         .shortcut(CMD_OR_CONTROL, 'V', || {
             Some(EditingAction::Clipboard(ClipboardAction::Paste))
         })
-        // Sanderling: Without formats, there is only one way to paste.
         .shortcut(CMD_OR_CONTROL | Modifiers::SHIFT, 'V', || {
-            Some(EditingAction::Clipboard(ClipboardAction::Paste))
+            Some(EditingAction::Clipboard(ClipboardAction::PastePlain))
         })
         .shortcut(CMD_OR_CONTROL, 'Z', || Some(EditingAction::Undo))
         .shortcut(CMD_OR_CONTROL | Modifiers::SHIFT, 'Z', || {
@@ -1244,6 +1496,15 @@ pub(crate) fn editing_action_from_keyboard_event(
         )
         .otherwise(|| match &event.key {
             Key::Character(character) if modifiers.is_empty() => {
+                Some(EditingAction::InsertText(character.to_string()))
+            },
+            // Added for Sanderling: on a Mac, Option is part of how the keyboard makes characters.
+            // On a Spanish or Latin American one, @ is Option+Q, and other symbols need it too.
+            // Windows and Linux take AltGr off the modifiers their own way, so there only these
+            // two kinds type.
+            Key::Character(character)
+                if cfg!(target_os = "macos") && modifiers == Modifiers::ALT =>
+            {
                 Some(EditingAction::InsertText(character.to_string()))
             },
             _ => None,

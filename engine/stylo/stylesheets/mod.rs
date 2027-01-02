@@ -21,6 +21,7 @@ mod namespace_rule;
 mod nested_declarations_rule;
 pub mod origin;
 mod page_rule;
+pub mod function_rule;
 pub mod position_try_rule;
 mod property_rule;
 mod rule_list;
@@ -72,6 +73,7 @@ pub use self::namespace_rule::NamespaceRule;
 pub use self::nested_declarations_rule::NestedDeclarationsRule;
 pub use self::origin::{Origin, OriginSet, OriginSetIterator, PerOrigin, PerOriginIter};
 pub use self::page_rule::{PagePseudoClassFlags, PageRule, PageSelector, PageSelectors};
+pub use self::function_rule::FunctionRule;
 pub use self::position_try_rule::PositionTryRule;
 pub use self::property_rule::PropertyRule;
 pub use self::rule_list::CssRules;
@@ -360,6 +362,8 @@ pub enum CssRule {
     PositionTry(Arc<Locked<PositionTryRule>>),
     NestedDeclarations(Arc<Locked<NestedDeclarationsRule>>),
     ViewTransition(Arc<ViewTransitionRule>),
+    /// Added for Sanderling.
+    Function(Arc<FunctionRule>),
 }
 
 impl CssRule {
@@ -388,7 +392,7 @@ impl CssRule {
             CssRule::Container(ref arc) => {
                 arc.unconditional_shallow_size_of(ops) + arc.size_of(guard, ops)
             },
-            CssRule::FontFace(_) => 0,
+            CssRule::FontFace(_) | CssRule::Function(_) => 0,
             CssRule::FontFeatureValues(_) => 0,
             CssRule::FontPaletteValues(_) => 0,
             CssRule::CounterStyle(_) => 0,
@@ -474,6 +478,7 @@ impl CssRule {
                 let import_rule = import_rule.read_with(guard);
                 import_rule.stylesheet.rules(guard)
             },
+            CssRule::Function(ref rule) => rule.rules.read_with(guard).0.as_slice(),
             CssRule::Document(ref doc_rule) => doc_rule.rules.read_with(guard).0.as_slice(),
             CssRule::Container(ref container_rule) => {
                 container_rule.rules.read_with(guard).0.as_slice()
@@ -536,6 +541,7 @@ pub enum CssRuleRef<'a> {
     PositionTry(&'a LockedPositionTryRule),
     NestedDeclarations(&'a LockedNestedDeclarationsRule),
     ViewTransition(&'a ViewTransitionRule),
+    Function(&'a FunctionRule),
 }
 
 impl<'a> From<&'a CssRule> for CssRuleRef<'a> {
@@ -565,6 +571,7 @@ impl<'a> From<&'a CssRule> for CssRuleRef<'a> {
             CssRule::PositionTry(r) => CssRuleRef::PositionTry(r.as_ref()),
             CssRule::NestedDeclarations(r) => CssRuleRef::NestedDeclarations(r.as_ref()),
             CssRule::ViewTransition(r) => CssRuleRef::ViewTransition(r.as_ref()),
+            CssRule::Function(r) => CssRuleRef::Function(r.as_ref()),
         }
     }
 }
@@ -615,6 +622,8 @@ pub enum CssRuleType {
     AppearanceBase = 26,
     // https://drafts.csswg.org/css-view-transitions-2/#view-transition-rule
     ViewTransition = 27,
+    // Added for Sanderling: https://drafts.csswg.org/css-mixins-1/#function-rule
+    Function = 28,
 }
 
 impl CssRuleType {
@@ -638,7 +647,9 @@ impl From<CssRuleType> for CssRuleTypes {
 impl CssRuleTypes {
     /// Rules where !important declarations are forbidden.
     pub const IMPORTANT_FORBIDDEN: Self =
-        Self(CssRuleType::PositionTry.bit() | CssRuleType::Keyframe.bit());
+        Self(CssRuleType::PositionTry.bit()
+            | CssRuleType::Keyframe.bit()
+            | CssRuleType::Function.bit());
 
     /// The rule types that determine which declarations we allow.
     pub const DECLARATION_ALLOWED_TYPES: Self = Self(
@@ -646,7 +657,8 @@ impl CssRuleTypes {
             | CssRuleType::Page.bit()
             | CssRuleType::Style.bit()
             | CssRuleType::Scope.bit()
-            | CssRuleType::PositionTry.bit(),
+            | CssRuleType::PositionTry.bit()
+            | CssRuleType::Function.bit(),
     );
 
     /// Rules without element context.
@@ -748,6 +760,7 @@ impl CssRule {
             CssRule::PositionTry(_) => CssRuleType::PositionTry,
             CssRule::NestedDeclarations(_) => CssRuleType::NestedDeclarations,
             CssRule::ViewTransition(_) => CssRuleType::ViewTransition,
+            CssRule::Function(_) => CssRuleType::Function,
         }
     }
 
@@ -911,6 +924,9 @@ impl DeepCloneWithLock for CssRule {
             CssRule::ViewTransition(ref arc) => {
                 CssRule::ViewTransition(Arc::new(arc.deep_clone_with_lock(lock, guard)))
             },
+            CssRule::Function(ref arc) => {
+                CssRule::Function(Arc::new(arc.deep_clone_with_lock(lock, guard)))
+            },
         }
     }
 }
@@ -943,6 +959,7 @@ impl ToCssWithGuard for CssRule {
             CssRule::PositionTry(ref lock) => lock.read_with(guard).to_css(guard, dest),
             CssRule::NestedDeclarations(ref lock) => lock.read_with(guard).to_css(guard, dest),
             CssRule::ViewTransition(ref rule) => rule.to_css(guard, dest),
+            CssRule::Function(ref rule) => rule.to_css(guard, dest),
         }
     }
 }

@@ -32,7 +32,7 @@ impl Promises {
     }
 
     fn closure<'scope>(a: &Scope<'scope, '_>, f: j8framework::ClosureFn, slots: Vec<Value<'scope>>, length: u32) -> JsObject<'scope> {
-        let o = ObjectData { kind: ObjectKind::NativeClosure(NativeClosure { f, slots, constructor: false, constant: false }), proto: Some(a.context.function_proto), ..ObjectData::default() }.alloc(a.mc);
+        let o = ObjectData { kind: ObjectKind::NativeClosure(NativeClosure { f, slots, constructor: false, constant: false, quiet: None }), proto: Some(a.context.function_proto), ..ObjectData::default() }.alloc(a.mc);
         a.context.name_function(a.mc, o, "", Some(length));
         o
     }

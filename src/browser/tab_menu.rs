@@ -277,13 +277,11 @@ impl Browser {
             TabAction::Pin(is_pinned) => self.tabs.set_pinned(index, is_pinned),
             TabAction::Color => self.tabs.change_color(index),
             TabAction::LeaveGroup => self.tabs.leave_group(index),
-            TabAction::Close => self.tabs.close(index),
+            TabAction::Close => self.close_tabs([index]),
             TabAction::CloseOthers => {
                 self.tabs.activate(index);
-                self.close_from(index + 1);
-                for other in (self.tabs.pinned_count()..index).rev() {
-                    self.tabs.close(other);
-                }
+                let others = (self.tabs.pinned_count()..self.tabs.count()).filter(|&it| it != index);
+                self.close_tabs(others.collect::<Vec<_>>());
             }
             TabAction::MoveTo(to) => {
                 if let Some(tab) = tab {
@@ -301,9 +299,7 @@ impl Browser {
     /// Closes a tab and all after it, except for pinned ones.
     fn close_from(&mut self, first: usize) {
         let first = first.max(self.tabs.pinned_count());
-        for index in (first..self.tabs.count()).rev() {
-            self.tabs.close(index);
-        }
+        self.close_tabs(first..self.tabs.count());
     }
 
     pub(super) fn toggle_reopening(&mut self) {

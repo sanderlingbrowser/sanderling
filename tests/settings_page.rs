@@ -14,6 +14,7 @@ const PAGE: &str = r#"<!DOCTYPE html><title>loading</title><body><img src="/held
 const failures = [];
 const SETTINGS = "sanderling://settings/";
 const REPORT = "sanderling://report/";
+const WELCOME = "sanderling://welcome/";
 const refused = async (what, attempt) => {
     try {
         failures.push(`${what}: ${await attempt()}`);
@@ -43,7 +44,16 @@ const element = (name, set) => new Promise((done, fail) => {
         link.href = SETTINGS + "page.css";
     }));
     await refused("report", async () => (await fetch("sanderling://report/_ask?%7B%22get%22%3A0%7D")).text());
+    await refused("reader", async () => (await fetch("sanderling://reader/_ask?%22get%22")).text());
+    await refused("picture of the reader", () => element("img", image => image.src = "sanderling://reader/page.css"));
+    try { if (open("sanderling://reader/?https://example.com/")) failures.push("window for reading"); } catch {}
+    await refused("focus", async () => (await fetch("sanderling://focus/_ask?%22get%22")).text());
+    try { if (open("sanderling://focus/")) failures.push("window for focusing"); } catch {}
     await refused("what is new", async () => (await fetch("sanderling://whats-new/notes.json")).text());
+    await refused("model", async () => (await fetch("sanderling://model/data/water-molecule")).text());
+    await refused("welcome", async () => (await fetch(WELCOME + "_ask?%22get%22")).text());
+    await refused("script of the welcome", () => element("script", script => script.src = WELCOME + "model.js"));
+    try { if (open(WELCOME)) failures.push("window for somebody new"); } catch {}
     try { if (open(SETTINGS)) failures.push("window"); } catch {}
     try { if (open(REPORT)) failures.push("window for reports"); } catch {}
     const worker = new Worker(URL.createObjectURL(new Blob([
@@ -63,8 +73,10 @@ addEventListener("load", async () => {
     let isOpen = Boolean(window[0]?.refresh);
     try { isOpen ||= Boolean(frame.contentDocument?.getElementById("parts")); } catch {}
     if (isOpen) document.title = "frame";
-    location.href = REPORT;
-    await new Promise(done => setTimeout(done, 300));
+    for (const page of [REPORT, WELCOME]) {
+        location.href = page;
+        await new Promise(done => setTimeout(done, 300));
+    }
     location.href = SETTINGS;
 });
 </script>"#;
@@ -135,4 +147,21 @@ fn the_browser_opens_the_page_for_reports() {
     let browser = Path::new(env!("CARGO_BIN_EXE_sanderling"));
     let result = bench::measure(browser, "sanderling://report/?problem=1").unwrap();
     assert_eq!(result.title.as_deref(), Some("Report a problem to Sanderling"));
+}
+
+/// It only gets its title once it has read the triangles of its model. This is off until the release
+/// that is about 3D, see `IS_ON` in `src/model_page/mod.rs`.
+#[test]
+fn the_browser_opens_no_model_yet() {
+    let browser = Path::new(env!("CARGO_BIN_EXE_sanderling"));
+    let result = bench::measure(browser, "sanderling://model/water-molecule");
+    let title = result.ok().and_then(|result| result.title);
+    assert_ne!(title.as_deref(), Some("Water molecule in 3D"));
+}
+
+#[test]
+fn the_browser_opens_the_welcome() {
+    let browser = Path::new(env!("CARGO_BIN_EXE_sanderling"));
+    let result = bench::measure(browser, "sanderling://welcome/").unwrap();
+    assert_eq!(result.title.as_deref(), Some("Welcome to Sanderling"));
 }

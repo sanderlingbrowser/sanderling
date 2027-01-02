@@ -23,6 +23,11 @@ const REST_AFTER: Duration = Duration::from_secs(60);
 
 /// `files` is the folder of the browser. Call this before anything in it is read.
 pub fn start(files: &Path) {
+    // Test machines have no keyring.
+    #[cfg(feature = "test-updates")]
+    if crate::browser::own_key::is_test() {
+        return sanderling_vault::start_with([7; 32], true);
+    }
     let is_private = private::is_private();
     sanderling_vault::start(sanderling_vault::Options {
         folder: files.to_owned(),
@@ -52,7 +57,9 @@ fn all_can_read(files: &Path, may_note: bool) -> bool {
         Some((_, version)) => Some(version.clone()),
         None => updates::release().and_then(|version| version.parse().ok()),
     };
-    let path = files.join(READERS);
+    // All profiles are read by the same versions, and a new one has nothing that says so yet.
+    let shared = crate::browser::shared_folder();
+    let path = shared.as_deref().unwrap_or(files).join(READERS);
     let mut readers = read(&path);
     if let Some((_, version)) = &own
         && may_note

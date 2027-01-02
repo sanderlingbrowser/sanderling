@@ -261,6 +261,28 @@ impl InFlowLayoutRootInputs {
             ),
         };
 
+        // Sanderling: what the contents ask for, if the layout below only gives the height of the box.
+        let asked_block_size = (matches!(
+            self.block_size_policy,
+            InFlowBlockSizePolicy::StretchedFixed { .. }
+        ) && self
+            .containing_block_for_children_size
+            .maybe_quirky_block_size ==
+            SizeConstraint::default())
+        .then(|| {
+            context.reports_used_block_size().then(|| {
+                context.content_block_size_under_default_constraint(
+                    layout_context,
+                    &mut PositioningContext::default(),
+                    self.containing_block_for_children_size.inline_size,
+                    &containing_block,
+                    self.preferred_aspect_ratio,
+                    &LazySize::intrinsic(),
+                )
+            })
+        })
+        .flatten();
+
         let mut child_positioning_context = PositioningContext::default();
         let new_layout = context.layout(
             layout_context,
@@ -297,7 +319,8 @@ impl InFlowLayoutRootInputs {
                 old_content_block_size,
                 ..
             } => {
-                if new_layout.content_block_size != *old_content_block_size ||
+                if asked_block_size.unwrap_or(new_layout.content_block_size) !=
+                    *old_content_block_size ||
                     (new_layout.depends_on_block_constraints &&
                         self.containing_block_for_children_size
                             .maybe_quirky_block_size !=

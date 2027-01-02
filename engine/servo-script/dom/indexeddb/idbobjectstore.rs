@@ -702,7 +702,7 @@ impl IDBObjectStore {
             let mut entries = Vec::with_capacity(records.len());
             for (primary_key, value) in records {
                 rooted!(&in(cx) let mut js_value = NullValue());
-                let data = postcard::from_bytes(&value).map_err(|_| Error::Data(None))?;
+                let data = structuredclone::from_stored(&value)?;
                 structuredclone::read(cx, &self.global(), data, js_value.handle_mut())?;
                 let keys = index.extract_keys(cx, js_value.handle())?;
                 if !keys.is_empty() {

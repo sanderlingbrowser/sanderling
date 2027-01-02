@@ -226,6 +226,118 @@ const COPIES: &str = "
     squares[3].style.background = `url(\"${file}#black\")`;
 ";
 
+/// A corner that is cut off, one that is nearly square, and two boxes with `mask-border`: without the
+/// middle, and with a middle that is mostly transparent.
+const CORNERS: &str = "
+    window.corners = [0, 1, 2, 3].map(index => {
+        const box = document.createElement('div');
+        box.style = `position: absolute; top: 0; left: ${index * 100}px; width: 100px; height: 100px;
+            overflow: hidden; background: #fff`;
+        box.innerHTML = `<div style=\"background: #000; ${[
+            'width: 200px; height: 200px; border-radius: 100px; corner-shape: bevel; margin: -5px',
+            'width: 200px; height: 200px; border-radius: 100px; corner-shape: squircle; margin: 30px',
+            'height: 100%; mask-border: linear-gradient(#000, #000) 10 / 20px',
+            'height: 100%; mask-border: linear-gradient(#0003, #0003) 10 fill / 20px',
+        ][index]}\"></div>`;
+        document.body.append(box);
+        return box.firstChild;
+    });
+";
+
+/// Filters in an SVG of the page.
+const FILTERS: &str = "
+    const filters = document.createElement('div');
+    filters.innerHTML = `<svg width=\"0\" height=\"0\" style=\"position: absolute\">
+        <filter id=\"half\" color-interpolation-filters=\"sRGB\"><feColorMatrix
+            values=\"0 0 0 0 .2  0 0 0 0 .2  0 0 0 0 .2  0 0 0 1 0\"/></filter>
+        <filter id=\"away\"><feOffset dx=\"200\"/></filter>
+        <filter id=\"merged\" x=\"0\" y=\"0\" width=\"1\" height=\"1\"><feFlood flood-color=\"#fff\" result=\"white\"/>
+            <feMerge><feMergeNode in=\"SourceGraphic\"/><feMergeNode in=\"white\"/></feMerge></filter>
+        </svg>`;
+    document.body.append(filters);
+    window.filtered = ['url(#half)', 'url(#away)', 'url(#merged) invert(1)', 'url(#nothing)'].map((filter, index) => {
+        const box = document.createElement('div');
+        box.style = `position: absolute; top: 0; left: ${index * 100}px; width: 100px; height: 100px;
+            overflow: hidden; background: #fff`;
+        box.innerHTML = `<div style=\"height: 100%; background: #000; filter: ${filter}\"></div>`;
+        document.body.append(box);
+        return box.firstChild;
+    });
+";
+
+/// A color that is not looked at.
+const ANY: u8 = 1;
+
+/// A filter with a picture from a file, one with a place that is far away, and one that is too wide.
+const ODD_FILTERS: &str = "
+    document.querySelector('#away').parentNode.innerHTML += `
+        <filter id=\"picture\" x=\"0\" y=\"0\" width=\"1\" height=\"1\"><feImage href=\"PICTURE\"/></filter>
+        <filter id=\"far\" filterUnits=\"userSpaceOnUse\" primitiveUnits=\"userSpaceOnUse\"
+            x=\"-1e13\" y=\"-1e13\" width=\"2e13\" height=\"2e13\"><feFlood flood-color=\"#f00\" x=\"1e12\"
+            y=\"0\" width=\"10\" height=\"10\"/><feMerge><feMergeNode in=\"SourceGraphic\"/></feMerge></filter>
+        <filter id=\"far2\" filterUnits=\"userSpaceOnUse\" x=\"-1e13\" y=\"-1e13\" width=\"2e13\" height=\"2e13\">
+            <feFlood flood-color=\"#f00\" x=\"1e12\" y=\"0\" width=\"10\" height=\"10\"/></filter>
+        <filter id=\"wide\" x=\"-1e30\" width=\"2e30\"><feOffset dx=\"3e38\"/>
+            <feGaussianBlur stdDeviation=\"3e38\"/></filter>`;
+    ['picture', 'far', 'far2', 'wide'].forEach((id, index) => {
+        filtered[index].style.filter = `url(#${id})`;
+    });
+";
+
+/// Filters with numbers that are far too large, and the styles that use them.
+const EXTREME_FILTERS: &[(&str, &str)] = &[
+    (
+        "filterUnits=\"userSpaceOnUse\" primitiveUnits=\"userSpaceOnUse\" x=\"-1e13\" y=\"0\" width=\"2e13\" height=\"100\">
+            <feFlood x=\"1e12\" y=\"0\" width=\"10\" height=\"10\" result=\"a\"/>
+            <feMerge><feMergeNode in=\"SourceGraphic\"/><feMergeNode in=\"a\"/></feMerge>",
+        "filter: URL",
+    ),
+    (
+        "filterUnits=\"userSpaceOnUse\" primitiveUnits=\"userSpaceOnUse\" x=\"0\" y=\"-1e13\" width=\"100\" height=\"2e13\">
+            <feFlood x=\"0\" y=\"1e12\" width=\"10\" height=\"10\" result=\"a\"/>
+            <feMerge><feMergeNode in=\"SourceGraphic\"/><feMergeNode in=\"a\"/></feMerge>",
+        "filter: URL",
+    ),
+    ("><feGaussianBlur stdDeviation=\"3e38\"/>", "filter: URL"),
+    (
+        "filterUnits=\"userSpaceOnUse\" x=\"-1e13\" y=\"-1e13\" width=\"2e13\" height=\"2e13\">
+            <feGaussianBlur stdDeviation=\"3e38\"/>",
+        "filter: URL",
+    ),
+    ("><feDropShadow dx=\"3e38\" dy=\"0\" stdDeviation=\"3e38\"/>", "filter: URL"),
+    ("><feDropShadow dx=\"3e38\" dy=\"0\" stdDeviation=\"3e38\"/>", "backdrop-filter: URL"),
+    ("><feOffset dx=\"1\"/>", "filter: blur(3e38px) drop-shadow(3e38px 0 3e38px red) URL"),
+    ("><feMorphology operator=\"dilate\" radius=\"3e38\"/>", "filter: URL"),
+];
+
+/// A background that is multiplied with its color, a letter with a very wide outline, the corner of
+/// a dashed border with a small radius, and an outline without a color.
+const FAULTS: &str = "
+    [
+        'height: 100%; background: linear-gradient(#808080, #808080) #808080; background-blend-mode: multiply',
+        'font: 60px sans-serif; color: #fff; -webkit-text-stroke: 200px #333',
+        'width: 200px; height: 200px; margin: 20px; box-sizing: border-box; border: 60px dashed #000; border-radius: 10px',
+        'font: 60px sans-serif; color: #fff; -webkit-text-stroke: 200px transparent',
+    ].forEach((style, index) => {
+        const box = document.createElement('div');
+        box.style = `position: absolute; top: 0; left: ${index * 100}px; width: 100px; height: 100px;
+            overflow: hidden; background: #fff`;
+        box.innerHTML = `<div style=\"${style}\">${index % 2 ? 'H' : ''}</div>`;
+        document.body.append(box);
+    });
+";
+
+/// Four black squares with so much text that another thread draws them, and drawings below them that
+/// take long, so that the squares are ready before those.
+const LONG_DRAWINGS: &str = "
+    document.body.innerHTML = [0, 1, 2, 3].map(index => `<svg class=square viewBox='0 0 10 10'
+        style='left: ${index * 100}px'><path d='M0 0H10V10H0Z${`M1 1H2V2H1Z`.repeat(400 + index)}'
+        /></svg>`).join('') + [...Array(12).keys()].map(index => `<svg viewBox='0 0 900 600'
+        style='position: absolute; top: 200px; width: 900px; height: 600px'><filter id=blur${index}>
+        <feGaussianBlur stdDeviation='${20 + index}'/></filter><rect x=100 y=100 width=200
+        height=200 fill=teal filter='url(#blur${index})'/></svg>`).join('');
+";
+
 /// Makes a square black if `condition` is true.
 fn black_if(square: &str, condition: &str) -> String {
     format!("{square}.style.background = {condition} ? 'black' : 'white'")
@@ -286,7 +398,7 @@ impl Browser {
             let is_right = colors
                 .iter()
                 .zip(expected)
-                .all(|(color, expected)| color.abs_diff(expected) <= 2);
+                .all(|(color, expected)| expected == ANY || color.abs_diff(expected) <= 2);
             if is_right {
                 break;
             }
@@ -301,7 +413,7 @@ impl Browser {
             self.turn();
         }
         for (color, expected) in self.colors().iter().zip(expected) {
-            assert!(color.abs_diff(expected) <= 2, "{script}");
+            assert!(expected == ANY || color.abs_diff(expected) <= 2, "{script}");
         }
     }
 }
@@ -311,6 +423,9 @@ fn drawings_and_text_look_right() {
     // The same as in src/browser.rs.
     stylo_static_prefs::set_pref!("layout.css.svg-properties.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.masking.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.corner-shape.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.ellipse-corners.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.filter-urls.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.transform-box.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.text-overflow.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.line-clamp.enabled", true);
@@ -523,4 +638,51 @@ fn drawings_and_text_look_right() {
     browser.check(FILLED_TEXT, [0, 255, 127, 0]);
     browser.check(SHADOWS, [153; 4]);
     browser.check(FIELDS, [0, 0, 0, 255]);
+    browser.check(CORNERS, [0, 0, 255, 204]);
+    browser.check(
+        "corners[0].style.cornerShape = 'scoop'; corners[1].style.cornerShape = 'round';
+        corners[2].style.maskBorderSlice = '10 fill'; corners[3].style.maskBorderMode = 'luminance'",
+        [255, 255, 0, 255],
+    );
+    browser.check(FILTERS, [51, 255, 0, 0]);
+    // A change of a filter, and another one.
+    browser.check(
+        "document.querySelector('#half feColorMatrix').setAttribute('values',
+            '0 0 0 0 .6  0 0 0 0 .6  0 0 0 0 .6  0 0 0 1 0');
+        filtered[1].style.filter = 'none'; filtered[3].style.filter = 'url(#away)'",
+        [153, 0, 0, 255],
+    );
+    // Pictures in a filter are not loaded, and above all not from this computer. Places and lengths
+    // that are too large for WebRender are cut off.
+    let picture = std::env::temp_dir().join(format!("sanderling-filter-{}.svg", std::process::id()));
+    std::fs::write(
+        &picture,
+        "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'><rect width='100' height='100' fill='red'/></svg>",
+    )
+    .unwrap();
+    browser.check(
+        &ODD_FILTERS.replace("PICTURE", &picture.display().to_string().replace('\\', "/")),
+        [0, 0, 0, 255],
+    );
+    _ = std::fs::remove_file(picture);
+    // It still draws what comes after them.
+    for (index, (filter, style)) in EXTREME_FILTERS.iter().enumerate() {
+        browser.check(
+            &format!(
+                "document.querySelector('#away').outerHTML += `<filter id=\"extreme{index}\" {filter}</filter>`;
+                filtered[0].style = `height: 100%; background: #000; {}`;
+                filtered[2].style.filter = 'invert({})'",
+                style.replace("URL", &format!("url(#extreme{index})")),
+                index % 2,
+            ),
+            // The first one is not looked at, as it may be anything.
+            [ANY, 0, if index % 2 == 0 { 0 } else { 255 }, 255],
+        );
+    }
+    browser.check("filtered[0].style = 'height: 100%; background: #000'", [0, 0, 255, 255]);
+    browser.check(FAULTS, [64, 51, 0, 255]);
+    // The painter once got some of these before it knew of their images, and showed nothing then.
+    for _ in 0..5 {
+        browser.check(LONG_DRAWINGS, [0, 0, 0, 0]);
+    }
 }

@@ -278,6 +278,9 @@ pub(crate) unsafe fn ExecuteRegExpNoStatics(
     true
 }
 
+/// The `index` of an iteration that has a real iterator.
+const NOT_ARRAY: u32 = u32::MAX;
+
 pub(crate) unsafe fn JS_ForOfIteratorInit(
     iterator: *mut root::JS::ForOfIterator,
     iterable: HandleValue,
@@ -289,6 +292,14 @@ pub(crate) unsafe fn JS_ForOfIteratorInit(
     let a = cx.scope();
     let v = to_value(*iterable.ptr);
     it.iterator.data = ptr::null_mut();
+    it.index = NOT_ARRAY;
+    // An array that nobody has changed the iteration of needs no iterator. Callers still see each of
+    // its elements as it is when its turn comes.
+    if a.iterates_plainly(v) {
+        it.iterator.data = from_value(v).to_object();
+        it.index = 0;
+        return true;
+    }
     if nonIterableBehavior == B::AllowNonIterable {
         let symbol = a.context.symbols.iterator;
         let r = if v.is_nullish() {
@@ -316,6 +327,14 @@ pub(crate) unsafe fn JS_ForOfIteratorNext(
 ) -> bool {
     let it = &mut *iterator;
     let cx = Cx::from_raw(it.cx_);
+    if it.index != NOT_ARRAY {
+        let r = cx.scope().array_values_step(to_object(it.iterator.data).into(), it.index as usize);
+        let Some(step) = cx.checked(r) else { return false };
+        it.index += 1;
+        *done = step.is_none();
+        *val.ptr = step.map_or(crate::sys::jsval::UndefinedValue(), from_value);
+        return true;
+    }
     let next = to_value(it.nextMethod.data);
     let record = f::IterRecord { iterator: to_object(it.iterator.data).into(), next };
     let r = cx.scope().iterator_step(record);

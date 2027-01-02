@@ -5,7 +5,7 @@ mod handle;
 mod image;
 mod layout;
 mod lazy;
-mod shape;
+pub(crate) mod shape;
 mod store;
 mod weak;
 

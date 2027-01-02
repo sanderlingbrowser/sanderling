@@ -143,7 +143,7 @@ impl HTMLMetaElement {
         }
 
         // Skip processing if this isn't the top level frame
-        if !self.owner_window().is_top_level() {
+        if !self.owner_window().is_top_level() || !self.owner_document().has_browsing_context() {
             return;
         }
         let element = self.upcast::<Element>();
@@ -240,7 +240,11 @@ impl HTMLMetaElement {
 
     /// <https://html.spec.whatwg.org/multipage/#shared-declarative-refresh-steps>
     fn declarative_refresh(&self, no_gc: &NoGC) {
-        if !self.upcast::<Node>().is_in_a_document_tree() {
+        // Sanderling: a document that is never shown, such as that of a `DOMParser`, must not take the
+        // page elsewhere.
+        if !self.upcast::<Node>().is_in_a_document_tree() ||
+            !self.owner_document().has_browsing_context()
+        {
             return;
         }
 

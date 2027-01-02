@@ -158,8 +158,25 @@ impl Index {
         }
     }
 
-    fn find<'k>(&self, name: &str, key: impl Fn(usize) -> &'k str) -> Option<usize> {
-        self.0.find(Self::hash(name), |&at| key(at as usize) == name).map(|&at| at as usize)
+    fn find<'k>(&self, name: &Name<'_>, key: impl Fn(usize) -> &'k str) -> Option<usize> {
+        self.0.find(name.hash(), |&at| key(at as usize) == name.text).map(|&at| at as usize)
+    }
+}
+
+/// A name that is looked for in one object after the other: its hash is made once, if one of them asks for it.
+pub(crate) struct Name<'k> {
+    text: &'k str,
+    hash: core::cell::OnceCell<u64>,
+}
+
+impl<'k> Name<'k> {
+    #[inline]
+    pub(crate) const fn new(text: &'k str) -> Self {
+        Self { text, hash: core::cell::OnceCell::new() }
+    }
+
+    fn hash(&self) -> u64 {
+        *self.hash.get_or_init(|| Index::hash(self.text))
     }
 }
 
@@ -460,6 +477,10 @@ impl<'scope> Shape<'scope> {
     }
 
     pub fn find(&self, key: &str) -> Option<usize> {
+        self.find_name(&Name::new(key))
+    }
+
+    pub(crate) fn find_name(&self, key: &Name<'_>) -> Option<usize> {
         if let Some(m) = self.side().and_then(|s| s.index.get()) {
             return m.find(key, |i| self.key(i));
         }
@@ -473,7 +494,7 @@ impl<'scope> Shape<'scope> {
         {
             return side.index.get_or_init(|| Index::of(0..self.len(), |i| self.key(i))).find(key, |i| self.key(i));
         }
-        self.keys().position(|(k, _)| k == key)
+        self.keys().position(|(k, _)| k == key.text)
     }
 
     pub fn key(&self, i: usize) -> &str {
@@ -712,9 +733,13 @@ impl<'scope> Dict<'scope> {
     }
 
     fn find(&self, key: &str) -> Option<usize> {
+        self.find_name(&Name::new(key))
+    }
+
+    fn find_name(&self, key: &Name<'_>) -> Option<usize> {
         match &self.index {
             Some(m) => m.find(key, |i| Self::name(&self.keys, i)),
-            None => self.keys.iter().position(|k| k.as_ref().is_some_and(|(k, _)| **k == *key)),
+            None => self.keys.iter().position(|k| k.as_ref().is_some_and(|(k, _)| **k == *key.text)),
         }
     }
 
@@ -1051,12 +1076,16 @@ impl<'scope> Props<'scope> {
     }
 
     pub fn lookup(&self, key: &str) -> Option<(usize, Property<'scope>)> {
+        self.lookup_name(&Name::new(key))
+    }
+
+    pub(crate) fn lookup_name(&self, key: &Name<'_>) -> Option<(usize, Property<'scope>)> {
         match self.dict_cell() {
             Some(d) => {
                 let d = d.borrow();
-                d.find(key).map(|i| (i, d.property(i)))
+                d.find_name(key).map(|i| (i, d.property(i)))
             }
-            None => self.shape_ref()?.find(key).map(|i| (i, self.get(i))),
+            None => self.shape_ref()?.find_name(key).map(|i| (i, self.get(i))),
         }
     }
 

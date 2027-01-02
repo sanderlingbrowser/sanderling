@@ -1139,6 +1139,11 @@ pub trait MatchMethods: TElement {
             important_rules_changed,
         );
 
+        // Sanderling: after the animations, which have cascaded again.
+        if context.thread_local.current_dom_depth > crate::traversal::MAX_DEPTH_WITH_BOXES {
+            crate::traversal::leave_out(context.shared, &mut new_styles);
+        }
+
         // First of all, update the styles.
         let old_styles = data.set_styles(new_styles);
 
@@ -1285,6 +1290,10 @@ pub trait MatchMethods: TElement {
                     );
                 },
                 (&None, &None) => {},
+                // Sanderling: this is no box, and is missing while the page does not change it.
+                _ if PseudoElement::from_eager_index(i) == PseudoElement::Selection => {
+                    data.damage |= RestyleDamage::REPAINT;
+                },
                 _ => {
                     // It's possible that we're switching from not having
                     // ::before/::after at all to having styles for them but not

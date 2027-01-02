@@ -18,12 +18,14 @@ use vello_cpu::kurbo::{Point, Rect, Vec2};
 use winit::window::Theme;
 
 use crate::address;
+use crate::browser::own_key::Grant;
 use crate::canvas::Canvas;
 use crate::color_picker::{self, ColorPicker};
 use crate::menu::{ARROW_RIGHT, CHECK};
+use crate::model_page;
 use crate::parts::{Kind, Part, RowState};
 use crate::permissions;
-use crate::question::{self, Consent, Question};
+use crate::question::{self, Consent, FocusAnswer, Question};
 use crate::screen_chooser::{Picked, ScreenChooser};
 use crate::strip::{self, Colors, draw_lines, rounded, scaled};
 use crate::text::{Fonts, Line};
@@ -67,8 +69,12 @@ pub enum Outcome {
     Open(Url),
     /// Closed, and this word is one of the user's own.
     AddWord(String),
+    /// Closed, and this is to be read to the user.
+    ReadAloud(String),
     /// The same for a search, which the user wants to see at once.
     Search(Url),
+    /// Closed, and there is to be a 3D model of these words from the page.
+    MakeModel(WebViewId, String),
     /// The same in a new window, which can be a private one.
     OpenWindow(Url, bool),
     /// Puts an address into the clipboard.
@@ -89,6 +95,12 @@ pub enum Outcome {
     Consent(WebViewId, Consent, Vec<usize>),
     /// Closed, and this is what the user says to a page that wants something else.
     Permit(WebViewId, permissions::Kind, Consent),
+    /// Closed, and the user allows this for their API key.
+    Grant(Grant),
+    /// Closed, and this is what the user says about a page that does not seem to fit their work.
+    Focus(WebViewId, FocusAnswer),
+    /// Closed, and the user wants to leave a page or not, see `browser/leaving.rs`.
+    Leave(u64, bool),
     /// Closed, and the page gets the screen or window with this number, or none.
     Share(WebViewId, Option<usize>),
 }
@@ -129,7 +141,9 @@ enum Action {
     Save(Saved),
     CopyPicture,
     SearchText,
+    ShowModel,
     SearchPicture,
+    ReadAloud,
     /// Puts a word in place of a misspelled one, by its index in the suggestions.
     Correct(usize),
     AddWord,
@@ -442,7 +456,25 @@ impl Overlay {
         matches!(&self.content, Some(Content::Question(asked)) if asked.is_about_app())
     }
 
+    /// Whether it asks if a page belongs to the user's work.
+    pub fn is_about_focus(&self) -> bool {
+        matches!(&self.content, Some(Content::Question(asked)) if asked.is_about_focus())
+    }
+
+    /// The number of a question about leaving a page.
+    pub fn leaving(&self) -> Option<u64> {
+        match &self.content {
+            Some(Content::Question(asked)) => asked.leaving(),
+            _ => None,
+        }
+    }
+
     /// Whether the browser itself asks or says something.
+    /// Whether it has to be drawn again all the time.
+    pub fn is_moving(&self) -> bool {
+        matches!(&self.content, Some(Content::Question(asked)) if asked.is_moving())
+    }
+
     pub fn is_question(&self) -> bool {
         matches!(self.content, Some(Content::Question(_)))
     }
@@ -926,18 +958,29 @@ impl Overlay {
                     return Outcome::CopyPicture(owner, url, page);
                 }
             }
+            (Some(Content::Menu { menu, .. }), Some(Action::ReadAloud)) => {
+                let text = menu.element_info().selection.clone();
+                menu.dismiss();
+                if let Some(text) = text {
+                    return Outcome::ReadAloud(text);
+                }
+            }
             (
                 Some(Content::Menu { menu, .. }),
-                Some(action @ (Action::SearchText | Action::SearchPicture)),
+                Some(action @ (Action::SearchText | Action::SearchPicture | Action::ShowModel)),
             ) => {
                 let info = menu.element_info().clone();
                 menu.dismiss();
                 let search = match action {
                     Action::SearchText => text_search(&info).map(|(url, _)| url),
+                    Action::ShowModel => model_of(&info).map(|(url, _)| url),
                     _ => picture_search(&info).map(|(url, _)| url),
                 };
                 if let Some(url) = search {
                     return Outcome::Search(url);
+                }
+                if let Some(words) = made_model_of(&info).filter(|_| action == Action::ShowModel) {
+                    return Outcome::MakeModel(owner, words);
                 }
             }
             (
@@ -1099,9 +1142,15 @@ impl Overlay {
     }
 
     pub fn draw(&mut self, fonts: &mut Fonts, theme: Theme) {
-        if !self.is_drawn {
+        if !self.is_drawn || self.is_moving() {
             self.is_drawn = true;
             self.draw_picture(fonts, theme);
+        }
+        if self.is_about_focus() {
+            // The page waits behind it.
+            let Room { width, height, left, top, .. } = self.room;
+            let area = [left, top, width - left, height - top].map(|length| length.round() as i32);
+            self.canvas.fill_window(area.into(), strip::colors(theme).front);
         }
         self.calm_since.get_or_insert_with(Instant::now);
         self.canvas
@@ -1118,13 +1167,15 @@ impl Overlay {
             self.place.height().round() as u32,
         );
         let whole = scaled(Rect::new(0.0, 0.0, width, height), scale);
-        canvas.fill(&whole, colors.faint);
+        // Messages have an edge, but not what fills the page.
+        let edge = if matches!(&self.content, Some(Content::Question(asked)) if asked.is_about_focus()) { colors.front } else { colors.faint };
+        canvas.fill(&whole, edge);
         canvas.fill(&whole.inset(-scale.round().max(1.0)), colors.front);
         let size = (strip::TEXT_SIZE * scale) as f32;
 
         if let Some(Content::Color { picker, .. }) = &mut self.content {
             picker.draw(canvas, fonts, colors, scale);
-        } else if let Some(Content::Question(asked)) = &self.content {
+        } else if let Some(Content::Question(asked)) = &mut self.content {
             asked.draw(canvas, fonts, colors, scale);
         } else if let Some(Content::Screens(chooser)) = &self.content {
             chooser.draw(canvas, fonts, colors, scale);
@@ -1323,19 +1374,37 @@ fn text_search(info: &ContextMenuElementInformation) -> Option<(Url, String)> {
     Some((url, format!("Search {name} for “{shown}”")))
 }
 
+/// The 3D model for the selected text.
+fn model_of(info: &ContextMenuElementInformation) -> Option<(Url, String)> {
+    model_page::for_selection(info.selection.as_deref()?)
+}
+
+/// The words that a model has to be made for first.
+fn made_model_of(info: &ContextMenuElementInformation) -> Option<String> {
+    model_page::IS_ON.then(|| model_page::making::wish(info.selection.as_deref()?))?
+}
+
 fn picture_search(info: &ContextMenuElementInformation) -> Option<(Url, String)> {
     let url = address::search_for_picture(info.image_url.as_ref()?)?;
     Some((url, "Search image with Google Lens".into()))
 }
 
-/// Puts the searches after the ways to copy what they are about.
+/// Puts the searches, and reading aloud, after the ways to copy what they are about.
 fn add_searches(rows: &mut Vec<Row>, info: &ContextMenuElementInformation) {
+    let has_words = |text: &String| text.chars().any(char::is_alphanumeric);
+    let can_read = info.selection.as_ref().is_some_and(has_words);
+    let label = |search: Option<(Url, String)>| search.map(|(_, label)| label);
+    let make = || made_model_of(info).map(|words| format!("Make a 3D model of “{words}”"));
     let searches = [
-        (Action::SearchPicture, picture_search(info)),
-        (Action::SearchText, text_search(info)),
+        (Action::SearchPicture, label(picture_search(info))),
+        // Below the search, as each goes right after what it is about.
+        (Action::ReadAloud, can_read.then(|| "Read aloud".to_owned())),
+        (Action::SearchText, label(text_search(info))),
+        // Ends up above the search, since each goes right after copying.
+        (Action::ShowModel, label(model_of(info)).or_else(make)),
     ];
-    for (action, search) in searches {
-        let Some((_, label)) = search else {
+    for (action, label) in searches {
+        let Some(label) = label else {
             continue;
         };
         let is_before = |row: &Row| match action {
@@ -1624,7 +1693,7 @@ mod tests {
             ..Default::default()
         };
         let search = "Search Brave for “two words”";
-        assert_eq!(labels(&info), ["Copy", search, "Paste"]);
+        assert_eq!(labels(&info), ["Copy", search, "Read aloud", "Paste"]);
         info.selection = Some("a".repeat(99));
         let search = format!("Search Brave for “{}…”", "a".repeat(LONGEST_SEARCH));
         assert_eq!(labels(&info)[1], search);

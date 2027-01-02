@@ -97,6 +97,11 @@ dictionary ScrollToOptions : ScrollOptions {
     unrestricted double top;
 };
 
+// https://drafts.csswg.org/cssom-view/#dictdef-scrollresult
+dictionary ScrollResult {
+    boolean interrupted = false;
+};
+
 // http://dev.w3.org/csswg/cssom-view/#extensions-to-the-window-interface
 partial interface Window {
   [Exposed=(Window), NewObject] MediaQueryList matchMedia(DOMString query);
@@ -118,12 +123,12 @@ partial interface Window {
   [Replaceable] readonly attribute unrestricted double pageXOffset;
   [Replaceable] readonly attribute unrestricted double scrollY;
   [Replaceable] readonly attribute unrestricted double pageYOffset;
-  undefined scroll(optional ScrollToOptions options = {});
-  undefined scroll(unrestricted double x, unrestricted double y);
-  undefined scrollTo(optional ScrollToOptions options = {});
-  undefined scrollTo(unrestricted double x, unrestricted double y);
-  undefined scrollBy(optional ScrollToOptions options = {});
-  undefined scrollBy(unrestricted double x, unrestricted double y);
+  Promise<ScrollResult> scroll(optional ScrollToOptions options = {});
+  Promise<ScrollResult> scroll(unrestricted double x, unrestricted double y);
+  Promise<ScrollResult> scrollTo(optional ScrollToOptions options = {});
+  Promise<ScrollResult> scrollTo(unrestricted double x, unrestricted double y);
+  Promise<ScrollResult> scrollBy(optional ScrollToOptions options = {});
+  Promise<ScrollResult> scrollBy(unrestricted double x, unrestricted double y);
 
   // client
   [Replaceable] readonly attribute long screenX;

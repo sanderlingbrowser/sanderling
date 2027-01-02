@@ -32,6 +32,11 @@ pub struct ResourceFetchTiming {
     /// <https://fetch.spec.whatwg.org/#fetch-timing-info-final-service-worker-start-time>
     pub final_service_worker_start_time: Option<CrossProcessInstant>,
     pub preloaded: bool,
+    /// Added for Sanderling: the sizes of the body before and after it was unpacked, and how much came
+    /// from the network. All of them are 0 if the page may not know.
+    pub encoded_body_size: u64,
+    pub decoded_body_size: u64,
+    pub transfer_size: u64,
 }
 
 #[derive(Clone)]
@@ -100,6 +105,9 @@ impl ResourceFetchTiming {
             start_time: None,
             final_service_worker_start_time: None,
             preloaded: false,
+            encoded_body_size: 0,
+            decoded_body_size: 0,
+            transfer_size: 0,
         }
     }
 
@@ -167,6 +175,9 @@ impl ResourceFetchTiming {
         self.redirect_start = None;
         self.connect_start = None;
         self.connect_end = None;
+        self.encoded_body_size = 0;
+        self.decoded_body_size = 0;
+        self.transfer_size = 0;
     }
 }
 

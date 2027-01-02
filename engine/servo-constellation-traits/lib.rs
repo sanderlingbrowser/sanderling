@@ -105,6 +105,11 @@ pub enum EmbedderToConstellationMessage {
     /// specification's] concept of "system focus" and is distinct from the browsing
     /// context or element that has focus within the WebView.
     SetWebViewHasSystemFocus(WebViewId, bool),
+    /// Added for Sanderling: the page that was loaded before anybody had opened it is opened.
+    OpenPrepared(WebViewId),
+    /// Added for Sanderling: the page is left for one in another webview, and only kept for going
+    /// back. Or it is not any more. `LeftPagesGone` tells when it can't be kept.
+    SetWebViewLeft(WebViewId, bool),
     /// Forward an input event to an appropriate ScriptTask.
     ForwardInputEvent(WebViewId, InputEventAndId, Option<PaintHitTestResult>),
     /// Added for Sanderling: which of Alt, Ctrl, Shift and the Windows key are down. Key events do not

@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Welcome to Sanderling</title>
+<meta name="viewport" content="width=device-width">
+<meta name="referrer" content="no-referrer">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231f7480'/%3E%3Cpath d='M0 25q8-3 16 0t16 0v0a7 7 0 0 1-7 7H7a7 7 0 0 1-7-7z' fill='%23ecc98d'/%3E%3Cpath d='M3 16C8 12 12 10 16 9c2-4 9-5 10 0 0 7-4 12-10 12-6 0-10-2-13-5z' fill='%23fffdf8'/%3E%3Cpath d='M3 16C8 12 12 10 16 9c2-4 9-5 10 0-3 1-4 3-6 5-4 3-9 4-17 2z' fill='%23c8552b'/%3E%3Cpath d='M26 8l5 2-5 1z' fill='%230c2a30'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/page.css">
+<body>
+<canvas id="scene" aria-hidden="true"></canvas>
+<canvas id="before" aria-hidden="true"></canvas>
+<main>
+  <form id="ask">
+    <p class="hello">Welcome to Sanderling. One quick question, just this once.</p>
+    <h1><label for="words">What would make the web better for you?</label></h1>
+    <p class="lead">Say it in your own words, and your browser sets itself up to match.</p>
+    <div class="field">
+      <textarea id="words" rows="2" maxlength="400" spellcheck="false" autofocus placeholder="I read a lot at night and my eyes get tired"></textarea>
+      <button class="main" id="go">Set it up</button>
+    </div>
+    <div id="examples"></div>
+    <p class="foot"><button type="button" class="plain" id="skip">Skip, just browse</button><span>Your words never leave this page.</span></p>
+  </form>
+  <section id="answer" hidden aria-labelledby="result">
+    <h1 id="result" tabindex="-1"></h1>
+    <p id="said"><q></q> <button type="button" class="plain" id="again">Say it differently</button></p>
+    <ul id="rows"></ul>
+    <p id="missing"></p>
+    <div id="offers"></div>
+    <p id="already"></p>
+    <p class="end"><button type="button" class="main" id="done">Start browsing</button><span>That was the setup, and it won’t come back. You can change all of this in the settings.</span></p>
+  </section>
+</main>
+<p id="meter" hidden><span id="takes"></span><button type="button" class="plain" id="pause">Pause scene</button></p>
+<p id="problem" role="alert"></p>
+<script src="/model.js"></script>
+<script src="/scene.js"></script>
+<script src="/page.js"></script>
+</html>

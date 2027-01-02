@@ -13,7 +13,9 @@ pub(crate) use clip::{ClipId, outline_of_float, rounded_rect_of_shape};
 use euclid::{Box2D, Point2D, Rect, Scale, SideOffsets2D, Size2D, UnknownUnit, Vector2D};
 use fonts::{FontMetrics, ShapedTextSlice};
 use gradient::WebRenderGradient;
-use layout_api::{CaretPlace, ReflowStatistics, TransitionCaptures, TransitionPicture};
+use layout_api::{
+    CaretPlace, ReflowStatistics, SvgFilters, TransitionCaptures, TransitionPicture,
+};
 use paint_api::display_list::{PaintDisplayListInfo, SpatialTreeNodeInfo};
 use servo_arc::Arc as ServoArc;
 use servo_base::cross_process_instant::CrossProcessInstant;
@@ -37,14 +39,17 @@ use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
 use style::properties::longhands::visibility::computed_value::T as Visibility;
 use style::properties::style_structs::Border;
+use style::selector_parser::PseudoElement;
 use style::values::computed::basic_shape::ClipPath as ComputedClipPath;
 use style::values::computed::{
-    BorderImageSideWidth, BorderImageWidth, BorderStyle, LengthPercentage,
+    BorderImageSideWidth, BorderImageWidth, BorderStyle, Filter as ComputedFilter, LengthPercentage,
     NonNegativeLengthOrNumber, NumberOrPercentage, OutlineStyle,
 };
+use style::values::computed::effects::BoxShadow;
 use style::values::generics::NonNegative;
 use style::values::generics::color::ColorOrAuto;
 use style::values::generics::rect::Rect as StyleRect;
+use style::values::specified::svg::PaintOrder;
 use style::values::specified::color::ColorSchemeFlags;
 use style::values::specified::text::TextDecorationLine;
 use style_traits::{CSSPixel as StyloCSSPixel, DevicePixel as StyloDevicePixel};
@@ -79,6 +84,7 @@ use crate::geom::{
     AuOrAuto, LengthPercentageOrAuto, PhysicalPoint, PhysicalRect, PhysicalSides, PhysicalSize,
 };
 use crate::replaced::NaturalSizes;
+use crate::shapes::{CornerShapes, Outline};
 use crate::style_ext::{BorderStyleColor, ComputedValuesExt};
 
 mod background;
@@ -87,6 +93,7 @@ mod conversions;
 mod gradient;
 mod hit_test;
 mod masks;
+mod svg_filters;
 mod paint_timing_handler;
 mod paint_traversal;
 mod painted_region;
@@ -111,6 +118,15 @@ const INSERTION_POINT_LOGICAL_WIDTH: Au = Au(AU_PER_PX);
 /// have system focus or its frame itself does not have focus).
 ///
 /// TODO: This should eventually come from the system theme.
+/// Sanderling: the color behind selected text and pictures while the page has the focus. Without a
+/// style for `::selection`, that is the color from the browser's own style sheet (servo.css).
+fn selection_color(selected_style: &ComputedValues) -> AbsoluteColor {
+    if selected_style.pseudo() != Some(PseudoElement::Selection) {
+        return AbsoluteColor::srgb_legacy(176, 214, 255, 1.0);
+    }
+    selected_style.resolve_color(&selected_style.get_background().background_color)
+}
+
 static UNFOCUSED_SELECTION_COLOR: LazyLock<AbsoluteColor> =
     LazyLock::new(|| AbsoluteColor::srgb_legacy(200, 200, 200, 1.0));
 
@@ -231,6 +247,9 @@ pub(crate) struct DisplayListBuilder<'a> {
 
     /// Sanderling: what is painted into pictures for a view transition.
     captures: Option<Arc<TransitionCaptures>>,
+
+    /// Sanderling: the `<filter>` elements of the page that boxes refer to.
+    svg_filters: SvgFilters,
     /// Sanderling: the pictures that take the places of what they show.
     pictures: Vec<PlacedPicture>,
     /// Sanderling: whether the page is being painted into a picture.
@@ -238,6 +257,29 @@ pub(crate) struct DisplayListBuilder<'a> {
 }
 
 /// Sanderling: whether this is the element of `::view-transition`.
+fn webrender_filters(
+    filters: &[ComputedFilter],
+    style: &ComputedValues,
+    svg_filters: &SvgFilters,
+    border_rect: impl FnOnce() -> units::LayoutRect,
+) -> (Vec<wr::FilterOp>, Vec<wr::FilterData>) {
+    if filters
+        .iter()
+        .any(|filter| matches!(filter, ComputedFilter::Url(_)))
+    {
+        // Without the element, the box is painted as it is.
+        let graph = svg_filters::graph(filters, style, svg_filters, border_rect());
+        return graph
+            .map(|graph| (graph.ops, graph.datas))
+            .unwrap_or_default();
+    }
+    let filters = filters
+        .iter()
+        .map(|filter| FilterToWebRender::to_webrender(filter, style))
+        .collect();
+    (filters, Vec::new())
+}
+
 fn is_overlay(captures: Option<&TransitionCaptures>, stacking_context: &StackingContext) -> bool {
     let Some(overlay) = captures.and_then(|captures| captures.overlay) else {
         return false;
@@ -418,6 +460,7 @@ impl DisplayListBuilder<'_> {
             near_parts,
             filters: 0,
             captures: stacking_context_tree.captures.clone(),
+            svg_filters: stacking_context_tree.svg_filters.clone(),
             pictures: Vec::new(),
             is_in_page_picture: false,
         };
@@ -732,6 +775,26 @@ impl DisplayListBuilder<'_> {
         Some(self.wr().define_clip_chain(parent_clip_chain_id, [clip_id]))
     }
 
+    /// Sanderling: a clip that cuts to all of these outlines, and to what cuts the contents of
+    /// `state` with `within_parent`.
+    fn clip_to_outlines(
+        &mut self,
+        state: &TraversalState,
+        outlines: &[&Outline],
+        within_parent: bool,
+    ) -> ClipChainId {
+        let spatial_id = self.spatial_id(state.spatial_id);
+        let clips: SmallVec<[wr::ClipId; 2]> = outlines
+            .iter()
+            .map(|outline| self.define_outline_clip(outline, spatial_id))
+            .collect();
+        let parent = match self.clip_chain_id(state.clip_id) {
+            ClipChainId::INVALID => None,
+            parent => Some(parent).filter(|_| within_parent),
+        };
+        self.wr().define_clip_chain(parent, clips)
+    }
+
     /// Sanderling: what comes now is painted into a picture, and only there.
     fn push_picture(&mut self, key: wr::ImageKey, area: LayoutRect, spatial_id: SpatialId) {
         self.wr().push_stacking_context(
@@ -828,6 +891,7 @@ impl DisplayListBuilder<'_> {
 
         let mix_blend_mode;
         let mut filters: Vec<_>;
+        let filter_datas;
         let mut stacking_context_flags = StackingContextFlags::empty();
         match &stacking_context.fragment {
             StackingContextFragments::Fragment(fragment) => {
@@ -862,12 +926,13 @@ impl DisplayListBuilder<'_> {
                 }
 
                 // Create the filter pipeline.
-                filters = effects
-                    .filter
-                    .0
-                    .iter()
-                    .map(|filter| FilterToWebRender::to_webrender(filter, &style))
-                    .collect();
+                (filters, filter_datas) =
+                    webrender_filters(&effects.filter.0, &style, &self.svg_filters, || {
+                        fragment
+                            .border_rect()
+                            .translate(stacking_context.containing_block_origin.to_vector())
+                            .to_webrender()
+                    });
                 if effects.opacity != 1.0 {
                     filters.push(wr::FilterOp::Opacity(
                         self.opacity_binding(fragment, stacking_context, effects.opacity),
@@ -880,6 +945,7 @@ impl DisplayListBuilder<'_> {
             StackingContextFragments::Root if is_blend_container => {
                 mix_blend_mode = MixBlendMode::Normal;
                 filters = Vec::new();
+                filter_datas = Vec::new();
             },
             _ => return false,
         };
@@ -905,7 +971,7 @@ impl DisplayListBuilder<'_> {
             TransformStyle::Flat,
             mix_blend_mode,
             &filters,
-            &[], // filter_datas
+            &filter_datas,
             wr::RasterSpace::Screen,
             stacking_context_flags,
             None, // snapshot
@@ -1577,15 +1643,11 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
         }
 
         if fragment.selected.load(Ordering::Relaxed) {
-            // If there is no selected style, just fall back to using the unfocused selection color,
-            // which is strictly better than not drawing a selection highlight.
-            let selected_style = fragment.selected_style.borrow();
-            let mut background_color =
-                if self.frame_focused && !ServoArc::ptr_eq(&*selected_style, &*style) {
-                    selected_style.resolve_color(&selected_style.get_background().background_color)
-                } else {
-                    *UNFOCUSED_SELECTION_COLOR
-                };
+            let mut background_color = if self.frame_focused {
+                selection_color(&fragment.selected_style.borrow())
+            } else {
+                *UNFOCUSED_SELECTION_COLOR
+            };
 
             if !background_color.is_transparent() {
                 background_color.alpha *= 0.5;
@@ -1795,6 +1857,37 @@ impl InspectorHighlight {
 }
 
 impl Fragment {
+    /// Sanderling: paints `-webkit-text-stroke` around the letters in the glyph buffer.
+    fn build_display_list_for_text_stroke(
+        fragment: &TextFragment,
+        style: &ServoArc<ComputedValues>,
+        builder: &mut DisplayListBuilder,
+        common: &CommonItemProperties,
+        glyph_bounds: LayoutRect,
+        width: f32,
+    ) {
+        let color = style.painted_color(|style| {
+            &style.get_inherited_text()._webkit_text_stroke_color
+        });
+        if color.alpha <= 0. || builder.glyph_buffer.is_empty() {
+            return;
+        }
+        // Lines have mitered corners, which reach further than half of the width.
+        let reach = width * 2. + fragment.font_metrics.em_size.to_f32_px() * 0.25;
+        let bounds = glyph_bounds.inflate(width, reach);
+        let glyphs = std::mem::take(builder.glyph_buffer);
+        let clip = builder.stroked_text_clip(fragment, &glyphs, width, bounds, common);
+        *builder.glyph_buffer = glyphs;
+        if let Some(clip_chain_id) = clip {
+            let common = CommonItemProperties {
+                clip_rect: bounds,
+                clip_chain_id,
+                ..*common
+            };
+            builder.wr().push_rect(&common, bounds, rgba(color));
+        }
+    }
+
     fn build_display_list_for_text_fragment(
         fragment: &TextFragment,
         parent_style: &ServoArc<ComputedValues>,
@@ -1957,6 +2050,23 @@ impl Fragment {
             });
         }
 
+        let stroke_width = parent_style
+            .get_inherited_text()
+            ._webkit_text_stroke_width
+            .to_f32_px();
+        let stroke_is_first = stroke_width > 0. &&
+            parent_style.get_inherited_svg().paint_order.order_at(0) == PaintOrder::Stroke;
+        if stroke_is_first {
+            Self::build_display_list_for_text_stroke(
+                fragment,
+                parent_style,
+                builder,
+                &common,
+                glyph_bounds,
+                stroke_width,
+            );
+        }
+
         if !builder.glyph_buffer.is_empty() {
             builder.webrender_display_list_builder.push_text(
                 &common,
@@ -1965,6 +2075,17 @@ impl Fragment {
                 fragment.font_key,
                 rgba(glyph_fill_color),
                 None,
+            );
+        }
+
+        if stroke_width > 0. && !stroke_is_first {
+            Self::build_display_list_for_text_stroke(
+                fragment,
+                parent_style,
+                builder,
+                &common,
+                glyph_bounds,
+                stroke_width,
             );
         }
 
@@ -2284,21 +2405,16 @@ impl Fragment {
             )
             .to_webrender();
 
-            let unfocused_color = *UNFOCUSED_SELECTION_COLOR;
-            let selected_style = fragment.selected_style();
             let selection_color = if builder.frame_focused {
-                selected_style
-                    .get_background_color()
-                    .as_absolute()
-                    .unwrap_or(&unfocused_color)
+                selection_color(&fragment.selected_style())
             } else {
-                &unfocused_color
+                *UNFOCUSED_SELECTION_COLOR
             };
 
             let selection_common = builder.common_properties(state, selection_rect, parent_style);
             builder
                 .wr()
-                .push_rect(&selection_common, selection_rect, rgba(*selection_color));
+                .push_rect(&selection_common, selection_rect, rgba(selection_color));
 
             return;
         }
@@ -2466,6 +2582,27 @@ impl<'a> BuilderForBoxFragment<'a> {
             .get_or_init(|| self.fragment.border_radius())
     }
 
+    /// Sanderling: the outline of the box, if it has a `corner-shape`. The box is larger by
+    /// `outwards`, or smaller.
+    fn shaped_outline(&self, outwards: LayoutSideOffsets) -> Option<Outline> {
+        let shapes = self.fragment.corner_shapes()?;
+        let radii = self.border_radius();
+        if radii.is_zero() {
+            return None;
+        }
+        Some(Outline::of_shaped_rect(self.border_rect, &radii, &shapes, outwards))
+    }
+
+    fn shaped_clip(
+        &self,
+        builder: &mut DisplayListBuilder,
+        state: &TraversalState,
+        outwards: LayoutSideOffsets,
+    ) -> Option<ClipChainId> {
+        let outline = self.shaped_outline(outwards)?;
+        Some(builder.clip_to_outlines(state, &[&outline], true))
+    }
+
     fn content_rect(&self) -> &units::LayoutRect {
         self.content_rect.get_or_init(|| {
             self.fragment
@@ -2503,12 +2640,13 @@ impl<'a> BuilderForBoxFragment<'a> {
             return Some(clip);
         }
 
-        let maybe_clip = builder.maybe_create_clip(
+        let maybe_clip = self.shaped_clip(builder, state, LayoutSideOffsets::zero());
+        let maybe_clip = maybe_clip.or_else(|| builder.maybe_create_clip(
             state,
             self.border_radius(),
             self.border_rect,
             force_clip_creation,
-        );
+        ));
         *self.border_edge_clip_chain_id.borrow_mut() = maybe_clip;
         maybe_clip
     }
@@ -2523,9 +2661,11 @@ impl<'a> BuilderForBoxFragment<'a> {
             return Some(clip);
         }
 
-        let radii = offset_radii(self.border_radius(), -self.fragment.border().to_webrender());
-        let maybe_clip =
-            builder.maybe_create_clip(state, radii, *self.padding_rect(), force_clip_creation);
+        let offsets = -self.fragment.border().to_webrender();
+        let maybe_clip = self.shaped_clip(builder, state, offsets).or_else(|| {
+            let radii = offset_radii(self.border_radius(), offsets);
+            builder.maybe_create_clip(state, radii, *self.padding_rect(), force_clip_creation)
+        });
         *self.padding_edge_clip_chain_id.borrow_mut() = maybe_clip;
         maybe_clip
     }
@@ -2540,12 +2680,11 @@ impl<'a> BuilderForBoxFragment<'a> {
             return Some(clip);
         }
 
-        let radii = offset_radii(
-            self.border_radius(),
-            -(self.fragment.border() + self.fragment.padding()).to_webrender(),
-        );
-        let maybe_clip =
-            builder.maybe_create_clip(state, radii, *self.content_rect(), force_clip_creation);
+        let offsets = -(self.fragment.border() + self.fragment.padding()).to_webrender();
+        let maybe_clip = self.shaped_clip(builder, state, offsets).or_else(|| {
+            let radii = offset_radii(self.border_radius(), offsets);
+            builder.maybe_create_clip(state, radii, *self.content_rect(), force_clip_creation)
+        });
         *self.content_edge_clip_chain_id.borrow_mut() = maybe_clip;
         maybe_clip
     }
@@ -2604,6 +2743,21 @@ impl<'a> BuilderForBoxFragment<'a> {
         painter: &BackgroundPainter,
     ) {
         let b = painter.style.get_background();
+        // Sanderling: the color is part of what images are blended with.
+        let blends = b
+            .background_blend_mode
+            .0
+            .iter()
+            .take(b.background_image.0.len())
+            .any(|blend_mode| blend_mode != &BackgroundBlendMode::Normal);
+        if blends {
+            Self::push_background_stacking_context(
+                builder,
+                state,
+                BackgroundBlendMode::Normal,
+                StackingContextFlags::IS_BLEND_CONTAINER,
+            );
+        }
         let background_color = painter
             .style
             .painted_color(|style| &style.get_background().background_color);
@@ -2630,6 +2784,9 @@ impl<'a> BuilderForBoxFragment<'a> {
         }
 
         self.build_background_image(builder, state, painter);
+        if blends {
+            builder.wr().pop_stacking_context();
+        }
     }
 
     fn build_backdrop_filter(&mut self, builder: &mut DisplayListBuilder, state: &TraversalState) {
@@ -2656,18 +2813,18 @@ impl<'a> BuilderForBoxFragment<'a> {
             return;
         }
 
-        let filters: Vec<_> = effects
-            .backdrop_filter
-            .0
-            .iter()
-            .map(|filter| FilterToWebRender::to_webrender(filter, style))
-            .collect();
+        let (filters, filter_datas) = webrender_filters(
+            &effects.backdrop_filter.0,
+            style,
+            &builder.svg_filters,
+            || self.border_rect,
+        );
 
         let mut common = builder.common_properties(state, self.border_rect, style);
         if let Some(clip_chain_id) = self.border_edge_clip(builder, state, false) {
             common.clip_chain_id = clip_chain_id;
         }
-        builder.wr().push_backdrop_filter(&common, &filters, &[]);
+        builder.wr().push_backdrop_filter(&common, &filters, &filter_datas);
     }
 
     fn build_background(&mut self, builder: &mut DisplayListBuilder, state: &TraversalState) {
@@ -2717,6 +2874,27 @@ impl<'a> BuilderForBoxFragment<'a> {
         self.build_background_for_painter(builder, state, &painter);
     }
 
+    fn push_background_stacking_context(
+        builder: &mut DisplayListBuilder,
+        state: &TraversalState,
+        blend_mode: BackgroundBlendMode,
+        flags: StackingContextFlags,
+    ) {
+        let spatial_id = builder.spatial_id(state.spatial_id);
+        builder.wr().push_stacking_context(
+            spatial_id,
+            PrimitiveFlags::default(),
+            None,
+            TransformStyle::Flat,
+            blend_mode.to_webrender(),
+            &[],
+            &[],
+            RasterSpace::Screen,
+            flags,
+            None,
+        );
+    }
+
     fn build_background_image(
         &self,
         builder: &mut DisplayListBuilder,
@@ -2725,41 +2903,6 @@ impl<'a> BuilderForBoxFragment<'a> {
     ) {
         let style = painter.style;
         let b = style.get_background();
-        let need_blend_container = b
-            .background_blend_mode
-            .0
-            .iter()
-            .take(b.background_image.0.len())
-            .any(|background_blend_mode| background_blend_mode != &BackgroundBlendMode::Normal);
-
-        let push_stacking_context = |builder: &mut DisplayListBuilder,
-                                     blend_mode: BackgroundBlendMode,
-                                     flags: StackingContextFlags|
-         -> bool {
-            let spatial_id = builder.spatial_id(state.spatial_id);
-            builder.wr().push_stacking_context(
-                spatial_id,
-                PrimitiveFlags::default(),
-                None,
-                TransformStyle::Flat,
-                blend_mode.to_webrender(),
-                &[],
-                &[],
-                RasterSpace::Screen,
-                flags,
-                None,
-            );
-            true
-        };
-
-        if need_blend_container {
-            push_stacking_context(
-                builder,
-                BackgroundBlendMode::Normal,
-                StackingContextFlags::IS_BLEND_CONTAINER,
-            );
-        }
-
         let node = self.fragment.base.tag.map(|tag| tag.node);
         // Reverse because the property is top layer first, we want to paint bottom layer first.
         for (index, image) in b.background_image.0.iter().enumerate().rev() {
@@ -2777,7 +2920,12 @@ impl<'a> BuilderForBoxFragment<'a> {
 
                     let needs_blending = layer.blend_mode != BackgroundBlendMode::Normal;
                     if needs_blending {
-                        push_stacking_context(builder, layer.blend_mode, Default::default());
+                        Self::push_background_stacking_context(
+                            builder,
+                            state,
+                            layer.blend_mode,
+                            Default::default(),
+                        );
                     }
 
                     match resolved_image {
@@ -2864,7 +3012,12 @@ impl<'a> BuilderForBoxFragment<'a> {
                     if let Some(layer) = layer {
                         let needs_blending = layer.blend_mode != BackgroundBlendMode::Normal;
                         if needs_blending {
-                            push_stacking_context(builder, layer.blend_mode, Default::default());
+                            Self::push_background_stacking_context(
+                            builder,
+                            state,
+                            layer.blend_mode,
+                            Default::default(),
+                        );
                         }
 
                         if layer.repeat {
@@ -2932,9 +3085,6 @@ impl<'a> BuilderForBoxFragment<'a> {
             }
         }
 
-        if need_blend_container {
-            builder.wr().pop_stacking_context();
-        }
     }
 
     fn build_border_side(&self, style_color: BorderStyleColor) -> wr::BorderSide {
@@ -3054,6 +3204,9 @@ impl<'a> BuilderForBoxFragment<'a> {
         }
 
         let style_color = BorderStyleColor::from_style(style);
+        if self.build_shaped_border(builder, state, &style_color, border_widths) {
+            return;
+        }
         let details = wr::BorderDetails::Normal(wr::NormalBorder {
             top: self.build_border_side(style_color.top),
             right: self.build_border_side(style_color.right),
@@ -3071,6 +3224,75 @@ impl<'a> BuilderForBoxFragment<'a> {
         builder
             .wr()
             .push_border(&common, self.border_rect, border_widths, details)
+    }
+
+    /// Sanderling: the border of a box with a `corner-shape`. WebRender only knows round corners.
+    /// Every style but `double` looks like `solid` there.
+    fn build_shaped_border(
+        &self,
+        builder: &mut DisplayListBuilder,
+        state: &TraversalState,
+        sides: &PhysicalSides<BorderStyleColor>,
+        widths: LayoutSideOffsets,
+    ) -> bool {
+        let Some(outer) = self.shaped_outline(LayoutSideOffsets::zero()) else {
+            return false;
+        };
+        let inside = |share: f32| self.shaped_outline(-(widths * share));
+        let Some(inner) = inside(1.) else {
+            return false;
+        };
+        let drawn = [
+            (&sides.top, widths.top),
+            (&sides.right, widths.right),
+            (&sides.bottom, widths.bottom),
+            (&sides.left, widths.left),
+        ];
+        let visible = || drawn.iter().filter(|(_, width)| *width > 0.);
+        let mut ring = outer.without(inner);
+        if visible().all(|(side, _)| side.style == BorderStyle::Double) &&
+            let (Some(one), Some(two)) = (inside(1. / 3.), inside(2. / 3.))
+        {
+            ring = ring.without(one).without(two);
+        }
+        let style = self.fragment.style();
+        let mut common = builder.common_properties(state, self.border_rect, style);
+        let Some((first, _)) = visible().next() else {
+            return true;
+        };
+        if visible().all(|(side, _)| side.color == first.color) {
+            common.clip_chain_id = builder.clip_to_outlines(state, &[&ring], true);
+            builder
+                .wr()
+                .push_rect(&common, self.border_rect, rgba(first.color));
+            return true;
+        }
+
+        // Each side ends at lines from the corners of the box through those of the padding.
+        let rect = self.border_rect;
+        let share = (rect.width() / (widths.left + widths.right).max(0.01))
+            .min(rect.height() / (widths.top + widths.bottom).max(0.01));
+        let outer = Outline::of_rect(rect).lines.remove(0);
+        let inner = LayoutRect::new(
+            rect.min + LayoutVector2D::new(widths.left, widths.top) * share,
+            rect.max - LayoutVector2D::new(widths.right, widths.bottom) * share,
+        );
+        let inner = Outline::of_rect(inner).lines.remove(0);
+        for (index, (side, width)) in drawn.into_iter().enumerate() {
+            if width <= 0. {
+                continue;
+            }
+            let next = (index + 1) % 4;
+            let part = Outline {
+                lines: vec![vec![outer[index], outer[next], inner[next], inner[index]]],
+                is_even_odd: false,
+            };
+            common.clip_chain_id = builder.clip_to_outlines(state, &[&ring, &part], true);
+            builder
+                .wr()
+                .push_rect(&common, self.border_rect, rgba(side.color));
+        }
+        true
     }
 
     /// Add a display item for image borders if necessary.
@@ -3091,6 +3313,7 @@ impl<'a> BuilderForBoxFragment<'a> {
             &border_style_struct.border_image_width,
             border_widths,
             border_image_size,
+            border_widths,
         );
         let border_image_repeat = &border_style_struct.border_image_repeat;
         let border_image_fill = border_style_struct.border_image_slice.fill;
@@ -3251,7 +3474,14 @@ impl<'a> BuilderForBoxFragment<'a> {
             offset.max(-self.border_rect.width() / 2.0 + width),
             offset.max(-self.border_rect.height() / 2.0 + width),
         );
-        let common = builder.common_properties(state, outline_rect, self.fragment.style());
+        let mut common = builder.common_properties(state, outline_rect, self.fragment.style());
+        let around = |offset: f32| self.shaped_outline(SideOffsets2D::new_all_same(offset));
+        if let (Some(outer), Some(inner)) = (around(offset), around(offset - width)) {
+            common.clip_chain_id =
+                builder.clip_to_outlines(state, &[&outer.without(inner)], true);
+            builder.wr().push_rect(&common, outline_rect, rgba(color));
+            return;
+        }
         let widths = SideOffsets2D::new_all_same(width);
         let side = self.build_border_side(BorderStyleColor { style, color });
         let details = wr::BorderDetails::Normal(wr::NormalBorder {
@@ -3265,6 +3495,67 @@ impl<'a> BuilderForBoxFragment<'a> {
         builder
             .wr()
             .push_border(&common, outline_rect, widths, details)
+    }
+
+    /// Sanderling: the shadow of a box with a `corner-shape`, which the shadows of WebRender don't
+    /// know. `area` is where it can be seen.
+    fn build_shaped_shadow(
+        &self,
+        builder: &mut DisplayListBuilder,
+        state: &TraversalState,
+        shadow: &BoxShadow,
+        area: LayoutRect,
+    ) -> bool {
+        let offset = LayoutVector2D::new(shadow.base.horizontal.px(), shadow.base.vertical.px());
+        let spread = SideOffsets2D::new_all_same(shadow.spread.px());
+        let blur = shadow.base.blur.px();
+        let border = self.fragment.border().to_webrender();
+        let reach = blur * 3. + offset.x.abs().max(offset.y.abs()) + 1.;
+        let outlines = if shadow.inset {
+            let edge = self.shaped_outline(-border);
+            let hole = self.shaped_outline(-(border + spread));
+            let around = Outline::of_rect(area.inflate(reach, reach));
+            edge.zip(hole)
+                .map(|(edge, hole)| (around.without(hole.translate(offset)), edge))
+        } else {
+            let edge = self.shaped_outline(SideOffsets2D::zero());
+            let around = Outline::of_rect(area.union(&self.border_rect).inflate(1., 1.));
+            edge.zip(self.shaped_outline(spread))
+                .map(|(edge, shape)| (shape.translate(offset), around.without(edge)))
+        };
+        let Some((shape, visible)) = outlines else {
+            return false;
+        };
+        if shape.lines.is_empty() || visible.lines.is_empty() {
+            return true;
+        }
+        let style = self.fragment.style();
+        let color = rgba(style.resolve_color(&shadow.base.color));
+        let bounds = shape.bounds();
+        let mut common = builder.common_properties(state, bounds, style);
+        if blur <= 0. {
+            common.clip_chain_id = builder.clip_to_outlines(state, &[&shape, &visible], true);
+            builder.wr().push_rect(&common, bounds, color);
+            return true;
+        }
+        let clip = builder.clip_to_outlines(state, &[&visible], true);
+        let spatial_id = builder.spatial_id(state.spatial_id);
+        builder.wr().push_stacking_context(
+            spatial_id,
+            PrimitiveFlags::default(),
+            Some(clip),
+            TransformStyle::Flat,
+            wr::MixBlendMode::Normal,
+            &[wr::FilterOp::Blur(blur / 2., blur / 2.)],
+            &[],
+            RasterSpace::Screen,
+            StackingContextFlags::empty(),
+            None,
+        );
+        common.clip_chain_id = builder.clip_to_outlines(state, &[&shape], false);
+        builder.wr().push_rect(&common, bounds, color);
+        builder.wr().pop_stacking_context();
+        true
     }
 
     fn build_box_shadow(&self, builder: &mut DisplayListBuilder, state: &TraversalState) {
@@ -3300,6 +3591,9 @@ impl<'a> BuilderForBoxFragment<'a> {
                         .inflate(extra_size_from_blur, extra_size_from_blur)
                 },
             };
+            if self.build_shaped_shadow(builder, state, box_shadow, clip_rect) {
+                continue;
+            }
             let border_radius = match clip_mode {
                 BoxShadowClipMode::Inset => {
                     // The `border-radius` value applies to the border box, but inset shadows
@@ -3659,26 +3953,28 @@ fn resolve_border_image_width(
     width: &BorderImageWidth,
     border: SideOffsets2D<f32, LayoutPixel>,
     border_area: Size2D<f32, LayoutPixel>,
+    auto: SideOffsets2D<f32, LayoutPixel>,
 ) -> SideOffsets2D<f32, LayoutPixel> {
     fn image_width_for_side(
         border_image_width: &BorderImageSideWidth,
         border_width: f32,
         total_length: f32,
+        auto: f32,
     ) -> f32 {
         match border_image_width {
             BorderImageSideWidth::LengthPercentage(v) => {
                 v.to_used_value(Au::from_f32_px(total_length)).to_f32_px()
             },
             BorderImageSideWidth::Number(x) => border_width * x.0,
-            BorderImageSideWidth::Auto => border_width,
+            BorderImageSideWidth::Auto => auto,
         }
     }
 
     SideOffsets2D::new(
-        image_width_for_side(&width.0, border.top, border_area.height),
-        image_width_for_side(&width.1, border.right, border_area.width),
-        image_width_for_side(&width.2, border.bottom, border_area.height),
-        image_width_for_side(&width.3, border.left, border_area.width),
+        image_width_for_side(&width.0, border.top, border_area.height, auto.top),
+        image_width_for_side(&width.1, border.right, border_area.width, auto.right),
+        image_width_for_side(&width.2, border.bottom, border_area.height, auto.bottom),
+        image_width_for_side(&width.3, border.left, border_area.width, auto.left),
     )
 }
 
@@ -3786,6 +4082,19 @@ pub(super) fn compute_margin_box_radius(
 }
 
 impl BoxFragment {
+    /// Sanderling: the `corner-shape` of the corners, if it makes a difference.
+    fn corner_shapes(&self) -> Option<CornerShapes> {
+        let style = self.style();
+        let border = style.get_border();
+        let shapes = [
+            border.corner_top_left_shape.k,
+            border.corner_top_right_shape.k,
+            border.corner_bottom_right_shape.k,
+            border.corner_bottom_left_shape.k,
+        ];
+        (shapes != [1.; 4]).then_some(shapes)
+    }
+
     fn border_radius(&self) -> BorderRadius {
         let style = self.style();
         let border = style.get_border();

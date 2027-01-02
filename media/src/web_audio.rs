@@ -20,7 +20,7 @@ use servo_media::audio::audio_node::ChannelInterpretation;
 use servo_media::audio::render_thread::{
     AudioRenderThreadMsg, SinkEosCallback, SinkStartedCallback,
 };
-use servo_media::audio::sink::{AudioSink, AudioSinkError};
+use servo_media::audio::sink::{AudioSink, AudioSinkError, Speaker};
 use servo_media::audio::{AudioBackend, AudioStreamReader};
 use servo_media::streams::{MediaSocket, MediaStreamId, MediaStreamType};
 
@@ -28,7 +28,7 @@ use crate::decode::{self, Sound};
 use crate::file::{File, Report};
 use crate::format::{Kind, Micros, SECOND};
 use crate::jitter::{Jitter, RATE, Resampler};
-use crate::output::{self, BUFFER};
+use crate::output::{self, BUFFER, Choice};
 use crate::page_of;
 use crate::resample::resample;
 use crate::source::{Cursor, Next};
@@ -179,6 +179,7 @@ pub struct Sink {
     /// Whose sound it is.
     page: Option<PipelineId>,
     shared: Arc<Shared>,
+    speaker: Choice,
     setup: Mutex<Option<(u32, Sender<AudioRenderThreadMsg>)>>,
     running: Mutex<Option<Arc<AtomicBool>>>,
     /// If it goes to a track, and not to a device.
@@ -196,6 +197,7 @@ impl Default for Sink {
             page: PAGE.get(),
             track: Mutex::default(),
             shared: Arc::default(),
+            speaker: Choice::default(),
             setup: Mutex::default(),
             running: Mutex::default(),
         }
@@ -252,6 +254,7 @@ impl Shared {
         &self,
         rate: u32,
         page: Option<PipelineId>,
+        choice: &Choice,
         running: &AtomicBool,
         mut fill: impl FnMut(&mut VecDeque<Frame>, usize),
         tell: impl Fn() -> bool,
@@ -259,7 +262,7 @@ impl Shared {
         let ahead = frames_in(AHEAD, rate);
         // The device may have a smaller buffer than asked for.
         let open = || {
-            let mut output = output::open(rate, page);
+            let mut output = output::open(rate, page, choice);
             let size = output.room().unwrap_or(0);
             (output, size)
         };
@@ -393,15 +396,19 @@ impl AudioSink for Sink {
         let running = Arc::new(AtomicBool::new(true));
         self.set_running(Some(running.clone()));
         self.shared.starting().waits = true;
-        let (shared, page) = (self.shared.clone(), self.page);
+        let (shared, page, speaker) = (self.shared.clone(), self.page, self.speaker.clone());
         std::thread::Builder::new()
             .name("WebAudioOutput".to_owned())
             .spawn(move || {
                 let tell = || sender.send(AudioRenderThreadMsg::SinkNeedData).is_ok();
-                shared.play(rate, page, &running, |_, _| {}, tell);
+                shared.play(rate, page, &speaker, &running, |_, _| {}, tell);
             })
             .map(|_| ())
             .map_err(|error| AudioSinkError::Backend(error.to_string()))
+    }
+
+    fn set_speaker(&self, speaker: Speaker) {
+        self.speaker.set(speaker);
     }
 
     fn when_started(&self, callback: SinkStartedCallback) {

@@ -1,6 +1,6 @@
 //! Sound through ALSA, for Linux without a sound server.
 
-use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
+use std::ffi::{CString, c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use std::ptr::null_mut;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -53,13 +53,14 @@ pub struct Device {
     running: bool,
 }
 
-pub fn open(rate: u32) -> Option<Device> {
+pub fn open(rate: u32, device: Option<&str>) -> Option<Device> {
     let functions = functions()?;
+    let name = CString::new(device.unwrap_or("default")).ok()?;
     let mut pcm = null_mut();
     // SAFETY: `drop` closes it. The numbers are: playing, without waiting, `f32`, interleaved,
     // two channels, and that ALSA may change the rate.
     unsafe {
-        if (functions.snd_pcm_open)(&mut pcm, c"default".as_ptr(), 0, 1) < 0 {
+        if (functions.snd_pcm_open)(&mut pcm, name.as_ptr(), 0, 1) < 0 {
             return None;
         }
         let mut device = Device { functions, pcm, rate, size: 0, running: false };

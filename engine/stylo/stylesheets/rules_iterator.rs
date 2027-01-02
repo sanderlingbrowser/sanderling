@@ -94,6 +94,7 @@ where
             | CssRule::FontPaletteValues(_)
             | CssRule::NestedDeclarations(_)
             | CssRule::PositionTry(_)
+            | CssRule::Function(_)
             | CssRule::ViewTransition(_) => &[],
             CssRule::Page(ref page_rule) => {
                 let page_rule = page_rule.read_with(guard);

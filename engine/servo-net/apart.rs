@@ -593,12 +593,15 @@ impl Client {
                     });
                     let feeding = _feeding;
                     let mut answer =
-                        Arriving { answers, ticket, feeding, window, used: 0, first, end: None, meter };
+                        Arriving { answers, ticket, feeding, window, used: 0, first, end: None, meter: meter.clone(), was_encoded };
                     if matches!(answer.first, Some(Answer::End(..))) {
                         answer.finish();
                     }
                     let decoder = Decoder::from_apart(answer, was_encoded);
-                    let response = head.unpack(decoder);
+                    let mut response = head.unpack(decoder);
+                    if let (Ok(response), Some(meter)) = (&mut response, meter) {
+                        response.extensions_mut().insert(meter);
+                    }
                     return response.map_err(|error| NetworkError::HttpError(error.to_string()));
                 },
                 Answer::Failed(trouble) => {
@@ -743,9 +746,20 @@ pub struct Arriving {
     /// The end has come, and the last part of the body was given before it.
     end: Option<Option<BodyTrouble>>,
     meter: Option<Meter>,
+    was_encoded: bool,
 }
 
 impl Arriving {
+    /// The process only says how large a body was before it was decoded. Others are counted here,
+    /// which saves a message for each answer.
+    fn count_bytes(&self, bytes: &Bytes) {
+        if let Some(meter) = &self.meter
+            && !self.was_encoded
+        {
+            meter.add(bytes.len());
+        }
+    }
+
     /// The process has forgotten it.
     fn finish(&mut self) {
         self.ticket.is_over.store(true, Ordering::Relaxed);
@@ -770,6 +784,7 @@ impl Stream for Arriving {
                         let used = std::mem::take(&mut self.used);
                         self.ticket.send(Order::Used(self.ticket.id, used));
                     }
+                    self.count_bytes(&bytes);
                     return Poll::Ready(Some(Ok(bytes)));
                 },
                 Some(Answer::Used(length)) => {
@@ -788,6 +803,7 @@ impl Stream for Arriving {
                     self.finish();
                     if !bytes.is_empty() {
                         self.end = Some(trouble);
+                        self.count_bytes(&bytes);
                         return Poll::Ready(Some(Ok(bytes)));
                     }
                     trouble
@@ -1240,13 +1256,16 @@ async fn pass_on(
     window: &Semaphore,
 ) {
     let meter = response.extensions().get::<Meter>().cloned();
+    let response = Decoder::detect(response, is_secure);
+    let was_encoded = response.body().is_encoded();
     let measure = || {
-        if let Some(meter) = &meter {
+        if let Some(meter) = &meter
+            && was_encoded
+        {
             way.answer(id, Answer::Size(meter.get()));
         }
     };
-    let response = Decoder::detect(response, is_secure);
-    let head = head_of(&response, response.body().is_encoded());
+    let head = head_of(&response, was_encoded);
     let mut parts = Box::pin(gather(response.into_body()));
     // Each message wakes up the other side, so what is there already goes with the head.
     let mut group = match parts.next().now_or_never() {

@@ -15,8 +15,9 @@
 //! canvases.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
+use std::time::Duration;
 
 use euclid::default::Size2D;
 use log::{debug, error, warn};
@@ -44,10 +45,13 @@ use crate::wgpu_thread::WGPU;
 /// as a page can bring its own one down.
 const MOST_RESTARTS: u32 = 20;
 
+/// How long a process may take to end by itself.
+const LAST_WORK: Duration = Duration::from_secs(1);
+
 /// More canvases than a page has.
 const MOST_CANVASES: usize = 4096;
 
-/// Starts the process. Whoever drops the result waits for its end.
+/// Starts the process. Whoever drops the result ends it.
 pub type Start = fn(Content) -> Option<Box<dyn Send>>;
 
 /// All that the process gets.
@@ -105,13 +109,26 @@ pub(crate) struct Picture {
 
 // The process with the driver.
 
+/// Ends this process. Drivers do not always survive an orderly end, and can stand still in it, so
+/// they do not hear of it where the system allows that.
+fn end() -> ! {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            safe fn _exit(status: i32) -> !;
+        }
+        _exit(0)
+    }
+    #[cfg(not(unix))]
+    std::process::exit(0)
+}
+
 /// Runs WebGPU until the browser says that it is no longer needed, or is gone.
 pub fn serve(content: Content) {
     let life = content.life;
     let waiting = thread::Builder::new().name("WebGPULife".to_owned()).spawn(move || {
         let _ = life.recv();
-        // Drivers do not always survive an orderly end.
-        std::process::exit(0);
+        end();
     });
     if let Err(error) = waiting {
         error!("WebGPU: no thread to wait for the end: {error}");
@@ -119,7 +136,7 @@ pub fn serve(content: Content) {
     }
     WGPU::new(content.requests, content.sender, content.script, content.news, content.answers)
         .run();
-    std::process::exit(0);
+    end();
 }
 
 // The browser.
@@ -131,7 +148,18 @@ pub struct Site {
     restarts: u32,
     /// What the browser itself wants from there.
     wishes: mpsc::Sender<WebGPURequest>,
+    process: Arc<Process>,
     _life: GenericSender<()>,
+}
+
+/// None if there is none, or if it has ended.
+struct Process(Mutex<Option<Box<dyn Send>>>);
+
+impl Process {
+    fn end(&self) {
+        let process = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        drop(process);
+    }
 }
 
 /// Lets a thread of its own send what the browser says to the other side. A page can keep that side
@@ -203,6 +231,8 @@ impl Site {
                 None
             },
         };
+        let process = Arc::new(Process(Mutex::new(process)));
+        let ending = process.clone();
         let state = Arc::new(State::default());
         let wishes_there = webgpu.clone();
         let wishes = send_apart("WebGPUWishes", move |wish| wishes_there.0.send(wish).is_ok())?;
@@ -218,12 +248,11 @@ impl Site {
             .name("WebGPUNews".to_owned())
             .spawn(move || {
                 follower.run(news_here);
-                // Waits for its end.
-                drop(process);
+                ending.end();
             })
             .inspect_err(|error| error!("WebGPU: no thread for news: {error}"))
             .ok()?;
-        Some((Self { webgpu, state, restarts, wishes, _life: life }, script_there))
+        Some((Self { webgpu, state, restarts, wishes, process, _life: life }, script_there))
     }
 
     /// Where pages send their commands. None if nobody is there any more.
@@ -241,6 +270,16 @@ impl Drop for Site {
     fn drop(&mut self) {
         self.state.is_unwanted.store(true, Ordering::Release);
         self.send(WebGPURequest::Exit);
+        // It can stand still in the driver, or belong to a page that has taken it over.
+        let process = self.process.clone();
+        let end = move || {
+            thread::sleep(LAST_WORK);
+            process.end();
+        };
+        if let Err(error) = thread::Builder::new().name("WebGPUEnd".to_owned()).spawn(end) {
+            error!("WebGPU: no thread for the end of its process: {error}");
+            self.process.end();
+        }
     }
 }
 

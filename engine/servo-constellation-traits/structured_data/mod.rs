@@ -19,13 +19,17 @@ use serde::{Deserialize, Serialize};
 pub use serializable::*;
 use servo_base::id::{
     BlobId, CryptoKeyId, DomExceptionId, DomMatrixId, DomPointId, DomQuadId, DomRectId, FileId,
-    FileListId, ImageBitmapId, ImageDataId, MessagePortId, OffscreenCanvasId, QuotaExceededErrorId,
+    FileListId, ImageBitmapId, ImageDataId, MessagePortId, OffscreenCanvasId, PipelineId,
+    QuotaExceededErrorId,
 };
 use strum::IntoEnumIterator;
 pub use transferable::*;
 
 /// A data-holder for serialized data and transferred objects.
 /// <https://html.spec.whatwg.org/multipage/#structuredserializewithtransfer>
+///
+/// Sanderling: databases on disk keep this as it is. Whoever changes a field, here or in what is
+/// inside, has to let `structuredclone::from_stored` in servo-script read the earlier form.
 #[derive(Debug, Default, Deserialize, MallocSizeOf, Serialize)]
 pub struct StructuredSerializedData {
     /// Data serialized by SpiderMonkey.
@@ -68,6 +72,17 @@ pub struct StructuredSerializedData {
     #[serde(skip)]
     #[ignore_malloc_size_of = "Counted by the script engine"]
     pub shared: SharedWithClone,
+    /// Sanderling: where `shared` waits if the data goes through the constellation, as with
+    /// message ports. Only the process that wrote it can find it.
+    pub shared_left: Option<SharedLeft>,
+}
+
+/// Sanderling: see [`StructuredSerializedData::shared_left`].
+#[derive(Clone, Copy, Debug, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
+pub struct SharedLeft {
+    /// The page that has written it.
+    pub page: PipelineId,
+    pub number: u64,
 }
 
 /// Sanderling: what the script engine shares with a clone.
@@ -91,6 +106,23 @@ impl fmt::Debug for SharedWithClone {
 }
 
 impl StructuredSerializedData {
+    /// Sanderling: the names of all ports that whoever reads this gets, also of those in messages
+    /// that wait in another port.
+    pub fn names_of_ports(&self) -> Vec<MessagePortId> {
+        let mut names = Vec::new();
+        let mut unread = vec![self];
+        while let Some(data) = unread.pop() {
+            let streams = data.transform_streams.iter().flatten();
+            let ends = streams.flat_map(|(_, stream)| [&stream.readable, &stream.writable]);
+            let ports = data.ports.iter().flatten();
+            for (name, port) in ports.chain(ends.map(|(name, port)| (name, port))) {
+                names.extend([*name, *port.message_port_id()]);
+                unread.extend(port.waiting_messages().map(|task| &task.data));
+            }
+        }
+        names
+    }
+
     fn is_empty(&self, val: Transferrable) -> bool {
         fn is_field_empty<K, V>(field: &Option<FxHashMap<K, V>>) -> bool {
             field.as_ref().is_none_or(|h| h.is_empty())

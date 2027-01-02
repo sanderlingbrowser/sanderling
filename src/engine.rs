@@ -22,6 +22,12 @@ pub fn preferences(has_webgl: bool) -> Preferences {
     stylo_static_prefs::set_pref!("layout.css.writing-mode.text-orientation.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.basic-shape-shape.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.nth-child-of.enabled", true);
+    // Squircles and other corners.
+    stylo_static_prefs::set_pref!("layout.css.corner-shape.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.ellipse-corners.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.filter-urls.enabled", true);
+    // `light-dark()` for pictures, not only for colors.
+    stylo_static_prefs::set_pref!("layout.css.light-dark.images.enabled", true);
     // `content: "x" / "what it means"`. Without it, newer icon fonts show no icons.
     stylo_static_prefs::set_pref!("layout.css.content.alt-text.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.tree-counting-functions.enabled", true);
@@ -66,6 +72,7 @@ pub fn preferences(has_webgl: bool) -> Preferences {
         dom_fontface_enabled: true,
         // The browser asks the user, and the system where they are.
         dom_geolocation_enabled: true,
+        dom_wakelock_enabled: true,
         dom_intersection_observer_enabled: true,
         dom_notification_enabled: true,
         dom_permissions_enabled: true,

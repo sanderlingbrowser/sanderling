@@ -79,6 +79,9 @@ enum Request {
         rate: u32,
         /// Whose sound it is. The host checks that this page is in the process.
         page: Option<PipelineId>,
+        /// What the page calls the speaker. The host plays it on the default one if the browser has
+        /// not told the tab about that.
+        speaker: Option<String>,
         commands: GenericReceiver<OutputCommand>,
         replies: GenericSender<OutputReply>,
     },
@@ -284,9 +287,14 @@ impl Host {
     }
 
     /// None if the host does not allow any more of them.
-    pub(crate) fn output(&self, rate: u32, page: Option<PipelineId>) -> Option<Box<dyn Output>> {
+    pub(crate) fn output(
+        &self,
+        rate: u32,
+        page: Option<PipelineId>,
+        speaker: Option<String>,
+    ) -> Option<Box<dyn Output>> {
         let (remote, commands, replies) = Remote::new()?;
-        self.0.send(Request::Output { rate, page, commands, replies }).ok()?;
+        self.0.send(Request::Output { rate, page, speaker, commands, replies }).ok()?;
         matches!(remote.reply()?, OutputReply::Opened).then(|| Box::new(remote) as _)
     }
 
@@ -867,9 +875,13 @@ fn serve(request: Request, pages: &Pages) {
                 Err(error) => _ = replies.send(Err(error.0)),
             }
         },
-        Request::Output { rate, page, commands, replies } => {
+        Request::Output { rate, page, speaker, commands, replies } => {
             if RATES.contains(&rate) {
-                let output = Tapped::new(output::open_here(rate), rate, pages.webview(page));
+                let tab = pages.webview(page);
+                let device = speaker
+                    .zip(tab)
+                    .and_then(|(speaker, tab)| output::device_of(Some(tab), &speaker));
+                let output = Tapped::new(output::open_here(rate, device), rate, tab);
                 serve_output(Box::new(output), rate, commands, replies);
             }
         },
@@ -1129,8 +1141,8 @@ mod tests {
         }
         assert!(host.audio(&track(Codec::Vp9, 100)).is_err());
         assert!(host.audio(&Track { sample_rate: 1, ..track(Codec::Aac, 0) }).is_err());
-        assert!(host.output(0, None).is_none());
-        assert!(host.output(u32::MAX, None).is_none());
+        assert!(host.output(0, None, None).is_none());
+        assert!(host.output(u32::MAX, None, None).is_none());
 
         // What a decoder does not understand is an error of that decoder, and no more.
         let bad = |pts| Sample { pts, duration: 0, key: true, data: vec![0x5a; 5000].into(), alpha: None };
@@ -1143,7 +1155,7 @@ mod tests {
                 let _ = decoder.finish(&mut pictures);
             }
         }
-        assert!(host.output(48000, None).is_some());
+        assert!(host.output(48000, None, None).is_some());
     }
 
     #[test]
@@ -1166,18 +1178,18 @@ mod tests {
     #[test]
     fn a_page_has_a_limit() {
         let host = Host::new(None, Pages::default()).unwrap();
-        let mut outputs: Vec<_> = (0..MOST_THREADS).map(|_| host.output(48000, None).unwrap()).collect();
-        assert!(host.output(48000, None).is_none());
-        assert!(Host::new(None, Pages::default()).unwrap().output(48000, None).is_some());
+        let mut outputs: Vec<_> = (0..MOST_THREADS).map(|_| host.output(48000, None, None).unwrap()).collect();
+        assert!(host.output(48000, None, None).is_none());
+        assert!(Host::new(None, Pages::default()).unwrap().output(48000, None, None).is_some());
         outputs.truncate(50);
         thread::sleep(Duration::from_millis(200));
-        assert!(host.output(48000, None).is_some());
+        assert!(host.output(48000, None, None).is_some());
     }
 
     #[test]
     fn too_much_sound_ends_a_device() {
         let host = Host::new(None, Pages::default()).unwrap();
-        let mut output = host.output(1000, None).unwrap();
+        let mut output = host.output(1000, None, None).unwrap();
         output.start();
         assert!(output.room().unwrap() > 0);
         output.write(&[[0.0; 2]; 100]).unwrap();
@@ -1225,7 +1237,7 @@ mod tests {
         extensions.opened(popup, WebViewId::mock_for_testing(BrowsingContextId::new()), "chrome-extension://a".into());
         let of_tab = Host::new(None, tabs.clone()).unwrap();
         let of_extension = Host::new(None, extensions.clone()).unwrap();
-        let mut output = of_tab.output(44100, Some(page)).unwrap();
+        let mut output = of_tab.output(44100, Some(page), None).unwrap();
         // It gives the speed, whatever the device does.
         let mut play = |captured: &Captured| -> (usize, f32) {
             let begin = std::time::Instant::now();

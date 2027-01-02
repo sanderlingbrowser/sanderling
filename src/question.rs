@@ -1,10 +1,14 @@
 //! What the browser itself asks or says about a page, such as whether it may open another app or use
 //! the camera. It is drawn on an [`Overlay`](crate::overlay::Overlay).
 
+use std::time::{Duration, Instant};
+
 use servo::WebViewId;
 use url::Url;
-use vello_cpu::kurbo::{Point, Rect};
+use vello_cpu::kurbo::{Affine, Point, Rect};
 
+use crate::browser::own_key::Grant;
+use crate::appearance;
 use crate::canvas::Canvas;
 use crate::menu::CHECK;
 use crate::overlay::{
@@ -13,12 +17,22 @@ use crate::overlay::{
 };
 use crate::parts::{self, Part};
 use crate::permissions::Kind;
+use crate::start_page;
 use crate::strip::{Colors, TEXT_SIZE, draw_lines, rounded, scaled};
 use crate::text::{Fonts, Line};
 
 /// Of the first line if there is something to choose from under it.
 const TITLE_SIZE: f64 = 16.0;
 const ROW: f64 = 32.0;
+/// A question about the work has the page to itself, with the bird above it.
+const FOCUS_TITLE: f64 = 26.0;
+const FOCUS_WIDTH: f64 = 560.0;
+/// The bird, as a part of its full size, and the room for it with the gap under it.
+const BIRD: f64 = 0.5;
+const BIRD_ROOM: f64 = 176.0 * BIRD + 30.0;
+/// It runs in and stops.
+const BIRD_RUNS: Duration = Duration::from_millis(1100);
+const BIRD_STEP: Duration = Duration::from_millis(70);
 const GROUP_GAP: f64 = 6.0;
 /// The most devices of a kind that show. The chosen one is the first of them.
 const MOST_NAMES: usize = 6;
@@ -52,6 +66,21 @@ pub enum Choice {
     Consent(Consent),
     /// The same about something else that a site can have.
     Permit(Kind, Consent),
+    /// What the user's API key may be used for.
+    Grant(Grant),
+    /// About a page that does not seem to fit what the user works on.
+    Focus(FocusAnswer),
+    /// Whether to leave a page with something that is not saved. The number says what it was for.
+    Leave(u64, bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FocusAnswer {
+    /// Away from this page.
+    Back,
+    Break,
+    /// The page belongs to the work.
+    Fits,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -78,6 +107,13 @@ pub struct Asked {
     buttons: Vec<Rect>,
     hovered: Option<usize>,
     text_top: f64,
+    title_size: f64,
+    /// Where the title starts.
+    title_top: f64,
+    width: f64,
+    is_about_focus: bool,
+    /// Since when the bird has been running.
+    runs_since: Option<Instant>,
 }
 
 impl Asked {
@@ -86,7 +122,11 @@ impl Asked {
         let Question { title, text, mut groups, choices } = question;
         let scale = room.scale;
         let size = (TEXT_SIZE * scale) as f32;
-        let title_size = title_size(&groups);
+        let is_about_focus = choices.iter().any(|(_, choice)| matches!(choice, Choice::Focus(_)));
+        let (title_size, title_top, narrowest) = match is_about_focus {
+            true => (FOCUS_TITLE, DIALOG_PADDING + BIRD_ROOM, FOCUS_WIDTH),
+            false => (title_size(&groups), DIALOG_PADDING, DIALOG_WIDTH),
+        };
         let title = fonts.line(&title, (title_size * scale) as f32);
         let mut buttons_width = -8.0;
         let widths: Vec<f64> = (choices.iter())
@@ -97,7 +137,7 @@ impl Asked {
                 width
             })
             .collect();
-        let width = (buttons_width + 2.0 * DIALOG_PADDING).max(DIALOG_WIDTH);
+        let width = (buttons_width + 2.0 * DIALOG_PADDING).max(narrowest);
         let width = width.min((room.width - room.left) / scale);
         let text: String = text.chars().take(LONGEST_MESSAGE).collect();
         let text_width = ((width - 2.0 * DIALOG_PADDING) * scale) as f32;
@@ -106,7 +146,12 @@ impl Asked {
             .take(MOST_LINES)
             .map(|text| fonts.line(text, size))
             .collect();
-        let text_top = DIALOG_PADDING + LINE + if groups.is_empty() { 0.0 } else { 6.0 };
+        let gap = match is_about_focus {
+            true => 28.0,
+            false if groups.is_empty() => 0.0,
+            false => 6.0,
+        };
+        let text_top = title_top + LINE + gap;
         let mut top = text_top + lines.len() as f64 * LINE + DIALOG_PADDING / 2.0;
         let mut rows = Vec::new();
         for (group, devices) in groups.iter_mut().enumerate() {
@@ -124,7 +169,13 @@ impl Asked {
         if !groups.is_empty() {
             top += DIALOG_PADDING / 2.0;
         }
-        let mut right = width - DIALOG_PADDING;
+        if is_about_focus {
+            top += DIALOG_PADDING;
+        }
+        let mut right = match is_about_focus {
+            true => (width + buttons_width) / 2.0,
+            false => width - DIALOG_PADDING,
+        };
         let buttons = (widths.iter())
             .map(|width| {
                 let place = Rect::new(right - width, top, right, top + BUTTON.1);
@@ -143,6 +194,11 @@ impl Asked {
             buttons,
             hovered: None,
             text_top,
+            title_size,
+            title_top,
+            width,
+            is_about_focus,
+            runs_since: None,
         };
         (asked, (width, height))
     }
@@ -151,12 +207,58 @@ impl Asked {
         self.choices.iter().any(|(_, choice)| matches!(choice, Choice::OpenApp(_) | Choice::KeepHere))
     }
 
+    pub fn is_about_focus(&self) -> bool {
+        self.is_about_focus
+    }
+
+    /// Whether the picture changes by itself.
+    pub fn is_moving(&self) -> bool {
+        self.is_about_focus && self.runs_since.is_none_or(|since| since.elapsed() < BIRD_RUNS)
+    }
+
+    /// Where a line starts, without scaling.
+    fn left_of(&self, line: &Line, scale: f64) -> f64 {
+        match self.is_about_focus {
+            true => (self.width - f64::from(line.width) / scale) / 2.0,
+            false => DIALOG_PADDING,
+        }
+    }
+
+    fn draw_bird(&mut self, canvas: &mut Canvas, scale: f64) {
+        let since = *self.runs_since.get_or_insert_with(Instant::now);
+        let ran = match appearance::reduces_motion() {
+            true => BIRD_RUNS,
+            false => since.elapsed().min(BIRD_RUNS),
+        };
+        // It gets slower towards the end.
+        let left = 1.0 - ran.as_secs_f64() / BIRD_RUNS.as_secs_f64();
+        let stop = (self.width - 210.0 * BIRD) / 2.0;
+        let x = stop - (stop + 210.0 * BIRD) * left * left;
+        let step = match ran < BIRD_RUNS {
+            true => (ran.as_millis() / BIRD_STEP.as_millis()) as usize % 3,
+            false => 1,
+        };
+        let place = Affine::scale(scale) * Affine::translate((x, DIALOG_PADDING)) * Affine::scale(BIRD);
+        start_page::draw_bird(canvas, place, BIRD * scale, step);
+    }
+
     pub fn is_consent(&self) -> bool {
-        self.asks_for_devices() || self.permission().is_some()
+        let is_grant = |choice: &Choice| matches!(choice, Choice::Grant(_));
+        self.asks_for_devices()
+            || self.permission().is_some()
+            || self.choices.iter().any(|(_, choice)| is_grant(choice))
     }
 
     pub fn asks_for_devices(&self) -> bool {
         self.choices.iter().any(|(_, choice)| matches!(choice, Choice::Consent(_)))
+    }
+
+    /// The number of a question about leaving a page.
+    pub fn leaving(&self) -> Option<u64> {
+        self.choices.iter().find_map(|(_, choice)| match choice {
+            Choice::Leave(number, _) => Some(*number),
+            _ => None,
+        })
     }
 
     /// What else it asks for.
@@ -209,11 +311,12 @@ impl Asked {
         let mut parts = Vec::new();
         for (index, line) in std::iter::once(&self.title).chain(&self.lines).enumerate() {
             let top = match index {
-                0 => DIALOG_PADDING,
+                0 => self.title_top,
                 index => self.text_top + (index - 1) as f64 * LINE,
             };
             let width = f64::from(line.width) / scale;
-            let place = Rect::new(DIALOG_PADDING, top, DIALOG_PADDING + width, top + LINE);
+            let left = self.left_of(line, scale);
+            let place = Rect::new(left, top, left + width, top + LINE);
             parts.push(part(FIRST_LINE + index, parts::Kind::Text, &line.text, place));
         }
         for (index, (place, group, name)) in self.rows.iter().enumerate() {
@@ -232,29 +335,38 @@ impl Asked {
     pub fn answer(self, page: Option<WebViewId>, button: usize) -> Outcome {
         match (self.choices.into_iter().nth(button), page) {
             (Some((_, Choice::OpenApp(url))), _) => Outcome::OpenApp(url),
+            (Some((_, Choice::Grant(grant))), _) => Outcome::Grant(grant),
             (Some((_, Choice::Consent(consent))), Some(page)) => {
                 Outcome::Consent(page, consent, self.chosen)
             }
             (Some((_, Choice::Permit(kind, consent))), Some(page)) => {
                 Outcome::Permit(page, kind, consent)
             }
+            (Some((_, Choice::Focus(answer))), Some(page)) => Outcome::Focus(page, answer),
+            (Some((_, Choice::Leave(number, leaves))), _) => Outcome::Leave(number, leaves),
             _ => Outcome::Closed,
         }
     }
 
     pub fn dismiss(self, page: Option<WebViewId>) -> Outcome {
+        if self.is_about_focus() {
+            return self.answer(page, 0);
+        }
         let last = self.choices.len().saturating_sub(1);
         self.answer(page, last)
     }
 
-    pub fn draw(&self, canvas: &mut Canvas, fonts: &mut Fonts, colors: &Colors, scale: f64) {
+    pub fn draw(&mut self, canvas: &mut Canvas, fonts: &mut Fonts, colors: &Colors, scale: f64) {
         let size = (TEXT_SIZE * scale) as f32;
-        let left = DIALOG_PADDING * scale;
-        let title_size = (title_size(&self.groups) * scale) as f32;
-        canvas.text(&self.title, title_size, (left, (DIALOG_PADDING + 14.0) * scale), colors.text);
+        if self.is_about_focus {
+            self.draw_bird(canvas, scale);
+        }
+        let title_size = (self.title_size * scale) as f32;
+        let left = self.left_of(&self.title, scale) * scale;
+        canvas.text(&self.title, title_size, (left, (self.title_top + 14.0) * scale), colors.text);
         for (index, line) in self.lines.iter().enumerate() {
             let y = (self.text_top + index as f64 * LINE + 14.0) * scale;
-            canvas.text(line, size, (left, y), colors.text);
+            canvas.text(line, size, (self.left_of(line, scale) * scale, y), colors.text);
         }
         for (index, (place, group, name)) in self.rows.iter().enumerate() {
             let is_choice = self.is_choice(index);

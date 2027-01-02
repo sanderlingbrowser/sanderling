@@ -117,7 +117,7 @@ impl<'scope> Hosted<'scope> {
     }
 
     pub(crate) fn closure(a: &Scope<'scope, '_>, f: ClosureFn, slots: alloc::vec::Vec<Value<'scope>>, name: &str, length: u32, constructor: bool) -> JsObject<'scope> {
-        let o = ObjectData { kind: ObjectKind::NativeClosure(NativeClosure { f, slots, constructor, constant: false }), proto: Some(a.context.function_proto), ..ObjectData::default() }.alloc(a.mc);
+        let o = ObjectData { kind: ObjectKind::NativeClosure(NativeClosure { f, slots, constructor, constant: false, quiet: None }), proto: Some(a.context.function_proto), ..ObjectData::default() }.alloc(a.mc);
         a.context.name_function(a.mc, o, name, Some(length));
         o
     }

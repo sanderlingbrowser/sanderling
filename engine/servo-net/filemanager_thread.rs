@@ -290,20 +290,18 @@ impl FileManager {
         let mut is_range_requested = false;
         match file_impl {
             FileImpl::Memory(buf) => {
-                let bounds = match bounds {
+                let range = match bounds {
                     BlobBounds::Unresolved(range) => {
                         if range.is_some() {
                             is_range_requested = true;
                         }
                         get_range_request_bounds(range, buf.size)
+                            .get_final(Some(buf.size))
+                            .map_err(|_| BlobURLStoreError::InvalidRange)?
+                            .to_abs_blob_range(buf.size as usize)
                     },
-                    BlobBounds::Resolved(bounds) => bounds,
+                    BlobBounds::Part(part) => part.to_abs_range(buf.size as usize),
                 };
-                let range = bounds
-                    .get_final(Some(buf.size))
-                    .map_err(|_| BlobURLStoreError::InvalidRange)?;
-
-                let range = range.to_abs_blob_range(buf.size as usize);
                 let len = range.len() as u64;
                 let content_range = if is_range_requested {
                     ContentRange::bytes(range.start as u64..range.end as u64, buf.size).ok()
@@ -336,6 +334,7 @@ impl FileManager {
                 let file = File::open(&metadata.path)
                     .map_err(|e| BlobURLStoreError::External(e.to_string()))?;
                 let mut is_range_requested = false;
+                let mut length = metadata.size;
                 let bounds = match bounds {
                     BlobBounds::Unresolved(range) => {
                         if range.is_some() {
@@ -343,7 +342,15 @@ impl FileManager {
                         }
                         get_range_request_bounds(range, metadata.size)
                     },
-                    BlobBounds::Resolved(bounds) => bounds,
+                    BlobBounds::Part(part) => {
+                        let part = part.to_abs_range(metadata.size as usize);
+                        length = part.len() as u64;
+                        // These bounds include the last byte.
+                        RangeRequestBounds::Final(RelativePos::from_opts(
+                            Some(part.start as i64),
+                            Some(part.end as i64 - 1),
+                        ))
+                    },
                 };
                 let range = bounds
                     .get_final(Some(metadata.size))
@@ -365,12 +372,19 @@ impl FileManager {
                 };
                 set_blob_response_headers(
                     &mut response.headers,
-                    metadata.size,
+                    length,
                     mime_guess::from_path(metadata.path)
                         .first()
                         .unwrap_or(mime::TEXT_PLAIN),
                     content_range,
                 );
+
+                // Sanderling: an empty part has no last byte.
+                if length == 0 {
+                    *response.body.lock() = ResponseBody::Done(vec![]);
+                    let _ = done_sender.send(Data::Done);
+                    return Ok(());
+                }
 
                 self.fetch_file_in_chunks(
                     &mut done_sender.clone(),
@@ -385,16 +399,13 @@ impl FileManager {
             FileImpl::Sliced(parent_id, inner_rel_pos) => {
                 // Next time we don't need to check validity since
                 // we have already done that for requesting URL if necessary.
-                let bounds = RangeRequestBounds::Final(
-                    RelativePos::full_range().slice_inner(&inner_rel_pos),
-                );
                 self.fetch_blob_buf(
                     done_sender,
                     cancellation_listener,
                     &parent_id,
                     file_token,
                     origin_in,
-                    BlobBounds::Resolved(bounds),
+                    BlobBounds::Part(inner_rel_pos),
                     response,
                 )
             },
@@ -404,7 +415,8 @@ impl FileManager {
 
 enum BlobBounds {
     Unresolved(Option<Range>),
-    Resolved(RangeRequestBounds),
+    /// Sanderling: for a part of a blob. Unlike the bounds of a request, it ends before its `end`.
+    Part(RelativePos),
 }
 
 /// File manager's data store. It maintains a thread-safe mapping
@@ -529,6 +541,18 @@ impl FileManagerStore {
         sender: GenericSender<Result<Uuid, BlobURLStoreError>>,
         origin_in: ImmutableOrigin,
     ) {
+        // Sanderling: a part of a part points to the whole, so that there is only one range to apply.
+        let outer = match self.entries.read().get(&parent_id) {
+            Some(entry) if entry.origin == origin_in => match entry.file_impl {
+                FileImpl::Sliced(whole_id, outer) => Some((whole_id, outer)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let (parent_id, rel_pos) = match outer {
+            Some((whole_id, outer)) => (whole_id, rel_pos.slice_inner(&outer)),
+            None => (parent_id, rel_pos),
+        };
         match self.inc_ref(&parent_id, &origin_in) {
             Ok(_) => {
                 let new_id = Uuid::new_v4();

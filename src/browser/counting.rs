@@ -6,6 +6,7 @@ use url::Url;
 
 use super::Browser;
 use crate::notice::Notice;
+use crate::usage::Usage;
 
 /// How long the note shows if nobody answers it.
 const SHOWN_FOR: Duration = Duration::from_secs(60);
@@ -20,7 +21,8 @@ impl Browser {
     }
 
     pub(super) fn counts_usage(&self) -> bool {
-        self.settings.usage_report.unwrap_or(true)
+        let usage = self.shared.usage.as_ref();
+        usage.map_or(self.settings.usage_report.unwrap_or(true), Usage::is_on)
     }
 
     pub(super) fn count_usage(&mut self, is_on: bool) {
@@ -40,7 +42,8 @@ impl Browser {
             return usage.used();
         }
         // One thing at a time.
-        let is_free = self.notice.is_none() && self.import.is_none() && !self.tabs.is_fullscreen.get();
+        let is_free = self.notice.is_none() && self.import.is_none() && !self.tabs.is_fullscreen.get()
+            && !self.is_welcoming();
         if is_free && !self.shared.is_telling.replace(true) {
             let room = self.room();
             let (context, fonts) = (self.context.clone(), &mut self.fonts);

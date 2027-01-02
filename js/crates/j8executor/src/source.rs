@@ -15,6 +15,8 @@ pub(crate) struct Script {
     lines: OnceBox<Lines>,
     /// For its machine code.
     pub(crate) shelf: Option<Arc<dyn Shelf>>,
+    /// For that of the pages after this one, if this is the first with the script: see [`MachineJob::for_later`](crate::MachineJob::for_later).
+    pub(crate) later: Option<Arc<dyn Shelf>>,
 }
 
 struct Lines {
@@ -24,7 +26,8 @@ struct Lines {
 
 impl Script {
     pub(crate) fn new(text: ScriptText, shelf: Option<Arc<dyn Shelf>>) -> Self {
-        Self { shelf, text, lines: OnceBox::default() }
+        let (shelf, later) = if shelf.as_ref().is_some_and(|shelf| !shelf.keeps()) { (None, shelf) } else { (shelf, None) };
+        Self { shelf, later, text, lines: OnceBox::default() }
     }
 
     pub(crate) fn part(&self, range: core::ops::Range<u32>) -> Option<Box<str>> {

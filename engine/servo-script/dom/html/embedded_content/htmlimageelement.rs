@@ -1067,6 +1067,12 @@ impl HTMLImageElement {
             // this instance (even if it aborted and is no longer running), then return.
             // TODO Step 1.4. Queue a microtask to continue this algorithm.
         }
+        // Sanderling: Documents that are never shown, such as those of a `DOMParser`, would wait for ever.
+        // Pages use them to clean HTML, so nothing may be loaded there. An element that moves into the
+        // page comes here again.
+        if !self.owner_document().has_browsing_context() {
+            return;
+        }
 
         // TODO(https://github.com/whatwg/html/issues/8207): Add spec step once spec is aligned
         // with implementations

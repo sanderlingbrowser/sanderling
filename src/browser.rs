@@ -2,6 +2,7 @@
 //! together what they draw.
 
 pub mod accessible;
+mod accompanying;
 mod ad_blocking;
 mod address_clicks;
 mod address_menu;
@@ -17,17 +18,25 @@ mod counting;
 pub(crate) mod devtools;
 mod dropping;
 mod finding;
+pub mod focusing;
 mod importing;
 pub mod locating;
 mod interface_tree;
 mod keyboard;
+mod leaving;
 mod main_menu;
 mod moving_tabs;
+pub mod own_key;
+mod making_models;
+#[cfg(feature = "test-updates")]
+mod own_key_trial;
 mod passkeys;
 pub mod permissions;
 mod pop_ups;
 mod print_page;
 mod protected_video;
+mod reading;
+mod reading_aloud;
 mod reporting;
 mod saving;
 mod settings_page;
@@ -36,10 +45,12 @@ mod side_tabs;
 mod signing_in;
 mod starting;
 mod suggesting;
+mod switching;
 mod tab_menu;
 mod updating;
+mod welcoming;
 mod window_frame;
-mod windows;
+pub(crate) mod windows;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -91,7 +102,9 @@ use self::dropping::Dropping;
 use self::extension_installs::Card;
 use self::extension_store::store_getter;
 use self::keyboard::Spot;
+use self::leaving::Leaving;
 use self::main_menu::{frame_theme, show_appearance};
+use self::own_key::OwnKey;
 use self::passkeys::Passkeys;
 use self::print_page::Printing;
 use self::saving::{From as SavedFrom, Saving};
@@ -101,14 +114,18 @@ use self::window_frame::FramePress;
 pub use self::windows::Windows;
 use self::windows::{Changes, Shared, Start, Wish as WindowWish};
 use accessible::Accessible;
+use crate::avatars::Avatars;
 use crate::address;
 use crate::ahead::Ahead;
+use crate::next_page::{self, NextPage};
 use crate::appearance::SystemTheme;
 use crate::bookmarks::{Bookmarks, Place};
+use crate::companion::Companion;
 use crate::download_list::{DownloadList, Wish};
 use crate::editor::Editor;
 use crate::files;
 use crate::find_bar::FindBar;
+use crate::focus::Focus;
 use crate::frame::{self, Frame};
 use crate::full_screen_note::FullScreenNote;
 use crate::history::History;
@@ -119,6 +136,7 @@ use crate::keys;
 #[cfg(target_os = "macos")]
 use crate::mac;
 use crate::menu::Menu;
+use crate::model_page::making;
 use crate::no_sandbox;
 use crate::sealing;
 use crate::notice::Notice;
@@ -134,8 +152,10 @@ use crate::page_note::{self, PageNote};
 use crate::picture;
 use crate::popup::Popup;
 use crate::private::{self, PrivateWindows};
+use crate::profiles::{self, About, Profile};
 use crate::running;
 use crate::session::Session;
+use crate::reader::Reading;
 use crate::settings::{OnDisk, Settings};
 use crate::settings_page::{self as page, SettingsPage};
 use crate::side::Side;
@@ -144,7 +164,7 @@ use crate::small_window::{self, SmallWindow};
 use crate::sign_in::SignIn;
 use crate::start_page::StartPage;
 use crate::strip::{
-    self, BookmarksView, ButtonView, DownloadsView, DropPlace, ShieldView, SiteView, Strip, Target,
+    self, BookmarksView, ButtonView, DownloadsView, DropPlace, FocusView, ShieldView, SiteView, Strip, Target,
     UpdateView, View,
 };
 use crate::suggestions::Suggestions;
@@ -218,6 +238,8 @@ pub struct Options {
     pub allow_ads: bool,
     /// Folders with unpacked extensions.
     pub extensions: Vec<PathBuf>,
+    /// Whether a window of another profile has started this one.
+    pub is_switch: bool,
     /// The tabs from before a restart, which are opened again.
     pub reopen: Option<PathBuf>,
     /// When the process started.
@@ -249,6 +271,11 @@ pub fn run(options: Options) -> Result<(), Box<dyn Error>> {
                     drop(only);
                     return updates::run_instead(&program);
                 }
+                if options.is_switch {
+                    // Several in a row are no sign that this version does not start.
+                    updates::starts_again();
+                }
+                profiles::clean_up();
                 Some(only)
             }
             None => {
@@ -302,6 +329,8 @@ pub fn run(options: Options) -> Result<(), Box<dyn Error>> {
         waker,
         requests,
         private_windows,
+        #[cfg(target_os = "macos")]
+        private_front_number: None,
         last_turn: Instant::now(),
         is_awake: false,
         options,
@@ -318,6 +347,8 @@ pub fn run(options: Options) -> Result<(), Box<dyn Error>> {
     };
     #[cfg(target_os = "macos")]
     mac::watch_links(app.waker.clone_box());
+    #[cfg(target_os = "macos")]
+    mac::watch_scripting();
     event_loop.run_app(&mut app)?;
     app.finish()?;
     match app.failure.take() {
@@ -376,6 +407,9 @@ struct Browser {
     /// Before the window goes.
     accessible: Accessible,
     // Dropped in this order: the pages, then the engine, then what they draw on.
+    /// The film that another browser plays over the page, and its tab.
+    #[cfg(windows)]
+    film: Option<(TabId, crate::docked::Docked)>,
     printing: Option<Printing>,
     popup: Option<Popup>,
     side_panel: SidePanel,
@@ -392,6 +426,10 @@ struct Browser {
     /// Lists, menus and messages of pages. Only those of the active tab show.
     overlays: Vec<Overlay>,
     app_links: app_links::AppLinks,
+    /// A 3D model that waits for the user to allow that their key is used for it.
+    wanted_model: Option<(servo::WebViewId, String)>,
+    focusing: focusing::Focusing,
+    leavings: leaving::Leavings,
     capturing: capture::Capturing,
     tabs: Rc<Tabs>,
     servo: Servo,
@@ -413,6 +451,8 @@ struct Browser {
     /// What an empty tab shows otherwise. None while no such tab is in front.
     start_page: Option<StartPage>,
     full_screen_note: FullScreenNote,
+    /// None while it is turned off, and until the first page has loaded.
+    companion: Option<Companion>,
 
     extensions: Rc<Extensions>,
     /// The buttons of the extensions, in the order of their ids.
@@ -444,6 +484,8 @@ struct Browser {
     /// leave nothing behind.
     data: Option<PathBuf>,
     settings: Settings,
+    /// All there are, as of the last time that this window came to the front.
+    profiles: Vec<Profile>,
     import: Option<ImportDialog>,
     /// For choosing what an extension may record.
     capture_dialog: Option<CaptureDialog>,
@@ -462,6 +504,9 @@ struct Browser {
     bookmark_icons: HashMap<String, Option<Arc<Pixmap>>>,
     /// Whether the page is a bookmark. None if it cannot be one.
     is_bookmarked: Option<bool>,
+    /// The story of a page that is to be read, once the page has answered.
+    story_answer: Rc<RefCell<Option<reading::Answer>>>,
+    book_reader: Option<reading::Reader>,
     /// Folders of bookmarks and what can be done with one, each opened from the one before.
     menus: Vec<Menu<Choice>>,
     editor: Option<Editor>,
@@ -482,6 +527,8 @@ struct Browser {
     notice: Option<Notice>,
     /// There if that is about pop-ups.
     pop_up_notice: Option<pop_ups::Shown>,
+    /// Shows while something is read aloud, and whether it is below `notice`.
+    reading_bar: Option<(reading_aloud::Shown, Notice, bool)>,
     store: extension_store::Store,
     /// Since when it is the one about counting users.
     usage_note: Option<Instant>,
@@ -753,6 +800,9 @@ impl Browser {
         tabs.sleep_after.set(settings.sleep_after());
         if data.is_some() {
             let _ = tabs.ahead.set(shared.ahead.clone());
+            if shared.prepares_pages {
+                let _ = tabs.next_page.set(NextPage::new());
+            }
         }
         let bookmarks = bookmarks.and_then(|bookmarks| bookmarks.join().ok());
         tabs.shows_bookmarks
@@ -802,6 +852,9 @@ impl Browser {
             has_saved_pdf: None,
             overlays: Vec::new(),
             app_links: app_links::AppLinks::default(),
+            wanted_model: None,
+            focusing: focusing::Focusing::default(),
+            leavings: leaving::Leavings::default(),
             capturing: capture::Capturing::new(context.clone()),
             tabs,
             servo,
@@ -818,6 +871,7 @@ impl Browser {
             sandbox_note: None,
             start_page: None,
             full_screen_note: FullScreenNote::new(context_of_full_screen_note),
+            companion: None,
             shortcuts: extensions.shortcuts(),
             seen_extension_changes: extensions.changes(),
             extensions,
@@ -845,6 +899,8 @@ impl Browser {
             bookmarks_view: BookmarksView::default(),
             bookmark_icons: HashMap::new(),
             is_bookmarked: None,
+            story_answer: Rc::default(),
+            book_reader: None,
             menus: Vec::new(),
             editor: None,
             panel_from: None,
@@ -858,9 +914,13 @@ impl Browser {
             password_windows: Vec::new(),
             passkeys: Passkeys::default(),
             notice: None,
+            #[cfg(windows)]
+            film: None,
             pop_up_notice: None,
             store: Default::default(),
+            reading_bar: None,
             usage_note: None,
+            profiles: profiles::all(),
             is_note_on_key: false,
             crash_notice: None,
             closed_crash_notice: None,
@@ -919,6 +979,10 @@ impl Browser {
         if !is_first {
             return Ok(browser);
         }
+        #[cfg(windows)]
+        if !options.is_hidden() {
+            crate::docked::bring_back();
+        }
         if has_reopened && let Some(session) = &browser.session {
             // These tabs are open already.
             session.take_last();
@@ -946,7 +1010,10 @@ impl Browser {
         }
         if is_first_start && !has_address {
             browser.save_settings();
-            if !import::find().is_empty() {
+            if welcoming::comes_by_itself() {
+                // It offers the import, too.
+                browser.show_welcome();
+            } else if !import::find().is_empty() {
                 browser.show_import();
             }
         }
@@ -984,9 +1051,12 @@ impl Browser {
         self.tabs.clean_up();
         self.update_controls();
         self.update_app_links();
+        self.update_leaving();
         self.update_captures();
         self.update_permissions();
+        self.update_focus();
         self.update_password_windows();
+        self.update_own_key();
         self.update_passkeys();
         self.open_chosen_files();
         self.ask_where_to_save();
@@ -1032,9 +1102,14 @@ impl Browser {
             self.tabs.is_changed.set(true);
         }
         self.update_crash_notice();
+        // While the window is moved, this follows it.
+        self.tick_film();
         self.update_protected_note(is_switched);
         self.update_pop_ups(is_switched);
         self.update_store_offer();
+        self.update_reading();
+        self.update_reading_bar();
+        self.update_book_reader();
         if changes.has_new_downloads {
             let is_current = self.shared.windows.current() == self.id;
             self.show_new_downloads(is_current);
@@ -1060,10 +1135,10 @@ impl Browser {
             }
             // Only when it changes, because it is slow on Windows, and this comes by for each
             // piece of work until the window is drawn.
-            let kind = if private::is_private() {
-                " (private)"
-            } else {
-                ""
+            let kind = match switching::shown(&self.profiles) {
+                _ if private::is_private() => " (private)".into(),
+                Some(profile) => format!(" ({})", profile.name),
+                None => String::new(),
             };
             let title = format!("{} - {NAME}{kind}", self.tabs.title());
             if title != self.title {
@@ -1238,8 +1313,10 @@ impl Browser {
                     self.site_view(),
                     self.shield_view(),
                     self.update_view(),
+                    self.focus_view(),
                     self.downloads_view,
                     &self.buttons,
+                    switching::shown(&self.profiles),
                     self.bookmarks.as_ref().map(|_| &self.bookmarks_view),
                     self.capturing.sign.as_ref(),
                     self.is_bookmarked,
@@ -1262,6 +1339,7 @@ impl Browser {
         if self.devtools.is_some() {
             self.draw_devtools();
         }
+        self.draw_companion();
         if let Some(overlay) = overlay(&mut self.overlays, &self.tabs) {
             overlay.draw(&mut self.fonts, self.theme);
         }
@@ -1271,6 +1349,11 @@ impl Browser {
         self.draw_passkey_window();
         if let Some(bar) = &mut self.find_bar {
             bar.draw(&mut self.fonts, self.theme);
+        }
+        if let Some((_, bar, _)) = &mut self.reading_bar
+            && !self.tabs.is_fullscreen.get()
+        {
+            bar.draw(self.theme);
         }
         if let Some(notice) = &mut self.notice
             && !self.tabs.is_fullscreen.get()
@@ -1400,8 +1483,10 @@ impl Browser {
             self.site_view(),
             self.shield_view(),
             self.update_view(),
+                    self.focus_view(),
             self.downloads_view,
             &self.buttons,
+            switching::shown(&self.profiles),
             self.bookmarks.as_ref().map(|_| &self.bookmarks_view),
             self.capturing.sign.as_ref(),
             self.is_bookmarked,
@@ -1455,6 +1540,9 @@ impl Browser {
                 true => self.side_panel.name().to_owned(),
                 false => self.tabs.site(webview),
             };
+            if matches!(control, EmbedderControl::ContextMenu(_)) {
+                making::offer(!is_in_panel && self.can_make_models());
+            }
             let overlay = Overlay::new(
                 webview,
                 &site,
@@ -1549,9 +1637,11 @@ impl Browser {
                     self.shared.are_settings_stale.set(true);
                 }
             }
+            Outcome::ReadAloud(text) => self.read_aloud(&text),
             Outcome::Search(url) => {
                 self.tabs.open_new(Some(url), true);
             }
+            Outcome::MakeModel(page, words) => self.make_model(page, words),
             Outcome::OpenWindow(url, is_private) => self.open_window(Some(url), is_private),
             Outcome::Copy(url) => copy(&address::for_copying(&url)),
             Outcome::SaveLink(page, url) => self.save_file(url, SavedFrom::Link, page),
@@ -1569,8 +1659,13 @@ impl Browser {
                 self.capture_answered(page, consent, &chosen);
             }
             Outcome::Permit(page, kind, consent) => self.permission_answered(page, kind, consent),
+            Outcome::Grant(grant) => self.grant(grant),
+            Outcome::Focus(page, answer) => self.focus_answered(page, answer),
+            Outcome::Leave(number, leaves) => self.leaving_answered(number, leaves),
             Outcome::Share(page, chosen) => self.screen_chosen(page, chosen),
-            Outcome::Stays | Outcome::Closed => {}
+            // It can be a question that the user did not want to allow.
+            Outcome::Closed => self.wanted_model = None,
+            Outcome::Stays => {}
         }
         self.window.request_redraw();
     }
@@ -1619,6 +1714,9 @@ impl Browser {
         }
         if let Some(notice) = &mut self.notice {
             notice.theme_changed();
+        }
+        if let Some((_, bar, _)) = &mut self.reading_bar {
+            bar.theme_changed();
         }
         if let Some(suggestions) = &mut self.suggestions {
             suggestions.theme_changed();
@@ -1673,6 +1771,7 @@ impl Browser {
         if let Some(notice) = &mut self.notice {
             notice.arrange(room);
         }
+        self.arrange_reading_bar();
         if let Some(dialog) = &mut self.import {
             dialog.arrange(&mut self.fonts, room);
         }
@@ -1807,7 +1906,7 @@ impl Browser {
 
     /// Shows where the active tab is.
     fn show_address(&mut self) {
-        let url = self.tabs.url();
+        let url = self.tabs.shown_url();
         let text = match url {
             Some(url) if self.is_address_focused => url.to_string(),
             Some(url) => address::short(&url),
@@ -2009,6 +2108,9 @@ impl Browser {
         if let Some(notice) = &self.notice {
             is_on_list |= notice.contains(self.cursor) && !self.tabs.is_fullscreen.get();
         }
+        let is_on_companion = !is_on_list && self.is_on_companion();
+        is_on_list |= is_on_companion;
+        is_on_list |= self.shown_reading_bar().is_some_and(|(_, bar, _)| bar.contains(self.cursor));
         let is_on_panel = !is_on_list && self.panel_part().is_some();
         is_on_list |= is_on_panel;
         let cursor = self.cursor;
@@ -2061,6 +2163,10 @@ impl Browser {
         if let Some(page) = self.tabs.page() {
             if is_on_page {
                 let point = self.tabs.on_page(self.cursor);
+                if let Some(next) = self.tabs.next_page.get() {
+                    let scale = self.window.scale_factor() as f32;
+                    next.moved(point.x / scale, point.y / scale);
+                }
                 page.notify_input_event(InputEvent::MouseMove(
                     MouseMoveEvent::new(point.into()).on_screen(on_screen),
                 ));
@@ -2085,6 +2191,7 @@ impl Browser {
                 Some(Target::SideEdge) => CursorIcon::EwResize,
                 None if self.picking_element() && !self.on_devtools() => CursorIcon::Crosshair,
                 None if self.is_on_text() => CursorIcon::Text,
+                None if is_on_companion && !is_covered => CursorIcon::Pointer,
                 _ => CursorIcon::Default,
             });
         }
@@ -2221,7 +2328,7 @@ impl Browser {
                 return;
             }
         }
-        if is_down && on_popup.is_none() && (self.press_on_notice(button) || self.press_on_find_bar()) {
+        if is_down && on_popup.is_none() && (self.press_on_notice(button) || self.press_on_reading_bar(button) || self.press_on_find_bar()) {
             self.pressed = Some(Pressed::List);
             return;
         }
@@ -2297,6 +2404,10 @@ impl Browser {
             MouseButton::Forward if is_down => return self.forward(),
             MouseButton::Back | MouseButton::Forward => return,
             _ => {}
+        }
+        if is_down && on_popup.is_none() && self.press_on_companion(button) {
+            self.pressed = Some(Pressed::List);
+            return;
         }
         if is_down && on_popup.is_none() && self.press_on_panel_frame(button) {
             self.pressed = Some(Pressed::List);
@@ -2489,7 +2600,7 @@ impl Browser {
         }
         match (target, button) {
             (Target::Tab(index) | Target::CloseTab(index), MouseButton::Middle)
-            | (Target::CloseTab(index), MouseButton::Left) => self.tabs.close(index),
+            | (Target::CloseTab(index), MouseButton::Left) => self.close_tabs([index]),
             (Target::Extension(index), MouseButton::Right) => self.open_button_menu(index),
             (Target::Address, MouseButton::Right) => self.right_click_address(),
             (Target::NewTab | Target::Side | Target::SideToggle, MouseButton::Right) => {
@@ -2517,8 +2628,11 @@ impl Browser {
             (Target::Shield, _) => self.open_shield_menu(),
             (Target::Site, _) => self.open_site_menu(),
             (Target::Film, _) => self.tabs.toggle_small_window(),
+            (Target::Profile, _) => self.open_profile_menu(),
+            (Target::Reader, _) => self.toggle_reader(),
             (Target::Menu, _) => self.open_main_menu(),
             (Target::Update, _) => self.open_update_menu(),
+            (Target::Focus, _) => self.open_focus_menu(),
             (Target::Downloads, _) => self.show_downloads(),
             (Target::Extension(index), _) => {
                 if let Some(id) = self.extensions.ids().get(index).cloned() {
@@ -2759,8 +2873,13 @@ impl Browser {
                 (NamedKey::Home, ALT) => self.go_home(),
                 (NamedKey::F3, _) => self.find_next(!modifiers.shift_key()),
                 (NamedKey::F5, _) => self.reload(),
+                (NamedKey::F9, _) if modifiers.is_empty() => {
+                    if !event.repeat {
+                        self.toggle_reader();
+                    }
+                }
                 (NamedKey::F11, _) => self.tabs.set_fullscreen(!self.tabs.is_fullscreen.get()),
-                (NamedKey::F4, CONTROL) => self.tabs.close(self.tabs.active_index()),
+                (NamedKey::F4, CONTROL) => self.close_tabs([self.tabs.active_index()]),
                 (NamedKey::Tab, CONTROL) => self.next_tab(true),
                 (NamedKey::PageDown, CONTROL) => self.tabs.step(true),
                 (NamedKey::PageDown, _) if modifiers == control_shift => self.shift_tab(true),
@@ -2795,12 +2914,12 @@ impl Browser {
                 }
                 ("n", keys::COMMAND) => self.open_window(None, false),
                 ("n", _) if modifiers == command_shift => self.open_window(None, true),
-                ("w", keys::COMMAND) => self.tabs.close(self.tabs.active_index()),
+                ("w", keys::COMMAND) => self.close_tabs([self.tabs.active_index()]),
                 ("l" | "k" | "e", keys::COMMAND) | ("d", ALT) => self.focus_address(true),
                 ("r", keys::COMMAND) => self.reload(),
                 ("r", _) if modifiers == command_shift => self.reload(),
                 ("t", _) if modifiers == command_shift => self.reopen_tab(),
-                ("w", _) if modifiers == command_shift => self.is_closing = true,
+                ("w", _) if modifiers == command_shift => self.leave(Leaving::Window),
                 ("o", keys::COMMAND) => self.open_file(),
                 ("p", keys::COMMAND) => self.print_page(),
                 // Pages with documents save them with this.
@@ -3019,17 +3138,36 @@ impl Browser {
     }
 
     fn back(&mut self) {
-        self.drop_password_window();
-        if let (Some(page), Some(steps)) = (self.tabs.page(), self.tabs.steps(false)) {
-            page.go_back(steps);
-        }
+        self.step(false);
     }
 
     fn forward(&mut self) {
-        self.drop_password_window();
-        if let (Some(page), Some(steps)) = (self.tabs.page(), self.tabs.steps(true)) {
-            page.go_forward(steps);
+        self.step(true);
+    }
+
+    fn step(&mut self, is_forward: bool) {
+        if let Some(tab) = self.tabs.id_at(self.tabs.active_index()) {
+            self.leave(Leaving::Step(tab, is_forward));
         }
+    }
+
+    fn step_now(&mut self, is_forward: bool) {
+        self.drop_password_window();
+        self.tabs.go(is_forward);
+    }
+
+    /// Goes to an address in the active tab.
+    fn load(&mut self, url: Url) {
+        match self.tabs.id_at(self.tabs.active_index()) {
+            // That does not leave the page.
+            Some(tab) if !servo::leads_outside(&url) => self.leave(Leaving::Load(tab, url)),
+            _ => self.load_now(url),
+        }
+    }
+
+    fn load_now(&mut self, url: Url) {
+        self.drop_password_window();
+        self.tabs.load(url);
     }
 
     /// Makes the page larger or smaller by one step, or puts it back to normal.
@@ -3044,6 +3182,10 @@ impl Browser {
 
 impl Drop for Browser {
     fn drop(&mut self) {
+        self.stop_reading();
+        self.end_book();
+        #[cfg(windows)]
+        self.film.take();
         self.shared.windows.remove(self.id);
         self.password_windows.clear();
         self.passkeys = Passkeys::default();
@@ -3080,6 +3222,10 @@ impl Browser {
         let side = self.tick_side();
         let pop_ups = self.tick_pop_ups();
         let usage_note = self.tick_usage_note();
+        let menus = self.tick_menus();
+        let companion = self.tick_companion();
+        let focus = self.tick_focus();
+        let film = self.tick_film();
         self.draw_if_overdue();
         let tabs = self.tabs.clone();
         let session = (self.session.as_mut()).and_then(|session| session.tick(|| tabs.saved()));
@@ -3093,6 +3239,10 @@ impl Browser {
             .chain(printing)
             .chain(pop_ups)
             .chain(usage_note)
+            .chain(menus)
+            .chain(companion)
+            .chain(focus)
+            .chain(film)
             .min()
     }
 }
@@ -3110,6 +3260,8 @@ const LONGEST_UNDRAWN: Duration = Duration::from_millis(250);
 pub enum Request {
     /// None is an empty tab.
     Open(Option<Url>),
+    /// For the window that was used last, without a new tab.
+    Front,
     /// The same in a new window. Whether `private::answer` is expected.
     Window {
         url: Option<Url>,
@@ -3117,6 +3269,11 @@ pub enum Request {
     },
     /// From the process with the private windows, by its number.
     PrivateOpened(u64),
+    #[cfg(target_os = "macos")]
+    PrivateFront(u64),
+    /// The same, and the number of its request.
+    #[cfg(target_os = "macos")]
+    PrivateScript(u64, u64),
     PrivateEnded(u64),
     Quit,
 }
@@ -3129,6 +3286,8 @@ struct App {
     is_awake: bool,
     options: Options,
     private_windows: PrivateWindows,
+    #[cfg(target_os = "macos")]
+    private_front_number: Option<u64>,
     /// None before the first window.
     shared: Option<Rc<Shared>>,
     windows: Vec<Browser>,
@@ -3426,6 +3585,11 @@ impl App {
         for request in requests {
             match request {
                 Request::Open(url) => self.open_link(event_loop, url),
+                Request::Front => {
+                    if let Some(window) = self.current() {
+                        window.come_to_front(event_loop);
+                    }
+                }
                 Request::Window { url, is_asked } => {
                     if let Some(start) = self.current().map(|window| window.start(url, None)) {
                         self.open_window(event_loop, start);
@@ -3439,7 +3603,33 @@ impl App {
                     }
                 }
                 Request::PrivateOpened(number) => self.private_windows.opened(number),
-                Request::PrivateEnded(number) => self.private_windows.ended(number),
+                #[cfg(target_os = "macos")]
+                Request::PrivateFront(number) => {
+                    if self.private_windows.is_current(number) {
+                        self.private_front_number = Some(number);
+                        mac::set_private_window_in_front();
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                Request::PrivateScript(number, id) => {
+                    if self.private_windows.is_current(number) {
+                        let snapshot = (!mac::scripting_blocked()).then(mac::script_snapshot);
+                        self.private_windows
+                            .answer_script(number, id, snapshot.as_deref());
+                    }
+                }
+                Request::PrivateEnded(number) => {
+                    let ended_current = self.private_windows.ended(number);
+                    #[cfg(target_os = "macos")]
+                    {
+                        if ended_current || self.private_front_number == Some(number) {
+                            self.private_front_number = None;
+                            mac::clear_private_window_in_front();
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = ended_current;
+                }
                 Request::Quit => {
                     event_loop.exit();
                     return false;
@@ -3646,11 +3836,14 @@ impl ApplicationHandler<Wake> for App {
         };
         match Browser::open(event_loop, &self.waker, &self.options, None, start) {
             Ok(window) => {
-                self.shared = Some(window.shared.clone());
+                let shared = window.shared.clone();
+                self.shared = Some(shared.clone());
                 self.windows.push(window);
                 if private::is_private() {
                     private::answer();
                 }
+                #[cfg(target_os = "macos")]
+                mac::set_script_source(Rc::downgrade(&shared.windows));
             }
             Err(error) => {
                 self.failure = Some(error);
@@ -3732,7 +3925,7 @@ impl ApplicationHandler<Wake> for App {
             browser.shared.windows.set_current(browser.id);
         }
         match event {
-            WindowEvent::CloseRequested => browser.is_closing = true,
+            WindowEvent::CloseRequested => browser.leave(Leaving::Window),
             WindowEvent::RedrawRequested => browser.draw(),
             WindowEvent::Resized(_) => browser.resized(),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -3742,6 +3935,10 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::ThemeChanged(_) => browser.apply_appearance(),
             WindowEvent::Moved(_) => browser.frame_changed(),
             WindowEvent::Focused(true) => {
+                if self.options.is_plain() {
+                    profiles::note_use();
+                }
+                browser.refresh_profiles();
                 browser.focus_frame(true);
                 browser.refresh_bookmarks();
                 browser.shared.text_size.refresh(&browser.window);
@@ -3752,6 +3949,12 @@ impl ApplicationHandler<Wake> for App {
                 browser.apply_appearance();
                 if let Some(history) = &browser.history {
                     history.borrow_mut().refresh();
+                }
+                #[cfg(target_os = "macos")]
+                if private::is_private() {
+                    private::tell_front();
+                } else {
+                    mac::clear_private_window_in_front();
                 }
             }
             WindowEvent::Focused(false) => {
@@ -3832,8 +4035,10 @@ fn view<'a>(
     site: Option<SiteView>,
     shield: ShieldView,
     update: Option<UpdateView>,
+    focus: Option<FocusView>,
     downloads: Option<DownloadsView>,
     extensions: &'a [ButtonView],
+    profile: Option<&'a About>,
     bookmarks: Option<&'a BookmarksView>,
     capture: Option<&'a CaptureSign>,
     is_bookmarked: Option<bool>,
@@ -3852,19 +4057,22 @@ fn view<'a>(
         has_tabs: tabs.side.get().is_none(),
         active: tabs.active_index(),
         in_sight,
-        can_go_back: page.is_some() && tabs.steps(false).is_some(),
-        can_go_forward: page.is_some() && tabs.steps(true).is_some(),
+        can_go_back: page.is_some() && tabs.can_step(false),
+        can_go_forward: page.is_some() && tabs.can_step(true),
         address,
         is_address_focused,
         site,
         shield,
         update,
+        focus,
         downloads,
         extensions,
+        profile,
         bookmarks: bookmarks.filter(|_| tabs.shows_bookmarks.get()),
         capture,
         is_bookmarked,
         film: tabs.film(),
+        reader: tabs.reader(),
         drop,
         hovered,
     }
@@ -3997,6 +4205,7 @@ fn start_engine(
     servo::page_filter::set(Some(ad_blocker.clone()));
     // A site that is opened next need not wait until a process has started.
     servo::KEEPS_SPARE_PROCESS.store(true, Ordering::Relaxed);
+    let _ = servo::KEEP_SCREEN_ON.set(crate::awake::keep_screen_on);
     let push_relay = push::relay(private::is_private());
     servo::HAS_PUSH.store(push_relay.is_some(), Ordering::Relaxed);
     let mut protocols = extensions.protocols();
@@ -4034,17 +4243,20 @@ fn start_engine(
     let (mut updates, mut usage) = (None, None);
     let mut news = None;
     let mut extension_updates = None;
-    if let Some(data) = &data {
+    if data.is_some() {
         let downloader = servo.network_manager().downloader();
         lists::keep_up_to_date(&ad_blocker, list_folders.clone(), downloader.clone());
         let is_on = settings.updates.unwrap_or(true);
         if options.is_plain() {
+            // The computer is counted, and the user told, once for all profiles.
+            let shared = shared_folder()?;
+            let is_new = is_new && profiles::current() == profiles::MAIN;
             // Also when nobody wants to see it, or all of it would come once somebody does.
             news = updates::released_version()
-                .and_then(|version| whats_new::after_update(data, is_new, &version))
+                .and_then(|version| whats_new::after_update(&shared, is_new, &version))
                 .filter(|_| settings.whats_new.unwrap_or(true));
             let is_on = settings.usage_report.unwrap_or(true);
-            usage = Usage::start(is_on, is_new, data, downloader.clone());
+            usage = Usage::start(is_on, is_new, &shared, downloader.clone());
         }
         let get = store_getter(downloader.clone());
         let is_extension_on = settings.extension_updates.unwrap_or(true);
@@ -4053,9 +4265,23 @@ fn start_engine(
         updates = Updates::start(is_on, downloader, waker.clone_box());
     }
 
+    let voice = files.as_deref().map(|files| {
+        let downloader = servo.network_manager().downloader();
+        reading_aloud::voice(files, downloader, waker.clone_box())
+    });
+    let avatars = files.is_some().then(|| {
+        let downloader = servo.network_manager().downloader();
+        let shared = shared_folder()?;
+        Ok::<_, Box<dyn Error>>(Avatars::new(&shared, reading_aloud::fetch(downloader)))
+    });
+    let avatars = avatars.transpose()?;
     let content = Rc::new(UserContentManager::new(&servo));
     extensions.install(&content)?;
+    // Private windows have no data of their own, and never use a key.
+    let own_key = (data.as_ref().filter(|_| !private::is_private()))
+        .map(|data| OwnKey::new(data, proxies.clone(), waker.clone_box()));
     Ok(Rc::new(Shared {
+        own_key,
         servo,
         extensions,
         proxies,
@@ -4067,6 +4293,10 @@ fn start_engine(
         push,
         downloads,
         history,
+        voice,
+        avatars,
+        read_by: Cell::default(),
+        book_read_by: Cell::default(),
         _in_use: match private::is_private() {
             true => updates::hold(),
             false => None,
@@ -4085,12 +4315,22 @@ fn start_engine(
         settings_from: Cell::default(),
         bookmarks_from: Cell::default(),
         problems: RefCell::default(),
+        reading: RefCell::new(Reading::open(files.clone(), data.is_some())),
         questions,
         are_settings_stale: Cell::default(),
         // Private windows know nobody, and measurements should not have another page beside theirs.
         ahead: Rc::new(Ahead::new(settings.gmail_ahead && data.is_some() && !options.is_hidden())),
+        // For the same reasons.
+        prepares_pages: data.is_some()
+            && (settings.prepare_pages && !options.is_hidden() || next_page::is_tested()),
         moves: Default::default(),
         travelling: Default::default(),
+        focus: {
+            let waker = waker.clone();
+            let folder = data.filter(|_| !options.is_hidden());
+            let models = shared_folder().ok();
+            Focus::new(folder.as_deref(), models.as_deref(), move || waker.wake())
+        },
     }))
 }
 
@@ -4164,12 +4404,18 @@ fn servo_theme(theme: Theme) -> servo::Theme {
 
 /// The overlay of the active tab or of the side panel, if there is one.
 fn overlay<'a>(overlays: &'a mut [Overlay], tabs: &Tabs) -> Option<&'a mut Overlay> {
+    top_overlay(overlays, tabs).map(|index| &mut overlays[index])
+}
+
+/// Its place in the list. Messages of the page cannot hide the question whether to leave it.
+fn top_overlay(overlays: &[Overlay], tabs: &Tabs) -> Option<usize> {
     let page = tabs.page().map(|page| page.id());
     let panel = tabs.panel_page.get();
-    overlays
-        .iter_mut()
-        .rev()
-        .find(|overlay| overlay.page == page || overlay.page.is_some() && overlay.page == panel)
+    let is_here = |overlay: &Overlay| {
+        overlay.page == page || overlay.page.is_some() && overlay.page == panel
+    };
+    let leaving = |overlay: &Overlay| is_here(overlay) && overlay.leaving().is_some();
+    overlays.iter().rposition(leaving).or_else(|| overlays.iter().rposition(is_here))
 }
 
 /// Whether a key pastes into a text box.
@@ -4430,8 +4676,13 @@ fn copied_extensions() -> Vec<PathBuf> {
     folders
 }
 
-/// Where Sanderling keeps its own files for this user.
+/// Where Sanderling keeps its own files for this user and the profile of this process.
 pub fn data_folder() -> Result<PathBuf, Box<dyn Error>> {
+    shared_folder().map(profiles::current_folder)
+}
+
+/// The same for what all profiles share, such as updates. It is also the folder of the first one.
+pub fn shared_folder() -> Result<PathBuf, Box<dyn Error>> {
     let folder = |variable| std::env::var_os(variable).map(PathBuf::from);
     if cfg!(windows) {
         folder("LOCALAPPDATA").map(|folder| folder.join(NAME))

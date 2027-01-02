@@ -31,12 +31,14 @@ pub fn is_on() -> bool {
 }
 
 pub fn devices() -> Vec<Device> {
+    // A test can have it be a real one of a sound server.
+    let speaker = std::env::var("SANDERLING_PRETEND_SPEAKER").unwrap_or(SPEAKER.into());
     [
         (CAMERA, Kind::Camera, "Pretend camera"),
         (MICROPHONE, Kind::Microphone, "Pretend microphone"),
-        (SPEAKER, Kind::Speaker, "Pretend speaker"),
+        (&speaker, Kind::Speaker, "Pretend speaker"),
     ]
-    .map(|(id, kind, label)| Device {
+    .map(|(id, kind, label): (&str, _, _)| Device {
         id: id.into(),
         kind,
         label: label.into(),

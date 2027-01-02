@@ -4,7 +4,7 @@
 
 //! The [Response](https://fetch.spec.whatwg.org/#responses) object
 //! resulting from a [fetch operation](https://fetch.spec.whatwg.org/#concept-fetch)
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 
 use http::HeaderMap;
 use hyper_serde::Serde;
@@ -125,6 +125,11 @@ pub struct Response {
     /// <https://fetch.spec.whatwg.org/#concept-response-aborted>
     #[conditional_malloc_size_of]
     pub aborted: Arc<AtomicBool>,
+    /// Added for Sanderling: how many bytes of the body have come from the network so far, before they
+    /// were unpacked. None if nobody has counted them.
+    #[ignore_malloc_size_of = "A single number"]
+    #[serde(skip)]
+    pub encoded_size: Option<std::sync::Arc<AtomicU64>>,
     /// track network metrics
     pub resource_timing: ResourceFetchTimingContainer,
 
@@ -158,6 +163,7 @@ impl Response {
             internal_response: None,
             return_internal: true,
             aborted: Arc::new(AtomicBool::new(false)),
+            encoded_size: None,
             resource_timing: resource_timing.into(),
             range_requested: false,
             request_includes_credentials: true,
@@ -193,6 +199,7 @@ impl Response {
             internal_response: None,
             return_internal: true,
             aborted: Arc::new(AtomicBool::new(false)),
+            encoded_size: None,
             resource_timing: ResourceFetchTiming::new(ResourceTimingType::Error).into(),
             range_requested: false,
             request_includes_credentials: true,
@@ -344,7 +351,11 @@ impl Response {
             let mut metadata = Metadata::default(url.clone());
             metadata.set_content_type(extract_mime_type_as_mime(&response.headers).as_ref());
             metadata.location_url.clone_from(&response.location_url);
-            metadata.headers = Some(Serde(response.headers.clone()));
+            let mut headers = response.headers.clone();
+            // Sanderling: the network code has read them, and no script ever may.
+            headers.remove("set-cookie");
+            headers.remove("set-cookie2");
+            metadata.headers = Some(Serde(headers));
             metadata.status.clone_from(&response.status);
             metadata.referrer.clone_from(&response.referrer);
             metadata.referrer_policy = response.referrer_policy;

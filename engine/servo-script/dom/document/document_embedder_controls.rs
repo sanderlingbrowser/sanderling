@@ -398,9 +398,10 @@ impl DocumentEmbedderControls {
                 .insert(ContextMenuElementInformationFlags::Selection);
         }
 
-        // Sanderling: what extensions want to know. Nobody may read what a password field hides.
+        // Sanderling: what extensions want to know, and what can be read aloud. Nobody may read what
+        // a password field hides.
         if has_selection && editing_context.copying_enabled() {
-            const LONGEST: usize = 10_000;
+            const LONGEST: usize = 200_000;
             info.selection = editing_context
                 .selection_content(cx)
                 .map(|text| text.chars().take(LONGEST).collect());

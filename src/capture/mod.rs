@@ -213,8 +213,8 @@ impl Asked {
 }
 
 /// Answers `enumerateDevices()`. `may_use` says of a kind whether the page may use it now. If not, it
-/// only learns whether there is one.
-pub fn list_devices(request: CaptureDevicesRequest, may_use: impl Fn(CaptureKind) -> bool) {
+/// only learns whether there is one. Only the speakers that a page has heard of can play its sound.
+pub fn list_devices(tab: WebViewId, request: CaptureDevicesRequest, may_use: impl Fn(CaptureKind) -> bool) {
     let kinds = [
         (Kind::Microphone, CaptureKind::Microphone),
         (Kind::Camera, CaptureKind::Camera),
@@ -226,9 +226,16 @@ pub fn list_devices(request: CaptureDevicesRequest, may_use: impl Fn(CaptureKind
     }
     // Asking the system can take a moment.
     let _ = thread::Builder::new().name("Capture devices".into()).spawn(move || {
-        let list = listed(&sanderling_capture::devices(), &kinds, |device| {
-            names::ids(&request.origin, device)
-        });
+        let all = sanderling_capture::devices();
+        let ids = |device: &Device| names::ids(&request.origin, device);
+        let list = listed(&all, &kinds, ids);
+        if kinds.iter().any(|(kind, _, is_allowed)| *kind == Kind::Speaker && *is_allowed) {
+            let speakers = all.iter().filter(|device| device.kind == Kind::Speaker);
+            sanderling_media::allow_speakers(
+                tab,
+                speakers.map(|device| (ids(device).0, device.id.clone())),
+            );
+        }
         request.answer(list);
     });
 }
@@ -307,6 +314,7 @@ fn devices_changed() {
 
 /// The page has gone.
 pub fn forget_watchers(page: WebViewId) {
+    sanderling_media::forget_speakers(page);
     let mut watching = watching();
     watching.pages.retain(|(other, _)| *other != page);
     if watching.pages.is_empty()

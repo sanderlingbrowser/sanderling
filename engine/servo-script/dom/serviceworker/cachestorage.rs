@@ -147,7 +147,11 @@ impl CacheStorage {
                 operation,
                 callback,
             };
-            GenericSend::send(global.storage_threads(), message).is_ok()
+            let storage = global.storage_threads().clone();
+            global.when_opened(move || {
+                let _ = GenericSend::send(&storage, message);
+            });
+            true
         });
         if !is_sent {
             return promise.reject_error(cx, error_of(CacheError::Failed, wanted));

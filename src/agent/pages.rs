@@ -541,9 +541,9 @@ impl WebViewDelegate for Pages {
         });
     }
 
-    fn request_capture_devices(&self, _: WebView, request: CaptureDevicesRequest) {
+    fn request_capture_devices(&self, webview: WebView, request: CaptureDevicesRequest) {
         if capture::answers_itself() {
-            capture::list_devices(request, |_| true);
+            capture::list_devices(webview.id(), request, |_| true);
         }
     }
 

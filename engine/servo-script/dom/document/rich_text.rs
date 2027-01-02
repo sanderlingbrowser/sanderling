@@ -1004,9 +1004,11 @@ impl Document {
                 selection.set_anchor_and_focus(cx, &start, &end);
             }
         }
+        self.set_person_typing(true);
         let has_changed = self
             .enabled_selection(cx, command)
             .is_some_and(|selection| command.execute(cx, self, &selection, text));
+        self.set_person_typing(false);
         self.stop_recording_edit(selection, is_typing(input.input_type));
         if !has_changed {
             return;

@@ -1,0 +1,230 @@
+@font-face {
+  font-family: Newsreader;
+  src: url(/newsreader.woff2) format("woff2");
+  font-weight: 500;
+}
+
+:root {
+  --ink: #0c2a30;
+  --soft: #41595f;
+  --paper: #fffdf8;
+  --line: #e6dcc8;
+  --rim: #0c2a3073;
+  --accent: #b84a22;
+  --on-accent: #fff;
+  /* The question's own. Its edge is what keeps it apart from a bright sky. */
+  --field: #fffdf8;
+  --on-field: #0c2a30;
+  --hint: #5b6d70;
+  --edge: #7a4a2a80;
+  --shade: #6b3d1f47;
+  /* What is behind the question, until the scene is there and where it cannot be drawn. */
+  --back: linear-gradient(#6d93bd, #f6cfae 50%, #fbe6c4 52%, #5b9aa6 52.5%, #86bcbd 78%, #e6c299 84%);
+  --on-scene: #0c2a30;
+  --halo: #fff3;
+}
+.night {
+  --back: linear-gradient(#0b1030, #2c3560 50%, #4a4a70 52%, #0b2038 52.5%, #2b5570 78%, #4a4650 84%);
+  --on-scene: #fffdf8;
+  --halo: #0004;
+  --edge: #0c2a3080;
+  --shade: #0006;
+}
+.dark {
+  --ink: #eef3ee;
+  --soft: #a9bdbd;
+  --paper: #13242a;
+  --line: #2b4344;
+  --rim: #eef3ee73;
+  --accent: #ff9d73;
+  --on-accent: #2b1006;
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html { height: 100%; }
+body {
+  margin: 0;
+  min-height: 100%;
+  background: var(--back) fixed;
+  color: var(--ink);
+  font: 1rem/1.45 "Segoe UI", system-ui, sans-serif;
+}
+canvas { position: fixed; top: 0; left: 0; width: 100%; height: 100%; opacity: 0; transition: opacity 1.2s; }
+canvas.shown { opacity: 1; }
+#before { transition-duration: 1.6s; }
+#before.shown { transition: none; }
+
+main {
+  position: relative;
+  display: flex;
+  min-height: 100vh;
+  padding: 24px 20px;
+  justify-content: center;
+}
+h1, p, ul { margin: 0; padding: 0; }
+h1 {
+  font: 500 clamp(2.3rem, min(6.2vw, 9.6vh), 4.1rem)/1.02 Newsreader, Georgia, serif;
+  letter-spacing: -.024em;
+  word-spacing: -.01em;
+  text-wrap: balance;
+}
+button, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+
+form { width: 100%; max-width: 740px; margin-top: max(0px, 7vh); text-align: center; color: var(--on-scene); }
+form :focus-visible { outline-color: var(--on-scene); }
+.hello, .lead, .foot { text-shadow: 0 0 18px var(--halo), 0 0 4px var(--halo); }
+.hello { margin-bottom: 18px; font-size: 1.1rem; font-weight: 600; }
+.lead { margin-top: 16px; font-size: 1.2rem; }
+.field {
+  display: flex;
+  align-items: flex-end;
+  margin-top: 26px;
+  padding: 10px;
+  border: 2px solid var(--edge);
+  border-radius: 26px;
+  background: var(--field);
+  color: var(--on-field);
+  box-shadow: 0 8px 30px var(--shade);
+  transition: background .6s, color .6s;
+  text-align: start;
+}
+.field:focus-within { border-color: var(--accent); }
+textarea {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 12px;
+  border: 0;
+  outline: 0 !important;
+  background: none;
+  font-size: 1.25rem;
+  line-height: 1.4;
+  resize: none;
+}
+textarea::placeholder { color: var(--hint); opacity: 1; }
+.main {
+  flex: none;
+  min-height: 48px;
+  padding: 0 24px;
+  border: 0;
+  border-radius: 18px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font: 600 1.1rem "Segoe UI", system-ui, sans-serif;
+}
+.main:hover { filter: brightness(1.08); }
+#examples { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; margin-top: 16px; }
+#examples button {
+  min-height: 42px;
+  padding: 0 18px;
+  border: 1.5px solid var(--edge);
+  border-radius: 21px;
+  background: var(--field);
+  color: var(--on-field);
+}
+#examples button:hover { border-color: var(--accent); }
+.foot { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 6px 22px; margin-top: 18px; }
+.plain { min-height: 36px; padding: 0; border: 0; background: none; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
+
+#answer {
+  align-self: center;
+  width: 100%;
+  max-width: 620px;
+  padding: 28px 34px 26px;
+  border-radius: 30px;
+  background: var(--paper);
+  box-shadow: 0 0 0 1.5px var(--rim), 0 12px 44px var(--shade);
+  animation: come .45s cubic-bezier(.2, .8, .3, 1);
+}
+@keyframes come { from { opacity: 0; transform: translateY(26px); } }
+#answer h1 { font-size: 2.6rem; letter-spacing: -.018em; outline: 0; }
+#said { margin-top: 8px; color: var(--soft); }
+#said .plain { min-height: 0; margin-inline-start: 6px; color: var(--accent); }
+#rows { margin-top: 20px; list-style: none; }
+#rows li { border-top: 1px solid var(--line); }
+#rows li:last-child { border-bottom: 1px solid var(--line); }
+#rows label { display: flex; align-items: center; gap: 20px; padding: 13px 0; cursor: pointer; }
+#rows div { flex: 1; }
+#rows b { display: block; font: 600 1.15rem/1.3 "Segoe UI", system-ui, sans-serif; }
+#rows span { color: var(--soft); font-size: .95rem; }
+input[type=checkbox] {
+  flex: none;
+  appearance: none;
+  position: relative;
+  width: 46px;
+  height: 28px;
+  margin: 0;
+  border-radius: 14px;
+  background: #8a9a9b;
+  cursor: pointer;
+  transition: background .15s;
+}
+input[type=checkbox]::before {
+  content: "";
+  position: absolute;
+  top: 4px;
+  left: 4px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform .15s;
+}
+input:checked { background: #1f7480; }
+input:checked::before { transform: translateX(18px); }
+#missing, #already { margin-top: 14px; color: var(--soft); font-size: .95rem; }
+#offers { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 18px; }
+#offers button { min-height: 44px; padding: 0 18px; border: 1.5px solid var(--ink); border-radius: 18px; background: none; font-weight: 600; }
+#offers button:disabled { border-color: var(--line); color: var(--soft); cursor: default; }
+.end span { flex: 1; min-width: 220px; }
+.end { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; margin-top: 24px; color: var(--soft); font-size: .95rem; }
+/* For those who want to know what the scene costs. */
+#meter, #problem { z-index: 1; }
+#meter {
+  position: fixed;
+  right: 12px;
+  bottom: 10px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 3px 12px;
+  border-radius: 13px;
+  background: #0c2a30b8;
+  color: #fffdf8;
+  font-size: .75rem;
+  font-variant-numeric: tabular-nums;
+}
+#meter .plain { min-height: 24px; }
+#problem:empty { display: none; }
+#problem { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); padding: 10px 18px; border-radius: 14px; background: #0c2a30; color: #fff; }
+
+@media (max-width: 560px) {
+  #meter { position: static; justify-content: center; border-radius: 0; }
+  .field { flex-direction: column; align-items: stretch; }
+  #answer { padding: 26px 20px; }
+}
+/* A small window still shows all of the question. */
+@media (max-height: 640px) {
+  main { padding-block: 14px; }
+  form h1 { font-size: clamp(2.2rem, 8.4vh, 3.2rem); }
+  .hello { margin-bottom: 8px; }
+  .lead { margin-top: 10px; font-size: 1.1rem; }
+  .field { margin-top: 16px; }
+  #examples { margin-top: 12px; gap: 8px; }
+  #examples button { min-height: 38px; }
+  .foot { margin-top: 10px; }
+  #answer { padding-block: 16px; }
+  #answer h1 { font-size: 2.1rem; }
+  #rows, #offers, .end { margin-top: 12px; }
+  #rows label { padding: 8px 0; }
+  #missing, #already { margin-top: 10px; }
+}
+/* It would lie on the answer. */
+@media (max-width: 1500px), (max-height: 900px) {
+  .answered #meter { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before { animation: none !important; transition: none !important; }
+}

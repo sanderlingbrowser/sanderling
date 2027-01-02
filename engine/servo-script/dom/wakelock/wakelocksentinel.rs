@@ -5,14 +5,21 @@
 use std::cell::Cell;
 
 use dom_struct::dom_struct;
+use js::context::JSContext;
+use js::realm::CurrentRealm;
 use script_bindings::reflector::reflect_dom_object;
+use stylo_atoms::Atom;
 
 use crate::dom::bindings::codegen::Bindings::WakeLockBinding::{
     WakeLockSentinelMethods, WakeLockType,
 };
+use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
+use crate::dom::bindings::inheritance::Castable;
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::promise::{Promise, RootedPromise};
 
 /// <https://w3c.github.io/screen-wake-lock/#the-wakelocksentinel-interface>
 #[dom_struct]
@@ -32,11 +39,21 @@ impl WakeLockSentinel {
     }
 
     pub(crate) fn new(
-        cx: &mut js::context::JSContext,
+        cx: &mut JSContext,
         global: &GlobalScope,
         type_: WakeLockType,
     ) -> DomRoot<Self> {
         reflect_dom_object(cx, Box::new(Self::new_inherited(type_)), global)
+    }
+
+    /// <https://w3c.github.io/screen-wake-lock/#dfn-release-a-wake-lock>
+    pub(crate) fn let_go(&self, cx: &mut JSContext) {
+        if self.released.replace(true) {
+            return;
+        }
+        let global = self.global();
+        global.as_window().Document().forget_wake_lock(self);
+        self.upcast::<EventTarget>().fire_event(cx, Atom::from("release"));
     }
 }
 
@@ -50,4 +67,15 @@ impl WakeLockSentinelMethods<crate::DomTypeHolder> for WakeLockSentinel {
     fn Type(&self) -> WakeLockType {
         self.type_
     }
+
+    /// <https://w3c.github.io/screen-wake-lock/#the-release-method>
+    fn Release(&self, cx: &mut CurrentRealm) -> RootedPromise {
+        self.let_go(cx);
+        let promise = Promise::new_in_realm(cx);
+        promise.resolve_native(cx, &());
+        promise
+    }
+
+    // <https://w3c.github.io/screen-wake-lock/#the-onrelease-attribute>
+    event_handler!(release, GetOnrelease, SetOnrelease);
 }

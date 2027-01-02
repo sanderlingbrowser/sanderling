@@ -1375,6 +1375,14 @@ impl Executor<'_> {
         })
     }
 
+    /// What `getter` gives for `o`, if it is one of a page that only reads and needs no call.
+    #[inline]
+    pub(crate) fn quietly<'scope>(a: &Scope<'scope, '_>, getter: JsObject<'scope>, o: JsObject<'scope>) -> Option<Value<'scope>> {
+        let quiet = getter.quiet()?;
+        // One of another realm is called there.
+        if getter.get().owner() == a.mc.owner() { quiet(getter, o) } else { None }
+    }
+
     /// What `getter` gives for `o`, noted in the cache that led to it, if one did.
     fn get_by<'scope>(&self, a: &mut Scope<'scope, '_>, ic: Option<&ic::Ic>, getter: JsObject<'scope>, o: JsObject<'scope>) -> Result<Value<'scope>, Error> {
         if let Some(n) = getter.native().filter(|n| n.forward == j8framework::Forward::No) {
@@ -1387,6 +1395,9 @@ impl Executor<'_> {
             return Ok(v);
         }
         if let Some(native) = getter.native_closure() {
+            if let Some(v) = Self::quietly(a, getter, o) {
+                return Ok(v);
+            }
             return self.closure_at_getter(a, native, getter, o);
         }
         if let (Some(ic), Some(closure)) = (ic, getter.closure().filter(|_| !a.is_elsewhere(getter))) {

@@ -144,8 +144,7 @@ partial /*sealed*/ interface Document {
   // user interaction
   readonly attribute Window?/*Proxy?*/ defaultView;
   boolean hasFocus();
-  // [CEReactions]
-  // attribute DOMString designMode;
+  [CEReactions] attribute DOMString designMode;
   [CEReactions, Throws, Pref="dom_exec_command_enabled"]
   boolean execCommand(DOMString commandId, optional boolean showUI = false, optional (TrustedHTML or DOMString) value = "");
   [Pref="dom_exec_command_enabled"] boolean queryCommandEnabled(DOMString commandId);
@@ -160,6 +159,9 @@ partial /*sealed*/ interface Document {
   [LegacyLenientThis] attribute EventHandler onreadystatechange;
   // Added for Sanderling.
   attribute EventHandler onvisibilitychange;
+  // https://wicg.github.io/nav-speculation/prerendering.html
+  readonly attribute boolean prerendering;
+  attribute EventHandler onprerenderingchange;
 
   // also has obsolete members
 };

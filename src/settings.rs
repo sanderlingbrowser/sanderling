@@ -48,6 +48,8 @@ pub struct Settings {
     pub narrow_tabs: bool,
     /// How wide it is otherwise.
     pub tabs_width: Option<f64>,
+    /// Whether a small figure lives at the bottom of the window, see `companion.rs`.
+    pub companion: bool,
     /// How wide the side panel of extensions is.
     pub panel_width: Option<f64>,
     /// How wide the developer tools (F12) are.
@@ -56,6 +58,10 @@ pub struct Settings {
     pub downloads: Option<PathBuf>,
     /// Whether spelling is checked and in which language.
     pub spelling: Option<Spelling>,
+    /// Who reads aloud, as `sanderling_voice::voices` names them. None is the first of them.
+    pub reading_voice: Option<String>,
+    /// How fast text is read aloud, where 1 is normal.
+    pub reading_speed: Option<f32>,
     /// How large pages are, where 1 is normal.
     pub zoom: Option<f32>,
     /// How large the browser's own text, buttons and menus are, where 1 is normal.
@@ -112,6 +118,9 @@ pub struct Settings {
     pub guess_links: Option<bool>,
     /// Whether Gmail is loaded before the user opens it, see `ahead.rs`. It takes much memory.
     pub gmail_ahead: bool,
+    /// Whether the page behind a link is loaded whole when the mouse is about to click the link. An
+    /// experiment, see `next_page`.
+    pub prepare_pages: bool,
     /// Whether a site gets the machine code of its scripts that an earlier visit made, while the
     /// browser runs. None is yes. For the day when that code turns out to be wrong.
     pub machine_code: Option<bool>,
@@ -252,6 +261,46 @@ impl Settings {
             }
         }
         stored
+    }
+
+    /// What a new profile starts with: how the browser looks and works, and what the user has turned
+    /// off for the sake of privacy. Nothing that says which sites the user knows.
+    pub fn for_new_profile(&self) -> Self {
+        Self {
+            search: self.search.clone(),
+            appearance: self.appearance,
+            system_frame: self.system_frame,
+            vertical_tabs: self.vertical_tabs,
+            narrow_tabs: self.narrow_tabs,
+            tabs_width: self.tabs_width,
+            spelling: self.spelling,
+            zoom: self.zoom,
+            interface_size: self.interface_size,
+            sleep_after_minutes: self.sleep_after_minutes,
+            ad_blocking: self.ad_blocking,
+            pop_up_blocking: self.pop_up_blocking,
+            privacy_control: self.privacy_control,
+            location_questions: self.location_questions,
+            notification_questions: self.notification_questions,
+            system_proxy: self.system_proxy,
+            webgl: self.webgl,
+            hardware_decoding: self.hardware_decoding,
+            sandbox: self.sandbox,
+            guess_links: self.guess_links,
+            machine_code: self.machine_code,
+            machine_code_on_disk: self.machine_code_on_disk,
+            machine_code_megabytes: self.machine_code_megabytes,
+            keep_history: self.keep_history,
+            updates: self.updates,
+            whats_new: self.whats_new,
+            extension_updates: self.extension_updates,
+            usage_report: self.usage_report,
+            tabs_in_order: self.tabs_in_order,
+            printer: self.printer.clone(),
+            paper: self.paper,
+            print_backgrounds: self.print_backgrounds,
+            ..Self::default()
+        }
     }
 
     pub fn interface_size(&self) -> f64 {

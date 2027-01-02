@@ -63,14 +63,26 @@ impl RelativePos {
         }
     }
 
-    /// Slice the inner sliced range by repositioning
-    pub fn slice_inner(&self, rel_pos: &RelativePos) -> RelativePos {
+    /// The place of this part of `outer` in what `outer` is a part of.
+    ///
+    /// Sanderling: never more than what `outer` has, if that is given from the start, as it always
+    /// is by `GlobalScope::create_sliced_url_id`.
+    pub fn slice_inner(&self, outer: &RelativePos) -> RelativePos {
+        if let Some(end) = outer.end &&
+            (0..=end).contains(&outer.start)
+        {
+            let range = self.to_abs_range((end - outer.start) as usize);
+            return RelativePos {
+                start: outer.start + range.start as i64,
+                end: Some(outer.start + range.end as i64),
+            };
+        }
         RelativePos {
-            start: self.start + rel_pos.start,
-            end: match (self.end, rel_pos.end) {
-                (Some(old_end), Some(rel_end)) => Some(old_end + rel_end),
-                (old, None) => old,
-                (None, rel) => rel,
+            start: outer.start.saturating_add(self.start),
+            end: match self.end {
+                Some(end) if end >= 0 => Some(outer.start.saturating_add(end)),
+                Some(end) => Some(end),
+                None => outer.end,
             },
         }
     }
@@ -197,4 +209,29 @@ pub enum FileManagerThreadError {
     FileSystemError(String),
     /// Blob URL Store error
     BlobURLStoreError(BlobURLStoreError),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RelativePos;
+
+    #[test]
+    fn a_part_of_a_part_has_no_more_than_that() {
+        let outer = RelativePos::from_opts(Some(10), Some(20));
+        let part = |start, end| {
+            let range = RelativePos::from_opts(start, end).slice_inner(&outer);
+            range.to_abs_range(36)
+        };
+        assert_eq!(part(None, None), 10..20);
+        assert_eq!(part(Some(0), Some(5)), 10..15);
+        assert_eq!(part(Some(-5), None), 15..20);
+        assert_eq!(part(Some(-99), Some(-7)), 10..13);
+        assert_eq!(part(Some(3), Some(99)), 13..20);
+        assert_eq!(part(Some(i64::MIN), Some(i64::MAX)), 10..20);
+        assert!(part(Some(99), None).is_empty());
+        assert!(part(Some(5), Some(2)).is_empty());
+        let rest = RelativePos::from_opts(Some(30), None);
+        let part = RelativePos::from_opts(Some(0), Some(3)).slice_inner(&rest);
+        assert_eq!(part.to_abs_range(36), 30..33);
+    }
 }

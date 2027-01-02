@@ -97,7 +97,7 @@ No extension is included. [You add the ones you want](docs/guide.md#extensions),
 | 🧪 | Camera, microphone, screen sharing and calls | [A page has to ask, and a sign shows while it films or listens](docs/guide.md#cameras-microphones-and-screens). New, and not yet tried with many devices and sites |
 | ✅ | Moving in | Brings bookmarks, history and settings from Chrome or Brave, and sign-ins if you want |
 | ✅ | Printing | With a preview of the sheets, on paper or as a PDF |
-| 🧪 | PDF files | [Open in a tab](docs/guide.md#pdf-files), with search, links and contents. New: forms cannot be filled in yet |
+| 🧪 | PDF files | [Open in a tab](docs/guide.md#pdf-files), with search, links, contents and forms to fill in. New |
 | ✅ | The basics | Bookmarks, downloads, uploads, search on the page, zoom, your tabs back after a crash |
 | 🔨 | Protected video | [Open Netflix and Disney+ links in an Edge or Chrome player window](docs/guide.md#protected-video). Native playback still needs a licensed decoder |
 | 🔨 | Developer tools | [F12 console, element picker and optional local chat](docs/guide.md#developer-tools-f12) |
@@ -141,7 +141,7 @@ The Windows program is signed by James Merket. It is new, so Windows may still s
 - It can use a lot of memory. In preview.31, Fox News took up to about 1 GB while we scrolled, and about 680 MB shortly afterwards, on GitHub's Windows machines. One playing YouTube video took about 720 MB in preview.11.
 - Many Chromium extensions do not work yet. Of the 200 most used ones, tried on Linux with preview.28, 31 did their job, 7 did it in part and 2 did not work. 38 need a program of their own on the computer, and 122 start but could not be judged, mostly because they need an account or a server that our tests cannot reach.
 - Calls are new. Microsoft Teams worked in one real call. In our tests with Zoom, your own picture stayed gray. Calls do not work behind a proxy, and a shared screen has no sound.
-- Protected video does not play in Sanderling itself. For Netflix and Disney+, the menu can open the page in an Edge or Chrome window.
+- Protected video does not play in Sanderling itself. For Netflix and Disney+, the menu can open the page in an Edge or Chrome window, which on Windows sits in its tab.
 
 ## How it is built
 

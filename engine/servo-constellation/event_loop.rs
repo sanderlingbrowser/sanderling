@@ -25,6 +25,8 @@ use layout_api::ScriptThreadFactory;
 use log::error;
 use media::WindowGLContext;
 use net_traits::cookie_context::FramePlace;
+#[cfg(feature = "webgpu")]
+use rustc_hash::FxHashSet;
 use script_traits::{InitialScriptState, ScriptThreadMessage};
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{GenericReceiver, GenericSender, SendError};
@@ -61,6 +63,9 @@ pub struct EventLoop {
     /// Sanderling: the process with WebGPU for the pages here, once one has asked for it.
     #[cfg(feature = "webgpu")]
     webgpu: RefCell<Option<webgpu::apart::Site>>,
+    /// Sanderling: the pages here that nobody has closed yet.
+    #[cfg(feature = "webgpu")]
+    open_pages: RefCell<FxHashSet<PipelineId>>,
     dont_send_or_sync: PhantomData<Rc<()>>,
 }
 
@@ -111,6 +116,16 @@ impl EventLoop {
         let system_font_service = constellation.system_font_service.to_sender();
         let paint_api = &constellation.paint_proxy.cross_process_paint_api;
 
+        let pipeline_namespace_id = constellation.next_pipeline_namespace_id();
+        if let Some(rights) = rights {
+            rights.set_namespace(pipeline_namespace_id);
+        }
+
+        let checked_painter = rights.map(|rights| {
+            let images = &constellation.webrender_external_image_id_manager;
+            gateway::painter(&constellation.paint_proxy, images, rights)
+        });
+
         let event_loop_id = ScriptEventLoopId::new();
         let initial_script_state = InitialScriptState {
             id: event_loop_id,
@@ -123,7 +138,12 @@ impl EventLoop {
                 None => constellation.script_sender.clone(),
             },
             script_to_embedder_sender,
-            namespace_request_sender: constellation.namespace_ipc_sender.clone(),
+            namespace_request_sender: match rights {
+                Some(rights) => {
+                    gateway::namespaces(constellation.namespace_ipc_sender.clone(), rights)
+                },
+                None => constellation.namespace_ipc_sender.clone(),
+            },
             #[cfg(feature = "devtools")]
             devtools_server_sender: constellation.script_to_devtools_callback(),
             #[cfg(feature = "bluetooth")]
@@ -144,11 +164,8 @@ impl EventLoop {
             memory_profiler_sender: constellation.mem_profiler_chan.clone(),
             constellation_to_script_sender: script_chan,
             constellation_to_script_receiver: script_port,
-            pipeline_namespace_id: constellation.next_pipeline_namespace_id(),
-            cross_process_paint_api: match rights {
-                Some(rights) => gateway::painter(&constellation.paint_proxy, rights),
-                None => paint_api.clone(),
-            },
+            pipeline_namespace_id,
+            cross_process_paint_api: checked_painter.as_ref().unwrap_or(paint_api).clone(),
             #[cfg(feature = "webgl")]
             webgl_chan: constellation
                 .webgl_threads
@@ -173,6 +190,9 @@ impl EventLoop {
 
         let mut event_loop = event_loop;
         event_loop.rights = checked_rights;
+        if let Some(painter) = checked_painter {
+            constellation.painters_of_processes.insert(event_loop_id, painter);
+        }
         let event_loop = Rc::new(event_loop);
         constellation.add_event_loop(&event_loop);
         Ok(event_loop)
@@ -206,6 +226,8 @@ impl EventLoop {
             pages: Default::default(),
             #[cfg(feature = "webgpu")]
             webgpu: Default::default(),
+            #[cfg(feature = "webgpu")]
+            open_pages: Default::default(),
             dont_send_or_sync: PhantomData,
         }
     }
@@ -266,6 +288,8 @@ impl EventLoop {
             pages: Default::default(),
             #[cfg(feature = "webgpu")]
             webgpu: Default::default(),
+            #[cfg(feature = "webgpu")]
+            open_pages: Default::default(),
             dont_send_or_sync: PhantomData,
         })
     }
@@ -301,15 +325,37 @@ impl EventLoop {
         }
     }
 
+    /// Sanderling: call this when the page of a frame in a page here goes to another process, which
+    /// is then the only one that draws it.
+    pub(crate) fn note_page_elsewhere(&self, page: PipelineId) {
+        if let Some(rights) = &self.rights {
+            rights.note_page_elsewhere(page);
+        }
+    }
+
     /// Sanderling: call this when the page is gone.
     pub(crate) fn forget_page(&self, page: PipelineId) {
         self.media_pages.closed(page);
+        // The page may wait for the process with WebGPU, and could never say that it is done if that
+        // one stands still.
+        #[cfg(feature = "webgpu")]
+        {
+            let mut open_pages = self.open_pages.borrow_mut();
+            if open_pages.remove(&page) && open_pages.is_empty() {
+                self.webgpu.take();
+            }
+        }
     }
 
     /// Sanderling: call this for each page that is loaded here.
     pub(crate) fn note_page(&self, page: PipelineId, webview: WebViewId, url: &ServoUrl) {
         let origin = url.origin().ascii_serialization().into_owned();
         self.media_pages.opened(page, webview, origin);
+        #[cfg(feature = "webgpu")]
+        self.open_pages.borrow_mut().insert(page);
+        if let Some(rights) = &self.rights {
+            rights.note_page(page, webview);
+        }
         let (first, has_others) = self.pages.get();
         self.pages.set(match first {
             None => (Some(page), has_others),
@@ -429,6 +475,18 @@ impl EventLoop {
 
     /// Send a message to the event loop.
     pub fn send(&self, msg: ScriptThreadMessage) -> Result<(), SendError> {
+        // Sanderling: the process may have what the browser tells it about.
+        if let Some(rights) = &self.rights {
+            match &msg {
+                ScriptThreadMessage::UpdateHistoryState(_, state, ..) => {
+                    rights.note_history_states(state);
+                },
+                ScriptThreadMessage::RemoveHistoryStates(_, states) => {
+                    rights.note_history_states(states);
+                },
+                _ => {},
+            }
+        }
         self.script_chan.send(msg)
     }
 

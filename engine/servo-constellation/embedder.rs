@@ -64,7 +64,9 @@ pub enum ConstellationToEmbedderMsg {
     ///
     /// Sanderling: also has the number that the answer needs, and says whether it is the page of the
     /// whole tab, and not one in a frame.
-    AllowNavigationRequest(WebViewId, PipelineId, NavigationRequestId, ServoUrl, bool),
+    /// Sanderling: the last two are whether it is for the whole tab, and whether it is as if a plain
+    /// link was clicked: no form that sends something, and not in the place of the page before.
+    AllowNavigationRequest(WebViewId, PipelineId, NavigationRequestId, ServoUrl, bool, bool),
     /// Sanderling: a page wants to go to an address that is for another app. The page stays.
     OutsideLink(WebViewId, OutsideLink),
     /// The history state has changed. Sanderling: with the page that the current entry is of.

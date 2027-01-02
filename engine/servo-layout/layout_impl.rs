@@ -31,7 +31,7 @@ use layout_api::{
     LayoutNode, NodeRenderingType, OffsetParentResponse, PendingRestyle, PhysicalSides, QueryMsg,
     ReflowGoal, ReflowPhasesRun, ReflowRequest, ReflowRequestAccessibility, ReflowRequestRestyle,
     ReflowResult, ReflowStatistics, RestyleReason, ScrollContainerQueryFlags,
-    ScrollContainerResponse, SegmentGranularity, TrustedNodeAddress, with_layout_state,
+    ScrollContainerResponse, SegmentGranularity, TrustedNodeAddress, with_layout_state, SvgFilters,
 };
 use log::{debug, warn};
 use malloc_size_of::{MallocConditionalSizeOf, MallocSizeOf, MallocSizeOfOps};
@@ -87,7 +87,9 @@ use style::stylist::Stylist;
 use style::traversal::DomTraversal;
 use style::traversal_flags::TraversalFlags;
 use style::values::computed::font::GenericFontFamily;
-use style::values::computed::{CSSPixelLength, FontSize, Length, NonNegativeLength};
+use style::values::computed::{
+    CSSPixelLength, FontSize, Length, NonNegativeLength, ScrollSnapStrictness, ScrollSnapType,
+};
 use style::values::specified::color::ColorSchemeFlags;
 use style::values::specified::font::{KeywordInfo, QueryFontMetricsFlags};
 use style::{Zero, driver};
@@ -258,6 +260,10 @@ pub struct LayoutThread {
     clip_paths: RefCell<ClipPaths>,
     wanted_clip_paths: RefCell<FxHashSet<String>>,
 
+    /// Sanderling: the same for the `<filter>` elements.
+    svg_filters: RefCell<SvgFilters>,
+    wanted_filters: RefCell<FxHashSet<String>>,
+
     /// Sanderling: The viewport of the latest reflow, for building a [`StackingContextTree`] when
     /// a layout query turns out to need one.
     viewport_details: Cell<ViewportDetails>,
@@ -305,6 +311,11 @@ pub struct LayoutThread {
     scrollers: RefCell<Vec<Scroller>>,
     adjusted_scrolls: RefCell<Vec<ExternalScrollId>>,
 
+    /// Sanderling: The boxes with a `scroll-snap-type` in the current layout, and those of them that
+    /// a script has not heard of.
+    snap_containers: RefCell<Vec<(ExternalScrollId, ScrollSnapType)>>,
+    new_snap_containers: RefCell<Vec<ExternalScrollId>>,
+
     /// Sanderling: The top-level fragments that [`Self::stacking_context_tree`] was made from, if
     /// they are not part of [`Self::fragment_tree`] anymore. See [`Self::replace_fragment_tree`].
     old_fragments: RefCell<Vec<Fragment>>,
@@ -321,7 +332,7 @@ pub struct LayoutThread {
     // A cache that maps image resources specified in CSS (e.g as the `url()` value
     // for `background-image` or `content` properties) to either the final resolved
     // image data, or an error if the image cache failed to load/decode the image.
-    resolved_images_cache: Arc<RwLock<HashMap<ServoUrl, StyleImage>>>,
+    resolved_images_cache: Arc<RwLock<FxHashMap<ServoUrl, StyleImage>>>,
 
     /// The executors for paint worklets.
     registered_painters: RegisteredPaintersImpl,
@@ -865,6 +876,16 @@ impl Layout for LayoutThread {
         self.set_needs_new_display_list();
     }
 
+    fn wanted_filters(&self) -> Vec<String> {
+        self.wanted_filters.borrow().iter().cloned().collect()
+    }
+
+    fn set_filters(&self, filters: SvgFilters) {
+        *self.svg_filters.borrow_mut() = filters;
+        self.need_new_stacking_context_tree.set(true);
+        self.set_needs_new_display_list();
+    }
+
     fn set_transition_captures(&self, captures: Option<TransitionCaptures>) {
         let mut current = self.transition_captures.borrow_mut();
         if current.as_deref() != captures.as_ref() {
@@ -1246,6 +1267,8 @@ impl LayoutThread {
             need_new_stacking_context_tree: Cell::new(false),
             clip_paths: Default::default(),
             wanted_clip_paths: Default::default(),
+            svg_filters: Default::default(),
+            wanted_filters: Default::default(),
             viewport_details: Cell::new(config.viewport_details),
             has_containers: Cell::new(false),
             has_styled_once: Cell::new(false),
@@ -1264,6 +1287,8 @@ impl LayoutThread {
             scroll_anchors: Default::default(),
             scrollers: Default::default(),
             adjusted_scrolls: Default::default(),
+            snap_containers: Default::default(),
+            new_snap_containers: Default::default(),
             old_fragments: Default::default(),
             box_tree: Default::default(),
             fragment_tree: Default::default(),
@@ -1696,6 +1721,7 @@ impl LayoutThread {
                 &mut *self.pending_container_timing_records.borrow_mut(),
             ),
             adjusted_scrolls: self.take_adjusted_scrolls(),
+            new_snap_containers: self.take_new_snap_containers(),
         })
     }
 
@@ -2449,6 +2475,45 @@ impl LayoutThread {
         adjusted
     }
 
+    /// Sanderling: Looks for boxes that snap, among the few that scroll.
+    fn find_snap_containers(&self, fragment_tree: &FragmentTree) {
+        let mut containers = Vec::new();
+        let mut note = |id: ExternalScrollId, style: &ComputedValues| {
+            let snap = style.get_box().scroll_snap_type;
+            if snap.strictness != ScrollSnapStrictness::None {
+                containers.push((id, snap));
+            }
+        };
+        if let Some(root) = fragment_tree.root_box_fragment() {
+            note(self.id.root_scroll_id(), &root.style());
+        }
+        for (id, fragment) in self.scrollers.borrow().iter() {
+            if let Some(fragment) = fragment.upgrade() {
+                note(*id, &fragment.style());
+            }
+        }
+        let mut known = self.snap_containers.borrow_mut();
+        if containers.is_empty() && known.is_empty() {
+            return;
+        }
+        let mut new = self.new_snap_containers.borrow_mut();
+        new.retain(|id| containers.iter().any(|(container, _)| container == id));
+        for container in &containers {
+            if !known.contains(container) && !new.contains(&container.0) {
+                new.push(container.0);
+            }
+        }
+        *known = containers;
+    }
+
+    /// Sanderling: Like [`Self::take_adjusted_scrolls`].
+    fn take_new_snap_containers(&self) -> Vec<ExternalScrollId> {
+        match self.needs_stacking_context_tree() {
+            true => Vec::new(),
+            false => self.new_snap_containers.take(),
+        }
+    }
+
     /// Sanderling: Replace the [`FragmentTree`] and free the old one on another thread.
     ///
     /// The [`StackingContextTree`] keeps the fragments that it was made from until there is a
@@ -2507,6 +2572,7 @@ impl LayoutThread {
             TopLayerContents::new(&self.top_layer.borrow()),
             !self.have_ever_generated_display_list.get(),
             self.clip_paths.borrow().clone(),
+            self.svg_filters.borrow().clone(),
             self.layout_generation.get(),
             self.transition_captures.borrow().clone(),
             prev_scroll_nodes_cap,
@@ -2515,11 +2581,14 @@ impl LayoutThread {
         );
         *self.wanted_clip_paths.borrow_mut() =
             std::mem::take(&mut new_stacking_context_tree.clip_store.wanted_clip_paths);
+        *self.wanted_filters.borrow_mut() =
+            std::mem::take(&mut new_stacking_context_tree.wanted_filters);
 
         // When a new StackingContextTree is built, it contains a freshly built
         // ScrollTree. We want to preserve any existing scroll offsets in that tree,
         // adjusted by any new scroll constraints.
         *self.scrollers.borrow_mut() = std::mem::take(&mut new_stacking_context_tree.scrollers);
+        self.find_snap_containers(fragment_tree);
         if let Some(old_scroll_offsets) = old_scroll_offsets {
             let adjustments = self.scroll_anchors.borrow().adjustments(
                 fragment_tree,
@@ -2539,10 +2608,23 @@ impl LayoutThread {
                 .paint_info
                 .scroll_tree
                 .set_adjustments(&old_scroll_offsets, &adjustments);
-            new_stacking_context_tree
-                .paint_info
-                .scroll_tree
-                .set_all_scroll_offsets(&old_scroll_offsets);
+            let new_scroll_tree = &mut new_stacking_context_tree.paint_info.scroll_tree;
+            new_scroll_tree.set_all_scroll_offsets(&old_scroll_offsets);
+
+            // Sanderling: what had to scroll back because its content is smaller now has scrolled,
+            // too. Mostly nothing is scrolled, or the page alone.
+            for (id, old_position) in &old_scroll_offsets {
+                if old_position.offset == LayoutVector2D::zero() {
+                    continue;
+                }
+                let new_offset = new_scroll_tree.scroll_offset(*id);
+                let mut adjusted = self.adjusted_scrolls.borrow_mut();
+                if new_offset.is_some_and(|new_offset| new_offset != old_position.offset) &&
+                    !adjusted.contains(id)
+                {
+                    adjusted.push(*id);
+                }
+            }
 
             if self.anchored_boxes.borrow().depend_on_scrolling() {
                 let new_scroll_offsets = new_stacking_context_tree

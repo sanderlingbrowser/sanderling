@@ -7,6 +7,8 @@ mod address;
 mod agent;
 mod ahead;
 mod appearance;
+mod avatars;
+mod awake;
 mod bookmarks;
 mod browser;
 mod canvas;
@@ -14,9 +16,12 @@ mod capture;
 mod capture_dialog;
 mod capture_sign;
 mod color_picker;
+mod companion;
 #[cfg(windows)]
 mod console;
 mod default_browser;
+#[cfg(windows)]
+mod docked;
 mod download_list;
 mod drawing;
 mod driver;
@@ -37,6 +42,8 @@ mod keys;
 #[cfg(target_os = "macos")]
 mod mac;
 mod menu;
+mod moving;
+mod next_page;
 mod no_sandbox;
 mod notice;
 mod notices;
@@ -52,15 +59,21 @@ mod popup;
 mod print_window;
 mod printing;
 mod private;
+mod profiles;
 mod push;
 mod question;
+mod model_files;
+mod model_page;
 mod report_page;
+mod focus;
+mod focus_page;
 mod running;
 mod saving;
 mod screen_chooser;
 mod sealing;
 mod session;
 mod settings;
+mod reader;
 mod settings_page;
 mod side;
 mod side_panel;
@@ -79,6 +92,7 @@ mod text_field;
 mod text_size;
 mod updates;
 mod usage;
+mod welcome;
 mod whats_new;
 mod web_notifications;
 mod window;
@@ -93,7 +107,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-const USAGE: &str = "usage: sanderling [--private] [--left-monitor] [--allow-ads] [--extension FOLDER]... [--reopen FILE] [URL]
+const USAGE: &str = "usage: sanderling [--profile=ID] [--private] [--left-monitor] [--allow-ads] [--extension FOLDER]... [--reopen FILE] [URL]
        sanderling --measure [--allow-ads] [--extension FOLDER]... URL
        sanderling --pdf FILE [--allow-ads] URL
        sanderling --version
@@ -153,6 +167,7 @@ fn process_of_browser() -> Option<(fn(String, fn() -> Option<String>), String)> 
         servo::DRAWING_PROCESS => servo::run_drawing_process,
         servo::GRAPHICS_PROCESS => servo::run_graphics_process,
         servo::NETWORK_PROCESS => servo::run_network_process,
+        sanderling_voice::PROCESS => sanderling_voice::run,
         _ => return None,
     };
     Some((run, arguments.next()?))
@@ -168,7 +183,7 @@ fn start(started: Instant) -> Result<(), Box<dyn Error>> {
     let (mut driver_port, mut is_driven, mut allow_files) = (None, false, false);
     let (mut protocol_port, mut has_driven_tabs, mut ignore_certificates) = (None, false, false);
     let (mut address, mut opened) = (None, None);
-    let mut reopen = None;
+    let (mut reopen, mut profile) = (None, None);
     let mut extensions = Vec::new();
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
@@ -207,6 +222,9 @@ fn start(started: Instant) -> Result<(), Box<dyn Error>> {
             "--extension" => extensions.push(PathBuf::from(arguments.next().ok_or(USAGE)?)),
             // Passed by the browser itself when it restarts for an update.
             "--reopen" => reopen = Some(PathBuf::from(arguments.next().ok_or(USAGE)?)),
+            _ if argument.starts_with(profiles::OPTION) => {
+                profile = Some(argument[profiles::OPTION.len()..].to_owned());
+            }
             _ if argument.starts_with("--webdriver=") => {
                 let port = argument.trim_start_matches("--webdriver=");
                 driver_port = Some(port.parse().map_err(|_| USAGE)?);
@@ -219,6 +237,12 @@ fn start(started: Instant) -> Result<(), Box<dyn Error>> {
             _ => address = Some(argument),
         }
     }
+    let is_by_hand = !measure && pdf.is_none() && !mcp && !read
+        && driver_port.is_none() && !is_driven && protocol_port.is_none() && !has_driven_tabs;
+    if profile.is_some() && !is_by_hand {
+        return Err(USAGE.into());
+    }
+    let is_switch = profiles::begin(profile.as_deref(), is_by_hand)?;
     let is_for_protocol = protocol_port.is_some() || has_driven_tabs;
     if ignore_certificates && !is_for_protocol {
         return Err(USAGE.into());
@@ -282,6 +306,7 @@ fn start(started: Instant) -> Result<(), Box<dyn Error>> {
         left_monitor,
         allow_ads,
         extensions,
+        is_switch,
         reopen,
         started,
     })

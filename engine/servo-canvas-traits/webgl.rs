@@ -5,10 +5,11 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt;
+use std::hash::{BuildHasher, RandomState};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use euclid::default::{Rect, Size2D};
@@ -85,7 +86,7 @@ impl WebGLThreads {
 
     /// Sanderling: gives back what a page had that is gone.
     pub fn remove_contexts_of(&self, page: PipelineId) {
-        let _ = self.0.send(WebGLMsg::RemoveContextsOf(page));
+        let _ = self.0.send(WebGLMsg::RemoveContextsOf(page, browsers_word()));
     }
 
     /// Sends an exit message to close the WebGLThreads and release all WebGLContexts.
@@ -100,6 +101,19 @@ impl WebGLThreads {
 /// Sanderling: whether [`WebGLMsg::Exit`] comes from the browser, not from a page process, which
 /// can send any message.
 pub static MAY_EXIT: AtomicBool = AtomicBool::new(false);
+
+static BROWSERS_WORD: OnceLock<u64> = OnceLock::new();
+
+/// Sanderling: what only the browser and the process with WebGL know. Messages of the browser say
+/// it, as pages have the same channel.
+pub fn browsers_word() -> u64 {
+    *BROWSERS_WORD.get_or_init(|| RandomState::new().hash_one("WebGL"))
+}
+
+/// Sanderling: for the process with WebGL, before it gets any messages.
+pub fn set_browsers_word(word: u64) {
+    let _ = BROWSERS_WORD.set(word);
+}
 
 /// WebGL Message API
 #[derive(Debug, Deserialize, Serialize)]
@@ -128,7 +142,7 @@ pub enum WebGLMsg {
     RemoveContext(WebGLContextId),
     /// Sanderling: drops all of a page that is gone. Its own [`WebGLMsg::RemoveContext`] comes only
     /// when the garbage is collected, or never if its process ends first.
-    RemoveContextsOf(PipelineId),
+    RemoveContextsOf(PipelineId, u64),
     /// Runs a WebGLCommand in a specific WebGLContext.
     WebGLCommand(WebGLContextId, WebGLCommand, WebGLCommandBacktrace),
     /// Sanderling: runs several WebGLCommands, in order.
@@ -369,10 +383,10 @@ impl WebGLMsgSender {
 
     /// Sanderling: hands what was drawn to the painter. It goes the way of the commands, as they may
     /// not be drawn where contexts are made.
-    pub fn send_swap(&self, canvas_epoch: Epoch) -> WebGLSendResult {
+    pub fn send_swap(&self, canvas_epoch: Option<Epoch>) -> WebGLSendResult {
         self.flush();
         self.sender
-            .send(WebGLMsg::SwapBuffers(vec![self.ctx_id], Some(canvas_epoch), 0))
+            .send(WebGLMsg::SwapBuffers(vec![self.ctx_id], canvas_epoch, 0))
     }
 
     #[inline]

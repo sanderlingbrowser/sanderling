@@ -425,6 +425,10 @@ pub(crate) struct WorkerGlobalScope {
     #[ignore_malloc_size_of = "mozjs"]
     module_map: DomRefCell<HashMapTracedValues<ModuleRequest, ModuleStatus>>,
 
+    /// Sanderling: the way to WebGL, for an `OffscreenCanvas`.
+    #[cfg(feature = "webgl")]
+    #[no_trace]
+    webgl_chan: Option<WebGLChan>,
     /// Whether the network is considered to be online as reported by the embedder.
     online: Cell<bool>,
 }
@@ -516,8 +520,15 @@ impl WorkerGlobalScope {
             origin: MutableOrigin::new(init.origin),
             font_context,
             module_map: Default::default(),
+            #[cfg(feature = "webgl")]
+            webgl_chan: init.webgl_chan,
             online: init.online.into(),
         }
+    }
+
+    #[cfg(feature = "webgl")]
+    pub(crate) fn webgl_chan(&self) -> Option<WebGLChan> {
+        self.webgl_chan.clone()
     }
 
     pub(crate) fn online(&self) -> bool {

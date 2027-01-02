@@ -50,6 +50,11 @@ impl FetchController {
         self.keep_alive
     }
 
+    /// Added for Sanderling: the request goes on without its page.
+    pub fn set_keep_alive(&mut self) {
+        self.keep_alive = true;
+    }
+
     fn cancel(&mut self) {
         // stop trying to make fetch happen
         // it's not going to happen

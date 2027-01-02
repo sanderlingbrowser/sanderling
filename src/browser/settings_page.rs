@@ -14,15 +14,18 @@ use serde_json::{Value, json};
 use servo::{EventLoopWaker as _, Sites};
 use url::Url;
 
+use super::leaving::Leaving;
+use super::reading_aloud::reader_of;
 use super::updating::{MOVE_IT, status_line};
 use super::windows::Shared;
-use super::{App, Browser};
+use super::{App, Browser, own_key};
 use crate::appearance::Appearance;
 use crate::permissions::{self, Kind};
 use crate::settings::{OnDisk, Spelling};
-use crate::settings_page::{Question, address, is_own, is_settings};
+use crate::settings_page::{Asker, Question, address, is_own, is_settings};
 use crate::updates::{Status, name_of_this_version};
-use crate::{address as addresses, default_browser, files, private};
+use crate::profiles::Look;
+use crate::{address as addresses, default_browser, files, private, profiles};
 
 /// Has the page ask for everything again. Does nothing in one that is still loading.
 const REFRESH: &str = "window.refresh && window.refresh()";
@@ -61,24 +64,46 @@ enum Wish {
     ExtensionMoves,
     /// What to do with one, see `extension_wish`.
     Extension(Value),
+    /// The user's own key for a large model.
+    OwnKey(own_key::Wish),
     CheckForUpdates,
     /// Opens the page with what is new.
     ShowNews,
     Restart,
+    /// Makes a profile and opens it.
+    AddProfile(Look),
+    ChangeProfile(String, Look),
+    /// How far the avatars are that the user has described.
+    Avatars,
+    /// Makes more of them, from these words.
+    DescribeAvatar(String),
+    StopAvatars,
+    /// The pictures of one, by its number.
+    AvatarPicture(String),
+    /// Fetches what makes them. The user has agreed to that.
+    DownloadAvatars,
+    StopAvatarDownload,
+    OpenProfile(String),
+    /// With everything in it.
+    RemoveProfile(String),
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Change {
+pub(super) enum Change {
     /// None is Brave Search.
     Search(Option<String>),
     Appearance(Option<Appearance>),
     BookmarksBar(bool),
     VerticalTabs(bool),
+    Companion(bool),
     TabsInOrder(bool),
     SystemFrame(bool),
     /// None is the language of the system.
     Spelling(Option<Spelling>),
+    /// One of `sanderling_voice::voices`, by its id.
+    ReadingVoice(String),
+    ReadingSpeed(f32),
     Zoom(f32),
     InterfaceSize(f64),
     ReopenTabs(bool),
@@ -102,6 +127,26 @@ enum Change {
     /// Whether sites may ask for it.
     LocationQuestions(bool),
     NotificationQuestions(bool),
+}
+
+/// Whether the page for somebody new may set it.
+pub(super) fn is_for_welcome(change: &Change) -> bool {
+    matches!(
+        change,
+        Change::Search(_)
+            | Change::Appearance(_)
+            | Change::BookmarksBar(_)
+            | Change::VerticalTabs(_)
+            | Change::Zoom(_)
+            | Change::InterfaceSize(_)
+            | Change::ReopenTabs(_)
+            | Change::KeepHistory(_)
+            | Change::GmailAhead(_)
+            | Change::UsageReport(_)
+            | Change::SleepAfterMinutes(_)
+            | Change::LocationQuestions(_)
+            | Change::NotificationQuestions(_)
+    )
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -178,8 +223,12 @@ impl Browser {
     }
 
     fn answer(&mut self, question: Question) {
-        if question.is_report {
-            return self.answer_report(question);
+        match question.from {
+            Asker::Settings => {}
+            Asker::Report => return self.answer_report(question),
+            Asker::Reader => return self.answer_reader(question),
+            Asker::Welcome => return self.answer_welcome(question),
+            Asker::Focus => return self.answer_focus(question),
         }
         let answer = match Wish::deserialize(&question.content) {
             Ok(Wish::Get) => {
@@ -189,6 +238,18 @@ impl Browser {
             Ok(Wish::Sites) => self.stored_sites(),
             Ok(Wish::Extensions) => self.extension_list(),
             Ok(Wish::ExtensionMoves) => self.extension_moves(),
+            Ok(
+                wish @ (Wish::Avatars
+                | Wish::DescribeAvatar(_)
+                | Wish::StopAvatars
+                | Wish::AvatarPicture(_)
+                | Wish::DownloadAvatars
+                | Wish::StopAvatarDownload),
+            ) => self.answer_about_avatars(wish),
+            Ok(Wish::OwnKey(wish)) => match self.own_key_wish(question.tab, wish) {
+                Ok(()) => self.settings_state(),
+                Err(error) => json!({ "error": error }),
+            },
             Ok(wish) => match self.fulfil(wish) {
                 Ok(()) => self.settings_state(),
                 Err(error) => json!({ "error": error }),
@@ -198,10 +259,40 @@ impl Browser {
         question.answer(answer);
     }
 
+    fn answer_about_avatars(&self, wish: Wish) -> Value {
+        let Some(avatars) = &self.shared.avatars else {
+            return json!({ "error": "Nothing can be kept here." });
+        };
+        match wish {
+            Wish::DescribeAvatar(words) => {
+                if let Err(no) = avatars.describe(&words) {
+                    // No error, as the page shows it next to the words and not at the top.
+                    return json!({ "refusal": { "text": no.text, "idea": no.idea } });
+                }
+            }
+            Wish::AvatarPicture(id) => return avatars.picture(&id),
+            Wish::StopAvatars => avatars.stop(),
+            Wish::DownloadAvatars => avatars.studio.download(),
+            Wish::StopAvatarDownload => avatars.studio.stop_download(),
+            _ => {}
+        }
+        avatars.state()
+    }
+
+    /// Adds the figure itself, as the page only knows its number.
+    fn with_figure(&self, mut look: Look) -> Look {
+        let avatars = self.shared.avatars.as_ref();
+        let id = look.avatar.as_deref();
+        look.figure = id.and_then(|id| avatars.and_then(|avatars| avatars.file(id)));
+        look
+    }
+
     fn fulfil(&mut self, wish: Wish) -> Result<(), String> {
         match wish {
             // The others have answers of their own.
-            Wish::Get | Wish::Sites | Wish::Extensions | Wish::ExtensionMoves => {}
+            Wish::Get | Wish::Sites | Wish::Extensions | Wish::ExtensionMoves | Wish::OwnKey(_) => {}
+            Wish::Avatars | Wish::DescribeAvatar(_) | Wish::StopAvatars => {}
+            Wish::AvatarPicture(_) | Wish::DownloadAvatars | Wish::StopAvatarDownload => {}
             Wish::Extension(wish) => self.extension_wish(&wish),
             Wish::Set(change) => self.change_setting(change),
             Wish::Add(list, typed) => self.add_to_list(list, &typed)?,
@@ -242,13 +333,28 @@ impl Browser {
             Wish::Import => self.show_import(),
             Wish::CheckForUpdates => self.check_for_updates(),
             Wish::ShowNews => self.show_news(),
-            Wish::Restart => self.restart(),
+            Wish::Restart => self.leave(Leaving::Restart),
+            Wish::AddProfile(look) => {
+                let id = profiles::add(&self.with_figure(look), &self.settings)?;
+                self.refresh_profiles();
+                profiles::open(&id)?;
+            }
+            Wish::ChangeProfile(id, look) => {
+                profiles::change(&id, &self.with_figure(look))?;
+                self.refresh_profiles();
+            }
+            Wish::OpenProfile(id) => profiles::open(&id)?,
+            Wish::RemoveProfile(id) => {
+                let result = profiles::remove(&id);
+                self.refresh_profiles();
+                result?;
+            }
         }
         Ok(())
     }
 
     /// Only those that differ from what is set. Two clicks in a row must not undo each other.
-    fn change_setting(&mut self, change: Change) {
+    pub(super) fn change_setting(&mut self, change: Change) {
         match change {
             Change::Search(engine) => self.search_with(engine),
             Change::Appearance(appearance) => self.appear(appearance),
@@ -263,6 +369,7 @@ impl Browser {
                     self.toggle_vertical_tabs();
                 }
             }
+            Change::Companion(is_on) => self.set_companion(is_on),
             Change::TabsInOrder(is_on) => {
                 self.settings.tabs_in_order = is_on;
                 self.save_settings();
@@ -303,6 +410,17 @@ impl Browser {
                 self.settings.spelling = wanted;
                 spelling::set_language(self.settings.spelling_language());
                 self.servo.spelling_changed();
+                self.save_settings();
+            }
+            Change::ReadingVoice(id) => {
+                self.settings.reading_voice = Some(id);
+                self.choose_voice();
+                self.save_settings();
+            }
+            Change::ReadingSpeed(speed) => {
+                let speed = speed.clamp(0.5, 2.0);
+                self.settings.reading_speed = (speed != 1.0).then_some(speed);
+                self.choose_voice();
                 self.save_settings();
             }
             Change::PrivacyControl(is_on) => {
@@ -477,7 +595,7 @@ impl Browser {
     }
 
     /// The page is told if something has changed, such as in the settings of the system.
-    fn refresh_default_browser(&self) {
+    pub(super) fn refresh_default_browser(&self) {
         let waker = self.waker.clone();
         default_browser::refresh(move || {
             IS_DEFAULT_BROWSER_NEWS.store(true, Ordering::Release);
@@ -528,7 +646,7 @@ impl Browser {
         Value::Array(sites.collect())
     }
 
-    fn settings_state(&self) -> Value {
+    pub(super) fn settings_state(&self) -> Value {
         let settings = &self.settings;
         let engines = addresses::SEARCH_ENGINES
             .map(|(name, address)| json!({ "name": name, "address": address }));
@@ -537,6 +655,7 @@ impl Browser {
         let updates = (self.shared.updates.as_ref()).filter(|updates| updates.is_possible());
         json!({
             "version": name_of_this_version(),
+            "profiles": profiles::state(),
             "whats_new": settings.whats_new.unwrap_or(true),
             // Null where the system cannot be asked.
             "default_browser": default_browser::state(),
@@ -545,10 +664,16 @@ impl Browser {
             "appearance": settings.appearance,
             "bookmarks_bar": self.bookmarks.as_ref().is_some_and(|all| all.shows_bar()),
             "vertical_tabs": settings.vertical_tabs,
+            "companion": settings.companion,
             "tabs_in_order": settings.tabs_in_order,
             "system_frame": settings.system_frame,
             "system_frame_waits": cfg!(not(target_os = "linux")),
             "spelling": settings.spelling,
+            "voices": sanderling_voice::voices().iter().map(|voice| {
+                (format!("{} ({})", voice.name, voice.about), voice.id)
+            }).collect::<Vec<_>>(),
+            "reading_voice": reader_of(settings),
+            "reading_speed": settings.reading_speed.unwrap_or(1.0),
             "own_words": spelling::own_words(),
             "zoom": settings.zoom.unwrap_or(1.0),
             "interface_size": settings.interface_size(),
@@ -575,6 +700,7 @@ impl Browser {
             "webgl": settings.webgl.unwrap_or(true),
             "hardware_decoding": settings.hardware_decoding.unwrap_or(true),
             "sandbox": settings.sandbox.unwrap_or(true),
+            "own_key": self.own_key_state(),
             "sealing": crate::sealing::state(),
             "downloads": folder,
             "can_import": self.data.is_some(),
@@ -609,6 +735,10 @@ mod tests {
             Ok(Wish::Set(Change::Appearance(None)))
         ));
         assert!(matches!(
+            read(r#"{"set":{"reading_voice":"hugh"}}"#),
+            Ok(Wish::Set(Change::ReadingVoice(_)))
+        ));
+        assert!(matches!(
             read(r#"{"set":{"privacy_control":false}}"#),
             Ok(Wish::Set(Change::PrivacyControl(false)))
         ));
@@ -623,6 +753,10 @@ mod tests {
         assert!(matches!(
             read(r#"{"permit":["a.example","location",false]}"#),
             Ok(Wish::Permit(_, Kind::Location, Some(false)))
+        ));
+        assert!(matches!(
+            read(r#"{"change_profile":["main",{"name":"A","color":"red","picture":""}]}"#),
+            Ok(Wish::ChangeProfile(..))
         ));
         // A mistake must not become "all of them".
         assert!(read(r#"{"forget":1}"#).is_err());

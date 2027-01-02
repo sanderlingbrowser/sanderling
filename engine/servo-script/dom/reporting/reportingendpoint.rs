@@ -197,7 +197,7 @@ impl SendReportsToEndpoints for GlobalScope {
         ));
         let url = ensure_blob_referenced_by_url_is_kept_alive(self, endpoint.clone());
         let request = create_a_potential_cors_request_with_claim(
-            None,
+            self.webview_id(),
             url,
             Destination::Report,
             None,

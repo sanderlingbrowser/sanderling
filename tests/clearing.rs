@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -42,6 +43,14 @@ const wait = request => new Promise((done, fail) => {
 })().catch(error => document.title = "found " + error);
 </script>"#;
 
+/// Says at once what it finds. Its answer asks to clear the storage.
+const LEAVING: &str = r#"<!DOCTYPE html><title>loading</title><script>
+document.title = "found" + (localStorage.a ? " local" : "") + (sessionStorage.a ? " session" : "");
+</script>"#;
+
+/// Whether the page `LEAVING` was asked for.
+static IS_LEAVING: AtomicBool = AtomicBool::new(false);
+
 const ALL: &str = "found cookie local session database";
 const NOTHING: &str = "found";
 
@@ -59,16 +68,26 @@ impl WebViewDelegate for Page {
 }
 
 fn answer(mut stream: TcpStream) -> std::io::Result<()> {
+    let mut is_leaving = false;
     for line in BufReader::new(stream.try_clone()?).lines() {
-        if line?.is_empty() {
+        let line = line?;
+        if line.is_empty() {
             break;
         }
+        is_leaving |= line.starts_with("GET /leave ");
     }
+    let (page, header) = if is_leaving {
+        (LEAVING, "Clear-Site-Data: \"storage\"\r\n")
+    } else {
+        (PAGE, "")
+    };
     write!(
         stream,
-        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{PAGE}",
-        PAGE.len()
-    )
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\n{header}Content-Length: {}\r\n\r\n{page}",
+        page.len()
+    )?;
+    IS_LEAVING.fetch_or(is_leaving, Ordering::SeqCst);
+    Ok(())
 }
 
 /// Returns what the page has found, once it is done.
@@ -154,6 +173,20 @@ fn forgets_what_is_meant() {
     let left = std::fs::read(folder.join("cookie_jar.json")).unwrap_or_default();
     assert!(!String::from_utf8_lossy(&left).contains("127.0.0.1"));
     assert_eq!([load_one(), load_other()], [NOTHING, NOTHING]);
+
+    // A page that clears its storage with `Clear-Site-Data` never finds it, also when the browser
+    // is busy just then.
+    first_page.0.take();
+    first.load(one.join("leave").unwrap());
+    let start = Instant::now();
+    while !IS_LEAVING.load(Ordering::SeqCst) {
+        assert!(start.elapsed() < TIMEOUT, "the page was not asked for");
+        servo.spin_event_loop();
+        thread::sleep(Duration::from_millis(1));
+    }
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(wait(&servo, &first_page), NOTHING);
+    assert_eq!(load_other(), ALL);
 
     drop((first, second));
     drop(servo);

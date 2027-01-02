@@ -1067,6 +1067,8 @@ impl Element {
             });
         // Added for Sanderling: how far the boxes inside will still scroll smoothly.
         let mut still_to_come = LayoutVector2D::zero();
+        // And what they leave of the target, as only that has to come into view further out.
+        let mut boxes_inside: Vec<DomRoot<Element>> = Vec::new();
         while let Some(scrolling_box) = parent_scrolling_box {
             parent_scrolling_box = scrolling_box.parent(cx);
 
@@ -1080,10 +1082,22 @@ impl Element {
             // determine the scroll-into-view position of `target` with `behavior` as the scroll
             // behavior, `block` as the block flow position, `inline` as the inline base direction
             // position and `scrolling box` as the scrolling box.
-            let target_rect = get_target_rect(cx).translate(Vector2D::new(
+            let mut target_rect = get_target_rect(cx).translate(Vector2D::new(
                 Au::from_f32_px(-still_to_come.x),
                 Au::from_f32_px(-still_to_come.y),
             ));
+            if still_to_come == LayoutVector2D::zero() {
+                for inside in &boxes_inside {
+                    if let Some(clip) = inside.upcast::<Node>().padding_box(cx) &&
+                        let Some(seen) = target_rect.intersection(&clip)
+                    {
+                        target_rect = seen;
+                    }
+                }
+            }
+            if let ScrollingBoxSource::Element(element) = scrolling_box.target() {
+                boxes_inside.push(element.clone());
+            }
             let position =
                 scrolling_box.determine_scroll_into_view_position(
                     cx,
@@ -1167,7 +1181,7 @@ impl Element {
         // snap target in the block axis as newBlockTarget and the element’s eventual
         // snap target in the inline axis as newInlineTarget.
         //
-        // TODO(#7673): Implement scroll snapping
+        // Sanderling: this is in `Document::fire_snap_events`.
 
         // Steps 3 and 4 are shared with other scroll targets.
         document.finish_handle_scroll_event(self.upcast());
@@ -3462,7 +3476,6 @@ impl Element {
 
         // Step 4. If document is not the active document, return a promise resolved with
         // a non-interrupted scroll result and abort the remaining steps.
-        // TODO: Implement the promise and smooth scroll behavior.
         if !document.is_fully_active() {
             return;
         }
@@ -3471,14 +3484,12 @@ impl Element {
         let Some(window) = document.GetDefaultView() else {
             // Step 6. If window is null, return a promise resolved with a non-interrupted
             // scroll result and abort the remaining steps.
-            // TODO: Implement the promise and smooth scroll behavior.
             return;
         };
 
         // Step 7. If the element is the root element and document is in quirks mode,
         // return a promise resolved with a non-interrupted scroll result and abort the
         // remaining steps.
-        // TODO: Implement the promise and smooth scroll behavior.
         if *self.root_element() == *self {
             if document.quirks_mode() == QuirksMode::Quirks {
                 return;
@@ -3487,7 +3498,6 @@ impl Element {
             // Step 8. If the element is the root element, return the Promise returned by
             // scroll() on window after the method is invoked with scrollX on window as
             // first argument and y as second argument, and abort the remaining steps.
-            // TODO: Implement the promise and smooth scroll behavior.
             window.scroll_with_intention(cx, x, y, behavior, intention);
             return;
         }
@@ -3496,7 +3506,6 @@ impl Element {
         // element is not potentially scrollable in either axis, return the Promise
         // returned by scroll() on window after the method is invoked with options as the
         // only argument, and abort the remaining steps.
-        // TODO: Implement the promise and smooth scroll behavior.
         if document.GetBody().as_deref() == self.downcast::<HTMLElement>() &&
             document.quirks_mode() == QuirksMode::Quirks &&
             !self.is_potentially_scrollable_body(cx)
@@ -3511,7 +3520,6 @@ impl Element {
         //
         // TODO: This needs to match the spec a bit more closely with regard to the
         // box and overflow checks.
-        // TODO: Implement the promise and smooth scroll behavior.
         if !self.has_scrolling_box(cx) {
             return;
         }
@@ -3519,12 +3527,10 @@ impl Element {
         // Step 11. Scroll the element to x,y, with the scroll behavior being the value of
         // the behavior dictionary member of options. Let scrollPromise be the Promise
         // returned from this step.
-        // TODO: Implement the promise and smooth scroll behavior.
         let (x, y) = self.zoomed(cx, x, y);
         window.scroll_an_element(cx, self, x, y, behavior, intention);
 
         // Step 12. Return scrollPromise.
-        // TODO: Implement the promise and smooth scroll behavior.
     }
 
     /// <https://html.spec.whatwg.org/multipage/#fragment-parsing-algorithm-steps>
@@ -4300,55 +4306,62 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scroll>
-    fn Scroll(&self, cx: &mut JSContext, options: &ScrollToOptions) {
-        // Step 1
-        let left = options.left.unwrap_or(self.ScrollLeft(cx));
-        let top = options.top.unwrap_or(self.ScrollTop(cx));
-        self.scroll(cx, left, top, options.parent.behavior);
+    fn Scroll(&self, cx: &mut JSContext, options: &ScrollToOptions) -> RootedPromise {
+        self.owner_document().promise_of_scrolls(cx, |cx| {
+            // Step 1
+            let left = options.left.unwrap_or_else(|| self.ScrollLeft(cx));
+            let top = options.top.unwrap_or_else(|| self.ScrollTop(cx));
+            self.scroll(cx, left, top, options.parent.behavior);
+        })
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scroll>
-    fn Scroll_(&self, cx: &mut JSContext, x: f64, y: f64) {
-        self.scroll(cx, x, y, ScrollBehavior::Auto);
+    fn Scroll_(&self, cx: &mut JSContext, x: f64, y: f64) -> RootedPromise {
+        self.owner_document()
+            .promise_of_scrolls(cx, |cx| self.scroll(cx, x, y, ScrollBehavior::Auto))
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollto>
-    fn ScrollTo(&self, cx: &mut JSContext, options: &ScrollToOptions) {
-        self.Scroll(cx, options);
+    fn ScrollTo(&self, cx: &mut JSContext, options: &ScrollToOptions) -> RootedPromise {
+        self.Scroll(cx, options)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollto>
-    fn ScrollTo_(&self, cx: &mut JSContext, x: f64, y: f64) {
-        self.Scroll_(cx, x, y);
+    fn ScrollTo_(&self, cx: &mut JSContext, x: f64, y: f64) -> RootedPromise {
+        self.Scroll_(cx, x, y)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollby>
-    fn ScrollBy(&self, cx: &mut JSContext, options: &ScrollToOptions) {
+    fn ScrollBy(&self, cx: &mut JSContext, options: &ScrollToOptions) -> RootedPromise {
         // Step 2
         let delta_left = options.left.unwrap_or(0.0f64);
         let delta_top = options.top.unwrap_or(0.0f64);
-        let left = self.ScrollLeft(cx);
-        let top = self.ScrollTop(cx);
-        self.scroll_with_intention(
-            cx,
-            left + delta_left,
-            top + delta_top,
-            options.parent.behavior,
-            ScrollIntention::Direction,
-        );
+        self.owner_document().promise_of_scrolls(cx, |cx| {
+            let left = self.ScrollLeft(cx);
+            let top = self.ScrollTop(cx);
+            self.scroll_with_intention(
+                cx,
+                left + delta_left,
+                top + delta_top,
+                options.parent.behavior,
+                ScrollIntention::Direction,
+            )
+        })
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollby>
-    fn ScrollBy_(&self, cx: &mut JSContext, x: f64, y: f64) {
-        let left = self.ScrollLeft(cx);
-        let top = self.ScrollTop(cx);
-        self.scroll_with_intention(
-            cx,
-            left + x,
-            top + y,
-            ScrollBehavior::Auto,
-            ScrollIntention::Direction,
-        );
+    fn ScrollBy_(&self, cx: &mut JSContext, x: f64, y: f64) -> RootedPromise {
+        self.owner_document().promise_of_scrolls(cx, |cx| {
+            let left = self.ScrollLeft(cx);
+            let top = self.ScrollTop(cx);
+            self.scroll_with_intention(
+                cx,
+                left + x,
+                top + y,
+                ScrollBehavior::Auto,
+                ScrollIntention::Direction,
+            )
+        })
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrolltop>
@@ -4400,7 +4413,11 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
         // Step 9. Return the y-coordinate of the scrolling area at the alignment point
         // with the top of the padding edge of the element.
-        let point = window.scroll_offset_query(cx, node);
+        let mut point = window.scroll_offset_query(cx, node);
+        // Sanderling: the layout may have moved what the box is aligned with.
+        if document.snap_again(cx) {
+            point = window.scroll_offset_query(cx, node);
+        }
         window.unzoomed(node, point.y as f64)
     }
 
@@ -4525,7 +4542,11 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
         // Step 9. Return the x-coordinate of the scrolling area at the alignment point
         // with the left of the padding edge of the element.
-        let point = window.scroll_offset_query(cx, node);
+        let mut point = window.scroll_offset_query(cx, node);
+        // Sanderling: the layout may have moved what the box is aligned with.
+        if document.snap_again(cx) {
+            point = window.scroll_offset_query(cx, node);
+        }
         window.unzoomed(node, point.x as f64)
     }
 
@@ -4602,7 +4623,11 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollintoview>
-    fn ScrollIntoView(&self, cx: &mut JSContext, arg: BooleanOrScrollIntoViewOptions) {
+    fn ScrollIntoView(
+        &self,
+        cx: &mut JSContext,
+        arg: BooleanOrScrollIntoViewOptions,
+    ) -> RootedPromise {
         let (behavior, block, inline, container) = match arg {
             // If arg is true:
             BooleanOrScrollIntoViewOptions::Boolean(true) => (
@@ -4636,19 +4661,22 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
         // Step 7: If the element does not have any associated box, or is not
         //         available to user-agent features, then return.
+        let document = self.owner_document();
         if !self.has_css_layout_box_deprecated(cx) {
-            return;
+            return document.promise_of_scrolls(cx, |_| ());
         }
 
         // Step 8: Scroll the element into view with behavior, block, inline, and container.
-        self.scroll_into_view_with_options(
-            cx,
-            behavior,
-            ScrollAxisState::new_always_scroll_position(block),
-            ScrollAxisState::new_always_scroll_position(inline),
-            container,
-            None,
-        );
+        document.promise_of_scrolls(cx, |cx| {
+            self.scroll_into_view_with_options(
+                cx,
+                behavior,
+                ScrollAxisState::new_always_scroll_position(block),
+                ScrollAxisState::new_always_scroll_position(inline),
+                container,
+                None,
+            )
+        })
 
         // Step 9: Optionally perform some other action that brings the
         // element to the user’s attention.

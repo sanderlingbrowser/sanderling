@@ -24,8 +24,8 @@ use servo_base::generic_channel::{
 use servo_base::id::PipelineId;
 use webgpu_traits::id::{BufferId, DeviceId, QueueId};
 use webgpu_traits::{
-    Adapter, BufferAccessError, BufferUpdate, DeviceDescriptor, DeviceLostReason, Error, Extent3d,
-    HostMap, Mapping, Pipeline, PopError, QueueDescriptor, ShaderCompilationInfo,
+    Adapter, BufferAccessError, BufferUpdate, Commands, DeviceDescriptor, DeviceLostReason, Error, Extent3d,
+    HostMap, Mapping, Pass, Pipeline, PopError, QueueDescriptor, ShaderCompilationInfo,
     TexelCopyBufferLayout, TexelCopyTextureInfo, TextureDescriptor, TextureDimension, TextureFormat,
     TextureUsages, TextureViewDescriptor, WebGPU, WebGPUAdapter, WebGPUContextId, WebGPUDevice,
     WebGPUDeviceResponse, WebGPUMsg, WebGPUQueue, WebGPURequest,
@@ -212,6 +212,32 @@ impl WGPU {
         if let Err(unknown) = work(&mut self.objects, &there.device) {
             there.device.handle_error(Error::from(unknown), None, "WebGPU");
         }
+    }
+
+    /// The same for each command in a list. False if the list is broken. Then nobody can know what the
+    /// page wanted to draw, and its pass has to go: without an end, its encoder gives no commands.
+    fn on_each<Command: DeserializeOwned>(
+        &mut self,
+        device: DeviceId,
+        commands: &Commands,
+        mut work: impl FnMut(&mut Objects, Command) -> Result<(), Unknown>,
+    ) -> bool {
+        let Some(there) = self.devices.get(&device) else {
+            return true;
+        };
+        if there.is_lost.load(Ordering::Acquire) {
+            return true;
+        }
+        let is_whole = commands.for_each(|command| {
+            if let Err(unknown) = work(&mut self.objects, command) {
+                there.device.handle_error(Error::from(unknown), None, "WebGPU");
+            }
+        });
+        if !is_whole {
+            let error = Error::Validation("These commands cannot be read".to_owned());
+            there.device.handle_error(error, None, "WebGPU");
+        }
+        is_whole
     }
 
     fn handle(&mut self, request: WebGPURequest) {
@@ -475,11 +501,6 @@ impl WGPU {
                 objects.compute_passes.insert(compute_pass_id, pass);
                 Ok(())
             }),
-            WebGPURequest::ComputePassCommand { compute_pass_id, compute_command, device_id } => {
-                self.on(device_id, |objects, _| {
-                    encoders::compute_pass(objects, compute_pass_id, compute_command)
-                });
-            },
             WebGPURequest::EndComputePass { compute_pass_id, device_id } => {
                 self.on(device_id, |objects, _| {
                     objects.compute_passes.get_mut(&compute_pass_id)?.end();
@@ -514,11 +535,6 @@ impl WGPU {
                 objects.render_passes.insert(render_pass_id, pass);
                 Ok(())
             }),
-            WebGPURequest::RenderPassCommand { render_pass_id, render_command, device_id } => {
-                self.on(device_id, |objects, _| {
-                    encoders::render_pass(objects, render_pass_id, render_command)
-                });
-            },
             WebGPURequest::EndRenderPass { render_pass_id, device_id } => {
                 self.on(device_id, |objects, _| {
                     objects.render_passes.get_mut(&render_pass_id)?.end();
@@ -534,13 +550,29 @@ impl WGPU {
                 objects.render_bundle_encoders.insert(render_bundle_encoder_id, encoder);
                 Ok(())
             }),
-            WebGPURequest::RenderBundleEncoderCommand {
-                render_bundle_encoder_id,
-                render_command,
-                device_id,
-            } => self.on(device_id, |objects, _| {
-                encoders::render_bundle(objects, render_bundle_encoder_id, render_command)
-            }),
+            WebGPURequest::PassCommands { pass, device_id, commands } => match pass {
+                Pass::Render(id) => {
+                    if !self.on_each(device_id, &commands, |objects, command| {
+                        encoders::render_pass(objects, id, command)
+                    }) {
+                        self.objects.render_passes.remove(&id);
+                    }
+                },
+                Pass::Compute(id) => {
+                    if !self.on_each(device_id, &commands, |objects, command| {
+                        encoders::compute_pass(objects, id, command)
+                    }) {
+                        self.objects.compute_passes.remove(&id);
+                    }
+                },
+                Pass::Bundle(id) => {
+                    if !self.on_each(device_id, &commands, |objects, command| {
+                        encoders::render_bundle(objects, id, command)
+                    }) {
+                        self.objects.render_bundle_encoders.remove(&id);
+                    }
+                },
+            },
             WebGPURequest::RenderBundleEncoderFinish {
                 render_bundle_encoder_id,
                 descriptor,

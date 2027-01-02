@@ -198,6 +198,20 @@ impl Drop for HeapLimit<'_> {
     }
 }
 
+/// Has the isolate count on from where a scope ends, also if that is by a panic. Then the number is one that the scope did not have: whoever keeps something by
+/// it may have been left in the middle.
+struct Ends<'a, 'scope> {
+    mc: &'a Mutation<'scope>,
+    to: &'a mut u64,
+    whole: bool,
+}
+
+impl Drop for Ends<'_, '_> {
+    fn drop(&mut self) {
+        *self.to = self.mc.generation() + u64::from(!self.whole);
+    }
+}
+
 pub struct Isolate<'p> {
     platform: &'p dyn Platform,
     heap: Heap<'p>,
@@ -314,7 +328,7 @@ impl<'p> Isolate<'p> {
         let spawned = self.spawned.as_ref();
         let timers = self.timers.as_ref();
         let parked = &self.parked;
-        // Taken out until the end, where the generation comes back too: neither does if `f` panics.
+        // Taken out until the end, and does not come back if `f` panics.
         let counted = core::cell::Cell::new(self.counted.take());
         let async_waits = &self.async_waits;
         let heap_limit = self.heap_limit.as_ref();
@@ -323,10 +337,11 @@ impl<'p> Isolate<'p> {
         self.ran = true;
         let carried = self.exception.take();
         let mut left = None;
-        let mut collected = generation;
+        let to = &mut self.generation;
         let r = self.heap.scope(|s| {
             let s: &paragc::Scope<'_, '_> = s;
             let mc = unsafe { Mutation::new(rebrand_ref(s), generation) };
+            let mut ends = Ends { mc: &mc, to, whole: false };
             if let Some(e) = &carried {
                 let v = *mc.fetch(e);
                 let _ = mc.raise(v);
@@ -357,10 +372,9 @@ impl<'p> Isolate<'p> {
             if let Some(v) = mc.take_exception() {
                 left = Some(mc.stash::<ValueBrand>(mc.alloc(v)));
             }
-            collected = mc.generation();
+            ends.whole = true;
             r
         });
-        self.generation = collected;
         self.counted.set(counted.get());
         self.exception = left.map(|g| unsafe { rebrand(g) });
         self.after_enter();
@@ -407,12 +421,13 @@ impl<'p> Isolate<'p> {
     /// Ends the scope of [`Isolate::open`].
     ///
     /// # Safety
-    /// `scope` comes from [`Isolate::open`] of this isolate, and nothing it gave out is used again.
-    pub unsafe fn close(scope: Scope<'static, 'static>) {
-        // The generation is not taken over from the scope, so that the next one could give the same number to another state of the heap.
+    /// `scope` comes from [`Isolate::open`] of the isolate `this`, and nothing it gave out is used again.
+    pub unsafe fn close(this: *mut Self, scope: Scope<'static, 'static>) {
         scope.counted.take();
         let mc: *const Mutation<'static> = scope.mc;
         drop(scope);
+        // The next scope goes on from here, as one of [`Isolate::enter`] does.
+        unsafe { (*this).generation = (*mc).generation() + 1 };
         let mc = unsafe { alloc::boxed::Box::from_raw(mc.cast_mut()) };
         let gc = unsafe { alloc::boxed::Box::from_raw(core::ptr::from_ref(mc.gc_scope()).cast_mut()) };
         unsafe { Heap::close(*gc) };

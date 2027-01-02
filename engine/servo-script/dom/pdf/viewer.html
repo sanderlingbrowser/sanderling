@@ -39,6 +39,10 @@
   .over span::selection { background: rgb(20 110 255 / 0.32); color: transparent; }
   .over a { position: absolute; border-radius: 2px; }
   .over a:hover { background: rgb(20 110 255 / 0.1); }
+  .page .form { position: absolute; top: 0; left: 0; transform-origin: 0 0; pointer-events: none; color-scheme: light; }
+  .form > * { position: absolute; margin: 0; padding: 0 2px; border: 0; border-radius: 1px; background: #e6effd; color: #000; font-family: Arial, Helvetica, sans-serif; line-height: normal; resize: none; pointer-events: auto; }
+  .form > :hover { background: #d9e6fb; }
+  .form > [type=checkbox], .form > [type=radio] { padding: 0; }
   .page .wrong { position: absolute; inset: 0; display: grid; place-items: center; color: #6b7078; }
 
   #note { max-width: 400px; margin: 18vh auto 0; padding: 28px; border-radius: 14px; background: var(--bar); border: 1px solid var(--line); }
@@ -47,6 +51,8 @@
   #note form { display: flex; gap: 8px; }
   #note input { flex: 1; min-width: 0; height: 36px; padding: 0 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--back); color: inherit; font: inherit; }
   #note button { height: 36px; padding: 0 16px; border: 0; border-radius: 8px; background: var(--accent); color: var(--bar); font: inherit; font-weight: 600; }
+
+  #told { position: fixed; z-index: 6; bottom: 24px; left: 50%; max-width: 90vw; transform: translateX(-50%); padding: 12px 18px; border: 1px solid var(--line); border-radius: 10px; background: var(--bar); box-shadow: 0 4px 16px rgb(0 0 0 / 0.25); }
 
   @media (max-width: 620px) { #name, .wide { display: none !important; } #bar { justify-content: center; } }
   @media (max-width: 380px) { .middle { display: none !important; } }

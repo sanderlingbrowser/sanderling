@@ -16,6 +16,7 @@ use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, Tar
 use hayro::{RenderCache, RenderSettings};
 use serde::Serialize;
 
+use crate::form::{self, Field};
 use crate::text::{self, Piece, turns_text};
 
 /// The engine measures in 96 parts of an inch, PDF files in 72.
@@ -29,7 +30,7 @@ const MOST_PIXELS: u64 = 64 * 1024 * 1024;
 /// would grow with every page of a long file.
 const PAGES_IN_CACHE: u32 = 30;
 
-const MOST_ENTRIES: usize = 20_000;
+pub(crate) const MOST_ENTRIES: usize = 20_000;
 const MOST_NAMES: usize = 200_000;
 const DEEPEST: usize = 32;
 const LONGEST_TITLE: usize = 500;
@@ -97,6 +98,8 @@ struct Info {
     /// Width and height of each page.
     pages: Vec<(f64, f64)>,
     outline: Vec<Entry>,
+    /// Whether the file is locked in some way, which a filled copy is not.
+    lock: bool,
 }
 
 #[derive(Serialize)]
@@ -113,6 +116,8 @@ struct Link {
 struct Content {
     pieces: Vec<Piece>,
     links: Vec<Link>,
+    /// Always as if the page was not turned.
+    fields: Vec<Field>,
 }
 
 pub struct Document<'a> {
@@ -125,6 +130,8 @@ pub struct Document<'a> {
     names: RefCell<Option<HashMap<Vec<u8>, Place>>>,
     /// Pages that were read to the end in time, so that drawing them is safe to begin.
     checked: RefCell<HashMap<usize, bool>>,
+    /// Whether it has a form that nobody has signed.
+    can_fill: bool,
     /// Nobody wants an answer any more.
     is_stopped: Arc<AtomicBool>,
 }
@@ -154,6 +161,7 @@ impl<'a> Document<'a> {
                 .collect(),
             names: RefCell::default(),
             checked: RefCell::default(),
+            can_fill: form::can_fill(pdf, &is_stopped),
             is_stopped,
         }
     }
@@ -204,6 +212,12 @@ impl<'a> Document<'a> {
                 .map(|page| Self::size(page, 0))
                 .collect(),
             outline: self.outline(),
+            lock: self
+                .pdf
+                .data()
+                .as_ref()
+                .windows(8)
+                .any(|part| part == b"/Encrypt"),
         };
         serde_json::to_string(&info).unwrap_or_default()
     }
@@ -214,7 +228,17 @@ impl<'a> Document<'a> {
         let placing = Self::placing(page, turns);
         let pieces = self.read(index, page, placing)?;
         let links = self.links(page, placing);
-        serde_json::to_string(&Content { pieces, links }).map_err(|_| Problem::Page)
+        let fields = if self.can_fill {
+            form::fields(self.pdf, page, Self::placing(page, 0))
+        } else {
+            Vec::new()
+        };
+        let content = Content {
+            pieces,
+            links,
+            fields,
+        };
+        serde_json::to_string(&content).map_err(|_| Problem::Page)
     }
 
     fn read(
@@ -503,9 +527,18 @@ fn web_address(bytes: &[u8]) -> Option<String> {
 
 /// Text outside of pages, which has one of three encodings.
 fn readable(bytes: &[u8]) -> String {
+    let text = decode(bytes).replace(['\r', '\n', '\t'], " ");
+    let text = text
+        .chars()
+        .filter(|&letter| !letter.is_control() && !turns_text(letter));
+    text.take(LONGEST_TITLE.max(bytes.len().min(8192)))
+        .collect()
+}
+
+pub(crate) fn decode(bytes: &[u8]) -> String {
     /// What is from 0x80 on, as far as it differs from Latin-1.
     const SPECIAL: &str = "•†‡…—–ƒ⁄‹›−‰„“”‘’‚™ﬁﬂŁŒŠŸŽıłœšž";
-    let text = match bytes {
+    match bytes {
         [0xfe, 0xff, rest @ ..] => wide(rest, u16::from_be_bytes),
         [0xff, 0xfe, rest @ ..] => wide(rest, u16::from_le_bytes),
         [0xef, 0xbb, 0xbf, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
@@ -516,13 +549,7 @@ fn readable(bytes: &[u8]) -> String {
                 _ => char::from(byte),
             })
             .collect(),
-    };
-    let text = text.replace(['\r', '\n', '\t'], " ");
-    let text = text
-        .chars()
-        .filter(|&letter| !letter.is_control() && !turns_text(letter));
-    text.take(LONGEST_TITLE.max(bytes.len().min(8192)))
-        .collect()
+    }
 }
 
 fn wide(bytes: &[u8], read: fn([u8; 2]) -> u16) -> String {

@@ -83,14 +83,18 @@ impl GlobalScope {
         let Some(frame_place) = self.frame_place() else {
             return false;
         };
-        self.script_to_constellation_chan()
-            .send(ScriptToConstellationMessage::ServiceWorker(
-                self.origin().immutable().clone(),
-                frame_place,
-                Box::new(message),
-            ))
-            .inspect_err(|error| warn!("Could not send a message about service workers: {error:?}"))
-            .is_ok()
+        let message = ScriptToConstellationMessage::ServiceWorker(
+            self.origin().immutable().clone(),
+            frame_place,
+            Box::new(message),
+        );
+        let constellation = self.script_to_constellation_chan().clone();
+        self.when_opened(move || {
+            if let Err(error) = constellation.send(message) {
+                warn!("Could not send a message about service workers: {error:?}");
+            }
+        });
+        true
     }
 
     /// Returns a promise that gets the answer. `message` makes the question with the number that

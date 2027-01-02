@@ -1,18 +1,18 @@
-//! Sound through the default device of Windows.
+//! Sound through the default device of Windows, or one that is chosen.
 
 use std::time::{Duration, Instant};
 
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
-use windows::core::Result;
+use windows::core::{HSTRING, Result};
 
 use super::{BUFFER, Lost, Output};
 use crate::decode::use_com;
 
 pub struct Device {
     devices: IMMDeviceEnumerator,
-    /// To see when the user picks another device.
-    id: Vec<u16>,
+    /// To see when the user picks another device. None if it is not the default one that is wanted.
+    id: Option<Vec<u16>>,
     checked: Instant,
     client: IAudioClient,
     render: IAudioRenderClient,
@@ -32,16 +32,22 @@ fn default_device(devices: &IMMDeviceEnumerator) -> Result<(IMMDevice, Vec<u16>)
     }
 }
 
-pub fn open(rate: u32) -> Option<Device> {
+pub fn open(rate: u32, device: Option<&str>) -> Option<Device> {
     use_com();
-    try_open(rate).ok()
+    try_open(rate, device).ok()
 }
 
-fn try_open(rate: u32) -> Result<Device> {
+fn try_open(rate: u32, wanted: Option<&str>) -> Result<Device> {
     // SAFETY: the format says what `write` writes.
     unsafe {
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let (device, id) = default_device(&devices)?;
+        let (device, id) = match wanted {
+            Some(wanted) => (devices.GetDevice(&HSTRING::from(wanted))?, None),
+            None => {
+                let (device, id) = default_device(&devices)?;
+                (device, Some(id))
+            },
+        };
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
         let format = WAVEFORMATEX {
             wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
@@ -84,7 +90,9 @@ impl Output for Device {
     fn room(&mut self) -> std::result::Result<usize, Lost> {
         if self.checked.elapsed() > Duration::from_secs(1) {
             self.checked = Instant::now();
-            if default_device(&self.devices).is_ok_and(|(_, id)| id != self.id) {
+            if let Some(own) = &self.id
+                && default_device(&self.devices).is_ok_and(|(_, id)| id != *own)
+            {
                 return Err(Lost);
             }
         }

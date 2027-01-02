@@ -11,6 +11,7 @@ use servo_base::generic_channel::GenericCallback;
 use servo_base::id::PipelineId;
 use servo_malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use servo_media::MediaInstanceError;
+use servo_media::audio::sink::Speaker as Wanted;
 use servo_media::traits::MediaInstance;
 use servo_media_player::metadata::Metadata;
 use servo_media_player::video::VideoFrame;
@@ -19,6 +20,7 @@ use servo_media_streams::MediaStreamType;
 use servo_media_streams::registry::MediaStreamId;
 
 use crate::jitter::{Jitter, RATE};
+use crate::output::Choice;
 use crate::player::{KEPT_IN_HIDDEN_TAB, LONGEST_WAIT_FOR_PICTURE, Planes, Renderer, new_id};
 use crate::track::{Frame, Listener, Live, StreamTrack, Tracks};
 use crate::web_audio;
@@ -109,7 +111,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Speaker {
-    fn new(page: Option<PipelineId>) -> Self {
+    fn new(page: Option<PipelineId>, choice: Choice) -> Self {
         let speaker = Self {
             running: Arc::new(AtomicBool::new(true)),
             voices: Voices::default(),
@@ -128,7 +130,7 @@ impl Speaker {
                     frame.map(|value: f32| (value * volume).clamp(-1.0, 1.0))
                 }));
             };
-            web_audio::Shared::default().play(RATE, page, &running, fill, || true);
+            web_audio::Shared::default().play(RATE, page, &choice, &running, fill, || true);
         });
         speaker
     }
@@ -153,6 +155,7 @@ fn start(name: &str, run: impl FnOnce() + Send + 'static) {
 struct StreamThread {
     /// Whose sound it is.
     page: Option<PipelineId>,
+    choice: Choice,
     shared: Arc<Shared>,
     tracks: Tracks,
     events: GenericCallback<PlayerEvent>,
@@ -318,8 +321,8 @@ impl StreamThread {
             self.speaker = None;
             return;
         }
-        let page = self.page;
-        let speaker = self.speaker.get_or_insert_with(|| Speaker::new(page));
+        let (page, choice) = (self.page, &self.choice);
+        let speaker = self.speaker.get_or_insert_with(|| Speaker::new(page, choice.clone()));
         speaker.set_volume(volume);
         let is_there = |voice: &Voice, track: &StreamTrack| voice.track.id() == track.id();
         let count = self.voices.len();
@@ -369,6 +372,7 @@ impl StreamThread {
 /// What an element has whose `srcObject` is a `MediaStream`. Everything ends when it is dropped.
 pub struct StreamPlayer {
     id: usize,
+    choice: Choice,
     shared: Arc<Shared>,
     tracks: Tracks,
     _changed: Arc<dyn Fn() + Send + Sync>,
@@ -387,8 +391,10 @@ impl StreamPlayer {
         let own = shared.clone();
         let changed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || own.change(|_| {}));
         tracks.watch(&changed);
+        let choice = Choice::default();
         let thread = StreamThread {
             page,
+            choice: choice.clone(),
             shared: shared.clone(),
             tracks: tracks.clone(),
             events,
@@ -403,7 +409,7 @@ impl StreamPlayer {
             shown: false,
         };
         start("Stream", move || thread.run());
-        Self { id: new_id(), shared, tracks, _changed: changed }
+        Self { id: new_id(), choice, shared, tracks, _changed: changed }
     }
 }
 
@@ -559,6 +565,10 @@ impl Player for StreamPlayer {
         if self.shared.state().out_of_sight != out_of_sight {
             self.shared.change(|state| state.out_of_sight = out_of_sight);
         }
+    }
+
+    fn set_speaker(&self, speaker: Option<String>) {
+        self.choice.set(speaker.map_or(Wanted::Default, Wanted::Named));
     }
 
     fn set_in_hidden_tab(&self, is_hidden: bool) {

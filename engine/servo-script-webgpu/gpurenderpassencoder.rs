@@ -110,13 +110,13 @@ where
             .droppable
             .channel
             .0
-            .send(WebGPURequest::RenderPassCommand {
-                render_pass_id: self.id().0,
-                render_command,
-                device_id: self.command_encoder.device_id().0,
-            })
+            .send_command(
+                self.id().0,
+                self.command_encoder.device_id().0,
+                &render_command,
+            )
         {
-            warn!("Error sending WebGPURequest::RenderPassCommand: {e:?}")
+            warn!("Error sending a command of a render pass: {e:?}")
         }
     }
 }

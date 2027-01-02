@@ -72,6 +72,7 @@ impl Browser {
             Panel::Passkey,
             Panel::Find,
             Panel::Notice,
+            Panel::Reading,
             Panel::Suggestions,
             Panel::Notices,
             Panel::Downloads,
@@ -138,7 +139,7 @@ impl Browser {
             Key::Spot(spot) => self.act_on(spot, request),
             Key::CloseTab(tab) if request.action == Action::Click => {
                 let index = self.tabs.index_of(tab);
-                index.map(|index| self.tabs.close(index)).is_some()
+                index.map(|index| self.close_tabs([index])).is_some()
             }
             Key::FrameButton(target) if request.action == Action::Click => {
                 self.use_window_button(target);
@@ -492,6 +493,7 @@ impl Browser {
                 Some(update) => update.label().0.into(),
                 None => "Update".into(),
             },
+            Target::Focus => self.focus_view().map_or_else(String::new, crate::strip::FocusView::label),
             Target::Downloads => "Downloads".into(),
             Target::Capture => {
                 let sign = self.capturing.sign.as_ref();
@@ -502,10 +504,15 @@ impl Browser {
                 let button = self.buttons.get(index);
                 button.map_or_else(String::new, |button| button.title.clone())
             }
+            Target::Profile => match super::switching::shown(&self.profiles) {
+                Some(about) => format!("Profile: {}", about.name),
+                None => "Profile".into(),
+            },
             Target::Menu => "Main menu".into(),
             Target::Star if self.is_bookmarked == Some(true) => "Edit bookmark".into(),
             Target::Star => "Bookmark this page".into(),
             Target::Film => "Small video window".into(),
+            Target::Reader => "Read Mode".into(),
             Target::Bookmark(index) => {
                 let bookmark = self.bookmarks_view.items.get(index);
                 match bookmark.map(|bookmark| bookmark.name()) {
@@ -528,9 +535,11 @@ impl Browser {
     fn describe(&self, target: Target, node: &mut Node) {
         let is_folder = match target {
             Target::Menu
+            | Target::Profile
             | Target::Shield
             | Target::Site
             | Target::Update
+            | Target::Focus
             | Target::MoreBookmarks
             | Target::OtherBookmarks => true,
             Target::Bookmark(index) => {
@@ -546,6 +555,7 @@ impl Browser {
         match target {
             Target::Star => node.set_toggled(Toggled::from(self.is_bookmarked == Some(true))),
             Target::Film => node.set_toggled(Toggled::from(self.tabs.film() == Some(true))),
+            Target::Reader => node.set_toggled(Toggled::from(self.tabs.reader() == Some(true))),
             Target::Extension(index) => {
                 node.add_action(Action::ShowContextMenu);
                 if let Some(button) = self.buttons.get(index) {
@@ -691,6 +701,13 @@ impl Browser {
                     Some(_) => Live::Polite,
                     None => Live::Assertive,
                 });
+            }
+            Panel::Reading => {
+                let (shown, bar, _) = self.shown_reading_bar()?;
+                role = Role::Group;
+                name = "Read aloud".into();
+                place = bar.area();
+                live = shown.is_news.then_some(Live::Polite);
             }
             Panel::Notices => {
                 role = Role::Group;

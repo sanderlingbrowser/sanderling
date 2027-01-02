@@ -311,6 +311,12 @@ fn write_dashed_corner_instances(
     base_instance: &BorderInstance,
     instances: &mut Vec<BorderInstance>,
 ) -> Result<(), ()> {
+    // Sanderling: no arc is left at the inner side of such a corner, and the lines that cut off
+    // dashes would meet in it. As without a radius, the corner is one dash.
+    if corner_radius.width <= widths.width || corner_radius.height <= widths.height {
+        return Err(());
+    }
+
     let ellipse = Ellipse::new(corner_radius);
 
     let average_border_width = 0.5 * (widths.width + widths.height);
@@ -398,11 +404,9 @@ fn write_dotted_corner_instances(
     instances: &mut Vec<BorderInstance>,
 ) -> Result<(), ()> {
     let mut corner_radius = corner_radius;
-    if corner_radius.width < (widths.width / 2.0) {
-        corner_radius.width = 0.0;
-    }
-    if corner_radius.height < (widths.height / 2.0) {
-        corner_radius.height = 0.0;
+    // Sanderling: the same as for dashes, one dot in the corner.
+    if corner_radius.width <= widths.width || corner_radius.height <= widths.height {
+        corner_radius = DeviceSize::zero();
     }
 
     let (ellipse, max_dot_count) =

@@ -1,4 +1,4 @@
-//! Changes PDF files at random for `FUZZ_SECONDS`, opens, reads and draws them as the viewer does,
+//! Changes PDF files at random for `FUZZ_SECONDS`, opens, reads, draws and fills them as the viewer does,
 //! and watches that each question gets its answer in time. A panic while reading a file is an answer
 //! too, as the reader catches it; what ends the process or never ends is a fault. Files in the folder
 //! `FUZZ_FILES` are changed as well. Needs `--release`.
@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use std::{env, fs};
 
 use sanderling_pdf::{View, Worker};
+use serde_json::{Value, json};
 
 /// A little more than the reader gives a page.
 const LONGEST: Duration = Duration::from_secs(40);
@@ -96,6 +97,21 @@ const WORDS: &[&str] = &[
     "[0.2] 0 d",
     "trailer",
     "xref",
+    "/AcroForm",
+    "/Fields",
+    "/Subtype /Widget",
+    "/Rect",
+    "/FT /Tx",
+    "/FT /Ch",
+    "/FT /Btn",
+    "/Ff 4096",
+    "/Ff 16777216",
+    "/MaxLen",
+    "/DA (/F 1e9 Tf)",
+    "/MK << /R 90 /BC [1] >>",
+    "/Opt",
+    "10 0 R",
+    "13 0 R",
 ];
 
 struct Random(u64);
@@ -109,15 +125,15 @@ impl Random {
     }
 }
 
-/// Text, a form in a page, a picture, a shading, a dashed line, a link and contents.
+/// Text, a form in a page, a picture, a shading, a dashed line, a link, contents and fields to fill in.
 fn file() -> Vec<u8> {
     let content = "q 0.5 0 0 0.5 10 10 cm /X Do /I Do Q /S sh [3 1] 0 d 5 w 0 0 m 100 200 300 0 50 90 c S \
                    BT /F 24 Tf 72 700 Td (Sandpiper) Tj 0 -30 Td [(al) -200 (ong)] TJ ET 72 72 200 100 re W n";
     let form = "1 0 0 rg 0 0 100 100 re f /X Do";
     let objects = [
-        "<< /Type /Catalog /Pages 2 0 R /Outlines 7 0 R >>".to_owned(),
+        "<< /Type /Catalog /Pages 2 0 R /Outlines 7 0 R /AcroForm << /DA (/F 0 Tf 0 0 1 rg) /Fields [10 0 R 11 0 R 12 0 R 13 0 R] >> >>".to_owned(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Annots [9 0 R] /Resources << \
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Annots [9 0 R 10 0 R 11 0 R 12 0 R 14 0 R 15 0 R] /Resources << \
          /Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> /XObject << /X 5 0 R /I 6 0 R >> \
          /Shading << /S << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 600 0] /Extend [true true] \
          /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >> >> >>"
@@ -131,6 +147,12 @@ fn file() -> Vec<u8> {
         "<< /First 8 0 R /Last 8 0 R /Count 1 >>".to_owned(),
         "<< /Title (The end) /Parent 7 0 R /Dest [3 0 R /Fit] >>".to_owned(),
         "<< /Type /Annot /Subtype /Link /Rect [72 600 200 620] /A << /S /URI /URI (https://example.com) >> >>".to_owned(),
+        "<< /Subtype /Widget /FT /Tx /T (name) /V (Sanderling) /Rect [72 500 300 520] /MK << /BC [0] /BG [1 1 0.9] >> >>".to_owned(),
+        "<< /Subtype /Widget /FT /Tx /Ff 4096 /T (more) /Rect [72 400 300 490] /DA (/F 12 Tf 0 g) >>".to_owned(),
+        "<< /Subtype /Widget /FT /Ch /Ff 131072 /T (bird) /V (a) /Opt [[(a) (Dunlin)] [(b) (Knot)] (Ruff)] /Rect [72 370 300 390] >>".to_owned(),
+        "<< /FT /Btn /Ff 32768 /T (legs) /V /Two /Kids [14 0 R 15 0 R] >>".to_owned(),
+        "<< /Subtype /Widget /Parent 13 0 R /AS /Off /AP << /N << /One 5 0 R /Off 5 0 R >> >> /Rect [72 340 90 358] >>".to_owned(),
+        "<< /Subtype /Widget /Parent 13 0 R /AS /Two /AP << /N << /Two 5 0 R /Off 5 0 R >> >> /Rect [102 340 120 358] >>".to_owned(),
     ];
     let mut file = b"%PDF-1.7\n".to_vec();
     let mut places = Vec::new();
@@ -183,26 +205,60 @@ fn change(random: &mut Random, file: &mut Vec<u8>) {
     }
 }
 
+/// Something else for each field of a page.
+fn filled(content: &str) -> String {
+    let content: Value = serde_json::from_str(content).unwrap();
+    let answer = |field: &Value| {
+        let value = match field["kind"].as_str() {
+            Some("text") => json!(
+                "Größe of a bird, and of its wings\nthat are longer than one line of this field"
+            ),
+            Some("choice") => field["choices"]
+                .as_array()
+                .and_then(|all| Some(all.last()?[0].clone()))
+                .unwrap_or_default(),
+            _ => field["on"].clone(),
+        };
+        (
+            field["key"].as_str().unwrap_or_default().to_owned(),
+            if value.is_null() { json!("漢") } else { value },
+        )
+    };
+    let fields = content["fields"].as_array().into_iter().flatten();
+    Value::Object(fields.map(answer).collect()).to_string()
+}
+
 /// Asks as the viewer does. Returns what did not get an answer.
 fn try_file(file: &[u8]) -> Result<bool, &'static str> {
     let worker = Worker::start();
     worker.add(file.to_vec().into());
     worker.end();
     let (answer, answers) = channel();
-    worker.open(String::new(), move |info| drop(answer.send(info.is_ok())));
+    worker.open(String::new(), move |info| {
+        let _ = answer.send(info.is_ok());
+    });
     if !answers.recv_timeout(LONGEST).map_err(|_| "open")? {
         return Ok(false);
     }
-    let (answer, answers) = channel();
-    worker.read(0, 1, move |text| drop(answer.send(text.is_ok())));
-    answers.recv_timeout(LONGEST).map_err(|_| "read")?;
+    let (answer, asked) = channel();
+    worker.read(0, 1, move |text| drop(answer.send(text)));
+    let content = asked.recv_timeout(LONGEST).map_err(|_| "read")?;
+    if let Ok(content) = content {
+        let (answer, asked) = channel();
+        worker.fill(filled(&content), move |done| {
+            let _ = answer.send(done.is_ok());
+        });
+        asked.recv_timeout(LONGEST * 2).map_err(|_| "fill")?;
+    }
     let (answer, answers) = channel();
     let view = View {
         scale: 0.5,
         turns: 0,
         area: None,
     };
-    worker.draw(0, view, move |picture| drop(answer.send(picture.is_ok())));
+    worker.draw(0, view, move |picture| {
+        let _ = answer.send(picture.is_ok());
+    });
     answers.recv_timeout(LONGEST).map_err(|_| "draw")
 }
 

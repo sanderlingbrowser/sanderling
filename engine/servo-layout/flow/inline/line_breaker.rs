@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::LazyCell;
 use std::ops::Range;
 
 use icu_segmenter::LineSegmenter;
@@ -97,13 +98,15 @@ impl LineBreaker {
 /// Sanderling: most text consists of words of plain letters, and there is always a break between two
 /// of them. So only what is between such breaks is looked at with all the rules of Unicode, and only
 /// if there is something else in it than letters, and a comma or full stop at the end of a word.
+/// Those of most European languages count as letters, and an apostrophe between two of them, too.
 fn find_breaks(string: &str, options: LineBreakOptions<'_>) -> Vec<Utf8CodeUnits> {
     let has_usual_rules = options.strictness != Some(LineBreakStrictness::Anywhere) &&
         matches!(
             options.word_option,
             None | Some(LineBreakWordOption::Normal)
         );
-    let segmenter = LineSegmenter::new_auto(options);
+    // Making one takes a while, and most text does not need it.
+    let segmenter = LazyCell::new(|| LineSegmenter::new_auto(options));
     let mut breaks = Vec::new();
     let add_all_breaks = |breaks: &mut Vec<Utf8CodeUnits>, range: Range<usize>| {
         // From https://docs.rs/icu_segmenter/1.5.0/icu_segmenter/struct.LineSegmenter.html
@@ -128,6 +131,14 @@ fn find_breaks(string: &str, options: LineBreakOptions<'_>) -> Vec<Utf8CodeUnits
     let bytes = string.as_bytes();
     let letter_at = |index: usize| bytes.get(index).is_some_and(u8::is_ascii_alphabetic);
     let is_sign = |byte: u8| matches!(byte, b',' | b'.');
+    // How many bytes the letter takes that begins here, if it is one. All from U+00C0 to U+027F are
+    // but for two signs.
+    let letter_length = |index: usize| match bytes.get(index) {
+        Some(byte) if byte.is_ascii_alphabetic() => 1,
+        Some(0xC3) if !matches!(bytes[index + 1], 0x97 | 0xB7) => 2,
+        Some(0xC4..=0xC9) => 2,
+        _ => 0,
+    };
     // The part since the last break that is sure, and whether there are only plain words in it.
     let mut start = 0;
     let mut is_plain = true;
@@ -136,8 +147,18 @@ fn find_breaks(string: &str, options: LineBreakOptions<'_>) -> Vec<Utf8CodeUnits
     let mut index = 0;
     while index < bytes.len() {
         let word = index;
-        while letter_at(index) {
-            index += 1;
+        loop {
+            let length = letter_length(index);
+            index += length;
+            if length == 0 {
+                let is_inside_word = index > word &&
+                    bytes[index..].starts_with("\u{2019}".as_bytes()) &&
+                    letter_length(index + 3) > 0;
+                if !is_inside_word {
+                    break;
+                }
+                index += 3;
+            }
         }
         let mut ends_plainly = index > word;
         if ends_plainly && index < bytes.len() && is_sign(bytes[index]) {
@@ -156,7 +177,7 @@ fn find_breaks(string: &str, options: LineBreakOptions<'_>) -> Vec<Utf8CodeUnits
             index += 1;
         }
         let is_end = index == bytes.len();
-        if !is_end && !(ends_plainly && letter_at(index)) {
+        if !is_end && !(ends_plainly && letter_length(index) > 0) {
             is_plain = false;
             continue;
         }
@@ -187,10 +208,10 @@ mod test {
 
     #[test]
     fn plain_words_break_as_the_rules_say() {
-        const PIECES: [&str; 31] = [
+        const PIECES: [&str; 36] = [
             "a", "b", "Zed", "word", " ", " ", " ", "  ", ",", ".", "!", "?", "(", ")", "\"", "'",
             "-", "/", "%", "1", "23", "\n", "\t", "é", "“", "”", "中", "。", "\u{301}", "\u{200B}",
-            "\u{A0}",
+            "\u{A0}", "’", "à", "œ", "×", "«",
         ];
         let mut state = 1u32;
         let mut random = |below: usize| {

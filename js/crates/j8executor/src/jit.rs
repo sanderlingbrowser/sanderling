@@ -40,6 +40,11 @@ pub trait Tier {
         None
     }
 
+    /// The machine code of the engine's own script with the functions in place of native ones, which each page loads anew.
+    fn own_shelf(&self) -> Option<Arc<dyn Shelf>> {
+        None
+    }
+
     /// How often functions of JavaScript get hot before the first one is compiled: code that runs only for a moment, as
     /// that of most pages does, is done before compiling pays. It does not hold for scripts whose machine code
     /// [lasts](Shelf::lasts).
@@ -52,6 +57,9 @@ pub trait Tier {
     fn script(&self, _job: MachineJob) -> bool {
         false
     }
+
+    /// Compiles a function for the pages that load its script after this one, when there is nothing else to do: see [`MachineJob::for_later`].
+    fn script_later(&self, _job: MachineJob) {}
 
     /// A function that waits for its machine code still runs often: the job with this [`MachineJob::key`] is to come before others.
     fn hurry(&self, _key: usize) {}
@@ -71,8 +79,14 @@ pub trait Shelf: Send + Sync {
     /// Whether it is there for the next run of the program too, so that compiling early pays.
     fn lasts(&self) -> bool;
 
-    /// That of a function, if it is there.
-    fn find(&self, code: &Code, nature: Nature) -> Option<Machine>;
+    /// That of a function, if it is there. If not, how many pages looked for it before this one.
+    ///
+    /// # Errors
+    /// There is none.
+    fn find(&self, code: &Code, nature: Nature) -> Result<Machine, u32>;
+
+    /// Whether it is for the page that loads the script, and keeps what is made for that after the page is gone. If not, it is for the pages after this one.
+    fn keeps(&self) -> bool;
 
     /// For the tier it is of.
     fn as_any(self: Arc<Self>) -> Arc<dyn core::any::Any + Send + Sync>;

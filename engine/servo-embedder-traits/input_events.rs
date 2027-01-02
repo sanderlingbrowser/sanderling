@@ -129,6 +129,8 @@ pub enum ClipboardAction {
     Copy,
     Cut,
     Paste,
+    /// Sanderling: Only the text, without its formats.
+    PastePlain,
 }
 
 /// An action to perform in an [`EditingContext`].

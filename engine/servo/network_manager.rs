@@ -60,7 +60,18 @@ pub struct Downloader(ResourceThreads);
 impl Downloader {
     /// Waits for the whole file. None if it cannot be had, or is longer than `limit` bytes.
     pub fn get(&self, url: Url, limit: usize) -> Option<Vec<u8>> {
-        self.fetch(Self::request(url), limit)
+        self.fetch(Self::request(url), limit, &|_| true)
+    }
+
+    /// The same, and says each time something has come how many bytes there are. It ends once
+    /// `progress` returns false.
+    pub fn get_with_progress(
+        &self,
+        url: Url,
+        limit: usize,
+        progress: &dyn Fn(usize) -> bool,
+    ) -> Option<Vec<u8>> {
+        self.fetch(Self::request(url), limit, progress)
     }
 
     /// Posts this JSON, and waits until the server has it. Returns whether it has taken it.
@@ -71,7 +82,7 @@ impl Downloader {
             .body(Some(create_request_body_with_content(json)));
         let json = HeaderValue::from_static("application/json");
         request.headers.insert(header::CONTENT_TYPE, json);
-        self.fetch(request, 1024).is_some()
+        self.fetch(request, 1024, &|_| true).is_some()
     }
 
     /// Opens a WebSocket for the browser itself. `then` hears what happens, on another thread. A name
@@ -145,7 +156,13 @@ impl Downloader {
         request
     }
 
-    fn fetch(&self, request: RequestBuilder, limit: usize) -> Option<Vec<u8>> {
+    fn fetch(
+        &self,
+        request: RequestBuilder,
+        limit: usize,
+        progress: &dyn Fn(usize) -> bool,
+    ) -> Option<Vec<u8>> {
+        let id = request.id;
         let (sender, receiver) = std::sync::mpsc::channel();
         fetch_async(
             &self.0.core_thread,
@@ -167,6 +184,10 @@ impl Downloader {
                 FetchResponseMsg::ProcessResponseChunk(_, chunk) => {
                     body.extend_from_slice(&chunk);
                     if body.len() > limit {
+                        return None;
+                    }
+                    if !progress(body.len()) {
+                        cancel_and_forget_async_fetch(vec![id], &self.0.core_thread);
                         return None;
                     }
                 },

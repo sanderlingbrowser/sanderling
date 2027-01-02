@@ -4,9 +4,9 @@
 
 use js::context::JSContext;
 
-use crate::dom::bindings::str::{DOMString, FromInputValueString};
+use crate::dom::bindings::str::DOMString;
 use crate::dom::document::Document;
-use crate::dom::execcommand::basecommand::CommandName;
+use crate::dom::execcommand::basecommand::{CommandName, color_for_command};
 use crate::dom::selection::Selection;
 
 /// <https://w3c.github.io/editing/docs/execCommand/#the-backcolor-command>
@@ -17,17 +17,11 @@ pub(crate) fn execute_backcolor_command(
     value: DOMString,
 ) -> bool {
     // Step 1. If value is not a valid CSS color, prepend "#" to it.
-    let value = if !value.str().is_valid_simple_color_string() {
-        ("#".to_owned() + &*value.str()).into()
-    } else {
-        value
-    };
     // Step 2. If value is still not a valid CSS color, or if it is currentColor, return false.
-    //
-    // TODO: figure out what to do with currentColor
-    if !value.str().is_valid_simple_color_string() {
+    // Sanderling: Servo only took colors such as "#0000ff".
+    let Some(value) = color_for_command(value) else {
         return false;
-    }
+    };
     // Step 3. Set the selection's value to value.
     selection.set_the_selection_value(cx, Some(value), CommandName::BackColor, document);
     // Step 4. Return true.

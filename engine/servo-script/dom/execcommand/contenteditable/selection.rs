@@ -18,15 +18,20 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::characterdata::CharacterData;
 use crate::dom::document::Document;
 use crate::dom::execcommand::basecommand::CommandName;
+use crate::dom::execcommand::contenteditable::firstline::{
+    delete_lines_before_block, join_first_line, lines_before_block,
+};
 use crate::dom::execcommand::contenteditable::node::{
     NodeOrString, is_allowed_child, move_preserving_ranges, record_the_values, restore_the_values,
     split_the_parent,
 };
 use crate::dom::html::htmlbrelement::HTMLBRElement;
 use crate::dom::html::htmlelement::HTMLElement;
+use crate::dom::html::htmlolistelement::HTMLOListElement;
 use crate::dom::html::htmltablecellelement::HTMLTableCellElement;
 use crate::dom::html::htmltablerowelement::HTMLTableRowElement;
 use crate::dom::html::htmltablesectionelement::HTMLTableSectionElement;
+use crate::dom::html::htmlulistelement::HTMLUListElement;
 use crate::dom::node::Node;
 use crate::dom::selection::Selection;
 use crate::dom::text::Text;
@@ -293,6 +298,15 @@ impl Selection {
             Some(end_block)
         };
 
+        // Sanderling: see there.
+        let lines_before_block = match (&start_block, &end_block) {
+            (Some(start_block), Some(end_block)) => {
+                let (start_node, start_offset) = self.start_boundary(cx);
+                lines_before_block(cx, (&start_node, start_offset), start_block, end_block)
+            },
+            _ => None,
+        };
+
         // Step 18.
         //
         // This step does not exist in the spec
@@ -486,8 +500,31 @@ impl Selection {
             }
         }
 
+        // Sanderling: Blocks that differ in how they show white space are joined in another way.
+        let (start_node, start_offset) = self.start_boundary(cx);
+        if let Some(first) = lines_before_block {
+            delete_lines_before_block(cx, self, first, &start_block, &end_block);
+            self.expect_active_range(cx).restore_states_and_values(
+                cx,
+                self,
+                context_object,
+                overrides,
+            );
+            return;
+        }
+        let joined = join_first_line(
+            cx,
+            context_object,
+            self,
+            (&start_node, start_offset),
+            &start_block,
+            &end_block,
+        );
+
         // Step 32. If start block is an ancestor of end block:
-        let values = if start_block.is_ancestor_of(&end_block) {
+        let values = if let Some(values) = joined {
+            values
+        } else if start_block.is_ancestor_of(&end_block) {
             // Step 32.1. Let reference node be end block.
             let mut reference_node = end_block.clone();
             // Step 32.2. While reference node is not a child of start block, set reference node to its parent.
@@ -752,12 +789,36 @@ impl Selection {
         // This step does not exist in the spec
 
         // Step 36. Let ancestor be start block.
-        // TODO
+        let mut ancestor = Some(start_block.clone());
 
         // Step 37. While ancestor has an inclusive ancestor ol in the same editing host whose nextSibling is
         // also an ol in the same editing host, or an inclusive ancestor ul in the same editing host whose nextSibling
         // is also a ul in the same editing host:
-        // TODO
+        while let Some(list) = ancestor {
+            let next = list.GetNextSibling().filter(|next| {
+                ((list.is::<HTMLOListElement>() && next.is::<HTMLOListElement>()) ||
+                    (list.is::<HTMLUListElement>() && next.is::<HTMLUListElement>())) &&
+                    list.same_editing_host(next) &&
+                    list.is_editable(cx) &&
+                    next.is_editable(cx)
+            });
+            let Some(next) = next else {
+                // Step 37.1. Set ancestor to its parent.
+                ancestor = list
+                    .GetParentNode()
+                    .filter(|parent| parent.same_editing_host(&start_block));
+                continue;
+            };
+            // Step 37.2. While ancestor's nextSibling has children, append ancestor's nextSibling's
+            // firstChild as the last child of ancestor, preserving ranges.
+            let children: Vec<_> = next.children().collect();
+            for child in children {
+                move_preserving_ranges(cx, &child, |cx| list.AppendChild(cx, &child));
+            }
+            // Step 37.3. Remove ancestor's nextSibling from its parent.
+            next.remove_self(cx);
+            ancestor = Some(list);
+        }
 
         // Step 38. Restore the values from values.
         restore_the_values(cx, values);

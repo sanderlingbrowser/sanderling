@@ -102,6 +102,11 @@ pub(crate) struct FlexContainer {
 }
 
 impl FlexContainer {
+    /// Sanderling: whether the items are one below the other.
+    pub(crate) fn is_column(&self) -> bool {
+        self.config.flex_axis == FlexAxis::Column
+    }
+
     pub fn construct(
         context: &LayoutContext,
         info: &NodeAndStyleInfo<'_>,

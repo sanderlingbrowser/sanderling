@@ -176,7 +176,7 @@ pub fn remove_all(
     })
 }
 
-fn state() -> Option<Arc<HttpState>> {
+pub(crate) fn state() -> Option<Arc<HttpState>> {
     STATE
         .read()
         .unwrap_or_else(PoisonError::into_inner)

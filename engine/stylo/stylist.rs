@@ -55,6 +55,7 @@ use crate::shared_lock::{Locked, SharedRwLockReadGuard, StylesheetGuards};
 use crate::sharing::{RevalidationResult, ScopeRevalidationResult};
 use crate::stylesheet_set::{DataValidity, DocumentStylesheetSet, SheetRebuildKind};
 use crate::stylesheet_set::{DocumentStylesheetFlusher, SheetCollectionFlusher};
+use crate::stylesheets::function_rule::UsableFunction;
 use crate::stylesheets::UrlExtraData;
 use crate::stylesheets::container_rule::{ContainerAttributeDependencyKind, ContainerCondition};
 use crate::stylesheets::import_rule::ImportLayer;
@@ -1900,6 +1901,23 @@ impl Stylist {
         .collect_all();
     }
 
+    /// Sanderling: whether a pseudo-element can have a style. This is asked several times for each
+    /// element, so it is quicker than looking for rules. Shadow trees have rules of their own.
+    #[cfg(feature = "servo")]
+    pub fn may_have_rules_for_pseudo<E>(&self, element: E, pseudo: &PseudoElement) -> bool
+    where
+        E: TElement,
+    {
+        element.implemented_pseudo_element().is_some()
+            || element.shadow_root().is_some()
+            || element.containing_shadow().is_some()
+            || element.assigned_slot().is_some()
+            || self
+                .cascade_data
+                .iter_origins()
+                .any(|(data, _)| data.normal_rules(std::slice::from_ref(pseudo)).is_some())
+    }
+
     /// Given an id, returns whether there might be any rules for that id in any
     /// of our rule maps.
     #[inline]
@@ -1997,6 +2015,15 @@ impl Stylist {
             .flat_map(|(d, _)| d.view_transitions.iter())
             .last()
             .map(|(rule, _)| rule)
+    }
+
+    /// Added for Sanderling: returns the function that `@function` defines with this name. Only
+    /// style sheets of the document count, not those of shadow trees.
+    #[inline]
+    pub fn lookup_function(&self, name: &Atom) -> Option<&UsableFunction> {
+        self.iter_extra_data_origins()
+            .find_map(|(data, _)| data.functions.get(name))
+            .map(|function| &**function)
     }
 
     /// Returns the registered `@position-try-rule` animation for the specified name.
@@ -2545,6 +2572,9 @@ pub struct ExtraStyleData {
     /// A map of effective @position-try rules.
     pub position_try_rules: PositionTryMap,
 
+    /// Added for Sanderling: a map of effective @function rules.
+    pub functions: LayerOrderedMap<Arc<UsableFunction>>,
+
     /// A map of effective page rules.
     pub pages: PageRuleMap,
 
@@ -2624,6 +2654,7 @@ impl ExtraStyleData {
         self.font_palette_values.sort(layers);
         self.counter_styles.sort(layers);
         self.position_try_rules.sort(layers);
+        self.functions.sort(layers);
         self.view_transitions.sort(layers);
     }
 
@@ -2633,6 +2664,7 @@ impl ExtraStyleData {
         self.font_palette_values.clear();
         self.counter_styles.clear();
         self.position_try_rules.clear();
+        self.functions.clear();
         self.pages.clear();
         self.view_transitions.clear();
     }
@@ -2670,6 +2702,7 @@ impl MallocSizeOf for ExtraStyleData {
         n += self.font_palette_values.shallow_size_of(ops);
         n += self.counter_styles.shallow_size_of(ops);
         n += self.position_try_rules.shallow_size_of(ops);
+        n += self.functions.shallow_size_of(ops);
         n += self.pages.shallow_size_of(ops);
         n
     }
@@ -4516,6 +4549,27 @@ impl CascadeData {
                         containing_rule_state.layer_id,
                     )?;
                 },
+                CssRule::Function(ref rule) => {
+                    let records = rebuild_kind.should_rebuild_invalidation();
+                    let custom_media = &self.custom_media;
+                    let results = &mut self.effective_media_query_results;
+                    let function = UsableFunction::new(rule, guard, &mut |media_rule| {
+                        let effective = media_rule.media_queries.read_with(guard).evaluate(
+                            device,
+                            quirks_mode,
+                            &mut CustomMediaEvaluator::new(custom_media, guard),
+                        );
+                        if effective && records {
+                            results.saw_effective(media_rule);
+                        }
+                        effective
+                    });
+                    self.extra_data.functions.try_insert(
+                        &rule.prelude.name,
+                        Arc::new(function),
+                        containing_rule_state.layer_id,
+                    )?;
+                },
                 CssRule::Page(ref rule) => {
                     self.extra_data
                         .add_page(guard, rule, containing_rule_state.layer_id)?;
@@ -5000,6 +5054,23 @@ impl CascadeData {
                 | CssRule::ViewTransition(..) => {
                     // Not affected by device changes. @custom-media is handled by the potential
                     // @media rules referencing it being handled.
+                    continue;
+                },
+                CssRule::Function(ref rule) => {
+                    let mut changed = false;
+                    rule.visit_media_rules(guard, &mut |media_rule| {
+                        let effective_now = media_rule.media_queries.read_with(guard).evaluate(
+                            device,
+                            quirks_mode,
+                            &mut CustomMediaEvaluator::new(&self.custom_media, guard),
+                        );
+                        changed |= effective_now !=
+                            self.effective_media_query_results.was_effective(media_rule);
+                        effective_now
+                    });
+                    if changed {
+                        return false;
+                    }
                     continue;
                 },
                 CssRule::Import(ref lock) => {

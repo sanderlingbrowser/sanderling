@@ -1,0 +1,84 @@
+# A sanderling in its pale winter feathers.
+color white #fdfaf5 plume .075
+color face #fdfaf5 plume .05
+color crown #b3a798 feathers #5b4f44 .75 plume .036
+color lore #cbbfb0 feathers #8d7f70 .5 plume .03
+color back #b9ad9f feathers #574b41 .9 plume .085
+color wing #a99d90 feathers #4b4037 1 plume .085
+color covert #a89c8e feathers #453a32 1
+color flight #4a423c feathers #1d1916 1 gloss .12
+color tail #6b6058 feathers #2a2420 1
+color leg #3a3431 gloss .38 surface scale
+color bill #2a2523 gloss .6 surface horn
+color nostril #070505 surface horn
+color iris #6b3c1a gloss 1 surface eye
+color lid #f7f1e8 fur .01
+color sand #d9bf93 speckles #a98b60 .4
+camera 2.3 1.2 3.05 to 0 .62 .03 lens 29
+light .95 1.45 .8
+ground sand 1.3
+
+part body at 0 .52 -.02 hair 0 .8 .75
+  move nap shift y -.27
+  move nap hold x -4
+  move roost shift y -.05
+  move run shift y -.055
+  move peck shift y -.06
+  ball 0 .62 .0 size .255 .245 .36 turn -13 0 0 color white
+  ball 0 .66 .15 size .215 .22 .22 color white blend .14
+  ball 0 .6 -.27 size .125 .1 .24 turn -9 0 0 color white blend .16
+  ball .1 .47 .0 size .085 .1 .1 color white blend .1 mirror
+  paint 0 .93 -.16 size .27 .21 .52 turn -14 0 0 color back soft .03
+part tail on body at 0 .6 -.42 hair 0 .9 -.2
+  quill 0 .615 -.4 to 0 .615 -.74 size .085 color tail
+  quill .02 .612 -.4 to .035 .605 -.735 size .08 color tail
+  quill -.02 .612 -.4 to -.035 .605 -.735 size .08 color tail
+  quill .035 .605 -.4 to .065 .595 -.715 size .07 color tail
+  quill -.035 .605 -.4 to -.065 .595 -.715 size .07 color tail
+part head on body at 0 .82 .2 hair 0 1.0 .55
+  ball 0 .84 .22 size .15 .17 .15 color white blend .13
+  ball 0 1.03 .265 size .2 .185 .195 color face blend .1
+  ball .08 .98 .34 size .1 .09 .095 color face blend .07 mirror
+  limb 0 .985 .39 to 0 .97 .47 size .08 .034 color face blend .07
+  paint 0 1.225 .2 size .19 .12 .27 turn 14 0 0 color crown soft .025
+  paint 0 .98 .05 size .15 .2 .12 color crown soft .05
+  paint .17 1.0 .25 size .06 .028 .12 turn 0 -18 0 color lore soft .02 mirror
+  eye .124 1.045 .35 size .08 out .74 .05 .67 color iris lid lid pupil .58
+part bill on head loose at 0 .98 .42
+  ball 0 .99 .4 size .034 .034 .07 turn 6 0 0 color bill
+  limb 0 .988 .43 to 0 .968 .6 size .0255 .016 color bill blend .008
+  limb 0 .968 .6 to 0 .945 .715 size .016 .0095 color bill blend .003
+  cut .0315 .988 .44 to .0235 .972 .66 size .0068 .004 blend .008 mirror
+  paint .026 .9905 .452 size .006 .0035 .016 turn 6 0 0 color nostril soft .002 mirror
+part jaw on head loose at 0 .965 .42
+  ball 0 .966 .405 size .027 .022 .06 turn 5 0 0 color bill
+  limb 0 .965 .43 to 0 .9385 .7 size .0195 .007 color bill blend .015
+part wing on body loose mirror at .19 .77 .1 hair .1 .78 .5
+  ball .212 .67 -.06 size .05 .13 .25 turn -13 -7 14 color wing
+  quill .2 .66 -.12 to .09 .605 -.62 size .1 color flight
+  quill .21 .65 -.12 to .105 .588 -.585 size .1 color flight
+  quill .22 .64 -.1 to .125 .572 -.54 size .1 color flight
+  quill .225 .74 -.06 to .1 .655 -.53 size .12 color covert
+  quill .232 .715 -.06 to .13 .625 -.5 size .12 color covert
+  quill .24 .685 -.05 to .155 .598 -.455 size .12 color covert
+  quill .245 .65 -.04 to .175 .57 -.4 size .12 color covert
+  quill .24 .61 -.03 to .19 .545 -.33 size .11 color covert
+  quill .22 .77 -.02 to .12 .7 -.42 size .11 color covert
+  quill .236 .745 .0 to .15 .675 -.36 size .11 color covert
+part leg on body mirror at .095 .47 .0 loose hair .095 .6 .0
+  limb .095 .48 .0 to .098 .36 -.045 size .06 .03 color white
+  limb .098 .36 -.045 to .1 .295 -.07 size .024 .0145 color leg blend .02
+part shin on leg loose mirror at .1 .29 -.072
+  ball .1 .29 -.072 size .02 color leg
+  limb .1 .29 -.072 to .1 .045 .0 size .0135 .012 color leg blend .012
+part foot on shin loose mirror at .1 .04 .0
+  ball .1 .032 .0 size .018 .016 .018 color leg
+part toes on foot loose mirror at .1 .026 .0
+  move curl x 62
+  limb .1 .024 .0 to .102 .016 .075 size .0135 .0115 color leg blend .008
+  limb .102 .016 .075 to .102 .008 .135 size .0115 .005 color leg blend .005
+  limb .1 .024 .0 to .058 .015 .062 size .0125 .011 color leg blend .008
+  limb .058 .015 .062 to .036 .008 .105 size .011 .005 color leg blend .005
+  limb .1 .024 .0 to .146 .015 .058 size .0125 .011 color leg blend .008
+  limb .146 .015 .058 to .172 .008 .096 size .011 .005 color leg blend .005
+leg leg shin foot stride .34 high .11 every .27

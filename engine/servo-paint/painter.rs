@@ -1978,6 +1978,24 @@ impl Painter {
         self.webview_renderers.is_empty()
     }
 
+    /// Added for Sanderling: hides one `WebView` and shows another in its place, whose page may have
+    /// nothing to see yet. Until then, that of the first stays in sight.
+    pub(crate) fn replace_webview(
+        &mut self,
+        before: WebViewId,
+        now: WebViewId,
+    ) -> Result<(), UnknownWebView> {
+        let held_page = self
+            .webview_renderers
+            .get(&before)
+            .map(|before| before.page_to_hold());
+        if let (Some(held_page), Some(now)) = (held_page, self.webview_renderer_mut(now)) {
+            now.hold_page_of(held_page);
+        }
+        self.set_webview_hidden(now, false)?;
+        self.set_webview_hidden(before, true)
+    }
+
     pub(crate) fn set_webview_hidden(
         &mut self,
         webview_id: WebViewId,

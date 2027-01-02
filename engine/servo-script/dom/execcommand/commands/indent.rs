@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 
 use js::context::JSContext;
 use script_bindings::codegen::GenericBindings::NodeBinding::NodeMethods;
@@ -99,15 +99,10 @@ pub(crate) fn execute_indent_command(
     selection: &Selection,
 ) -> bool {
     let mut active_range = selection
-        .active_range(cx)
-        .expect("Must always have an active range.");
+        .expect_active_range(cx);
     // Step 1. Let items be a list of all lis that are inclusive ancestors of the active range's start and/or end node.
-    let items: HashSet<DomRoot<Node>> = active_range
-        .start_container()
-        .ancestors()
-        .chain(active_range.end_container().ancestors())
-        .filter(|ancestor| ancestor.is::<HTMLLIElement>())
-        .collect();
+    // Sanderling: In tree order. Servo took them in any order, and left out the containers.
+    let items = active_range.list_items_around();
 
     // Step 2. For each item in items, normalize sublists of item.
     for item in items {
@@ -116,8 +111,7 @@ pub(crate) fn execute_indent_command(
 
     // Normalizing sublists probably messes up the range
     active_range = selection
-        .active_range(cx)
-        .expect("Must always have an active range.");
+        .expect_active_range(cx);
 
     // Step 3. Block-extend the active range, and let new range be the result.
     let new_range = active_range.block_extend(cx, document);

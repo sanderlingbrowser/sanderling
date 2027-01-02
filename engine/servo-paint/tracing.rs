@@ -58,6 +58,7 @@ mod from_constellation {
                 Self::DelayNewFrameForCanvas(..) => target!("DelayFramesForCanvas"),
                 Self::ScreenshotReadinessReponse(..) => target!("ScreenshotReadinessResponse"),
                 Self::PainterNote(..) => target!("PainterNote"),
+                Self::TakeOverImage(..) => target!("TakeOverImage"),
             }
         }
     }

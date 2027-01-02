@@ -550,7 +550,10 @@ impl HTMLVideoElement {
         // Step 2. If the poster attribute's value is the empty string or
         // if the attribute is absent, then there is no poster frame; return.
         *self.poster_url.safe_borrow_mut(cx.no_gc()) = None;
-        let Some(url) = poster_attribute.filter(|poster_attribute| !poster_attribute.is_empty())
+        // Sanderling: Documents that are never shown load nothing, see `adopting_steps`.
+        let is_shown = self.owner_document().has_browsing_context();
+        let Some(url) =
+            poster_attribute.filter(|poster_attribute| !poster_attribute.is_empty() && is_shown)
         else {
             self.htmlmediaelement.set_poster_frame(cx.no_gc(), None);
             return;
@@ -861,6 +864,14 @@ impl VirtualMethods for HTMLVideoElement {
                 self.update_poster_frame(cx, None)
             }
         };
+    }
+
+    fn adopting_steps(&self, cx: &mut JSContext, old_doc: &Document) {
+        self.super_type().unwrap().adopting_steps(cx, old_doc);
+        if !old_doc.has_browsing_context() {
+            let poster = (self.upcast::<Element>()).get_string_attribute(&local_name!("poster"));
+            self.update_poster_frame(cx, Some(&poster.str()));
+        }
     }
 
     fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {

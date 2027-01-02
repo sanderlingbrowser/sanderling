@@ -2,13 +2,14 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::mem;
 
 use content_security_policy as csp;
 use embedder_traits::resources::{self, Resource};
-use headers::{AccessControlExposeHeaders, ContentType, HeaderMapExt};
+use headers::{AccessControlExposeHeaders, ContentLength, ContentType, HeaderMapExt};
 use http::header::{self, HeaderMap, HeaderName, RANGE};
 use http::{HeaderValue, Method, StatusCode};
 use log::{debug, trace, warn};
@@ -29,7 +30,7 @@ use net_traits::request::{
     Request, RequestBody, RequestId, RequestMode, ResponseTainting, UpgradeInsecureNavigations,
     is_cors_safelisted_method, is_cors_safelisted_request_header,
 };
-use net_traits::response::{CacheState, Response, ResponseBody, ResponseType, TerminationReason};
+use net_traits::response::{CacheState, RedirectTaint, Response, ResponseBody, ResponseType, TerminationReason};
 use net_traits::{
     FetchTaskTarget, NetworkError, ReferrerPolicy, ResourceAttribute, ResourceFetchTiming,
     ResourceFetchTimingContainer, ResourceTimeValue, ResourceTimingType, WebSocketDomAction,
@@ -61,6 +62,7 @@ use crate::fetch::fetch_params::{
 use crate::filemanager_thread::FileManager;
 use crate::http_cache::tidy_up_later;
 use crate::inspector;
+use crate::kept_back;
 use crate::http_loader::{
     CrossOriginResourcePolicy, ForNavigation, HttpState, cross_origin_resource_policy_check,
     determine_requests_referrer, http_fetch, note_page_redirect, set_default_accept,
@@ -107,6 +109,49 @@ pub struct InFlightKeepAliveRecord {
 
 pub type SharedInflightKeepAliveRecords =
     Arc<Mutex<FxHashMap<PipelineId, Vec<InFlightKeepAliveRecord>>>>;
+
+/// Part of step 15 of <https://fetch.spec.whatwg.org/#concept-fetch>: takes note of a request that
+/// goes on without its page. Returns whether it is one.
+///
+/// Changed for Sanderling: also called before the request gets a task of its own. So those of a page
+/// are counted in the order in which it has made them, and it cannot ask for the sum too early.
+pub(crate) fn note_keep_alive(records: &SharedInflightKeepAliveRecords, request: &Request) -> bool {
+    let Some(pipeline_id) = request.pipeline_id else {
+        return false;
+    };
+    if !request.keep_alive || !request.is_subresource_request() {
+        return false;
+    }
+    let mut records = records.lock();
+    let records = records.entry(pipeline_id).or_default();
+    if !records.iter().any(|record| record.request_id == request.id) {
+        // Step 15.1. Let record be a new fetch record whose request is request
+        // and controller is fetchParams’s controller.
+        // Step 15.2. Append record to request’s client’s fetch group’s fetch records.
+        records.push(InFlightKeepAliveRecord {
+            request_id: request.id,
+            keep_alive_body_length: request.keep_alive_body_length(),
+        });
+    }
+    true
+}
+
+/// The opposite of [`note_keep_alive`].
+pub(crate) fn forget_keep_alive(
+    records: &SharedInflightKeepAliveRecords,
+    page: Option<PipelineId>,
+    request: RequestId,
+) {
+    let mut records = records.lock();
+    if let Some(page) = page
+        && let Some(its) = records.get_mut(&page)
+    {
+        its.retain(|record| record.request_id != request);
+        if its.is_empty() {
+            records.remove(&page);
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct FetchContext {
@@ -349,23 +394,9 @@ pub async fn fetch(request: Request, target: Target<'_>, context: &FetchContext)
     // Step 15. If request is a subresource request:
     //
     // We only check for keep-alive requests here, since that's currently the only usage
-    let should_track_in_flight_record = request.keep_alive && request.is_subresource_request();
     let pipeline_id = request.pipeline_id;
-
-    if should_track_in_flight_record {
-        // Step 15.1. Let record be a new fetch record whose request is request
-        // and controller is fetchParams’s controller.
-        let record = InFlightKeepAliveRecord {
-            request_id: request.id,
-            keep_alive_body_length: request.keep_alive_body_length(),
-        };
-        // Step 15.2. Append record to request’s client’s fetch group’s fetch records.
-        let mut in_flight_records = context.in_flight_keep_alive_records.lock();
-        in_flight_records
-            .entry(pipeline_id.expect("Must always set a pipeline ID for keep-alive requests"))
-            .or_default()
-            .push(record);
-    };
+    let should_track_in_flight_record =
+        note_keep_alive(&context.in_flight_keep_alive_records, request);
     let request_id = request.id;
     let following = inspector::follow(request);
 
@@ -381,12 +412,7 @@ pub async fn fetch(request: Request, target: Target<'_>, context: &FetchContext)
 
     // Mimics <https://fetch.spec.whatwg.org/#done-flag>
     if should_track_in_flight_record {
-        context
-            .in_flight_keep_alive_records
-            .lock()
-            .get_mut(&pipeline_id.expect("Must always set a pipeline ID for keep-alive requests"))
-            .expect("Must always have initialized tracked requests before starting fetch")
-            .retain(|record| record.request_id != request_id);
+        forget_keep_alive(&context.in_flight_keep_alive_records, pipeline_id, request_id);
     }
 
     // Step 18: Return fetchParams’s controller.
@@ -665,6 +691,13 @@ pub async fn main_fetch(
         response = Some(Response::network_error(NetworkError::Crash(
             details.clone(),
         )));
+    }
+
+    // Added for Sanderling: the page that asks for this may not have been opened yet.
+    if let Some(page) = crate::prepared::of(request.target_webview_id) &&
+        !page.may_begin(request).await
+    {
+        response = Some(Response::network_error(NetworkError::LoadCancelled));
     }
 
     // Step 3: If request’s local-URLs-only flag is set and request’s
@@ -1204,11 +1237,26 @@ pub async fn main_fetch(
         response = Response::network_error(error);
     }
 
+    // Added for Sanderling. What the page may only show does not always go to its process. A download goes
+    // to a file.
+    let mut early = VecDeque::new();
+    let is_download = !request.synchronous &&
+        request.integrity_metadata.is_empty() &&
+        download::handler(request, &response).is_some();
+    if !is_download {
+        kept_back::keep_back(request, &mut response, done_chan, &mut early).await;
+    }
+
     // Step 19. If response is not a network error and any of the following returns blocked
     let mut response_loaded = false;
     let mut response = if !response.is_network_error() && !request.integrity_metadata.is_empty() {
         // Step 19.1.
-        wait_for_response(request, &mut response, target, done_chan, context).await;
+        // Sanderling: not for what may never be compared, as this already sends it to the page.
+        if response.response_type != ResponseType::Opaque ||
+            is_response_integrity_valid(&request.integrity_metadata, &response)
+        {
+            wait_for_response(request, &mut response, target, done_chan, &mut early, context).await;
+        }
         response_loaded = true;
 
         // Step 19.2.
@@ -1247,9 +1295,10 @@ pub async fn main_fetch(
         // by sync fetch, but we overload it here for simplicity
         target.process_response(request, &response);
         if !response_loaded {
-            wait_for_response(request, &mut response, target, done_chan, context).await;
+            wait_for_response(request, &mut response, target, done_chan, &mut early, context).await;
         }
         // overloaded similarly to process_response
+        note_sizes(request, &response);
         target.process_response_eof(request, &response);
         return response;
     }
@@ -1314,10 +1363,11 @@ pub async fn main_fetch(
 
     // Step 23.
     if !response_loaded {
-        wait_for_response(request, &mut response, target, done_chan, context).await;
+        wait_for_response(request, &mut response, target, done_chan, &mut early, context).await;
     }
 
     // Step 24.
+    note_sizes(request, &response);
     target.process_response_eof(request, &response);
     // Send Response to Devtools
     // This is done after process_response_eof to ensure that the body is fully
@@ -1338,13 +1388,71 @@ pub async fn main_fetch(
     response
 }
 
+/// Added for Sanderling: takes note of how large the answer was, if the page may know. The body is
+/// complete.
+///
+/// <https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-transfersize>
+fn note_sizes(request: &Request, response: &Response) {
+    /// What the standard counts for the headers, whatever they are.
+    const HEADERS: u64 = 300;
+
+    let mut timing = response.get_resource_timing().inner();
+    // Another site has to allow it with `Timing-Allow-Origin`. That is stricter than the standard,
+    // which shows the sizes of the body also if the page may read it.
+    if !timing.timing_check_passed ||
+        response.is_network_error() ||
+        !matches!(request.current_url().scheme(), "http" | "https")
+    {
+        return;
+    }
+    // The size of what a page cannot read is not for it, even with that header. This also counts for
+    // pages in frames, which have no such type.
+    let can_read = match request.mode {
+        RequestMode::Navigate => {
+            matches!(&request.origin, Origin::Origin(origin) if *origin == request.current_url().origin())
+                && request.redirect_taint_for_request() == RedirectTaint::SameOrigin
+        },
+        _ => !matches!(
+            response.response_type,
+            ResponseType::Opaque | ResponseType::OpaqueRedirect
+        ),
+    };
+    let actual = response.actual_response();
+    if can_read {
+        timing.decoded_body_size = match &*actual.body.lock() {
+            ResponseBody::Done(body) | ResponseBody::Receiving(body) => body.len() as u64,
+            ResponseBody::Empty => 0,
+        };
+        let is_packed = actual.headers.contains_key(header::CONTENT_ENCODING);
+        timing.encoded_body_size = match &actual.encoded_size {
+            _ if timing.decoded_body_size == 0 => 0,
+            _ if !is_packed => timing.decoded_body_size,
+            Some(size) => size.load(Ordering::Relaxed),
+            // From the disk. The header is from the server, which need not be right.
+            None => (actual.headers.typed_get::<ContentLength>())
+                .map_or(timing.decoded_body_size, |length| length.0),
+        };
+    }
+    timing.transfer_size = match actual.cache_state {
+        CacheState::Local => 0,
+        CacheState::Validated => HEADERS,
+        CacheState::None | CacheState::Partial => timing.encoded_body_size + HEADERS,
+    };
+}
+
 async fn wait_for_response(
     request: &Request,
     response: &mut Response,
     target: Target<'_>,
     done_chan: &mut DoneChannel,
+    early: &mut VecDeque<Data>,
     context: &FetchContext,
 ) {
+    // Added for Sanderling. The page is told that there is no answer, so its process does not get one.
+    if response.is_network_error() {
+        *done_chan = None;
+        return;
+    }
     let inspected = inspector::keep_body(request);
     if let Some(ref mut ch) = *done_chan {
         #[cfg(feature = "devtools")]
@@ -1353,7 +1461,11 @@ async fn wait_for_response(
             .as_ref()
             .map(|_| DevtoolsBodyBuffer::default());
         loop {
-            match ch.1.recv().await {
+            let next = match early.pop_front() {
+                Some(data) => Some(data),
+                None => ch.1.recv().await,
+            };
+            match next {
                 Some(Data::ContentLength(length)) => {
                     target.process_response_length_hint(request, length);
                 },
@@ -1681,7 +1793,8 @@ pub fn should_request_be_blocked_as_mixed_content(
     // 1.4. request’s destination is "document", and request’s target browsing context has
     // no parent browsing context.
     if request.destination == Destination::Document {
-        // TODO: request's target browsing context has no parent browsing context
+        // Sanderling: that is so, as pages in frames are never asked for as documents, see
+        // `check_page_request` in the gateway of servo-constellation.
         return false;
     }
 
@@ -1723,7 +1836,7 @@ pub fn should_response_be_blocked_as_mixed_content(
     // 1.4. request’s destination is "document", and request’s target browsing context
     // has no parent browsing context.
     if request.destination == Destination::Document {
-        // TODO: if requests target browsing context has no parent browsing context
+        // Sanderling: see above.
         return false;
     }
 
@@ -1837,7 +1950,8 @@ fn do_settings_prohibit_mixed_security_contexts(request: &Request) -> MixedSecur
     };
 
     let Origin::Origin(ref origin) = client.origin else {
-        unreachable!("Settings' origin is never a \"client\"");
+        // Changed for Sanderling: others have no origin.
+        return MixedSecurityProhibited::Prohibited;
     };
 
     // Sanderling: an extension may read from any site that it has permission for, as in Chrome.

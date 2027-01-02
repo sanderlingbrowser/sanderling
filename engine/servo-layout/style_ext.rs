@@ -1392,6 +1392,19 @@ impl LayoutStyle<'_> {
             containing_block_size_or_zero.inline,
         );
 
+        // Sanderling: most boxes have none of these sizes, and this is asked several times for each.
+        let has_no_sizes = [&box_size, &min_size, &max_size]
+            .iter()
+            .all(|size| size.inline.is_initial() && size.block.is_initial());
+        if has_no_sizes {
+            return ContentBoxSizesAndPBM {
+                content_box_sizes: LogicalVec2::default(),
+                pbm,
+                depends_on_block_constraints,
+                preferred_size_computes_to_auto,
+            };
+        }
+
         let box_sizing = style.get_position().box_sizing;
         let margin = pbm.margin.auto_is(Au::zero);
         let margin_sums = margin.sum();

@@ -204,7 +204,7 @@ pub enum GenericBasicShape<Angle, AxisPosition, Position, LengthPercentage, Basi
         Ellipse<Position, LengthPercentage>,
     ),
     /// Defines a polygon with pair arguments.
-    Polygon(GenericPolygon<LengthPercentage>),
+    Polygon(#[css(field_bound)] GenericPolygon<LengthPercentage>),
     /// Defines a path() or shape().
     PathOrShape(
         #[animation(field_bound)]
@@ -350,22 +350,50 @@ pub use self::GenericShapeRadius as ShapeRadius;
     SpecifiedValueInfo,
     ToAnimatedValue,
     ToComputedValue,
-    ToCss,
     ToResolvedValue,
     ToShmem,
 )]
-#[css(comma, function = "polygon")]
+#[css(function = "polygon")]
 #[repr(C)]
 pub struct GenericPolygon<LengthPercentage> {
     /// The filling rule for a polygon.
     #[css(skip_if = "is_default")]
     pub fill: FillRule,
+    /// The radius of the corners, always a length without percentages. Added for Sanderling.
+    pub round: LengthPercentage,
     /// A collection of (x, y) coordinates to draw the polygon.
     #[css(iterable)]
     pub coordinates: crate::OwnedSlice<PolygonCoord<LengthPercentage>>,
 }
 
 pub use self::GenericPolygon as Polygon;
+
+impl<L: ToCss + Zero> ToCss for Polygon<L> {
+    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+    where
+        W: Write,
+    {
+        dest.write_str("polygon(")?;
+        let has_fill = !is_default(&self.fill);
+        if has_fill {
+            self.fill.to_css(dest)?;
+        }
+        let is_round = !self.round.is_zero();
+        if is_round {
+            dest.write_str(if has_fill { " round " } else { "round " })?;
+            self.round.to_css(dest)?;
+        }
+        let mut needs_comma = has_fill || is_round;
+        for coordinate in self.coordinates.iter() {
+            if needs_comma {
+                dest.write_str(", ")?;
+            }
+            needs_comma = true;
+            coordinate.to_css(dest)?;
+        }
+        dest.write_char(')')
+    }
+}
 
 /// Coordinates for Polygon.
 #[derive(
@@ -593,6 +621,7 @@ where
             lists::by_computed_value::animate(&self.coordinates, &other.coordinates, procedure)?;
         Ok(Polygon {
             fill: self.fill,
+            round: self.round.animate(&other.round, procedure)?,
             coordinates,
         })
     }
@@ -606,7 +635,8 @@ where
         if self.fill != other.fill {
             return Err(());
         }
-        lists::by_computed_value::squared_distance(&self.coordinates, &other.coordinates)
+        Ok(self.round.compute_squared_distance(&other.round)? +
+            lists::by_computed_value::squared_distance(&self.coordinates, &other.coordinates)?)
     }
 }
 

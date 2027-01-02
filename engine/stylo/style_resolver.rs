@@ -14,7 +14,7 @@ use crate::properties::longhands::display::computed_value::T as Display;
 use crate::properties::{
     AnimationDeclarations, ComputedValues, FirstLineReparenting, LonghandId, PropertyDeclarationId,
 };
-use crate::rule_tree::{RuleCascadeFlags, RuleTree, StrongRuleNode};
+use crate::rule_tree::{CascadeOrigin, RuleCascadeFlags, RuleTree, StrongRuleNode};
 use crate::selector_parser::{PseudoElement, SelectorImpl};
 use crate::shared_lock::StylesheetGuards;
 use crate::stylist::RuleInclusion;
@@ -182,6 +182,20 @@ fn no_rule_has_content(
                 })
             })
         })
+}
+
+/// Sanderling: whether the only rule for a `::selection` is the browser's own for all elements. It
+/// would give every element on a page a second style. Layout knows the color without it.
+fn has_usual_selection(rules: Option<&StrongRuleNode>) -> bool {
+    rules.is_some_and(|rules| {
+        let mut rules = rules
+            .self_and_ancestors()
+            .filter(|node| node.style_source().is_some());
+        rules
+            .next()
+            .is_some_and(|node| node.cascade_level().origin() == CascadeOrigin::UA)
+            && rules.next().is_none()
+    })
 }
 
 impl<'a, 'ctx, 'le, E> StyleResolverForElement<'a, 'ctx, 'le, E>
@@ -485,14 +499,16 @@ where
         })
     }
 
-    /// Sanderling: whether there is no need to compute the style of a pseudo-element.
+    /// Sanderling: whether there is no need to compute the style of a pseudo-element. That of
+    /// `::selection` is left out if the page does not change it, see [`has_usual_selection`].
     fn is_certainly_not_generated(
         &self,
         pseudo: &PseudoElement,
         rules: Option<&StrongRuleNode>,
     ) -> bool {
         !matches!(self.pseudo_resolution, PseudoElementResolution::Force)
-            && no_rule_has_content(pseudo, rules, &self.context.shared.guards)
+            && (no_rule_has_content(pseudo, rules, &self.context.shared.guards)
+                || (*pseudo == PseudoElement::Selection && has_usual_selection(rules)))
     }
 
     fn resolve_pseudo_style(
@@ -615,6 +631,10 @@ where
             .element
             .may_generate_pseudo(pseudo_element, originating_element_style)
         {
+            return None;
+        }
+        #[cfg(feature = "servo")]
+        if !stylist.may_have_rules_for_pseudo(self.element, pseudo_element) {
             return None;
         }
 

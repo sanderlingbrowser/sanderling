@@ -1663,6 +1663,7 @@ servo_pref = "layout.css.svg-properties.enabled"
 animation_type = "discrete"
 spec = "https://svgwg.org/svg2-draft/painting.html#PaintOrder"
 affects = "paint"
+servo_restyle_damage = "repaint"
 
 [-moz-context-properties]
 type = "MozContextProperties"
@@ -2512,19 +2513,19 @@ affects = "paint"
 type = "Color"
 initial = "computed_value::T::currentcolor()"
 struct = "inherited_text"
-engine = "gecko"
 ignored_when_colors_disabled = true
 spec = "https://compat.spec.whatwg.org/#the-webkit-text-stroke-color"
 affects = "paint"
+servo_restyle_damage = "repaint"
 
 [-webkit-text-stroke-width]
 type = "LineWidth"
 initial = "app_units::Au(0)"
 struct = "inherited_text"
-engine = "gecko"
 spec = "https://compat.spec.whatwg.org/#the-webkit-text-stroke-width"
 animation_type = "discrete"
 affects = "overflow"
+servo_restyle_damage = "repaint"
 
 [forced-color-adjust]
 type = "ForcedColorAdjust"
@@ -3767,6 +3768,47 @@ affects = "layout"
 type = "ColumnFill"
 initial = "computed::ColumnFill::Balance"
 
+# Added for Sanderling
+[column-height]
+type = "length::NonNegativeLengthOrAuto"
+initial = "computed::length::NonNegativeLengthOrAuto::auto()"
+struct = "column"
+servo_pref = "layout.css.columns.enabled"
+spec = "https://drafts.csswg.org/css-multicol-2/#ch"
+servo_restyle_damage = "rebuild_box"
+affects = "layout"
+
+# Added for Sanderling
+[column-wrap]
+type = "ColumnWrap"
+initial = "computed::ColumnWrap::Auto"
+struct = "column"
+servo_pref = "layout.css.columns.enabled"
+spec = "https://drafts.csswg.org/css-multicol-2/#cwr"
+animation_type = "discrete"
+servo_restyle_damage = "rebuild_box"
+affects = "layout"
+
+# Added for Sanderling
+[orphans]
+type = "PositiveInteger"
+initial = "computed::PositiveInteger::from(2)"
+struct = "inherited_text"
+servo_pref = "layout.css.columns.enabled"
+spec = "https://drafts.csswg.org/css-break-3/#widows-orphans"
+servo_restyle_damage = "rebuild_box"
+affects = "layout"
+
+# Added for Sanderling
+[widows]
+type = "PositiveInteger"
+initial = "computed::PositiveInteger::from(2)"
+struct = "inherited_text"
+servo_pref = "layout.css.columns.enabled"
+spec = "https://drafts.csswg.org/css-break-3/#widows-orphans"
+servo_restyle_damage = "rebuild_box"
+affects = "layout"
+
 [column-span]
 struct = "column"
 spec = "https://drafts.csswg.org/css-multicol/#propdef-column-span"
@@ -4117,6 +4159,62 @@ affects = "paint"
 vector = {}
 type = "MaskMode"
 initial = "computed::MaskMode::MatchSource"
+
+# Added for Sanderling: mask-border
+[mask-border-source]
+type = "Image"
+initial = "computed::Image::None"
+struct = "svg"
+servo_pref = "layout.css.masking.enabled"
+animation_type = "discrete"
+parse_method = "parse_with_cors_anonymous"
+spec = "https://drafts.fxtf.org/css-masking-1/#propdef-mask-border-source"
+affects = "paint"
+
+[mask-border-slice]
+type = "BorderImageSlice"
+initial = "computed::BorderImageSlice::zero()"
+struct = "svg"
+servo_pref = "layout.css.masking.enabled"
+boxed = true
+spec = "https://drafts.fxtf.org/css-masking-1/#propdef-mask-border-slice"
+affects = "paint"
+
+[mask-border-width]
+type = "BorderImageWidth"
+initial = "computed::BorderImageWidth::all(computed::BorderImageSideWidth::Auto)"
+struct = "svg"
+servo_pref = "layout.css.masking.enabled"
+boxed = true
+spec = "https://drafts.fxtf.org/css-masking-1/#propdef-mask-border-width"
+affects = "paint"
+
+[mask-border-outset]
+type = "NonNegativeLengthOrNumberRect"
+initial = "generics::rect::Rect::all(computed::NonNegativeLengthOrNumber::zero())"
+struct = "svg"
+servo_pref = "layout.css.masking.enabled"
+boxed = true
+spec = "https://drafts.fxtf.org/css-masking-1/#propdef-mask-border-outset"
+affects = "paint"
+
+[mask-border-repeat]
+type = "BorderImageRepeat"
+initial = "computed::BorderImageRepeat::stretch()"
+struct = "svg"
+servo_pref = "layout.css.masking.enabled"
+animation_type = "discrete"
+spec = "https://drafts.fxtf.org/css-masking-1/#propdef-mask-border-repeat"
+affects = "paint"
+
+[mask-border-mode]
+type = "MaskBorderMode"
+initial = "computed::MaskBorderMode::Alpha"
+struct = "svg"
+servo_pref = "layout.css.masking.enabled"
+animation_type = "discrete"
+spec = "https://drafts.fxtf.org/css-masking-1/#propdef-mask-border-mode"
+affects = "paint"
 
 [mask-clip]
 type = "BackgroundClip"

@@ -6,9 +6,12 @@ use html5ever::local_name;
 use script_bindings::codegen::GenericBindings::SelectionBinding::SelectionMethods;
 use script_bindings::inheritance::Castable;
 
+use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
+use crate::dom::bindings::codegen::Bindings::RangeBinding::RangeMethods;
 use crate::dom::document::Document;
 use crate::dom::element::Element;
+use crate::dom::execcommand::commands::outdent::outdent;
 use crate::dom::execcommand::contenteditable::node::{
     node_matches_local_name, record_the_values, restore_the_values, split_the_parent,
 };
@@ -16,9 +19,10 @@ use crate::dom::execcommand::contenteditable::selection::SelectionDeleteDirectio
 use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
 use crate::dom::html::htmlbrelement::HTMLBRElement;
 use crate::dom::html::htmlhrelement::HTMLHRElement;
-use crate::dom::html::htmlimageelement::HTMLImageElement;
 use crate::dom::html::htmllielement::HTMLLIElement;
 use crate::dom::html::htmltableelement::HTMLTableElement;
+use crate::dom::iterators::ShadowIncluding;
+use crate::dom::node::Node;
 use crate::dom::selection::Selection;
 use crate::dom::text::Text;
 
@@ -29,8 +33,7 @@ pub(crate) fn execute_delete_command(
     selection: &Selection,
 ) -> bool {
     let active_range = selection
-        .active_range(cx)
-        .expect("Must always have an active range");
+        .expect_active_range(cx);
     // Step 1. If the active range is not collapsed, delete the selection and return true.
     if !active_range.collapsed() {
         selection.delete_the_selection(
@@ -101,9 +104,10 @@ pub(crate) fn execute_delete_command(
                 }
                 // Step 4.5. Otherwise, if node has a child with index offset − 1 and that child is not a block node or a br or an img,
                 // set node to that child, then set offset to the length of node.
+                // Sanderling: The same goes for other things without text to edit.
                 if !(child.is_block_node(cx) ||
                     child.is::<HTMLBRElement>() ||
-                    child.is::<HTMLImageElement>())
+                    child.is_atom(cx))
                 {
                     node = child;
                     offset = node.len();
@@ -117,16 +121,14 @@ pub(crate) fn execute_delete_command(
 
     // Step 5. If node is a Text node and offset is not zero, or if node is
     // a block node that has a child with index offset − 1 and that child is a br or hr or img:
+    // Sanderling: Also in an inline element, where the specification leaves it, and not only an img.
+    let child_before = offset
+        .checked_sub(1)
+        .and_then(|index| node.children().nth(index as usize));
     if (node.is::<Text>() && offset != 0) ||
-        (offset > 0 &&
-            node.is_block_node(cx) &&
-            node.children_unrooted(cx.no_gc())
-                .nth(offset as usize - 1)
-                .is_some_and(|child| {
-                    child.is::<HTMLBRElement>() ||
-                        child.is::<HTMLHRElement>() ||
-                        child.is::<HTMLImageElement>()
-                }))
+        child_before.is_some_and(|child| {
+            child.is::<HTMLBRElement>() || child.is::<HTMLHRElement>() || child.is_atom(cx)
+        })
     {
         // Step 5.1. Call collapse(node, offset) on the context object's selection.
         let _ = selection.Collapse(cx, Some(&node), offset);
@@ -234,7 +236,38 @@ pub(crate) fn execute_delete_command(
     }
 
     // Step 10. If offset is zero, and node has an editable inclusive ancestor in the same editing host that's an indentation element:
-    // TODO
+    if offset == 0 &&
+        node.inclusive_ancestors(ShadowIncluding::No).any(|ancestor| {
+            ancestor
+                .downcast::<Element>()
+                .is_some_and(|element| element.is_indentation_element()) &&
+                ancestor.same_editing_host(&node) &&
+                ancestor.is_editable(cx)
+        })
+    {
+        // Step 10.1. Block-extend the range whose start and end are both (node, 0), and let new range be the result.
+        let range = document.CreateRange(cx);
+        let _ = range.SetStart(cx.no_gc(), &node, 0);
+        let _ = range.SetEnd(cx.no_gc(), &node, 0);
+        let new_range = range.block_extend(cx, document);
+        // Step 10.2. Let node list be a list of nodes, initially empty.
+        // Step 10.3. For each node current node contained in new range, append current node to node list
+        // if the last member of node list (if any) is not an ancestor of current node,
+        // and current node is editable but has no editable descendants.
+        let node_list = new_range.outermost_contained_nodes(cx, |cx, current| {
+            current.is_editable(cx) &&
+                !current
+                    .traverse_preorder(ShadowIncluding::No)
+                    .skip(1)
+                    .any(|descendant| descendant.is_editable(cx))
+        });
+        // Step 10.4. Outdent each node in node list.
+        for node in node_list {
+            outdent(cx, document, &node);
+        }
+        // Step 10.5. Return true.
+        return true;
+    }
 
     // Step 11. If the child of start node with index start offset is a table, return true.
     if start_node
@@ -297,11 +330,55 @@ pub(crate) fn execute_delete_command(
 
     // Step 14. If the child of start node with index start offset is an li or dt or dd, and
     // that child's firstChild is an inline node, and start offset is not zero:
-    // TODO
+    // Sanderling: Not done. It makes the first of two presses only join the items and leaves their
+    // lines apart, which no browser does.
 
     // Step 15. If start node's child with index start offset is an li or dt or dd, and
     // that child's previousSibling is also an li or dt or dd:
-    // TODO
+    let is_item = |node: &Node| {
+        node_matches_local_name!(
+            node,
+            local_name!("li") | local_name!("dt") | local_name!("dd")
+        )
+    };
+    if let Some(item) = start_node.children().nth(start_offset as usize) &&
+        is_item(&item) &&
+        let Some(previous_item) = item.GetPreviousSibling() &&
+        is_item(&previous_item)
+    {
+        // Step 15.1. Call cloneRange() on the active range, and let original range be the result.
+        // The caret stays before what it was before, and that moves to the other item.
+        let (caret_node, caret_offset) = selection.start_boundary(cx);
+        let first_child = (caret_node == item)
+            .then(|| item.children().nth(caret_offset as usize))
+            .flatten();
+        // Step 15.2. Set start node to its child with index start offset − 1.
+        // Step 15.3. Set start offset to start node's length.
+        // Step 15.4. Set node to start node's nextSibling.
+        // Step 15.5. Call collapse(start node, start offset) on the context object's selection.
+        let _ = selection.Collapse(cx, Some(&previous_item), previous_item.len());
+        // Step 15.6. Call extend(node, 0) on the context object's selection.
+        let _ = selection.Extend(cx, &item, 0);
+        // Step 15.7. Delete the selection.
+        selection.delete_the_selection(
+            cx,
+            document,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        // Step 15.8. Call removeAllRanges() on the context object's selection.
+        // Step 15.9. Call addRange(original range) on the context object's selection.
+        if let Some(child) = first_child {
+            if let Some(parent) = child.GetParentNode() {
+                let _ = selection.Collapse(cx, Some(&parent), child.index());
+            }
+        } else if caret_node != item && caret_node.is_editable(cx) {
+            let _ = selection.Collapse(cx, Some(&caret_node), caret_offset.min(caret_node.len()));
+        }
+        // Step 15.10. Return true.
+        return true;
+    }
 
     // Step 16. While start node has a child with index start offset minus one:
     loop {

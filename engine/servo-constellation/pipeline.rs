@@ -18,7 +18,7 @@ use script_traits::{
 use servo_base::generic_channel::SendError;
 use servo_base::id::{BrowsingContextId, HistoryStateId, PipelineId, WebViewId, WorkerId};
 use servo_constellation_traits::{LoadData, TargetSnapshotParams};
-use servo_url::ServoUrl;
+use servo_url::{ImmutableOrigin, MutableOrigin, OriginSnapshot, ServoUrl};
 
 use crate::Constellation;
 use crate::constellation::BrowsingContextGroupRef;
@@ -99,12 +99,19 @@ pub struct Pipeline {
     /// Added for Sanderling: since when it has had none.
     pub(crate) left_at: Option<Instant>,
 
+    /// Sanderling: it was asked to end, and has not said yet that it has.
+    pub(crate) is_closing: bool,
+
     /// Added for Sanderling: whether the user has typed or chosen something in it.
     pub(crate) is_edited: bool,
 
     /// Added for Sanderling: whether the user has pressed a key or button in it or in one of its
     /// frames. Its process says so too, but one that has been taken over could lie.
     pub(crate) was_used: bool,
+
+    /// Added for Sanderling: the origin of its page and those of the pages around it, as its process
+    /// has told them. None until then.
+    pub(crate) origin_details: Option<(OriginSnapshot, Vec<ImmutableOrigin>)>,
 }
 
 impl Pipeline {
@@ -112,6 +119,16 @@ impl Pipeline {
     /// frames.
     pub(crate) fn frame_place(&self) -> FramePlace {
         FramePlace::of_page(&self.load_data.page_origin(), self.load_data.parent_place.as_ref())
+    }
+
+    /// Added for Sanderling: see `origin_details`. A page that has not told them yet is still at the
+    /// start of its load, so this is then what the browser knows itself.
+    pub(crate) fn origin_details(&self) -> (OriginSnapshot, Vec<ImmutableOrigin>) {
+        self.origin_details.clone().unwrap_or_else(|| {
+            let origin = MutableOrigin::new(self.load_data.page_origin());
+            let top = self.load_data.parent_place.iter().map(|place| place.top.clone());
+            (origin.snapshot(), top.collect())
+        })
     }
 
     /// Added for Sanderling: whether the pages around its page let it use this. What the header of its
@@ -203,8 +220,10 @@ impl Pipeline {
             // Assume that every new Pipeline has an active document until told otherwise.
             has_active_document: true,
             left_at: None,
+            is_closing: false,
             is_edited: false,
             was_used: false,
+            origin_details: None,
         };
 
         if webview_hidden {

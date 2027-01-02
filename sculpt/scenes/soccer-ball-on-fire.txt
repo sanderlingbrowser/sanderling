@@ -1,0 +1,14 @@
+# A soccer ball on fire.
+color leather #f4f2ec panels #17181c gloss .35
+color floor #5a5550 speckles #2f2c2a .5
+camera .6 1.2 4.6 to 0 1.02 0 lens 29
+light .7 1.2 1
+ground floor 1.7
+part body at 0 .55 0
+  move rest bob y .03 every 1.7
+  move cheer spin x every .9
+part ball on body at 0 .55 0
+  move spin y every 7
+  move rest swing x 14 every 5
+  ball 0 .55 0 size .46 color leather
+  fire 0 .55 0 size .46 high 3.1

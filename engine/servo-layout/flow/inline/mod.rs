@@ -2002,6 +2002,43 @@ impl InlineFormattingContextLayout<'_> {
         self.current_line_segment.push_line_item(line_item);
     }
 
+    /// Sanderling: the words at the start of `runs` that certainly fit on the current line, as one,
+    /// and how many they are. Without this, each word goes through all steps for a line break. The
+    /// last one is never among them, because what comes after it can take it to the next line.
+    fn words_that_fit(
+        &self,
+        runs: &[Arc<ShapedTextSlice>],
+    ) -> Option<(usize, Arc<ShapedTextSlice>)> {
+        if runs.len() < 3 ||
+            self.sequential_layout_state.is_some() ||
+            self.balanced_space.is_some() ||
+            self.emphasis.is_some() ||
+            self.text_wrap_mode == TextWrapMode::Nowrap ||
+            self.is_in_ruby()
+        {
+            return None;
+        }
+        // With the white space at the end, which would not count. So this is careful.
+        let mut space = self.containing_block().inline_size() -
+            self.current_line.inline_position -
+            self.current_line_segment.inline_size -
+            self.cloneable_inline_box_pbm_size.end;
+        let mut count = runs[..runs.len() - 1]
+            .iter()
+            .take_while(|run| {
+                space -= run.total_advance();
+                space >= Au::zero()
+            })
+            .count();
+        while count > 1 && !runs[count - 1].has_non_hangable_non_removable_content() {
+            count -= 1;
+        }
+        if count < 2 {
+            return None;
+        }
+        Some((count, ShapedTextSlice::joined(&runs[..count])?))
+    }
+
     fn push_shaped_text_slice_to_unbreakable_segment(
         &mut self,
         slice: Arc<ShapedTextSlice>,

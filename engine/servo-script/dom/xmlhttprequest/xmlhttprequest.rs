@@ -15,6 +15,7 @@ use bytes::{Bytes, BytesMut};
 use crossbeam_channel::RecvTimeoutError;
 use data_url::mime::Mime;
 use dom_struct::dom_struct;
+use embedder_traits::frame_features::FrameFeature;
 use encoding_rs::{Encoding, UTF_8};
 use headers::{ContentLength, ContentType, HeaderMapExt};
 use html5ever::serialize;
@@ -616,6 +617,18 @@ impl XMLHttpRequestMethods<crate::DomTypeHolder> for XMLHttpRequest {
         let Some(url) = self.request_url.borrow().clone() else {
             return Err(Error::InvalidState(Some("XMLHttpRequest not open".into())));
         };
+
+        // Added for Sanderling: the page, or the one around it, can forbid what stops a page.
+        // <https://xhr.spec.whatwg.org/#sync-warning>
+        if self.sync_in_window() &&
+            self.global()
+                .downcast::<Window>()
+                .is_some_and(|window| !window.Document().allows(FrameFeature::SyncXhr))
+        {
+            return Err(Error::Network(Some(
+                "synchronous requests are not allowed here".into(),
+            )));
+        }
 
         // Step 3. If this’s request method is `GET` or `HEAD`, then set body to null.
         let data = match *self.request_method.borrow() {

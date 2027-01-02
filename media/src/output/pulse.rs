@@ -1,7 +1,7 @@
 //! Sound through PulseAudio, or PipeWire, which speaks the same language. The server moves the
 //! sound when the user picks another device.
 
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -87,7 +87,8 @@ pub enum Missing {
     Device,
 }
 
-pub fn open(rate: u32) -> Result<Device, Missing> {
+pub fn open(rate: u32, device: Option<&str>) -> Result<Device, Missing> {
+    let speaker = device.map(CString::new).transpose().map_err(|_| Missing::Device)?;
     let functions = functions().ok_or(Missing::Server)?;
     let size = (BUFFER.as_secs_f64() * f64::from(rate)) as usize;
     let mut device =
@@ -110,7 +111,7 @@ pub fn open(rate: u32) -> Result<Device, Missing> {
             .until(CONTEXT_READY, |device| (functions.pa_context_get_state)(device.context))
             .ok_or(Missing::Server)?;
         device
-            .locked(|device| device.connect(c"Playback"))
+            .locked(|device| device.connect(c"Playback", speaker.as_deref()))
             .and_then(|()| {
                 device.until(STREAM_READY, |device| (functions.pa_stream_get_state)(device.stream))
             })
@@ -146,7 +147,7 @@ impl Device {
     }
 
     /// Only under the lock.
-    fn connect(&mut self, name: &CStr) -> Option<()> {
+    fn connect(&mut self, name: &CStr, speaker: Option<&CStr>) -> Option<()> {
         // Two channels of `f32`, in the order of bytes that this processor has.
         let kind = if cfg!(target_endian = "little") { 5 } else { 6 };
         let format = Format { kind, rate: self.rate, channels: 2 };
@@ -165,7 +166,7 @@ impl Device {
             (!self.stream.is_null()
                 && (functions.pa_stream_connect_playback)(
                     self.stream,
-                    null(),
+                    speaker.map_or(null(), CStr::as_ptr),
                     &sizes,
                     FLAGS,
                     null(),

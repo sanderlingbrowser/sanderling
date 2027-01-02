@@ -166,7 +166,7 @@ pub(crate) const COMPLETION_LIMIT: Duration = Duration::from_millis(100);
 /// come. Those from the cache are there by then.
 pub(crate) const PICTURES_LIMIT: Duration = Duration::from_millis(50);
 
-struct HeldPage {
+pub(crate) struct HeldPage {
     /// `None` if there was no page before, as in a new tab.
     pipeline_id: Option<PipelineId>,
     /// Whether it has more to see than a plain colour.
@@ -399,8 +399,17 @@ impl WebViewRenderer {
         }
     }
 
+    /// Shows the page of another `WebView` until this one has something to see, as if it had been the
+    /// page before.
+    pub(crate) fn hold_page_of(&mut self, before: HeldPage) {
+        let has_content = self.root_pipeline_id.is_some_and(|new| self.has_content(new));
+        if before.pipeline_id.is_some() && !has_content {
+            self.held_page = Some(before);
+        }
+    }
+
     /// The page that shows now.
-    fn page_to_hold(&self) -> HeldPage {
+    pub(crate) fn page_to_hold(&self) -> HeldPage {
         let shown = self.root_pipeline_id;
         HeldPage {
             pipeline_id: shown.filter(|old| {

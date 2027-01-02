@@ -63,8 +63,13 @@ impl Drop for Browser {
 
 impl Browser {
     fn start() -> Self {
+        Self::start_with(&[])
+    }
+
+    fn start_with(environment: &[(&str, &str)]) -> Self {
         let mut process = Command::new(env!("CARGO_BIN_EXE_sanderling"))
             .arg("--remote-debugging-port=0")
+            .envs(environment.iter().copied())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
@@ -384,4 +389,144 @@ fn web_pages_cannot_connect() {
     assert!(browser.try_connect(&browser.address, Some("https://evil.test")).is_err());
     let guessed = format!("ws://{}/devtools/browser/0", browser.host());
     assert!(browser.try_connect(&guessed, None).is_err());
+}
+
+/// A sound server with two speakers that nobody hears.
+#[cfg(target_os = "linux")]
+struct SoundServer {
+    process: Child,
+    folder: std::path::PathBuf,
+    address: String,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SoundServer {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl SoundServer {
+    /// None where PulseAudio is missing.
+    fn start() -> Option<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = std::env::temp_dir().join(format!("sanderling-speakers-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::set_permissions(&folder, PermissionsExt::from_mode(0o700)).unwrap();
+        let socket = folder.join("socket").display().to_string();
+        let mut command = Command::new("pulseaudio");
+        command
+            .args(["-n", "--daemonize=no", "--use-pid-file=no", "--exit-idle-time=-1"])
+            .args(["-L", &format!("module-native-protocol-unix auth-anonymous=1 socket={socket}")])
+            .args(["-L", "module-null-sink sink_name=first"])
+            .args(["-L", "module-null-sink sink_name=second"])
+            .env("XDG_RUNTIME_DIR", &folder)
+            .env("HOME", &folder)
+            .stderr(Stdio::null());
+        let process = command.spawn().ok()?;
+        let server = Self { process, folder, address: format!("unix:{socket}") };
+        let begin = std::time::Instant::now();
+        while server.ask(&["set-default-sink", "first"]).is_none() {
+            if begin.elapsed() > Duration::from_secs(20) {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        Some(server)
+    }
+
+    fn ask(&self, words: &[&str]) -> Option<String> {
+        let mut command = Command::new("pactl");
+        command.args(words).env("HOME", &self.folder).env("PULSE_SERVER", &self.address);
+        let output = command.output().ok()?;
+        output.status.success().then(|| String::from_utf8(output.stdout).unwrap())
+    }
+
+    /// The speakers that play something now, in order.
+    fn playing(&self) -> Vec<String> {
+        let speakers = self.ask(&["list", "short", "sinks"]).unwrap();
+        let sounds = self.ask(&["list", "short", "sink-inputs"]).unwrap();
+        let names = sounds.lines().filter_map(|sound| {
+            let number = sound.split('\t').nth(1)?;
+            let line = speakers.lines().find(|line| line.split('\t').next() == Some(number))?;
+            Some(line.split('\t').nth(1)?.to_owned())
+        });
+        let mut names: Vec<_> = names.collect();
+        names.sort();
+        names
+    }
+
+    fn wait_for(&self, wanted: &[&str]) {
+        let begin = std::time::Instant::now();
+        while self.playing() != wanted {
+            let playing = self.playing();
+            assert!(begin.elapsed() < Duration::from_secs(20), "{playing:?}, not {wanted:?}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// `setSinkId()` of elements and of an `AudioContext`. The made up speaker is one of the server.
+#[cfg(target_os = "linux")]
+#[test]
+fn sound_goes_to_the_chosen_speaker() {
+    let Some(server) = SoundServer::start() else {
+        return eprintln!("there is no PulseAudio");
+    };
+    let browser = Browser::start_with(&[
+        ("PULSE_SERVER", &server.address),
+        ("SANDERLING_PRETEND_DEVICES", "1"),
+        ("SANDERLING_ALLOW_CAPTURE", "1"),
+        ("SANDERLING_PRETEND_SPEAKER", "second"),
+    ]);
+    let mut program = browser.connect();
+    let session = &program.open(&Value::Null);
+    program.go(session, &serve());
+    let click = program.click(session, 400.0, 400.0);
+    program.answer(click).unwrap();
+    program.run(
+        session,
+        "(async () => {
+            window.context = new AudioContext();
+            window.tone = new OscillatorNode(context);
+            tone.start();
+            const live = context.createMediaStreamDestination();
+            tone.connect(live);
+            window.audio = new Audio();
+            audio.srcObject = live.stream;
+            await context.resume();
+            await audio.play();
+        })()",
+    );
+    // That of the context, which is silent, and that of the element.
+    server.wait_for(&["first", "first"]);
+    // A name works only once the page has heard of it.
+    let refused = "audio.setSinkId('second').catch((error) => error.name + audio.sinkId)";
+    assert_eq!(program.run(session, refused), "NotFoundError");
+    let choose = "(async () => {
+        const all = await navigator.mediaDevices.enumerateDevices();
+        window.speaker = all.find((device) => device.kind === 'audiooutput').deviceId;
+        await audio.setSinkId(speaker);
+        return audio.sinkId === speaker && context.sinkId === '' && speaker !== 'second';
+    })()";
+    assert_eq!(program.run(session, choose), true);
+    server.wait_for(&["first", "second"]);
+    let both = "(async () => {
+        const heard = new Promise((done) => context.onsinkchange = done);
+        await context.setSinkId(speaker);
+        await heard;
+        return context.sinkId === speaker;
+    })()";
+    assert_eq!(program.run(session, both), true);
+    server.wait_for(&["second", "second"]);
+    let back = "(async () => {
+        await audio.setSinkId('');
+        await context.setSinkId({ type: 'none' });
+        return audio.sinkId + context.sinkId.type;
+    })()";
+    assert_eq!(program.run(session, back), "none");
+    server.wait_for(&["first"]);
 }

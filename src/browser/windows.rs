@@ -12,6 +12,7 @@ use sanderling::ad_block::lists::Folders;
 use sanderling::downloads::Downloads;
 use sanderling::extensions::{self, EmptyTab, Extensions, TabPlace};
 use sanderling::proxy::{Proxies, Runner};
+use sanderling_voice::Voice;
 use servo::{ScreenGeometry, Servo, UserContentManager, WebView, WebViewId};
 use servo_url::ImmutableOrigin;
 use url::Url;
@@ -19,16 +20,21 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 
 use super::extension_moves::Moves;
 use super::moving_tabs::Travel;
+use super::own_key::OwnKey;
 use super::updating::{OpenTabs, Restart};
 use super::{Browser, permissions, pop_ups};
+use crate::avatars::Avatars;
 use crate::ahead::Ahead;
 use crate::address;
+use crate::focus_page;
 use crate::appearance::SystemTheme;
+use crate::focus::Focus;
 use crate::history::{History, News};
 use crate::private;
 use crate::session::Saved;
 use crate::settings::Settings;
 use crate::report_page::Problem;
+use crate::reader::Reading;
 use crate::settings_page::Question;
 use crate::tabs::{TabId, Tabs};
 use crate::text_size::TextSize;
@@ -50,6 +56,8 @@ pub struct Shared {
     pub servo: Servo,
     pub extensions: Rc<Extensions>,
     pub proxies: Proxies,
+    /// None in private windows and while measuring.
+    pub own_key: Option<OwnKey>,
     /// None until there is a window.
     pub proxy_script: RefCell<Option<Runner>>,
     /// Scripts that every page gets.
@@ -74,6 +82,14 @@ pub struct Shared {
     pub news: Cell<Option<Url>>,
     /// Whether a window is telling the user about that it counts, or has.
     pub is_telling: Cell<bool>,
+    /// Reads aloud. None while measuring.
+    pub voice: Option<Voice>,
+    /// Avatars that the user describes. None if nothing can be kept.
+    pub avatars: Option<Avatars>,
+    /// The window whose bar belongs to what is being read.
+    pub read_by: Cell<Option<u64>>,
+    /// The window with the book that is being read, which has buttons of its own.
+    pub book_read_by: Cell<Option<u64>>,
     /// Keeps the files of this version while there are private windows.
     pub _in_use: Option<File>,
     /// Once this is there, all windows close.
@@ -91,16 +107,22 @@ pub struct Shared {
     pub bookmarks_from: Cell<Option<u64>>,
     /// What pages for reporting a problem are about, by the number in their address.
     pub problems: RefCell<Vec<(u64, Problem)>>,
+    /// Stories that are read as books, and how.
+    pub reading: RefCell<Reading>,
     /// What pages with the settings ask, and those for reporting a problem.
     pub questions: Receiver<Question>,
     /// Whether they show something that has changed since.
     pub are_settings_stale: Cell<bool>,
     /// The page that is loaded before the user opens it.
     pub ahead: Rc<Ahead>,
+    /// Whether `next_page` is at work.
+    pub prepares_pages: bool,
     /// Extensions on their way from other browsers.
     pub moves: Moves,
     /// The tab that the mouse is taking from one window to another.
     pub travelling: RefCell<Option<Travel>>,
+    /// What the user wants to keep to.
+    pub focus: Focus,
 }
 
 pub enum Wish {
@@ -386,6 +408,10 @@ impl extensions::Tabs for Windows {
 impl Browser {
     /// Opens a window, of the same kind as this one or a private one. None is an empty tab.
     pub(super) fn open_window(&self, url: Option<Url>, is_private: bool) {
+        if is_private && self.shared.focus.is_on() {
+            // It would know nothing of the work.
+            return self.shared.wish(Wish::Window(self.start(Some(focus_page::address()), None)));
+        }
         self.shared.wish(match (is_private, private::is_private()) {
             (true, false) => Wish::Private(url),
             (false, true) => Wish::Normal(url),

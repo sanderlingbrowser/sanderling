@@ -4,7 +4,7 @@
 
 //! The interface to the `paint` crate, which helps to break dependency cycles.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 use std::fmt::{Debug, Error, Formatter};
 
@@ -39,13 +39,12 @@ use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{
     self, GenericCallback, GenericSender, GenericSharedMemory, SendError,
 };
-pub use webrender_api::ExternalImageSource;
+pub use webrender_api::{ExternalImageSource, PipelineId as WebRenderPipelineId};
 use webrender_api::units::{DevicePixel, LayoutVector2D, TexelRect};
 use webrender_api::{
     BuiltDisplayList, BuiltDisplayListDescriptor, ExternalImage, ExternalImageData,
     ExternalImageHandler, ExternalImageId, ExternalScrollId, FontInstanceFlags, FontInstanceKey,
-    FontKey, ImageData, ImageDescriptor, ImageKey, NativeFontHandle,
-    PipelineId as WebRenderPipelineId,
+    FontKey, IdNamespace, ImageData, ImageDescriptor, ImageKey, NativeFontHandle,
 };
 
 use crate::viewport_description::ViewportDescription;
@@ -111,6 +110,41 @@ pub enum VisibleArea {
 
 /// Sanderling: how many image keys can be asked for at once.
 pub const MAX_IMAGE_KEYS: usize = 1024;
+
+/// Sanderling: the names of images and fonts that the painter has given to one page process. The browser notes
+/// here whose they are before the process hears of them.
+#[derive(Clone, Default)]
+pub struct OwnKeys(Arc<Mutex<BTreeMap<(IdNamespace, u32), u32>>>);
+
+impl OwnKeys {
+    /// Images and fonts are counted together. Names that follow each other, as they nearly always
+    /// do, take the room of one: from the first to the last.
+    pub fn add(&self, space: IdNamespace, number: u32) {
+        let mut keys = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some((&(its_space, _), last)) = keys.range_mut(..=(space, number)).next_back() &&
+            its_space == space
+        {
+            if number <= *last {
+                return;
+            }
+            if number - 1 == *last {
+                *last = number;
+                return;
+            }
+        }
+        keys.insert((space, number), number);
+    }
+
+    pub fn has(&self, space: IdNamespace, number: u32) -> bool {
+        let keys = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let before = keys.range(..=(space, number)).next_back();
+        before.is_some_and(|(&(its_space, _), last)| its_space == space && number <= *last)
+    }
+
+    pub fn has_image(&self, key: &ImageKey) -> bool {
+        self.has(key.0, key.1)
+    }
+}
 
 /// Messages from (or via) the constellation thread to `Paint`.
 #[derive(Deserialize, IntoStaticStr, Serialize)]
@@ -180,15 +214,30 @@ pub enum PaintMessage {
     GenerateFrame(Vec<WebViewId>),
     /// Create a new image key. The result will be returned via the
     /// provided channel sender.
-    GenerateImageKey(WebViewId, GenericSender<ImageKey>),
+    /// Sanderling: the browser adds whose it will be, if a page process asks. This is never sent.
+    GenerateImageKey(WebViewId, GenericSender<ImageKey>, #[serde(skip)] Option<OwnKeys>),
     /// Sanderling: the same for a canvas with WebGL or WebGPU. Their processes get no other names.
     /// The number proves that it got this one, see [`WebRenderExternalImageIdManager::expect_webgl_key`].
-    GenerateWebGLImageKey(WebViewId, Drawer, GenericSender<(ImageKey, u64)>),
+    GenerateWebGLImageKey(
+        WebViewId,
+        Drawer,
+        GenericSender<(ImageKey, u64)>,
+        #[serde(skip)] Option<OwnKeys>,
+    ),
     /// Sanderling: create this many image keys, but at most [`MAX_IMAGE_KEYS`].
-    GenerateImageKeys(WebViewId, usize, GenericSender<Vec<ImageKey>>),
+    GenerateImageKeys(
+        WebViewId,
+        usize,
+        GenericSender<Vec<ImageKey>>,
+        #[serde(skip)] Option<OwnKeys>,
+    ),
     /// The same as the above but it will be forwarded to the pipeline instead
     /// of send via a channel.
-    GenerateImageKeysForPipeline(WebViewId, PipelineId),
+    GenerateImageKeysForPipeline(WebViewId, PipelineId, #[serde(skip)] Option<OwnKeys>),
+    /// Sanderling: this process draws into an image that another one has asked for, and has handed
+    /// over with its proof (see [`WebRenderExternalImageIdManager::is_proof`]): the canvas of a page
+    /// whose `OffscreenCanvas` was sent elsewhere. Only for the browser's check of page processes.
+    TakeOverImage(ImageKey, u64),
     /// Perform a resource update operation.
     UpdateImages(PainterId, SmallVec<[ImageUpdate; 1]>),
     /// Pause all pipeline display list processing for the given pipeline until the
@@ -424,7 +473,7 @@ impl CrossProcessPaintApi {
     pub fn generate_image_key_blocking(&self, webview_id: WebViewId) -> Option<ImageKey> {
         let (sender, receiver) = generic_channel::channel().unwrap();
         self.0
-            .send(PaintMessage::GenerateImageKey(webview_id, sender))
+            .send(PaintMessage::GenerateImageKey(webview_id, sender, None))
             .ok()?;
         receiver.recv().ok()
     }
@@ -438,7 +487,7 @@ impl CrossProcessPaintApi {
     ) -> Option<(ImageKey, u64)> {
         let (sender, receiver) = generic_channel::channel()?;
         self.0
-            .send(PaintMessage::GenerateWebGLImageKey(webview_id, drawer, sender))
+            .send(PaintMessage::GenerateWebGLImageKey(webview_id, drawer, sender, None))
             .ok()?;
         receiver.recv().ok()
     }
@@ -452,7 +501,7 @@ impl CrossProcessPaintApi {
         let Some((sender, receiver)) = generic_channel::channel() else {
             return vec![];
         };
-        let message = PaintMessage::GenerateImageKeys(webview_id, count, sender);
+        let message = PaintMessage::GenerateImageKeys(webview_id, count, sender, None);
         if self.0.send(message).is_err() {
             return vec![];
         }
@@ -466,8 +515,16 @@ impl CrossProcessPaintApi {
         if let Err(e) = self.0.send(PaintMessage::GenerateImageKeysForPipeline(
             webview_id,
             pipeline_id,
+            None,
         )) {
             warn!("Could not send image keys to Paint {}", e);
+        }
+    }
+
+    /// Added for Sanderling: see [`PaintMessage::TakeOverImage`].
+    pub fn take_over_image(&self, key: ImageKey, proof: u64) {
+        if let Err(error) = self.0.send(PaintMessage::TakeOverImage(key, proof)) {
+            warn!("Error taking over an image: {error}");
         }
     }
 
@@ -726,6 +783,12 @@ impl WebRenderExternalImageIdManager {
     /// Sanderling: whether there still is an image with this name that WebGPU has made.
     pub fn is_webgpu_key(&self, key: &ImageKey) -> bool {
         self.0.read().webgpu_keys.contains(key)
+    }
+
+    /// Sanderling: whether this is the proof for the name, which only the page that it is for gets,
+    /// and whoever that page gives it to.
+    pub fn is_proof(&self, key: &ImageKey, proof: u64) -> bool {
+        self.0.read().proof(key) == proof
     }
 
     /// Sanderling: an image with this name is gone. Those of canvases that were transferred to a
@@ -1073,5 +1136,23 @@ mod tests {
         // Another browser has other proofs.
         let elsewhere = WebRenderExternalImageIdManager::default();
         assert_ne!(elsewhere.expect_webgl_key(mine, Drawer::WebGl), proof);
+    }
+
+    #[test]
+    fn names_that_follow_each_other_take_little_room() {
+        let keys = OwnKeys::default();
+        let [space, other] = [1, 2].map(IdNamespace);
+        for number in (1..=1000).chain([5, 2000, 1999, 1001, 2000]) {
+            keys.add(space, number);
+        }
+        keys.add(other, 0);
+        for number in [1, 500, 1000, 1001, 1999, 2000] {
+            assert!(keys.has(space, number), "{number}");
+        }
+        for number in [0, 1002, 1998, 2001, u32::MAX] {
+            assert!(!keys.has(space, number), "{number}");
+        }
+        assert!(keys.has(other, 0) && !keys.has(other, 1) && !keys.has(IdNamespace(3), 1));
+        assert!(keys.0.lock().unwrap().len() <= 4);
     }
 }

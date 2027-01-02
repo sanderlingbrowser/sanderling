@@ -6,12 +6,16 @@
 //! https://drafts.csswg.org/css-values-5/#arbitrary-substitution-function
 
 pub mod attr;
+pub mod dashed;
 pub mod env;
+pub mod if_function;
+pub mod inherit;
 pub mod var;
 
 use crate::custom_properties::{
     ComputedSubstitutionFunctions, ComputedValue, Name, VariableValue, compute_value,
 };
+use crate::Atom;
 use crate::derives::*;
 use crate::dom::AttributeTracker;
 use crate::parser::{Parse, ParserContext};
@@ -34,7 +38,10 @@ use strum_macros::VariantNames;
 use style_traits::{ParseError, ParsingMode, StyleParseErrorKind};
 
 pub use self::attr::AttrFunction;
+pub use self::dashed::DashedFunction;
 pub use self::env::EnvFunction;
+pub use self::if_function::IfFunction;
+pub use self::inherit::InheritFunction;
 pub use self::var::VarFunction;
 
 /// Substitution function name.
@@ -47,6 +54,10 @@ pub enum SubstitutionFunctionKind {
     Env,
     /// DOM attribute
     Attr,
+    /// Added for Sanderling: the first value whose condition is true
+    If,
+    /// Added for Sanderling: the value of the parent
+    Inherit,
 }
 
 /// Context for parsing an arbitrary substitution function.
@@ -175,7 +186,12 @@ fn parse_optional_fallback(
         // tokens, but make sure to not consume tokens that would otherwise be
         // invalid, by calling reset().
         let mut ignored_references = References::default();
-        parse_declaration_value_block(input, context, &mut ignored_references)?;
+        parse_declaration_value_block(
+            input,
+            context,
+            &mut ignored_references,
+            EndAt::EndOfBlock,
+        )?;
         input.reset(&state);
         Ok(None)
     }
@@ -190,8 +206,17 @@ pub fn parse_declaration_value(
 ) -> Result<(TokenSerializationType, TokenSerializationType), ParseError> {
     input.parse_until_before(
         Delimiter::Bang | Delimiter::Semicolon | additional_delimiters,
-        |input| parse_declaration_value_block(input, context, references),
+        |input| parse_declaration_value_block(input, context, references, EndAt::EndOfBlock),
     )
+}
+
+/// Where `parse_declaration_value_block` ends.
+#[derive(Clone, Copy, PartialEq)]
+enum EndAt {
+    /// At the end of the block.
+    EndOfBlock,
+    /// Before the first colon that is not inside of other brackets. A semicolon is an error.
+    Colon,
 }
 
 /// Like parse_declaration_value, but accept `!` and `;` since they are only invalid at the top level.
@@ -199,12 +224,27 @@ fn parse_declaration_value_block(
     input: &mut Parser,
     context: &mut SubstitutionParserContext,
     references: &mut References,
+    end_at: EndAt,
 ) -> Result<(TokenSerializationType, TokenSerializationType), ParseError> {
     let mut is_first = true;
     let mut first_token_type = TokenSerializationType::Nothing;
     let mut last_token_type = TokenSerializationType::Nothing;
     let mut prev_reference_index: Option<usize> = None;
     loop {
+        if end_at == EndAt::Colon {
+            let state = input.state();
+            let ends = match input.next_including_whitespace_and_comments() {
+                Ok(Token::Colon) => true,
+                Ok(Token::Semicolon) | Err(_) => {
+                    return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+                },
+                Ok(_) => false,
+            };
+            input.reset(&state);
+            if ends {
+                break;
+            }
+        }
         let token_start = input.position();
         let Ok(token) = input.next_including_whitespace_and_comments() else {
             break;
@@ -222,7 +262,12 @@ fn parse_declaration_value_block(
             ($closing:expr) => {{
                 let mut inner_end_position = None;
                 let result = input.parse_nested_block(|input| {
-                    let result = parse_declaration_value_block(input, context, references)?;
+                    let result = parse_declaration_value_block(
+                        input,
+                        context,
+                        references,
+                        EndAt::EndOfBlock,
+                    )?;
                     inner_end_position = Some(input.position());
                     Ok(result)
                 })?;
@@ -270,12 +315,18 @@ fn parse_declaration_value_block(
             },
             Token::Function(ref name) => {
                 let substitution_kind = SubstitutionFunctionKind::from_ident(name).ok();
-                if let Some(substitution_kind) = substitution_kind {
+                let dashed = crate::custom_properties::parse_name(name).ok().map(Atom::from);
+                if substitution_kind.is_some() || dashed.is_some() {
                     let start = token_start.byte_index() - context.input_start.byte_index();
                     let mut input_end_position = None;
                     let function = input.parse_nested_block(|input| {
-                        let function =
-                            SubstitutionFunction::parse(substitution_kind, input, context)?;
+                        let function = match (substitution_kind, dashed) {
+                            (Some(kind), _) => SubstitutionFunction::parse(kind, input, context)?,
+                            (None, Some(name)) => SubstitutionFunction::Dashed(
+                                DashedFunction::parse(name, input, context)?,
+                            ),
+                            (None, None) => unreachable!(),
+                        };
                         input.expect_exhausted()?;
                         input_end_position = Some(input.position());
                         Ok(function)
@@ -445,6 +496,12 @@ pub enum SubstitutionFunction {
     Env(EnvFunction),
     /// An `attr()` reference.
     Attr(AttrFunction),
+    /// An `if()` function.
+    If(IfFunction),
+    /// An `inherit()` function.
+    Inherit(InheritFunction),
+    /// Added for Sanderling: a function that `@function` defines.
+    Dashed(DashedFunction),
 }
 
 impl SubstitutionFunction {
@@ -459,6 +516,10 @@ impl SubstitutionFunction {
             SubstitutionFunctionKind::Var => Self::Var(VarFunction::parse(input, context)?),
             SubstitutionFunctionKind::Env => Self::Env(EnvFunction::parse(input, context)?),
             SubstitutionFunctionKind::Attr => Self::Attr(AttrFunction::parse(input, context)?),
+            SubstitutionFunctionKind::If => Self::If(IfFunction::parse(input, context)?),
+            SubstitutionFunctionKind::Inherit => {
+                Self::Inherit(InheritFunction::parse(input, context)?)
+            },
         })
     }
 
@@ -466,9 +527,11 @@ impl SubstitutionFunction {
     #[inline]
     pub fn reference_flags(&self) -> ReferenceFlags {
         match self {
-            Self::Var(..) => ReferenceFlags::VAR,
+            Self::Var(..) | Self::Inherit(..) | Self::Dashed(..) => ReferenceFlags::VAR,
             Self::Env(..) => ReferenceFlags::ENV,
             Self::Attr(..) => ReferenceFlags::ATTR,
+            // What its conditions depend on has to be worked out before, as for `var()`.
+            Self::If(function) => ReferenceFlags::VAR | function.condition_flags(),
         }
     }
 
@@ -481,6 +544,9 @@ impl SubstitutionFunction {
             Self::Var(function) => function.replace(source, context),
             Self::Env(function) => function.replace(source, context),
             Self::Attr(function) => function.replace(source, context),
+            Self::If(function) => function.replace(source, context),
+            Self::Inherit(function) => function.replace(source, context),
+            Self::Dashed(function) => function.replace(source, context),
         }
     }
 
@@ -494,6 +560,9 @@ impl SubstitutionFunction {
             Self::Var(function) => function.for_each_unparsed_value(f),
             Self::Env(function) => function.for_each_unparsed_value(f),
             Self::Attr(function) => function.for_each_unparsed_value(f),
+            Self::If(function) => function.for_each_unparsed_value(f),
+            Self::Inherit(function) => function.for_each_unparsed_value(f),
+            Self::Dashed(function) => function.for_each_unparsed_value(f),
         }
     }
 }
@@ -752,6 +821,12 @@ pub struct SubstitutionReplacementContext<'a, 'b, 'c, 't> {
     pub attribute_tracker: &'b mut AttributeTracker<'t>,
     /// The custom properties currently being resolved, for cycle detection.
     pub seen: SmallVec<[Name; 8]>,
+    /// Added for Sanderling: whether this is inside of a function that `@function` defines.
+    pub in_function: bool,
+    /// In a function, the custom properties as its caller sees them.
+    pub caller: Option<&'a ComputedSubstitutionFunctions>,
+    /// In a function, its custom properties that refer to themselves.
+    pub cyclic: Vec<Name>,
 }
 
 impl<'a, 'b, 'c, 't> SubstitutionReplacementContext<'a, 'b, 'c, 't> {
@@ -770,6 +845,9 @@ impl<'a, 'b, 'c, 't> SubstitutionReplacementContext<'a, 'b, 'c, 't> {
             computed_context,
             attribute_tracker,
             seen: SmallVec::new(),
+            in_function: false,
+            caller: None,
+            cyclic: Vec::new(),
         }
     }
 

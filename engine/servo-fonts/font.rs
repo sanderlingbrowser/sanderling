@@ -1255,6 +1255,28 @@ impl FontGroup {
             self.ascii_font.get() == Some(font)
     }
 
+    /// Added for Sanderling: how many bytes at the start of `text` are printable ASCII characters for
+    /// which [`Self::is_known_ascii_font`] is true.
+    pub fn known_ascii_length(&self, text: &str, font: &FontRef) -> usize {
+        if self.ascii_font.get() != Some(font) {
+            return 0;
+        }
+        let bits = [0, 1].map(|index| self.ascii_characters[index].load(Ordering::Acquire));
+        let bytes = text.as_bytes();
+        let length = bytes
+            .iter()
+            .position(|byte| {
+                !matches!(byte, b' '..=b'~') ||
+                    bits[usize::from(byte / 64)] & (1 << (byte % 64)) == 0
+            })
+            .unwrap_or(bytes.len());
+        // What follows the last one can turn it into an emoji.
+        match bytes.get(length) {
+            Some(next) if !next.is_ascii() => length.saturating_sub(1),
+            _ => length,
+        }
+    }
+
     /// Finds the first font, or else the first fallback font, which contains a glyph for
     /// `codepoint`. If no such font is found, returns the first available font or fallback font
     /// (which will cause a "glyph not found" character to be rendered). If no font at all can be

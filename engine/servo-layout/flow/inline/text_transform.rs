@@ -377,13 +377,25 @@ impl<'a> TextTransformationIterator<'a> {
     }
 }
 
-/// Added for Sanderling: whether [`TextTransformationIterator`] would give back `text` as it is,
-/// which consists of ASCII characters then. Otherwise the answer may be wrong.
+/// Added for Sanderling: whether nothing is done to this character without `text-transform`, unless it
+/// is white space, and it is not written from right to left.
+fn is_plain(character: char) -> bool {
+    matches!(character,
+        '\0'..='\u{57F}' |
+        '\u{1E00}'..='\u{1FFF}' |
+        '\u{2010}'..='\u{2027}' |
+        '\u{2030}'..='\u{205E}' |
+        '\u{20A0}'..='\u{20CF}' |
+        '\u{2100}'..='\u{214F}')
+}
+
+/// Added for Sanderling: if [`TextTransformationIterator`] would give back `text` as it is, how many
+/// characters it has. There are none from right to left among them then. `None` may be wrong.
 pub(crate) fn stays_the_same(
     text: &str,
     style: &ComputedValues,
     trim_leading_white_space: bool,
-) -> bool {
+) -> Option<Utf32CodeUnits> {
     let text_transform = style.get_text_transform();
     if *style.get__webkit_text_security() != WebKitTextSecurity::None ||
         text_transform.case() != TextTransformCase::None ||
@@ -391,18 +403,18 @@ pub(crate) fn stays_the_same(
             TextTransform::MATH_AUTO | TextTransform::FULL_WIDTH | TextTransform::FULL_SIZE_KANA,
         )
     {
-        return false;
+        return None;
     }
     // Written like this, the loops look at many bytes at once.
     let bytes = text.as_bytes();
-    match style.slow_clone_white_space_collapse() {
-        WhiteSpaceCollapse::Preserve | WhiteSpaceCollapse::BreakSpaces => bytes
-            .iter()
-            .fold(true, |all, byte| all & (*byte != b'\r') & byte.is_ascii()),
+    let white_space_stays = match style.slow_clone_white_space_collapse() {
+        WhiteSpaceCollapse::Preserve | WhiteSpaceCollapse::BreakSpaces => {
+            bytes.iter().fold(true, |all, byte| all & (*byte != b'\r'))
+        },
         _ => {
             let has_only_spaces = bytes
                 .iter()
-                .fold(true, |all, byte| all & (*byte >= b' ') & byte.is_ascii());
+                .fold(true, |all, byte| all & (*byte >= b' '));
             let has_double_spaces = || {
                 bytes
                     .iter()
@@ -413,7 +425,21 @@ pub(crate) fn stays_the_same(
                 !(trim_leading_white_space && bytes.first() == Some(&b' ')) &&
                 !has_double_spaces()
         },
+    };
+    if !white_space_stays {
+        return None;
     }
+    if text.is_ascii() {
+        return Some(Utf32CodeUnits(text.len() as u32));
+    }
+    let mut count = 0;
+    for character in text.chars() {
+        if !is_plain(character) {
+            return None;
+        }
+        count += 1;
+    }
+    Some(Utf32CodeUnits(count))
 }
 
 impl Iterator for TextTransformationIterator<'_> {
@@ -843,8 +869,8 @@ fn test_offsetmap_basic_collapse() {
 fn text_that_stays_the_same_is_recognized() {
     use style::properties::style_structs::Font;
 
-    const PIECES: [&str; 12] = [
-        "a", "word", "Z", " ", " ", "  ", "\n", "\r", "\t", "é", ",", "\u{5d0}",
+    const PIECES: [&str; 14] = [
+        "a", "word", "Z", " ", " ", "  ", "\n", "\r", "\t", "é", ",", "\u{5d0}", "”", "—",
     ];
     let mut state = 1u32;
     let mut random = |below: usize| {
@@ -866,9 +892,9 @@ fn text_that_stays_the_same_is_recognized() {
         for _ in 0..20_000 {
             let text: String = (0..random(7)).map(|_| PIECES[random(PIECES.len())]).collect();
             let trims = random(2) == 0;
-            if !stays_the_same(&text, &style, trims) {
+            let Some(count) = stays_the_same(&text, &style, trims) else {
                 continue;
-            }
+            };
             found += 1;
             let mut map = OffsetMap::default();
             let mut result = String::new();
@@ -877,7 +903,8 @@ fn text_that_stays_the_same_is_recognized() {
                 result.extend(iteration.characters());
             }
             assert_eq!(result, text, "{collapse:?}");
-            assert_eq!(map.total_original_size().0 as usize, text.len());
+            assert_eq!(map.total_original_size(), count);
+            assert_eq!(count.0 as usize, text.chars().count());
             assert!(map.known_positions.len() <= 1, "{text:?}");
         }
     }

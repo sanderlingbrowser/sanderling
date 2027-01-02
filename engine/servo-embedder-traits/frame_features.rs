@@ -2,10 +2,10 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-//! Added for Sanderling: which pages in frames may use cameras, microphones, screens and
-//! the location. This is the
-//! part of <https://w3c.github.io/webappsec-permissions-policy/> that is about these four. All
-//! of them are for the site of the tab alone, unless the pages around a frame say otherwise.
+//! Added for Sanderling: which pages in frames may use cameras, microphones, screens, the location,
+//! the full screen and `fetchLater`, and keep the screen on. This is the part of
+//! <https://w3c.github.io/webappsec-permissions-policy/> that is about these. All but the last are
+//! for the site of the tab alone, unless the pages around a frame say otherwise.
 
 use malloc_size_of_derive::MallocSizeOf;
 use serde::{Deserialize, Serialize};
@@ -21,11 +21,31 @@ pub enum FrameFeature {
     Microphone,
     DisplayCapture,
     Geolocation,
+    Fullscreen,
+    /// <https://fetch.spec.whatwg.org/#dom-permissionspolicy-deferred-fetch>
+    DeferredFetch,
+    /// <https://fetch.spec.whatwg.org/#dom-permissionspolicy-deferred-fetch-minimal>
+    DeferredFetchMinimal,
+    ScreenWakeLock,
+    /// `XMLHttpRequest` that stops the page until the answer is there.
+    SyncXhr,
 }
 
+/// How many [`FrameFeature`]s there are.
+const COUNT: usize = FrameFeature::ALL.len();
+
 impl FrameFeature {
-    const ALL: [Self; 4] =
-        [Self::Camera, Self::Microphone, Self::DisplayCapture, Self::Geolocation];
+    const ALL: [Self; 9] = [
+        Self::Camera,
+        Self::Microphone,
+        Self::DisplayCapture,
+        Self::Geolocation,
+        Self::Fullscreen,
+        Self::DeferredFetch,
+        Self::DeferredFetchMinimal,
+        Self::ScreenWakeLock,
+        Self::SyncXhr,
+    ];
 
     fn named(name: &str) -> Option<Self> {
         Some(match name {
@@ -33,8 +53,22 @@ impl FrameFeature {
             "microphone" => Self::Microphone,
             "display-capture" => Self::DisplayCapture,
             "geolocation" => Self::Geolocation,
+            "fullscreen" => Self::Fullscreen,
+            "deferred-fetch" => Self::DeferredFetch,
+            "deferred-fetch-minimal" => Self::DeferredFetchMinimal,
+            "screen-wake-lock" => Self::ScreenWakeLock,
+            "sync-xhr" => Self::SyncXhr,
             _ => return None,
         })
+    }
+
+    /// Who may use it in a frame that says nothing about it, in a page of this origin.
+    /// <https://w3c.github.io/webappsec-permissions-policy/#default-allowlist>
+    fn default_allowlist(self, origin: &ImmutableOrigin) -> Allowlist {
+        match self {
+            Self::DeferredFetchMinimal | Self::SyncXhr => Allowlist::all(),
+            _ => Allowlist::only(origin),
+        }
     }
 }
 
@@ -107,7 +141,7 @@ impl Allowlist {
 
 /// What the header `Permissions-Policy` of a page says, by [`FrameFeature`]. None if it says nothing.
 #[derive(Clone, Debug, Default, MallocSizeOf, PartialEq)]
-pub struct DeclaredFeatures([Option<Allowlist>; 4]);
+pub struct DeclaredFeatures([Option<Allowlist>; COUNT]);
 
 impl DeclaredFeatures {
     /// `header` is all of them, with commas between, and `origin` that of the page. The header is a
@@ -259,7 +293,7 @@ enum Item<'a> {
 /// What the pages around a frame allow in it. It counts for whatever page is there, so it is kept
 /// with who they allow and not with whether.
 #[derive(Clone, Debug, Default, Deserialize, MallocSizeOf, PartialEq, Serialize)]
-pub struct FrameFeatures([Option<FrameAllowlist>; 4]);
+pub struct FrameFeatures([Option<FrameAllowlist>; COUNT]);
 
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
 struct FrameAllowlist {
@@ -281,7 +315,7 @@ impl FrameFeatures {
         features: Option<&FrameFeatures>,
         declared: &DeclaredFeatures,
     ) -> Self {
-        let mut frame: [Option<Allowlist>; 4] = Default::default();
+        let mut frame: [Option<Allowlist>; COUNT] = Default::default();
         for directive in allow.split(';') {
             let mut words = directive.split_ascii_whitespace();
             let Some(feature) =
@@ -309,7 +343,8 @@ impl FrameFeatures {
         Self(FrameFeature::ALL.map(|feature| {
             is_allowed(feature, origin, features, declared).then(|| FrameAllowlist {
                 declared: declared.0[feature as usize].clone().unwrap_or_else(Allowlist::all),
-                frame: frame[feature as usize].take().unwrap_or_else(|| Allowlist::only(origin)),
+                frame: (frame[feature as usize].take())
+                    .unwrap_or_else(|| feature.default_allowlist(origin)),
             })
         }))
     }
@@ -318,6 +353,20 @@ impl FrameFeatures {
     pub fn allow(&self, feature: FrameFeature, origin: &ImmutableOrigin) -> bool {
         (self.0[feature as usize].as_ref())
             .is_some_and(|lists| lists.declared.matches(origin) && lists.frame.matches(origin))
+    }
+
+    /// Whether a page of any origin that `can_be` in the frame may use it.
+    pub fn may_allow(
+        &self,
+        feature: FrameFeature,
+        can_be: impl Fn(&ImmutableOrigin) -> bool,
+    ) -> bool {
+        self.0[feature as usize].as_ref().is_some_and(|FrameAllowlist { declared, frame }| {
+            // Nobody in particular is named, so it is for the page to say.
+            let is_open = frame.is_for_all || frame.is_for_opaque || !frame.below.is_empty();
+            is_open && *declared != Allowlist::default() ||
+                frame.origins.iter().any(|origin| declared.matches(origin) && can_be(origin))
+        })
     }
 
     /// Takes away what the page around the frame does not have itself. The process of that page has
@@ -346,7 +395,10 @@ pub fn is_allowed(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use FrameFeature::{Camera, DisplayCapture, Geolocation, Microphone};
+    use FrameFeature::{
+        Camera, DeferredFetch, DeferredFetchMinimal, DisplayCapture, Fullscreen, Geolocation,
+        Microphone, SyncXhr,
+    };
 
     fn origin(address: &str) -> ImmutableOrigin {
         ImmutableOrigin::new(&Url::parse(address).unwrap())
@@ -425,6 +477,36 @@ mod tests {
         assert!(!features("camera 'self'").allow(Camera, &sandboxed));
         assert!(features("camera *").allow(Camera, &ImmutableOrigin::new_opaque()));
         assert!(!features("").allow(Camera, &sandboxed));
+    }
+
+    #[test]
+    fn full_screen_and_late_requests() {
+        const TOP: &str = "https://top.test/";
+        const CALL: &str = "https://call.test/";
+        let all = [TOP, CALL, "https://a.call.test/", "https://evilcall.test/"];
+        let nobody: [&str; 0] = [];
+        let nothing = frame("", "");
+        assert_eq!(who(&nothing, Fullscreen), [TOP]);
+        assert_eq!(who(&nothing, DeferredFetch), [TOP]);
+        // Those that all frames have.
+        assert_eq!(who(&nothing, DeferredFetchMinimal), all);
+        assert_eq!(who(&nothing, SyncXhr), all);
+        assert_eq!(who(&frame("", "sync-xhr=()"), SyncXhr), nobody);
+        assert_eq!(who(&frame("sync-xhr 'none'", ""), SyncXhr), nobody);
+        assert!(nothing.allow(DeferredFetchMinimal, &ImmutableOrigin::new_opaque()));
+        assert!(!nothing.allow(DeferredFetch, &ImmutableOrigin::new_opaque()));
+        // What `allowfullscreen` adds comes last, so that `allow` counts.
+        assert_eq!(who(&frame("camera; fullscreen *", ""), Fullscreen), all);
+        assert_eq!(who(&frame("fullscreen 'none'; fullscreen *", ""), Fullscreen), nobody);
+        assert_eq!(who(&frame("fullscreen *", "fullscreen=()"), Fullscreen), nobody);
+        assert_eq!(who(&frame("fullscreen *", "fullscreen=(self)"), Fullscreen), [TOP]);
+        let header = "deferred-fetch=(), deferred-fetch-minimal=()";
+        for feature in [DeferredFetch, DeferredFetchMinimal] {
+            assert_eq!(who(&frame("deferred-fetch; deferred-fetch-minimal", header), feature), nobody);
+            let declared = DeclaredFeatures::parse(header, &origin(TOP));
+            assert!(!is_allowed(feature, &origin(TOP), None, &declared));
+            assert!(is_allowed(feature, &origin(TOP), None, &DeclaredFeatures::default()));
+        }
     }
 
     #[test]

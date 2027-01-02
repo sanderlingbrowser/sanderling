@@ -22,8 +22,7 @@ pub(crate) fn execute_insert_horizontal_rule_command(
 ) -> bool {
     // Step 1. Let start node, start offset, end node, and end offset be the active range's start and end nodes and offsets.
     let mut active_range = selection
-        .active_range(cx)
-        .expect("Must always have an active range");
+        .expect_active_range(cx);
     let mut start_node = active_range.start_container();
     let mut start_offset = active_range.start_offset();
     let mut end_node = active_range.end_container();
@@ -70,8 +69,7 @@ pub(crate) fn execute_insert_horizontal_rule_command(
     );
 
     active_range = selection
-        .active_range(cx)
-        .expect("Must always have an active range");
+        .expect_active_range(cx);
 
     // Step 7. If the active range's start node is neither editable nor an editing host, return true.
     if !active_range.start_container().is_editable_or_editing_host() {
@@ -93,8 +91,7 @@ pub(crate) fn execute_insert_horizontal_rule_command(
             unreachable!("Should always be able to collapse the selection.");
         }
         active_range = selection
-            .active_range(cx)
-            .expect("Must always have an active range");
+            .expect_active_range(cx);
     }
 
     // Step 9. If the active range's start node is a Text node and its start offset is the length of its start node,
@@ -114,8 +111,7 @@ pub(crate) fn execute_insert_horizontal_rule_command(
             unreachable!("Should always be able to collapse the selection.");
         }
         active_range = selection
-            .active_range(cx)
-            .expect("Must always have an active range");
+            .expect_active_range(cx);
     }
 
     // Step 10. Let hr be the result of calling createElement("hr") on the context object.

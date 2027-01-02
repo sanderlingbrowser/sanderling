@@ -103,13 +103,15 @@ if (navigator.gpu) run(); else state = "none";
 /// A worker with a device of its own, which hears of its errors and of its end.
 const WORKER: &str = r#"
 var worker = [];
-new Worker(URL.createObjectURL(new Blob([`(async () => {
+var helper = new Worker(URL.createObjectURL(new Blob([`(async () => {
     const adapter = await navigator.gpu.requestAdapter();
-    const device = await adapter.requestDevice();
+    // Nobody hears of a device that has been collected.
+    const device = self.device = await adapter.requestDevice();
     device.lost.then((info) => postMessage(info.message));
     device.onuncapturederror = (event) => postMessage(event.error.constructor.name);
     device.createBuffer({ size: 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.STORAGE });
-})().catch((error) => postMessage(String(error)))`]))).onmessage = (event) => worker.push(event.data);
+})().catch((error) => postMessage(String(error)))`])));
+helper.onmessage = (event) => worker.push(event.data);
 1"#;
 
 fn serve() -> u16 {
@@ -143,7 +145,7 @@ fn serve() -> u16 {
 fn wait_until(servo: &Servo, what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(30);
     while !done() {
-        assert!(Instant::now() < deadline, "timed out: {what}");
+        assert!(Instant::now() < deadline, "timed out: {what}, with {:?}", graphics());
         servo.spin_event_loop();
         thread::sleep(Duration::from_millis(5));
     }
@@ -294,18 +296,15 @@ fn webgpu_draws_in_a_process_for_each_site() {
 
     // The browser does not wait for a process that takes in nothing more, whatever the page asks it
     // for. Pages of other sites open as before, and this one can be closed.
-    let signal = |signal: &str| {
-        let sent = std::process::Command::new("kill").args([signal, &now[0]]).status();
-        assert!(sent.unwrap().success());
-    };
-    signal("-STOP");
+    let stopped = std::process::Command::new("kill").args(["-STOP", &now[0]]).status();
+    assert!(stopped.unwrap().success());
     let many = "for (let i = 0; i < 5000; i++) navigator.gpu.requestAdapter(); 1";
     assert_eq!(ask(&servo, &first, many), Some(1.0));
     let third = open("localhost", "");
     assert_eq!(wait_for_state(&third), "drawing");
     drop(first);
     wait_until(&servo, "the third site", || is_red(&third));
-    signal("-CONT");
+    // It cannot end by itself, so the browser does it.
     wait_until(&servo, "the end of the first", || !graphics().contains(&now[0]));
 
     drop(third);

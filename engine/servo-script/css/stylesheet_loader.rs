@@ -302,18 +302,25 @@ impl StylesheetContext {
             },
             StylesheetContextSource::Import(import_rule) => {
                 let mut guard = document.style_shared_author_lock().write();
-                import_rule.write_with(&mut guard).stylesheet = ImportSheet::Sheet(stylesheet);
+                let import_rule = import_rule.write_with(&mut guard);
+                import_rule.stylesheet = ImportSheet::Sheet(stylesheet);
+                import_rule.origin_clean = self.origin_clean;
             },
         }
 
+        let is_link = matches!(self.source, StylesheetContextSource::LinkElement);
         if let Some(ref shadow_root) = self.shadow_root {
             shadow_root.root().invalidate_stylesheets(cx.no_gc());
-        } else if matches!(self.source, StylesheetContextSource::LinkElement) {
+        } else if is_link {
             document.note_stylesheet_change(cx.no_gc());
         } else {
             document.invalidate_stylesheets(cx.no_gc());
         }
-        owner.set_origin_clean(cx, self.origin_clean);
+        // Changed for Sanderling: an import does not change whether scripts may read the sheet that
+        // it is in. It made foreign sheets readable that import one of the page's own.
+        if is_link {
+            owner.set_origin_clean(cx, self.origin_clean);
+        }
 
         // Remaining steps are a combination of
         // https://html.spec.whatwg.org/multipage/#link-type-stylesheet%3Aprocess-the-linked-resource
@@ -633,9 +640,18 @@ impl StyleStylesheetLoader for ElementStylesheetLoader<'_> {
         supports: Option<ImportSupportsCondition>,
         layer: ImportLayer,
     ) -> Arc<Locked<ImportRule>> {
+        // Sanderling: Documents that are never shown, such as those of a `DOMParser`, load nothing.
+        let is_shown = match self {
+            ElementStylesheetLoader::Synchronous { element } => {
+                element.owner_document().has_browsing_context()
+            },
+            // The sheet itself was loaded for a page.
+            ElementStylesheetLoader::Asynchronous(_) => true,
+        };
         // Ensure the supports conditions for this @import are true, if not, refuse to load
-        if supports.as_ref().is_some_and(|s| !s.enabled) {
+        if !is_shown || supports.as_ref().is_some_and(|s| !s.enabled) {
             return Arc::new(lock.wrap(ImportRule {
+                origin_clean: true,
                 url,
                 stylesheet: ImportSheet::new_refused(),
                 supports,
@@ -648,6 +664,7 @@ impl StyleStylesheetLoader for ElementStylesheetLoader<'_> {
             Some(url) => url,
             None => {
                 return Arc::new(lock.wrap(ImportRule {
+                    origin_clean: true,
                     url,
                     stylesheet: ImportSheet::new_refused(),
                     supports,
@@ -658,6 +675,7 @@ impl StyleStylesheetLoader for ElementStylesheetLoader<'_> {
         };
 
         let import_rule = Arc::new(lock.wrap(ImportRule {
+            origin_clean: true,
             url,
             stylesheet: ImportSheet::new_pending(),
             supports,

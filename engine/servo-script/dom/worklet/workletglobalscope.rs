@@ -71,6 +71,10 @@ pub(crate) struct WorkletGlobalScope {
     #[no_trace]
     origin: MutableOrigin,
 
+    /// Sanderling: that of the page, with which it can share memory.
+    #[no_trace]
+    page_origin: ImmutableOrigin,
+
     /// The [`TaskManager`] for this [`WorkletGlobalScope`].
     #[conditional_malloc_size_of]
     task_manager: Rc<TaskManager>,
@@ -181,6 +185,7 @@ impl WorkletGlobalScope {
                 }),
             )),
             origin: MutableOrigin::new(ImmutableOrigin::new_opaque()),
+            page_origin: init.page_origin.clone(),
             closing,
             module_map: Default::default(),
             policy_container: Default::default(),
@@ -208,6 +213,10 @@ impl WorkletGlobalScope {
         &self,
     ) -> &DomRefCell<HashMapTracedValues<ModuleRequest, ModuleStatus>> {
         &self.module_map
+    }
+
+    pub(crate) fn page_origin(&self) -> &ImmutableOrigin {
+        &self.page_origin
     }
 
     pub(crate) fn origin(&self) -> MutableOrigin {
@@ -261,6 +270,7 @@ impl From<&Window> for WorkletGlobalScopeInit {
         let global_scope = window.as_global_scope();
 
         WorkletGlobalScopeInit {
+            page_origin: window.origin().immutable().clone(),
             to_script_thread_sender: window.main_thread_script_chan().clone(),
             resource_threads: global_scope.resource_threads().clone(),
             storage_threads: global_scope.storage_threads().clone(),
@@ -310,6 +320,8 @@ pub(crate) struct WorkletGlobalScopeInit {
     pub(crate) inherited_upgrade_insecure_navigations_set: HashSet<UpgradeInsecureNavigations>,
     /// Sanderling: for an audio worklet
     pub(crate) audio: Option<Arc<AudioWorkletShared>>,
+    /// Sanderling: see [`WorkletGlobalScope::page_origin`]
+    pub(crate) page_origin: ImmutableOrigin,
 }
 
 /// <https://drafts.css-houdini.org/worklets/#worklet-global-scope-type>

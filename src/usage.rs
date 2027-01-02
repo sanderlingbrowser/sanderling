@@ -45,6 +45,8 @@ struct Record {
     first_day: Option<String>,
     /// When it was counted last.
     last_day: Option<String>,
+    /// Whether the user does not want it, in whatever profile that was said.
+    is_off: bool,
 }
 
 /// All that is ever sent.
@@ -64,6 +66,10 @@ struct Report {
 }
 
 impl Record {
+    fn read(path: &Path) -> Option<Self> {
+        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    }
+
     /// The report for this day. None if it has been counted.
     fn report(&self, today: NaiveDate, version: &str) -> Option<Report> {
         let last = self.last_day.as_deref().and_then(day);
@@ -125,9 +131,7 @@ impl Usage {
             || std::env::var_os("CI").is_some();
         let version = version().filter(|_| !is_test)?;
         let path = data.join(FILE);
-        let saved = std::fs::read(&path).ok();
-        let record = saved.and_then(|text| serde_json::from_slice(&text).ok());
-        let record = record.unwrap_or_else(|| {
+        let record = Record::read(&path).unwrap_or_else(|| {
             let record = Record {
                 is_new,
                 ..Record::default()
@@ -141,8 +145,8 @@ impl Usage {
             version,
             downloader,
             path,
+            is_on: Arc::new(AtomicBool::new(is_on && !record.is_off)),
             record: Arc::new(Mutex::new(record)),
-            is_on: Arc::new(AtomicBool::new(is_on)),
             is_sending: Arc::default(),
             next: Mutex::default(),
         })
@@ -155,11 +159,20 @@ impl Usage {
 
     /// The user has seen the note.
     pub fn told(&self) {
-        let mut record = lock(&self.record);
+        let mut record = self.newest();
         record.is_told = true;
         record.save(&self.path);
         drop(record);
         *lock(&self.next) = None;
+    }
+
+    /// What another profile, which is a process of its own, may have written since.
+    fn newest(&self) -> MutexGuard<'_, Record> {
+        let mut record = lock(&self.record);
+        if let Some(newest) = Record::read(&self.path) {
+            *record = newest;
+        }
+        record
     }
 
     pub fn is_on(&self) -> bool {
@@ -168,6 +181,10 @@ impl Usage {
 
     pub fn turn(&self, is_on: bool) {
         self.is_on.store(is_on, Ordering::Relaxed);
+        let mut record = self.newest();
+        record.is_off = !is_on;
+        record.save(&self.path);
+        drop(record);
         *lock(&self.next) = None;
     }
 
@@ -183,7 +200,13 @@ impl Usage {
             return;
         }
         let today = Utc::now().date_naive();
-        let Some(report) = lock(&self.record).report(today, &self.version) else {
+        let record = self.newest();
+        if record.is_off {
+            return self.is_on.store(false, Ordering::Relaxed);
+        }
+        let report = record.report(today, &self.version);
+        drop(record);
+        let Some(report) = report else {
             return;
         };
         let Ok(text) = serde_json::to_string(&report) else {

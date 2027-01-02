@@ -567,8 +567,10 @@ impl Selection {
     }
 
     pub(crate) fn expect_active_range(&self, cx: &mut JSContext) -> DomRoot<Range> {
+        // Sanderling: Some changes of a command let scripts run, such as a frame that moves, and they
+        // can take the selection away. What is left of the command then does nothing of use.
         self.active_range(cx)
-            .expect("Should always have an active range")
+            .unwrap_or_else(|| Range::new_with_doc(cx, &self.document, None))
     }
 
     pub(crate) fn set_visible_selection_dirty(&self) {

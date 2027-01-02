@@ -31,10 +31,12 @@ use crate::gecko_bindings::structs::{CSSPropertyId, NonCustomCSSPropertyId, RefP
 use crate::logical_geometry::WritingMode;
 use crate::parser::ParserContext;
 use crate::stylesheets::{CssRuleType, CssRuleTypes, Origin};
+use crate::stylesheets::function_rule;
+use crate::substitution::dashed::may_have_dashed_function;
 use crate::stylist::Stylist;
 use crate::substitution::{self, SubstitutionFunctionKind, SubstitutionResult};
 use crate::typed_om::{ToTyped, TypedValue};
-use crate::values::{computed, serialize_atom_name};
+use crate::values::computed;
 use arrayvec::{ArrayVec, Drain as ArrayVecDrain};
 use cssparser::{Parser, match_ignore_ascii_case};
 use servo_arc::Arc;
@@ -382,10 +384,7 @@ impl ToCss for PropertyId {
     {
         match *self {
             PropertyId::NonCustom(id) => dest.write_str(id.name()),
-            PropertyId::Custom(ref name) => {
-                dest.write_str("--")?;
-                serialize_atom_name(name, dest)
-            },
+            PropertyId::Custom(ref name) => function_rule::serialize_name(name, dest),
         }
     }
 }
@@ -535,7 +534,12 @@ impl PropertyId {
         match self.non_custom_id() {
             // Custom properties are allowed everywhere, except `position-try`.
             None => !rule_types.contains(CssRuleType::PositionTry),
-            Some(id) => id.allowed_in_rule(rule_types),
+            Some(id) => {
+                // `@supports` in a function asks for declarations of style rules.
+                (!rule_types.contains(CssRuleType::Function)
+                    || rule_types.contains(CssRuleType::Style))
+                    && id.allowed_in_rule(rule_types)
+            },
         }
     }
 
@@ -853,7 +857,11 @@ fn parse_non_custom_property_declaration_value_into(
     }
     saw_arbitrary_substitution_functions =
         saw_arbitrary_substitution_functions || input.seen_arbitrary_substitution_functions();
-    if !saw_arbitrary_substitution_functions || invalid {
+    if invalid ||
+        (!saw_arbitrary_substitution_functions &&
+            // Added for Sanderling: functions from `@function`.
+            !may_have_dashed_function(input.slice_from(start_pos)))
+    {
         return Err(err);
     }
     input.reset(start);
@@ -1109,10 +1117,7 @@ impl<'a> ToCss for PropertyDeclarationId<'a> {
     {
         match *self {
             PropertyDeclarationId::Longhand(id) => dest.write_str(id.name()),
-            PropertyDeclarationId::Custom(name) => {
-                dest.write_str("--")?;
-                serialize_atom_name(name, dest)
-            },
+            PropertyDeclarationId::Custom(name) => function_rule::serialize_name(name, dest),
         }
     }
 }
@@ -1164,6 +1169,9 @@ impl<'a> PropertyDeclarationId<'a> {
     pub fn name(&self) -> Cow<'static, str> {
         match *self {
             PropertyDeclarationId::Longhand(id) => id.name().into(),
+            PropertyDeclarationId::Custom(name) if name == function_rule::result_name() => {
+                "result".into()
+            },
             PropertyDeclarationId::Custom(name) => {
                 let mut s = String::new();
                 write!(&mut s, "--{}", name).unwrap();

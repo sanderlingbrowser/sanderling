@@ -373,7 +373,12 @@ impl TextRunSegment {
                     style.word_break == WordBreak::BreakWord)
         };
         let mut character_range_start = self.character_range.start;
+        // Sanderling: the runs before this one are on the line already.
+        let mut next_run = 0;
         for (run_index, run) in self.runs.iter().enumerate() {
+            if run_index < next_run {
+                continue;
+            }
             let new_character_range_end = character_range_start + run.character_count();
 
             // Break before each unbreakable run in this TextRun, except the first unless the
@@ -383,6 +388,19 @@ impl TextRunSegment {
             }
 
             let run_start = text_run.run_data.character_range_in_ifc_text.start;
+            if let Some((count, joined)) = ifc.words_that_fit(&self.runs[run_index..]) {
+                let end = character_range_start + joined.character_count();
+                ifc.push_shaped_text_slice_to_unbreakable_segment(
+                    joined,
+                    text_run,
+                    &self.info,
+                    character_range_start - run_start..end - run_start,
+                );
+                character_range_start = end;
+                next_run = run_index + count;
+                continue;
+            }
+
             let mut run = run.clone();
             // Sanderling: a word that is longer than a line is broken anywhere, if the page says
             // so. The first part is as long as a line, and so on a line of its own.
@@ -719,11 +737,49 @@ impl TextRun {
 
         let text_run_text =
             &formatting_context_text[Utf8CodeUnits::to_usize_range(&self.text_range)];
-        let char_iterator = TwoCharsAtATimeIterator::new(text_run_text.chars());
+        let mut characters = text_run_text.chars();
+        let mut next_relative_character_index = 0;
 
         // The next bytes index of the character within the entire inline formatting context's text.
         let mut next_byte_index = self.text_range.start;
-        for (relative_character_index, (character, next_character)) in char_iterator.enumerate() {
+        loop {
+            // Sanderling: most text is printable ASCII, and goes on with the segment before it.
+            if let Some(current) = current.as_mut() &&
+                !writing_mode.is_vertical() &&
+                bidi_levels.info.is_none() &&
+                matches!(current.info.script, Script::Latin | Script::Common) &&
+                current.is_compatible(&None, Script::Common, Level::ltr(), upright)
+            {
+                let text = characters.as_str();
+                let length = font_group.known_ascii_length(text, &current.info.font_info.font);
+                if length > 0 {
+                    let (known, rest) = text.split_at(length);
+                    characters = rest.chars();
+                    next_byte_index += Utf8CodeUnits(length as u32);
+                    next_relative_character_index += length;
+                    let script = if current.info.script == Script::Latin ||
+                        known.bytes().any(|byte| byte.is_ascii_alphabetic())
+                    {
+                        Script::Latin
+                    } else {
+                        Script::Common
+                    };
+                    current.update(
+                        next_byte_index,
+                        self.run_data.character_range_in_ifc_text.start +
+                            Utf32CodeUnits(next_relative_character_index as u32),
+                        script,
+                    );
+                }
+            }
+
+            let Some(character) = characters.next() else {
+                break;
+            };
+            let next_character = characters.clone().next();
+            let relative_character_index = next_relative_character_index;
+            next_relative_character_index += 1;
+
             // The current character index within the entire inline formatting context's text.
             let current_character_index = self.run_data.character_range_in_ifc_text.start +
                 Utf32CodeUnits(relative_character_index as u32);
@@ -1028,38 +1084,6 @@ pub(crate) fn get_font_for_first_font_for_style(
         warn!("Could not find font for style: {:?}", style.clone_font());
     }
     font
-}
-pub(crate) struct TwoCharsAtATimeIterator<InputIterator> {
-    /// The input character iterator.
-    iterator: InputIterator,
-    /// The first character to produce in the next run of the iterator.
-    next_character: Option<char>,
-}
-
-impl<InputIterator> TwoCharsAtATimeIterator<InputIterator> {
-    fn new(iterator: InputIterator) -> Self {
-        Self {
-            iterator,
-            next_character: None,
-        }
-    }
-}
-
-impl<InputIterator> Iterator for TwoCharsAtATimeIterator<InputIterator>
-where
-    InputIterator: Iterator<Item = char>,
-{
-    type Item = (char, Option<char>);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        // If the iterator isn't initialized do that now.
-        if self.next_character.is_none() {
-            self.next_character = self.iterator.next();
-        }
-        let character = self.next_character?;
-        self.next_character = self.iterator.next();
-        Some((character, self.next_character))
-    }
 }
 
 pub(crate) fn script_is_specific(script: Script) -> bool {

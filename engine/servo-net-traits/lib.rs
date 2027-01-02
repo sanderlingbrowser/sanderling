@@ -450,7 +450,7 @@ fn is_from_script(request: &Request) -> bool {
 
 /// Added for Sanderling: whether the page may not read the answer, and does not need it for
 /// anything else than to put it into a cache or to hand it on. Then the browser keeps it.
-fn is_only_held(request: &Request, response: &Response) -> bool {
+pub fn is_only_held(request: &Request, response: &Response) -> bool {
     is_from_script(request) &&
         matches!(
             response.response_type,
@@ -953,7 +953,14 @@ pub enum CoreResourceMsg {
         Option<GenericSender<()>>,
     ),
     /// Store a set of cookies for a given originating URL
-    SetCookiesForUrl(ServoUrl, Vec<Serde<Cookie<'static>>>, CookieSource, FramePlace),
+    /// Changed for Sanderling: with the webview, as a page that nobody has opened yet has its own.
+    SetCookiesForUrl(
+        ServoUrl,
+        Vec<Serde<Cookie<'static>>>,
+        CookieSource,
+        FramePlace,
+        Option<WebViewId>,
+    ),
     SetCookieForUrlAsync(
         CookieStoreId,
         ServoUrl,
@@ -962,7 +969,13 @@ pub enum CoreResourceMsg {
         FramePlace,
     ),
     /// Retrieve the stored cookies as a header string for a given URL.
-    GetCookieStringForUrl(ServoUrl, GenericSender<Option<String>>, CookieSource, FramePlace),
+    GetCookieStringForUrl(
+        ServoUrl,
+        GenericSender<Option<String>>,
+        CookieSource,
+        FramePlace,
+        WebViewId,
+    ),
     /// Retrieve the stored cookies as a vector for the given URL.
     /// The response is sent via the provided sender.
     GetCookiesForUrl(
@@ -988,6 +1001,8 @@ pub enum CoreResourceMsg {
     GetCookieDataForUrlAsync(CookieStoreId, ServoUrl, Option<String>, FramePlace),
     GetAllCookieDataForUrlAsync(CookieStoreId, ServoUrl, Option<String>, FramePlace),
     DeleteCookiesForSites(Vec<String>, GenericSender<()>),
+    /// Added for Sanderling: a prepared page has worked for too long, so it may not be opened.
+    GiveUpPrepared(WebViewId),
     /// Sanderling: signs the user out of these sites, on the disk too.
     Forget(sites::Sites, GenericSender<()>),
     /// This currently is used by unit tests and WebDriver only.

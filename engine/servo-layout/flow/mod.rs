@@ -768,7 +768,12 @@ impl BlockFormattingContext {
                 });
                 (children, length)
             } else {
-                let placed = columns.place(&contents, children, length, |block_size| {
+                // What goes across all columns may leave less room than this says.
+                let constraint = match is_all {
+                    true => containing_block.size.maybe_quirky_block_size,
+                    false => SizeConstraint::default(),
+                };
+                let placed = columns.place(&contents, children, length, constraint, |block_size| {
                     if !is_all {
                         return block_size;
                     }

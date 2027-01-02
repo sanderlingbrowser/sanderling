@@ -6,6 +6,27 @@ crates.io, at https://crates.io/crates/NAME/VERSION, except for the ones this
 project has changed, which are in the "engine" and "vendor" folders of its own
 source. SOURCE.txt says where that is.
 
+AVATARS
+
+The models that make avatars from words are not in this package. They are
+fetched from Sanderling's releases when someone agrees to it, and their full
+licenses lie next to them as avatar-LICENSES.txt.
+
+  MiniT2I (https://github.com/PeppaKing8/minit2i-jax), by Xianbang Wang, Hanhong
+    Zhao, Yiyang Lu, Kangyang Zhou, Linrui Ma and Kaiming He, in the compact
+    version by lox9973
+    (https://huggingface.co/lox9973/MiniT2I-B-16-MF-compact). The code, the main
+    weights and the compact version are marked as MIT. The weights that the
+    compact version was made from (MiniT2I-B-16-MF-jax) are marked as "other" on
+    their page, without a license text.
+  FLAN-T5 small (https://huggingface.co/google/flan-t5-small), by Google,
+    Apache License 2.0
+  TripoSR (https://huggingface.co/stabilityai/TripoSR), by Stability AI and
+    Tripo AI, MIT, with DINO by Meta, Apache License 2.0
+  nsfw-image-detection-384
+    (https://huggingface.co/Marqo/nsfw-image-detection-384), by Marqo, Apache
+    License 2.0
+
 {{#each licenses}}
 ================================================================================
 {{{name}}}

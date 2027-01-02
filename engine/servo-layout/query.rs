@@ -302,8 +302,24 @@ pub fn process_resolved_style_request(
     }
 
     // Sanderling: outside of a view transition, its parts have the style that the rules give them.
-    if let Some(part) = pseudo.filter(PseudoElement::is_transition_part) {
-        return style_of_transition_part(context, node, part)
+    // `::selection` only has a style if the page changes it.
+    let style_of_part = match pseudo {
+        Some(part) if part.is_transition_part() => {
+            Some(style_of_transition_part(context, node, *part))
+        },
+        Some(PseudoElement::Selection)
+            if node
+                .as_element()
+                .unwrap()
+                .with_pseudo(PseudoElement::Selection)
+                .is_none() =>
+        {
+            Some(usual_selection_style(context, node))
+        },
+        _ => None,
+    };
+    if let Some(style) = style_of_part {
+        return style
             .map(|style| match *property {
                 PropertyId::NonCustom(id) => match id.longhand_or_shorthand() {
                     Ok(longhand) => {
@@ -738,6 +754,26 @@ fn style_of_transition_part(
     )
 }
 
+/// Sanderling: the style of a `::selection` that the page does not change.
+#[expect(unsafe_code)]
+fn usual_selection_style(
+    context: &SharedStyleContext,
+    node: ServoLayoutNode<'_>,
+) -> Option<ServoArc<ComputedValues>> {
+    let mut context = StyleContext {
+        shared: context,
+        thread_local: &mut ThreadLocalStyleContext::new(),
+    };
+    let styles = resolve_style(
+        &mut context,
+        unsafe { node.as_element()?.dangerous_style_element() },
+        RuleInclusion::All,
+        Some(&PseudoElement::Selection),
+        None,
+    );
+    styles.pseudos.get(&PseudoElement::Selection).cloned()
+}
+
 #[expect(unsafe_code)]
 pub fn process_resolved_style_request_for_unstyled_node(
     context: &SharedStyleContext,
@@ -841,14 +877,15 @@ fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFrag
         return None;
     }
 
-    // Changed for Sanderling: as in other browsers, nothing in the top layer has one.
-    if fragment.retrieve_box_fragment().is_some_and(|fragment| {
-        fragment
-            .ensure_style_flags()
-            .intersects(BoxStyleFlags::IS_FIXED_POS | BoxStyleFlags::IN_TOP_LAYER)
-    }) {
+    // Changed for Sanderling: as in other browsers, nothing in the top layer has one, and what is
+    // fixed only has one if that is its containing block.
+    let style_flags = fragment
+        .retrieve_box_fragment()
+        .map_or(BoxStyleFlags::empty(), |fragment| fragment.ensure_style_flags());
+    if style_flags.contains(BoxStyleFlags::IN_TOP_LAYER) {
         return None;
     }
+    let is_fixed = style_flags.contains(BoxStyleFlags::IS_FIXED_POS);
 
     // 2.  Return the nearest ancestor element of the element for which at least one of
     //     the following is true and terminate this algorithm if such an ancestor is found:
@@ -882,6 +919,14 @@ fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFrag
             let Some(parent_fragment) = parent_fragment.retrieve_box_fragment() else {
                 continue;
             };
+
+            if is_fixed &&
+                !parent_fragment
+                    .ensure_style_flags()
+                    .contains(BoxStyleFlags::CB_FOR_ALL)
+            {
+                continue;
+            }
 
             let grandparent_fragment =
                 maybe_parent_node.and_then(|node| node.fragments_for_pseudo(None).first().cloned());
@@ -1030,10 +1075,15 @@ pub fn process_offset_parent_query(
             )
         }
     } else {
-        parent_fragment.offset_by_cumulative_content_offset(
-            &parent_fragment.padding_rect(),
-            layout_thread.into(),
-        )
+        // Sanderling: as in other browsers, this is the border edge of an inline box.
+        let is_inline = parent_fragment
+            .ensure_style_flags()
+            .contains(BoxStyleFlags::IS_INLINE_BOX);
+        let parent_rect = match is_inline {
+            true => parent_fragment.border_rect(),
+            false => parent_fragment.padding_rect(),
+        };
+        parent_fragment.offset_by_cumulative_content_offset(&parent_rect, layout_thread.into())
     }
     .translate(
         cumulative_sticky_offsets

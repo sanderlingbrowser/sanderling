@@ -620,7 +620,8 @@ impl SharedWorkerMethods<crate::DomTypeHolder> for SharedWorker {
             Some(devtools_sender),
             worker_id,
             #[cfg(feature = "webgl")]
-            window.webgl_chan(),
+            // Its contexts would go with the page that has started it, although others use it.
+            None,
         );
 
         let (setup_sender, setup_receiver) = unbounded();

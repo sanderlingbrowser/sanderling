@@ -233,6 +233,10 @@ pub struct CachedResource {
     body: Arc<ParkingLotMutex<ResponseBody>>,
     #[conditional_malloc_size_of]
     aborted: Arc<AtomicBool>,
+    /// Added for Sanderling: see [`Response::encoded_size`]. What comes from the disk has none.
+    #[ignore_malloc_size_of = "A single number"]
+    #[serde(skip)]
+    encoded_size: Option<StdArc<AtomicU64>>,
     #[conditional_malloc_size_of]
     #[serde(skip)]
     awaiting_body: Arc<ParkingLotMutex<Vec<TokioSender<Data>>>>,
@@ -345,7 +349,10 @@ const EARLY_PAGE_LIMIT: Duration = Duration::from_secs(5);
 /// The same as [`note_early_request`] for a page that is guessed. `LinkGuesses` counts how often that
 /// is of use.
 pub(crate) fn note_guessed_page(request: &RequestBuilder) -> bool {
-    if request_filter::has_watchers() || is_cache_off(request.target_webview_id) {
+    if request_filter::has_watchers() ||
+        is_cache_off(request.target_webview_id) ||
+        crate::prepared::is_coming(&request.url.url())
+    {
         return false;
     }
     if let Some(tab) = request.target_webview_id {
@@ -362,6 +369,10 @@ pub(crate) fn note_early_request(request: &RequestBuilder) -> bool {
     }
     let url = request.url.url();
     if request.destination == Destination::Document {
+        // The whole page is there, or soon.
+        if crate::prepared::is_coming(&url) {
+            return false;
+        }
         let mut wasted = WASTED_PAGES.lock();
         let wasted = wasted.entry(url.origin()).or_default();
         if *wasted >= WASTED_PAGES_LIMIT || request_filter::has_watchers() {
@@ -1040,6 +1051,7 @@ fn create_cached_response(
     response.referrer = request.referrer.to_url().cloned();
     response.referrer_policy = request.referrer_policy;
     response.aborted = cached_resource.aborted.clone();
+    response.encoded_size = cached_resource.encoded_size.clone();
 
     let expires = cached_resource.expires;
     let adjusted_expires = get_expiry_adjustment_from_request_headers(request, expires);
@@ -1095,6 +1107,7 @@ fn create_resource_with_bytes_from_resource(
         request_headers: resource.request_headers.clone(),
         body: Arc::new(ParkingLotMutex::new(ResponseBody::Done(bytes.to_owned()))),
         aborted: Arc::new(AtomicBool::new(false)),
+        encoded_size: None,
         awaiting_body: Arc::new(ParkingLotMutex::new(vec![])),
         metadata: resource.metadata.clone(),
         location_url: resource.location_url.clone(),
@@ -1372,6 +1385,7 @@ pub fn refresh(
             Response::new(cached_resource.metadata.final_url.clone(), resource_timing);
 
         constructed_response.body = cached_resource.body.clone();
+        constructed_response.encoded_size = cached_resource.encoded_size.clone();
 
         constructed_response
             .status
@@ -1739,6 +1753,7 @@ impl<'a> CachedResourcesOrGuard<'a> {
             request_headers: Serde(request.headers.clone()),
             body: response.body.clone(),
             aborted: response.aborted.clone(),
+            encoded_size: response.encoded_size.clone(),
             awaiting_body: Arc::new(ParkingLotMutex::new(vec![])),
             metadata: cacheable_metadata,
             location_url: response.location_url.clone(),

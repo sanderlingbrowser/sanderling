@@ -113,7 +113,7 @@ impl StackingContextTreeClipStore {
         id
     }
 
-    fn add_outline(
+    pub(super) fn add_outline(
         &mut self,
         outline: Outline,
         parent_scroll_node_id: ScrollTreeNodeId,
@@ -201,6 +201,17 @@ impl StackingContextTreeClipStore {
                 },
             }
         } else {
+            // Sanderling: the corners of the box count, with their `corner-shape`.
+            let fragment = fragment_builder.fragment;
+            let outwards = match geometry_box {
+                ShapeBox::MarginBox => fragment.margin().to_webrender(),
+                ShapeBox::BorderBox => LayoutSideOffsets::zero(),
+                ShapeBox::PaddingBox => -fragment.border().to_webrender(),
+                ShapeBox::ContentBox => -(fragment.border() + fragment.padding()).to_webrender(),
+            };
+            if let Some(outline) = fragment_builder.shaped_outline(outwards) {
+                return Some(self.add_outline(outline, parent_scroll_node_id, parent_clip_chain_id));
+            }
             Some(self.add(
                 match geometry_box {
                     ShapeBox::MarginBox => compute_margin_box_radius(

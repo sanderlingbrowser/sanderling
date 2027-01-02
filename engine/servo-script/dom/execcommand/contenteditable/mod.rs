@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 mod element;
+mod firstline;
 pub(crate) mod htmlelement;
 pub(crate) mod node;
 mod range;

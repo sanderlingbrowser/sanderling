@@ -117,14 +117,15 @@ impl ClipboardEvent {
         self.clipboard_data.get()
     }
 
-    /// Returns the text content of this [`ClipboardEvent`]'s [`DataTransfer`] object if
-    /// any exists.
-    pub(crate) fn text_content(&self) -> Option<String> {
+    /// Returns what the [`DataTransfer`] object of this has of a type, if that is not empty.
+    pub(crate) fn content(&self, wanted: &str) -> Option<String> {
         self.clipboard_data()?
             .data_store()?
             .iter_item_list()
             .find_map(|item| match item {
-                Kind::Text { data, .. } if !data.is_empty() => Some(data.to_string()),
+                Kind::Text { data, type_ } if *type_ == wanted && !data.is_empty() => {
+                    Some(data.to_string())
+                },
                 _ => None,
             })
     }

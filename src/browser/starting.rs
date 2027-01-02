@@ -106,6 +106,7 @@ impl Browser {
     pub(super) fn forget_page(&mut self, url: &str) {
         if let Some(history) = &self.history {
             history.borrow_mut().forget(url);
+            self.forget_reading(url);
             // The icon went too if this was the last page of its site.
             self.kept_icons.clear();
         }

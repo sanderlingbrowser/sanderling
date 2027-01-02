@@ -753,7 +753,7 @@ impl Notification {
         let global = &self.global();
         let url = ensure_blob_referenced_by_url_is_kept_alive(global, url.clone());
         create_a_potential_cors_request_with_claim(
-            None,
+            global.webview_id(),
             url,
             Destination::Image,
             None, // TODO: check which CORS should be used

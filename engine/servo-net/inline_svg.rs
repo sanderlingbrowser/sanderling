@@ -386,6 +386,13 @@ impl InlineSvg {
     }
 }
 
+/// A drawing that another thread makes, see [`InlineSvgs::finish_drawing`].
+struct LaterDrawing {
+    svg: Arc<Mutex<InlineSvg>>,
+    svg_box: InlineSvgBox,
+    old: InlineSvgImage,
+}
+
 /// One transparent pixel.
 fn empty_image() -> ImageDescriptor {
     ImageDescriptor::new(1, 1, ImageFormat::RGBA8, ImageDescriptorFlags::empty())
@@ -433,7 +440,7 @@ impl InlineSvgs {
         // additions in the batched IPC transaction.
         let mut image_updates = this.take_pending_deletes();
         let update = |source| Self::update_one(this, source, epoch);
-        let results: Vec<(InlineSvgUpdate, Option<ImageUpdate>)> = if sources.len() < 2 {
+        let results: Vec<_> = if sources.len() < 2 {
             sources.into_iter().map(update).collect()
         } else {
             sources.into_par_iter().map(update).collect()
@@ -443,11 +450,13 @@ impl InlineSvgs {
         let mut updates = Vec::with_capacity(results.len());
         let new_image_updates = results
             .iter()
-            .filter(|(_, image_update)| image_update.is_some())
+            .filter(|(_, image_update, _)| image_update.is_some())
             .count();
         image_updates.reserve(new_image_updates);
-        for (status, image_update) in results {
+        let mut later_drawings = Vec::new();
+        for (status, image_update, later_drawing) in results {
             updates.push(status);
+            later_drawings.extend(later_drawing);
             if let Some(image_update) = image_update {
                 image_updates.push(image_update);
             }
@@ -460,6 +469,12 @@ impl InlineSvgs {
                 .lock()
                 .update_images(this.webview_id.into(), part);
         }
+        // Not before the painter has heard of their images: it ignores drawings for images that it
+        // does not know, and would then show the empty ones for good.
+        for LaterDrawing { svg, svg_box, old } in later_drawings {
+            let this = this.clone();
+            rayon::spawn(move || this.finish_drawing(&mut svg.lock(), svg_box, old));
+        }
         updates
     }
 
@@ -467,7 +482,7 @@ impl InlineSvgs {
         this: &Arc<Self>,
         source: InlineSvgSource,
         epoch: Option<Epoch>,
-    ) -> (InlineSvgUpdate, Option<ImageUpdate>) {
+    ) -> (InlineSvgUpdate, Option<ImageUpdate>, Option<LaterDrawing>) {
         let id = source.id;
         let stored = StoredSource::from(source);
         let svg = {
@@ -485,7 +500,7 @@ impl InlineSvgs {
                         time: None,
                     })),
                 );
-                return (InlineSvgUpdate::NeedsLayout, None);
+                return (InlineSvgUpdate::NeedsLayout, None, None);
             };
             svg.clone()
         };
@@ -495,7 +510,7 @@ impl InlineSvgs {
         svg.tree = None;
         svg.is_current = false;
         let Some((svg_box, old)) = svg.drawn else {
-            return (InlineSvgUpdate::NeedsLayout, None);
+            return (InlineSvgUpdate::NeedsLayout, None, None);
         };
         if let Some(epoch) = epoch &&
             svg.takes_long() &&
@@ -503,16 +518,23 @@ impl InlineSvgs {
         {
             let add_image = svg.start_drawing(epoch, old);
             drop(svg);
-            let this = this.clone();
-            rayon::spawn(move || this.finish_drawing(&mut shared_svg.lock(), svg_box, old));
-            return (InlineSvgUpdate::Drawing(old.key), add_image);
+            let later_drawing = LaterDrawing {
+                svg: shared_svg,
+                svg_box,
+                old,
+            };
+            return (
+                InlineSvgUpdate::Drawing(old.key),
+                add_image,
+                Some(later_drawing),
+            );
         }
         let (drawn, image_update) = this.draw(&mut svg, svg_box);
         let status = match drawn {
             Some(new) if new == old => InlineSvgUpdate::Redrawn,
             _ => InlineSvgUpdate::NeedsLayout,
         };
-        (status, image_update)
+        (status, image_update, None)
     }
 
     /// See [`ImageCache::can_draw_inline_svg_later`](net_traits::image_cache::ImageCache).

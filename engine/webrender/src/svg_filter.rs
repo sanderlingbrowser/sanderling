@@ -9,6 +9,7 @@ use api::FilterOpGraphPictureBufferId;
 use crate::profiler::add_text_marker;
 use crate::filterdata::FilterDataHandle;
 use crate::intern::ItemUid;
+use crate::internal_types::limited_filter_rect;
 use core::time::Duration;
 
 
@@ -1300,7 +1301,7 @@ impl From<FilterOpGraphNode> for FilterGraphNode {
         FilterGraphNode{
             linear: node.linear,
             inputs,
-            subregion: node.subregion,
+            subregion: limited_filter_rect(node.subregion),
             // These are computed later in scene_building
             kept_by_optimizer: true,
             inflate: 0,

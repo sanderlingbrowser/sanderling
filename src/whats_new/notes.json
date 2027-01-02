@@ -1,5 +1,17 @@
 [
   {
+    "version": "0.1.0-preview.33",
+    "title": "Sit back and read",
+    "share": "it opens stories as a book, reads aloud with a natural voice and has profiles now.",
+    "items": [
+      ["look", "Read Mode", "Press F9, and a story opens as a book that keeps your place. The loudspeaker has a natural voice read it to you."],
+      ["look", "Read aloud anywhere", "Select text and right-click. The same voice reads it, and the text never leaves your computer."],
+      ["privacy", "Profiles", "Several browsers in one: work and home each have tabs, sign-ins and bookmarks of their own, and an avatar that you describe in words."],
+      ["web", "PDF forms", "Fill in forms, then save or print them."],
+      ["look", "Homework mode", "Say what you're working on. When a page looks like something else, a small bird asks. Nothing is blocked."]
+    ]
+  },
+  {
     "version": "0.1.0-preview.32",
     "title": "Read, watch, get told",
     "share": "it opens PDF files in a tab now, and plays films with subtitles in a small window.",

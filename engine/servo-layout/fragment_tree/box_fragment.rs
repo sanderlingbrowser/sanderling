@@ -26,7 +26,7 @@ use style::computed_values::pointer_events::T as PointerEvents;
 use style::computed_values::position::T as ComputedPosition;
 use style::computed_values::transform_style::T as ComputedTransformStyle;
 use style::computed_values::visibility::T as Visibility;
-use style::logical_geometry::WritingMode;
+use style::logical_geometry::{PhysicalSide, WritingMode};
 use style::properties::ComputedValues;
 use style::servo::selector_parser::PseudoElement;
 use style::values::computed::{NativeWidget, TextDecorationLine};
@@ -47,8 +47,8 @@ use crate::formatting_contexts::Baselines;
 use crate::fragment_tree::debug::{PrintableRect, PrintableSides};
 use crate::fragment_tree::{CumulativeContentRectCalculation, FragmentChildren};
 use crate::geom::{
-    AuOrAuto, LogicalSides, LogicalVec2, PhysicalPoint, PhysicalRect, PhysicalSides,
-    SyncPhysicalRectAu,
+    AuOrAuto, LengthPercentageOrAuto, LogicalSides, LogicalVec2, PhysicalPoint, PhysicalRect,
+    PhysicalSides, SyncPhysicalRectAu,
 };
 use crate::style_ext::{ComputedValuesExt, OverflowDirection, PaddingBorderMargin, is_inline_ruby};
 use crate::table::SpecificTableGridInfo;
@@ -530,11 +530,7 @@ impl BoxFragment {
 
         let svg = style.get_svg();
         let has_clip_path = svg.clip_path != ClipPath::None;
-        let has_mask = svg
-            .mask_image
-            .0
-            .iter()
-            .any(|image| *image != ComputedImageLayer::None);
+        let has_mask = style.has_mask();
 
         let used_preserve_3d = box_style.transform_style == ComputedTransformStyle::Preserve3d &&
             matches!(overflow.x, ComputedOverflow::Visible | ComputedOverflow::Clip) &&
@@ -1023,6 +1019,83 @@ impl BoxFragment {
         self.border_rect().outer_rect(self.sides.margin)
     }
 
+    /// Sanderling: the area that this box takes up in the flow of `container`, with its margins and
+    /// without `position: relative`. None if it isn't in the flow.
+    pub(super) fn in_flow_margin_rect(&self, container: &BoxFragment) -> Option<PhysicalRect<Au>> {
+        let flags = self.ensure_style_flags();
+        if flags.intersects(BoxStyleFlags::IS_ABS_POS | BoxStyleFlags::IS_FIXED_POS) {
+            return None;
+        }
+        let container_writing_mode = container.style().writing_mode;
+        let mut margin = self.sides.margin;
+        // The margins of children can be part of the margin at the end.
+        if let Some(info) = &self.block_level_layout_info {
+            let collapsed = &info.block_margins_collapsed_with_children;
+            if !collapsed.collapsed_through {
+                let end = collapsed.end.solve();
+                if container_writing_mode.is_horizontal() {
+                    margin.bottom = end;
+                } else if container_writing_mode.is_vertical_rl() {
+                    margin.left = end;
+                } else {
+                    margin.right = end;
+                }
+            }
+        }
+        // The margins may reach out of a box that doesn't scroll, which has no need to show them.
+        if !container
+            .ensure_style_flags()
+            .contains(BoxStyleFlags::ESTABLISHES_SCROLL_CONTAINER)
+        {
+            let none = Au::zero();
+            margin = PhysicalSides::new(
+                margin.top.min(none),
+                margin.right.min(none),
+                margin.bottom.min(none),
+                margin.left.min(none),
+            );
+        }
+        let mut rect = self.border_rect().outer_rect(margin);
+        // Only boxes with a `position` can have one of these.
+        if flags.intersects(BoxStyleFlags::IS_STACKING_CONTAINER | BoxStyleFlags::ESTABLISHES_SC) {
+            let style = self.style();
+            if style.get_box().position == ComputedPosition::Relative {
+                let offsets = style.physical_box_offsets();
+                let size = container.content_rect().size;
+                // Percentages of a height that depends on the content count as `auto`.
+                let used = |offset: &LengthPercentageOrAuto<'_>, size: Option<Au>| {
+                    let offset = offset.non_auto()?;
+                    match size {
+                        Some(size) => Some(offset.to_used_value(size)),
+                        None => offset.to_length().map(Au::from),
+                    }
+                };
+                let shift = |start: Option<Au>, end: Option<Au>, end_first: bool| match (start, end)
+                {
+                    (Some(_), Some(end)) if end_first => -end,
+                    (Some(start), _) => start,
+                    (None, Some(end)) => -end,
+                    (None, None) => Au::zero(),
+                };
+                let direction = container_writing_mode.inline_start_physical_side();
+                let block_start = container_writing_mode.block_start_physical_side();
+                let starts_at = |side| direction == side || block_start == side;
+                let width = Some(size.width);
+                rect.origin.x -= shift(
+                    used(&offsets.left, width),
+                    used(&offsets.right, width),
+                    starts_at(PhysicalSide::Right),
+                );
+                rect.origin.y -= shift(
+                    used(&offsets.top, None),
+                    used(&offsets.bottom, None),
+                    starts_at(PhysicalSide::Bottom),
+                );
+            }
+        }
+        Some(rect)
+    }
+
     pub(crate) fn padding_border_margin(&self) -> PhysicalSides<Au> {
         self.sides.padding + self.sides.border + self.sides.margin
     }
@@ -1199,6 +1272,13 @@ impl<'a> BoxFragmentWithStyle<'a> {
         }
     }
 
+    /// Sanderling: unlike [`Rect::union`], this also counts rectangles without a width or height.
+    #[inline]
+    fn union_with_empty(a: &PhysicalRect<Au>, b: &PhysicalRect<Au>) -> PhysicalRect<Au> {
+        let (a, b) = (a.to_box2d(), b.to_box2d());
+        Box2D::new(a.min.min(b.min), a.max.max(b.max)).to_rect()
+    }
+
     /// Return the clipped scrollable overflow based on its scroll origin, determined by
     /// overflow direction. Return [`None`] if the scrollable overflow from child is wholly
     /// unreachable. For an element, the clip rect is the padding rect and for viewport,
@@ -1282,10 +1362,13 @@ impl<'a> BoxFragmentWithStyle<'a> {
             .scrollable_overflow_is_up_to_date
             .load(Ordering::Acquire)
         {
-            self.scrollable_overflow.get()
+            // Sanderling: it is kept relative to this box, which may be moved as a whole later on.
+            let origin = self.base.rect().origin.to_vector();
+            self.scrollable_overflow.get().translate(origin)
         } else {
             let rect = self.calculate_scrollable_overflow();
-            self.scrollable_overflow.set(rect);
+            let origin = self.base.rect().origin.to_vector();
+            self.scrollable_overflow.set(rect.translate(-origin));
             self.scrollable_overflow_is_up_to_date
                 .store(true, Ordering::Release);
             rect
@@ -1311,10 +1394,21 @@ impl<'a> BoxFragmentWithStyle<'a> {
         }
         let content_origin = self.base.rect().origin.to_vector();
         let scrolling_direction = self.style().overflow_direction();
-        let clipping_box = Self::unreachable_scrollable_overflow_clipping_box(
+        let mut clipping_box = Self::unreachable_scrollable_overflow_clipping_box(
             &scrolling_direction,
             physical_padding_rect,
         );
+        // Sanderling: an inline box never scrolls, so what is above it or before it is only out of
+        // reach if it is for the box around it.
+        if self
+            .ensure_style_flags_with_style(self.style())
+            .contains(BoxStyleFlags::IS_INLINE_BOX)
+        {
+            clipping_box = Box2D::new(
+                PhysicalPoint::new(MIN_AU, MIN_AU),
+                PhysicalPoint::new(MAX_AU, MAX_AU),
+            );
+        }
 
         // > The scrollable overflow area is the union of:
         // > * The scroll container’s own padding box.
@@ -1375,30 +1469,78 @@ impl<'a> BoxFragmentWithStyle<'a> {
             !self.base.flags.intersects(FragmentFlags::IS_INPUT_ELEMENT);
 
         if should_include_additional_padding {
-            scrollable_overflow = self
-                .children
-                .iter()
-                .fold(scrollable_overflow, |acc, child| {
-                    let Some(padding_contribution) =
-                        child.scrollable_overflow_padding_contribution_for_parent()
-                    else {
-                        return acc;
-                    };
-
-                    let padding_contribution = padding_contribution
-                        .translate(content_origin)
-                        .outer_rect(self.sides.padding);
-
-                    // Applying padding could also cause the rectangle to overflow to
-                    // the wholly unreachable scrollable overflow, clipping the overflow
-                    // here prevents this.
-                    let padding_contribution =
-                        Self::clip_to_reachable_box(padding_contribution, &clipping_box);
-
-                    acc.union(&padding_contribution)
-                });
+            scrollable_overflow = self.with_padding_around_children(scrollable_overflow);
         }
         scrollable_overflow
+    }
+
+    /// Sanderling: The additional padding of above, which `scrollWidth` and `scrollHeight` also
+    /// have for boxes that are no scroll containers.
+    fn with_padding_around_children(
+        &self,
+        scrollable_overflow: PhysicalRect<Au>,
+    ) -> PhysicalRect<Au> {
+        let content_origin = self.base.rect().origin.to_vector();
+        let clipping_box = Self::unreachable_scrollable_overflow_clipping_box(
+            &self.style().overflow_direction(),
+            self.padding_rect(),
+        );
+        self.children
+            .iter()
+            .fold(scrollable_overflow, |acc, child| {
+                let Some(padding_contribution) =
+                    child.scrollable_overflow_padding_contribution_for_parent(self.box_fragment)
+                else {
+                    return acc;
+                };
+
+                let padding_contribution = padding_contribution
+                    .translate(content_origin)
+                    .outer_rect(self.sides.padding);
+
+                // Applying padding could also cause the rectangle to overflow to
+                // the wholly unreachable scrollable overflow, clipping the overflow
+                // here prevents this.
+                let padding_contribution = padding_contribution
+                    .to_box2d()
+                    .intersection_unchecked(&clipping_box);
+                if padding_contribution.is_negative() {
+                    return acc;
+                }
+                Self::union_with_empty(&acc, &padding_contribution.to_rect())
+            })
+    }
+
+    /// Sanderling: What `scrollWidth` and `scrollHeight` count for boxes that are no scroll
+    /// containers. As in other browsers, a child that is out of reach in one direction counts in the
+    /// other one all the same there.
+    pub(crate) fn scrolling_area_without_scrolling(&self) -> PhysicalRect<Au> {
+        let mut area = self.scrollable_overflow();
+        if self.children.is_empty() {
+            return area;
+        }
+        let content_origin = self.base.rect().origin.to_vector();
+        let clipping_box = Self::unreachable_scrollable_overflow_clipping_box(
+            &self.style().overflow_direction(),
+            self.padding_rect(),
+        );
+        for child in &self.children {
+            let of_child = child.scrollable_overflow_for_parent();
+            if of_child.is_empty() {
+                continue;
+            }
+            let of_child = of_child.translate(content_origin).to_box2d();
+            let of_child = Box2D::new(
+                of_child.min.clamp(clipping_box.min, clipping_box.max),
+                of_child.max.clamp(clipping_box.min, clipping_box.max),
+            );
+            area = Self::union_with_empty(&area, &of_child.to_rect());
+        }
+        // The children of a table are not in its padding.
+        match self.style().get_box().display.inside() == stylo::DisplayInside::Table {
+            true => area,
+            false => self.with_padding_around_children(area),
+        }
     }
 
     pub(crate) fn has_collapsed_borders(&self) -> bool {

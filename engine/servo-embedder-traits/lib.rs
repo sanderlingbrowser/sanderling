@@ -611,6 +611,10 @@ pub enum EmbedderMsg {
     WorldDocumentClosed(WebViewId, WorldDocumentId),
     /// A status message to be displayed by the browser chrome.
     Status(WebViewId, Option<String>),
+    /// Sanderling: the mouse is over a link to a page of the same site that may be made ready before
+    /// anybody opens it, or no longer over one.
+    /// With whether the page lets others know only its origin, and not its whole address.
+    LinkToPrepare(WebViewId, Option<(ServoUrl, bool)>),
     /// Alerts the embedder that the current page has changed its title.
     ChangePageTitle(WebViewId, Option<String>),
     /// Move the window to a point
@@ -636,6 +640,9 @@ pub enum EmbedderMsg {
     /// Sanderling: The picture or the files in the system clipboard, for a page that the user
     /// pastes into.
     GetClipboardFiles(WebViewId, GenericCallback<ClipboardFiles>),
+    /// Sanderling: The HTML in the system clipboard, for a page that the user pastes into. It is as
+    /// another program wrote it.
+    GetClipboardHtml(WebViewId, GenericCallback<Result<String, String>>),
     /// Sanderling: Which of these words, which are in a text field, are misspelled.
     CheckSpelling(WebViewId, Vec<String>, GenericCallback<SpellingAnswer>),
     /// Sets system clipboard contents
@@ -1382,6 +1389,9 @@ pub struct NewWebViewDetails {
     pub webview_id: WebViewId,
     pub viewport_details: ViewportDetails,
     pub user_content_manager_id: Option<UserContentManagerId>,
+    /// Added for Sanderling: nobody has opened the page yet. The address of the page with the link
+    /// that leads to it, and the webview with that.
+    pub prepared_from: Option<(WebViewId, ServoUrl)>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]

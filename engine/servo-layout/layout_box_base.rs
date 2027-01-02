@@ -159,6 +159,10 @@ impl LayoutBoxBase {
 
         let mut result =
             layout_box.compute_inline_content_sizes_with_fixup(layout_context, constraint_space);
+        if layout_box.lays_out_contents_for_sizes() {
+            self.cached_layout_result_dirty
+                .store(true, Ordering::Relaxed);
+        }
         self.transfer_block_size(constraint_space, &mut result);
         *cache = Some(Box::new((
             constraint_space.maybe_quirky_block_size,

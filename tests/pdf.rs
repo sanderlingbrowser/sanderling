@@ -1,5 +1,5 @@
 //! Opens PDF files in the real browser, as an agent does: in a tab, in a page, one with a password,
-//! and one that is broken.
+//! one with a form, and one that is broken.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -45,6 +45,24 @@ fn file() -> Vec<u8> {
     objects.push("<< /First 13 0 R /Last 13 0 R /Count 1 >>".to_owned());
     objects.push("<< /Title (The end) /Parent 12 0 R /Dest [5 0 R /Fit] >>".to_owned());
 
+    written(&objects)
+}
+
+/// A page with a text field, a choice, a box to tick and a field that only a script may fill in.
+fn form() -> Vec<u8> {
+    written(&[
+        "<< /Type /Catalog /Pages 2 0 R /OpenAction << /S /JavaScript /JS (this.getField\\(\"name\"\\).value = \"script\") >> \
+         /AcroForm << /Fields [4 0 R 5 0 R 6 0 R] >> >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [4 0 R 5 0 R 6 0 R] >>".to_owned(),
+        "<< /Subtype /Widget /FT /Tx /T (name) /TU (Your name) /V (<b>Dunlin</b>) /Rect [72 600 300 620] >>".to_owned(),
+        "<< /Subtype /Widget /FT /Ch /Ff 131072 /T (bird) /V (a) /Opt [[(a) (Dunlin)] [(b) (Knot)]] /Rect [72 570 300 590] >>".to_owned(),
+        "<< /Subtype /Widget /FT /Btn /T (agreed) /AP << /N << /Yes 7 0 R >> >> /Rect [72 540 90 558] >>".to_owned(),
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 9 9] /Length 11 >>\nstream\n0 0 9 9 re f\nendstream".to_owned(),
+    ])
+}
+
+fn written(objects: &[String]) -> Vec<u8> {
     let mut file = b"%PDF-1.7\n".to_vec();
     let mut places = Vec::new();
     for (index, object) in objects.iter().enumerate() {
@@ -86,6 +104,7 @@ fn serve() -> String {
                         "Content-Security-Policy: default-src 'none'\r\nContent-Disposition: inline; filename=\"named.pdf\"\r\n",
                         file(),
                     ),
+                    "/form.pdf" => (pdf, "", form()),
                     "/broken.pdf" => (pdf, "", b"%PDF-1.4 and nothing else".to_vec()),
                     "/page.html" => (
                         "text/html",
@@ -231,6 +250,8 @@ fn files_open_in_the_browser() {
     agent.wait("document.getElementById('page').value + ' now'", "3 now");
     agent.wait("document.getElementById('outline').textContent", "The end");
 
+    fill_in_a_form(&mut agent, &site);
+
     agent.call("open", json!({ "url": format!("{site}/broken.pdf") }));
     agent.wait("document.body.textContent", "This file cannot be shown");
 
@@ -246,4 +267,37 @@ fn files_open_in_the_browser() {
     );
     assert!(reach.contains(",,,SecurityError"), "{reach}");
     agent.wait("navigator.pdfViewerEnabled + ' ' + navigator.plugins.length + ' ' + navigator.mimeTypes['application/pdf'].enabledPlugin.name", "true 5 PDF Viewer");
+}
+
+fn fill_in_a_form(agent: &mut Agent, site: &str) {
+    agent.call("open", json!({ "url": format!("{site}/form.pdf") }));
+    // What is in the file is text, never HTML, and its scripts do nothing.
+    agent.wait(
+        "[...document.querySelectorAll('.form > *')].map((field) => `${field.ariaLabel}=${field.value}`).join('|')",
+        "Your name=<b>Dunlin</b>|bird=a|agreed=on",
+    );
+    agent.run(
+        "(() => {
+          const [name, bird, agreed] = document.querySelectorAll('.form > *');
+          name.value = 'Ruff';
+          name.dispatchEvent(new Event('input'));
+          bird.value = 'b';
+          bird.dispatchEvent(new Event('change'));
+          agreed.click();
+          // Nothing is written to this computer.
+          HTMLAnchorElement.prototype.click = () => {};
+          URL.createObjectURL = (file) => void file.text().then((text) => (window.saved = text));
+          window[Symbol.for('sanderling.pdf')].save();
+        })()",
+    );
+    // Texts are written as numbers: Ruff, b.
+    agent.wait(
+        "['/V <52756666>', '/V <62>', '/AS /Yes', '/V /Yes'].filter((part) => window.saved?.includes(part)).length + ' found'",
+        "4 found",
+    );
+    // The paper has the picture of the filled file, and no fields.
+    agent.wait(
+        "(() => { const paper = window[Symbol.for('sanderling.pdf')].paper(); return typeof paper === 'string' ? `${paper.includes('data:image/jpeg')} ${paper.includes('<input')}` : ''; })()",
+        "true false",
+    );
 }

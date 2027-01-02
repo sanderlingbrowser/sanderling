@@ -1742,7 +1742,12 @@ impl RenderTask {
                 .round()
                 .inflate(node_inflate as f32, node_inflate as f32)
                 .cast_unit();
-            let node_task_size = node_task_rect.to_i32().size();
+            // Changed for Sanderling: only the size becomes integers. The place can be anywhere, as
+            // pages can also scale what the filter is on.
+            let node_task_size = DeviceIntSize::new(
+                (node_task_rect.width() as i32).clamp(0, MAX_SURFACE_SIZE as i32),
+                (node_task_rect.height() as i32).clamp(0, MAX_SURFACE_SIZE as i32),
+            );
             let node_task_size =
                 if node_task_size.width < 1 || node_task_size.height < 1 {
                     DeviceIntSize::new(1, 1)

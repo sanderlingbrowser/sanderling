@@ -1,0 +1,8 @@
+# At rest, without a character.
+animate body
+  move rest keys turn-y every 11 0 0 3 0 3.5 4 7 4 7.5 -3 10 -3
+animate head
+  move rest keys turn-y every 11 0 0 1 0 1.2 20 2.9 20 3.15 -14 5.5 -14 5.7 6 8.6 6 8.8 24 10.4 24
+  move rest keys turn-z every 11 5.5 0 5.75 14 7.2 14 7.5 0
+animate tail
+  move rest keys turn-x every 5.5 4 0 4.1 7 4.2 -5 4.3 6 4.45 0

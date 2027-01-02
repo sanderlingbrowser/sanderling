@@ -576,7 +576,7 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
         // attribute when they are drawn.
         if element.is::<SVGSVGElement>() &&
             let Some(value) =
-                element.get_attr_val_for_layout(&ns!(), &LocalName::from("transform"))
+                element.get_attr_val_for_layout(&ns!(), &local_name!("transform"))
         {
             push(PropertyDeclaration::Transform(geometry::css_matrix(value)));
         }
@@ -597,92 +597,92 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
 
         self.parse_svg_attribute(
             &mut parser_context,
-            "fill",
+            local_name!("fill"),
             longhands::fill::parse_declared,
             push,
         );
         self.parse_svg_attribute(
             &mut parser_context,
-            "fill-opacity",
+            local_name!("fill-opacity"),
             longhands::fill_opacity::parse_declared,
             push,
         );
         self.parse_svg_attribute(
             &mut parser_context,
-            "clip-rule",
+            local_name!("clip-rule"),
             longhands::clip_rule::parse_declared,
             push,
         );
         self.parse_svg_attribute(
             &mut parser_context,
-            "fill-rule",
+            local_name!("fill-rule"),
             longhands::fill_rule::parse_declared,
             push,
         );
 
         self.parse_svg_attribute(
             &mut parser_context,
-            "stroke",
+            local_name!("stroke"),
             longhands::stroke::parse_declared,
             push,
         );
         self.parse_svg_attribute(
             &mut parser_context,
-            "stroke-width",
+            local_name!("stroke-width"),
             longhands::stroke_width::parse_declared,
             push,
         );
         self.parse_svg_attribute(
             &mut parser_context,
-            "stroke-linecap",
+            local_name!("stroke-linecap"),
             longhands::stroke_linecap::parse_declared,
             push,
         );
         self.parse_svg_attribute(
             &mut parser_context,
-            "stroke-linejoin",
+            local_name!("stroke-linejoin"),
             longhands::stroke_linejoin::parse_declared,
             push,
         );
         self.parse_svg_attribute(
             &mut parser_context,
-            "stroke-dasharray",
+            local_name!("stroke-dasharray"),
             longhands::stroke_dasharray::parse_declared,
             push,
         );
         self.parse_svg_attribute(
             &mut parser_context,
-            "stroke-dashoffset",
+            local_name!("stroke-dashoffset"),
             longhands::stroke_dashoffset::parse_declared,
             push,
         );
         self.parse_svg_attribute(
             &mut parser_context,
-            "stroke-miterlimit",
+            local_name!("stroke-miterlimit"),
             longhands::stroke_miterlimit::parse_declared,
             push,
         );
         self.parse_svg_attribute(
             &mut parser_context,
-            "stroke-opacity",
+            local_name!("stroke-opacity"),
             longhands::stroke_opacity::parse_declared,
             push,
         );
         self.parse_svg_attribute(
             &mut parser_context,
-            "display",
+            local_name!("display"),
             longhands::display::parse_declared,
             push,
         );
         self.parse_svg_attribute(
             &mut parser_context,
-            "visibility",
+            local_name!("visibility"),
             longhands::visibility::parse_declared,
             push,
         );
         self.parse_svg_attribute(
             &mut parser_context,
-            "opacity",
+            local_name!("opacity"),
             longhands::opacity::parse_declared,
             push,
         );
@@ -690,7 +690,7 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
         // Sanderling: these were only read when the drawing was made, so that scripts and elements
         // further inside did not know of them, and variables in them did nothing.
         macro_rules! parse_attributes {
-            ($($name:literal => $property:ident,)*) => {
+            ($($name:expr => $property:ident,)*) => {
                 $(self.parse_svg_attribute(
                     &mut parser_context,
                     $name,
@@ -700,20 +700,20 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
             };
         }
         parse_attributes! {
-            "color" => color,
-            "flood-color" => flood_color,
-            "flood-opacity" => flood_opacity,
-            "font-family" => font_family,
-            "font-size" => font_size,
-            "font-style" => font_style,
-            "font-weight" => font_weight,
-            "letter-spacing" => letter_spacing,
-            "lighting-color" => lighting_color,
-            "pointer-events" => pointer_events,
-            "stop-color" => stop_color,
-            "stop-opacity" => stop_opacity,
-            "transform-origin" => transform_origin,
-            "text-anchor" => text_anchor,
+            local_name!("color") => color,
+            local_name!("flood-color") => flood_color,
+            local_name!("flood-opacity") => flood_opacity,
+            local_name!("font-family") => font_family,
+            local_name!("font-size") => font_size,
+            local_name!("font-style") => font_style,
+            local_name!("font-weight") => font_weight,
+            local_name!("letter-spacing") => letter_spacing,
+            local_name!("lighting-color") => lighting_color,
+            local_name!("pointer-events") => pointer_events,
+            local_name!("stop-color") => stop_color,
+            local_name!("stop-opacity") => stop_opacity,
+            local_name!("transform-origin") => transform_origin,
+            local_name!("text-anchor") => text_anchor,
         }
 
         // Parse geometry attributes based on element type
@@ -721,70 +721,85 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
         if element.downcast::<SVGCircleElement>().is_some() {
             self.parse_svg_attribute(
                 &mut parser_context,
-                "cx",
+                local_name!("cx"),
                 longhands::cx::parse_declared,
                 push,
             );
             self.parse_svg_attribute(
                 &mut parser_context,
-                "cy",
+                local_name!("cy"),
                 longhands::cy::parse_declared,
                 push,
             );
-            self.parse_svg_attribute(&mut parser_context, "r", longhands::r::parse_declared, push);
+            self.parse_svg_attribute(
+                &mut parser_context,
+                local_name!("r"),
+                longhands::r::parse_declared,
+                push,
+            );
         }
         // <ellipse>: https://svgwg.org/svg2-draft/shapes.html#EllipseElement
         if element.downcast::<SVGEllipseElement>().is_some() {
             self.parse_svg_attribute(
                 &mut parser_context,
-                "cx",
+                local_name!("cx"),
                 longhands::cx::parse_declared,
                 push,
             );
             self.parse_svg_attribute(
                 &mut parser_context,
-                "cy",
+                local_name!("cy"),
                 longhands::cy::parse_declared,
                 push,
             );
             self.parse_svg_attribute(
                 &mut parser_context,
-                "rx",
+                local_name!("rx"),
                 longhands::rx::parse_declared,
                 push,
             );
             self.parse_svg_attribute(
                 &mut parser_context,
-                "ry",
+                local_name!("ry"),
                 longhands::ry::parse_declared,
                 push,
             );
         }
         // <rect>: https://svgwg.org/svg2-draft/shapes.html#RectElement
         if element.downcast::<SVGRectElement>().is_some() {
-            self.parse_svg_attribute(&mut parser_context, "x", longhands::x::parse_declared, push);
-            self.parse_svg_attribute(&mut parser_context, "y", longhands::y::parse_declared, push);
             self.parse_svg_attribute(
                 &mut parser_context,
-                "width",
+                local_name!("x"),
+                longhands::x::parse_declared,
+                push,
+            );
+            self.parse_svg_attribute(
+                &mut parser_context,
+                local_name!("y"),
+                longhands::y::parse_declared,
+                push,
+            );
+            self.parse_svg_attribute(
+                &mut parser_context,
+                local_name!("width"),
                 longhands::width::parse_declared,
                 push,
             );
             self.parse_svg_attribute(
                 &mut parser_context,
-                "height",
+                local_name!("height"),
                 longhands::height::parse_declared,
                 push,
             );
             self.parse_svg_attribute(
                 &mut parser_context,
-                "rx",
+                local_name!("rx"),
                 longhands::rx::parse_declared,
                 push,
             );
             self.parse_svg_attribute(
                 &mut parser_context,
-                "ry",
+                local_name!("ry"),
                 longhands::ry::parse_declared,
                 push,
             );
@@ -794,17 +809,27 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
         if element.downcast::<SVGImageElement>().is_some() ||
             &**element.local_name() == "foreignObject"
         {
-            self.parse_svg_attribute(&mut parser_context, "x", longhands::x::parse_declared, push);
-            self.parse_svg_attribute(&mut parser_context, "y", longhands::y::parse_declared, push);
             self.parse_svg_attribute(
                 &mut parser_context,
-                "width",
+                local_name!("x"),
+                longhands::x::parse_declared,
+                push,
+            );
+            self.parse_svg_attribute(
+                &mut parser_context,
+                local_name!("y"),
+                longhands::y::parse_declared,
+                push,
+            );
+            self.parse_svg_attribute(
+                &mut parser_context,
+                local_name!("width"),
                 longhands::width::parse_declared,
                 push,
             );
             self.parse_svg_attribute(
                 &mut parser_context,
-                "height",
+                local_name!("height"),
                 longhands::height::parse_declared,
                 push,
             );
@@ -838,7 +863,7 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
     fn parse_svg_attribute<F>(
         self,
         parser_context: &mut ParserContext,
-        attr_name: &str,
+        attr_name: LocalName,
         parse: F,
         push: &mut impl FnMut(PropertyDeclaration),
     ) where
@@ -848,14 +873,14 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
         ) -> Result<PropertyDeclaration, style_traits::ParseError>,
     {
         let element = self.upcast::<Element>();
-        if let Some(value) = element.get_attr_val_for_layout(&ns!(), &LocalName::from(attr_name)) {
+        if let Some(value) = element.get_attr_val_for_layout(&ns!(), &attr_name) {
             let mut parser = cssparser::Parser::new(value);
             if let Ok(property) =
                 parser.parse_entirely(|parse_input| parse(parser_context, parse_input))
             {
                 push(property);
             } else if value.contains("var(") &&
-                let Ok(id) = PropertyId::parse_enabled_for_all_content(attr_name)
+                let Ok(id) = PropertyId::parse_enabled_for_all_content(&attr_name)
             {
                 // Sanderling: a value with variables can only be computed later.
                 let mut parser = cssparser::Parser::new(value);

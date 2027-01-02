@@ -11,7 +11,10 @@ use crate::invalidation::element::restyle_hints::RestyleHint;
 use crate::matching::MatchMethods;
 use crate::selector_parser::PseudoElement;
 use crate::sharing::StyleSharingTarget;
-use crate::style_resolver::{PseudoElementResolution, StyleResolverForElement};
+use crate::properties::StyleBuilder;
+use crate::style_resolver::{
+    PseudoElementResolution, ResolvedElementStyles, ResolvedStyle, StyleResolverForElement,
+};
 use crate::stylist::RuleInclusion;
 use crate::traversal_flags::TraversalFlags;
 use hashbrown::HashMap;
@@ -243,7 +246,7 @@ where
 {
     debug_assert!(
         rule_inclusion == RuleInclusion::DefaultOnly
-            || pseudo.is_some_and(|p| p.is_before_or_after())
+            || pseudo.is_some_and(|p| p.is_before_or_after() || *p == PseudoElement::Selection)
             || element.borrow_data().is_none_or(|d| !d.has_styles()),
         "Why are we here?"
     );
@@ -621,6 +624,33 @@ where
     };
 
     element.finish_restyle(context, data, new_styles, important_rules_changed)
+}
+
+/// Sanderling: how deep an element can be and still be shown. Boxes, fragments and what is drawn are
+/// as deep as the elements. The parser stops at 512, as in Chrome. Only scripts get here.
+pub const MAX_DEPTH_WITH_BOXES: usize = 1024;
+
+/// Sanderling: gives an element `display: none`. The style sharing cache only holds elements of one
+/// depth, so no other element gets this style from there.
+#[cold]
+pub(crate) fn leave_out(shared: &SharedStyleContext, styles: &mut ResolvedElementStyles) {
+    use crate::values::computed::Display;
+
+    let style = styles.primary.style();
+    if style.get_box().display.is_none() {
+        return;
+    }
+    let mut builder = StyleBuilder::for_derived_style(
+        shared.stylist.device(),
+        Some(shared.stylist),
+        style,
+        None,
+    );
+    builder.rules = style.rules.clone();
+    builder.set_display(Display::None);
+    let hidden = builder.build();
+    styles.primary.style = ResolvedStyle(hidden);
+    styles.pseudos = Default::default();
 }
 
 #[cfg(feature = "servo")]

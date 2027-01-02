@@ -28,7 +28,7 @@ use crate::offline_sink::OfflineAudioSink;
 use crate::oscillator_node::OscillatorNode;
 use crate::panner_node::PannerNode;
 use crate::script_processor_node::ScriptProcessorNode;
-use crate::sink::{AudioSink, AudioSinkError};
+use crate::sink::{AudioSink, AudioSinkError, Speaker};
 use crate::stereo_panner::StereoPannerNode;
 use crate::wave_shaper_node::WaveShaperNode;
 use crate::worklet_node::WorkletNode;
@@ -61,6 +61,8 @@ pub enum AudioRenderThreadMsg {
     SetSinkEosCallback(#[ignore_malloc_size_of = "Fn"] SinkEosCallback),
 
     SetMute(bool),
+    /// Sanderling.
+    SetSpeaker(Speaker),
 }
 
 pub enum Sink {
@@ -69,6 +71,12 @@ pub enum Sink {
 }
 
 impl AudioSink for Sink {
+    fn set_speaker(&self, speaker: Speaker) {
+        if let Sink::RealTime(sink) = self {
+            sink.set_speaker(speaker);
+        }
+    }
+
     fn init(
         &self,
         sample_rate: f32,
@@ -368,6 +376,7 @@ impl AudioRenderThread {
                 AudioRenderThreadMsg::WhenStarted(callback) => {
                     context.sink.when_started(callback);
                 },
+                AudioRenderThreadMsg::SetSpeaker(speaker) => context.sink.set_speaker(speaker),
                 AudioRenderThreadMsg::SetMute(val) => {
                     context.set_mute(val);
                 },

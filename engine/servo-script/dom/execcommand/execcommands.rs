@@ -43,8 +43,7 @@ fn bump_selection_out_of_invalid_node(cx: &mut JSContext, selection: &Selection)
     //       some commands aren't prepared to handle that. Picking the boundary point right
     //       before the problematic node is vaguely consistent with other browsers.
     let active_range = selection
-        .active_range(cx)
-        .expect("Must always have an active range");
+        .expect_active_range(cx);
     if let start_container = active_range.start_container() &&
         (start_container.is::<Comment>() || start_container.is::<ProcessingInstruction>())
     {
@@ -97,7 +96,7 @@ fn mapped_value_of_command(command: CommandName) -> &'static str {
 }
 
 impl Node {
-    fn is_in_plaintext_only_state(&self) -> bool {
+    pub(crate) fn is_in_plaintext_only_state(&self) -> bool {
         self.downcast::<HTMLElement>()
             .is_some_and(|el| el.ContentEditable().str() == "plaintext-only")
     }
@@ -177,9 +176,16 @@ impl Document {
                 context.select_all(cx);
                 return Some(true);
             },
-            CommandName::Undo => return Some(self.undo_or_redo(cx, false)),
-            CommandName::Redo => return Some(self.undo_or_redo(cx, true)),
-            CommandName::InsertText | CommandName::Delete | CommandName::ForwardDelete => {
+            CommandName::Undo | CommandName::Redo => {
+                return context.edit_text_control(cx, command, value).or_else(|| {
+                    Some(self.undo_or_redo(cx, command == CommandName::Redo))
+                });
+            },
+            CommandName::InsertText |
+            CommandName::Delete |
+            CommandName::ForwardDelete |
+            CommandName::InsertParagraph |
+            CommandName::InsertLineBreak => {
                 return context.edit_text_control(cx, command, value);
             },
             _ => return None,
@@ -206,6 +212,7 @@ impl Document {
             "fontname" => CommandName::FontName,
             "fontsize" => CommandName::FontSize,
             "forecolor" => CommandName::ForeColor,
+            "formatblock" => CommandName::FormatBlock,
             "forwarddelete" => CommandName::ForwardDelete,
             "hilitecolor" => CommandName::HiliteColor,
             "indent" => CommandName::Indent,
@@ -213,8 +220,14 @@ impl Document {
             "inserthtml" => CommandName::InsertHtml,
             "insertimage" => CommandName::InsertImage,
             "insertlinebreak" => CommandName::InsertLineBreak,
+            "insertorderedlist" => CommandName::InsertOrderedList,
             "insertparagraph" => CommandName::InsertParagraph,
             "inserttext" => CommandName::InsertText,
+            "insertunorderedlist" => CommandName::InsertUnorderedList,
+            "justifycenter" => CommandName::JustifyCenter,
+            "justifyfull" => CommandName::JustifyFull,
+            "justifyleft" => CommandName::JustifyLeft,
+            "justifyright" => CommandName::JustifyRight,
             "italic" => CommandName::Italic,
             "outdent" => CommandName::Outdent,
             "redo" => CommandName::Redo,
@@ -310,6 +323,19 @@ impl DocumentExecCommandSupport for Document {
     ) -> Option<(CommandName, DomRoot<Selection>)> {
         // Step 2. Return true if command is both supported and enabled, false otherwise.
         let command = self.command_if_command_is_supported(command_id)?;
+        // Sanderling: Text fields, as in `run_general_command`.
+        let target = self.event_handler().target_for_events_following_focus();
+        let context = target
+            .downcast::<Node>()
+            .map(|node| self.editing_context(cx.no_gc(), node));
+        if let Some(is_enabled) =
+            context.and_then(|context| context.is_enabled_in_text_control(command))
+        {
+            return match self.GetSelection(cx) {
+                Some(selection) if is_enabled => Some((command, selection)),
+                _ => None,
+            };
+        }
         match command {
             CommandName::Copy | CommandName::Cut => {
                 let selection = self.GetSelection(cx)?;
@@ -349,8 +375,7 @@ impl DocumentExecCommandSupport for Document {
         // of the active range's start node and end node, and is not the ancestor of any editing host
         // that is an inclusive ancestor of the active range's start node and end node.
         let Some(affected_editing_host) = selection
-            .active_range(cx)
-            .expect("Must always have an active range")
+            .expect_active_range(cx)
             .CommonAncestorContainer()
             .editing_host_of()
         else {

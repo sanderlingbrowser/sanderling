@@ -30,6 +30,8 @@ pub(super) enum Panel {
     Suggestions,
     Downloads,
     Notice,
+    /// The bar while something is read aloud.
+    Reading,
     Notices,
     Find,
     Editor,
@@ -142,11 +144,7 @@ impl Browser {
     }
 
     pub(super) fn shown_overlay(&self) -> Option<&Overlay> {
-        let page = self.tabs.page().map(|page| page.id());
-        let panel = self.tabs.panel_page.get();
-        self.overlays.iter().rev().find(|overlay| {
-            overlay.page == page || overlay.page.is_some() && overlay.page == panel
-        })
+        super::top_overlay(&self.overlays, &self.tabs).map(|index| &self.overlays[index])
     }
 
     /// What a panel has in it. Nothing if it is not open.
@@ -158,6 +156,7 @@ impl Browser {
             Panel::Downloads => self.download_list.as_ref().map(|list| list.parts()),
             Panel::Notice if is_fullscreen => None,
             Panel::Notice => self.notice.as_ref().map(|notice| notice.parts()),
+            Panel::Reading => self.shown_reading_bar().map(|(_, bar, _)| bar.parts()),
             Panel::Notices => Some(self.notices.parts()),
             Panel::Find => self.find_bar.as_ref().map(|bar| bar.parts()),
             Panel::Editor => self.editor.as_ref().map(|editor| editor.pieces()),
@@ -383,6 +382,7 @@ impl Browser {
         let panels = [
             Panel::DevTools,
             Panel::Notice,
+            Panel::Reading,
             Panel::Find,
             Panel::Downloads,
             Panel::Notices,
@@ -408,6 +408,7 @@ impl Browser {
             Some(Spot::Part(
                 panel @ (Panel::DevTools
                 | Panel::Notice
+                | Panel::Reading
                 | Panel::Find
                 | Panel::Downloads
                 | Panel::Notices),
@@ -638,7 +639,7 @@ impl Browser {
             NamedKey::ContextMenu => self.press_part(panel, part, MouseButton::Right),
             NamedKey::F10 if shift => self.press_part(panel, part, MouseButton::Right),
             NamedKey::Escape => match panel {
-                Panel::Notice | Panel::Notices | Panel::Start | Panel::DevTools => {
+                Panel::Notice | Panel::Reading | Panel::Notices | Panel::Start | Panel::DevTools => {
                     self.focus_page();
                 }
                 _ => return false,
@@ -773,7 +774,7 @@ impl Browser {
                 {
                     let others = [index + 1, index.wrapping_sub(1)];
                     let other = others.into_iter().find_map(|index| self.tabs.id_at(index));
-                    self.tabs.close(index);
+                    self.close_tabs([index]);
                     if let Some(other) = other {
                         self.focus_on(Spot::Tab(other));
                     }
@@ -829,9 +830,11 @@ impl Browser {
             Spot::Bar(target) => matches!(
                 target,
                 Target::Menu
+                    | Target::Profile
                     | Target::Shield
                     | Target::Site
                     | Target::Update
+                    | Target::Focus
                     | Target::Downloads
                     | Target::MoreBookmarks
                     | Target::OtherBookmarks
@@ -936,6 +939,7 @@ impl Browser {
         self.with_cursor_at(part.point, |browser| match panel {
             Panel::Downloads => browser.click_download_list(),
             Panel::Notice => _ = browser.press_on_notice(button),
+            Panel::Reading => _ = browser.press_on_reading_bar(button),
             Panel::Notices => _ = browser.press_on_notices(),
             Panel::Find => _ = browser.press_on_find_bar(),
             Panel::Editor => _ = browser.press_on_panels(button),

@@ -870,6 +870,34 @@ impl ShapedTextSlice {
         })
     }
 
+    /// Sanderling: slices that follow each other as one, so that a line need not be put together from
+    /// its words. `None` for text from right to left, and if the first or the last is white space,
+    /// which lines treat on its own.
+    pub fn joined(slices: &[Arc<Self>]) -> Option<Arc<Self>> {
+        let (first, last) = (slices.first()?, slices.last()?);
+        if first.is_rtl() ||
+            first.all_removable() ||
+            !last.has_non_hangable_non_removable_content()
+        {
+            return None;
+        }
+        let mut joined = Self::clone(first);
+        for slice in &slices[1..] {
+            if !Arc::ptr_eq(&slice.shaped_text, &joined.shaped_text) ||
+                slice.glyph_range.start != joined.glyph_range.end
+            {
+                return None;
+            }
+            joined.glyph_range.end = slice.glyph_range.end;
+            joined.total_advance += slice.total_advance;
+            joined.character_count += slice.character_count;
+            joined.total_word_separators += slice.total_word_separators;
+        }
+        joined.trailing_white_space = last.trailing_white_space.clone();
+        joined.all_white_space = false;
+        Some(Arc::new(joined))
+    }
+
     /// Sanderling: the longest start of this text that takes no more than `max`, or `None` if
     /// nothing fits. With `keep_one`, the first character is kept in any case.
     pub fn shorter_than(&self, max: Au, keep_one: bool) -> Option<Arc<Self>> {
@@ -965,6 +993,18 @@ impl ShapedTextSlicer {
         }
     }
 
+    /// Sanderling: the next `count` glyphs, if there is one for each character and the next one after
+    /// them cannot belong to them.
+    fn simple_glyphs(&self, count: usize) -> Option<&[GlyphEntry]> {
+        if self.shaped_text.is_rtl {
+            return None;
+        }
+        let glyphs = self.shaped_text.glyphs.get(self.current_glyph_offset..)?;
+        let with_next = glyphs.get(..glyphs.len().min(count + 1))?;
+        (with_next.len() >= count && with_next.iter().all(|glyph| glyph.is_simple()))
+            .then(|| &with_next[..count])
+    }
+
     /// Given a desired character offset, consume glyphs until that character offset
     /// is reached (inclusive of glyphs that come from zero characters). Return those
     /// glyphs as a [`ShapedTextSlice`] tagged with the given whitespace-related
@@ -990,6 +1030,37 @@ impl ShapedTextSlicer {
         let mut hangable_advance = Au::zero();
         let mut removable_glyph_count = 0;
         let mut removable_advance = Au::zero();
+
+        // Sanderling: most text has one glyph for each character, which takes a simple sum.
+        let length = (desired_character_offset - original_character_offset).0 as usize;
+        let white_space = trailing_white_space.removable + trailing_white_space.hangable;
+        if let Some(glyphs) = self.simple_glyphs(length) &&
+            white_space.0 as usize <= length
+        {
+            let sum = |glyphs: &[GlyphEntry]| Au(glyphs.iter().map(|glyph| glyph.advance().0).sum());
+            let (content, white_space) = glyphs.split_at(length - white_space.0 as usize);
+            let (hangable, removable) =
+                white_space.split_at(trailing_white_space.hangable.0 as usize);
+            let (hangable_advance, removable_advance) = (sum(hangable), sum(removable));
+            let slice = ShapedTextSlice {
+                shaped_text: self.shaped_text.clone(),
+                glyph_range: self.current_glyph_offset..self.current_glyph_offset + length,
+                total_advance: sum(content) + hangable_advance + removable_advance,
+                character_count: Utf32CodeUnits(length as u32),
+                total_word_separators: glyphs
+                    .iter()
+                    .filter(|glyph| glyph.char_is_word_separator())
+                    .count(),
+                trailing_white_space: TrailingWhiteSpace {
+                    hangable: GlyphCountAndAdvance::new(hangable.len(), hangable_advance),
+                    removable: GlyphCountAndAdvance::new(removable.len(), removable_advance),
+                },
+                all_white_space,
+            };
+            self.current_glyph_offset += length;
+            self.current_character_offset = desired_character_offset;
+            return Some(Arc::new(slice));
+        }
 
         // In `ShapedText` glyphs are stored in physical left-to-right order, which means that the
         // indices of the characters that they represent might decrease. Since we want to consume
