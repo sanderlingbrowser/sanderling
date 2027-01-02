@@ -14,7 +14,7 @@ from count_pr9_shelf33 import checked_title, counters, save
 from preview33_release import PREVIEW33_INPUTS
 
 
-def visit(exe, folder, page):
+def visit(exe, folder, page, same_origin):
     original, _, expected = bench_engine.workload(page)
     finished = threading.Event()
     milestones = []
@@ -35,9 +35,9 @@ def visit(exe, folder, page):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         port = server.server_port
         child_origin = f"http://127.0.0.1:{port}"
-        top_origin = f"http://localhost:{port}"
-        # The parent lives on a different site. A short-lived same-site wrapper reads the
-        # title of the unmodified business iframe and hands it to the parent before removal.
+        top_origin = child_origin if same_origin else f"http://localhost:{port}"
+        # The wrapper reads the title of the unmodified business iframe. Keeping a parent on
+        # the child's own site gives the process somewhere to survive between the three visits.
         child = (f'<iframe src="/suite" onload=\'parent.postMessage(this.contentDocument.title,'
                  f'{json.dumps(top_origin)})\'></iframe>').encode()
         controller = """
@@ -108,8 +108,10 @@ if __name__ == "__main__":
     save(out/"host.json", dict(run=os.environ["GITHUB_RUN_ID"],source=os.environ["GITHUB_SHA"],
          binary=hashlib.sha256(exe.read_bytes()).hexdigest()))
     for page in ("pricing","reports"):
-        for trial in range(2):
-            folder = out/f"{page}-{trial}"
-            folder.mkdir()
-            visit(exe,folder,page)
-            print("checked",folder,flush=True)
+        for same_origin in (False, True):
+            for trial in range(2):
+                site = "same" if same_origin else "different"
+                folder = out/f"{page}-{site}-{trial}"
+                folder.mkdir()
+                visit(exe,folder,page,same_origin)
+                print("checked",folder,flush=True)
