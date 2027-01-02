@@ -6,6 +6,9 @@ on:
 permissions:
   contents: read
   actions: read
+concurrency:
+  group: pr9-exact-agent33
+  cancel-in-progress: true
 jobs:
   test:
     if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
@@ -126,7 +129,7 @@ jobs:
           "$harness" --list > receipt/cases.txt
           grep -Fxq 'javascript_property_and_call_feedback: test' receipt/cases.txt
           grep -Fxq 'native_calls_follow_receiver_and_realm_changes: test' receipt/cases.txt
-          xvfb-run -a -s '-screen 0 1440x1000x24' "$harness" --test-threads=1 2>&1 | tee receipt/agent.log
+          xvfb-run -a -s '-screen 0 1440x1000x24' "$harness" --test-threads=1 2>receipt/graphics.log | tee receipt/agent.log
           grep -Fxq 'test javascript_property_and_call_feedback ... ok' receipt/agent.log
           grep -Fxq 'test native_calls_follow_receiver_and_realm_changes ... ok' receipt/agent.log
           grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;' receipt/agent.log
