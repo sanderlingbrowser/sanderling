@@ -1,0 +1,58 @@
+name: Check original enumeration callable lifetime across realms and collection
+on:
+  push:
+    branches: [bench/pr9-keys-sites33]
+    paths: [.github/workflows/inspect-pr9-keys-lifetime33.yml]
+permissions:
+  contents: read
+jobs:
+  lifetime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: strong
+          ref: 9701ee582e1f660271a0f2a113e5c8842d79b56c
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: weak
+          ref: 81c223fbeaa55adc6fbc4f1a35da9b2accf82df6
+      - name: Exercise the same original function and two live realms before and after full collection
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir receipt
+          cp weak/js/tests/object_keys_lifetime.rs strong/js/tests/object_keys_lifetime.rs
+          cat >>strong/js/Cargo.toml <<'TOML'
+          [[test]]
+          name = "object_keys_lifetime"
+          path = "tests/object_keys_lifetime.rs"
+          TOML
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/keys-gc-target"
+          export CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
+          for label in strong weak; do
+            (
+              cd "$label"
+              cp Cargo.lock js/Cargo.lock
+              git rev-parse HEAD > "../receipt/$label.revision"
+              sha256sum js/tests/object_keys_lifetime.rs > "../receipt/$label.fixture"
+              cargo test --manifest-path js/Cargo.toml -p j8 -p j8framework -p j8executor --features j8framework/whole,hashbrown/default-hasher --test object_keys_lifetime -- --nocapture
+            ) > "receipt/$label.log" 2>&1 && result=0 || result=$?
+            tail -25 "receipt/$label.log"
+            if test "$label" = strong; then
+              test "$result" -ne 0
+              grep -Fq 'the realm retained a deleted Object.keys' "receipt/$label.log"
+            else
+              test "$result" -eq 0
+              grep -Fq '1 passed; 0 failed' "receipt/$label.log"
+            fi
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr9-original-enumeration-lifetime33
+          path: receipt
+          retention-days: 14
