@@ -66,3 +66,21 @@ A second Linux VM rotated the measured PR, its symbolized rebuild and the merge 
 | Pricing load, median ms | 199.76 | 191.80 | 235.19 |
 
 On reports, the merge spent 0.92 more core-ms per visit in runtime-generated code and 0.71 more in the interpreter's dispatch routines than the symbolized rebuild. Each category increased in five pairs and tied in the sixth. JSON and regular-expression functions used 0.29 and 0.13 fewer core-ms per visit respectively. The generated-code samples had no JS function names. On pricing, the largest increase for a single named routine was the interpreter's short named-property read, up 1.29 core-ms per visit. Compiler inlining changes where samples appear, and a six-pair sample has limited precision for individual functions.
+
+### Which named-property reads can use a fixed cache position?
+
+The ordinary named-read interpreter handler already checks the receiver's shape and slot before reading the value. Locating that cache uses an instruction-indexed feedback table. Among the 226 pricing samples in the symbolized rebuild and 257 in the merge, the cache-location instructions had 13 and 26 samples, respectively. The shape and ordinary-object checks had 75 and 78. The instructions for dispatching the next bytecode had 46 and 55. These are positions where the CPU was sampled. They cannot count rejected guards. [Instruction-level replay](https://github.com/sanderlingbrowser/sanderling/actions/runs/53256479324)
+
+A separate instrumented binary counted short named reads in the interpreter. For property-cache positions zero and one, the trial's handler addresses the same cache directly. The observer checked each chosen position against the ordinary feedback table. An IC hit here means the existing short path returned a value. One visit per page produced the counts below. [Source trial](https://github.com/sanderlingbrowser/sanderling/commit/1a2a40a1699d8a8e1d2599d49b96869e168baec9) · [Raw counters and exact workloads](https://github.com/sanderlingbrowser/sanderling/actions/runs/53257199186)
+
+| Page | All short named reads | Reads at the two fixed positions | Hits there |
+| --- | ---: | ---: | ---: |
+| Pricing | 1,706,368 | 1,706,367 | 1,705,808 |
+| Reports | 110,757 | 5,418 | 5,413 |
+| Article | 14,660 | 14,357 | 14,353 |
+| Custom components | 62,655 | 50,954 | 37,265 |
+| Speedometer Vanilla ES5 TodoMVC startup | 179 | 63 | 7 |
+| Speedometer React TodoMVC startup | 3,284 | 1,586 | 1,302 |
+| Speedometer Vue TodoMVC startup | 8,620 | 4,024 | 2,512 |
+
+The browser executed the original application scripts, including the three pinned Speedometer builds. A load listener requested the count. Compiler instrumentation can change the time spent in each JIT tier. These counts measure exposure to the path. The ordinary build provides the timing comparison when one is run.
