@@ -144,15 +144,22 @@ def env(root):
 def app(root):
     return root/("released-browser" if root.name=="renamed" else "sanderling")
 
+def trace(root, command):
+    folder = OUT/("trace-"+root.name)
+    folder.mkdir()
+    return ["strace","-ff","-o",str(folder/"sys"),"-s","220","-e","trace=clone,clone3,prctl,openat",*command]
+
+def check_hits(server, kind):
+    require("/normal-hello.js" in server.hits and "/ad_header.js" not in server.hits, str(server.hits))
+    require(("/sanderling-proof-original.js" in server.hits)==(kind=="bundled"), str(server.hits))
+
 
 def observe(root, server, *, traced=False):
     case = root.name
     url = f"http://{HOST}:{server.server_port}/fixture"
     command = [app(root),"--measure",url]
     if traced:
-        trace_folder = OUT/("trace-"+case)
-        trace_folder.mkdir()
-        command = ["strace","-ff","-o",str(trace_folder/"sys"),"-s","220","-e","trace=clone,clone3,prctl,openat",*command]
+        command = trace(root, command)
     server.hits.clear()
     start=time.perf_counter_ns()
     proc=subprocess.run(command,capture_output=True,text=True,timeout=55,check=True,env=env(root))
@@ -162,12 +169,15 @@ def observe(root, server, *, traced=False):
     require(len(records)==1 and records[0]["url"]==url,str(records))
     answer=json.loads(records[0]["title"])
     require(answer==ANSWERS[CASES[case]],f"Incorrect filtering: {case} {answer} {server.hits}")
-    require("/normal-hello.js" in server.hits and "/ad_header.js" not in server.hits, str(server.hits))
-    require(("/sanderling-proof-original.js" in server.hits)==(CASES[case]=="bundled"), str(server.hits))
+    check_hits(server, CASES[case])
     if not traced:
         record=records[0]
         return dict(case=case, startup=record["startup_ms"], load=record["load_ms"],
                     startup_and_load=record["startup_ms"] + record["load_ms"], wall=wall, answer=answer)
+    return dict(case=case,answer=answer,requests=list(server.hits),**reader(case))
+
+def reader(case):
+    trace_folder = OUT/("trace-"+case)
     readers=[]
     for path in trace_folder.glob("sys.*"):
         text = path.read_text(errors="replace")
@@ -187,12 +197,18 @@ def observe(root, server, *, traced=False):
     row = readers[0]
     require((len(row["parser_threads"])==0) if case in ("indexed","symlink","renamed") else (len(row["parser_threads"])>=6),
             f"Unexpected parser path on {case}: {row}")
-    return dict(case=case,answer=answer,requests=list(server.hits),**row)
+    if case=="updated":
+        require(any("/profile/sanderling/lists/easylist.txt" in s for s in row["paths"]),str(row["paths"]))
+    return row
 
 
 def frame(root, url):
+    command = [app(root),"--mcp","--show"]
+    if root.name=="updated":
+        # This entry point reads the user's lists. The plain --measure entry point starts empty.
+        command = trace(root,command)
     with (OUT/(root.name+"-frame.log")).open("w") as err, subprocess.Popen(
-            [app(root),"--mcp","--show"],env=env(root),stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+            command,env=env(root),stdin=subprocess.PIPE,stdout=subprocess.PIPE,
             stderr=err,text=True,encoding="utf8") as child:
         try:
             browser=Browser(child)
@@ -221,9 +237,14 @@ def main():
             paths=[]
             frames={}
             for mode in CASES:
-                paths.append(observe(ROOT/mode,server,traced=True))
-                save("reader-paths.json", paths)
+                if mode != "updated":
+                    paths.append(observe(ROOT/mode,server,traced=True))
+                server.hits.clear()
                 frames[mode]=frame(ROOT/mode, f"http://{HOST}:{server.server_port}/fixture")
+                check_hits(server, CASES[mode])
+                if mode == "updated":
+                    paths.append(dict(case=mode,answer=ANSWERS[CASES[mode]],requests=list(server.hits),**reader(mode)))
+                save("reader-paths.json", paths)
                 save("frames.json",frames)
             for answer in ANSWERS:
                 require(len({frames[m] for m in CASES if CASES[m]==answer})==1,f"{answer} frame mismatch")
