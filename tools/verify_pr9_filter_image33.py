@@ -169,14 +169,18 @@ def observe(root, server, *, traced=False):
     readers=[]
     for path in trace_folder.glob("sys.*"):
         text = path.read_text(errors="replace")
-        if 'PR_SET_NAME, "Filter lists"' in text:
+        named = 'PR_SET_NAME, "Filter lists"' in text
+        reads_inputs = "easylist.txt" in text and "easyprivacy.txt" in text
+        if named or reads_inputs:
             # Each raw parser helper is a thread created by this filter reader and its task ID is
             # returned by clone or clone3. Ignore unavailable syscalls returning an errno.
             workers = [int(tid) for tid in re.findall(r"(?m)^clone(?:3)?\(.*\)\s+=\s+(\d+)\s*$", text)]
-            readers.append(dict(tid=path.suffix[1:], parser_threads=workers,
+            readers.append(dict(tid=path.suffix[1:], named=named, reads_inputs=reads_inputs, parser_threads=workers,
                                 tried_index=FILE in text, paths=[s for s in text.splitlines()
                                 if "easylist.txt" in s or "easyprivacy.txt" in s or FILE in s]))
-        path.unlink()
+            path.rename(trace_folder/("filter-reader-"+path.suffix[1:]+".log"))
+        else:
+            path.unlink()
     require(len(readers)==1,f"Expected one filter reader: {readers}")
     row = readers[0]
     require((len(row["parser_threads"])==0) if case in ("indexed","symlink","renamed") else (len(row["parser_threads"])>=6),
