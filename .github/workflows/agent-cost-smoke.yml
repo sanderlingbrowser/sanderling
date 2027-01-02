@@ -4,6 +4,7 @@ on:
     branches: [codex/agent-cost-baseline]
     paths:
       - .github/workflows/agent-cost-smoke.yml
+      - tools/agent_maps.py
       - tools/agent_cost.py
       - tools/test_agent_cost.py
 
@@ -42,17 +43,13 @@ jobs:
           binary=$(find release -type f -name sanderling -print -quit)
           test -x "$binary"
           lscpu | grep 'Model name'
-          nproc
-          # Alternate order to spread first-run costs between conditions.
-          for pair in {1..6}; do
-            order="default one"
-            if (( pair % 2 == 0 )); then order="one default"; fi
-            for variant in $order; do
-              (
-                if [[ "$variant" == one ]]; then export LP_NUM_THREADS=1; fi
-                xvfb-run -a python3 tools/agent_cost.py "$binary" --build "0.2.0-linux-x64-$variant-$pair" --runs 1
-              ) | tee -a cold.jsonl
-            done
+          du -h "$binary" "$(dirname "$binary")/lists"
+          xvfb-run -a python3 tools/agent_maps.py "$binary" | tee cold.jsonl
+          for variant in default softpipe; do
+            (
+              if [[ "$variant" == softpipe ]]; then export GALLIUM_DRIVER=softpipe; fi
+              xvfb-run -a python3 tools/agent_cost.py "$binary" --build "$variant" --runs 3
+            ) | tee -a cold.jsonl
           done
       - uses: actions/upload-artifact@v4
         if: always() && hashFiles('cold.jsonl') != ''
