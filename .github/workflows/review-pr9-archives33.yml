@@ -1,0 +1,48 @@
+name: Replay PR 9 VM measurements with recovered test receipts
+on:
+  workflow_call:
+    inputs:
+      study:
+        required: true
+        type: string
+      source_run:
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      STUDY: ${{ inputs.study }}
+      SOURCE_RUN: ${{ inputs.source_run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools
+          persist-credentials: false
+      - name: Verify all original VM results and the exact executable in each recovered gate
+        run: |
+          set -euo pipefail
+          python3 tools/replay_pr9_study.py "$STUDY" "$SOURCE_RUN" tools/pr9-test-recoveries33.json
+          cat report.txt
+          echo '### Original measurement and integration receipts' >> "$GITHUB_STEP_SUMMARY"
+          echo '~~~' >> "$GITHUB_STEP_SUMMARY"
+          cat report.txt >> "$GITHUB_STEP_SUMMARY"
+          echo '~~~' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.study }}-recovered-summary
+          path: |
+            summary.json
+            report.txt
+            receipts.sha256
+            run.json
+            jobs.json
+            artifacts.json
+          if-no-files-found: error
+          retention-days: 14
