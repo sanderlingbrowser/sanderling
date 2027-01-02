@@ -56,18 +56,19 @@ jobs:
             unzip -qo package.zip -d "$folder"
             test "$(cat "$folder/revision.txt")" = "$revision"
             (cd "$folder" && sha256sum -c builds.sha256)
-            for file in builds.sha256 inputs.sha256 revision.txt rust.txt selected-profile.sha256; do
+            for file in builds.sha256 inputs.sha256 revision.txt resource-tree.txt rust.txt; do
               cp "$folder/$file" "$records/"
             done
             (cd base && sha256sum -c "../$records/inputs.sha256")
-            grep -Fqx "$(sha256sum base/packaging/profile/linux.profdata.xz | cut -d' ' -f1)  packaging/profile/linux.profdata.xz" "$records/selected-profile.sha256"
+            grep -Fqx '570aac9e89838b72dc7472216a6597bfc586f5b1d7b31a3e8d74afe0653b0d51  packaging/profile/often.profdata.xz' "$records/inputs.sha256"
+            cmp "$records/resource-tree.txt" <(git -C base ls-tree HEAD lists; git -C base rev-parse HEAD:packaging/extensions.txt)
             cp -a base/lists "$folder/"
             mkdir -p "$folder/extensions"
             cp base/packaging/extensions.txt "$folder/extensions/README.txt"
             chmod +x "$folder/sanderling"
             (cd "$folder" && find lists extensions -type f -print0 | sort -z | xargs -0 sha256sum) > "$records/resources.sha256"
           done
-          for file in inputs.sha256 selected-profile.sha256 resources.sha256 rust.txt; do
+          for file in inputs.sha256 resource-tree.txt resources.sha256 rust.txt; do
             cmp "results/identity/plain/$file" "results/identity/limit/$file"
           done
           test "$(cut -d' ' -f1 results/identity/plain/builds.sha256)" != "$(cut -d' ' -f1 results/identity/limit/builds.sha256)"
