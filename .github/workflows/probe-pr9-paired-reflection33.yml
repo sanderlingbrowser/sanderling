@@ -1,0 +1,36 @@
+name: Compare eight fresh pairs for the external callback reflection control
+on:
+  push:
+    branches: [bench/pr9-keys-sites33]
+    paths: [.github/workflows/probe-pr9-paired-reflection33.yml, tools/probe_pr9_reflection_pairs.py]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            tools
+            lists
+            packaging
+      - name: Install the browser runtime
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+      - name: Compare paired ordinary artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -Bu tools/probe_pr9_reflection_pairs.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr9-paired-reflection33
+          path: receipt
+          retention-days: 14
