@@ -798,7 +798,7 @@ impl<'a> Compiler<'a, '_> {
 
     /// A callee cannot reach an uncaptured local of this frame. Evaluating the
     /// callee and arguments still happens here and must leave the local intact.
-    fn call_preserves_local(&self, rhs: &Expression<'_>, local: Reg) -> bool {
+    fn call_preserves_local(&mut self, rhs: &Expression<'_>, local: Reg) -> bool {
         if self.debug != super::DebugInfo::Omit || usize::from(local.0) < 2 + usize::from(self.frame().formals) {
             return false;
         }
