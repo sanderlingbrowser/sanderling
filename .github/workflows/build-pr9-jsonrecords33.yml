@@ -1,0 +1,17 @@
+name: Build PR 9 guarded primitive JSON record parsing
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/build-pr9-jsonrecords33.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '33'
+      revision: f4dd469808f1772f008d60ae331d4b0b45b645da
+      artifact: linux-pr9-jsonrecords33
+      fixture: j8-json-records.js
+      expected: json records ok
+      node_24: true

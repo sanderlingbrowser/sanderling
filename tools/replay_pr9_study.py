@@ -36,10 +36,10 @@ def archive(folder, listing, name):
     return path, {"artifact": item["id"], "digest": item["digest"]}
 
 
-def checked_suites(path):
+def checked_suites(path, extra=()):
     counts = {}
     with ZipFile(path) as z:
-        for suite in SUITES:
+        for suite in [*SUITES, *extra]:
             result = re.findall(rb"test result: ok\. (\d+) passed; 0 failed;", z.read(suite + ".log"))
             check(len(result) == 1 and int(result[0]) > 0, "Missing passing repository suite " + suite)
             counts[suite] = int(result[0])
@@ -97,7 +97,7 @@ def evidence(builds, recoveries, folder, verified):
             for test in source["required_agent_tests"]:
                 check(f"test {test} ... ok" in log, "Missing exact agent case " + test)
             outcome["required_agent_tests"] = source["required_agent_tests"]
-        outcome.update(revision=revision, sha256=digest, suites=checked_suites(path))
+        outcome.update(revision=revision, sha256=digest, suites=checked_suites(path, source.get("required_suites", ())))
         result[label] = outcome
     return result
 

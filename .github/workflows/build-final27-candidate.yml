@@ -17,6 +17,9 @@ on:
       expected:
         type: string
         default: ''
+      node_24:
+        type: boolean
+        default: false
       check_inline_breaks:
         type: boolean
         default: false
@@ -77,6 +80,10 @@ jobs:
           SH
           chmod +x "$RUNNER_TEMP/observe-rustc"
           echo "RUSTC=$RUNNER_TEMP/observe-rustc" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@v4
+        if: inputs.node_24
+        with:
+          node-version: '24'
       - name: Check the JavaScript fixture with the runner's Node
         if: inputs.fixture != ''
         env:
@@ -247,6 +254,7 @@ jobs:
           suites=(agent line_clamp root_container debugger recording selectors stylesheets moves)
           if [[ "$RELEASE" == 28 || "$RELEASE" == 33 ]]; then suites+=(fixed_tables resting_tabs); fi
           if [[ -f output/filter-image.sha256 ]]; then suites+=(ad_blocking); fi
+          if [[ -f tests/json_records_gc.rs ]]; then suites+=(json_records_gc); fi
           test_args=()
           for suite in "${suites[@]}"; do test_args+=(--test "$suite"); done
           export TEST_SUITES="${suites[*]}"

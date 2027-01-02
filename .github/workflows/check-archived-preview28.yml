@@ -83,6 +83,7 @@ jobs:
           export PROFILE_USE="$PWD/target/profile/often.profdata"
           suites=(agent line_clamp root_container debugger recording selectors stylesheets moves)
           if [[ "$RELEASE" == 28 ]]; then suites+=(fixed_tables resting_tabs); fi
+          if [[ -f tests/json_records_gc.rs ]]; then suites+=(json_records_gc); fi
           if [[ -f output/filter-image.sha256 ]]; then
             suites+=(ad_blocking)
             cargo test --profile preview --locked --lib ad_block:: | tee output/filter-unit.log
