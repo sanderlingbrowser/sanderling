@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 from console import Browser
 
 
-def read_batch(binary, urls, *, timeout=30, observe=None):
+def read_batch(binary, urls, *, timeout=30, observe=None, ready=None):
     if not 1 <= len(urls) <= 32:
         raise ValueError("Supply 1 to 32 related pages per browser")
     origins = set()
@@ -26,17 +26,26 @@ def read_batch(binary, urls, *, timeout=30, observe=None):
         origins.add((parsed.scheme, parsed.hostname, parsed.port))
     if len(origins) != 1:
         raise ValueError("Start a separate batch per origin")
+    if ready is not None and len(ready) != len(urls):
+        raise ValueError("Expected one readiness condition per page")
     rows = []
     with subprocess.Popen([binary, "--mcp"], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, text=True, encoding="utf-8",
                           start_new_session=sys.platform != "win32") as process:
         client = Browser(process)
         try:
-            for url in urls:
+            for index, url in enumerate(urls):
                 timer = threading.Timer(timeout, process.kill)
                 timer.start()
                 try:
                     reply = client.request("tools/call", name="open", arguments={"url": url})
+                    marker = ready[index] if ready else None
+                    if marker and not reply.get("isError"):
+                        waited = client.request("tools/call", name="wait",
+                                                arguments={"text": marker, "seconds": 3})
+                        if waited.get("isError"):
+                            raise RuntimeError("Page did not reach the requested state")
+                        reply = client.request("tools/call", name="read", arguments={})
                 finally:
                     timer.cancel()
                     timer.join()
@@ -64,6 +73,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("browser")
     parser.add_argument("urls", nargs="+")
+    parser.add_argument("--ready", action="append", help="Visible text required per URL, in order")
     args = parser.parse_args()
-    for address, text in zip(args.urls, read_batch(args.browser, args.urls)):
+    for address, text in zip(args.urls, read_batch(args.browser, args.urls, ready=args.ready)):
         print(json.dumps({"url": address, "text": text}))
