@@ -77,4 +77,4 @@ In Octane, machine code makes our engine 3.3 times as fast as the interpreter al
 
 Part of that gap is in this design, since V8 has optimizing compilers that go much further than ours. A large part is not in compiled code at all: built-in functions, creating objects, and the time before anything is compiled.
 
-**Next:** Moving objects under a running browser (coming soon)
+**Next:** [Moving objects under a running browser](04-moving-objects.md)

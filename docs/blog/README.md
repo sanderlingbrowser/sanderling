@@ -5,7 +5,7 @@ Seven posts on how the engines in Sanderling work: what we built, what we took f
 1. [Three engines, and what is ours in them](01-three-engines.md)
 2. [From text to running code](02-from-text-to-running-code.md)
 3. [A compiler that never has to back out](03-a-compiler-that-never-backs-out.md)
-4. Moving objects under a running browser (coming soon)
+4. [Moving objects under a running browser](04-moving-objects.md)
 5. WebGL without OpenGL (coming soon)
 6. Showing a page in one piece (coming soon)
 7. Seven ways our numbers fooled us (coming soon)
