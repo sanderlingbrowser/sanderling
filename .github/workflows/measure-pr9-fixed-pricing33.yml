@@ -1,0 +1,66 @@
+name: Screen fixed property cache ordinals on pricing across three independent VMs
+on:
+  push:
+    branches: [bench/pr9-cpu33]
+    paths: [.github/workflows/measure-pr9-fixed-pricing33.yml, tools/measure_pr9_fixed_pricing33.py]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  price:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        worker: [1,2,3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            tools
+            tests
+            metrics
+            pages
+      - name: Stage the four exact executable and resource sets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B tools/measure_pr9_fixed_pricing33.py stage
+      - name: Run original pricing on the four builds in balanced order
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+          xvfb-run -a -s '-screen 0 1440x1000x24' python3 -uB tools/measure_pr9_fixed_pricing33.py measure ${{ matrix.worker }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pr9-fixed-pricing-worker-${{ matrix.worker }}
+          path: results/worker-*.json
+          if-no-files-found: error
+          retention-days: 14
+  results:
+    needs: price
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            tools
+            tests
+            metrics
+            pages
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pr9-fixed-pricing-worker-*
+          path: receipts/
+          merge-multiple: true
+      - name: Report the worker-paired intervals
+        run: python3 -B tools/measure_pr9_fixed_pricing33.py summarize
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pr9-fixed-pricing-screen33
+          path: receipts/
+          retention-days: 14
