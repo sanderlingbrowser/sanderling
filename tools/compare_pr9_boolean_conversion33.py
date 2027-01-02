@@ -20,7 +20,6 @@ def main():
     assert original.count(b"Number(report[flag])") == 1
     diagnostic = original.replace(b"Number(report[flag])", b"(+report[flag])")
     inputs = {"original": original, "unary": diagnostic}
-    targets = list(itertools.product(("W", "3", "X"), inputs))
     # Each pair occupies both consecutive positions equally often in each six-block cycle.
     pairs = list(itertools.permutations(("W", "3", "X")))
     rows = []

@@ -45,19 +45,22 @@ def digest(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
-def stage():
+def stage(symbols_archive=None):
     OUT.mkdir()
     spec = json.loads(SPEC.read_text())
     spec["builds"] = {k: spec["builds"][k] for k in ("W", "3", "X")}
     build = spec["builds"]["X"]
     artifact = build["artifact"] + "-symbols"
-    wait({**build, "artifact": artifact}, "artifact", time.monotonic() + 95 * 60)
+    if symbols_archive is None:
+        wait({**build, "artifact": artifact}, "artifact", time.monotonic() + 95 * 60)
     apps = {k: Path("engines", k, "sanderling") for k in spec["builds"]}
     stage_binaries(spec, apps)
     repo = "repos/sanderlingbrowser/sanderling/actions/"
     listing = json.loads(subprocess.check_output(["gh", "api", repo + f"runs/{build['run']}/artifacts?per_page=100"]))
     item, = (a for a in listing["artifacts"] if a["name"] == artifact and not a["expired"])
     check(item["workflow_run"]["id"] == build["run"], "wrong symbol workflow")
+    if symbols_archive is not None:
+        check(item["id"] == symbols_archive[0] and item["digest"] == "sha256:"+symbols_archive[1], "different archived symbols")
     save(OUT / "symbol-artifact.json", item)
     archive = Path("symbols.zip")
     with archive.open("wb") as out:

@@ -28,7 +28,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          python3 -B tools/profile_pr9_navigation33.py stage
+          PYTHONPATH=tools python3 -B -c 'from profile_pr9_navigation33 import stage; stage((18446875419,"87c1ea832ed90e5d727411a66f7c21061ffc6ded7d72ce817c283c2dae8b2243"))'
           lscpu > results/cpu.txt
       - name: Install the release runtime and locate Linux perf
         run: |
