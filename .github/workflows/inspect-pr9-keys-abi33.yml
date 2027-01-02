@@ -19,13 +19,11 @@ jobs:
           persist-credentials: false
           ref: 4718ab0cd35b6c95b354b792460b8c771018e6a8
           path: old
-          sparse-checkout: js
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
           ref: 9701ee582e1f660271a0f2a113e5c8842d79b56c
           path: new
-          sparse-checkout: js
       - name: Verify both production cache readers and every preexisting helper offset
         run: |
           set -euo pipefail
