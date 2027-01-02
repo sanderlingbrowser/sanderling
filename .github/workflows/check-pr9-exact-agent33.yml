@@ -1,0 +1,140 @@
+name: Run the source agent suite on the exact PR 9 benchmark packages
+on:
+  push:
+    branches: [bench/pr9-exact-agent33]
+    paths: [.github/workflows/check-pr9-exact-agent33.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  test:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: pr
+            revision: 5ad306456edb9e5407ea2d3be5456102018d737c
+            run: '52978640310'
+            archive: linux-linux-blended-package25
+            sha: e8c4ce38f0d39589ce26fbd1f767edd5ed7ca4188f89bf8b952f60ddf1af18ad
+          - label: merge
+            revision: 1ad955cee212ed056e0666e54e1c7f52713c2bf2
+            run: '53248145570'
+            archive: linux-pr9-merge33
+            sha: 38f0d554809cc22af18550052de3cd2b175cb87c72d15264d6d2799775fc4cc7
+          - label: json
+            revision: 84c0848d2227b0e2e91da464c8b3f98ac490f205
+            run: '53248531777'
+            archive: linux-pr9-json33
+            sha: b0f64778874a221c069bf788383c7db623ad596a8d1dc1f7ea54e09d9b81aa80
+          - label: entry
+            revision: 1a046504445fa5c5a39390742310899562b185fc
+            run: '53248532026'
+            archive: linux-pr9-entry33
+            sha: 16703f60f23352aace09b4b392576d7d9be8d91ad1ed84b163915b8e4d3c5a90
+          - label: keys
+            revision: 5ba3588eaae82416fd8b347580e42e805691a6ba
+            run: '53251491811'
+            archive: linux-pr9-keys33
+          - label: length
+            revision: 176ee9b10157e121bdc48addb83de8f5853bc3fe
+            run: '53251671873'
+            archive: linux-pr9-length33
+    name: Exact agent suite / ${{ matrix.label }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.revision }}
+          persist-credentials: false
+      - name: Prepare the original agent test against the existing locked crates
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          dir="$RUNNER_TEMP/test-crate"
+          mkdir -p "$dir" receipt package/extensions
+          cp Cargo.lock "$dir/"
+          cat > "$dir/Cargo.toml" <<EOF
+          [package]
+          name = "exact-browser-agent-tests"
+          version = "0.0.0"
+          edition = "2024"
+          [lib]
+          path = "$PWD/tests/agent.rs"
+          [dependencies]
+          base64 = "=0.22.1"
+          image = { version = "=0.25.10", default-features = false, features = ["png","jpeg"] }
+          serde_json = { version = "=1.0.157", features = ["raw_value"] }
+          EOF
+          export CARGO_BIN_EXE_sanderling="$PWD/package/sanderling"
+          cargo metadata --manifest-path "$dir/Cargo.toml" --format-version 1 > "$RUNNER_TEMP/metadata.json"
+          python3 - <<'PY'
+          import tomllib, os
+          from pathlib import Path
+          def crates(path):
+              return {(p["name"], p["version"], p.get("source"), p.get("checksum")) for p in tomllib.loads(path.read_text())["package"]}
+          delta = crates(Path(os.environ["RUNNER_TEMP"], "test-crate/Cargo.lock")) - crates(Path("Cargo.lock"))
+          assert delta == {("exact-browser-agent-tests", "0.0.0", None, None)}, delta
+          PY
+          cargo test --locked --manifest-path "$dir/Cargo.toml" --lib --no-run --message-format=json > "$RUNNER_TEMP/artifacts.jsonl"
+          jq -rs '[.[] | select(.reason == "compiler-artifact" and .profile.test and .target.name == "exact_browser_agent_tests") | .executable] |
+                    select(length == 1) | first' "$RUNNER_TEMP/artifacts.jsonl" > "$RUNNER_TEMP/harness"
+          test -x "$(cat "$RUNNER_TEMP/harness")"
+          sha256sum Cargo.lock tests/agent.rs > receipt/test-source.sha256
+          git rev-parse HEAD > receipt/revision.txt
+      - name: Retrieve and verify the ordinary browser used in the benchmark
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_REV: ${{ matrix.revision }}
+          SOURCE_RUN: ${{ matrix.run }}
+          ARCHIVE: ${{ matrix.archive }}
+          EXPECTED_SHA: ${{ matrix.sha }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 90); do
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN/artifacts?name=$ARCHIVE" |
+              jq -c --arg name "$ARCHIVE" '[.artifacts[] | select(.name == $name and .expired == false)] | if length == 1 then first else empty end' > "$RUNNER_TEMP/artifact.json"
+            if test -s "$RUNNER_TEMP/artifact.json"; then break; fi
+            status=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" --jq .status)
+            if test "$status" = completed; then echo "$ARCHIVE missing from completed build"; exit 1; fi
+            sleep 60
+          done
+          test -s "$RUNNER_TEMP/artifact.json"
+          id=$(jq -er .id "$RUNNER_TEMP/artifact.json")
+          sha=$(jq -er '.digest | capture("^sha256:(?<sha>[a-f0-9]{64})$").sha' "$RUNNER_TEMP/artifact.json")
+          if test -n "$EXPECTED_SHA"; then test "$EXPECTED_SHA" = "$sha"; fi
+          jq '{id, name, digest, workflow_run}' "$RUNNER_TEMP/artifact.json" > receipt/source-artifact.json
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/package.zip"
+          echo "$sha  $RUNNER_TEMP/package.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/package.zip" -d package
+          test "$(cat package/revision.txt)" = "$SOURCE_REV"
+          test "$SOURCE_REV" = "$(git rev-parse HEAD)"
+          sha256sum -c package/inputs.sha256
+          (cd package && sha256sum -c builds.sha256)
+          cp package/builds.sha256 receipt/browser.sha256
+          chmod +x package/sanderling
+          cp -a lists package/
+          cp packaging/extensions.txt package/extensions/README.txt
+      - name: Execute every test in the original agent suite
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -qy --no-install-recommends libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config xvfb xauth
+          harness=$(cat "$RUNNER_TEMP/harness")
+          "$harness" --list > receipt/cases.txt
+          grep -Fxq 'javascript_property_and_call_feedback: test' receipt/cases.txt
+          grep -Fxq 'native_calls_follow_receiver_and_realm_changes: test' receipt/cases.txt
+          xvfb-run -a -s '-screen 0 1440x1000x24' "$harness" --test-threads=1 2>&1 | tee receipt/agent.log
+          grep -Fxq 'test javascript_property_and_call_feedback ... ok' receipt/agent.log
+          grep -Fxq 'test native_calls_follow_receiver_and_realm_changes ... ok' receipt/agent.log
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;' receipt/agent.log
+          (cd package && sha256sum -c builds.sha256)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: exact-agent33-${{ matrix.label }}
+          path: receipt/
+          retention-days: 14
+          if-no-files-found: warn
