@@ -1,0 +1,94 @@
+name: Verify original report for-of bytecode and executed dispatches
+on:
+  push:
+    branches: [bench/pr9-package-proof33]
+    paths: [.github/workflows/trace-pr9-forof33.yml, tools/trace_pr9_forof33.rs, tools/prepare_pr9_forof_trace33.py, tools/compare_pr9_forof33.py]
+permissions:
+  contents: read
+jobs:
+  trace:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: baseline
+            sha: 4718ab0cd35b6c95b354b792460b8c771018e6a8
+          - label: candidate
+            sha: 501baccf91a17ee2a180b2bfbdbdfe0ddc2c00f0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          path: product
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: a97d18ddbafd65204e884d0914865c4850803d6a
+          path: fixtures
+          sparse-checkout: |
+            tools
+            metrics
+            tests
+            pages
+          persist-credentials: false
+      - name: Build an instrumented interpreter and count the original report
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git -C product rev-parse HEAD)" = "${{ matrix.sha }}"
+          git -C product diff --exit-code
+          PYTHONPATH=fixtures/tools python3 harness/tools/prepare_pr9_forof_trace33.py product evidence
+          git -C product diff -- js/crates/j8executor/src > evidence/dispatch-hooks.patch
+          mkdir -p product/probe/src
+          cp harness/tools/trace_pr9_forof33.rs product/probe/src/main.rs
+          cat > product/probe/Cargo.toml <<'TOML'
+          [workspace]
+          [package]
+          name = "pr9-forof-trace"
+          version = "0.0.0"
+          edition = "2024"
+          [dependencies]
+          j8 = {path="../js", features=["whole"]}
+          hashbrown = {version="0.17", features=["default-hasher"]}
+          TOML
+          cp product/Cargo.lock product/probe/Cargo.lock
+          git -C product rev-parse HEAD > evidence/source.txt
+          export CARGO_PROFILE_DEV_DEBUG=0
+          cd product
+          rustc -Vv > ../evidence/rust.txt
+          cargo run --manifest-path probe/Cargo.toml -- ../evidence
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr9-add-steps33-${{ matrix.label }}
+          path: evidence
+          retention-days: 14
+  compare:
+    needs: trace
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: pr9-add-steps33-baseline
+          path: baseline
+      - uses: actions/download-artifact@v4
+        with:
+          name: pr9-add-steps33-candidate
+          path: candidate
+      - run: python3 tools/compare_pr9_forof33.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pr9-add-steps33-summary
+          path: summary.json
+          retention-days: 14
