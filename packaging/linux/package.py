@@ -3,6 +3,11 @@ every distribution, an AppImage, a .deb and an .rpm.
 
     python3 packaging/linux/package.py VERSION [x64|arm64]
 
+Native x64 packaging generates lists/compiled-v1.bin with the staged browser and seals its
+digest into that copy before creating the archive and installers. Generation errors stop the
+package build. Installed browsers use the original rules whenever the image or seal is missing,
+the index fails an integrity check, or a user's newer lists take precedence.
+
 Build and run this on the oldest distribution to support, which is Ubuntu 22.04, because a
 program does not start with an older glibc than the one it was linked with. Needs cargo-about,
 readelf, dpkg-deb, rpmbuild and mksquashfs. Writes to package/linux in the target folder.
