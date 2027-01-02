@@ -1,0 +1,14 @@
+name: Build PR 9 enumeration count with current classifier
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/build-pr9-enum33.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '33'
+      revision: d28cb123b664d03b5e10cfb15fb4de383571714f
+      artifact: linux-pr9-enum33
