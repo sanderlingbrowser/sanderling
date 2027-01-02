@@ -1,16 +1,19 @@
-//! Checks that the mouse wheel scrolls all the way, each time, that a page can prevent it, and that
-//! new frames in a page do not make it flicker. A page that scrolls faster than it can be drawn must
-//! not lag behind. All in one test, because a process can have only one Servo.
+//! Checks that the mouse wheel scrolls all the way, each time, that a page can prevent it, that a
+//! page coasts after a swipe on a touchpad until the user does something else, and that new frames
+//! in a page do not make it flicker. A page that scrolls faster than it can be drawn must not lag
+//! behind. All in one test, because a process can have only one Servo.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use servo::{
-    DeviceIntPoint, DeviceIntRect, DeviceIntSize, DevicePoint, InputEvent, JSValue, LoadStatus,
-    Preferences, RenderingContext, Servo, ServoBuilder, SoftwareRenderingContext, WebView,
-    WebViewBuilder, WebViewDelegate, WheelDelta, WheelEvent, WheelMode,
+    DeviceIntPoint, DeviceIntRect, DeviceIntSize, DevicePoint, InputEvent, JSValue, Key, KeyState,
+    KeyboardEvent, LoadStatus, MouseButton, MouseButtonAction, MouseButtonEvent, NamedKey,
+    Preferences, REDUCES_MOTION, RenderingContext, Servo, ServoBuilder, SoftwareRenderingContext,
+    WebView, WebViewBuilder, WebViewDelegate, WheelDelta, WheelEvent, WheelMode,
 };
 use url::Url;
 use winit::dpi::PhysicalSize;
@@ -22,6 +25,11 @@ const NOTCH: f64 = 100.0;
 const BLANK: &str = "<body style='height: 5000px'>";
 const STRIPES: &str = "<body style='height: 5000px;
     background: repeating-linear-gradient(red, blue 90px)'>";
+/// A box at the left, which comes under the mouse once the page has scrolled.
+const WITH_BOX: &str = "<body style='height: 20000px; margin: 0'>
+    <div id=box style='position: absolute; top: 450px; height: 300px; width: 100%; overflow: auto'>
+    <p style='height: 5000px'>";
+
 const PREVENTING: &str = "<body style='height: 5000px'><script>
     addEventListener('wheel', (event) => event.preventDefault(), { passive: false });
 </script>";
@@ -177,6 +185,44 @@ impl Browser {
             )));
     }
 
+    /// Swipes up over 200 pixels, at 1250 pixels per second. The fingers are lifted after a `pause`.
+    fn swipe(&self, pause: u64) {
+        for _ in 0..20 {
+            self.move_fingers(-10.0, false);
+            self.wait(Duration::from_millis(8));
+        }
+        self.wait(Duration::from_millis(pause));
+        self.move_fingers(0.0, true);
+    }
+
+    fn move_fingers(&self, y: f64, are_lifted: bool) {
+        let delta = WheelDelta {
+            x: 0.0,
+            y,
+            z: 0.0,
+            mode: WheelMode::DeltaPixel,
+        };
+        let point = DevicePoint::new(200.0, 200.0);
+        let mut event = WheelEvent::new(delta, point.into(), Default::default());
+        event.fingers_lifted = are_lifted;
+        self.webview.notify_input_event(InputEvent::Wheel(event));
+    }
+
+    /// How far the page coasts after this. Waits until it stays where it is.
+    fn distance_to_rest(&self) -> f64 {
+        let start = self.scroll_position();
+        let mut last = f64::NAN;
+        let mut position = start;
+        let deadline = Instant::now() + TIMEOUT;
+        while position != last {
+            assert!(Instant::now() < deadline, "the page does not come to rest");
+            last = position;
+            self.wait(Duration::from_millis(400));
+            position = self.scroll_position();
+        }
+        last - start
+    }
+
     fn scroll_position(&self) -> f64 {
         match self.run("scrollY") {
             JSValue::Number(position) => position,
@@ -200,6 +246,84 @@ impl Browser {
             other => panic!("{other:?}"),
         }
     }
+}
+
+fn check_coasting(browser: &Browser) {
+    for page in [STRIPES, BLANK, WITH_BOX] {
+        browser.open(page);
+        browser.swipe(0);
+        let distance = browser.distance_to_rest();
+        // Less than the 400 that it is without delay, as the script that asks for it takes time.
+        assert!(distance > 100.0, "{distance}: {page}");
+        let position = browser.scroll_position();
+        assert!((350.0..1000.0).contains(&position), "{position}: {page}");
+    }
+    // The box came under the mouse on the way.
+    assert_eq!(browser.run("box.scrollTop"), JSValue::Number(0.0));
+
+    browser.open(BLANK);
+    browser.swipe(200);
+    browser.distance_to_rest();
+    assert!(
+        (browser.scroll_position() - 200.0).abs() < 1.0,
+        "the fingers had stopped"
+    );
+
+    let click = || {
+        let point = DevicePoint::new(200.0, 200.0).into();
+        let event = MouseButtonEvent::new(MouseButtonAction::Down, MouseButton::Secondary, point);
+        InputEvent::MouseButton(event)
+    };
+    let key = || {
+        let key = Key::Named(NamedKey::Shift);
+        InputEvent::Keyboard(KeyboardEvent::from_state_and_key(KeyState::Down, key))
+    };
+    for (what, event) in [("click", click()), ("key", key())] {
+        browser.open(BLANK);
+        browser.swipe(0);
+        browser.wait(Duration::from_millis(50));
+        browser.webview.notify_input_event(event);
+        browser.wait(Duration::from_millis(50));
+        assert_eq!(browser.distance_to_rest(), 0.0, "goes on after a {what}");
+    }
+
+    browser.open(BLANK);
+    browser.swipe(0);
+    browser.move_fingers(10.0, false);
+    browser.wait(Duration::from_millis(50));
+    assert_eq!(
+        browser.distance_to_rest(),
+        0.0,
+        "goes on after the fingers are back"
+    );
+
+    browser.open(BLANK);
+    browser.swipe(0);
+    browser.webview.hide();
+    browser.wait(Duration::from_millis(50));
+    browser.webview.show();
+    browser.wait(Duration::from_millis(50));
+    assert_eq!(
+        browser.distance_to_rest(),
+        0.0,
+        "goes on after it was hidden"
+    );
+
+    // Another page must not get what is left.
+    browser.open(BLANK);
+    browser.swipe(0);
+    browser.open(STRIPES);
+    assert_eq!(browser.scroll_position(), 0.0);
+
+    REDUCES_MOTION.store(true, Ordering::Relaxed);
+    browser.open(BLANK);
+    browser.swipe(0);
+    browser.distance_to_rest();
+    assert!(
+        (browser.scroll_position() - 200.0).abs() < 1.0,
+        "motion is to be reduced"
+    );
+    REDUCES_MOTION.store(false, Ordering::Relaxed);
 }
 
 #[test]
@@ -257,9 +381,17 @@ fn wheel_scrolls_each_time() {
     browser.wait(Duration::from_millis(600));
     assert_eq!(browser.scroll_position(), 0.0);
 
+    browser.swipe(0);
+    assert_eq!(browser.distance_to_rest(), 0.0);
+    assert_eq!(browser.scroll_position(), 0.0);
+
+    check_coasting(&browser);
+
     // The wheel turns on while the page grows above what is shown, which must not move for it.
     browser.open(GROWING_ABOVE);
-    browser.run("document.body.insertAdjacentHTML('beforeend', '<p>x</p>'.repeat(200)); scrollTo(0, 600)");
+    browser.run(
+        "document.body.insertAdjacentHTML('beforeend', '<p>x</p>'.repeat(200)); scrollTo(0, 600)",
+    );
     browser.wait(Duration::from_millis(300));
     browser.turn_wheel();
     browser.turn_wheel();

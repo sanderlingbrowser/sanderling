@@ -89,7 +89,7 @@ use vello_cpu::Pixmap;
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{
-    ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent,
+    ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, StartCause, TouchPhase, WindowEvent,
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
@@ -2644,7 +2644,7 @@ impl Browser {
         }
     }
 
-    fn scroll(&mut self, delta: MouseScrollDelta) {
+    fn scroll(&mut self, delta: MouseScrollDelta, phase: TouchPhase) {
         self.alt_since = None;
         let (x, y, mode) = match delta {
             MouseScrollDelta::LineDelta(x, y) => {
@@ -2679,11 +2679,12 @@ impl Browser {
         }
         let is_on_panel = !is_on_popup && self.is_on_panel();
         let event = |point: DevicePoint| {
-            InputEvent::Wheel(WheelEvent::new(
-                WheelDelta { x, y, z: 0.0, mode },
-                point.into(),
-                keys::modifiers(self.modifiers),
-            ))
+            let delta = WheelDelta { x, y, z: 0.0, mode };
+            let modifiers = keys::modifiers(self.modifiers);
+            let mut event = WheelEvent::new(delta, point.into(), modifiers);
+            // Wayland leaves it to each program to glide on. Macs do it themselves, with more events.
+            event.fingers_lifted = cfg!(target_os = "linux") && phase == TouchPhase::Ended;
+            InputEvent::Wheel(event)
         };
         if is_on_panel {
             if self.side_panel.has_mouse() && !keys::has_command(self.modifiers) {
@@ -4002,9 +4003,9 @@ impl ApplicationHandler<Wake> for App {
                     );
                 }
             }
-            WindowEvent::MouseWheel { delta, .. } => {
+            WindowEvent::MouseWheel { delta, phase, .. } => {
                 browser.mouse_is_back();
-                browser.scroll(delta);
+                browser.scroll(delta, phase);
             }
             WindowEvent::HoveredFile(path) => browser.files_hover(path),
             WindowEvent::HoveredFileCancelled => browser.files_left(),
