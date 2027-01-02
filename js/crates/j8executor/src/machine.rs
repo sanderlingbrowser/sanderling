@@ -2240,6 +2240,19 @@ impl Executor<'_> {
             && calls.iter().any(|(_, site)| site.count() >= self.last_look() / 2 && matches!(site.seen(), ic::CallSeen::Function(_)))
     }
 
+    /// An engine loop with one observed script callback can compile that call for this realm.
+    /// The shared version of the loop must never refer to the page's function.
+    fn local_twin_callback(&self, loaded: &Loaded, prepared: &ExecutionData) -> bool {
+        if !loaded.twin.get() || !self.busy_loop(prepared) {
+            return false;
+        }
+        let Some([(_, site)]) = prepared.calls.get().map(|calls| &calls[..]) else { return false };
+        let ic::CallSeen::Function(id) = site.seen() else { return false };
+        site.count() >= self.last_look() / 2 && self.live_function(id).is_some_and(|callee| {
+            callee.prepared.get().is_some_and(|data| data.handlers.len() <= 12 && Self::merges(callee, data, false))
+        })
+    }
+
     /// A loop can call a wrapper which in turn calls very small functions.
     /// Give those sites one ordinary observation interval before asking the
     /// worker. Each helper starts recording just once.
@@ -2400,17 +2413,20 @@ impl Executor<'_> {
         const VERSIONS: usize = 32;
         // Of a page's script the first machine code is kept and, once the function was seen to run often, better code. What comes after that is made for
         // this page. Unless this page runs instructions that none did before: the next one will too.
+        let first = heat.all.borrow().is_empty();
         let more = heat.found.get() && prepared.unrun().count() != heat.unrun.get();
         let shelf = self.shelf_of(loaded).filter(|shelf| shelf.lasts() || !heat.is_made() || !loaded.twin.get() && (!heat.better.get() || more));
+        let trusts_page = TRUSTS.load(core::sync::atomic::Ordering::Relaxed);
+        let shared_twin = shelf.filter(|shelf| first && trusts_page && !shelf.lasts() && self.local_twin_callback(loaded, prepared));
+        let shelf = shelf.filter(|_| shared_twin.is_none());
         heat.better.set(heat.better.get() || heat.is_made() && shelf.is_some());
         // What is kept would be wrong elsewhere.
-        let trusts = TRUSTS.load(core::sync::atomic::Ordering::Relaxed) && shelf.is_none() && heat.all.borrow().len() < VERSIONS;
+        let trusts = trusts_page && shelf.is_none() && heat.all.borrow().len() < VERSIONS;
         let mut kept = trusts.then(crate::Relied::default);
         let source = Source::new(self, loaded, prepared, kept.as_mut());
         let (mut callees, mut all) = (Vec::new(), Vec::new());
         // Each level is a frame that may have to be opened.
         let more = if trusts { MachineCtx::SPARE - 2 } else { 0 };
-        let first = heat.all.borrow().is_empty();
         let simple = first && self.begins_simple(loaded);
         // Only page-local jobs can rely on the observed callees. Retain the
         // normal promotion path if the loop outlives this small first job.
@@ -2466,7 +2482,8 @@ impl Executor<'_> {
         heat.apart.set(false);
         heat.guesses.set(trusts);
         let (places, changes) = if source.guesses() { (core::ptr::from_ref(self.lookups.places()).expose_provenance(), Places::changes().expose_provenance()) } else { (0, 0) };
-        let later = loaded.script().filter(|_| shelf.is_none() && !heat.is_made() && !heat.ahead.get()).and_then(|script| script.later.clone());
+        // The separate shareable job strips page feedback and has no merged callees.
+        let later = shared_twin.cloned().or_else(|| loaded.script().filter(|_| shelf.is_none() && !heat.is_made() && !heat.ahead.get()).and_then(|script| script.later.clone()));
         let job = MachineJob { shelf: shelf.cloned(), later, source, callees, sites, reaches, places, changes, calls, again: heat.is_made(), made: Arc::clone(&made) };
         heat.stage.replace(match self.wasm_tier.as_ref().filter(|_| self.debug.is_none()) {
             Some(t) if t.script(job) => Stage::Asked(made),
