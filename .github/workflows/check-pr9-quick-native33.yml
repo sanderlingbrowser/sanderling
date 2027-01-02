@@ -1,0 +1,66 @@
+name: Exercise adaptive quick call sites with changing ordinary and cross-realm targets
+on:
+  push:
+    branches: [bench/pr9-cpu33]
+    paths: [.github/workflows/check-pr9-quick-native33.yml, tools/check_pr9_quick_native33.py]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ef17b04355d86a52d38dcb531d4f912fd917c7dc
+          sparse-checkout: |
+            tests/pages
+            lists
+            packaging
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: |
+            tools
+            pages
+            tests
+            metrics
+          persist-credentials: false
+      - name: Obtain the exact product executable from its native build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir results app
+          for i in {1..100}; do
+            gh api repos/$GITHUB_REPOSITORY/actions/runs/53256411123/artifacts > results/artifacts.json
+            if jq -e '.artifacts[] | select(.name=="linux-pr9-quick33" and .expired==false)' results/artifacts.json > results/selected.json; then break; fi
+            state=$(gh api repos/$GITHUB_REPOSITORY/actions/runs/53256411123 -q '.conclusion')
+            case "$state" in ""|"success") sleep 30;; *) echo "$state"; exit 1;; esac
+          done
+          id=$(jq -er '.id' results/selected.json)
+          gh api repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip > app.zip
+          echo "$(jq -r '.digest | sub("^sha256:";"")' results/selected.json)  app.zip" | sha256sum -c -
+          unzip -q app.zip -d app
+          test "$(cat app/revision.txt)" = "$(git rev-parse HEAD)"
+          (cd app && sha256sum -c builds.sha256)
+          cp app/builds.sha256 app/revision.txt results/
+          cp -a lists app/
+          mkdir -p app/extensions
+          cp packaging/extensions.txt app/extensions/README.txt
+          chmod +x app/sanderling
+      - name: Check changed JS/native targets, exceptional calls, realms and coercion counts
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+          xvfb-run -a -s '-screen 0 1440x1000x24' python3 -B harness/tools/check_pr9_quick_native33.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr9-quick33-changing-calls
+          path: results/
+          retention-days: 14
