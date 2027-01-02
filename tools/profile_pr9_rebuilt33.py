@@ -20,7 +20,18 @@ B = "076e12343fe09b5886f1808b3344d1ca71e522d52e39df71a7481216bbdac9d6"
 
 
 def stage():
+    # The two measured archives still exist after the original build workflow's later
+    # integration step failed. Replay the exact artifacts identified in the CPU study.
+    def recorded(data,mode,deadline):
+        assert data["run"]==53248145570 and data["artifact"]=="linux-pr9-merge33-symbols" and mode=="artifact"
+        repo="repos/sanderlingbrowser/sanderling/actions/runs/53248145570/artifacts"
+        listed=json.loads(subprocess.check_output(["gh","api",repo]))["artifacts"]
+        pins = {18446875419:"sha256:87c1ea832ed90e5d727411a66f7c21061ffc6ded7d72ce817c283c2dae8b2243",
+                18445917677:"sha256:38f0d554809cc22af18550052de3cd2b175cb87c72d15264d6d2799775fc4cc7"}
+        assert {d["id"]:d["digest"] for d in listed if d["id"] in pins and not d["expired"]}==pins
+    nav.wait = recorded
     nav.stage()
+    assert nav.digest(Path("engines/X/sanderling"))=="fa063c76efcec786626c0007f15f23802084d494ebfb87979bcd65a55f501abb"
     with Path("recovered.zip").open("wb") as out:
         subprocess.run(["gh","api","repos/sanderlingbrowser/sanderling/actions/artifacts/18448795510/zip"],stdout=out,check=True)
     assert nav.digest(Path("recovered.zip")) == "8f1bb5f40377299045641182af3ea2d9b355cdb34fe8b2875ee0f2f3f10dfdda"
