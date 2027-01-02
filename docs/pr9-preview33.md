@@ -127,6 +127,8 @@ On three original report visits, the ordinary browser recorded 100 calls to the 
 
 ## Accumulator updates during pricing
 
+In the original-page comparison, immediate comparisons with literal folding (`90cb653c`) cut warmed pricing time by 5.76% against Preview 33 (95% interval −9.60% to −1.76%). Against PR #9 the difference was +0.73% (−6.37% to +8.37%). Against the literal-fold parent, the estimated incremental change was −1.35% (−11.37% to +9.81%). A separate one-argument specialization of the validation callback changed report aggregation by −0.15% against its source parent (−1.73% to +1.44%) and took 21.65% longer than PR #9 (+17.00% to +26.48%). That specialization was left out of the combined callback and pricing build. [Pricing timings](https://github.com/sanderlingbrowser/sanderling/actions/runs/53274085513) · [Single-argument callback timings](https://github.com/sanderlingbrowser/sanderling/actions/runs/53272784381)
+
 The pricing page has 128 loops that call a rule and add its return value to a local total. On `3334d2d8`, each loop used 15 instructions and 10 registers, down from 17 instructions and 11 registers on its parent `90cb653c`. Immediate and deferred compilation agreed for all 128. The call and addition retained their source positions, and the complete debugger output matched. The hosted proof also ran conversion, exception, direct-eval, mapped-argument and assignment-order controls against Node. Wall-clock results come from a separate run of the original page. [Compiler proof](https://github.com/sanderlingbrowser/sanderling/actions/runs/53277557307/artifacts/18457841472) · [Original workload](https://github.com/sanderlingbrowser/sanderling/actions/runs/53277614385)
 
 ## Ubuntu 22.04 release packaging
