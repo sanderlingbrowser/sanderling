@@ -10,8 +10,8 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 150
     env:
-      SOURCE: d36c7cf50ab0eadad0db7a84943a40ac4b703279
-      VERSION: 0.0.0-test.gd36c7cf5
+      SOURCE: 5c91c81605473a7e04cefaab649ec891e25ad4b3
+      VERSION: 0.0.0-test.g5c91c816
       CARGO_INCREMENTAL: "0"
       SANDERLING_USAGE: "0"
     steps:
@@ -44,7 +44,7 @@ jobs:
           git rev-parse HEAD > results/source.txt
           sha256sum Cargo.lock rust-toolchain.toml packaging/profile/often.profdata.xz lists/*.txt > results/build-inputs.sha256
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config libegl1-mesa-dev libgl1-mesa-dev libx11-dev libxkbcommon-x11-dev libwayland-dev rpm squashfs-tools xvfb xauth imagemagick strace libgl1-mesa-dri
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libegl1-mesa-dev libgl1-mesa-dev libx11-dev libxkbcommon-x11-dev libwayland-dev rpm rpm2cpio cpio squashfs-tools xvfb xauth imagemagick strace libgl1-mesa-dri
           gh api repos/EmbarkStudios/cargo-about/releases/tags/0.9.3 > "$RUNNER_TEMP/license-tool.json"
           sel=$(jq -ce '[.assets[] | select(.name=="cargo-about-0.9.3-x86_64-unknown-linux-musl.tar.gz")][0] | select(.digest | startswith("sha256:"))' "$RUNNER_TEMP/license-tool.json")
           gh api -H 'Accept: application/octet-stream' "repos/EmbarkStudios/cargo-about/releases/assets/$(jq -r .id <<< "$sel")" > "$RUNNER_TEMP/license-tool.tar.gz"
@@ -84,6 +84,18 @@ jobs:
           cmp package/lists/easylist.txt lists/easylist.txt
           cmp package/lists/easyprivacy.txt lists/easyprivacy.txt
           (cd package && sha256sum sanderling lists/*.txt lists/compiled-v1.bin) > results/installed.sha256
+          products="$PWD/target/package/linux"
+          mkdir -p extracted/{deb,rpm,appimage}
+          dpkg-deb -x "$products"/*.deb extracted/deb
+          (cd extracted/rpm && rpm2cpio "$products"/*.rpm | cpio -idmu --quiet)
+          (cd extracted/appimage && "$products"/*.AppImage --appimage-extract >/dev/null)
+          for format in deb rpm appimage/squashfs-root; do
+            installed="$PWD/extracted/$format/usr/lib/sanderling"
+            (cd "$installed" && sha256sum -c "$GITHUB_WORKSPACE/results/installed.sha256")
+            if [[ "$format" == appimage/* ]]; then link=AppRun; else link=usr/bin/sanderling; fi
+            test "$(realpath "extracted/$format/$link")" = "$(realpath "$installed/sanderling")"
+            echo "$format: $("$installed/sanderling" --version)" >> results/installed-formats.txt
+          done
           package/sanderling --version | tee results/installed-version.txt | grep -F Sanderling
           xvfb-run -a package/sanderling --measure "file://$PWD/pages/article.html" > results/installed-article.log
           python3 - <<'PY'
