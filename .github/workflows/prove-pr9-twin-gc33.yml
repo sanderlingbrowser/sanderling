@@ -1,0 +1,49 @@
+name: Verify captured callback lifetime and generated-code layout
+on:
+  push:
+    branches: [bench/pr9-keys-sites33]
+    paths: [.github/workflows/prove-pr9-twin-gc33.yml, tools/probe_pr9_twin_gc.rs]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: tools
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: product
+          ref: 472b06c69460b03c77a2ad0d2c88f76929bf1a2c
+      - name: Collect the original closure and replace its function in two live realms
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir receipt
+          cp product/Cargo.lock product/js/Cargo.lock
+          mkdir -p product/js/crates/j8cranelift/tests
+          cp tools/probe_pr9_twin_gc.rs product/js/crates/j8cranelift/tests/twin_gc.rs
+          printf '\n[dev-dependencies]\nj8builtins.workspace = true\nj8platform.workspace = true\n' >>product/js/crates/j8cranelift/Cargo.toml
+          cat >>product/js/crates/j8executor/src/machine.rs <<'RS'
+          #[test]
+          fn pr9_layout() {
+              println!("SITE ctx={} sites={} stride={} pc={} merged={} code={} ics={} strings={} data={}", MachineCtx::PREPARED, CallLayout::SITES, Site::SIZE,
+                core::mem::offset_of!(Site,pc),core::mem::offset_of!(Site,merged),Site::CODE,Site::ICS,Site::STRINGS,Site::DATA);
+          }
+          RS
+          export CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
+          (
+            cd product/js
+            cargo test -p j8executor -p j8framework -p j8cranelift --features j8framework/whole,hashbrown/default-hasher --lib -- machine::pr9_layout --exact --nocapture
+            cargo test -p j8executor -p j8framework -p j8cranelift --features j8framework/whole,hashbrown/default-hasher --test twin_gc -- --nocapture
+          ) 2>&1 | tee receipt/evidence.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr9-twin-gc-proof33
+          path: receipt
+          retention-days: 14
