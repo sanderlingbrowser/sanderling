@@ -1,0 +1,13 @@
+name: Compare PR 9 merge with Preview 33 and current PR
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/measure-pr9-merge33.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    uses: ./.github/workflows/compare-release-variants.yml
+    with:
+      study: linux-pr9-merge33

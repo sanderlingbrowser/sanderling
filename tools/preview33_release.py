@@ -1,0 +1,64 @@
+"""Source, release assets and native build inputs for the PR 9 merge comparison."""
+from hashlib import sha256
+
+from review_combined_calls import check, parse
+from preview28_release import PREVIEW28_INPUTS
+
+PUBLISHED33 = {
+    "tag": "v0.1.0-preview.33",
+    "revision": "e67034cf5ce1c70aa956dec955122d30c4c7eb5c",
+    "asset": "sanderling-0.1.0-preview.33-linux-x64.tar.xz",
+    "asset_id": 987553547,
+    "archive_sha256": "52c6e0e3d5a2fd4d1a1a4ea3019d588ba6e9ebccd514b5545a5f44babd52368f",
+    "sha256": "15c88771a7751cea666f944a4a5e81a75e6630afba2b104617c286f77e4de0d9",
+    "checksums_sha256": "ef65fca58019a3526ee503c98f4b231035ba8aeada6361c91b3be376d741699d",
+}
+PREVIEW33_INPUTS = {
+    "lock": "55ddc4f8201d9e8909f1c6b31691c93ce6980593a42e5e1a3d0e02be7a9601af",
+    "profile": "570aac9e89838b72dc7472216a6597bfc586f5b1d7b31a3e8d74afe0653b0d51",
+    "resources": PREVIEW28_INPUTS["resources"],
+}
+REVISIONS33 = {
+    "3": PUBLISHED33["revision"],
+    "0": "c7c8cb551d60ea53be5d2e0e5adff9bd6ed862bd",
+    "X": "1ad955cee212ed056e0666e54e1c7f52713c2bf2",
+}
+LINUX_PROFILES = {
+    "X": "3dc26160db332153f8a411c10d9668c2c80dbeb7a59b93bbbd2e4069ba0f89e1",
+}
+
+
+def verify_metadata(metadata):
+    check(metadata["id"] == 507223795 and metadata["tag_name"] == PUBLISHED33["tag"] and
+          metadata["target_commitish"] == PUBLISHED33["revision"] and not metadata["draft"],
+          "Preview 33 release identity")
+    for name, asset_id, size, digest in (
+        (PUBLISHED33["asset"], 987553547, 57502284, PUBLISHED33["archive_sha256"]),
+        ("SHA256SUMS.txt", 987553535, 2219, PUBLISHED33["checksums_sha256"]),
+    ):
+        asset, = (a for a in metadata["assets"] if a["name"] == name)
+        check(asset["id"] == asset_id and asset["size"] == size and asset["digest"] == "sha256:" + digest
+              and asset["state"] == "uploaded", "Preview 33 release asset identity")
+
+
+def verify_receipts(receipts, builds):
+    verify_metadata(parse(receipts["3-github-release.json"]))
+    manifest = receipts["3-SHA256SUMS.txt"]
+    check(sha256(manifest).hexdigest() == PUBLISHED33["checksums_sha256"] and
+          [PUBLISHED33["archive_sha256"], PUBLISHED33["asset"]] in [r.split() for r in manifest.decode().splitlines()],
+          "Preview 33 checksum entry")
+    check(builds["spec"]["builds"]["3"] == PUBLISHED33 and builds["hashes"]["3"] == PUBLISHED33["sha256"]
+          and parse(receipts["3-release.json"]) == dict(source=PUBLISHED33, resources=PREVIEW33_INPUTS["resources"]),
+          "Preview 33 shipped browser and data")
+    for label in set(builds["hashes"]) & (REVISIONS33.keys() - {"3"}):
+        inputs = [line.split() for line in receipts[label+"-inputs.sha256"].decode().splitlines()]
+        check([PREVIEW33_INPUTS["lock"], "Cargo.lock"] in inputs and
+              [PREVIEW33_INPUTS["profile"], "packaging/profile/often.profdata.xz"] in inputs and
+              builds["spec"]["builds"][label]["revision"] == REVISIONS33[label] ==
+              receipts[label+"-revision.txt"].decode().strip() and
+              receipts[label+"-builds.sha256"].decode().split() == [builds["hashes"][label], "sanderling"],
+              "Preview 33 candidate provenance "+label)
+        if label in LINUX_PROFILES:
+            selected = receipts[label+"-selected-profile.sha256"].decode().splitlines()
+            check(selected[0].split() == [LINUX_PROFILES[label], "packaging/profile/linux.profdata.xz"],
+                  "Selected native profile "+label)

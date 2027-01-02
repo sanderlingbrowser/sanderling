@@ -42,7 +42,11 @@ if __name__ == "__main__":
     deadline = time.monotonic() + minutes * 60
     builds = spec["builds"]
     for name, data in builds.items():
-        if name == "8":
+        if name == "3":
+            from preview33_release import PUBLISHED33
+            if data != PUBLISHED33:
+                raise ValueError("Wrong published Preview 33 asset")
+        elif name == "8":
             from preview28_release import PUBLISHED28
             if data != PUBLISHED28:
                 raise ValueError("Wrong published Preview 28 asset")

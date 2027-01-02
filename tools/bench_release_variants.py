@@ -11,6 +11,7 @@ import sys
 
 from preview27_cohorts import PREVIEW27_INPUTS, PUBLISHED27
 from preview28_release import PREVIEW28_INPUTS, PUBLISHED28, REVISIONS28, verify_metadata
+from preview33_release import PREVIEW33_INPUTS, PUBLISHED33, REVISIONS33, verify_metadata as verify_metadata33
 
 import bench_engine
 import bench_images
@@ -32,6 +33,7 @@ PR_CONTROLS = {
 
 PREVIEW25_LOCK = "3f4032871a251642411c4dbbe04a54a7be7439e48a71830e233b6b695656b13e"
 RELEASE_INPUTS = {
+    **{sha: PREVIEW33_INPUTS for sha in REVISIONS33.values()},
     **{sha: PREVIEW28_INPUTS for sha in REVISIONS28.values()},
     "018a4c53c593a3bd04607b425f0d28be27245e22": PREVIEW27_INPUTS,
     "d93243f4207bdb5eec1b1006db56343eed6395af": PREVIEW27_INPUTS,
@@ -67,15 +69,16 @@ def save(path, obj):
 
 
 def published_release(source, label):
-    pin, inputs, version = ((PUBLISHED28, PREVIEW28_INPUTS, "28") if label == "8"
-                            else (PUBLISHED27, PREVIEW27_INPUTS, "27"))
+    pin, inputs, version = {"3": (PUBLISHED33, PREVIEW33_INPUTS, "33"),
+                            "8": (PUBLISHED28, PREVIEW28_INPUTS, "28"),
+                            "C": (PUBLISHED27, PREVIEW27_INPUTS, "27")}[label]
     check(source == pin, "Wrong published package")
     directory = Path("release"+version)
     directory.mkdir()
-    if label == "8":
+    if label in ("3", "8"):
         metadata = json.loads(subprocess.check_output(["gh","api","repos/sanderlingbrowser/sanderling/releases/tags/"+source["tag"]]))
-        verify_metadata(metadata)
-        save(OUT / "8-github-release.json",metadata)
+        (verify_metadata33 if label == "3" else verify_metadata)(metadata)
+        save(OUT / (label+"-github-release.json"),metadata)
     url = "https://github.com/sanderlingbrowser/sanderling/releases/download/" + source["tag"] + "/"
     archive = directory / source["asset"]
     checksums = OUT / (label+"-SHA256SUMS.txt")
@@ -111,10 +114,10 @@ def stage_binaries(spec, apps):
         release_inputs = {}
         binary = stock
         resource_root = stock.parent
-        if label in ("C","8"):
+        if label in ("C","8","3"):
             binary = published_release(spec["builds"][label],label)
             resource_root = binary.parent
-            release_inputs = PREVIEW28_INPUTS if label == "8" else PREVIEW27_INPUTS
+            release_inputs = RELEASE_INPUTS.get(spec["builds"][label]["revision"], PREVIEW27_INPUTS)
         elif label != "R":
             data = spec["builds"][label]
             src = Path("inputs") / label
@@ -135,6 +138,11 @@ def stage_binaries(spec, apps):
             check("09a4ad6b65feb4e363c5625faf96a1e53db026b5" in (src / "rust.txt").read_text(),
                   f"Compiler revision differs for {label}")
             release_inputs = RELEASE_INPUTS.get(data["revision"], {})
+            if label in REVISIONS33:
+                resource_root = apps["3"].parent
+                check(data["revision"] == REVISIONS33[label] and resource_root.is_dir() and
+                      [PREVIEW33_INPUTS["profile"], "packaging/profile/often.profdata.xz"] in
+                      [r.split() for r in (src/"inputs.sha256").read_text().splitlines()], "Preview 33 build inputs")
             if label in REVISIONS28:
                 resource_root = apps["8"].parent
                 check(data["revision"] == REVISIONS28[label] and resource_root.is_dir() and

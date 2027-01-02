@@ -12,6 +12,9 @@ def verify(checked):
     builds = parse(checked["builds.json"])
     hashes = builds["hashes"]
     labels = "".join(hashes)
+    if "3" in labels:
+        from preview33_release import verify_receipts
+        verify_receipts(checked, builds)
     if "8" in labels:
         from preview28_release import verify_receipts
         verify_receipts(checked, builds)
@@ -88,7 +91,7 @@ def verify(checked):
     result=dict(exact_pairs=pairs, files_per_build=len(names))
     if "Y" in labels:
         result["descriptive_Y_vs_R"]=report["pairs"]["R-Y"]["changed"]
-    if "Z" in labels or "C" in labels or "8" in labels:
+    if any(k in labels for k in "ZC83"):
         result["cross_version"]={base+"-"+trial:report["pairs"][base+"-"+trial]["changed"]
                                  for trial,base in stock_pairs(labels)}
     from review_compositor28 import scene_labels, verify as verify_compositor

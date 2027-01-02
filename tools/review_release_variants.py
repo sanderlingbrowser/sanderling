@@ -21,8 +21,9 @@ HOST_CRITICAL_VALUES = {
 def review(folder, name, workflow):
     run = parse((workflow / "run.json").read_bytes())
     jobs = parse((workflow / "jobs.json").read_bytes())["jobs"]
+    branch = "bench/pr9-measure33" if name.startswith("linux-pr9-") else "bench/speedometer-windows"
     check(run["repository"]["full_name"] == "sanderlingbrowser/sanderling" and
-          run["head_branch"] == "bench/speedometer-windows", "Unexpected measurement run")
+          run["head_branch"] == branch, "Unexpected measurement run")
     assigned = {j["name"]: j for j in jobs if j["name"].startswith("compare / measure (")}
     check(len(assigned) == len([j for j in jobs if j["name"].startswith("compare / measure (")]),
           "Duplicate measurement jobs")
