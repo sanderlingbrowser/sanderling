@@ -611,6 +611,21 @@ impl Places {
         Some(unsafe { &*core::ptr::with_exposed_provenance::<ValueCell<'scope>>(place.cell as usize) }.get())
     }
 
+    /// A cached slot of this object itself. A shape transition for adding the key, an inherited
+    /// property and a cached miss cannot supply one. The caller checks the live slot before use.
+    #[inline]
+    pub fn own_slot(&self, o: JsObject<'_>, tag: u64) -> Option<usize> {
+        let d = o.get();
+        if !d.is_plain() || !d.has_ordinary_properties() || self.changes.get() != CHANGES.get() {
+            return None;
+        }
+        let shape = d.props().shape_id()?;
+        let want = shape as u64 | self.stamp.get();
+        self.pair(shape, tag).iter().map(Cell::get)
+            .find(|p| (p.shape, p.tag) == (want, tag) && p.cell & Place::OWN != 0 && p.with == 0)
+            .map(Place::slot)
+    }
+
     /// Keeps for [`Self::find`] that the property is in `slot` of `o` or of the prototype so many steps `above` it, or that neither `o` nor any
     /// of its prototypes has it, if there is no slot. The caller has just found it so, and there are only objects whose properties are where
     /// those of an ordinary one are.

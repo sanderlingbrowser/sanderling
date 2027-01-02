@@ -1203,10 +1203,23 @@ impl Executor<'_> {
                 }
                 ic.get(o)
             }
-            Op::GetKeyed if y.as_string().is_some() && x.as_object().is_some() => self.lookups.get_keyed(a, x, y)?.value(),
+            Op::GetKeyed if y.as_string().is_some() && x.as_object().is_some() => {
+                if let Some((o, slot)) = self.lookups.own_keyed_slot(x, y, false)
+                    && let Some(value) = o.get().props().read_near(slot)
+                {
+                    return Some(value);
+                }
+                self.lookups.get_keyed(a, x, y)?.value()
+            }
             Op::Add => a.add_texts(x, y),
             Op::SetKeyed | Op::SetKeyedSloppy => {
                 let v = regs.get(w.d());
+                if let Some((o, slot)) = self.lookups.own_keyed_slot(x, y, true)
+                    && o.get().props().attrs(slot).writable()
+                    && o.get().props().write_near(a.mc, slot, v)
+                {
+                    return Some(v);
+                }
                 (y.as_string().is_some() && self.lookups.set_keyed(a, x, y, v)).then_some(v)
             }
             Op::ForInNext => {

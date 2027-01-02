@@ -637,6 +637,22 @@ impl Lookups {
         Some(lookup)
     }
 
+    /// The interpreter can use the locations it already shared with machine code for ordinary
+    /// string-named data properties. Index-like names keep their element and exotic-object checks.
+    #[inline]
+    pub(crate) fn own_keyed_slot<'scope>(&self, o: Value<'scope>, key: Value<'scope>, writes: bool) -> Option<(JsObject<'scope>, usize)> {
+        let places = self.places.get()?;
+        let name = key.as_string()?;
+        // An array index has at most ten decimal digits (u32::MAX - 1).
+        let bytes = name.as_bytes();
+        if bytes.first().is_some_and(u8::is_ascii_digit) && bytes.len() <= 10 && bytes.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let object = o.as_object()?;
+        let tag = if writes { key.bits() ^ Places::WRITTEN_KEY } else { key.bits() };
+        Some((object, places.own_slot(object, tag)?))
+    }
+
     /// `o[key]`, if it is known where that is.
     #[inline]
     pub fn get_keyed<'scope>(&self, a: &Scope<'scope, '_>, o: Value<'scope>, key: Value<'scope>) -> Option<Found<'scope>> {
