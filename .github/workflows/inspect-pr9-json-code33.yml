@@ -21,14 +21,14 @@ jobs:
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18445913271/zip" > package.zip
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18445903411/zip" > symbols.zip
-          echo "b0f64778874a221c069bf788383c7db623ad596a8d1dc1f7ea54e09d9b81aa80  package.zip" | sha256sum -c -
-          echo "458e7c99b6755a4d26c7340ab18390ac8e66aa17c980347a45ed779b19dfd913  symbols.zip" | sha256sum -c -
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18448829624/zip" > package.zip
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18449762791/zip" > symbols.zip
+          echo "ffe58bb908159d7a5b77d125010d804e686946d1cbc2725536778e0efb89a5dd  package.zip" | sha256sum -c -
+          echo "9b2e4616a5724d00fb28678134fa3c4066798e0f5885325ec6c700095513b5c4  symbols.zip" | sha256sum -c -
           python3 tools/pr9_json_disassembly33.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: pr9-json-call-sites33
+          name: pr9-json-consume-call-sites33
           path: result/
           retention-days: 14

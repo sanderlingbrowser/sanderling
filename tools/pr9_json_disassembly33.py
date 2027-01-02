@@ -11,10 +11,10 @@ from zipfile import ZipFile
 out = Path("result")
 out.mkdir()
 with ZipFile("package.zip") as package:
-    assert package.read("revision.txt").decode().strip() == "84c0848d2227b0e2e91da464c8b3f98ac490f205"
+    assert package.read("revision.txt").decode().strip() == "e7f9060dfab9c86a7d6d5be956e9946bfef52e42"
     exe = package.read("sanderling")
     binary_hash = hashlib.sha256(exe).hexdigest()
-    assert binary_hash == "1e6563c63ac1a38b4eb403f6d1d4dde6e2a97184ebcf2f1beff470babf842f9a"
+    assert binary_hash == "b00577cf396d37abb110c54ccbe31334b3c39684fb58c40af533870d79a8d87f"
     Path("browser").write_bytes(exe)
 with ZipFile("symbols.zip") as symbols:
     identity = json.loads(symbols.read("identity.json"))
