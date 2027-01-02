@@ -102,6 +102,14 @@ pub fn run(options: Options) -> Result<(), Box<dyn Error>> {
     let front = Front::open(options.show, options.left_monitor)?;
     if options.job == Job::Serve {
         listen(input.clone(), front.waker(), output.try_clone()?)?;
+        // The listener handles initialization, discovery and pings without Servo.
+        // Wait only in windowless MCP mode. A visible window needs its event loop.
+        if let Front::Hidden(signal) = &front
+            && std::env::var_os("SANDERLING_DEFER_MCP_START").as_deref() == Some(std::ffi::OsStr::new("1"))
+            && !input.wait_for_call(signal)
+        {
+            return Ok(());
+        }
     }
     let start = Start {
         front,
@@ -406,6 +414,25 @@ impl Turn for Engine {
 /// What the agent has sent.
 #[derive(Default)]
 struct Input(Mutex<Incoming>);
+
+impl Input {
+    /// Leave the first call queued for serve(). The signal remembers a wake
+    /// between checking the queue and sleeping. A cancellation can empty it.
+    fn wait_for_call(&self, signal: &Signal) -> bool {
+        loop {
+            {
+                let incoming = lock(&self.0);
+                if !incoming.calls.is_empty() {
+                    return true;
+                }
+                if incoming.is_closed {
+                    return false;
+                }
+            }
+            signal.wait(Duration::from_secs(60));
+        }
+    }
+}
 
 #[derive(Default)]
 struct Incoming {
