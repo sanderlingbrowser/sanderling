@@ -66,6 +66,48 @@ def predicate_pages():
     return fixtures, expected
 
 
+def flag_pages():
+    stages, expected = pages()
+    base = stages['validate'].decode()
+    predicate = 'FLAGS.every((flag) => typeof report[flag] === "boolean")'
+    call = 'read(rows[i%120])'
+    end = 'document.title=JSON.stringify([[performance.now()-t,value]]);'
+    for anchor in (predicate, call, end, 'function read(text)', 'const t=performance.now();'):
+        assert base.count(anchor) == 1
+    # This reference callback table is prepared before timing for both capture variants.
+    setup = """const mk = report => flag => typeof report[flag] === "boolean";
+const captured = rows.map(mk);
+function byLoop(report) {
+    for (let i = 0; i < FLAGS.length; i++) {
+        if (typeof report[FLAGS[i]] !== "boolean") return false;
+    }
+    return true;
+}
+"""
+    flags = ('daily','monthly','new','day7','day30')
+    direct = ' && '.join('typeof report.' + f + ' === "boolean"' for f in flags)
+    computed = ' && '.join(f'typeof report[FLAGS[{i}]] === "boolean"' for i in range(len(flags)))
+    finish = """const elapsed=performance.now()-t;
+for(const flag of FLAGS) {
+    for(const bad of [null,1,"true",undefined]) {
+        const record={...rows[0],[flag]:bad};
+        if(read(record,mk(record))!==null) throw new Error("accepted invalid " + flag);
+    }
+}
+if(read(rows[0],mk(rows[0]))!==rows[0]) throw new Error("lost valid input");
+document.title=JSON.stringify([[elapsed,value]]);"""
+    results = {'original':stages['original']}
+    for name, expression in (
+        ('inline',predicate), ('captured','FLAGS.every(saved)'),
+        ('loop','byLoop(report)'), ('unrolled',computed), ('named',direct),
+    ):
+        source = base.replace('function read(text)', 'function read(text, saved)')
+        source = source.replace(call, 'read(rows[i%120],captured[i%120])').replace(predicate,expression)
+        source = source.replace('const t=performance.now();',setup+'const t=performance.now();').replace(end,finish)
+        results[name] = source.encode()
+    return results, expected
+
+
 def main(host):
     if os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted':
         raise RuntimeError('Use the hosted Linux runner.')
@@ -75,7 +117,8 @@ def main(host):
     spec['builds'] = {key:spec['builds'][key] for key in ('W','3')}
     apps = {key:Path('engines')/key/'sanderling' for key in spec['builds']}
     stage_binaries(spec, apps)
-    fixtures, expected = predicate_pages() if os.environ.get('PREDICATE_STUDY') else pages()
+    study = os.environ.get('REPORT_STUDY', 'predicates' if os.environ.get('PREDICATE_STUDY') else 'stages')
+    fixtures, expected = {'stages': pages, 'predicates': predicate_pages, 'flags': flag_pages}[study]()
     (out/'fixtures.json').write_text(json.dumps({k:hashlib.sha256(v).hexdigest() for k,v in fixtures.items()}))
     names = list(fixtures)
     ratios = {name:[] for name in names}
