@@ -1,0 +1,39 @@
+name: Verify raw and shared JIT caches across the enumeration ABI change
+on:
+  push:
+    branches: [bench/pr9-keys-sites33]
+    paths: [.github/workflows/inspect-pr9-keys-abi33.yml, tools/inspect_pr9_keys_abi.py]
+permissions:
+  contents: read
+jobs:
+  abi:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: tools
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 4718ab0cd35b6c95b354b792460b8c771018e6a8
+          path: old
+          sparse-checkout: js
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 9701ee582e1f660271a0f2a113e5c8842d79b56c
+          path: new
+          sparse-checkout: js
+      - name: Verify both production cache readers and every preexisting helper offset
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          python3 -Bu tools/inspect_pr9_keys_abi.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr9-enumeration-cache-abi33
+          path: receipt
+          retention-days: 14
