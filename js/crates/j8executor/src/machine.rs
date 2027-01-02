@@ -1721,7 +1721,7 @@ impl ExecutionData {
         self.watch();
         for ((handler, &w), pc) in self.handlers.iter().zip(&code.insns).zip(0..) {
             if unrun.binary_search(&pc).is_err() {
-                handler.set(interp::HandlerIndex::of(w, self.records.get()));
+                handler.set(self.handler_at(w, pc as usize));
             }
         }
         self.unrun().count()
@@ -2477,11 +2477,11 @@ impl Executor<'_> {
                 }
                 counts::add(if heat.found.get() { &counts::FOUND_USED } else { &counts::MADE_USED });
                 let entries = machine.entries.iter().copied().chain(core::iter::repeat(Machine::NO_ENTRY));
-                for ((handler, entry), &w) in prepared.handlers.iter().zip(entries).zip(&loaded.bytecode().insns) {
+                for (pc, ((handler, entry), &w)) in prepared.handlers.iter().zip(entries).zip(&loaded.bytecode().insns).enumerate() {
                     if entry != Machine::NO_ENTRY {
                         handler.set(interp::HandlerIndex::MACHINE);
                     } else if handler.get() == interp::HandlerIndex::MACHINE {
-                        handler.set(interp::HandlerIndex::of(w, prepared.records.get()));
+                        handler.set(prepared.handler_at(w, pc));
                     }
                 }
                 if !machine.local && heat.directs.get().is_null() {

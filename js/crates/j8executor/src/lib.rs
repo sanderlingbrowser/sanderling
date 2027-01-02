@@ -175,7 +175,7 @@ impl ExecutionData {
             *count += 1;
             i
         };
-        let feedback = code
+        let feedback: Table<u32> = code
             .insns
             .iter()
             .map(|w| {
@@ -217,6 +217,7 @@ impl ExecutionData {
                 checks || matches!(w.op(), Some(Op::LoadNewTarget | Op::LoadHole | Op::LoadUndefined | Op::Mov | Op::ContextOf))
             });
         let generator = code.insns.iter().take(4).find(|w| w.op() == Some(Op::LoadNewTarget)).map(|w| w.d());
+        let handlers = code.insns.iter().zip(feedback.iter()).map(|(&w, &slot)| Cell::new(interp::HandlerIndex::at(w, false, slot))).collect();
         Self {
             code: Arc::clone(code),
             feedback,
@@ -241,7 +242,7 @@ impl ExecutionData {
             generator,
             given: OnceCell::new(),
             armed: OnceCell::new(),
-            handlers: code.insns.iter().map(|&w| Cell::new(interp::HandlerIndex::of(w, false))).collect(),
+            handlers,
             records: Cell::new(false),
             heat: machine::Heat::default(),
         }
@@ -279,6 +280,10 @@ impl ExecutionData {
     #[inline]
     fn image(&self, pc: usize) -> &Image {
         &self.images[self.feedback[pc] as usize]
+    }
+
+    fn handler_at(&self, w: j8bytecode::Insn, pc: usize) -> interp::HandlerIndex {
+        interp::HandlerIndex::at(w, self.records.get(), self.feedback[pc])
     }
 
     #[inline]

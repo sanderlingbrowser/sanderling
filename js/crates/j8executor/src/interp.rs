@@ -1036,7 +1036,7 @@ impl Executor<'_> {
     /// nothing done, in all others. As with [`Self::step_op`] the operation is a constant in each copy.
     #[expect(clippy::inline_always, reason = "one copy per instruction is the point: OP is a constant in each")]
     #[inline(always)]
-    fn step_short<'scope, const OP: u16>(a: &Scope<'scope, '_>, f: &mut Frame, regs: &Window<'scope>, prepared: &ExecutionData, w: Insn) -> bool {
+    fn step_short<'scope, const OP: u16, const IC: usize>(a: &Scope<'scope, '_>, f: &mut Frame, regs: &Window<'scope>, prepared: &ExecutionData, w: Insn) -> bool {
         let insn = f.insn;
         let (x, y) = (w.a(), w.b());
         let branch = |f: &mut Frame, take: bool| {
@@ -1099,8 +1099,12 @@ impl Executor<'_> {
             Op::ContextOf => Some(regs.get(x).as_object().and_then(|o| o.closure()).and_then(|c| c.env).map_or(Value::Undefined, Value::context)),
             Op::ContextUp => (0..w.b()).try_fold(regs.get(x).as_context(), |e, _| Some(e?.parent)).flatten().map(Value::context),
             Op::GetNamed => {
-                // SAFETY: it is the running instruction.
-                let ic = unsafe { prepared.property_ic_here(insn) };
+                let ic = if IC < 2 {
+                    &prepared.ics[IC]
+                } else {
+                    // SAFETY: it is the running instruction.
+                    unsafe { prepared.property_ic_here(insn) }
+                };
                 let from = regs.get(x);
                 match from.as_object() {
                     Some(o) => ic.get_near(o).or_else(|| if ic.met_list() { o.get().length_near().map(|n| Value::Number(n.into())) } else { None }),
@@ -1779,7 +1783,7 @@ fn handler['c, 'p, 'scope, 'x, 'b, const OP: u16, const RECORD: bool](
 /// As [`handler`], with the short way first: what comes after it is a jump there, so that nothing here is saved for it.
 #[cfg(tail_calls)]
 threaded! {
-fn short['c, 'p, 'scope, 'x, 'b, const OP: u16](
+fn short['c, 'p, 'scope, 'x, 'b, const OP: u16, const IC: usize](
     core: &mut Core<'c, 'p, 'scope, 'x, 'b>,
     st: &mut State<'scope>,
     prepared: &ExecutionData,
@@ -1865,7 +1869,7 @@ fn short['c, 'p, 'scope, 'x, 'b, const OP: u16](
             }
         }
     // SAFETY: as above.
-    } else if Executor::step_short::<OP>(core.a, unsafe { f.as_mut() }, &window, prepared, w) {
+    } else if Executor::step_short::<OP, IC>(core.a, unsafe { f.as_mut() }, &window, prepared, w) {
         next_in!(core, st, prepared, f, window, insns);
         return Ok(Flow::Next);
     }
@@ -1978,7 +1982,7 @@ fn native_call['c, 'p, 'scope, 'x, 'b, const OP: u16](
 #[cfg(tail_calls)]
 const fn unrecorded<const OP: u16>() -> Handler {
     if Executor::is_short(Executor::op_of(OP)) {
-        short::<OP>
+        short::<OP, { usize::MAX }>
     } else if Executor::is_light(Executor::op_of(OP)) {
         light::<OP>
     } else {
@@ -2007,7 +2011,7 @@ pub(crate) fn into_machine['c, 'p, 'scope, 'x, 'b](core: &mut Core<'c, 'p, 'scop
 threaded! {
 /// An instruction that has not run since the function began to be watched: from now on it has.
 pub(crate) fn first_run['c, 'p, 'scope, 'x, 'b](core: &mut Core<'c, 'p, 'scope, 'x, 'b>, st: &mut State<'scope>, prepared: &ExecutionData, w: Insn, f: core::ptr::NonNull<Frame>, window: Window<'scope>, insns: &[Insn]) -> Result<Flow<'scope>, Error> {
-    let own = HandlerIndex::of(w, prepared.records.get());
+    let own = prepared.handler_at(w, st.f().insn);
     prepared.handlers[st.f().insn].set(own);
     let handler = own.handler();
     #[cfg(tail_calls)]
@@ -2054,13 +2058,18 @@ macro_rules! operations {
 
 macro_rules! handling {
     ($($op:ident)*) => {{
-        let mut all = [unsupported as Handler; 2 * CODES + 2];
+        let mut all = [unsupported as Handler; 2 * CODES + 4];
         $(
             all[Op::$op.code() as usize] = unrecorded::<{ Op::$op.code() }>();
             all[CODES + Op::$op.code() as usize] = handler::<{ Op::$op.code() }, true>;
         )*
         all[2 * CODES] = into_machine;
         all[2 * CODES + 1] = first_run;
+        #[cfg(tail_calls)]
+        {
+            all[2 * CODES + 2] = short::<{ Op::GetNamed.code() }, 0>;
+            all[2 * CODES + 3] = short::<{ Op::GetNamed.code() }, 1>;
+        }
         all
     }};
 }
@@ -2074,7 +2083,7 @@ macro_rules! stepping {
 }
 
 /// All handlers: of raw instructions, by operation code, of those that record their type history, [`into_machine`] and [`first_run`].
-static HANDLERS: [Handler; 2 * CODES + 2] = operations!(handling);
+static HANDLERS: [Handler; 2 * CODES + 4] = operations!(handling);
 
 /// What machine code calls, by operation code.
 pub(crate) const fn steps() -> [machine::Step; CODES] {
@@ -2094,6 +2103,19 @@ impl HandlerIndex {
 
     /// Of [`first_run`].
     pub const UNRUN: Self = Self(2 * CODES as u16 + 1);
+
+    /// The first two property caches have fixed positions. The named-read handler can
+    /// address them without loading the index assigned to this instruction again.
+    pub fn at(w: Insn, record: bool, slot: u32) -> Self {
+        let normal = Self::of(w, record);
+        #[cfg(tail_calls)]
+        if normal.0 == Op::GetNamed.code() && slot < 2 {
+            return Self(2 * CODES as u16 + 2 + u16::from(slot == 1));
+        }
+        #[cfg(not(tail_calls))]
+        let _ = slot;
+        normal
+    }
 
     /// Of instruction `w`; `record`: a tier reads the type histories.
     pub fn of(w: Insn, record: bool) -> Self {
