@@ -19,6 +19,12 @@
   for (let i = 0; i < 80; ++i) wide["k" + i] = i;
   const mixed = JSON.parse("[" + JSON.stringify(wide) + ',{"k0":[{"k0":1}],"tail":2}]');
   check(mixed[0].k79 === 79 && mixed[1].k0[0].k0 === 1 && mixed[1].tail === 2);
+  const spaced = '{ "" : 1, "έ" : 2, "abc" : 3 }';
+  const names = JSON.parse("[" + spaced + "," + spaced + ',{"":4,"έ":5,"abd":6}]');
+  check(names[1][""] === 1 && names[1]["έ"] === 2 && names[1].abc === 3 && names[2].abd === 6);
+  let missingColon = false;
+  try { JSON.parse("[" + spaced + ',{"":1,"έ" 2}]'); } catch (error) { missingColon = error instanceof SyntaxError; }
+  check(missingColon);
   const escaped = '{"a\\\\n":1,"b\\\"c":2,"line\\nbreak":3}';
   check(JSON.stringify(JSON.parse(escaped)) === escaped);
   for (const invalid of ['{"line\nbreak":1}', '{"a\\q":1}', '{"k0":1,}', '{"k0":}']) {

@@ -322,7 +322,7 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
     fn expected_object(&mut self, pairs: &mut Vec<(Cow<'s, str>, Value<'scope>)>) -> Result<Option<JsObject<'scope>>, Error> {
         let Some((shape, true)) = self.expected.or_else(|| self.a.context.plain_json_shape.get().map(|shape| (shape, true))) else { return Ok(None) };
         let n = shape.len();
-        if n == 0 || !self.is_at_name(shape.key(0)) {
+        if n == 0 || !self.take_name(shape.key(0)) {
             return Ok(None);
         }
         let mut small = self.small_record.take_if(|_| n <= SMALL_RECORD);
@@ -330,7 +330,6 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
         heap.clear();
         let mut count = 0;
         let ended = loop {
-            self.pos += shape.key(count).len() + 2;
             self.skip_ws();
             self.expect(b':', "expected ':'")?;
             let value = self.value()?;
@@ -346,7 +345,7 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
                 _ => return Err(self.error("expected ',' or '}'")),
             }
             self.skip_ws();
-            if count == n || !self.is_at_name(shape.key(count)) {
+            if count == n || !self.take_name(shape.key(count)) {
                 break false;
             }
         };
@@ -370,12 +369,16 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
         Ok(o)
     }
 
-    /// Whether `name`, which is in JSON as it is, comes next in quotes.
+    /// Consumes the quoted, unescaped name on a match. A different name stays in place for the usual parser.
     #[inline]
-    fn is_at_name(&self, name: &str) -> bool {
+    fn take_name(&mut self, name: &str) -> bool {
         let rest = &self.text.as_bytes()[self.pos..];
         let n = name.len();
-        rest.len() > n + 1 && rest[0] == b'"' && rest[n + 1] == b'"' && rest[1..=n] == *name.as_bytes()
+        if rest.len() > n + 1 && rest[0] == b'"' && rest[n + 1] == b'"' && rest[1..=n] == *name.as_bytes() {
+            self.pos += n + 2;
+            return true;
+        }
+        false
     }
 
     fn names_are_plain(shape: &ShapeRef<'scope>) -> bool {
