@@ -1,0 +1,62 @@
+name: Count scalar Number conversion calls on the original PR merge package
+on:
+  push:
+    branches: [bench/pr9-number-probe33]
+    paths:
+      - .github/workflows/count-pr9-number33.yml
+      - tools/count_pr9_number_calls33.py
+permissions:
+  contents: read
+  actions: read
+jobs:
+  profile:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            tools
+            pages
+            metrics
+            tests
+      - name: Stage the exact packages and matched native symbols
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          python3 -B tools/profile_pr9_navigation33.py stage
+          lscpu > results/cpu.txt
+      - name: Install the release runtime and locate Linux perf
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+          find_perf() {
+            for p in /usr/lib/linux-tools/*/perf /usr/lib/linux-tools-*/perf /usr/lib/linux-azure-tools-*/perf; do
+              if [[ -x "$p" ]] && "$p" --version >/dev/null; then readlink -f "$p"; return 0; fi
+            done
+            return 1
+          }
+          if ! perf=$(find_perf); then
+            sudo apt-get install -y --no-install-recommends linux-tools-generic
+            perf=$(find_perf)
+          fi
+          test "$(stat -c %u "$perf")" = 0
+          sudo -n "$perf" stat -e cpu-clock:u -- true 2> results/perf-stat.txt
+          "$perf" --version > results/perf-version.txt
+          echo "PERF=$perf" >> "$GITHUB_ENV"
+      - name: Count exact native entries on a blank page, calibration and unchanged report
+        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -uB tools/count_pr9_number_calls33.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr9-exact-number-counts33
+          path: |
+            results/number-*
+            results/builds.json
+            results/perf-version.txt
+          retention-days: 14
