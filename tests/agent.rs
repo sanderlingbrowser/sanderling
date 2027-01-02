@@ -321,6 +321,25 @@ fn javascript_property_and_call_feedback() {
 }
 
 #[test]
+fn for_of_preserves_exhaustion_and_abrupt_closing() {
+    let site = serve(None);
+    let mut agent = Agent::start();
+    agent.call("open", json!({ "url": format!("{}/frame", site.address) })).unwrap();
+    let script = include_str!("j8-for-of.js");
+    has(&agent.call("evaluate", json!({ "script": script })).unwrap(), &["for of steps ok"]);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let value = agent.call("evaluate", json!({ "script": "globalThis.forOfAsyncState" })).unwrap();
+        if !value.contains("pending") {
+            has(&value, &["ok"]);
+            break;
+        }
+        assert!(Instant::now() < deadline, "async iterator did not close");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
 fn small_loop_calls_follow_changed_targets() {
     let site = serve(None);
     let mut agent = Agent::start();

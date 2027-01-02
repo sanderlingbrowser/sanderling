@@ -9,7 +9,7 @@ use j8framework::Error;
 use oxc_ast::ast::{BindingPattern, Expression, ForInStatement, ForOfStatement, ForStatementLeft};
 use oxc_span::GetSpan;
 
-use super::{COMPLETION_THROW, Compiler, Control};
+use super::{COMPLETION_THROW, Compiler, Control, DebugInfo};
 use crate::emit::{Label, Reg};
 use crate::scope::{Decls, Using};
 
@@ -275,8 +275,17 @@ impl<'a> Compiler<'a, '_> {
         if count > 0 {
             self.next_part(iter, src, count, v, &mut got);
         }
-        self.iterator_next(iter, v);
-        self.branch_if(Op::JumpIfTrue, iter.offset(2), &mut exit);
+        let mut exhausted = (count == 0 && pair.is_none() && self.debug == DebugInfo::Omit).then(Label::default);
+        if let Some(end) = &mut exhausted {
+            // The head already checked done. A failed step leaves the record done, so that
+            // an abrupt exit from next, done or value cannot close the iterator a second time.
+            self.boolean(iter.offset(2), true);
+            self.step(iter, v, end);
+            self.boolean(iter.offset(2), false);
+        } else {
+            self.iterator_next(iter, v);
+            self.branch_if(Op::JumpIfTrue, iter.offset(2), &mut exit);
+        }
         self.bind(&mut got);
         self.push_jump(labels, true, true);
         self.closing_on_throw(iter, |c| {
@@ -299,6 +308,12 @@ impl<'a> Compiler<'a, '_> {
         self.loop_back(header);
         self.pop_jump();
         self.iterator_close(iter);
+        if let Some(mut end) = exhausted {
+            self.jump(&mut exit);
+            self.bind(&mut end);
+            // A custom iterator can finish without overwriting the previous value.
+            self.undefined(v);
+        }
         self.bind(&mut exit);
         self.frame().controls.pop();
         self.release(src);
