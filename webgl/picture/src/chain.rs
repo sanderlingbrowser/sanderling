@@ -36,6 +36,17 @@ pub const USAGES: wgpu::TextureUsages = wgpu::TextureUsages::COPY_SRC
     .union(wgpu::TextureUsages::TEXTURE_BINDING)
     .union(wgpu::TextureUsages::RENDER_ATTACHMENT);
 
+/// What the pixels of a picture mean. The default is how WebGL draws.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Look {
+    /// Each pixel starts with blue, not with red.
+    pub blue_first: bool,
+    /// Nothing can be seen through it, whatever the fourth byte of a pixel says.
+    pub opaque: bool,
+    /// Row 0 is the top one.
+    pub upright: bool,
+}
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn new_id() -> u64 {
@@ -86,7 +97,7 @@ impl Exporter {
         self.0.identity
     }
 
-    fn create(&self, size: [u32; 2]) -> Option<Arc<Picture>> {
+    fn create(&self, size: [u32; 2], look: Look) -> Option<Arc<Picture>> {
         let device = &self.0.device;
         let limit = device.limits().max_texture_dimension_2d;
         if size.iter().any(|&side| side == 0 || side > limit) {
@@ -102,7 +113,11 @@ impl Exporter {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format: if look.blue_first {
+                wgpu::TextureFormat::Bgra8Unorm
+            } else {
+                wgpu::TextureFormat::Rgba8Unorm
+            },
             usage: USAGES,
             view_formats: &[],
             texture_binding_view_dimension: None,
@@ -110,7 +125,7 @@ impl Exporter {
         if !self.copies() {
             match self.checked(|| system::create(device, &descriptor)) {
                 Some(Ok((texture, export))) => {
-                    return Some(Picture::new(size, texture, Some(export)));
+                    return Some(Picture::new(size, look, texture, Some(export)));
                 }
                 None => return None,
                 Some(Err(error)) if system::is_out_of_memory(&error) => return None,
@@ -123,7 +138,7 @@ impl Exporter {
             }
         }
         let texture = self.checked(|| device.create_texture(&descriptor))?;
-        Some(Picture::new(size, texture, None))
+        Some(Picture::new(size, look, texture, None))
     }
 
     /// Lets OpenGL have a picture that nothing was drawn into yet. The next time it may not be told,
@@ -133,6 +148,11 @@ impl Exporter {
             return false;
         };
         self.finish_with(system::release(&self.0.device, texture), || {})
+    }
+
+    /// OpenGL may have a picture again that wgpu has read after it was handed over.
+    pub fn give_back(&self, texture: &wgpu::Texture) {
+        self.0.queue.submit(system::release(&self.0.device, texture));
     }
 
     /// Runs something that creates resources. Without this, wgpu would end the program when
@@ -176,6 +196,15 @@ impl Exporter {
     }
 }
 
+/// Lets wgpu free what is no longer used. Unlike its own function, this does not end the program if
+/// the graphics card is gone.
+fn tidy_up(device: &wgpu::Device) {
+    match device.as_core() {
+        Some(device) => drop(device.poll(wgpu::wgt::PollType::Poll)),
+        None => drop(device.poll(wgpu::PollType::Poll)),
+    }
+}
+
 /// The result of a future that does not have to wait, like those of error scopes outside the web.
 fn ready<T>(future: impl Future<Output = Option<T>>) -> Option<T> {
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
@@ -188,6 +217,7 @@ fn ready<T>(future: impl Future<Output = Option<T>>) -> Option<T> {
 pub struct Picture {
     pub id: u64,
     pub size: [u32; 2],
+    pub look: Look,
     contents: Contents,
     /// None if it can only be copied.
     pub export: Option<Export>,
@@ -217,11 +247,17 @@ struct Copy {
 }
 
 impl Picture {
-    fn new(size: [u32; 2], texture: wgpu::Texture, export: Option<Export>) -> Arc<Self> {
+    fn new(
+        size: [u32; 2],
+        look: Look,
+        texture: wgpu::Texture,
+        export: Option<Export>,
+    ) -> Arc<Self> {
         crate::PICTURES.fetch_add(1, Ordering::Relaxed);
         Arc::new(Self {
             id: new_id(),
             size,
+            look,
             contents: Contents::Here {
                 texture,
                 copy: Mutex::default(),
@@ -234,6 +270,7 @@ impl Picture {
     fn from_elsewhere(
         id: u64,
         size: [u32; 2],
+        look: Look,
         export: Option<Export>,
         copied: Option<Copied>,
     ) -> Option<Arc<Self>> {
@@ -253,6 +290,7 @@ impl Picture {
         Some(Arc::new(Self {
             id,
             size,
+            look,
             contents: Contents::Elsewhere(copied),
             export,
         }))
@@ -552,7 +590,8 @@ impl Front {
             state
                 .pictures
                 .retain(|slot| slot.picture.id != sent.picture);
-            let picture = Picture::from_elsewhere(sent.picture, sent.size, export, copied);
+            let picture =
+                Picture::from_elsewhere(sent.picture, sent.size, sent.look, export, copied);
             if let Some(picture) = &picture {
                 state.pictures.push(Slot::new(picture.clone()));
             }
@@ -664,6 +703,7 @@ impl Shared {
         Some(Sent {
             picture: picture.id,
             size: picture.size,
+            look: picture.look,
             memory,
             alive,
         })
@@ -710,16 +750,24 @@ impl Chain {
     /// then. Its old contents are undefined, so all of it has to be written. Never waits. None if
     /// there is no memory for it, or if the size is impossible.
     pub fn next(&mut self, size: [u32; 2]) -> Option<wgpu::Texture> {
+        self.next_like(size, Look::default())
+    }
+
+    /// The same for pictures with another look. The texture is `Bgra8Unorm` if blue comes first, and
+    /// then it can only be copied from and to: its memory may be that of an `Rgba8Unorm` texture,
+    /// the only kind that OpenGL is sure to open.
+    pub fn next_like(&mut self, size: [u32; 2], look: Look) -> Option<wgpu::Texture> {
         let copies = self.exporter().copies();
-        let fits =
-            |picture: &Picture| picture.size == size && !(copies && picture.export.is_some());
+        let fits = |picture: &Picture| {
+            picture.size == size && picture.look == look && !(copies && picture.export.is_some())
+        };
         if !self.drawing.as_deref().is_some_and(fits) {
             self.drawing = None;
             self.drawing = self.take(fits).or_else(|| {
                 if self.shared.state.lock().pictures.len() >= MOST_PICTURES {
                     return None;
                 }
-                let picture = self.exporter().create(size)?;
+                let picture = self.exporter().create(size, look)?;
                 let mut state = self.shared.state.lock();
                 state.pictures.push(Slot::new(picture.clone()));
                 Some(picture)
@@ -847,13 +895,23 @@ pub struct Finishing {
 impl Finishing {
     /// Waits until the graphics card is done, and makes this the newest picture.
     pub fn wait(self) {
-        self.finish(false);
+        self.finish(false, true);
     }
 
     /// Does the same, and gets the picture ready for a painter in another process.
     pub fn wait_and_pack(self) -> Option<Sent> {
+        self.pack(true)
+    }
+
+    /// The same without waiting, if it is known that the graphics card is done. While somebody waits,
+    /// wgpu lets nobody destroy a texture.
+    pub fn pack_finished(self) -> Option<Sent> {
+        self.pack(false)
+    }
+
+    fn pack(self, waits: bool) -> Option<Sent> {
         let (shared, picture) = (self.shared.clone(), self.picture.clone());
-        if !self.finish(true) {
+        if !self.finish(true, waits) {
             return None;
         }
         let sent = shared.pack(&picture);
@@ -865,7 +923,7 @@ impl Finishing {
     }
 
     /// With `hold`, the picture is the painter's from the moment that it is the newest.
-    fn finish(self, hold: bool) -> bool {
+    fn finish(self, hold: bool, waits: bool) -> bool {
         let Self {
             shared,
             picture,
@@ -875,7 +933,7 @@ impl Finishing {
         let finished = if is_copied {
             picture.read(&shared.origin, |_, _| {})
         } else {
-            matches!(&shared.origin, Origin::Here(exporter) if exporter.wait(submission))
+            !waits || matches!(&shared.origin, Origin::Here(exporter) if exporter.wait(submission))
         };
         let mut state = shared.state.lock();
         state.set_busy(&picture, false);
@@ -894,7 +952,6 @@ impl Finishing {
 impl Drop for Chain {
     fn drop(&mut self) {
         self.rest();
-        // Lets wgpu free what is no longer used.
-        let _ = self.exporter().0.device.poll(wgpu::PollType::Poll);
+        tidy_up(&self.exporter().0.device);
     }
 }

@@ -387,6 +387,104 @@ impl ShapedText {
         self.glyphs.push(simple_glyph_entry)
     }
 
+    /// Added for Sanderling: the glyphs and their advance, if each stands for one character and
+    /// only the first one may be a word separator.
+    pub(crate) fn simple_glyphs(&self, starts_with_separator: bool) -> Option<(&[GlyphEntry], Au)> {
+        (self.detailed_glyphs.is_empty() &&
+            !self.is_rtl &&
+            !self.glyphs.is_empty() &&
+            self.character_count.0 as usize == self.glyphs.len() &&
+            self.total_word_separators == usize::from(starts_with_separator))
+        .then_some((&self.glyphs, self.total_advance))
+    }
+
+    /// Added for Sanderling: appends what [`Self::simple_glyphs`] returned.
+    #[inline]
+    pub(crate) fn append_simple(
+        &mut self,
+        glyphs: &[GlyphEntry],
+        advance: Au,
+        starts_with_separator: bool,
+    ) {
+        self.glyphs.extend_from_slice(glyphs);
+        self.total_advance += advance;
+        self.character_count += Utf32CodeUnits(glyphs.len() as u32);
+        self.total_word_separators += usize::from(starts_with_separator);
+    }
+
+    /// Added for Sanderling: appends text that was shaped from left to right.
+    pub(crate) fn append(&mut self, other: &ShapedText) {
+        let detailed_glyphs = self.detailed_glyphs.len();
+        self.glyphs.extend(other.glyphs.iter().map(|glyph| {
+            if glyph.is_simple() {
+                *glyph
+            } else {
+                GlyphEntry::complex(detailed_glyphs + glyph.detailed_glyph_index())
+            }
+        }));
+        self.detailed_glyphs
+            .extend_from_slice(&other.detailed_glyphs);
+        self.total_advance += other.total_advance;
+        self.character_count += other.character_count;
+        self.total_word_separators += other.total_word_separators;
+    }
+
+    /// Added for Sanderling: takes the last character away again, which is a space. Says whether
+    /// it had a glyph of its own.
+    pub(crate) fn remove_last_character(&mut self) -> bool {
+        if self.is_rtl {
+            return false;
+        }
+        let Some(last) = self.glyphs.last().copied() else {
+            return false;
+        };
+        let advance = if last.is_simple() {
+            if !last.char_is_word_separator() {
+                return false;
+            }
+            last.advance()
+        } else {
+            let index = last.detailed_glyph_index();
+            let detailed = &self.detailed_glyphs[index];
+            if !detailed.is_word_separator ||
+                detailed.character_count != Utf32CodeUnits(1) ||
+                index + 1 != self.detailed_glyphs.len()
+            {
+                return false;
+            }
+            let advance = detailed.advance;
+            self.detailed_glyphs.pop();
+            advance
+        };
+        self.glyphs.pop();
+        self.total_advance -= advance;
+        self.character_count -= Utf32CodeUnits(1);
+        self.total_word_separators -= 1;
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_same(&self, other: &ShapedText) -> bool {
+        let describe = |text: &ShapedText| {
+            text.glyphs()
+                .map(|glyph| {
+                    (
+                        glyph.id(),
+                        glyph.advance(),
+                        glyph.offset(),
+                        glyph.character_count(),
+                        glyph.char_is_word_separator(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        describe(self) == describe(other) &&
+            self.total_advance == other.total_advance &&
+            self.character_count == other.character_count &&
+            self.total_word_separators == other.total_word_separators &&
+            self.is_rtl == other.is_rtl
+    }
+
     fn add_detailed_glyph(
         &mut self,
         shaped_glyph: &ShapedGlyph,

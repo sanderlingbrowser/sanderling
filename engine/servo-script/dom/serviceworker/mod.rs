@@ -14,6 +14,12 @@ pub(crate) mod fetchevent;
 pub(crate) mod installevent;
 pub(crate) mod navigationpreloadmanager;
 pub(crate) mod notification;
+pub(crate) mod notificationevent;
+pub(crate) mod pushevent;
+pub(crate) mod pushmanager;
+pub(crate) mod pushmessagedata;
+pub(crate) mod pushsubscription;
+pub(crate) mod pushsubscriptionoptions;
 #[allow(
     clippy::module_inception,
     reason = "The interface name is Serviceworker"

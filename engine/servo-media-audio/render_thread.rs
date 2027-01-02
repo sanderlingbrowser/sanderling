@@ -31,6 +31,7 @@ use crate::script_processor_node::ScriptProcessorNode;
 use crate::sink::{AudioSink, AudioSinkError};
 use crate::stereo_panner::StereoPannerNode;
 use crate::wave_shaper_node::WaveShaperNode;
+use crate::worklet_node::WorkletNode;
 use crate::{AudioBackend, AudioStreamReader};
 
 pub type SinkEosCallback = Box<dyn Fn(Box<dyn AsRef<[f32]>>) + Send + Sync + 'static>;
@@ -274,6 +275,11 @@ impl AudioRenderThread {
             AudioNodeInit::ChannelSplitterNode => Box::new(ChannelSplitterNode::new(ch)),
             AudioNodeInit::WaveShaperNode(options) => Box::new(WaveShaperNode::new(options, ch)),
             AudioNodeInit::MediaElementSourceNode => Box::new(MediaElementSourceNode::new(ch)),
+            AudioNodeInit::AudioWorkletNode(options) => {
+                // Sanderling: it is asked also if it leads nowhere, as in other browsers.
+                is_dest = true;
+                Box::new(WorkletNode::new(options, ch))
+            },
             AudioNodeInit::IIRFilterNode(options) => Box::new(IIRFilterNode::new(options, ch)),
             _ => unimplemented!(),
         };

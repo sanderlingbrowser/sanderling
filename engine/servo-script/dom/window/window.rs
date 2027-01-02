@@ -1803,7 +1803,8 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         // Step 5. If current is a top-level traversable, user agents are encouraged to trigger some
         // sort of notification to indicate to the user that the page is attempting to gain focus.
         //
-        // Note: We currently don't do this. Most browsers don't.
+        // Sanderling: the browser shows the tab, but only after a click on a notification of it.
+        self.send_to_embedder(EmbedderMsg::FocusWebView(self.webview_id(), false));
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-window-blur>
@@ -3263,6 +3264,11 @@ impl Window {
         } else {
             None
         };
+
+        // Paper gets no lines.
+        if reflow_goal == ReflowGoal::UpdateTheRendering && !self.viewport_details().is_paper {
+            document.spelling().update(&document);
+        }
 
         if let Some(selection) = document.selection() {
             selection.update_overlaps_document_selection_flags(cx.no_gc());
@@ -4856,8 +4862,9 @@ impl Window {
             nodes.extend(document.take_undrawn_inline_svgs());
             nodes.extend(document.resized_inline_svgs());
         } else {
-            // New ones are drawn at once, so that the next layout knows how much space they take.
-            let (known, new) = nodes.into_iter().partition(|svg| svg.was_serialized());
+            // New ones are drawn at once, so that the next layout knows how much space they take,
+            // unless they cannot take more than their box.
+            let (known, new) = nodes.into_iter().partition(|svg| svg.can_be_drawn_later());
             document.draw_inline_svgs_later(known);
             nodes = new;
         }
@@ -4873,11 +4880,13 @@ impl Window {
             sources.extend(source);
             has_changed
         });
+        let epoch = is_for_display.then(|| document.current_rendering_epoch());
         for (node, update) in nodes
             .iter()
-            .zip(self.image_cache().update_inline_svgs(sources))
+            .zip(self.image_cache().update_inline_svgs(sources, epoch))
         {
             match update {
+                InlineSvgUpdate::Drawing(key) => document.add_inline_svg_being_drawn(key),
                 InlineSvgUpdate::Redrawn => document.set_has_redrawn_inline_svg(true),
                 InlineSvgUpdate::NeedsLayout => {
                     node.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other)

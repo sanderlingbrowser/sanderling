@@ -1,17 +1,21 @@
 //! What installing needs from Windows: dialogs, shortcuts, and the list of installed apps.
 
 use std::cell::Cell;
-use std::os::windows::ffi::OsStrExt;
+use std::ffi::OsString;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use semver::Version;
 use windows::Win32::Foundation::{HWND, LPARAM, PROPERTYKEY, S_OK, WPARAM};
-use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+use windows::Win32::Storage::EnhancedStorage::{
+    PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchCommand,
+    PKEY_AppUserModel_RelaunchDisplayNameResource, PKEY_AppUserModel_RelaunchIconResource,
+};
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-    CoTaskMemFree, IPersistFile,
+    CoTaskMemFree, IPersistFile, STGM_READWRITE,
 };
 use windows::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
@@ -26,10 +30,10 @@ use windows::Win32::UI::Controls::{
     TDF_SIZE_TO_CONTENT, TDF_VERIFICATION_FLAG_CHECKED, TDM_CLICK_BUTTON, TDM_ENABLE_BUTTON,
     TDM_SET_PROGRESS_BAR_MARQUEE, TDN_CREATED, TDN_TIMER, TaskDialogIndirect,
 };
-use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::Shell::{
-    FOLDERID_Desktop, FOLDERID_Programs, IShellLinkW, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
-    SetCurrentProcessExplicitAppUserModelID, ShellLink,
+    FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_UserPinned, IShellLinkW, KF_FLAG_DEFAULT,
+    SHGetKnownFolderPath, SetCurrentProcessExplicitAppUserModelID, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, IDCANCEL, SendMessageW};
 use windows::core::{BOOL, GUID, HRESULT, HSTRING, Interface, PCWSTR, Result, w};
@@ -197,7 +201,92 @@ pub fn set_app_id() {
     let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(APP_ID)) };
 }
 
+/// Tells the taskbar how to start the browser again. Without it, some would pin the program of this
+/// very version, which is gone two updates later.
+pub fn set_restart(window: isize, installation: &Installation) -> Result<()> {
+    let launcher = installation.launcher();
+    let window = HWND(window as *mut _);
+    // SAFETY: a window of this process, and all texts are copied.
+    unsafe {
+        let properties: IPropertyStore = SHGetPropertyStoreForWindow(window)?;
+        let set =
+            |key: &PROPERTYKEY, text: &str| properties.SetValue(key, &PROPVARIANT::from(text));
+        let command = format!("\"{}\"", launcher.display());
+        set(&PKEY_AppUserModel_RelaunchCommand, &command)?;
+        set(&PKEY_AppUserModel_RelaunchDisplayNameResource, NAME)?;
+        let icon = format!("{},0", launcher.display());
+        set(&PKEY_AppUserModel_RelaunchIconResource, &icon)?;
+        // The taskbar goes by the others once the window has this.
+        set(&PKEY_AppUserModel_ID, APP_ID)
+    }
+}
+
+/// Has to come before the window closes, or Windows keeps those texts.
+pub fn forget_restart(window: isize) -> Result<()> {
+    // SAFETY: a window of this process.
+    let properties: IPropertyStore =
+        unsafe { SHGetPropertyStoreForWindow(HWND(window as *mut _))? };
+    for key in [
+        PKEY_AppUserModel_RelaunchCommand,
+        PKEY_AppUserModel_RelaunchDisplayNameResource,
+        PKEY_AppUserModel_RelaunchIconResource,
+        PKEY_AppUserModel_ID,
+    ] {
+        // SAFETY: both live until the call is over.
+        unsafe { properties.SetValue(&key, &PROPVARIANT::default())? };
+    }
+    Ok(())
+}
+
 // Shortcuts
+
+/// Leads what the user has pinned to the taskbar, and what was made from that, to the launcher, if it
+/// leads to the program of one version. Returns how many there were.
+pub fn repair_pins(installation: &Installation) -> Result<usize> {
+    let pins = known_folder(&FOLDERID_UserPinned)?.join("TaskBar");
+    Ok(repair_shortcuts(installation, &pins))
+}
+
+/// The same for the shortcuts in a folder.
+pub fn repair_shortcuts(installation: &Installation, folder: &Path) -> usize {
+    // SAFETY: as in `add_shortcuts`.
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    entries
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|end| end.eq_ignore_ascii_case("lnk"))
+        })
+        .filter(|path| repair_shortcut(installation, path).unwrap_or(false))
+        .count()
+}
+
+/// Keeps what else the user has changed in it, such as its name and keys.
+fn repair_shortcut(installation: &Installation, path: &Path) -> Result<bool> {
+    // SAFETY: the texts live until the calls are over, and the buffer knows its length.
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        let file = link.cast::<IPersistFile>()?;
+        file.Load(&HSTRING::from(path), STGM_READWRITE)?;
+        let mut target = [0; 1024];
+        link.GetPath(&mut target, std::ptr::null_mut(), 0)?;
+        let length = target.iter().position(|letter| *letter == 0).unwrap_or(0);
+        let target = PathBuf::from(OsString::from_wide(&target[..length]));
+        if !installation.is_of_one_version(&target) {
+            return Ok(false);
+        }
+        let program = HSTRING::from(installation.launcher().as_path());
+        link.SetPath(&program)?;
+        link.SetWorkingDirectory(&HSTRING::from(installation.root()))?;
+        link.SetIconLocation(&program, 0)?;
+        let properties: IPropertyStore = link.cast()?;
+        properties.SetValue(&PKEY_AppUserModel_ID, &PROPVARIANT::from(APP_ID))?;
+        properties.Commit()?;
+        file.Save(&HSTRING::from(path), true)?;
+    }
+    Ok(true)
+}
 
 pub fn add_shortcuts(installation: &Installation, on_desktop: bool) -> Result<()> {
     // SAFETY: balanced by the end of the process. It may have been done before.
@@ -210,14 +299,17 @@ pub fn add_shortcuts(installation: &Installation, on_desktop: bool) -> Result<()
 }
 
 fn shortcut(folder: &GUID) -> Result<PathBuf> {
+    Ok(known_folder(folder)?.join(format!("{NAME}.lnk")))
+}
+
+fn known_folder(folder: &GUID) -> Result<PathBuf> {
     // SAFETY: the text is copied before its memory is given back.
-    let folder = unsafe {
+    unsafe {
         let text = SHGetKnownFolderPath(folder, KF_FLAG_DEFAULT, None)?;
         let folder = text.to_hstring().to_os_string();
         CoTaskMemFree(Some(text.0.cast()));
-        folder
-    };
-    Ok(PathBuf::from(folder).join(format!("{NAME}.lnk")))
+        Ok(PathBuf::from(folder))
+    }
 }
 
 fn add_shortcut(installation: &Installation, path: &Path) -> Result<()> {
@@ -300,6 +392,10 @@ pub fn unregister() {
     }
     // SAFETY: takes texts only.
     let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(UNINSTALL_KEY)) };
+    // The browser makes this one with its first notification.
+    let notifications = HSTRING::from(format!(r"Software\Classes\AppUserModelId\{APP_ID}"));
+    // SAFETY: the same.
+    let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &notifications) };
 }
 
 fn size(folder: &Path) -> u64 {

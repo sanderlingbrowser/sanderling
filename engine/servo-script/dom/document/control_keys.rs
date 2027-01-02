@@ -334,9 +334,10 @@ impl DocumentEventHandler {
             self.window().ScrollX(cx) as f32,
             self.window().ScrollY(cx) as f32,
         );
+        let document = self.window().Document();
         let hit_test_result = HitTestResult {
             node: DomRoot::from_ref(node),
-            dom_position_for_selection: None,
+            dom_position_for_selection: document.spelling().caret(&document),
             cursor: Cursor::Default,
             point_in_node: Point2D::zero(),
             point_in_frame: place,

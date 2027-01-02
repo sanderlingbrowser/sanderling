@@ -13,13 +13,14 @@ use sanderling::downloads::Downloads;
 use sanderling::extensions::{self, EmptyTab, Extensions, TabPlace};
 use sanderling::proxy::{Proxies, Runner};
 use servo::{ScreenGeometry, Servo, UserContentManager, WebView, WebViewId};
+use servo_url::ImmutableOrigin;
 use url::Url;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 
 use super::extension_moves::Moves;
 use super::moving_tabs::Travel;
 use super::updating::{OpenTabs, Restart};
-use super::{Browser, capture, pop_ups};
+use super::{Browser, permissions, pop_ups};
 use crate::ahead::Ahead;
 use crate::address;
 use crate::appearance::SystemTheme;
@@ -34,6 +35,9 @@ use crate::text_size::TextSize;
 use crate::updates::Updates;
 use sanderling::extensions::Updater;
 use crate::usage::Usage;
+use crate::permissions::{Kind, stored};
+use crate::push::{Around, Push};
+use crate::web_notifications::WebNotifications;
 use crate::window::Window;
 
 /// How far a new window is from the one that it was opened from.
@@ -52,6 +56,9 @@ pub struct Shared {
     pub content: Rc<UserContentManager>,
     pub ad_blocker: Arc<AdBlocker>,
     pub list_folders: Folders,
+    /// Those of websites.
+    pub notifications: Rc<WebNotifications>,
+    pub push: Rc<Push>,
     /// None while measuring, or on a system without a folder for them.
     pub downloads: Option<Downloads>,
     /// None while measuring.
@@ -150,7 +157,8 @@ impl Origin {
 #[derive(Default)]
 pub struct Changes {
     pub has_new_buttons: bool,
-    /// Every window shows the notifications of extensions.
+    /// Every window shows the notifications of extensions, and those of sites that the system does
+    /// not show.
     pub has_new_notices: bool,
     pub has_blocked: bool,
     pub has_update_news: bool,
@@ -165,7 +173,8 @@ impl Shared {
         let downloads = self.downloads.as_ref();
         Changes {
             has_new_buttons: self.extensions.take_buttons_changed(),
-            has_new_notices: self.extensions.take_notifications_changed(),
+            has_new_notices: self.extensions.take_notifications_changed()
+                | self.notifications.take_changed(),
             has_blocked: self.ad_blocker.take_has_blocked(),
             has_update_news: self.updates.as_ref().is_some_and(Updates::take_changed),
             has_new_downloads: downloads.is_some_and(Downloads::take_changed),
@@ -198,6 +207,7 @@ impl Shared {
             downloads.close();
         }
         self.extensions.stop();
+        self.notifications.stop();
         self.proxy_script.take();
     }
 }
@@ -254,7 +264,7 @@ impl Windows {
         Ok(found.ok_or("There is no such tab.")?.1)
     }
 
-    fn with_tab(&self, tab: WebViewId) -> Option<(u64, Rc<Tabs>)> {
+    pub fn with_tab(&self, tab: WebViewId) -> Option<(u64, Rc<Tabs>)> {
         self.list().into_iter().find(|(_, tabs)| tabs.has(tab))
     }
 }
@@ -419,7 +429,7 @@ impl Browser {
         self.tabs.sleep_after.set(self.settings.sleep_after());
         self.tabs.want_ahead(self.settings.gmail_ahead);
         pop_ups::choose(&self.tabs, &self.settings);
-        capture::choose(&self.tabs, &self.settings);
+        permissions::choose(&self.tabs, &self.settings);
         self.apply_appearance();
         self.arrange_tabs();
         self.arrange_frame();
@@ -445,4 +455,25 @@ fn next_position(window: &Window) -> Option<PhysicalPosition<i32>> {
     } else {
         PhysicalPosition::new(corner.x + step, corner.y + step)
     })
+}
+
+/// What push messages have to know.
+impl Around for Shared {
+    fn is_allowed(&self, origin: &ImmutableOrigin) -> bool {
+        stored().of_origin(origin, Kind::Notifications) == Some(true)
+    }
+
+    fn shown(&self, origin: &ImmutableOrigin) -> u64 {
+        self.notifications.shown_by_workers(origin)
+    }
+
+    fn is_visible(&self, origin: &ImmutableOrigin) -> bool {
+        self.windows.list().iter().any(|(_, tabs)| {
+            tabs.url().is_some_and(|url| ImmutableOrigin::new(&url) == *origin)
+        })
+    }
+
+    fn show_for(&self, scope: &Url) {
+        self.notifications.show_for_silent(scope);
+    }
 }

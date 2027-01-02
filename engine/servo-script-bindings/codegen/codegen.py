@@ -1355,6 +1355,10 @@ def getJSToNativeConversionInfo(
         if type_needs_tracing(type) and not isArgument:
             declType = CGTemplatedType("RootedTraceableBox", declType)
 
+        # Changed for Sanderling: they can also be null, in a sequence. Servo did not know that.
+        if type.nullable():
+            declType = CGTemplatedType("Option", declType)
+
         template = fromJSValTemplate("()", failOrPropagate, exceptionCode)
 
         return handleOptional(template, declType, handleDefault(empty))
@@ -3499,6 +3503,7 @@ class CGWrapMethod(CGAbstractMethod):
                     proxy_handler: {proxy_handler},
                     class: {c},
                     proto_object_fn: {proto_object_fn},
+                    proto_index: PrototypeList::ID::{MakeNativeName(self.descriptor.name)} as usize,
                     has_legacy_unforgeable_members: {python_bool_to_rust(self.descriptor.hasLegacyUnforgeableMembers)},
                 }};
 
@@ -8736,6 +8741,9 @@ def getTracingConversion(type: IDLType, resolvedType: str) -> tuple[str, str | N
     elif type.isSequence():
         tracedType, conversionCode = getTracingConversion(innerContainerType(type), resolvedType)
         if conversionCode is not None:
+            # Changed for Sanderling: what is in it can be null.
+            if innerContainerType(type).nullable():
+                conversionCode = f".map(|val| val{conversionCode})"
             return (tracedType, f".into_iter().map(|val| val{conversionCode}).collect()")
 
     elif type.isGeckoInterface():

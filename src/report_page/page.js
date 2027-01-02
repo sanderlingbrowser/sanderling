@@ -92,8 +92,10 @@ function build() {
     type: "text", value: problem.page ?? "", spellcheck: false, placeholder: "https://",
   });
   page.setAttribute("aria-label", "Address of the page");
+  const address = document.createElement("div");
+  address.append(page, "An address can say something private. Change it, or untick it to leave it out.");
   // After a crash the address helps, but the report is not about the site, so the user adds it.
-  addPart("page", "The address of the page", problem.kind === "site", page, () => page.value.trim());
+  addPart("page", "The address of the page", problem.kind === "site", address, () => page.value.trim());
   page.addEventListener("input", () => {
     parts[0].box.checked = true;
     show();

@@ -12,27 +12,29 @@
 
 #![cfg_attr(crown, allow(crown::jscontext_first_arg))]
 
-use std::cell::{self, Cell, RefMut};
+use std::cell::{self, Cell, RefCell, RefMut};
 use std::cmp::max;
 use std::collections::hash_map;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::thread;
 
 use crossbeam_channel::{Receiver, SendError, Sender, unbounded};
 use dom_struct::dom_struct;
 use js::context::JSContext;
-use js::jsapi::{GCReason, JSGCParamKey, JSTracer};
+use js::jsapi::{GCReason, JSContext as RawJSContext, JSGCParamKey, JSTracer};
 use js::realm::CurrentRealm;
-use js::rust::wrappers2::{JS_GC, JS_GetGCParameter};
+use js::rust::ThreadSafeJSContext;
+use js::rust::wrappers2::{JS_AddInterruptCallback, JS_GC, JS_GetGCParameter};
 use malloc_size_of::malloc_size_of_is_0;
+use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::policy_container::PolicyContainer;
 use net_traits::request::{Destination, Origin, PreloadedResources, RequestClient};
 use rustc_hash::FxHashMap;
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
-use servo_base::id::PipelineId;
+use servo_base::id::{PipelineId, PipelineNamespace};
 use servo_url::{ImmutableOrigin, ServoUrl};
 use style::thread_state::{self, ThreadState};
 use swapper::{Swapper, swapper};
@@ -63,7 +65,7 @@ use crate::tasks::task_source::TaskSourceName;
 use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
 
 // Magic numbers
-const WORKLET_THREAD_POOL_SIZE: u32 = 3;
+const WORKLET_THREAD_POOL_SIZE: usize = 3;
 const MIN_GC_THRESHOLD: u32 = 1_000_000;
 
 type LazyCellWithBoxedInitializer<T> = cell::LazyCell<T, Box<dyn FnOnce() -> T>>;
@@ -103,7 +105,7 @@ pub(crate) struct Worklet {
 }
 
 impl Worklet {
-    fn new_inherited(
+    pub(crate) fn new_inherited(
         window: &Window,
         global_type: WorkletGlobalScopeType,
         thread_pool_constructor: Box<dyn FnOnce() -> Rc<dyn WorkletThreadPool>>,
@@ -143,7 +145,6 @@ impl Worklet {
         self.droppable_field.thread_pool.clone()
     }
 
-    #[cfg(feature = "testbinding")]
     pub(crate) fn worklet_id(&self) -> WorkletId {
         self.droppable_field.worklet_id
     }
@@ -180,7 +181,8 @@ impl WorkletMethods<crate::DomTypeHolder> for Worklet {
 
         let global_scope = self.window.as_global_scope();
 
-        let pending_tasks_struct = PendingTasksStruct::new();
+        let thread_pool = self.worklet_thread_pool();
+        let pending_tasks_struct = PendingTasksStruct::new(thread_pool.size());
 
         // NOTE: The following steps are split between `WorkletThread::get_worklet_global_scope` and `WorkledThread::fetch_and_invoke_a_worklet_script` methods:
         // Step 5. Let workletInstance be this.
@@ -195,14 +197,15 @@ impl WorkletMethods<crate::DomTypeHolder> for Worklet {
         // NOTE: We skip step 6.3 because we do not implement the `added modules list` yet
         // <https://html.spec.whatwg.org/multipage/#concept-worklet-added-modules-list>
 
-        self.worklet_thread_pool()
+        thread_pool
             .fetch_and_invoke_a_worklet_script(
                 self.window.pipeline_id(),
                 self.droppable_field.worklet_id,
                 self.global_type,
                 self.window.origin().immutable().clone(),
                 global_scope.api_base_url(),
-                module_url_record,
+                // Sanderling: the worklet has another origin, which has no right to it.
+                ensure_blob_referenced_by_url_is_kept_alive(global_scope, module_url_record),
                 global_scope.policy_container(),
                 options.credentials,
                 pending_tasks_struct,
@@ -233,10 +236,8 @@ impl WorkletId {
 pub(crate) struct PendingTasksStruct(Arc<AtomicIsize>);
 
 impl PendingTasksStruct {
-    fn new() -> PendingTasksStruct {
-        PendingTasksStruct(Arc::new(AtomicIsize::new(
-            WORKLET_THREAD_POOL_SIZE as isize,
-        )))
+    fn new(threads: usize) -> PendingTasksStruct {
+        PendingTasksStruct(Arc::new(AtomicIsize::new(threads as isize)))
     }
 
     fn set_counter_to(&self, value: isize) -> isize {
@@ -262,7 +263,7 @@ pub trait WorkletThreadPool: JSTraceable {
         global_type: WorkletGlobalScopeType,
         origin: ImmutableOrigin,
         base_url: ServoUrl,
-        script_url: ServoUrl,
+        script_url: UrlWithBlobClaim,
         policy_container: Arc<PolicyContainer>,
         credentials: RequestCredentials,
         pending_tasks_struct: PendingTasksStruct,
@@ -279,6 +280,152 @@ pub trait WorkletThreadPool: JSTraceable {
     /// The task will be executed in the context of the [`WorkletGlobalScope`]
     /// represented by the [`WorketId`].
     fn perform_a_worklet_task(&self, worklet_id: WorkletId, worklet_task: WorkletTask);
+    /// Sanderling: how many threads load each module.
+    fn size(&self) -> usize;
+}
+
+/// Sanderling: a thread of its own for a worklet whose scripts keep a state, as those for sound do.
+///
+/// It is a cold backup that never changes its role: it does its tasks and its control messages in
+/// the order in which they come, and leaves it to the engine when to collect garbage.
+#[derive(JSTraceable)]
+pub(crate) struct DedicatedWorkletThread {
+    #[no_trace]
+    sender: Sender<WorkletData>,
+    #[no_trace]
+    control_sender: Sender<WorkletControl>,
+    #[no_trace]
+    stopper: Arc<WorkletStopper>,
+}
+
+/// Ends a script that does not come to an end by itself.
+#[derive(Default)]
+struct WorkletStopper {
+    closing: Arc<AtomicBool>,
+    context: OnceLock<ThreadSafeJSContext>,
+}
+
+thread_local! {
+    /// Whether the scripts of this thread have to end.
+    static CLOSING: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+#[expect(unsafe_code)]
+unsafe extern "C" fn interrupt_callback(_: *mut RawJSContext) -> bool {
+    // A false response causes the script to terminate.
+    !CLOSING.with_borrow(|closing| {
+        closing.as_ref().is_some_and(|closing| closing.load(Ordering::SeqCst))
+    })
+}
+
+impl DedicatedWorkletThread {
+    /// `shares_memory`: whether the page is isolated.
+    pub(crate) fn spawn(global_init: WorkletGlobalScopeInit, shares_memory: bool) -> Self {
+        let mut role = WorkletThreadRole::new(false, true);
+        role.is_dedicated = true;
+        role.shares_memory = shares_memory;
+        let sender = role.sender.clone();
+        let init = WorkletThreadInit {
+            primary_sender: sender.clone(),
+            hot_backup_sender: sender.clone(),
+            cold_backup_sender: sender.clone(),
+            global_init,
+        };
+        let stopper = Arc::<WorkletStopper>::default();
+        let control_sender =
+            WorkletThread::spawn_with_stopper(role, init, "AudioWorklet".into(), stopper.clone());
+        Self {
+            sender,
+            control_sender,
+            stopper,
+        }
+    }
+}
+
+impl Drop for DedicatedWorkletThread {
+    fn drop(&mut self) {
+        let _ = self.sender.send(WorkletData::Quit);
+        self.stopper.closing.store(true, Ordering::SeqCst);
+        if let Some(context) = self.stopper.context.get() {
+            context.request_interrupt_callback();
+        }
+    }
+}
+
+impl WorkletThreadPool for DedicatedWorkletThread {
+    fn fetch_and_invoke_a_worklet_script(
+        &self,
+        pipeline_id: PipelineId,
+        worklet_id: WorkletId,
+        global_type: WorkletGlobalScopeType,
+        origin: ImmutableOrigin,
+        base_url: ServoUrl,
+        script_url: UrlWithBlobClaim,
+        policy_container: Arc<PolicyContainer>,
+        credentials: RequestCredentials,
+        pending_tasks_struct: PendingTasksStruct,
+        promise: &RootedPromise,
+        inherited_secure_context: Option<bool>,
+    ) {
+        let _ = self
+            .control_sender
+            .send(WorkletControl::FetchAndInvokeAWorkletScript {
+                pipeline_id,
+                worklet_id,
+                global_type,
+                origin,
+                base_url,
+                script_url,
+                policy_container,
+                credentials,
+                pending_tasks_struct,
+                promise: TrustedPromise::from(promise),
+                inherited_secure_context,
+            });
+        self.wake_threads();
+    }
+
+    fn exit_worklet(&self, worklet_id: WorkletId) {
+        let _ = self
+            .control_sender
+            .send(WorkletControl::ExitWorklet(worklet_id));
+        self.wake_threads();
+    }
+
+    fn wake_threads(&self) {
+        let _ = self.sender.send(WorkletData::WakeUp);
+    }
+
+    fn perform_a_worklet_task(&self, worklet_id: WorkletId, worklet_task: WorkletTask) {
+        let _ = self.sender.send(WorkletData::Task(worklet_id, worklet_task));
+    }
+
+    fn size(&self) -> usize {
+        1
+    }
+}
+
+/// Sanderling: gives tasks to one worklet, from any thread.
+#[derive(Clone)]
+pub(crate) struct WorkletScheduler {
+    worklet_id: WorkletId,
+    sender: Sender<WorkletData>,
+}
+
+impl WorkletScheduler {
+    /// If the worklet is gone the task is dropped.
+    pub(crate) fn schedule(&self, task: WorkletTask) {
+        let _ = self.sender.send(WorkletData::Task(self.worklet_id, task));
+    }
+}
+
+impl DedicatedWorkletThread {
+    pub(crate) fn scheduler(&self, worklet_id: WorkletId) -> WorkletScheduler {
+        WorkletScheduler {
+            worklet_id,
+            sender: self.sender.clone(),
+        }
+    }
 }
 
 /// The `StatelessWorkletThreadPool` executes the associated
@@ -395,7 +542,7 @@ impl WorkletThreadPool for StatelessWorkletThreadPool {
         global_type: WorkletGlobalScopeType,
         origin: ImmutableOrigin,
         base_url: ServoUrl,
-        script_url: ServoUrl,
+        script_url: UrlWithBlobClaim,
         policy_container: Arc<PolicyContainer>,
         credentials: RequestCredentials,
         pending_tasks_struct: PendingTasksStruct,
@@ -448,13 +595,17 @@ impl WorkletThreadPool for StatelessWorkletThreadPool {
         let msg = WorkletData::Task(worklet_id, worklet_task);
         let _ = self.primary_sender.send(msg);
     }
+
+    fn size(&self) -> usize {
+        WORKLET_THREAD_POOL_SIZE
+    }
 }
 
 /// A task which can be performed in the context of a [`WorkletGlobalScope`].
-type WorkletTask = Box<dyn FnOnce(&mut JSContext, &WorkletGlobalScope) + Send>;
+pub(crate) type WorkletTask = Box<dyn FnOnce(&mut JSContext, &WorkletGlobalScope) + Send>;
 
 /// The data messages sent to worklet threads
-enum WorkletData {
+pub(crate) enum WorkletData {
     Task(WorkletId, WorkletTask),
     StartSwapRoles(Sender<WorkletData>),
     FinishSwapRoles(Swapper<WorkletThreadRole>),
@@ -471,7 +622,7 @@ pub(crate) enum WorkletControl {
         global_type: WorkletGlobalScopeType,
         origin: ImmutableOrigin,
         base_url: ServoUrl,
-        script_url: ServoUrl,
+        script_url: UrlWithBlobClaim,
         policy_container: Arc<PolicyContainer>,
         credentials: RequestCredentials,
         pending_tasks_struct: PendingTasksStruct,
@@ -479,6 +630,8 @@ pub(crate) enum WorkletControl {
         inherited_secure_context: Option<bool>,
     },
     Common(WorkletId, CommonScriptMsg),
+    /// Sanderling: for the engine of a [`DedicatedWorkletThread`].
+    ForThread(CommonScriptMsg),
 }
 
 /// A role that a worklet thread can be playing.
@@ -492,6 +645,9 @@ struct WorkletThreadRole {
     sender: Sender<WorkletData>,
     is_hot_backup: bool,
     is_cold_backup: bool,
+    /// Sanderling: see [`DedicatedWorkletThread`].
+    is_dedicated: bool,
+    shares_memory: bool,
 }
 
 impl WorkletThreadRole {
@@ -502,6 +658,8 @@ impl WorkletThreadRole {
             receiver,
             is_hot_backup,
             is_cold_backup,
+            is_dedicated: false,
+            shares_memory: false,
         }
     }
 }
@@ -568,18 +726,46 @@ impl WorkletThread {
         init: WorkletThreadInit,
         thread_index: u8,
     ) -> Sender<WorkletControl> {
+        Self::spawn_with_stopper(role, init, format!("Worklet#{thread_index}"), Arc::default())
+    }
+
+    #[expect(unsafe_code)]
+    fn spawn_with_stopper(
+        role: WorkletThreadRole,
+        init: WorkletThreadInit,
+        name: String,
+        stopper: Arc<WorkletStopper>,
+    ) -> Sender<WorkletControl> {
         let (control_sender, control_receiver) = unbounded();
         let control_sender_clone = control_sender.clone();
         let _ = thread::Builder::new()
-            .name(format!("Worklet#{thread_index}"))
+            .name(name)
             .spawn(move || {
                 // TODO: add a new IN_WORKLET thread state?
                 // TODO: set interrupt handler?
                 // TODO: configure the JS runtime (e.g. discourage GC, encourage agressive JIT)
                 debug!("Initializing worklet thread.");
                 thread_state::initialize(ThreadState::SCRIPT | ThreadState::IN_WORKER);
-                let runtime = Runtime::new(None);
+                // Sanderling: message ports have numbers of it.
+                PipelineNamespace::auto_install();
+                let mut callback_sender = None;
+                if role.is_dedicated {
+                    if role.shares_memory {
+                        script_bindings::shared_memory::isolate_thread();
+                    }
+                    CLOSING.set(Some(stopper.closing.clone()));
+                    // WebAssembly is compiled on other threads, which say here that it is done.
+                    callback_sender = Some(ScriptEventLoopSender::WorkletThread {
+                        data: role.sender.clone(),
+                        control: control_sender_clone.clone(),
+                    });
+                }
+                let runtime = Runtime::new(callback_sender);
                 let mut cx = unsafe { runtime.cx() };
+                if role.is_dedicated {
+                    let _ = stopper.context.set(runtime.thread_safe_js_context());
+                    unsafe { JS_AddInterruptCallback(&cx, Some(interrupt_callback)) };
+                }
                 let mut thread = RootedTraceableBox::new(WorkletThread {
                     role,
                     control_receiver,
@@ -592,7 +778,7 @@ impl WorkletThread {
                     control_buffer: None,
                     runtime,
                     should_gc: false,
-                    closing: Arc::new(AtomicBool::new(false)),
+                    closing: stopper.closing.clone(),
                     gc_threshold: MIN_GC_THRESHOLD,
                 });
                 thread.run(&mut cx);
@@ -657,7 +843,9 @@ impl WorkletThread {
                     worklet_global_scope.perform_a_microtask_checkpoint(cx);
                 }
 
-                self.gc(cx);
+                if !self.role.is_dedicated {
+                    self.gc(cx);
+                }
             } else if self.control_buffer.is_none() &&
                 let Ok(control) = self.control_receiver.try_recv()
             {
@@ -668,7 +856,7 @@ impl WorkletThread {
             // If we are tight on memory, and we're a backup then perform a gc.
             // If we are tight on memory, and we're the primary then try to become the hot backup.
             // Hopefully this happens soon!
-            if self.current_memory_usage() > self.gc_threshold {
+            if !self.role.is_dedicated && self.current_memory_usage() > self.gc_threshold {
                 if self.role.is_hot_backup || self.role.is_cold_backup {
                     self.should_gc = false;
                     self.gc(cx);
@@ -714,6 +902,7 @@ impl WorkletThread {
         inherited_secure_context: Option<bool>,
         global_type: WorkletGlobalScopeType,
         base_url: ServoUrl,
+        policy_container: Arc<PolicyContainer>,
     ) -> DomRoot<WorkletGlobalScope> {
         match self.global_scopes.entry(worklet_id) {
             hash_map::Entry::Occupied(entry) => DomRoot::from_ref(entry.get()),
@@ -741,6 +930,7 @@ impl WorkletThread {
                     cx,
                     self.closing.clone(),
                 );
+                result.set_policy_container(policy_container);
                 entry.insert(Dom::from_ref(&*result));
                 result
             },
@@ -755,14 +945,14 @@ impl WorkletThread {
         global_scope: &WorkletGlobalScope,
         pipeline_id: PipelineId,
         origin: ImmutableOrigin,
-        script_url: ServoUrl,
+        script_url: UrlWithBlobClaim,
         policy_container: Arc<PolicyContainer>,
         credentials: RequestCredentials,
         pending_tasks_struct: PendingTasksStruct,
         promise: TrustedPromise,
         cx: &mut JSContext,
     ) {
-        debug!("Fetching from {}.", script_url);
+        debug!("Fetching from {:?}.", script_url);
         // TODO: Settings object?
 
         // TODO: Fetch the script asynchronously?
@@ -791,7 +981,6 @@ impl WorkletThread {
         let promise_task = Rc::new(DomRefCell::new(Some(promise)));
         let script_thread_sender = self.global_init.to_script_thread_sender.clone();
         let rooted_global = DomRoot::from_ref(global);
-        let script_url = ensure_blob_referenced_by_url_is_kept_alive(global, script_url);
 
         // NOTE: We implement the rest of the steps in AddModule here
         // <https://html.spec.whatwg.org/multipage/#dom-worklet-addmodule>
@@ -804,7 +993,7 @@ impl WorkletThread {
             global,
             script_url,
             request_client,
-            Destination::PaintWorklet,
+            global_scope.destination(),
             global.get_referrer(),
             credentials.convert(),
             Some(IntroductionType::WORKLET),
@@ -930,6 +1119,7 @@ impl WorkletThread {
                     inherited_secure_context,
                     global_type,
                     base_url,
+                    policy_container.clone(),
                 );
                 self.fetch_and_invoke_a_worklet_script(
                     &global,
@@ -943,6 +1133,14 @@ impl WorkletThread {
                     cx,
                 )
             },
+            WorkletControl::ForThread(CommonScriptMsg::Task(_, task, _, _)) => {
+                let global = self.global_scopes.values().next().map(|global| global.as_rooted());
+                if let Some(global) = global {
+                    let mut realm = enter_auto_realm(cx, global.upcast::<GlobalScope>());
+                    task.run_box(&mut realm);
+                }
+            },
+            WorkletControl::ForThread(_) => {},
             WorkletControl::Common(worklet_id, script_msg) => {
                 if let CommonScriptMsg::Task(_, task, _, _) = script_msg &&
                     let Some(global) = self.global_scopes.get(&worklet_id)

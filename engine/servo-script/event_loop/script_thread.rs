@@ -2385,6 +2385,9 @@ impl ScriptThread {
         debug!("Waiting for event.");
         let fully_active = self.get_fully_active_document_ids();
         let early_event = self.collect_while_idle(cx, &fully_active);
+        // Objects that were collected tell so.
+        #[cfg(feature = "webgpu")]
+        webgpu_traits::send_waiting_requests();
         let mut event = early_event.unwrap_or_else(|| {
             // A page that draws all the time should never wait long. Others do nothing else.
             let _step = self
@@ -3066,6 +3069,16 @@ impl ScriptThread {
             },
             #[cfg(feature = "webgpu")]
             ScriptThreadMessage::SetWebGPUPort(port) => {
+                // Sanderling: there can be another one after a crash. Hear what the one before has
+                // said, and that it has ended.
+                loop {
+                    let message = self.receivers.webgpu_receiver.borrow().try_recv();
+                    match message {
+                        Ok(Ok(message)) => self.handle_msg_from_webgpu_server(cx, message),
+                        Err(crossbeam_channel::TryRecvError::Empty) => break,
+                        _ => self.handle_msg_from_webgpu_server(cx, WebGPUMsg::Exit),
+                    }
+                }
                 *self.receivers.webgpu_receiver.borrow_mut() = port.route_preserving_errors();
             },
             ScriptThreadMessage::TickAllAnimations(_webviews) => {
@@ -3126,6 +3139,12 @@ impl ScriptThread {
             },
             ScriptThreadMessage::EmbedderControlResponse(id, response) => {
                 self.handle_embedder_control_response(cx, id, response);
+            },
+            ScriptThreadMessage::SpellingChanged => {
+                crate::dom::spelling::forget_answers();
+                for (_, document) in self.documents.borrow().iter() {
+                    document.spelling().look_again(&document);
+                }
             },
             ScriptThreadMessage::SetUserContents(_, user_contents)
                 if user_contents
@@ -3207,33 +3226,32 @@ impl ScriptThread {
 
     #[cfg(feature = "webgpu")]
     fn handle_msg_from_webgpu_server(&self, cx: &mut JSContext, msg: WebGPUMsg) {
+        // Sanderling: workers have their own devices.
+        let Some(msg) = self.gpu_id_hub.forward_to_worker(msg) else {
+            return;
+        };
         match msg {
-            WebGPUMsg::FreeAdapter(id) => self.gpu_id_hub.free_adapter_id(id),
             WebGPUMsg::FreeDevice {
                 device_id,
                 pipeline_id,
             } => {
-                self.gpu_id_hub.free_device_id(device_id);
                 if let Some(global) = self.documents.borrow().find_global(pipeline_id) {
                     global.remove_gpu_device(WebGPUDevice(device_id));
                 } // page can already be destroyed
             },
-            WebGPUMsg::FreeBuffer(id) => self.gpu_id_hub.free_buffer_id(id),
-            WebGPUMsg::FreePipelineLayout(id) => self.gpu_id_hub.free_pipeline_layout_id(id),
-            WebGPUMsg::FreeComputePipeline(id) => self.gpu_id_hub.free_compute_pipeline_id(id),
-            WebGPUMsg::FreeBindGroup(id) => self.gpu_id_hub.free_bind_group_id(id),
-            WebGPUMsg::FreeBindGroupLayout(id) => self.gpu_id_hub.free_bind_group_layout_id(id),
-            WebGPUMsg::FreeCommandBuffer(id) => self.gpu_id_hub.free_command_buffer_id(id),
-            WebGPUMsg::FreeSampler(id) => self.gpu_id_hub.free_sampler_id(id),
-            WebGPUMsg::FreeShaderModule(id) => self.gpu_id_hub.free_shader_module_id(id),
-            WebGPUMsg::FreeRenderBundle(id) => self.gpu_id_hub.free_render_bundle_id(id),
-            WebGPUMsg::FreeRenderPipeline(id) => self.gpu_id_hub.free_render_pipeline_id(id),
-            WebGPUMsg::FreeTexture(id) => self.gpu_id_hub.free_texture_id(id),
-            WebGPUMsg::FreeTextureView(id) => self.gpu_id_hub.free_texture_view_id(id),
-            WebGPUMsg::FreeComputePass(id) => self.gpu_id_hub.free_compute_pass_id(id),
-            WebGPUMsg::FreeRenderPass(id) => self.gpu_id_hub.free_render_pass_id(id),
             WebGPUMsg::Exit => {
-                *self.receivers.webgpu_receiver.borrow_mut() = crossbeam_channel::never()
+                self.receivers.webgpu_receiver.replace(crossbeam_channel::never());
+                // Sanderling: pages hear that their devices are lost. They can ask for new ones.
+                let globals: Vec<_> = self
+                    .documents
+                    .borrow()
+                    .iter()
+                    .map(|(_, document)| DomRoot::from_ref(document.window().as_global_scope()))
+                    .collect();
+                for global in globals {
+                    let _ac = enter_auto_realm(cx, &*global);
+                    global.lose_gpu_devices();
+                }
             },
             WebGPUMsg::DeviceLost {
                 pipeline_id,
@@ -3241,7 +3259,9 @@ impl ScriptThread {
                 reason,
                 msg,
             } => {
-                let global = self.documents.borrow().find_global(pipeline_id).unwrap();
+                let Some(global) = self.documents.borrow().find_global(pipeline_id) else {
+                    return;
+                };
                 let _ac = enter_auto_realm(cx, &*global);
                 global.gpu_device_lost(device, reason, msg);
             },
@@ -3250,11 +3270,12 @@ impl ScriptThread {
                 pipeline_id,
                 error,
             } => {
-                let global = self.documents.borrow().find_global(pipeline_id).unwrap();
+                let Some(global) = self.documents.borrow().find_global(pipeline_id) else {
+                    return;
+                };
                 let _ac = enter_auto_realm(cx, &*global);
                 global.handle_uncaptured_gpu_error(device, error);
             },
-            _ => {},
         }
     }
 
@@ -6161,6 +6182,8 @@ impl ScriptThread {
             let _step = Step::new("microtasks");
             job_queue_microtask_checkpoint(cx, globals)
         }
+        #[cfg(feature = "webgpu")]
+        webgpu_traits::send_waiting_requests();
     }
 
     fn handle_evaluate_javascript(

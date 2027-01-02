@@ -7,6 +7,8 @@
 //! message is sent to the script thread, asking it to shut down.
 
 use std::cell::Cell;
+#[cfg(feature = "webgpu")]
+use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::rc::Rc;
 #[cfg(feature = "multiprocess")]
@@ -14,7 +16,7 @@ use std::sync::atomic::Ordering;
 
 use background_hang_monitor_api::{BackgroundHangMonitorControlMsg, HangAlert};
 #[cfg(feature = "multiprocess")]
-use embedder_traits::{IS_AUTOMATED, REDUCES_MOTION, SKIPS_ANIMATIONS};
+use embedder_traits::{HAS_PUSH, IS_AUTOMATED, REDUCES_MOTION, SKIPS_ANIMATIONS};
 use embedder_traits::ScriptToEmbedderChan;
 use embedder_traits::{debugging, remote_page_filter};
 #[cfg(feature = "multiprocess")]
@@ -22,6 +24,7 @@ use embedder_traits::resources::ResourceBytes;
 use layout_api::ScriptThreadFactory;
 use log::error;
 use media::WindowGLContext;
+use net_traits::cookie_context::FramePlace;
 use script_traits::{InitialScriptState, ScriptThreadMessage};
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{GenericReceiver, GenericSender, SendError};
@@ -55,6 +58,9 @@ pub struct EventLoop {
     rights: Option<Rights>,
     /// Sanderling: the first page here, and whether there have been others.
     pages: Cell<(Option<PipelineId>, bool)>,
+    /// Sanderling: the process with WebGPU for the pages here, once one has asked for it.
+    #[cfg(feature = "webgpu")]
+    webgpu: RefCell<Option<webgpu::apart::Site>>,
     dont_send_or_sync: PhantomData<Rc<()>>,
 }
 
@@ -198,6 +204,8 @@ impl EventLoop {
             media_pages: Default::default(),
             rights: None,
             pages: Default::default(),
+            #[cfg(feature = "webgpu")]
+            webgpu: Default::default(),
             dont_send_or_sync: PhantomData,
         }
     }
@@ -233,6 +241,7 @@ impl EventLoop {
                 is_automated: IS_AUTOMATED.load(Ordering::Relaxed),
                 reduces_motion: REDUCES_MOTION.load(Ordering::Relaxed),
                 skips_animations: SKIPS_ANIMATIONS.load(Ordering::Relaxed),
+                has_push: HAS_PUSH.load(Ordering::Relaxed),
                 broken_image_icon_data: constellation.broken_image_icon_data.clone(),
                 media_host: sanderling_media::Host::new(
                     Some(crate::sandboxing::start_decoders),
@@ -255,6 +264,8 @@ impl EventLoop {
             media_pages,
             rights: None,
             pages: Default::default(),
+            #[cfg(feature = "webgpu")]
+            webgpu: Default::default(),
             dont_send_or_sync: PhantomData,
         })
     }
@@ -323,6 +334,13 @@ impl EventLoop {
         (self.rights.as_ref()).is_none_or(|rights| rights.can_have(origin))
     }
 
+    /// Sanderling: makes a process without pages one for a service worker.
+    pub(crate) fn add_site_of_worker(&self, origin: &ImmutableOrigin, place: &FramePlace) {
+        if let Some(rights) = &self.rights {
+            rights.add_site_of_worker(origin, place);
+        }
+    }
+
     /// Sanderling: call this before the process hears of the service worker.
     pub(crate) fn add_worker(&self, worker: PipelineId) {
         if let Some(rights) = &self.rights {
@@ -373,6 +391,42 @@ impl EventLoop {
         }
     }
 
+    /// Sanderling: where pages here send what they want from WebGPU. Starts its process, also again
+    /// after a crash. `None` if that is not possible.
+    #[cfg(feature = "webgpu")]
+    pub(crate) fn webgpu(
+        &self,
+        paint_api: &paint_api::CrossProcessPaintApi,
+        ids: &paint_api::WebRenderExternalImageIdManager,
+        fronts: &webgpu::apart::WebGLFronts,
+    ) -> Option<webgpu_traits::WebGPU> {
+        let mut site = self.webgpu.borrow_mut();
+        if let Some(webgpu) = site.as_ref().and_then(webgpu::apart::Site::channel) {
+            return Some(webgpu);
+        }
+        #[cfg(feature = "multiprocess")]
+        let start = opts::get().multiprocess.then_some(crate::sandboxing::start_webgpu as _);
+        #[cfg(not(feature = "multiprocess"))]
+        let start = None;
+        let (new, messages) = webgpu::apart::Site::start(
+            start,
+            paint_api.clone(),
+            ids.clone(),
+            fronts.clone(),
+            site.as_ref(),
+        )?;
+        self.send(ScriptThreadMessage::SetWebGPUPort(messages)).ok()?;
+        site.insert(new).channel()
+    }
+
+    /// Sanderling: sends this after [`Self::webgpu`] has said that somebody is there.
+    #[cfg(feature = "webgpu")]
+    pub(crate) fn send_to_webgpu(&self, request: webgpu_traits::WebGPURequest) {
+        if let Some(site) = self.webgpu.borrow().as_ref() {
+            site.send(request);
+        }
+    }
+
     /// Send a message to the event loop.
     pub fn send(&self, msg: ScriptThreadMessage) -> Result<(), SendError> {
         self.script_chan.send(msg)
@@ -407,6 +461,8 @@ pub struct NewScriptEventLoopProcessInfo {
     pub style_settings: StyleSettings,
     /// Sanderling: [`SKIPS_ANIMATIONS`] in the browser.
     pub skips_animations: bool,
+    /// Sanderling: [`HAS_PUSH`] in the browser.
+    pub has_push: bool,
     /// Sanderling: [`IS_AUTOMATED`] in the browser.
     pub is_automated: bool,
     /// Sanderling: [`REDUCES_MOTION`] in the browser.

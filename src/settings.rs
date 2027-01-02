@@ -4,12 +4,14 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use sanderling::spelling::Language;
 use sanderling::whole_file;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use url::Url;
 
 use crate::appearance::Appearance;
+use crate::permissions::{Kind, Stored};
 use crate::printing::Paper;
 
 pub const FILE: &str = "settings.json";
@@ -52,6 +54,8 @@ pub struct Settings {
     pub devtools_width: Option<f64>,
     /// None is the system's folder for downloads.
     pub downloads: Option<PathBuf>,
+    /// Whether spelling is checked and in which language.
+    pub spelling: Option<Spelling>,
     /// How large pages are, where 1 is normal.
     pub zoom: Option<f32>,
     /// How large the browser's own text, buttons and menus are, where 1 is normal.
@@ -74,13 +78,27 @@ pub struct Settings {
     pub local_network_allowed_on: Vec<String>,
     /// Sites that may use the camera without a question, as `capture::site` calls them.
     pub camera_allowed_on: Vec<String>,
-    /// The same for the microphone.
+    /// The same for the microphone, and then for the others of `permissions::Kind`.
     pub microphone_allowed_on: Vec<String>,
+    pub location_allowed_on: Vec<String>,
+    pub notifications_allowed_on: Vec<String>,
+    /// Sites that may not, and do not get to ask either.
+    pub camera_blocked_on: Vec<String>,
+    pub microphone_blocked_on: Vec<String>,
+    pub location_blocked_on: Vec<String>,
+    pub notifications_blocked_on: Vec<String>,
+    /// Whether sites that are on neither list may ask where the user is. None is yes.
+    pub location_questions: Option<bool>,
+    /// The same for notifications.
+    pub notification_questions: Option<bool>,
     /// Whether the proxy counts that is set for the whole computer. None is yes. One that an
     /// extension has set counts in any case.
     pub system_proxy: Option<bool>,
     /// Whether pages can use WebGL. None is yes. For drivers that it does not work with.
     pub webgl: Option<bool>,
+    /// Whether pages can use WebGPU, which is new here and not reviewed yet. For developers: only
+    /// this file has it.
+    pub webgpu: bool,
     /// Whether the graphics card decodes videos if it can. None is yes. For drivers that make
     /// mistakes.
     pub hardware_decoding: Option<bool>,
@@ -120,6 +138,20 @@ pub struct Settings {
     pub paper: Option<Paper>,
     /// Whether the backgrounds of pages are printed.
     pub print_backgrounds: bool,
+}
+
+/// None in the settings is the language of the system, if there is a dictionary for it.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum Spelling {
+    In(Language),
+    Off(Off),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Off {
+    Off,
 }
 
 /// Which machine code is kept on the disk.
@@ -163,6 +195,63 @@ impl Settings {
         };
         let known: Map<_, _> = all.into_iter().filter(is_understood).collect();
         serde_json::from_value(known.into())
+    }
+
+    /// The dictionary for what the user writes.
+    pub fn spelling_language(&self) -> Option<Language> {
+        match self.spelling {
+            Some(Spelling::In(language)) => Some(language),
+            Some(Spelling::Off(_)) => None,
+            None => Language::of_system(&sys_locale::get_locale()?),
+        }
+    }
+
+    /// The sites that always may do something, or never.
+    fn sites(&mut self, kind: Kind, is_allowed: bool) -> &mut Vec<String> {
+        match (kind, is_allowed) {
+            (Kind::Camera, true) => &mut self.camera_allowed_on,
+            (Kind::Camera, false) => &mut self.camera_blocked_on,
+            (Kind::Microphone, true) => &mut self.microphone_allowed_on,
+            (Kind::Microphone, false) => &mut self.microphone_blocked_on,
+            (Kind::Location, true) => &mut self.location_allowed_on,
+            (Kind::Location, false) => &mut self.location_blocked_on,
+            (Kind::Notifications, true) => &mut self.notifications_allowed_on,
+            (Kind::Notifications, false) => &mut self.notifications_blocked_on,
+        }
+    }
+
+    /// Keeps what a site may do. None is that it has to ask.
+    pub fn set_permission(&mut self, site: &str, kind: Kind, choice: Option<bool>) {
+        for is_allowed in [true, false] {
+            let sites = self.sites(kind, is_allowed);
+            sites.retain(|other| other != site);
+            if choice == Some(is_allowed) {
+                sites.push(site.to_owned());
+            }
+        }
+    }
+
+    /// The same in the form that is quick to look into.
+    pub fn permissions(&self) -> Stored {
+        let mut stored = Stored::default();
+        for (kind, allowed, blocked) in [
+            (Kind::Camera, &self.camera_allowed_on, &self.camera_blocked_on),
+            (Kind::Microphone, &self.microphone_allowed_on, &self.microphone_blocked_on),
+            (Kind::Location, &self.location_allowed_on, &self.location_blocked_on),
+            (Kind::Notifications, &self.notifications_allowed_on, &self.notifications_blocked_on),
+        ] {
+            stored.add(allowed, kind, true);
+            stored.add(blocked, kind, false);
+        }
+        for (kind, questions) in [
+            (Kind::Location, self.location_questions),
+            (Kind::Notifications, self.notification_questions),
+        ] {
+            if questions == Some(false) {
+                stored.silence(kind);
+            }
+        }
+        stored
     }
 
     pub fn interface_size(&self) -> f64 {
@@ -221,6 +310,22 @@ mod tests {
         assert_eq!(settings.ad_blocking, Some(false));
         assert!(settings.start_asleep);
         assert!(Settings::read(b"{").is_err());
+    }
+
+    #[test]
+    fn what_sites_may_do() {
+        let mut settings = Settings::default();
+        settings.set_permission("a.test", Kind::Location, Some(true));
+        settings.set_permission("a.test", Kind::Location, Some(false));
+        settings.set_permission("a.test", Kind::Camera, Some(true));
+        assert!(settings.location_allowed_on.is_empty());
+        assert_eq!(settings.location_blocked_on, ["a.test"]);
+        let stored = settings.permissions();
+        assert_eq!(stored.choice("a.test", Kind::Location), Some(false));
+        assert_eq!(stored.choice("a.test", Kind::Camera), Some(true));
+        assert_eq!(stored.choice("b.test", Kind::Camera), None);
+        settings.set_permission("a.test", Kind::Location, None);
+        assert_eq!(settings.permissions().choice("a.test", Kind::Location), None);
     }
 
     #[test]

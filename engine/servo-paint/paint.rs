@@ -25,7 +25,7 @@ use image::RgbaImage;
 use log::{debug, warn};
 use paint_api::rendering_context::RenderingContext;
 use paint_api::{
-    ImageUpdate, PaintMessage, PaintProxy, WebRenderExternalImageIdManager, WebViewTrait,
+    Drawer, ImageUpdate, PaintMessage, PaintProxy, WebRenderExternalImageIdManager, WebViewTrait,
 };
 use profile_traits::mem::{
     ProcessReports, ProfilerRegistration, Report, ReportKind, perform_memory_report,
@@ -47,8 +47,6 @@ use style_traits::CSSPixel;
 use webgl::WebGLComm;
 #[cfg(feature = "webgl")]
 use webgl::webgl_thread::WebGLFronts;
-#[cfg(feature = "webgpu")]
-use webgpu::canvas_context::WebGpuExternalImageMap;
 use webrender::{MemoryReport};
 use webrender_api::units::{DevicePixel, DevicePoint, DeviceRect};
 use webrender_api::{FontInstanceKey, FontKey, ImageKey};
@@ -168,9 +166,6 @@ pub struct Paint {
     #[cfg(feature = "webxr")]
     webxr_main_thread: RefCell<webxr::MainThreadRegistry>,
 
-    /// An map of external images shared between all `WebGpuExternalImages`.
-    #[cfg(feature = "webgpu")]
-    webgpu_image_map: std::cell::OnceCell<WebGpuExternalImageMap>,
 }
 
 /// Why we need to be repainted. This is used for debugging.
@@ -252,8 +247,6 @@ impl Paint {
             _mem_profiler_registration: registration,
             #[cfg(feature = "webxr")]
             webxr_main_thread: RefCell::new(webxr_main_thread),
-            #[cfg(feature = "webgpu")]
-            webgpu_image_map: Default::default(),
         }))
     }
 
@@ -370,6 +363,7 @@ impl Paint {
             for update in &updates {
                 if let ImageUpdate::DeleteImage(key) | ImageUpdate::DeleteSnapshot(key) = update {
                     owners.remove(key);
+                    self.webrender_external_image_id_manager.forget_webgl_key(key);
                 }
             }
             if let Some(mut painter) = self.maybe_painter_mut(painter_id) {
@@ -387,7 +381,10 @@ impl Paint {
                 ImageUpdate::AddSnapshot(key) |
                 ImageUpdate::UpdateImage(key, ..) |
                 ImageUpdate::UpdateImageForAnimation(key, _) => owners.get(key).copied(),
-                ImageUpdate::DeleteImage(key) | ImageUpdate::DeleteSnapshot(key) => owners.remove(key),
+                ImageUpdate::DeleteImage(key) | ImageUpdate::DeleteSnapshot(key) => {
+                    self.webrender_external_image_id_manager.forget_webgl_key(key);
+                    owners.remove(key)
+                },
                 ImageUpdate::Redraw => {
                     is_redraw = true;
                     continue;
@@ -474,6 +471,12 @@ impl Paint {
         self.webgl_paint.webgl_threads.clone()
     }
 
+    /// Sanderling: where the painters find what canvases show.
+    #[cfg(feature = "webgl")]
+    pub fn canvas_fronts(&self) -> WebGLFronts {
+        self.webgl_paint.fronts.clone()
+    }
+
     pub fn webrender_external_image_id_manager(&self) -> WebRenderExternalImageIdManager {
         self.webrender_external_image_id_manager.clone()
     }
@@ -492,11 +495,6 @@ impl Paint {
     #[cfg(feature = "webxr")]
     pub fn webxr_main_thread_registry(&self) -> webxr_api::Registry {
         self.webxr_main_thread.borrow().registry()
-    }
-
-    #[cfg(feature = "webgpu")]
-    pub fn webgpu_image_map(&self) -> WebGpuExternalImageMap {
-        self.webgpu_image_map.get_or_init(Default::default).clone()
     }
 
     pub fn webviews_needing_repaint(&self) -> Vec<WebViewId> {
@@ -652,8 +650,8 @@ impl Paint {
             PaintMessage::GenerateImageKey(webview_id, result_sender) => {
                 self.handle_generate_image_key(webview_id, result_sender);
             },
-            PaintMessage::GenerateWebGLImageKey(webview_id, result_sender) => {
-                self.handle_generate_webgl_image_key(webview_id, result_sender);
+            PaintMessage::GenerateWebGLImageKey(webview_id, drawer, result_sender) => {
+                self.handle_generate_webgl_image_key(webview_id, drawer, result_sender);
             },
             PaintMessage::GenerateImageKeys(webview_id, count, result_sender) => {
                 let _ = result_sender.send(self.generate_image_keys(webview_id, count));
@@ -843,8 +841,8 @@ impl Paint {
             PaintMessage::GenerateImageKey(webview_id, result_sender) => {
                 self.handle_generate_image_key(webview_id, result_sender);
             },
-            PaintMessage::GenerateWebGLImageKey(webview_id, result_sender) => {
-                self.handle_generate_webgl_image_key(webview_id, result_sender);
+            PaintMessage::GenerateWebGLImageKey(webview_id, drawer, result_sender) => {
+                self.handle_generate_webgl_image_key(webview_id, drawer, result_sender);
             },
             PaintMessage::GenerateImageKeys(webview_id, count, result_sender) => {
                 let _ = result_sender.send(self.generate_image_keys(webview_id, count));
@@ -1156,11 +1154,12 @@ impl Paint {
     fn handle_generate_webgl_image_key(
         &self,
         webview_id: WebViewId,
-        result_sender: GenericSender<ImageKey>,
+        drawer: Drawer,
+        result_sender: GenericSender<(ImageKey, u64)>,
     ) {
         let key = self.generate_image_key(webview_id);
-        self.webrender_external_image_id_manager.expect_webgl_key(key);
-        let _ = result_sender.send(key);
+        let proof = self.webrender_external_image_id_manager.expect_webgl_key(key, drawer);
+        let _ = result_sender.send((key, proof));
     }
 
     /// Sanderling: as many as wanted, unless that is absurd. Without a painter they are useless,

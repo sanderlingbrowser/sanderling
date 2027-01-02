@@ -1386,11 +1386,16 @@ fn invoke(
         return;
     }
 
+    // Sanderling: most of a path has no listeners, and then nothing can see what follows.
+    if !segment.invocation_target.has_handlers() {
+        return;
+    }
+
     // Step 5. Initialize event’s currentTarget attribute to struct’s invocation target.
     event.current_target.set(Some(&segment.invocation_target));
 
     // Step 6. Let listeners be a clone of event’s currentTarget attribute value’s event listener list.
-    rooted!(&in(cx) let listeners = segment.invocation_target.get_listeners_for(&event.type_()));
+    rooted!(&in(cx) let listeners = segment.invocation_target.get_listeners_for(&event.type_.borrow()));
 
     // Step 7. Let invocationTargetInShadowTree be struct’s invocation-target-in-shadow-tree.
     let invocation_target_in_shadow_tree = segment.invocation_target_in_shadow_tree;

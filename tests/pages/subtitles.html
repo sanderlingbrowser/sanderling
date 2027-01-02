@@ -1,0 +1,98 @@
+<!DOCTYPE html><title>loading</title>
+<style>body { margin: 0 } video { display: block; width: 400px; height: 400px; background: blue }</style>
+<body><video muted></video><button style="position: absolute; top: 410px; left: 0; width: 200px; height: 80px">Small window</button>
+<script>
+const video = document.querySelector('video');
+const button = document.querySelector('button');
+const file = `WEBVTT
+
+STYLE
+::cue(.sign) { color: rgb(255, 0, 255) }
+
+REGION
+id:low
+width:50%
+
+00:00.000 --> 00:02.000
+<v Ann>One <c.sign>█████████</c></v>
+
+00:02.000 --> 00:59.000 region:low
+Two
+`;
+
+function check(what, condition) {
+    if (!condition) throw new Error(what);
+}
+
+function next(target, name) {
+    return new Promise((done, fail) => {
+        setTimeout(() => fail(new Error(`no ${name}`)), 8000);
+        target.addEventListener(name, done, { once: true });
+    });
+}
+
+async function subtitles() {
+    video.src = 'index-first.mp4';
+    await next(video, 'loadeddata');
+    // Before it has ever played, there is only its poster.
+    await video.play();
+    video.pause();
+    const element = document.createElement('track');
+    element.default = true;
+    element.src = URL.createObjectURL(new Blob([file]));
+    video.append(element);
+    await next(element, 'load');
+    const { track } = element;
+    check(`mode ${track.mode}`, track.mode === 'showing');
+    check(`${track.cues.length} cues`, track.cues.length === 2);
+    const [one, two] = track.cues;
+    check(`region ${two.region?.width}`, one.region === null && two.region.width === 50);
+    const parts = one.getCueAsHTML().querySelectorAll('span');
+    check('parts', parts[0].title === 'Ann' && parts[1].className === 'sign');
+    if (track.activeCues[0] !== one) await next(track, 'cuechange');
+    check('the first is active', track.activeCues.length === 1 && track.activeCues[0] === one);
+}
+
+async function later() {
+    const { track } = document.querySelector('track');
+    const changed = next(track, 'cuechange');
+    video.currentTime = 3;
+    await changed;
+    check('the second is active', track.activeCues[0] === track.cues[1]);
+    track.mode = 'hidden';
+}
+
+const told = [];
+
+async function smallWindow() {
+    check('allowed', document.pictureInPictureEnabled);
+    const error = await video.requestPictureInPicture().catch(error => error);
+    check(`without a click: ${error}`, error.name === 'NotAllowedError');
+    for (const name of ['enterpictureinpicture', 'leavepictureinpicture', 'play', 'pause'])
+        video.addEventListener(name, () => told.push(name));
+    button.onclick = () => run(async () => {
+        const entered = next(video, 'enterpictureinpicture');
+        const small = await video.requestPictureInPicture();
+        check(`${small.width} x ${small.height}`, small.width === 160 && small.height === 90);
+        check('same window', (await entered).pictureInPictureWindow === small);
+        check('element', document.pictureInPictureElement === video);
+    });
+}
+
+async function closed() {
+    if (document.pictureInPictureElement) await next(video, 'leavepictureinpicture');
+    await new Promise(done => setTimeout(done, 50));
+    check(`told ${told}`, `${told}` === 'enterpictureinpicture,play,leavepictureinpicture,pause');
+}
+
+async function run(what) {
+    document.title = 'running';
+    try {
+        await what();
+        document.title = 'done';
+    } catch (error) {
+        document.title = `failed: ${error}`;
+    }
+}
+document.title = 'ready';
+</script>

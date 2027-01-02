@@ -6,6 +6,7 @@
 #![deny(missing_docs)]
 
 use std::fmt;
+use std::ops::Range;
 
 use atomic_refcell::AtomicRef;
 use layout_api::{
@@ -300,6 +301,13 @@ impl<'dom> LayoutNode<'dom> for ServoLayoutNode<'dom> {
         }
 
         self.node.selection_for_text_node()
+    }
+
+    fn misspellings(&self) -> Option<std::sync::Arc<[Range<u32>]>> {
+        if !self.pseudo_element_chain.is_empty() {
+            return None;
+        }
+        self.node.misspellings()
     }
 
     fn text_node_paints_caret(&self) -> bool {

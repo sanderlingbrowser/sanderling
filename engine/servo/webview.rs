@@ -32,7 +32,7 @@ use servo_constellation_traits::{
     TraversalDirection,
 };
 use servo_geometry::DeviceIndependentPixel;
-use servo_url::ServoUrl;
+use servo_url::{ImmutableOrigin, ServoUrl};
 use style_traits::CSSPixel;
 use url::Url;
 use webrender_api::units::{DeviceIntRect, DevicePixel, DevicePoint, DeviceSize};
@@ -261,6 +261,7 @@ impl WebView {
                     .constellation_proxy()
                     .send(EmbedderToConstellationMessage::NewWebView(
                         url.into(),
+                        builder.opener.take(),
                         new_webview_details,
                     ));
             },
@@ -1289,6 +1290,8 @@ pub struct WebViewBuilder {
     #[cfg(feature = "gamepad")]
     gamepad_delegate: Option<Rc<dyn GamepadDelegate>>,
     geolocation_delegate: Option<Rc<dyn GeolocationDelegate>>,
+    /// Sanderling: who opens it, if not the user.
+    opener: Option<ImmutableOrigin>,
 }
 
 impl WebViewBuilder {
@@ -1311,6 +1314,7 @@ impl WebViewBuilder {
             #[cfg(feature = "gamepad")]
             gamepad_delegate: None,
             geolocation_delegate: None,
+            opener: None,
         }
     }
 
@@ -1343,6 +1347,13 @@ impl WebViewBuilder {
         hidpi_scale_factor: Scale<f32, DeviceIndependentPixel, DevicePixel>,
     ) -> Self {
         self.hidpi_scale_factor = hidpi_scale_factor;
+        self
+    }
+
+    /// Sanderling: a site of this origin opens the page, and not the user. It gets only the cookies
+    /// that such a request may have.
+    pub fn opened_by(mut self, origin: ImmutableOrigin) -> Self {
+        self.opener = Some(origin);
         self
     }
 

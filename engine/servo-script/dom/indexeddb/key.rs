@@ -222,6 +222,9 @@ impl ConversionResult {
     }
 }
 
+/// Less than what `servo_base::nesting` allows.
+const MOST_ARRAYS_WITHIN_ARRAYS: usize = 64;
+
 // https://www.w3.org/TR/IndexedDB-3/#convert-value-to-key
 #[expect(unsafe_code)]
 pub fn convert_value_to_key(
@@ -333,6 +336,10 @@ pub fn convert_value_to_key(
                 return Err(Error::JSFailed);
             }
             if is_array {
+                // Sanderling: other browsers have a limit too, and Firefox this one.
+                if seen.len() >= MOST_ARRAYS_WITHIN_ARRAYS {
+                    return Ok(ConversionResult::Invalid);
+                }
                 // 3.1. Let len be ? ToLength( ? Get(input, "length")).
                 let mut len = 0;
                 if !GetArrayLength(cx, object.handle(), &mut len) {

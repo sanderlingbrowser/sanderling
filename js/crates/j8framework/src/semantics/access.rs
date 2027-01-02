@@ -90,13 +90,7 @@ impl<'scope> Scope<'scope, '_> {
             let is_ordinary = cur.has_ordinary_properties() || (cur.is_array() && !matches!(key, Key::Str("length")));
             let fast = is_ordinary.then(|| (cur.own_slot(self.mc, key), cur.proto()));
             match fast {
-                Some((Some(p), _)) => {
-                    return match p.slot {
-                        Slot::Data(v) => Ok(v),
-                        Slot::Accessor { get: Some(g), .. } => self.call(g.into(), receiver, &[]),
-                        Slot::Accessor { get: None, .. } => Ok(Value::Undefined),
-                    };
-                }
+                Some((Some(p), _)) => return self.read(p, receiver),
                 Some((None, Some(proto))) => {
                     cur = proto;
                     continue;
@@ -105,6 +99,9 @@ impl<'scope> Scope<'scope, '_> {
                 None => {}
             }
             if let Some(by) = cur.exotic() {
+                if let Some(p) = by.front(cur).and_then(|front| self.property_in_front(front, key)) {
+                    return self.read(p, receiver);
+                }
                 return by.get(self, cur, key, receiver);
             }
             if let Some(parts) = self.proxy_parts(cur) {
@@ -289,9 +286,58 @@ impl<'scope> Scope<'scope, '_> {
         self.has_key(o, k.key())
     }
 
+    /// What `o` has under `key` for `receiver`, or nothing if it has no such property: the same as [`Self::has_key`] and then [`Self::get_key`], but
+    /// objects with ordinary properties, where nobody can notice the first question, are searched once.
+    pub fn get_if_there(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>, receiver: Value<'scope>) -> Result<Option<Value<'scope>>, Error> {
+        match self.ordinary_property(o, key) {
+            Some(Some(p)) => self.read(p, receiver).map(Some),
+            Some(None) => Ok(None),
+            None if self.has_key(o, key)? => self.get_key(o.into(), key, receiver).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// The property `key` that `o` has or inherits, or `Some(None)` without one. None if an object on the way is not an ordinary one.
+    fn ordinary_property(&self, o: JsObject<'scope>, key: Key<'_, 'scope>) -> Option<Option<Property<'scope>>> {
+        let mut cur = o;
+        while cur.has_ordinary_properties() {
+            let found = cur.own_slot(self.mc, key);
+            match cur.proto() {
+                Some(proto) if found.is_none() => cur = proto,
+                _ => return Some(found),
+            }
+        }
+        None
+    }
+
+    fn read(&mut self, p: Property<'scope>, receiver: Value<'scope>) -> Result<Value<'scope>, Error> {
+        match p.slot {
+            Slot::Data(v) => Ok(v),
+            Slot::Accessor { get: Some(g), .. } => self.call(g.into(), receiver, &[]),
+            Slot::Accessor { get: None, .. } => Ok(Value::Undefined),
+        }
+    }
+
+    /// The property `key` of what is asked before an object of the embedder, see [`crate::Exotic::front`].
+    fn property_in_front(&self, (front, added): (JsObject<'scope>, Option<JsObject<'scope>>), key: Key<'_, 'scope>) -> Option<Property<'scope>> {
+        if matches!(key, Key::Str(k) if k.starts_with(|c: char| c.is_ascii_digit() || c == '-')) {
+            return None;
+        }
+        let may_have = |added: JsObject<'scope>| !added.has_ordinary_properties() || added.proto().is_some() || added.own_slot(self.mc, key).is_some();
+        if added.is_some_and(may_have) { None } else { self.ordinary_property(front, key)? }
+    }
+
     pub fn has_key(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>) -> Result<bool, Error> {
         let mut cur = o;
         loop {
+            if cur.has_ordinary_properties() {
+                match (cur.own_slot(self.mc, key), cur.proto()) {
+                    (Some(_), _) => return Ok(true),
+                    (None, Some(proto)) => cur = proto,
+                    (None, None) => return Ok(false),
+                }
+                continue;
+            }
             if let Some(by) = cur.exotic() {
                 return by.has(self, cur, key);
             }
@@ -567,6 +613,13 @@ impl<'scope> Scope<'scope, '_> {
             return Ok(v);
         }
         self.awake_for_index()?;
+        if let Some(x) = o.as_object()
+            && let Some(by) = x.get().exotic()
+            && let Some(n) = index_of_number(i)
+            && let Some(got) = by.get_index(self, x, n)
+        {
+            return got;
+        }
         if let Some(v) = o.as_object().and_then(|x| self.own_item(x, i)) {
             return Ok(v);
         }
@@ -591,6 +644,12 @@ impl<'scope> Scope<'scope, '_> {
             return Ok(true);
         }
         self.awake_for_index()?;
+        if let Some(by) = o.get().exotic()
+            && let Some(n) = index_of_number(i)
+            && let Some(has) = by.has_index(self, o, n)
+        {
+            return has;
+        }
         self.has_key(o, Key::Str(&Self::index_key(i)))
     }
 

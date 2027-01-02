@@ -17,7 +17,8 @@ use embedder_traits::ScriptToEmbedderChan;
 use js::context::JSContext;
 use net_traits::ResourceThreads;
 use net_traits::image_cache::ImageCache;
-use net_traits::request::UpgradeInsecureNavigations;
+use net_traits::policy_container::PolicyContainer;
+use net_traits::request::{Destination, UpgradeInsecureNavigations};
 use profile_traits::{mem, time};
 use script_bindings::cell::DomRefCell;
 use script_traits::Painter;
@@ -30,6 +31,8 @@ use storage_traits::StorageThreads;
 use stylo_atoms::Atom;
 
 use crate::dom::Window;
+use crate::dom::audio::audioworkletglobalscope::AudioWorkletGlobalScope;
+use crate::dom::audio::audioworklet::AudioWorkletShared;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::trace::{CustomTraceable, HashMapTracedValues};
@@ -79,6 +82,11 @@ pub(crate) struct WorkletGlobalScope {
     /// <https://html.spec.whatwg.org/multipage/#concept-settings-object-module-map>
     #[ignore_malloc_size_of = "mozjs"]
     module_map: DomRefCell<HashMapTracedValues<ModuleRequest, ModuleStatus>>,
+
+    /// Sanderling: that of the page, whose rules are for its worklets too.
+    #[no_trace]
+    #[ignore_malloc_size_of = "Arc"]
+    policy_container: DomRefCell<Arc<PolicyContainer>>,
 }
 
 impl WorkletGlobalScope {
@@ -106,6 +114,15 @@ impl WorkletGlobalScope {
                 closing,
             )),
             WorkletGlobalScopeType::Paint => DomRoot::upcast(PaintWorkletGlobalScope::new(
+                cx,
+                pipeline_id,
+                base_url,
+                inherited_secure_context,
+                executor,
+                init,
+                closing,
+            )),
+            WorkletGlobalScopeType::Audio => DomRoot::upcast(AudioWorkletGlobalScope::new(
                 cx,
                 pipeline_id,
                 base_url,
@@ -166,6 +183,24 @@ impl WorkletGlobalScope {
             origin: MutableOrigin::new(ImmutableOrigin::new_opaque()),
             closing,
             module_map: Default::default(),
+            policy_container: Default::default(),
+        }
+    }
+
+    pub(crate) fn policy_container(&self) -> Arc<PolicyContainer> {
+        self.policy_container.borrow().clone()
+    }
+
+    pub(crate) fn set_policy_container(&self, policy_container: Arc<PolicyContainer>) {
+        *self.policy_container.borrow_mut() = policy_container;
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#worklet-destination-type>
+    pub(crate) fn destination(&self) -> Destination {
+        if self.is::<AudioWorkletGlobalScope>() {
+            Destination::AudioWorklet
+        } else {
+            Destination::PaintWorklet
         }
     }
 
@@ -242,6 +277,7 @@ impl From<&Window> for WorkletGlobalScopeInit {
                 .as_global_scope()
                 .upgrade_insecure_navigations_set()
                 .clone(),
+            audio: None,
         }
     }
 }
@@ -272,6 +308,8 @@ pub(crate) struct WorkletGlobalScopeInit {
     pub(crate) script_to_constellation_sender: ScriptToConstellationSender,
     /// <https://w3c.github.io/webappsec-upgrade-insecure-requests/#upgrade-insecure-navigations-set>
     pub(crate) inherited_upgrade_insecure_navigations_set: HashSet<UpgradeInsecureNavigations>,
+    /// Sanderling: for an audio worklet
+    pub(crate) audio: Option<Arc<AudioWorkletShared>>,
 }
 
 /// <https://drafts.css-houdini.org/worklets/#worklet-global-scope-type>
@@ -282,4 +320,6 @@ pub(crate) enum WorkletGlobalScopeType {
     Test,
     /// A paint worklet
     Paint,
+    /// Sanderling: an audio worklet
+    Audio,
 }

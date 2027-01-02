@@ -96,6 +96,12 @@ def native_licenses(target):
             text = path.read_text(encoding="utf-8", errors="replace").strip()
             title = f"{package['name']} {package['version']}: {path.name}"
             sections.append(f"{'=' * 80}\n{title}\n\n{text}\n")
+        # The fonts, colours and character tables for PDF files that come without their own.
+        if package["name"].startswith("hayro-"):
+            for path in sorted(folder.glob("assets/*LICENSE*")):
+                text = path.read_text(encoding="utf-8", errors="replace").strip()
+                title = f"{package['name']} {package['version']}: {path.name}"
+                sections.append(f"{'=' * 80}\n{title}\n\n{text}\n")
         if not package.get("links"):
             continue
         for path in sorted(folder.rglob("*")):
@@ -121,6 +127,8 @@ def native_licenses(target):
     sections.append(f"{'=' * 80}\nUnicode Common Locale Data Repository (CLDR)\n\n{cldr}\n")
     gabarito = (ROOT / "src/whats_new/gabarito.LICENSE").read_text(encoding="utf-8").strip()
     sections.append(f"{'=' * 80}\nGabarito, the font of the page with what is new\n\n{gabarito}\n")
+    words = (ROOT / "src/spelling/LICENSE.txt").read_text(encoding="utf-8").strip()
+    sections.append(f"{'=' * 80}\nSCOWL, the words of the spelling checker\n\n{words}\n")
     return "\n".join(sections)
 
 

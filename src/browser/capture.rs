@@ -15,14 +15,14 @@ use servo_url::ImmutableOrigin;
 use url::Url;
 
 use super::Browser;
-use crate::capture::{self, Asked, Plan, Stored, Wake};
+use crate::capture::{self, Asked, Plan, Wake};
 use crate::capture_sign::{CaptureSign, SmallSign, User, shortened};
 use crate::overlay::Overlay;
+use crate::permissions::{self, Kind};
 use crate::private;
 use crate::question::{Choice, Consent, Group, Question};
 use crate::screen_chooser::ScreenChooser;
-use crate::settings::Settings;
-use crate::tabs::{TabId, Tabs};
+use crate::tabs::TabId;
 
 /// What another thread has found out, as the system can take its time. With the number of what was
 /// asked for.
@@ -108,18 +108,6 @@ impl Capturing {
     }
 }
 
-/// Which sites need no question. Private windows know nothing of what the others are allowed.
-pub(super) fn choose(tabs: &Tabs, settings: &Settings) {
-    let stored = match private::is_private() {
-        true => Stored::default(),
-        false => Stored {
-            cameras: settings.camera_allowed_on.clone(),
-            microphones: settings.microphone_allowed_on.clone(),
-        },
-    };
-    tabs.set_captures_allowed(stored);
-}
-
 impl Browser {
     pub(super) fn update_captures(&mut self) {
         for (page, number, request) in self.tabs.capture_requests.take() {
@@ -143,7 +131,7 @@ impl Browser {
         let pending = &self.capturing.pending;
         let count = self.overlays.len();
         self.overlays.retain(|overlay| {
-            !overlay.is_consent()
+            !overlay.asks_for_devices()
                 || pending.iter().any(|pending| {
                     Some(pending.page) == overlay.page
                         && matches!(pending.state, State::Asking(_) | State::Choosing(_))
@@ -205,7 +193,7 @@ impl Browser {
         origin: &ImmutableOrigin,
         kind: CaptureKind,
     ) -> Option<bool> {
-        let stored = self.tabs.captures_allowed.borrow();
+        let stored = permissions::stored();
         let permission = self.tabs.with_captures(page, |captures, url| {
             captures.permission(url.as_ref(), origin, kind, &stored)
         });
@@ -329,6 +317,7 @@ impl Browser {
         let State::Asking(asked) = std::mem::replace(&mut pending.state, State::Looking) else {
             return;
         };
+        let is_allowed = matches!(consent, Consent::Now | Consent::Always);
         let missing = self.missing(&pending, &asked);
         let origin = pending.request.origin.clone();
         let is_known = self.tabs.with_captures(page, |captures, _| {
@@ -336,20 +325,20 @@ impl Browser {
                 return false;
             }
             for kind in &missing {
-                match consent {
-                    Consent::Never => captures.refuse(&origin, *kind),
-                    Consent::Now | Consent::Always => captures.allow(&origin, *kind),
-                }
+                captures.answer(&origin, *kind, is_allowed);
             }
             true
         });
-        if is_known != Some(true) || consent == Consent::Never {
+        if is_known != Some(true) || !is_allowed {
             return self.window.request_redraw();
         }
         if consent == Consent::Always
             && let Some(site) = capture::site(&origin)
         {
-            self.always_allow_capture(site, &missing);
+            for kind in missing.iter().filter_map(|kind| Kind::of_device(*kind)) {
+                self.settings.set_permission(&site, kind, Some(true));
+            }
+            self.permissions_changed();
         }
         // The question had only those that were missing.
         let mut chosen = chosen.iter();
@@ -382,7 +371,7 @@ impl Browser {
     fn start_capture(&mut self, pending: Pending, plans: Vec<Plan>) {
         let waker = self.waker.clone();
         let wake: Wake = Arc::new(move || waker.wake());
-        let stored = self.tabs.captures_allowed.borrow().clone();
+        let stored = permissions::stored();
         self.tabs.with_captures(pending.page, |captures, url| {
             if captures.page == pending.number {
                 captures.start(url.as_ref(), pending.request, plans, &stored, wake);
@@ -391,27 +380,8 @@ impl Browser {
         self.update_calls();
     }
 
-    fn always_allow_capture(&mut self, site: String, kinds: &[CaptureKind]) {
-        for kind in kinds {
-            let sites = match kind {
-                CaptureKind::Camera => &mut self.settings.camera_allowed_on,
-                CaptureKind::Microphone => &mut self.settings.microphone_allowed_on,
-                CaptureKind::Speaker | CaptureKind::Screen => continue,
-            };
-            if !sites.contains(&site) {
-                sites.push(site.clone());
-            }
-        }
-        self.capture_choices_changed();
-    }
-
-    pub(super) fn capture_choices_changed(&mut self) {
-        choose(&self.tabs, &self.settings);
-        self.save_settings();
-    }
-
     /// The user has to see what a question is about.
-    fn leave_full_screen_for(&self, page: WebViewId) {
+    pub(super) fn leave_full_screen_for(&self, page: WebViewId) {
         if let Some(shown) = self.tabs.page().filter(|shown| shown.id() == page)
             && self.tabs.is_fullscreen.get()
         {
@@ -441,7 +411,7 @@ impl Browser {
     }
 
     /// What a site is called in questions and on the sign.
-    fn capture_site(&self, origin: &ImmutableOrigin) -> String {
+    pub(super) fn capture_site(&self, origin: &ImmutableOrigin) -> String {
         if let ImmutableOrigin::Tuple(scheme, host, _) = origin
             && scheme == SCHEME
             && let Some((name, _)) = self.extensions.name_and_icon(&host.to_string())
@@ -537,6 +507,13 @@ fn kinds(wish: &CaptureWish) -> Vec<CaptureKind> {
 }
 
 /// `top` is the page if `who` is only in a frame of it.
+pub(super) fn place_of(who: &str, top: Option<&str>) -> String {
+    match top {
+        Some(top) => format!("{who}, which is inside {top},"),
+        None => who.to_owned(),
+    }
+}
+
 fn question(
     who: &str,
     top: Option<&str>,
@@ -550,10 +527,7 @@ fn question(
         (true, false) => ("camera", "see you"),
         _ => ("microphone", "hear you"),
     };
-    let who = match top {
-        Some(top) => format!("{who}, which is inside {top},"),
-        None => who.to_owned(),
-    };
+    let who = place_of(who, top);
     let mut choices = vec![("Allow", Choice::Consent(Consent::Now))];
     if can_always {
         choices.push(("Always allow", Choice::Consent(Consent::Always)));

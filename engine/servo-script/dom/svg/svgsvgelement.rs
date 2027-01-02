@@ -214,6 +214,14 @@ impl SVGSVGElement {
         self.serialized_hash.get().is_some()
     }
 
+    /// Whether layout need not know more about this than it does.
+    pub(crate) fn can_be_drawn_later(&self) -> bool {
+        self.was_serialized() ||
+            self.owner_window()
+                .image_cache()
+                .can_draw_inline_svg_later(&self.uuid)
+    }
+
     pub(crate) fn is_undrawn(&self) -> &Cell<bool> {
         &self.is_undrawn
     }

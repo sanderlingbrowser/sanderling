@@ -24,6 +24,7 @@ use crate::dom::bindings::codegen::Bindings::ElementBinding::ElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::characterdata::CharacterData;
 use crate::dom::event::inputevent::{InputEvent, InputEventFlags};
 use crate::dom::event::{EventBubbles, EventCancelable, EventFlags};
 use crate::dom::eventtarget::EventTarget;
@@ -49,6 +50,8 @@ pub(crate) trait TextControlElement {
     fn set_dirty_value_flag(&self, value: bool);
     fn select_all(&self);
     fn maybe_update_shared_selection(&self);
+    /// Sanderling: the text on the page that shows the value.
+    fn value_character_data(&self) -> Option<DomRoot<CharacterData>>;
     fn is_password_field(&self) -> bool {
         false
     }

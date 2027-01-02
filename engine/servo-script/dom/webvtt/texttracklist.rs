@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::Cell;
+
 use dom_struct::dom_struct;
 use js::context::{JSContext, NoGC};
 use script_bindings::cell::DomRefCell;
@@ -30,6 +32,8 @@ pub(crate) struct TextTrackList {
     /// <https://html.spec.whatwg.org/multipage/#list-of-text-tracks>
     media_element: Dom<HTMLMediaElement>,
     dom_tracks: DomRefCell<Vec<Dom<TextTrack>>>,
+    /// <https://html.spec.whatwg.org/multipage/#pending-text-track-change-notification-flag>
+    has_pending_change: Cell<bool>,
 }
 
 impl TextTrackList {
@@ -41,6 +45,7 @@ impl TextTrackList {
             eventtarget: EventTarget::new_inherited(),
             media_element: Dom::from_ref(media_element),
             dom_tracks: DomRefCell::new(tracks.iter().map(|g| Dom::from_ref(&**g)).collect()),
+            has_pending_change: Cell::new(false),
         }
     }
 
@@ -63,6 +68,41 @@ impl TextTrackList {
         cue: &TextTrackCue,
     ) {
         self.media_element.add_newly_added_cue(cx, cue);
+    }
+
+    /// Sanderling: all cues of a file at once.
+    pub(crate) fn notify_media_element_for_added_cues(
+        &self,
+        cx: &mut JSContext,
+        cues: &[DomRoot<TextTrackCue>],
+    ) {
+        self.media_element.add_newly_added_cues(cx, cues);
+    }
+
+    /// Sanderling: draws the cues of the tracks that show again.
+    pub(crate) fn update_rendering(&self, cx: &mut JSContext) {
+        self.media_element.update_cues(cx);
+    }
+
+    pub(crate) fn cue_times_changed(&self, cx: &mut JSContext) {
+        self.media_element.look_for_current_cues(cx);
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#text-track-model>: the mode of a track has changed.
+    pub(crate) fn track_mode_changed(&self, cx: &mut JSContext) {
+        if !self.has_pending_change.replace(true) {
+            let this = Trusted::new(self);
+            self.global()
+                .task_manager()
+                .media_element_task_source()
+                .queue(task!(text_track_change: move |cx| {
+                    let this = this.root();
+                    this.has_pending_change.set(false);
+                    this.upcast::<EventTarget>().fire_event(cx, atom!("change"));
+                }));
+        }
+        self.media_element.look_for_current_cues(cx);
+        self.media_element.update_cues(cx);
     }
 
     pub(crate) fn add(&self, cx: &mut JSContext, track: &TextTrack) {
@@ -104,7 +144,8 @@ impl TextTrackList {
             }));
     }
 
-    pub(crate) fn remove(&self, track: &TextTrack) {
+    pub(crate) fn remove(&self, cx: &mut JSContext, track: &TextTrack) {
+        track.hide_cues(cx);
         if let Some(idx) = self
             .dom_tracks
             .borrow()

@@ -144,6 +144,10 @@ pub trait TestBindingHelpers {
 }
 
 /// Added for Sanderling.
+pub trait PushManagerHelpers {
+    fn is_enabled(cx: &mut JSContext, global: HandleObject) -> bool;
+}
+
 pub trait PasswordCredentialHelpers {
     fn is_enabled(cx: &mut JSContext, global: HandleObject) -> bool;
 }

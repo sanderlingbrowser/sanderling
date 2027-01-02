@@ -4,7 +4,7 @@ use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::{PoisonError, RwLock};
 
-use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use url::{Host, Position, Url};
 
 use sanderling::local_network::is_local;
@@ -154,7 +154,9 @@ pub fn search_for_selection(text: &str) -> Option<(Url, String)> {
 
 /// What the user's search engine is called, or its site if it is none of ours.
 pub fn search_name() -> String {
-    let host = search("a").and_then(|url| url.host_str().map(str::to_owned)).unwrap_or_default();
+    let host = search("a")
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_default();
     let is_it = |engine: &Option<&str>| {
         let url = Url::parse(engine.unwrap_or(BRAVE_SEARCH)).ok();
         url.is_some_and(|url| url.host_str() == Some(host.as_str()))
@@ -171,7 +173,8 @@ pub fn search_for_picture(picture: &Url) -> Option<Url> {
         Host::Domain(host) => {
             let host = host.trim_end_matches('.');
             let ending = host.rsplit('.').next().unwrap_or_default();
-            host.contains('.') && !matches!(ending, "localhost" | "local" | "internal" | "test")
+            host.contains('.')
+                && !matches!(ending, "localhost" | "local" | "internal" | "test")
                 && !host.ends_with(".home.arpa")
         }
         Host::Ipv4(address) => !is_local(address.into()),
@@ -187,11 +190,10 @@ pub fn search_for_picture(picture: &Url) -> Option<Url> {
     Url::parse(&format!("{GOOGLE_LENS}{picture}")).ok()
 }
 
-/// How a list shows an address, with the letters of all languages.
+/// How a list shows an address, with the letters of all languages. What has a meaning in an address,
+/// cannot be seen or turns the direction of the text stays encoded.
 pub fn readable(url: &Url) -> String {
-    let short = short(url);
-    let readable = percent_decode_str(&short).decode_utf8();
-    readable.map_or_else(|_| short.clone(), |text| text.into_owned())
+    decode_letters(&short(url))
 }
 
 /// An address for the clipboard, with the letters of all languages. It leads to the same page.
@@ -320,7 +322,10 @@ mod tests {
         assert_eq!(parsed("printer:631"), "https://printer:631/");
         assert_eq!(parsed("192.168.0.1"), "https://192.168.0.1/");
         assert_eq!(parsed("about:blank"), "about:blank");
-        assert_eq!(parsed("some-app://sign-in?code=1"), "some-app://sign-in?code=1");
+        assert_eq!(
+            parsed("some-app://sign-in?code=1"),
+            "some-app://sign-in?code=1"
+        );
         assert_eq!(parsed("mailto:me@example.com"), "mailto:me@example.com");
         assert_eq!(from_outside("some-app://sign-in?code=1"), None);
         assert_eq!(parse("  "), None);
@@ -354,7 +359,10 @@ mod tests {
         let picture = |address| search_for_picture(&Url::parse(address).unwrap());
         let (url, words) = search_for_selection(" cats &\n\t dogs ").unwrap();
         assert_eq!(words, "cats & dogs");
-        assert_eq!(url.as_str(), "https://search.brave.com/search?q=cats%20%26%20dogs");
+        assert_eq!(
+            url.as_str(),
+            "https://search.brave.com/search?q=cats%20%26%20dogs"
+        );
         // Not opened, although it is an address.
         let (url, _) = search_for_selection("example.com").unwrap();
         assert_eq!(url.host_str(), Some("search.brave.com"));
@@ -380,6 +388,44 @@ mod tests {
             "https://me:secret@example.com/a.png",
         ] {
             assert_eq!(picture(hidden), None, "{hidden}");
+        }
+    }
+
+    #[test]
+    fn listed_addresses() {
+        let listed = |address: &str| readable(&Url::parse(address).unwrap());
+        for (address, shown) in [
+            ("https://example.com/", "example.com"),
+            (
+                "https://ru.wikipedia.org/wiki/Москва",
+                "ru.wikipedia.org/wiki/Москва",
+            ),
+            (
+                "https://ja.wikipedia.org/wiki/日本語?a=東京",
+                "ja.wikipedia.org/wiki/日本語?a=東京",
+            ),
+            (
+                "http://example.com/Größe#Maße",
+                "http://example.com/Größe#Maße",
+            ),
+            // The first letter of this host is Cyrillic.
+            ("https://аpple.com/é", "xn--pple-43d.com/é"),
+            ("https://brave.com@example.com/é", "example.com/é"),
+        ] {
+            assert_eq!(listed(address), shown);
+        }
+        // Direction, hidden letters, spaces, what divides an address, and broken codes.
+        for rest in [
+            "%E2%80%AEelpmaxe.knab%E2%80%AC/login",
+            "a%E2%80%8Bb",
+            "%E2%81%A6bank.example%E2%81%A9/login",
+            "%2F%2Fbank.example%2Flogin%3Fcontinue%3D1%23a",
+            "a%20%20%C2%A0%E3%80%80b",
+            "%25E2%2580%25AE",
+            "%0A%00%E9%FF",
+        ] {
+            let address = format!("https://some.example/{rest}");
+            assert_eq!(listed(&address), format!("some.example/{rest}"));
         }
     }
 

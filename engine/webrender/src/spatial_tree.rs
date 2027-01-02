@@ -677,19 +677,18 @@ impl SpatialTree {
         }
     }
 
+    // Sanderling: without recursion.
     fn visit_node_impl_mut<F>(
         &mut self,
         index: SpatialNodeIndex,
         f: &mut F,
     ) where F: FnMut(SpatialNodeIndex, &mut SpatialNode) {
-        let mut child_indices: SmallVec<[SpatialNodeIndex; 8]> = SmallVec::new();
-
-        let node = self.get_spatial_node_mut(index);
-        f(index, node);
-        child_indices.extend_from_slice(&node.children);
-
-        for child_index in child_indices {
-            self.visit_node_impl_mut(child_index, f);
+        let mut pending: SmallVec<[SpatialNodeIndex; 32]> = SmallVec::new();
+        pending.push(index);
+        while let Some(index) = pending.pop() {
+            let node = self.get_spatial_node_mut(index);
+            f(index, node);
+            pending.extend(node.children.iter().rev().copied());
         }
     }
 
@@ -698,12 +697,12 @@ impl SpatialTree {
         index: SpatialNodeIndex,
         f: &mut F,
     ) where F: FnMut(SpatialNodeIndex, &SpatialNode) {
-        let node = self.get_spatial_node(index);
-
-        f(index, node);
-
-        for child_index in &node.children {
-            self.visit_node_impl(*child_index, f);
+        let mut pending: SmallVec<[SpatialNodeIndex; 32]> = SmallVec::new();
+        pending.push(index);
+        while let Some(index) = pending.pop() {
+            let node = self.get_spatial_node(index);
+            f(index, node);
+            pending.extend(node.children.iter().rev().copied());
         }
     }
 
@@ -1030,43 +1029,45 @@ impl SpatialTree {
         self.update_state_stack.pop().unwrap();
     }
 
+    /// Updates a node and all below it. Sanderling: without recursion, see `visit_node_impl_mut`.
     fn update_node(
         &mut self,
         node_index: SpatialNodeIndex,
         scene_properties: &SceneProperties,
     ) {
-        let parent_index = self.get_spatial_node(node_index).parent;
-        let parent_info = self.get_snapping_info(parent_index);
+        // None takes the state for the children of a node away again after the last of them.
+        let mut pending: SmallVec<[Option<SpatialNodeIndex>; 32]> = SmallVec::new();
+        pending.push(Some(node_index));
 
-        let node = &mut self.spatial_nodes[node_index.0 as usize];
+        while let Some(next) = pending.pop() {
+            let Some(node_index) = next else {
+                self.update_state_stack.pop().unwrap();
+                continue;
+            };
+            let parent_index = self.get_spatial_node(node_index).parent;
+            let parent_info = self.get_snapping_info(parent_index);
 
-        node.snapping_transform = calculate_snapping_transform(
-            parent_info,
-            &node.node_type,
-        );
+            let node = &mut self.spatial_nodes[node_index.0 as usize];
 
-        node.update(
-            &self.update_state_stack,
-            &mut self.coord_systems,
-            scene_properties,
-        );
+            node.snapping_transform = calculate_snapping_transform(
+                parent_info,
+                &node.node_type,
+            );
 
-        if !node.children.is_empty() {
-            let mut child_state = self.update_state_stack.last().unwrap().clone();
-            node.prepare_state_for_children(&mut child_state);
-            self.update_state_stack.push(child_state);
+            node.update(
+                &self.update_state_stack,
+                &mut self.coord_systems,
+                scene_properties,
+            );
 
-            let mut child_indices: SmallVec<[SpatialNodeIndex; 8]> = SmallVec::new();
-            child_indices.extend_from_slice(&node.children);
+            if !node.children.is_empty() {
+                let mut child_state = self.update_state_stack.last().unwrap().clone();
+                node.prepare_state_for_children(&mut child_state);
+                self.update_state_stack.push(child_state);
 
-            for child_index in child_indices {
-                self.update_node(
-                    child_index,
-                    scene_properties,
-                );
+                pending.push(None);
+                pending.extend(node.children.iter().rev().copied().map(Some));
             }
-
-            self.update_state_stack.pop().unwrap();
         }
     }
 

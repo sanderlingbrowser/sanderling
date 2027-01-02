@@ -63,7 +63,9 @@ use crate::dom::fetchevent::FetchEvent;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmlscriptelement::Script;
 use crate::dom::installevent::InstallEvent;
+use crate::dom::notificationevent::NotificationEvent;
 use crate::dom::promise::RootedPromise;
+use crate::dom::pushevent::PushEvent;
 use crate::dom::serviceworker::ServiceWorker;
 use crate::dom::serviceworkerregistration::ServiceWorkerRegistration;
 #[cfg(feature = "webgpu")]
@@ -590,6 +592,12 @@ impl ServiceWorkerGlobalScope {
                 origin,
                 data,
             } => ExtendableMessageEvent::dispatch(cx, self, number, source, origin, *data),
+            ToServiceWorker::Notification {
+                number,
+                notification,
+                act,
+            } => NotificationEvent::dispatch(cx, self, number, *notification, act),
+            ToServiceWorker::Push(number, data) => PushEvent::dispatch(cx, self, number, data),
             ToServiceWorker::Event(event) => self
                 .upcast::<GlobalScope>()
                 .handle_service_worker_event(cx, event),
@@ -759,6 +767,18 @@ impl ServiceWorkerGlobalScopeMethods<crate::DomTypeHolder> for ServiceWorkerGlob
 
     // https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-onmessageerror
     event_handler!(messageerror, GetOnmessageerror, SetOnmessageerror);
+
+    // https://notifications.spec.whatwg.org/#dom-serviceworkerglobalscope-onnotificationclick
+    event_handler!(notificationclick, GetOnnotificationclick, SetOnnotificationclick);
+
+    // https://notifications.spec.whatwg.org/#dom-serviceworkerglobalscope-onnotificationclose
+    event_handler!(notificationclose, GetOnnotificationclose, SetOnnotificationclose);
+
+    // https://w3c.github.io/push-api/#dom-serviceworkerglobalscope-onpush
+    event_handler!(push, GetOnpush, SetOnpush);
+
+    // https://w3c.github.io/push-api/#dom-serviceworkerglobalscope-onpushsubscriptionchange
+    event_handler!(pushsubscriptionchange, GetOnpushsubscriptionchange, SetOnpushsubscriptionchange);
 }
 
 impl HasOrigin for ServiceWorkerGlobalScope {

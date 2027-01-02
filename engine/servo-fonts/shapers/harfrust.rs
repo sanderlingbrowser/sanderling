@@ -68,6 +68,15 @@ struct ShapedGlyphIterator<'a> {
     y_position: Au,
 }
 
+/// Sanderling: the same as `Au::from_f64_px` for pixels with 16 bits behind the point, without
+/// calling a function to round.
+#[inline]
+fn fixed_to_au(pixels: i32) -> Au {
+    let units = i64::from(pixels) * i64::from(app_units::AU_PER_PX);
+    let rounded = (units.abs() + 0x8000) >> 16;
+    Au::new((rounded * units.signum()) as i32)
+}
+
 impl<'a> Iterator for ShapedGlyphIterator<'a> {
     type Item = ShapedGlyph;
 
@@ -85,10 +94,10 @@ impl<'a> Iterator for ShapedGlyphIterator<'a> {
         let glyph_info_i = buffer.glyph_infos().get(offset)?;
         let pos_info_i = buffer.glyph_positions().get(offset)?;
 
-        let x_offset = Au::from_f64_px(Shaper::fixed_to_float(pos_info_i.x_offset));
-        let y_offset = Au::from_f64_px(Shaper::fixed_to_float(pos_info_i.y_offset));
-        let x_advance = Au::from_f64_px(Shaper::fixed_to_float(pos_info_i.x_advance));
-        let y_advance = Au::from_f64_px(Shaper::fixed_to_float(pos_info_i.y_advance));
+        let x_offset = fixed_to_au(pos_info_i.x_offset);
+        let y_offset = fixed_to_au(pos_info_i.y_offset);
+        let x_advance = fixed_to_au(pos_info_i.x_advance);
+        let y_advance = fixed_to_au(pos_info_i.y_advance);
 
         // Sanderling: the pen goes down the page here, and layout takes the height for the advance.
         if self.shaped_glyph_data.is_upright {
@@ -309,5 +318,21 @@ impl harfrust::FontFuncs for FontFuncs<'_> {
         let descent = self.font.metrics().descent.to_f64_px();
         let top = ascent - (ascent + descent - self.em()) / 2.0;
         (origin.0, Shaper::float_to_fixed(top))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_to_au_rounds_like_floats() {
+        for pixels in (-9_000_000..9_000_000).step_by(7).chain([i32::MIN / 64, i32::MAX / 64]) {
+            assert_eq!(
+                fixed_to_au(pixels),
+                Au::from_f64_px(Shaper::fixed_to_float(pixels)),
+                "{pixels}"
+            );
+        }
     }
 }

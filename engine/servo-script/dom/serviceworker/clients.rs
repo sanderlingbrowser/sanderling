@@ -71,22 +71,24 @@ impl ClientsMethods<crate::DomTypeHolder> for Clients {
     /// <https://w3c.github.io/ServiceWorker/#dom-clients-openwindow>
     fn OpenWindow(&self, cx: &mut JSContext, url: USVString) -> RootedPromise {
         let global = self.global();
-        let promise = Promise::new(cx, &global);
         // Step 1. Let url be the result of parsing url with this's relevant settings object's API
         // base URL.
         // Step 2. If url is failure, return a promise rejected with a TypeError.
         // Step 3. If url is about:blank, return a promise rejected with a TypeError.
-        let error = match global.api_base_url().join(&url.0) {
-            Ok(url) if url.as_str() != "about:blank" => {
-                // Step 4. If this's relevant global object is not triggered by user activation,
-                // return a promise rejected with an "InvalidAccessError" DOMException.
-                // It never is: only a click on a notification would do this.
-                Error::InvalidAccess(Some("The user has not asked for a window".into()))
+        let url = match global.api_base_url().join(&url.0) {
+            Ok(url) if url.as_str() != "about:blank" => url,
+            _ => {
+                let promise = Promise::new(cx, &global);
+                promise.reject_error(cx, Error::Type(c"Invalid URL".to_owned()));
+                return promise;
             },
-            _ => Error::Type(c"Invalid URL".to_owned()),
         };
-        promise.reject_error(cx, error);
-        promise
+        // Step 4. If this's relevant global object is not triggered by user activation, return a
+        // promise rejected with an "InvalidAccessError" DOMException.
+        // The browser knows whether the user has clicked on a notification.
+        global.ask_service_workers(cx, EmptyAnswer::Null, |number| {
+            ServiceWorkerMessage::FromWorker(FromServiceWorker::OpenWindow(number, url))
+        })
     }
 
     /// <https://w3c.github.io/ServiceWorker/#dom-clients-claim>

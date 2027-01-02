@@ -575,6 +575,7 @@ impl Geolocation {
     ) -> Option<EmbedderMsg> {
         let global = self.global();
         let webview_id = global.webview_id()?;
+        let origin = global.origin().immutable().clone();
         let this = Trusted::new(self);
         let task_source = global
             .task_manager()
@@ -597,10 +598,16 @@ impl Geolocation {
         Some(match watch_id {
             Some(watch_id) => EmbedderMsg::StartGeolocationWatch(
                 self.embedder_watch_id(watch_id)?,
+                origin,
                 options.into(),
                 callback,
             ),
-            None => EmbedderMsg::RequestGeolocationPosition(webview_id, options.into(), callback),
+            None => EmbedderMsg::RequestGeolocationPosition(
+                webview_id,
+                origin,
+                options.into(),
+                callback,
+            ),
         })
     }
 

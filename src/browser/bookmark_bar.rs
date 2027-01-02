@@ -24,6 +24,7 @@ use crate::editor::{Editor, Purpose, Wish};
 use crate::keys;
 use crate::menu::{Menu, Row, Sign};
 use crate::overlay::Room;
+use crate::permissions;
 use crate::picture;
 use crate::private;
 use crate::report_page::Kind;
@@ -96,6 +97,11 @@ pub enum Choice {
     TogglePopUpBlocking,
     TogglePopUpsOn(String),
     AllowPopUpsOn(String),
+    ToggleNetworkOn(String),
+    /// Opens the menu for what the page's site may do next to this one.
+    SitePermission(permissions::Kind),
+    /// None is that the site has to ask.
+    SetPermission(String, permissions::Kind, Option<bool>),
     /// A window that the page wanted to open.
     OpenBlocked(Url),
     /// None for what is not about one of the tabs.
@@ -120,6 +126,7 @@ impl Choice {
             Self::Folder(_)
                 | Self::History
                 | Self::Updates
+                | Self::SitePermission(_)
         )
     }
 }
@@ -432,6 +439,7 @@ impl Browser {
             let rows = match choice {
                 Choice::Folder(folder) => self.rows(&folder, 0),
                 Choice::Updates => self.update_rows(),
+                Choice::SitePermission(kind) => self.permission_rows(kind),
                 _ => self.history_rows(),
             };
             self.open_menu(rows, area, true);
@@ -564,6 +572,8 @@ impl Browser {
             Choice::TogglePopUpBlocking => self.toggle_pop_up_blocking(),
             Choice::TogglePopUpsOn(site) => self.toggle_pop_ups_on(site),
             Choice::AllowPopUpsOn(site) => self.allow_pop_ups_on(site),
+            Choice::ToggleNetworkOn(site) => self.toggle_network_on(site),
+            Choice::SetPermission(site, kind, choice) => self.set_permission(&site, kind, choice),
             Choice::OpenBlocked(url) => self.tabs.open_blocked(url),
             Choice::Tab(action, tab) => self.use_tab_menu(action, tab),
             Choice::ReopenTab => self.reopen_tab(),
@@ -575,6 +585,7 @@ impl Browser {
             Choice::Folder(_)
             | Choice::History
             | Choice::Updates
+            | Choice::SitePermission(_)
             | Choice::MoveTo(_) => {}
         }
     }

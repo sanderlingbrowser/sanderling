@@ -23,3 +23,9 @@ interface ServiceWorkerGlobalScope : WorkerGlobalScope {
   attribute EventHandler onmessage; // event.source of the message events is Client object
   attribute EventHandler onmessageerror;
 };
+
+// https://notifications.spec.whatwg.org/#service-worker-api
+partial interface ServiceWorkerGlobalScope {
+  [Pref="dom_notification_enabled"] attribute EventHandler onnotificationclick;
+  [Pref="dom_notification_enabled"] attribute EventHandler onnotificationclose;
+};

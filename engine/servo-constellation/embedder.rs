@@ -4,12 +4,12 @@
 
 use embedder_traits::{
     InputEventOutcome, JSValue, JavaScriptEvaluationError, JavaScriptEvaluationId,
-    MediaSessionEvent, NewWebViewDetails, TraversalId,
+    MediaSessionEvent, NewWebViewDetails, PermissionFeature, TraversalId,
 };
 use servo_base::generic_channel::GenericSender;
 use servo_base::id::{PipelineId, WebViewId};
 use servo_constellation_traits::NavigationRequestId;
-use servo_url::ServoUrl;
+use servo_url::{ImmutableOrigin, ServoUrl};
 use servo_url::outside::OutsideLink;
 
 /// Messages sent from the `Constellation` to the embedder.
@@ -18,6 +18,15 @@ pub enum ConstellationToEmbedderMsg {
     /// Required because the constellation can have pending calls to make
     /// (e.g. SetFrameTree) at the time that we send it an ExitMsg.
     ShutdownComplete,
+    /// Sanderling: the question of a page that the embedder did not know of. `true` if the webview is
+    /// about to show a page of this origin.
+    SitePermission(
+        WebViewId,
+        ImmutableOrigin,
+        PermissionFeature,
+        GenericSender<Option<bool>>,
+        bool,
+    ),
     /// A history traversal operation completed.
     HistoryTraversalComplete(WebViewId, TraversalId),
     /// Notifies the embedder about media session events

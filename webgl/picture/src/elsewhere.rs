@@ -7,7 +7,7 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub use crate::chain::Copied;
+pub use crate::chain::{Copied, Look};
 use crate::system::Identity;
 pub use crate::system::Passport;
 
@@ -15,6 +15,7 @@ pub use crate::system::Passport;
 pub struct Sent {
     pub picture: u64,
     pub size: [u32; 2],
+    pub look: Look,
     pub memory: Memory,
     /// All pictures that the chain still has.
     pub alive: Vec<u64>,

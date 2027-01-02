@@ -267,7 +267,8 @@ pub(crate) unsafe fn text<'a>(s: *const c_char) -> std::borrow::Cow<'a, str> {
     if s.is_null() {
         return "".into();
     }
-    CStr::from_ptr(s).to_string_lossy()
+    let s = CStr::from_ptr(s);
+    s.to_str().map_or_else(|_| s.to_string_lossy(), Into::into)
 }
 
 pub(crate) type Data = *mut c_void;

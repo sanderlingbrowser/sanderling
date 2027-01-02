@@ -98,16 +98,21 @@ impl<'a> AttrStrRef<'a> {
 }
 
 impl Element {
+    /// Sanderling: whether an attribute can have this name. Names are in lowercase on HTML elements
+    /// only. Those of SVG keep their capitals, such as `viewBox`.
+    pub(crate) fn is_usable_name(&self, name: &LocalName) -> bool {
+        *self.namespace() != ns!(html) || *name == name.to_ascii_lowercase()
+    }
+
     /// Callers should convert the `LocalName` to ASCII lowercase before calling.
     /// Consider using `get_attribute_string_ref`.
     /// <https://dom.spec.whatwg.org/#concept-element-attributes-get-by-name>
     pub(crate) fn get_attribute_string_value(&self, local_name: &LocalName) -> Option<String> {
         // Step 1. If element is in the HTML namespace and its node document is an HTML document,
         // then set qualifiedName to qualifiedName in ASCII lowercase.
-        debug_assert_eq!(
-            *local_name,
-            local_name.to_ascii_lowercase(),
-            "All namespace-less attribute accesses should use a lowercase ASCII name"
+        debug_assert!(
+            self.is_usable_name(local_name),
+            "All namespace-less attribute accesses to HTML elements should use a lowercase ASCII name"
         );
 
         self.get_attribute_string_value_with_namespace(&ns!(), local_name)
@@ -119,10 +124,9 @@ impl Element {
         &'a self,
         local_name: &LocalName,
     ) -> Option<AttrStrRef<'a>> {
-        debug_assert_eq!(
-            *local_name,
-            local_name.to_ascii_lowercase(),
-            "All namespace-less attribute accesses should use a lowercase ASCII name"
+        debug_assert!(
+            self.is_usable_name(local_name),
+            "All namespace-less attribute accesses to HTML elements should use a lowercase ASCII name"
         );
         self.attribute_str_ref(&ns!(), local_name)
     }

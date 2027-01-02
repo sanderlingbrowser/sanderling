@@ -18,11 +18,13 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
+use embedder_traits::capture::{CaptureKind, CaptureWish};
 use euclid::{Point2D, Rect, Scale, Size2D};
 use net::request_filter::{set_request_filter, set_watched_stages};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use servo::{
+    CaptureDevicesRequest, CaptureRequest, GenericCallback,
     Servo, BrowsingContextId, Code, ConsoleLogLevel, CreateNewWebViewRequest, DeviceIntPoint,
     DeviceIntRect, DeviceIntSize, EmbedderControl, Epoch, EventLoopWaker, GenericReceiver, ImeEvent, InputEvent,
     InputEventId, InputEventResult, Key, KeyState, KeyboardEvent, Location, Modifiers,
@@ -32,12 +34,14 @@ use servo::{
     WebDriverCommandMsg, WebDriverScriptCommand, WebView, WebViewBuilder, WebViewDelegate,
     WebViewId, WheelDelta, WheelEvent, WheelMode, WorldDocumentId, WorldMessage,
 };
+use servo_url::ImmutableOrigin;
 use url::Url;
 use winit::dpi::{LogicalSize, PhysicalSize};
 
 use super::Options;
 use super::routes::{self, Paused, Routes};
 use crate::agent::{Clipboard, Front, Machine, REQUEST_STAGES, Rules, Shown, Start, take_output};
+use crate::capture::{self, Captures};
 use crate::inspect::{self, Answer, Client, Failure, Inspector};
 
 /// A page could go on for ever.
@@ -219,6 +223,8 @@ struct Tab {
     /// Who waits until it does.
     opened: RefCell<Vec<Asker>>,
     scripts: RefCell<Vec<Script>>,
+    /// Only in tests, and only made up devices.
+    captures: RefCell<Captures>,
     bindings: RefCell<Vec<Value>>,
     openings: RefCell<Vec<Opening>>,
     dialog: RefCell<Option<SimpleDialog>>,
@@ -420,6 +426,7 @@ impl Tabs {
             told: RefCell::default(),
             opened: RefCell::default(),
             scripts: RefCell::default(),
+            captures: RefCell::default(),
             bindings: RefCell::default(),
             openings: RefCell::default(),
             dialog: RefCell::default(),
@@ -1776,7 +1783,38 @@ impl WebViewDelegate for Delegate {
     }
 
     fn notify_closed(&self, page: WebView) {
+        capture::forget_watchers(page.id());
         self.0.close(page.id());
+    }
+
+    /// There is nobody to ask. Tests have cameras that are made up.
+    fn request_capture(&self, page: WebView, request: CaptureRequest) {
+        if !capture::answers_itself() {
+            return;
+        }
+        if let Some(tab) = self.0.find(page.id()) {
+            if matches!(request.wish, CaptureWish::Devices { .. }) {
+                // Until the tab closes, which is enough for tests.
+                self.0.machine.servo.set_capturing(page.id(), &request.origin, true);
+            }
+            capture::answer_alone(&mut tab.captures.borrow_mut(), page.url().as_ref(), request);
+        }
+    }
+
+    fn request_capture_devices(&self, _: WebView, request: CaptureDevicesRequest) {
+        if capture::answers_itself() {
+            capture::list_devices(request, |_| true);
+        }
+    }
+
+    fn watch_capture_devices(&self, page: WebView, on_change: GenericCallback<()>) {
+        if capture::answers_itself() && self.0.find(page.id()).is_some() {
+            capture::watch(page.id(), on_change);
+        }
+    }
+
+    fn capture_permission(&self, _: WebView, origin: ImmutableOrigin, _: CaptureKind) -> Option<bool> {
+        Some(capture::answers_itself() && origin.is_potentially_trustworthy())
     }
 
     fn notify_crashed(&self, page: WebView, reason: String, _: Option<String>) {

@@ -10,11 +10,12 @@
 //! browser's process decides that. The frames of the same origin in the page get it too, and its
 //! dedicated workers, but no others.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use servo_url::{ImmutableOrigin, MutableOrigin};
 
 thread_local! {
+    static IS_FOR_ISOLATED: Cell<bool> = const { Cell::new(false) };
     static ISOLATED_FOR: RefCell<Option<ImmutableOrigin>> = const { RefCell::new(None) };
 }
 
@@ -26,6 +27,11 @@ pub fn isolate_for(origin: ImmutableOrigin) {
     }
 }
 
+/// This thread has only worklets of an isolated page. Their own origins are like no other.
+pub fn isolate_thread() {
+    IS_FOR_ISOLATED.set(true);
+}
+
 /// The origin that this thread is isolated for. A thread that is started for a dedicated worker has
 /// to be told.
 pub fn isolated_for() -> Option<ImmutableOrigin> {
@@ -34,5 +40,6 @@ pub fn isolated_for() -> Option<ImmutableOrigin> {
 
 /// Whether a global of this origin is isolated.
 pub fn is_isolated(origin: &MutableOrigin) -> bool {
-    ISOLATED_FOR.with_borrow(|isolated| isolated.as_ref() == Some(origin.immutable()))
+    IS_FOR_ISOLATED.get() ||
+        ISOLATED_FOR.with_borrow(|isolated| isolated.as_ref() == Some(origin.immutable()))
 }

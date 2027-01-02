@@ -8,6 +8,7 @@ use std::time::Duration;
 use sanderling::ad_block::site;
 use sanderling::downloads;
 use sanderling::extensions::Tabs as _;
+use sanderling::spelling;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use servo::{EventLoopWaker as _, Sites};
@@ -17,7 +18,8 @@ use super::updating::{MOVE_IT, status_line};
 use super::windows::Shared;
 use super::{App, Browser};
 use crate::appearance::Appearance;
-use crate::settings::OnDisk;
+use crate::permissions::{self, Kind};
+use crate::settings::{OnDisk, Spelling};
 use crate::settings_page::{Question, address, is_own, is_settings};
 use crate::updates::{Status, name_of_this_version};
 use crate::{address as addresses, default_browser, files, private};
@@ -37,10 +39,17 @@ enum Wish {
     /// Adds a site or a page to a list, or takes it out.
     Add(List, String),
     Remove(List, String),
+    /// What a site may do. None is that it has to ask. It is an address that the user has typed, or
+    /// a site that the page has shown.
+    Permit(String, Kind, Option<bool>),
+    /// Takes away all that was decided for a site.
+    ResetSite(String),
     /// What sites keep on this computer.
     Sites,
     /// Deletes what a site keeps. None is all of them.
     Forget(Option<String>),
+    /// By its number.
+    RemovePasskey(String),
     ClearCache,
     /// Of the last seconds. None is all of it.
     ClearHistory(Option<u64>),
@@ -68,6 +77,8 @@ enum Change {
     VerticalTabs(bool),
     TabsInOrder(bool),
     SystemFrame(bool),
+    /// None is the language of the system.
+    Spelling(Option<Spelling>),
     Zoom(f32),
     InterfaceSize(f64),
     ReopenTabs(bool),
@@ -88,6 +99,9 @@ enum Change {
     Updates(bool),
     WhatsNew(bool),
     ExtensionUpdates(bool),
+    /// Whether sites may ask for it.
+    LocationQuestions(bool),
+    NotificationQuestions(bool),
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -97,8 +111,27 @@ enum List {
     AdsAllowedOn,
     PopUpsAllowedOn,
     LocalNetworkAllowedOn,
-    CameraAllowedOn,
-    MicrophoneAllowedOn,
+    /// Not sites, but the user's own words.
+    OwnWords,
+}
+
+/// Those that Sanderling keeps itself. Null where the system does.
+fn passkeys() -> Value {
+    #[cfg(windows)]
+    return Value::Null;
+    #[cfg(not(windows))]
+    {
+        let all = super::passkeys::kept();
+        let all = all.iter().map(|passkey| {
+            json!({
+                "id": sanderling_passkeys::base64url(&passkey.id),
+                "site": passkey.site,
+                "name": passkey.name(),
+                "made_at": passkey.made_at,
+            })
+        });
+        Value::Array(all.collect())
+    }
 }
 
 impl App {
@@ -173,6 +206,12 @@ impl Browser {
             Wish::Set(change) => self.change_setting(change),
             Wish::Add(list, typed) => self.add_to_list(list, &typed)?,
             Wish::Remove(list, entry) => self.remove_from_list(list, &entry),
+            Wish::Permit(typed, kind, choice) => self.permit(&typed, kind, choice)?,
+            Wish::ResetSite(site) => {
+                for kind in Kind::ALL {
+                    self.set_permission(&site, kind, None);
+                }
+            }
             Wish::Forget(name) => {
                 // Sites could tell by them who has been there before.
                 crate::capture::forget_names();
@@ -188,6 +227,11 @@ impl Browser {
                     );
                 }
             }
+            #[cfg(not(windows))]
+            Wish::RemovePasskey(id) => super::passkeys::remove(&id)?,
+            // That does it itself.
+            #[cfg(windows)]
+            Wish::RemovePasskey(_) => {}
             Wish::ClearCache => self.servo.network_manager().clear_cache(),
             Wish::ClearHistory(seconds) => self.clear_history(seconds.map(Duration::from_secs)),
             Wish::ChooseDownloads => self.choose_downloads(),
@@ -255,6 +299,12 @@ impl Browser {
                 self.settings.pop_up_blocking = (!is_on).then_some(false);
                 self.pop_up_choices_changed();
             }
+            Change::Spelling(wanted) => {
+                self.settings.spelling = wanted;
+                spelling::set_language(self.settings.spelling_language());
+                self.servo.spelling_changed();
+                self.save_settings();
+            }
             Change::PrivacyControl(is_on) => {
                 self.settings.privacy_control = (!is_on).then_some(false);
                 self.servo.turn_privacy_control(is_on);
@@ -310,6 +360,14 @@ impl Browser {
                 self.settings.extension_updates = (!is_on).then_some(false);
                 self.save_settings();
             }
+            Change::LocationQuestions(is_on) => {
+                self.settings.location_questions = (!is_on).then_some(false);
+                self.permissions_changed();
+            }
+            Change::NotificationQuestions(is_on) => {
+                self.settings.notification_questions = (!is_on).then_some(false);
+                self.permissions_changed();
+            }
             Change::WhatsNew(is_on) => {
                 self.settings.whats_new = (!is_on).then_some(false);
                 self.save_settings();
@@ -346,13 +404,19 @@ impl Browser {
             List::AdsAllowedOn => &mut self.settings.ads_allowed_on,
             List::PopUpsAllowedOn => &mut self.settings.pop_ups_allowed_on,
             List::LocalNetworkAllowedOn => &mut self.settings.local_network_allowed_on,
-            List::CameraAllowedOn => &mut self.settings.camera_allowed_on,
-            List::MicrophoneAllowedOn => &mut self.settings.microphone_allowed_on,
-            List::StartPages => unreachable!("these are addresses"),
+            List::StartPages | List::OwnWords => unreachable!("these are no sites"),
         }
     }
 
     fn add_to_list(&mut self, list: List, typed: &str) -> Result<(), String> {
+        if matches!(list, List::OwnWords) {
+            if !spelling::add(typed) {
+                return Err("This is not a single word.".into());
+            }
+            self.servo.spelling_changed();
+            self.shared.are_settings_stale.set(true);
+            return Ok(());
+        }
         let url = addresses::parse(typed)
             .filter(|_| addresses::search_for(typed).is_none())
             .ok_or("This is not an address.")?;
@@ -363,14 +427,7 @@ impl Browser {
             }
             return Ok(());
         }
-        let site = match list {
-            // Others under the same domain can belong to anybody.
-            List::CameraAllowedOn | List::MicrophoneAllowedOn => {
-                super::capture::site_for_settings(&url)
-                    .ok_or("Only sites with an address that starts with \"https:\" can have this.")?
-            }
-            _ => site(&url).ok_or("This is not the address of a site.")?,
-        };
+        let site = site(&url).ok_or("This is not the address of a site.")?;
         let sites = self.list(list);
         if !sites.contains(&site) {
             sites.push(site);
@@ -379,7 +436,28 @@ impl Browser {
         Ok(())
     }
 
+    fn permit(&mut self, typed: &str, kind: Kind, choice: Option<bool>) -> Result<(), String> {
+        if permissions::stored().by_site().contains_key(typed) {
+            self.set_permission(typed, kind, choice);
+            return Ok(());
+        }
+        let url = addresses::parse(typed)
+            .filter(|_| addresses::search_for(typed).is_none())
+            .ok_or("This is not an address.")?;
+        // Others under the same domain can belong to anybody.
+        let site = super::capture::site_for_settings(&url)
+            .ok_or("Only sites with an address that starts with \"https:\" can have this.")?;
+        self.set_permission(&site, kind, choice);
+        Ok(())
+    }
+
     fn remove_from_list(&mut self, list: List, entry: &str) {
+        if matches!(list, List::OwnWords) {
+            spelling::remove(entry);
+            self.servo.spelling_changed();
+            self.shared.are_settings_stale.set(true);
+            return;
+        }
         if matches!(list, List::StartPages) {
             let is_other = |url: &Url| url.as_str() != entry;
             self.settings.start_pages.retain(is_other);
@@ -391,15 +469,10 @@ impl Browser {
 
     fn list_changed(&mut self, list: List) {
         match list {
-            List::StartPages => self.save_settings(),
+            List::StartPages | List::OwnWords => self.save_settings(),
             List::AdsAllowedOn => self.ad_choices_changed(),
             List::PopUpsAllowedOn => self.pop_up_choices_changed(),
-            List::CameraAllowedOn | List::MicrophoneAllowedOn => self.capture_choices_changed(),
-            List::LocalNetworkAllowedOn => {
-                let sites = &self.settings.local_network_allowed_on;
-                self.extensions.allow_local_network_on(sites);
-                self.save_settings();
-            }
+            List::LocalNetworkAllowedOn => self.network_choices_changed(),
         }
     }
 
@@ -475,19 +548,23 @@ impl Browser {
             "tabs_in_order": settings.tabs_in_order,
             "system_frame": settings.system_frame,
             "system_frame_waits": cfg!(not(target_os = "linux")),
+            "spelling": settings.spelling,
+            "own_words": spelling::own_words(),
             "zoom": settings.zoom.unwrap_or(1.0),
             "interface_size": settings.interface_size(),
             "reopen_tabs": settings.reopen_tabs,
             "start_asleep": settings.start_asleep,
             "start_pages": settings.start_pages,
+            "passkeys": passkeys(),
             "ad_blocking": self.ad_blocker.is_on(),
             "ads_allowed_on": settings.ads_allowed_on,
             "pop_up_blocking": self.tabs.blocks_pop_ups.get(),
             "pop_ups_allowed_on": settings.pop_ups_allowed_on,
             "privacy_control": settings.privacy_control.unwrap_or(true),
             "local_network_allowed_on": settings.local_network_allowed_on,
-            "camera_allowed_on": settings.camera_allowed_on,
-            "microphone_allowed_on": settings.microphone_allowed_on,
+            "site_permissions": settings.permissions().by_site(),
+            "location_questions": settings.location_questions.unwrap_or(true),
+            "notification_questions": settings.notification_questions.unwrap_or(true),
             "keep_history": self.keeps_history(),
             "gmail_ahead": settings.gmail_ahead,
             "machine_code_on_disk": settings.machine_code_on_disk != Some(OnDisk::Nothing),
@@ -542,6 +619,10 @@ mod tests {
         assert!(matches!(
             read(r#"{"set":{"start_asleep":true}}"#),
             Ok(Wish::Set(Change::StartAsleep(true)))
+        ));
+        assert!(matches!(
+            read(r#"{"permit":["a.example","location",false]}"#),
+            Ok(Wish::Permit(_, Kind::Location, Some(false)))
         ));
         // A mistake must not become "all of them".
         assert!(read(r#"{"forget":1}"#).is_err());

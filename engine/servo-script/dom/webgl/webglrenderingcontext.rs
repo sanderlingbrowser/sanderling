@@ -368,8 +368,8 @@ impl WebGLRenderingContext {
         }
     }
 
-    pub(crate) fn set_image_key(&self, image_key: ImageKey) {
-        self.droppable.webgl_sender.set_image_key(image_key);
+    pub(crate) fn set_image_key(&self, image_key: ImageKey, proof: u64) {
+        self.droppable.webgl_sender.set_image_key(image_key, proof);
     }
 
     pub(crate) fn update_rendering(&self, canvas_epoch: Epoch) -> bool {
@@ -4377,7 +4377,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
             return self.webgl_error(InvalidOperation);
         }
 
-        if pixels.get_array_type() != Type::Uint8 {
+        if !matches!(pixels.get_array_type(), Type::Uint8 | Type::Uint8Clamped) {
             return self.webgl_error(InvalidOperation);
         }
 

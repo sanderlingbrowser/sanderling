@@ -43,7 +43,7 @@ fn answer(mut stream: TcpStream) {
     let _ = write!(
         stream,
         "HTTP/1.1 {status} X\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
-         Content-Security-Policy: default-src 'self' 'unsafe-inline'\r\nConnection: close\r\n\r\n{body}",
+         Content-Security-Policy: default-src 'self' 'unsafe-inline'; require-trusted-types-for 'script'\r\nConnection: close\r\n\r\n{body}",
         body.len(),
     );
 }

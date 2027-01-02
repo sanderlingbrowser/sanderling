@@ -395,6 +395,9 @@ enum PlaybackPositionWasMoved {
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 struct ShadowTree {
     cue_container: Dom<Element>,
+    /// Sanderling: a `<style>` with what the files of subtitles say about their cues, and its text.
+    cue_styles: Dom<Element>,
+    cue_styles_text: RefCell<String>,
 }
 
 impl UAShadowRoot<ShadowTree> for HTMLMediaElement {
@@ -447,8 +450,13 @@ impl UAShadowRoot<ShadowTree> for HTMLMediaElement {
             warn!("Could not render media controls {:?}", e);
         }
 
+        let cue_styles = self.create_element_in_ua_shadowroot(cx, local_name!("style"));
+        let _ = (shadow_root.upcast::<Node>()).AppendChild(cx, cue_styles.upcast::<Node>());
+
         let _ = self.shadow_tree.borrow_mut().insert(ShadowTree {
             cue_container: cue_container.as_traced(),
+            cue_styles: cue_styles.as_traced(),
+            cue_styles_text: Default::default(),
         });
     }
 
@@ -664,12 +672,28 @@ impl HTMLMediaElement {
         if let Some(ref player) = *self.player.borrow() {
             let player = player.lock().unwrap();
             player.set_out_of_sight(
-                is_silent && self.is_out_of_view.get() && !self.is_read_by_script.get(),
+                is_silent &&
+                    self.is_out_of_view.get() &&
+                    !self.is_read_by_script.get() &&
+                    !self.is_in_small_window(),
             );
             player.set_in_hidden_tab(
-                self.owner_document().is_tab_hidden() && !self.is_read_in_hidden_tab.get(),
+                self.owner_document().is_tab_hidden() &&
+                    !self.is_read_in_hidden_tab.get() &&
+                    !self.is_in_small_window(),
             );
         }
+    }
+
+    fn is_in_small_window(&self) -> bool {
+        self.downcast::<HTMLVideoElement>()
+            .is_some_and(HTMLVideoElement::is_in_small_window)
+    }
+
+    /// Added for Sanderling: hands all pictures from now on to a small window as well.
+    pub(crate) fn set_small_window(&self, small_window: Option<Arc<crate::dom::media::smallwindow::SmallWindow>>) {
+        self.video_renderer.lock().unwrap().set_small_window(small_window);
+        self.update_out_of_sight();
     }
 
     /// Added for Sanderling: the tab has been hidden or shown.
@@ -709,6 +733,9 @@ impl HTMLMediaElement {
 
     pub(crate) fn update_keep_alive(&self) {
         let document = self.owner_document();
+        if let Some(video) = self.downcast::<HTMLVideoElement>() {
+            video.tell_small_window();
+        }
         if self.should_keep_alive() {
             document.register_active_media_element(self);
             // Only those that play hear when the tab is hidden or shown.
@@ -723,6 +750,9 @@ impl HTMLMediaElement {
             return;
         }
         self.paused.set(true);
+        if let Some(video) = self.downcast::<HTMLVideoElement>() {
+            video.update_film_offer();
+        }
         if let Some(ref mut current_fetch_context) = *self.current_fetch_context.borrow_mut() {
             current_fetch_context.cancel(CancelReason::Abort);
         }
@@ -776,6 +806,51 @@ impl HTMLMediaElement {
 
     pub(crate) fn cue_container(&self, cx: &mut JSContext) -> DomRoot<Element> {
         self.shadow_tree(cx).cue_container.as_rooted()
+    }
+
+    /// Sanderling: the rules for the cues of the tracks that show.
+    pub(crate) fn set_cue_styles(&self, cx: &mut JSContext, text: String) {
+        let element = {
+            let shadow_tree = self.shadow_tree(cx);
+            if *shadow_tree.cue_styles_text.borrow() == text {
+                return;
+            }
+            *shadow_tree.cue_styles_text.borrow_mut() = text.clone();
+            shadow_tree.cue_styles.as_rooted()
+        };
+        element
+            .upcast::<Node>()
+            .set_text_content_for_element(cx, Some(DOMString::from(text)));
+    }
+
+    /// Sanderling: draws the cues that are to be seen now, where they are not yet.
+    pub(crate) fn update_cues(&self, cx: &mut JSContext) {
+        let Some(list) = self.text_tracks_list.get() else {
+            return;
+        };
+        let tracks = (list.iter(cx.no_gc())).map(|track| track.as_rooted()).collect();
+        RulesForUpdatingTheTextTrackRendering::WebVTT.run(
+            cx,
+            self,
+            tracks,
+            None,
+            ShouldResetRenderingControls::No,
+        );
+    }
+
+    /// Sanderling: cues may have to come or go though the film did not go on.
+    pub(crate) fn look_for_current_cues(&self, cx: &mut JSContext) {
+        if !self.show_poster.get() {
+            self.time_marches_on(cx, PlaybackPositionWasMoved::ExplicitMove);
+        }
+    }
+
+    /// Sanderling: see [`Self::add_newly_added_cue`].
+    pub(crate) fn add_newly_added_cues(&self, cx: &mut JSContext, cues: &[DomRoot<TextTrackCue>]) {
+        self.newly_introduced_cues
+            .borrow_mut()
+            .extend(cues.iter().map(|cue| Dom::from_ref(&**cue)));
+        self.look_for_current_cues(cx);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#time-marches-on>
@@ -3771,6 +3846,9 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
         // computed value of the IDL attribute.
         if idl_value_changed {
             // Step 4. Queue a media element task given element to
+            if let Some(video) = self.downcast::<HTMLVideoElement>() {
+                video.update_film_offer();
+            }
             // fire an event named volumechange at element.
             self.queue_media_element_task_to_fire_event(atom!("volumechange"));
         }

@@ -34,6 +34,7 @@ pub(super) enum Panel {
     Find,
     Editor,
     Password,
+    Passkey,
     Import,
     Printing,
     /// What the page has asked for.
@@ -164,6 +165,7 @@ impl Browser {
                 let window = self.shown_password_window();
                 window.map(|index| self.password_windows[index].parts())
             }
+            Panel::Passkey => self.shown_passkey_window().map(|window| window.parts()),
             Panel::Import if is_fullscreen => None,
             Panel::Import => self.import.as_ref().map(|dialog| dialog.parts()),
             Panel::Printing => self.printing.as_ref().map(|printing| printing.window.pieces()),
@@ -200,6 +202,9 @@ impl Browser {
         if self.shown_password_window().is_some() {
             return Some(Panel::Password);
         }
+        if self.shown_passkey_window().is_some() {
+            return Some(Panel::Passkey);
+        }
         let is_elsewhere = self.side_panel.is_focused() || self.has_devtools_focus();
         (self.start_page.is_some() && !is_elsewhere).then_some(Panel::Start)
     }
@@ -220,6 +225,7 @@ impl Browser {
                 let window = self.shown_password_window()?;
                 Some(self.password_windows[window].focused())
             }
+            Panel::Passkey => self.shown_passkey_window()?.part_with_keys(),
             Panel::Overlay => {
                 let overlay = self.shown_overlay()?;
                 // Enter alone never lets a page see or hear.
@@ -824,6 +830,7 @@ impl Browser {
                 target,
                 Target::Menu
                     | Target::Shield
+                    | Target::Site
                     | Target::Update
                     | Target::Downloads
                     | Target::MoreBookmarks
@@ -933,6 +940,7 @@ impl Browser {
             Panel::Find => _ = browser.press_on_find_bar(),
             Panel::Editor => _ = browser.press_on_panels(button),
             Panel::Password => browser.press_on_password_window(),
+            Panel::Passkey => browser.press_on_passkey_window(),
             Panel::Import => browser.click_import(),
             Panel::Printing => browser.click_printing(),
             // A part of a list can be out of sight, where no click gets.

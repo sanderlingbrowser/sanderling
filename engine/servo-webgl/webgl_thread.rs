@@ -78,7 +78,7 @@ struct ContextData {
     image_key: Option<ImageKey>,
 }
 
-pub(crate) fn image_descriptor([width, height]: [i32; 2], alpha: bool) -> ImageDescriptor {
+pub fn image_descriptor([width, height]: [i32; 2], alpha: bool) -> ImageDescriptor {
     let mut flags = ImageDescriptorFlags::empty();
     flags.set(ImageDescriptorFlags::IS_OPAQUE, !alpha);
     ImageDescriptor {
@@ -225,8 +225,8 @@ impl WebGLThread {
                     }
                 }));
             },
-            WebGLMsg::SetImageKey(ctx_id, image_key) => {
-                self.handle_set_image_key(ctx_id, image_key);
+            WebGLMsg::SetImageKey(ctx_id, image_key, proof) => {
+                self.handle_set_image_key(ctx_id, image_key, proof);
             },
             WebGLMsg::ResizeContext(ctx_id, size, sender) => {
                 let _ = sender.send(self.resize_webgl_context(ctx_id, size));
@@ -452,7 +452,7 @@ impl WebGLThread {
         }
     }
 
-    fn handle_set_image_key(&mut self, context_id: WebGLContextId, key: ImageKey) {
+    fn handle_set_image_key(&mut self, context_id: WebGLContextId, key: ImageKey, proof: u64) {
         // Nothing has been made for the key yet, so there is nothing to give back.
         let Some(data) = self.contexts.get_mut(&context_id) else {
             return;
@@ -460,12 +460,12 @@ impl WebGLThread {
         let before = data.image_key.replace(key);
         let (size, alpha) = (data.gl.drawing_buffer_size(), data.attributes.alpha);
         self.messenger
-            .tell(move |painter| painter.add_image(context_id, key, before, size, alpha));
+            .tell(move |painter| painter.add_image(context_id, key, proof, before, size, alpha));
     }
 }
 
 /// Helper function to create a `ImageData::External` instance.
-pub(crate) fn external_image_data(context_id: WebGLContextId) -> SerializableImageData {
+pub fn external_image_data(context_id: WebGLContextId) -> SerializableImageData {
     let kind = if RECTANGLES {
         ImageBufferKind::TextureRect
     } else {

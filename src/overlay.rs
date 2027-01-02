@@ -5,6 +5,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use sanderling::extensions::{MenuEntry, MenuKind};
+use sanderling::spelling;
 use serde_json::Value;
 use servo::{
     ContextMenu, ContextMenuAction, ContextMenuElementInformation,
@@ -21,6 +22,7 @@ use crate::canvas::Canvas;
 use crate::color_picker::{self, ColorPicker};
 use crate::menu::{ARROW_RIGHT, CHECK};
 use crate::parts::{Kind, Part, RowState};
+use crate::permissions;
 use crate::question::{self, Consent, Question};
 use crate::screen_chooser::{Picked, ScreenChooser};
 use crate::strip::{self, Colors, draw_lines, rounded, scaled};
@@ -63,6 +65,8 @@ pub enum Outcome {
     Closed,
     /// Closed, and this is to open in a new tab.
     Open(Url),
+    /// Closed, and this word is one of the user's own.
+    AddWord(String),
     /// The same for a search, which the user wants to see at once.
     Search(Url),
     /// The same in a new window, which can be a private one.
@@ -83,6 +87,8 @@ pub enum Outcome {
     /// Closed, and this is what the user says to a page that wants devices. The numbers are those of
     /// the devices that were chosen, one for each kind.
     Consent(WebViewId, Consent, Vec<usize>),
+    /// Closed, and this is what the user says to a page that wants something else.
+    Permit(WebViewId, permissions::Kind, Consent),
     /// Closed, and the page gets the screen or window with this number, or none.
     Share(WebViewId, Option<usize>),
 }
@@ -124,6 +130,9 @@ enum Action {
     CopyPicture,
     SearchText,
     SearchPicture,
+    /// Puts a word in place of a misspelled one, by its index in the suggestions.
+    Correct(usize),
+    AddWord,
     /// Puts the address of a video or sound into the clipboard.
     CopyAddress(Saved),
     /// An item of an extension, by its index. A group opens and closes.
@@ -200,6 +209,8 @@ enum Content {
         open: Vec<usize>,
         /// How many rows come before those of extensions.
         own_rows: usize,
+        /// For a misspelled word.
+        suggestions: Vec<String>,
     },
     Color {
         control: servo::ColorPicker,
@@ -313,6 +324,13 @@ impl Overlay {
                         sign: None,
                     });
                 }
+                let suggestions = match &menu.element_info().misspelled {
+                    Some(word) => spelling::suggest(word),
+                    None => Vec::new(),
+                };
+                if menu.element_info().misspelled.is_some() {
+                    rows.splice(0..0, spelling_rows(&suggestions));
+                }
                 if !entries.is_empty() {
                     rows.push(menu_row(&ContextMenuItem::Separator));
                 }
@@ -334,6 +352,7 @@ impl Overlay {
                     entries,
                     open: Vec::new(),
                     own_rows,
+                    suggestions,
                 };
                 (content, place)
             }
@@ -428,11 +447,27 @@ impl Overlay {
         matches!(self.content, Some(Content::Question(_)))
     }
 
-    /// Whether the page waits for a camera, a microphone or a screen.
+    /// Whether the page waits for something that the user has to allow.
     pub fn is_consent(&self) -> bool {
         match &self.content {
             Some(Content::Question(asked)) => asked.is_consent(),
             content => matches!(content, Some(Content::Screens(_))),
+        }
+    }
+
+    /// The same only about devices and screens.
+    pub fn asks_for_devices(&self) -> bool {
+        match &self.content {
+            Some(Content::Question(asked)) => asked.asks_for_devices(),
+            content => matches!(content, Some(Content::Screens(_))),
+        }
+    }
+
+    /// What else the page waits for.
+    pub fn permission(&self) -> Option<permissions::Kind> {
+        match &self.content {
+            Some(Content::Question(asked)) => asked.permission(),
+            _ => None,
         }
     }
 
@@ -905,6 +940,23 @@ impl Overlay {
                     return Outcome::Search(url);
                 }
             }
+            (
+                Some(Content::Menu {
+                    menu, suggestions, ..
+                }),
+                Some(Action::Correct(index)),
+            ) => {
+                if let Some(word) = suggestions.into_iter().nth(index) {
+                    menu.correct_spelling(word);
+                }
+            }
+            (Some(Content::Menu { menu, .. }), Some(Action::AddWord)) => {
+                let word = menu.element_info().misspelled.clone();
+                menu.dismiss();
+                if let Some(word) = word {
+                    return Outcome::AddWord(word);
+                }
+            }
             (Some(Content::Menu { menu, .. }), Some(Action::CopyAddress(what))) => {
                 let info = menu.element_info().clone();
                 menu.dismiss();
@@ -968,6 +1020,7 @@ impl Overlay {
             entries,
             open,
             own_rows,
+            ..
         }) = &mut self.content
         else {
             return;
@@ -1189,6 +1242,25 @@ fn option_row(option: &SelectElementOption, is_indented: bool) -> Row {
         is_indented,
         sign: None,
     }
+}
+
+/// The first rows of the menu for a misspelled word.
+fn spelling_rows(suggestions: &[String]) -> Vec<Row> {
+    let row = |label: &str, action| Row {
+        label: short(label),
+        action,
+        is_indented: false,
+        sign: None,
+    };
+    let mut rows: Vec<_> = (suggestions.iter().enumerate())
+        .map(|(index, word)| row(word, Action::Correct(index)))
+        .collect();
+    if rows.is_empty() {
+        rows.push(row("No suggestions", Action::None));
+    }
+    rows.push(row("Add to dictionary", Action::AddWord));
+    rows.push(menu_row(&ContextMenuItem::Separator));
+    rows
 }
 
 /// Puts each item after the last one about the same thing, and the page after the ways to go. The

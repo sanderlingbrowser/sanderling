@@ -115,6 +115,9 @@ jobs:
       - run: cargo test --release --locked -p sanderling-updater comes_and_goes -- --ignored
       # Uses the key of a real Windows account.
       - run: cargo test --release --locked -p sanderling-vault -p sanderling-store
+      # The system's own location service, which most likely says no here.
+      - run: cargo test --release --locked -p sanderling-location
+      - run: cargo run --release --locked -p sanderling-location --example ask
       - name: Check that what the browser keeps is encrypted
         if: ${{ !cancelled() }}
         timeout-minutes: 8

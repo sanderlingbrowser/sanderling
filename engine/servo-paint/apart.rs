@@ -773,10 +773,12 @@ impl webrender_api::ExternalImageHandler for Images {
         self.locked = self.images.get(&id);
         if self.locked.is_none() {
             let (source, size) = self.canvases.lock(id.0);
-            let (width, height) = (size.width as f32, size.height as f32);
+            let webrender_api::ExternalImageSource::NativeTexture(texture) = source else {
+                unreachable!("pictures of canvases are textures");
+            };
             return webrender_api::ExternalImage {
-                uv: webrender_api::units::TexelRect::new(0.0, height, width, 0.0),
-                source,
+                uv: paint_api::rows(size, self.canvases.is_upright(id.0)),
+                source: webrender_api::ExternalImageSource::NativeTexture(texture),
             };
         }
         webrender_api::ExternalImage {

@@ -50,6 +50,8 @@ use crate::dom::offscreencanvasrenderingcontext2d::OffscreenCanvasRenderingConte
 use crate::dom::promise::Promise;
 #[cfg(feature = "webgl")]
 use crate::dom::types::{WebGLRenderingContext, Window};
+#[cfg(feature = "webgpu")]
+use crate::dom::webgpu::gpucanvascontext::GPUCanvasContext;
 #[cfg(feature = "webgl")]
 use crate::dom::webgl::webgl2renderingcontext::WebGL2RenderingContext;
 
@@ -72,7 +74,7 @@ pub(crate) struct OffscreenCanvas {
     /// Added for Sanderling: the image that the placeholder shows, if this canvas was transferred,
     /// mostly to a worker. The canvas element owns it.
     #[no_trace]
-    placeholder_key: Cell<Option<ImageKey>>,
+    placeholder_key: Cell<Option<(ImageKey, u64)>>,
 
     /// Added for Sanderling: a task is on its way that shows what was drawn.
     will_present: Cell<bool>,
@@ -118,12 +120,19 @@ impl OffscreenCanvas {
 
     fn present(&self) {
         self.will_present.set(false);
-        let Some(image_key) = self.placeholder_key.get() else {
+        let Some((image_key, proof)) = self.placeholder_key.get() else {
             return;
         };
         // TODO: `bitmaprenderer`.
-        if let Some(OffscreenRenderingContext::Context2d(context)) = &*self.context.borrow() {
-            context.send_canvas_command_immediate(CanvasCommand::Present(image_key));
+        match &*self.context.borrow() {
+            Some(OffscreenRenderingContext::Context2d(context)) => {
+                context.send_canvas_command_immediate(CanvasCommand::Present(image_key));
+            },
+            #[cfg(feature = "webgpu")]
+            Some(OffscreenRenderingContext::WebGPU(context)) => {
+                context.present_in_image(image_key, proof)
+            },
+            _ => {},
         }
     }
 
@@ -321,6 +330,29 @@ impl OffscreenCanvas {
             })
     }
 
+    /// <https://gpuweb.github.io/gpuweb/#canvas-rendering>
+    #[cfg(feature = "webgpu")]
+    fn get_or_init_webgpu_context(
+        &self,
+        cx: &mut js::context::JSContext,
+    ) -> Option<DomRoot<GPUCanvasContext>> {
+        if let Some(ctx) = self.context() {
+            return match *ctx {
+                OffscreenRenderingContext::WebGPU(ref ctx) => Some(DomRoot::from_ref(ctx)),
+                _ => None,
+            };
+        }
+        let global = self.global();
+        let channel = GPUCanvasContext::request_channel(&global)?;
+        let canvas =
+            RootedHTMLCanvasElementOrOffscreenCanvas::OffscreenCanvas(DomRoot::from_ref(self));
+        let context = GPUCanvasContext::new(cx, &global, &canvas, channel);
+        *self.context.safe_borrow_mut(cx.no_gc()) =
+            Some(OffscreenRenderingContext::WebGPU(Dom::from_ref(&*context)));
+        self.connect_context_to_placeholder(cx.no_gc());
+        Some(context)
+    }
+
     pub(crate) fn placeholder(&self) -> Option<DomRoot<HTMLCanvasElement>> {
         self.placeholder
             .as_ref()
@@ -458,6 +490,8 @@ impl OffscreenCanvasMethods<crate::DomTypeHolder> for OffscreenCanvas {
             #[cfg(feature = "webgl")]
             OffscreenRenderingContextId::Webgl2 |
             OffscreenRenderingContextId::Experimental_webgl2 => "webgl2",
+            #[cfg(feature = "webgpu")]
+            OffscreenRenderingContextId::Webgpu => "webgpu",
         };
         let options = ContextOptions::new(cx, id, options)?;
 
@@ -468,6 +502,12 @@ impl OffscreenCanvasMethods<crate::DomTypeHolder> for OffscreenCanvas {
         }
 
         let Some(options) = options else {
+            // Only WebGPU has no options.
+            #[cfg(feature = "webgpu")]
+            return Ok(self
+                .get_or_init_webgpu_context(cx)
+                .map(RootedOffscreenRenderingContext::GPUCanvasContext));
+            #[cfg(not(feature = "webgpu"))]
             return Ok(None);
         };
         Ok(match options {

@@ -1,0 +1,27 @@
+name = "sanderling-push"
+main = "build/index.js"
+compatibility_date = "2026-12-01"
+
+[build]
+command = "worker-build --release"
+
+[vars]
+ORIGIN = "https://push.sanderlingbrowser.com"
+
+# `wrangler secret put ADDRESS_KEY`: 32 random bytes, made as README.md says. A new one ends all addresses.
+
+[[durable_objects.bindings]]
+name = "MAILBOXES"
+class_name = "Mailbox"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Mailbox"]
+
+[[ratelimits]]
+name = "CONNECTIONS"
+namespace_id = "1001"
+simple = { limit = 60, period = 60 }
+
+[observability]
+enabled = false

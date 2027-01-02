@@ -72,7 +72,7 @@ fn write_line(node: &Node, has_focus: bool, line: &mut String) -> std::fmt::Resu
         write!(line, " placeholder={}", quoted(placeholder))?;
     }
     if let Some(level) = node.level() {
-        write!(line, " level={level}")?;
+        write!(line, " level={}", level.saturating_add(1))?;
     }
     match node.toggled() {
         // As in `aria-pressed`.

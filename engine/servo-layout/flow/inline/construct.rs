@@ -35,7 +35,9 @@ use crate::dom_traversal::{BoxTreeString, NodeAndStyleInfo};
 use crate::flow::BlockLevelBox;
 use crate::flow::float::FloatBox;
 use crate::flow::inline::text_run::SharedTextRunData;
-use crate::flow::inline::text_transform::{OffsetMap, TextTransformationIterator};
+use crate::flow::inline::text_transform::{
+    OffsetMap, TextTransformationIterator, stays_the_same,
+};
 use crate::formatting_contexts::IndependentFormattingContext;
 use crate::positioned::AbsolutelyPositionedBox;
 use crate::style_ext::{
@@ -439,12 +441,30 @@ impl InlineFormattingContextBuilder {
         let white_space_collapse = info.style.get_white_space_collapse();
         let mut character_count = Utf32CodeUnits(0);
         let mut new_text = String::with_capacity(text.len());
-        for iteration in TextTransformationIterator::new(
-            &text,
-            &info.style,
-            self.last_inline_box_ended_with_collapsible_white_space,
-            self.on_word_boundary,
-        ) {
+        // Sanderling: most text is taken over as it is, without a look at each character.
+        let trims_white_space = self.last_inline_box_ended_with_collapsible_white_space;
+        let stays_the_same = stays_the_same(&text, &info.style, trims_white_space);
+        if stays_the_same && !text.is_empty() {
+            new_text.push_str(&text);
+            character_count = Utf32CodeUnits(text.len() as u32);
+            offset_map.push_range(character_count, character_count);
+            self.is_empty = self.is_empty &&
+                match white_space_collapse {
+                    WhiteSpaceCollapse::Collapse | WhiteSpaceCollapse::PreserveBreaks => {
+                        text.bytes().all(|byte| byte == b' ')
+                    },
+                    _ => false,
+                };
+        }
+        let iterations = (!stays_the_same).then(|| {
+            TextTransformationIterator::new(
+                &text,
+                &info.style,
+                trims_white_space,
+                self.on_word_boundary,
+            )
+        });
+        for iteration in iterations.into_iter().flatten() {
             offset_map.push_iteration(&iteration);
             for &character in iteration.characters() {
                 character_count.0 += 1;
@@ -502,6 +522,10 @@ impl InlineFormattingContextBuilder {
         self.text_segments.push(new_text);
 
         let current_inline_styles = self.shared_inline_styles();
+        let misspellings = match info.node.is_text_node() {
+            true => info.node.misspellings(),
+            false => None,
+        };
         let box_slot = info.node.is_text_node().then(|| info.node.box_slot());
         let text_run = ArcRefCell::new(TextRun::new(
             info.into(),
@@ -512,6 +536,8 @@ impl InlineFormattingContextBuilder {
                 original_offset: original_size_before,
                 selection: AtomicRefCell::new(selection),
                 has_selection: selection.is_some().into(),
+                has_misspellings: misspellings.is_some().into(),
+                misspellings: AtomicRefCell::new(misspellings),
                 needs_caret_placeholder,
                 paints_caret: info.node.text_node_paints_caret().into(),
                 offset_map: self.offset_map.clone(),

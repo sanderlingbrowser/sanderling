@@ -4,6 +4,7 @@
 
 //! The interface to the `paint` crate, which helps to break dependency cycles.
 
+use std::collections::VecDeque;
 use std::hash::{BuildHasher, RandomState};
 use std::fmt::{Debug, Error, Formatter};
 
@@ -180,8 +181,9 @@ pub enum PaintMessage {
     /// Create a new image key. The result will be returned via the
     /// provided channel sender.
     GenerateImageKey(WebViewId, GenericSender<ImageKey>),
-    /// Sanderling: the same for a canvas with WebGL. The process with WebGL gets no other names.
-    GenerateWebGLImageKey(WebViewId, GenericSender<ImageKey>),
+    /// Sanderling: the same for a canvas with WebGL or WebGPU. Their processes get no other names.
+    /// The number proves that it got this one, see [`WebRenderExternalImageIdManager::expect_webgl_key`].
+    GenerateWebGLImageKey(WebViewId, Drawer, GenericSender<(ImageKey, u64)>),
     /// Sanderling: create this many image keys, but at most [`MAX_IMAGE_KEYS`].
     GenerateImageKeys(WebViewId, usize, GenericSender<Vec<ImageKey>>),
     /// The same as the above but it will be forwarded to the pipeline instead
@@ -427,11 +429,16 @@ impl CrossProcessPaintApi {
         receiver.recv().ok()
     }
 
-    /// Added for Sanderling: create an image key for WebGL. Blocks until it is available.
-    pub fn generate_webgl_image_key_blocking(&self, webview_id: WebViewId) -> Option<ImageKey> {
+    /// Added for Sanderling: create an image key for WebGL, with its proof. Blocks until it is
+    /// available.
+    pub fn generate_webgl_image_key_blocking(
+        &self,
+        webview_id: WebViewId,
+        drawer: Drawer,
+    ) -> Option<(ImageKey, u64)> {
         let (sender, receiver) = generic_channel::channel()?;
         self.0
-            .send(PaintMessage::GenerateWebGLImageKey(webview_id, sender))
+            .send(PaintMessage::GenerateWebGLImageKey(webview_id, drawer, sender))
             .ok()?;
         receiver.recv().ok()
     }
@@ -601,6 +608,10 @@ impl CrossProcessPaintApi {
 pub trait WebRenderExternalImageApi {
     fn lock(&mut self, id: u64) -> (ExternalImageSource<'_>, UntypedSize2D<i32>);
     fn unlock(&mut self, id: u64);
+    /// Sanderling: whether the first row of what `lock` has returned is the top one.
+    fn is_upright(&self, _id: u64) -> bool {
+        false
+    }
 }
 
 /// Type of WebRender External Image Handler.
@@ -642,12 +653,32 @@ struct WebRenderExternalImageIdManagerInner {
     /// Id generator for the next external image identifier.
     next_image_id: u64,
     secret: RandomState,
-    /// Sanderling: names of images for WebGL that it has not used yet.
-    webgl_keys: FxHashSet<ImageKey>,
+    /// Sanderling: names of images for WebGL and WebGPU that they have not used yet.
+    webgl_keys: FxHashMap<ImageKey, Drawer>,
+    /// Sanderling: names of the images that WebGPU has made, until they are deleted.
+    webgpu_keys: FxHashSet<ImageKey>,
+    /// Sanderling: names of their images that are gone, oldest first.
+    gone_webgl_keys: VecDeque<ImageKey>,
+}
+
+impl WebRenderExternalImageIdManagerInner {
+    /// The text keeps these apart from the names of external images, which have the same secret.
+    fn proof(&self, key: &ImageKey) -> u64 {
+        self.secret.hash_one(("image for WebGL", key))
+    }
+}
+
+/// Sanderling: who makes an image, in a process that is not trusted.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum Drawer {
+    WebGl,
+    WebGpu,
 }
 
 /// Sanderling: far more than a page has canvases that are just being made.
 const MOST_WEBGL_KEYS: usize = 16384;
+/// Sanderling: pages hear soon that an image is gone. This only keeps the memory for it small.
+const MOST_GONE_WEBGL_KEYS: usize = 2 * MOST_WEBGL_KEYS;
 
 #[derive(Default, Clone)]
 pub struct WebRenderExternalImageIdManager(Arc<RwLock<WebRenderExternalImageIdManagerInner>>);
@@ -668,17 +699,68 @@ impl WebRenderExternalImageIdManager {
         key
     }
 
-    /// Sanderling: WebGL may make an image with this name, once.
-    pub fn expect_webgl_key(&self, key: ImageKey) {
+    /// Sanderling: WebGL or WebGPU may make an image with this name, once, and with the proof that this
+    /// returns. Only the page that the name is for gets it.
+    pub fn expect_webgl_key(&self, key: ImageKey, drawer: Drawer) -> u64 {
         let mut inner = self.0.write();
         if inner.webgl_keys.len() < MOST_WEBGL_KEYS {
-            inner.webgl_keys.insert(key);
+            inner.webgl_keys.insert(key, drawer);
         }
+        inner.proof(&key)
     }
 
-    /// Sanderling: whether WebGL may make an image with this name. After that it may not again.
-    pub fn take_webgl_key(&self, key: &ImageKey) -> bool {
-        self.0.write().webgl_keys.remove(key)
+    /// Sanderling: whether they may make an image with this name. After that it may not again.
+    /// A wrong proof changes nothing for the page that the name is for.
+    pub fn take_webgl_key(&self, key: &ImageKey, proof: u64) -> bool {
+        let mut inner = self.0.write();
+        if inner.proof(key) != proof {
+            return false;
+        }
+        let drawer = inner.webgl_keys.remove(key);
+        if drawer == Some(Drawer::WebGpu) {
+            inner.webgpu_keys.insert(*key);
+        }
+        drawer.is_some()
+    }
+
+    /// Sanderling: whether there still is an image with this name that WebGPU has made.
+    pub fn is_webgpu_key(&self, key: &ImageKey) -> bool {
+        self.0.read().webgpu_keys.contains(key)
+    }
+
+    /// Sanderling: an image with this name is gone. Those of canvases that were transferred to a
+    /// worker can also end without a drawing of WebGPU.
+    pub fn forget_webgl_key(&self, key: &ImageKey) {
+        let inner = self.0.read();
+        if inner.webgl_keys.is_empty() && inner.webgpu_keys.is_empty() {
+            return;
+        }
+        drop(inner);
+        let mut inner = self.0.write();
+        inner.webgl_keys.remove(key);
+        inner.webgpu_keys.remove(key);
+    }
+
+    /// Sanderling: the process with WebGL has ended. Takes the names that it has not used, and
+    /// never will. Those for WebGPU stay, as each site has a process of its own for that.
+    pub fn take_unused_webgl_keys(&self) -> Vec<ImageKey> {
+        let keys = &mut self.0.write().webgl_keys;
+        keys.extract_if(|_, drawer| *drawer == Drawer::WebGl).map(|(key, _)| key).collect()
+    }
+
+    /// Sanderling: no picture will come for this image any more. This has to be known before the
+    /// image is deleted: a page can still say after that that it waits for a picture.
+    pub fn webgl_key_is_gone(&self, key: ImageKey) {
+        let gone = &mut self.0.write().gone_webgl_keys;
+        if gone.len() >= MOST_GONE_WEBGL_KEYS {
+            gone.pop_front();
+        }
+        gone.push_back(key);
+    }
+
+    /// Sanderling: whether it makes no sense to wait for a picture for this image.
+    pub fn is_gone_webgl_key(&self, key: &ImageKey) -> bool {
+        self.0.read().gone_webgl_keys.contains(key)
     }
 
     pub fn remove(&mut self, key: &ExternalImageId) {
@@ -755,13 +837,14 @@ impl ExternalImageHandler for WebRenderExternalImageHandlers {
             .expect("Tried to get unknown external image");
         match handler_type {
             WebRenderImageHandlerType::WebGl => {
-                let (source, size) = self.webgl_handler.as_mut().unwrap().lock(key.0);
+                let handler = self.webgl_handler.as_mut().unwrap();
+                let (source, size) = handler.lock(key.0);
                 let texture_id = match source {
                     ExternalImageSource::NativeTexture(b) => b,
                     _ => panic!("Wrong type"),
                 };
                 ExternalImage {
-                    uv: TexelRect::new(0.0, size.height as f32, size.width as f32, 0.0),
+                    uv: rows(size, handler.is_upright(key.0)),
                     source: ExternalImageSource::NativeTexture(texture_id),
                 }
             },
@@ -811,6 +894,16 @@ impl ExternalImageHandler for WebRenderExternalImageHandlers {
             },
             WebRenderImageHandlerType::Shared => self.locked_shared_image = None,
         };
+    }
+}
+
+/// Sanderling: where a texture has its corners, if its first row is the top or the bottom one.
+pub fn rows(size: UntypedSize2D<i32>, upright: bool) -> TexelRect {
+    let (width, height) = (size.width as f32, size.height as f32);
+    if upright {
+        TexelRect::new(0.0, 0.0, width, height)
+    } else {
+        TexelRect::new(0.0, height, width, 0.0)
     }
 }
 
@@ -945,5 +1038,40 @@ impl PinchZoomInfos {
             zoom_factor: Scale::identity(),
             rect: Rect::from_size(size),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use webrender_api::IdNamespace;
+
+    use super::*;
+
+    #[test]
+    fn names_for_webgl_need_their_proof() {
+        let names = WebRenderExternalImageIdManager::default();
+        let [mine, other] = [1, 2].map(|number| ImageKey::new(IdNamespace(1), number));
+        let (proof, proof_of_other) = (names.expect_webgl_key(mine, Drawer::WebGl), names.expect_webgl_key(other, Drawer::WebGl));
+        assert!(!names.take_webgl_key(&other, proof));
+        assert!(!names.take_webgl_key(&other, 0));
+        assert!(names.take_webgl_key(&other, proof_of_other));
+        assert!(!names.take_webgl_key(&other, proof_of_other), "only once");
+        assert!(names.take_webgl_key(&mine, proof));
+        let unused = ImageKey::new(IdNamespace(1), 3);
+        names.expect_webgl_key(unused, Drawer::WebGl);
+        let of_webgpu = ImageKey::new(IdNamespace(1), 4);
+        let proof_of_webgpu = names.expect_webgl_key(of_webgpu, Drawer::WebGpu);
+        assert_eq!(names.take_unused_webgl_keys(), [unused]);
+        assert!(!names.is_gone_webgl_key(&unused));
+        names.webgl_key_is_gone(unused);
+        assert!(names.is_gone_webgl_key(&unused) && !names.is_gone_webgl_key(&mine));
+        assert!(!names.is_webgpu_key(&of_webgpu));
+        assert!(names.take_webgl_key(&of_webgpu, proof_of_webgpu), "WebGL's end takes only its own");
+        assert!(names.is_webgpu_key(&of_webgpu) && !names.is_webgpu_key(&mine));
+        names.forget_webgl_key(&of_webgpu);
+        assert!(!names.is_webgpu_key(&of_webgpu));
+        // Another browser has other proofs.
+        let elsewhere = WebRenderExternalImageIdManager::default();
+        assert_ne!(elsewhere.expect_webgl_key(mine, Drawer::WebGl), proof);
     }
 }

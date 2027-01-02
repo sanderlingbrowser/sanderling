@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use servo::WebViewId;
 use servo::accesskit::{
-    Action, ActionData, ActionRequest, Affine, Live, Node, NodeId, Role, TextPosition,
+    Action, ActionData, ActionRequest, Affine, Live, Node, NodeId, Rect, Role, TextPosition,
     TextSelection, TreeId, TreeInfo as About, TreeUpdate,
 };
 
@@ -200,6 +200,8 @@ impl Trees {
             count: 0,
             documents: HashMap::new(),
             ids: Vec::new(),
+            last: None,
+            has_words: false,
         };
         let shift = Affine::translate(place.corner);
         let roots = walk.go(self, news, page, shift);
@@ -289,6 +291,10 @@ struct Walk<'a> {
     /// The part of each document that stands for all of it.
     documents: HashMap<TreeId, NodeId>,
     ids: Vec<NodeId>,
+    /// The last piece of text, for as long as it can still turn out to end its line.
+    last: Option<(NodeId, Node)>,
+    /// Whether there is anything to read on the line so far.
+    has_words: bool,
 }
 
 /// A node whose children are still to come.
@@ -296,8 +302,18 @@ struct Open {
     /// None if its children go to the one above, as it says nothing itself.
     node: Option<(NodeId, Node)>,
     children: Vec<NodeId>,
-    /// Those still to come, the last one first, with the tree they are in.
-    waiting: Vec<(TreeId, NodeId, Option<Affine>)>,
+    /// Those still to come, the last one first.
+    waiting: Vec<Next>,
+    /// Whether what comes after it is on another line.
+    ends_line: bool,
+}
+
+struct Next {
+    tree: TreeId,
+    id: NodeId,
+    shift: Option<Affine>,
+    /// Where what is around it is, for text, which has no place of its own.
+    around: Option<Rect>,
 }
 
 impl Walk<'_> {
@@ -312,19 +328,28 @@ impl Walk<'_> {
         let mut open = vec![Open {
             node: None,
             children: Vec::new(),
-            waiting: vec![(self.top, root, Some(shift))],
+            waiting: vec![Next {
+                tree: self.top,
+                id: root,
+                shift: Some(shift),
+                around: None,
+            }],
+            ends_line: true,
         }];
         let mut depth = 0;
         loop {
             let last = open.last_mut()?;
-            if let Some((tree, id, shift)) = last.waiting.pop() {
-                if let Some(next) = self.open(trees, news, page, tree, id, shift, depth) {
+            if let Some(next) = last.waiting.pop() {
+                if let Some(next) = self.open(trees, news, page, next, depth) {
                     depth += usize::from(next.node.is_some());
                     open.push(next);
                 }
                 continue;
             }
             let done = open.pop()?;
+            if done.ends_line {
+                self.end_line(trees, news);
+            }
             let children = match done.node {
                 Some((id, mut node)) => {
                     depth -= 1;
@@ -343,17 +368,20 @@ impl Walk<'_> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn open(
         &mut self,
         trees: &mut Trees,
         news: &mut News,
         page: &Page,
-        tree_id: TreeId,
-        id: NodeId,
-        shift: Option<Affine>,
+        next: Next,
         depth: usize,
     ) -> Option<Open> {
+        let Next {
+            tree: tree_id,
+            id,
+            shift,
+            around,
+        } = next;
         let tree = page.trees.get(&tree_id)?;
         let from = tree.nodes.get(&id)?;
         self.count += 1;
@@ -367,24 +395,30 @@ impl Walk<'_> {
         let origin = Origin::Page(self.webview, tree_id, id);
         if from.role() == Role::TextRun {
             let words = from.value().filter(|words| !words.is_empty())?;
-            let runs = self.add_runs(trees, news, tree_id, id, words, from);
+            let runs = self.add_runs(trees, news, (tree_id, id), words, around, false);
             if words.trim().is_empty() {
                 // Only for reading on over it.
                 return Some(Open {
                     node: None,
                     children: runs,
                     waiting: Vec::new(),
+                    ends_line: false,
                 });
             }
             let mut node = Node::new(Role::Label);
             node.set_value(words);
+            if let Some(around) = around {
+                node.set_bounds(around);
+            }
             return Some(Open {
                 node: Some((trees.number(origin), node)),
                 children: runs,
                 waiting: Vec::new(),
+                ends_line: false,
             });
         }
         let mut node = sound(from);
+        let around = node.bounds().or(around.filter(|_| shift.is_none()));
         if let Some(shift) = shift {
             let own = node.transform().copied().unwrap_or(Affine::IDENTITY);
             node.set_transform(shift * own);
@@ -394,6 +428,10 @@ impl Walk<'_> {
         let mut waiting: Vec<_> = Vec::new();
         let tag = from.html_tag().unwrap_or_default();
         let is_box = matches!(tag, "input" | "textarea");
+        let ends_line = from.is_line_breaking_object() || shift.is_some() || tag == "br";
+        if ends_line {
+            self.end_line(trees, news);
+        }
         let frame = from
             .tree_id()
             .filter(|frame| !self.seen.contains_key(frame));
@@ -401,12 +439,17 @@ impl Walk<'_> {
             let corner = (from.bounds()).map_or((0.0, 0.0), |bounds| (bounds.x0, bounds.y0));
             if let Some(root) = page.trees.get(&frame).and_then(|tree| tree.root) {
                 let shift = Affine::translate(finite(corner));
-                waiting.push((frame, root, Some(shift)));
+                waiting.push(Next {
+                    tree: frame,
+                    id: root,
+                    shift: Some(shift),
+                    around: None,
+                });
             }
         } else if is_box && is_field(from.role()) {
             // What the browser itself has put in there says the same again.
             let words = from.value().unwrap_or_default();
-            children = self.add_runs(trees, news, tree_id, id, words, from);
+            children = self.add_runs(trees, news, (tree_id, id), words, around, true);
             if let Some(selection) = from.text_selection() {
                 let runs = text::runs(words);
                 let position = |end: &TextPosition| {
@@ -426,7 +469,12 @@ impl Walk<'_> {
                 .children()
                 .iter()
                 .rev()
-                .map(|child| (tree_id, *child, None))
+                .map(|child| Next {
+                    tree: tree_id,
+                    id: *child,
+                    shift: None,
+                    around,
+                })
                 .collect();
         }
         if matches!(
@@ -460,17 +508,29 @@ impl Walk<'_> {
             node,
             children,
             waiting,
+            ends_line,
         })
+    }
+
+    /// Programs take everything up to a line break for one paragraph.
+    fn end_line(&mut self, trees: &mut Trees, news: &mut News) {
+        let Some((id, mut node)) = self.last.take() else {
+            return;
+        };
+        if std::mem::take(&mut self.has_words) {
+            text::end_line(&mut node);
+        }
+        trees.add(news, id, node);
     }
 
     fn add_runs(
         &mut self,
         trees: &mut Trees,
         news: &mut News,
-        tree: TreeId,
-        id: NodeId,
+        (tree, id): (TreeId, NodeId),
         words: &str,
-        from: &Node,
+        around: Option<Rect>,
+        is_field: bool,
     ) -> Vec<NodeId> {
         let runs = text::runs(words);
         let ids: Vec<_> = (runs.iter())
@@ -478,8 +538,8 @@ impl Walk<'_> {
             .collect();
         for (index, run) in runs.iter().enumerate() {
             let mut node = text::node(run);
-            if let Some(bounds) = from.bounds() {
-                node.set_bounds(bounds);
+            if let Some(around) = around {
+                node.set_bounds(around);
             }
             if run.goes_on
                 && let Some(next) = ids.get(index + 1)
@@ -489,7 +549,16 @@ impl Walk<'_> {
             if index > 0 && runs[index - 1].goes_on {
                 node.set_previous_on_line(ids[index - 1]);
             }
-            trees.add(news, ids[index], node);
+            if is_field {
+                // It has all its line breaks.
+                trees.add(news, ids[index], node);
+            } else {
+                if let Some((id, node)) = self.last.replace((ids[index], node)) {
+                    trees.add(news, id, node);
+                }
+                let has_ended = run.text.ends_with('\n');
+                self.has_words = !has_ended && (self.has_words || !run.text.trim().is_empty());
+            }
         }
         self.ids.extend(&ids);
         ids
@@ -611,7 +680,7 @@ fn sound(from: &Node) -> Node {
 #[cfg(test)]
 mod tests {
     use accesskit_consumer::{Tree, TreeChangeHandler};
-    use servo::accesskit::{Rect, Uuid};
+    use servo::accesskit::Uuid;
 
     use super::super::text::characters_before;
     use super::*;
@@ -896,6 +965,56 @@ mod tests {
         seen.take(vec![around(3), page(3, "Two")]);
         assert_eq!(seen.lines().last().unwrap(), "text \"Two\"");
         assert_eq!(seen.page.trees.len(), 2);
+    }
+
+    /// Read as a whole, everything that stands on its own is a paragraph, and is somewhere.
+    #[test]
+    fn paragraphs() {
+        let block = |role, children: &[u64]| {
+            let mut node = part(role, children);
+            node.set_is_line_breaking_object();
+            node
+        };
+        let mut paragraph = block(Role::Paragraph, &[16, 17, 18]);
+        paragraph.set_bounds(Rect::new(1.0, 2.0, 3.0, 4.0));
+        let mut line_break = part(Role::GenericContainer, &[]);
+        line_break.set_html_tag("br");
+        let seen = Seen::new(vec![
+            around(2),
+            update(
+                2,
+                10,
+                vec![
+                    (10, block(Role::RootWebArea, &[11, 12, 13, 14, 15, 20, 21])),
+                    (11, block(Role::Heading, &[19])),
+                    (12, words(" ")),
+                    (13, paragraph),
+                    (14, words("loose")),
+                    (15, block(Role::Group, &[])),
+                    (16, words("see ")),
+                    (17, part(Role::Link, &[22])),
+                    (18, words(" ")),
+                    (19, words("Title")),
+                    (20, line_break),
+                    (21, words("one\ntwo\n")),
+                    (22, words("more")),
+                ],
+            ),
+        ]);
+        let nodes = || seen.trees.sent.values();
+        let mut runs: Vec<_> = nodes()
+            .filter(|node| node.role() == Role::TextRun)
+            .map(|node| node.value().unwrap())
+            .collect();
+        runs.sort();
+        assert_eq!(
+            runs,
+            [
+                "", " ", " \n", "Title\n", "loose\n", "more", "one\n", "see ", "two\n"
+            ]
+        );
+        let text = nodes().find(|node| node.value() == Some("more")).unwrap();
+        assert_eq!(text.bounds(), Some(Rect::new(1.0, 2.0, 3.0, 4.0)));
     }
 
     #[test]

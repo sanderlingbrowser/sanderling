@@ -11,10 +11,14 @@
 //!
 //! <https://w3c.github.io/ServiceWorker/>
 
+use std::sync::Arc;
+
+use embedder_traits::{NotificationId, NotificationInfo, PushAct, PushSubscriptionInfo};
 use malloc_size_of_derive::MallocSizeOf;
 use net_traits::cookie_context::{FramePlace, PassedOn};
 use net_traits::policy_container::PolicyContainer;
 use net_traits::service_workers::{WireBytes, WireRequest, WireResponse};
+use pixels::SharedRasterImage;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{GenericCallback, GenericReceiver, GenericSender};
 use servo_base::id::{PipelineId, ServiceWorkerId, ServiceWorkerRegistrationId, WebViewId};
@@ -109,6 +113,7 @@ pub enum ServiceWorkerError {
     Security(String),
     InvalidState(String),
     NotAllowed(String),
+    InvalidAccess(String),
     Abort(String),
 }
 
@@ -153,6 +158,21 @@ pub enum ServiceWorkerMessage {
     },
     /// Answer: `Preload`.
     GetPreload(ServiceWorkerNumber, ServiceWorkerRegistrationId),
+    /// `showNotification()`. Answer: `Done`, or `Type` if the user does not allow it.
+    ShowNotification {
+        number: ServiceWorkerNumber,
+        registration: ServiceWorkerRegistrationId,
+        notification: Box<PersistentNotification>,
+        icon: Option<Arc<SharedRasterImage>>,
+        image: Option<Arc<SharedRasterImage>>,
+    },
+    /// `getNotifications()`, with a tag unless it is empty. Answer: `Notifications`.
+    GetNotifications(ServiceWorkerNumber, ServiceWorkerRegistrationId, String),
+    /// `Notification.close()`.
+    CloseNotification(NotificationId),
+    /// `PushManager` and `PushSubscription`. Answer: `Push`, or `Done` to `Unsubscribe`, with whether
+    /// there was a subscription.
+    Push(ServiceWorkerNumber, ServiceWorkerRegistrationId, PushAct),
     /// Only a service worker sends this.
     FromWorker(FromServiceWorker),
 }
@@ -195,6 +215,9 @@ pub enum FromServiceWorker {
     Focus(ServiceWorkerNumber, String),
     /// `WindowClient.navigate()`. Answer: `Client` or `Nothing`.
     Navigate(ServiceWorkerNumber, String, ServoUrl),
+    /// `clients.openWindow()`. Answer: `Client`, `Nothing`, or `InvalidAccess` if the user has not
+    /// clicked on a notification.
+    OpenWindow(ServiceWorkerNumber, ServoUrl),
     /// The worker's thread ends. It can also just be gone, with its process.
     Ended,
 }
@@ -243,6 +266,38 @@ pub enum ServiceWorkerAnswer {
     Client(ServiceWorkerClientInfo),
     Clients(Vec<ServiceWorkerClientInfo>),
     Preload { is_enabled: bool, header: Vec<u8> },
+    /// In the order in which they were shown.
+    Notifications(Vec<PersistentNotification>),
+    Push(Option<PushSubscriptionInfo>),
+}
+
+/// A notification that belongs to a registration. Its worker hears of clicks, also when no page is
+/// open any longer.
+///
+/// <https://notifications.spec.whatwg.org/#persistent-notification>
+#[derive(Debug, Deserialize, Serialize)]
+pub struct PersistentNotification {
+    pub info: NotificationInfo,
+    /// Whatever the site wants to have with it.
+    pub data: StructuredSerializedData,
+}
+
+impl Clone for PersistentNotification {
+    fn clone(&self) -> Self {
+        Self {
+            info: self.info.clone(),
+            // It never has anything that could only be in one place.
+            data: self.data.clone_for_broadcast(),
+        }
+    }
+}
+
+/// What the user has done with a notification.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub enum NotificationAct {
+    /// With the name of the action, which is empty if it was the notification itself.
+    Click(String),
+    Close,
 }
 
 /// Who has sent a message to a worker.
@@ -273,6 +328,14 @@ pub enum ToServiceWorker {
         origin: ImmutableOrigin,
         data: Box<StructuredSerializedData>,
     },
+    /// Fires `notificationclick` or `notificationclose`.
+    Notification {
+        number: ServiceWorkerNumber,
+        notification: Box<PersistentNotification>,
+        act: NotificationAct,
+    },
+    /// Fires `push`, with the message of the site's server, if there is one.
+    Push(ServiceWorkerNumber, Option<Vec<u8>>),
     Event(ServiceWorkerEvent),
     SetOnline(bool),
     /// Whether the worker still listens. It says `EventDone` with this number at once.

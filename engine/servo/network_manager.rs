@@ -3,19 +3,23 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 use http::{HeaderMap, HeaderValue, Method, header};
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::request::{
-    CacheMode, CredentialsMode, RedirectMode, Referrer, RequestBuilder, RequestId,
-    create_request_body_with_content,
+    CacheMode, CredentialsMode, RedirectMode, Referrer, RequestBuilder, RequestId, RequestMode,
+    ServiceWorkersMode, create_request_body_with_content,
 };
 use net_traits::{
-    FetchResponseMsg, Metadata, ResourceThreads, cancel_and_forget_async_fetch, fetch_async,
+    CoreResourceMsg, FetchChannels, FetchResponseMsg, MessageData, Metadata, ResourceThreads,
+    WebSocketDomAction, WebSocketNetworkEvent, cancel_and_forget_async_fetch, fetch_async,
 };
-use servo_base::generic_channel;
+use parking_lot::Mutex;
+use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
+use servo_base::generic_channel::{self, LazyCallback, lazy_callback};
 use servo_base::id::WebViewId;
 use servo_constellation_traits::EmbedderToConstellationMessage;
 use servo_url::ServoUrl;
@@ -68,6 +72,56 @@ impl Downloader {
         let json = HeaderValue::from_static("application/json");
         request.headers.insert(header::CONTENT_TYPE, json);
         self.fetch(request, 1024).is_some()
+    }
+
+    /// Opens a WebSocket for the browser itself. `then` hears what happens, on another thread. A name
+    /// and a password in the address become a login.
+    pub fn listen_to(
+        &self,
+        url: Url,
+        mut then: impl FnMut(ConnectionEvent) + Send + 'static,
+    ) -> Option<Connection> {
+        let (actions, receiver) = lazy_callback();
+        let actions = Arc::new(Mutex::new(actions));
+        // Without it, the network code gives up before it has sent the last words.
+        let mut until_closed = Some(actions.clone());
+        let events = ProfileGenericCallback::new(move |event: Result<WebSocketNetworkEvent, _>| {
+            let event = match event {
+                Ok(WebSocketNetworkEvent::ConnectionEstablished { .. }) => ConnectionEvent::Open,
+                Ok(WebSocketNetworkEvent::MessageReceived(MessageData::Text(text))) => {
+                    ConnectionEvent::Text(text)
+                },
+                Ok(WebSocketNetworkEvent::MessageReceived(MessageData::Binary(_))) |
+                Ok(WebSocketNetworkEvent::ReportCSPViolations(_)) => return,
+                Ok(WebSocketNetworkEvent::Close(..) | WebSocketNetworkEvent::Fail) | Err(_) => {
+                    until_closed = None;
+                    ConnectionEvent::Closed
+                },
+            };
+            then(event);
+        });
+        let channels = FetchChannels::WebSocket {
+            event_sender: events.ok()?,
+            action_receiver: receiver,
+        };
+        self.open_socket(url, vec![], channels)?;
+        Some(Connection(actions))
+    }
+
+    fn open_socket(
+        &self,
+        url: Url,
+        protocols: Vec<String>,
+        channels: FetchChannels,
+    ) -> Option<()> {
+        let request = Self::request(url.clone())
+            .mode(RequestMode::WebSocket {
+                protocols,
+                original_url: ServoUrl::from_url(url),
+            })
+            .service_workers_mode(ServiceWorkersMode::None)
+            .redirect_mode(RedirectMode::Error);
+        self.0.core_thread.send(CoreResourceMsg::Fetch(request, channels)).ok()
     }
 
     fn request(url: Url) -> RequestBuilder {
@@ -123,6 +177,102 @@ impl Downloader {
             }
         }
         None
+    }
+}
+
+/// Sanderling: a WebSocket of the browser itself. Dropping it closes the connection.
+pub struct Socket {
+    actions: LazyCallback<WebSocketDomAction>,
+    events: Receiver<WebSocketNetworkEvent>,
+}
+
+/// The connection is gone.
+#[derive(Debug)]
+pub struct SocketClosed;
+
+impl Downloader {
+    /// Waits until the server has answered. It goes the way that connections of pages go, but
+    /// without cookies, and the server has to speak this protocol.
+    pub fn connect(&self, url: Url, protocol: &str, longest_wait: Duration) -> Option<Socket> {
+        let (actions, action_receiver) = lazy_callback();
+        let (sender, events) = channel();
+        let event_sender = ProfileGenericCallback::new(move |event| {
+            if let Ok(event) = event {
+                let _ = sender.send(event);
+            }
+        })
+        .ok()?;
+        let channels = FetchChannels::WebSocket {
+            event_sender,
+            action_receiver,
+        };
+        self.open_socket(url, vec![protocol.to_owned()], channels)?;
+        let socket = Socket { actions, events };
+        let until = Instant::now() + longest_wait;
+        loop {
+            let wait = until.saturating_duration_since(Instant::now());
+            match socket.events.recv_timeout(wait).ok()? {
+                WebSocketNetworkEvent::ConnectionEstablished { protocol_in_use } => {
+                    return (protocol_in_use.as_deref() == Some(protocol)).then_some(socket);
+                },
+                WebSocketNetworkEvent::Fail | WebSocketNetworkEvent::Close(..) => return None,
+                _ => {},
+            }
+        }
+    }
+}
+
+impl Socket {
+    pub fn send(&self, message: Vec<u8>) -> Result<(), SocketClosed> {
+        let message = WebSocketDomAction::SendMessage(MessageData::Binary(message));
+        self.actions.send(message).map_err(|_| SocketClosed)
+    }
+
+    /// None if nothing has come in this time.
+    pub fn receive(&self, longest_wait: Duration) -> Result<Option<Vec<u8>>, SocketClosed> {
+        let until = Instant::now() + longest_wait;
+        loop {
+            let wait = until.saturating_duration_since(Instant::now());
+            match self.events.recv_timeout(wait) {
+                Ok(WebSocketNetworkEvent::MessageReceived(MessageData::Binary(message))) => {
+                    return Ok(Some(message));
+                },
+                Ok(WebSocketNetworkEvent::Fail | WebSocketNetworkEvent::Close(..)) |
+                Err(RecvTimeoutError::Disconnected) => return Err(SocketClosed),
+                Err(RecvTimeoutError::Timeout) => return Ok(None),
+                Ok(_) => {},
+            }
+        }
+    }
+}
+
+impl Drop for Socket {
+    fn drop(&mut self) {
+        let _ = self.actions.send(WebSocketDomAction::Close(Some(1000), None));
+    }
+}
+
+/// Sanderling: an open WebSocket of the browser, see [`Downloader::listen_to`]. Closes when it is
+/// dropped.
+pub struct Connection(Arc<Mutex<LazyCallback<WebSocketDomAction>>>);
+
+#[derive(Debug, PartialEq)]
+pub enum ConnectionEvent {
+    Open,
+    Text(String),
+    /// Also if it could not be opened. Nothing of use comes after this.
+    Closed,
+}
+
+impl Connection {
+    pub fn send(&self, text: String) {
+        let _ = self.0.lock().send(WebSocketDomAction::SendMessage(MessageData::Text(text)));
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        let _ = self.0.lock().send(WebSocketDomAction::Close(None, None));
     }
 }
 

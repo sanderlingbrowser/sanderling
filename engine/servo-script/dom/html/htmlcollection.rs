@@ -310,12 +310,16 @@ impl HTMLCollection {
 
     fn set_cached_cursor(
         &self,
+        no_gc: &NoGC,
         index: u32,
         element: Option<DomRoot<Element>>,
     ) -> Option<DomRoot<Element>> {
         if let Some(element) = element {
             self.cached_cursor_index.set(OptionU32::some(index));
             self.cached_cursor_element.set(Some(&element));
+            if matches!(self.kind, CollectionKind::Filter(_)) {
+                element.upcast::<Node>().fetch_next_ahead(no_gc, &self.root);
+            }
             Some(element)
         } else {
             None
@@ -638,7 +642,7 @@ impl HTMLCollectionMethods<crate::DomTypeHolder> for HTMLCollection {
                             .nth(offset as usize)
                             .map(|el| el.as_rooted())
                     };
-                    return self.set_cached_cursor(index, found);
+                    return self.set_cached_cursor(no_gc, index, found);
                 }
             }
 
@@ -657,7 +661,7 @@ impl HTMLCollectionMethods<crate::DomTypeHolder> for HTMLCollection {
                     .nth(index as usize)
                     .map(|el| el.as_rooted())
             };
-            return self.set_cached_cursor(index, found);
+            return self.set_cached_cursor(no_gc, index, found);
         }
 
         if let Some(element) = self.cached_cursor_element.get() {
@@ -676,6 +680,7 @@ impl HTMLCollectionMethods<crate::DomTypeHolder> for HTMLCollection {
                         // Iterate forwards from the cursor.
                         let offset = index - (cached_index + 1);
                         self.set_cached_cursor(
+                            no_gc,
                             index,
                             self.filter_iter_after(no_gc, &node, filter.as_ref())
                                 .nth(offset as usize)
@@ -685,6 +690,7 @@ impl HTMLCollectionMethods<crate::DomTypeHolder> for HTMLCollection {
                         // Iterate backwards from the cursor.
                         let offset = cached_index - (index + 1);
                         self.set_cached_cursor(
+                            no_gc,
                             index,
                             self.filter_iter_before(no_gc, &node, filter.as_ref())
                                 .nth(offset as usize)
@@ -697,6 +703,7 @@ impl HTMLCollectionMethods<crate::DomTypeHolder> for HTMLCollection {
 
         // Cache miss or source-based collection: iterate from the beginning.
         self.set_cached_cursor(
+            no_gc,
             index,
             self.elements_iter(no_gc)
                 .nth(index as usize)

@@ -81,6 +81,10 @@ impl TrustedScript {
         parameter_args: Vec<TrustedScriptOrString>,
         body_arg: HandleValue,
     ) -> bool {
+        // Sanderling: the console works on every page, as in Chrome.
+        if crate::dom::inspector_agent::runs_for_inspector() {
+            return true;
+        }
         // Step 2.1. Let compilationSink be "Function" if compilationType is "FUNCTION",
         // and "eval" otherwise.
         let compilation_sink = if compilation_type == CompilationType::Function {

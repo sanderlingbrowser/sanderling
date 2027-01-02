@@ -13,14 +13,16 @@ use js::jsval::{PrivateValue, UndefinedValue};
 use js::rust::wrappers2::{
     JS_InitializePropertiesFromCompatibleNativeObject, JS_WrapObject, NewProxyObject,
 };
-use js::rust::{Handle, get_context_realm, get_object_class, get_object_realm};
+use js::rust::{
+    Handle, get_context_realm, get_object_class, get_object_realm, new_object_for_page,
+};
 
 use crate::conversions::DOM_OBJECT_SLOT;
 use crate::import::module::JS_GetReservedSlot;
 use crate::js::JS_NewObjectWithGivenProto;
 use crate::proxyhandler::ensure_expando_object;
 use crate::root::{DomRoot, MaybeUnreflectedDom, Root};
-use crate::utils::DOM_PROTO_UNFORGEABLE_HOLDER_SLOT;
+use crate::utils::{DOM_PROTO_UNFORGEABLE_HOLDER_SLOT, get_proto_or_iface_array};
 use crate::{DomObject, DomTypes, MutDomObject};
 
 type ProtoObjectFn = fn(&mut js::context::JSContext, HandleObject, MutableHandleObject);
@@ -33,6 +35,8 @@ pub(crate) struct WrapConfig {
     pub(crate) class: Option<&'static JSClass>,
     // this function has to be more general because we do not have the correct type for globalscope.
     pub(crate) proto_object_fn: ProtoObjectFn,
+    /// Where the prototype is among those of the global object, once `proto_object_fn` has made it.
+    pub(crate) proto_index: usize,
     pub(crate) has_legacy_unforgeable_members: bool,
 }
 
@@ -70,6 +74,22 @@ unsafe fn wrap_object(
     unsafe {
         assert!(!scope.get().is_null());
         assert!(((*get_object_class(scope.get())).flags & JSCLASS_IS_GLOBAL) != 0);
+
+        // Added for Sanderling: nearly all elements and texts of a page come this way.
+        if let Some(class) = config.class &&
+            !config.has_legacy_unforgeable_members &&
+            given_proto.is_none_or(|given| given.is_null())
+        {
+            let proto = (*get_proto_or_iface_array(scope.get()))[config.proto_index];
+            if !proto.is_null() {
+                let made = new_object_for_page(cx, class, scope.get(), proto, raw);
+                if !made.is_null() {
+                    rval.set(made);
+                    return;
+                }
+            }
+        }
+
         let _ac = JSAutoRealm::new(cx.raw_cx(), scope.get());
 
         rooted!(&in(cx) let mut canonical_proto = ptr::null_mut::<JSObject>());

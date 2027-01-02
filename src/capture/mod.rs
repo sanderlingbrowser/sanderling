@@ -21,6 +21,7 @@ pub use self::echo::prepare as prepare_echo;
 pub use self::names::{forget as forget_names, keep_in as keep_names_in, site};
 pub use self::open::{Open, Plan, may_use};
 pub use self::wishes::check_video;
+use crate::permissions::{self, OfPage, Stored};
 
 /// How many devices the pages of a tab can have at a time. A call needs three.
 const MOST_OPEN: usize = 16;
@@ -38,32 +39,12 @@ pub fn answers_itself() -> bool {
     sanderling_capture::pretend::is_on() && *ANSWERS
 }
 
-/// The sites that the user always allows to use a camera or a microphone, as [`site`] calls them.
-#[derive(Clone, Default)]
-pub struct Stored {
-    pub cameras: Vec<String>,
-    pub microphones: Vec<String>,
-}
-
-impl Stored {
-    fn has(&self, site: &str, kind: CaptureKind) -> bool {
-        let sites = match kind {
-            CaptureKind::Camera => &self.cameras,
-            CaptureKind::Microphone => &self.microphones,
-            CaptureKind::Speaker | CaptureKind::Screen => return false,
-        };
-        sites.iter().any(|other| other == site)
-    }
-}
-
 /// What the page of a tab and the frames in it may use, and do. A new page starts with a new one.
 pub struct Captures {
     /// Another one for each page.
     pub page: u64,
-    allowed: Vec<(ImmutableOrigin, CaptureKind)>,
-    refused: Vec<(ImmutableOrigin, CaptureKind)>,
-    /// Whether the user has stopped the page, which then has to ask, whatever was allowed before.
-    is_stopped: bool,
+    /// What the user has said to it, also about more than devices.
+    pub of_page: OfPage,
     open: Vec<Open>,
 }
 
@@ -72,9 +53,7 @@ impl Default for Captures {
         static LAST: AtomicU64 = AtomicU64::new(0);
         Self {
             page: LAST.fetch_add(1, Ordering::Relaxed),
-            allowed: Vec::new(),
-            refused: Vec::new(),
-            is_stopped: false,
+            of_page: OfPage::default(),
             open: Vec::new(),
         }
     }
@@ -92,9 +71,6 @@ pub fn is_own(page: Option<&Url>, origin: &ImmutableOrigin) -> bool {
 
 impl Captures {
     /// Whether a page of an origin may use something now. None if the user has to be asked.
-    ///
-    /// What the user always allows is only for the site itself: any other could have it in a frame
-    /// that nobody sees, in a call to a stranger.
     pub fn permission(
         &self,
         page: Option<&Url>,
@@ -108,44 +84,17 @@ impl Captures {
         if answers_itself() {
             return Some(true);
         }
-        let kind = match kind {
-            // Their names come with those of microphones.
-            CaptureKind::Speaker => CaptureKind::Microphone,
-            CaptureKind::Screen => return None,
-            kind => kind,
-        };
-        let is_in = |list: &[(ImmutableOrigin, CaptureKind)]| {
-            list.iter().any(|(other, of)| other == origin && *of == kind)
-        };
-        if is_in(&self.refused) {
-            Some(false)
-        } else if is_in(&self.allowed) || self.is_stored(page, origin, kind, stored) {
-            Some(true)
-        } else {
-            None
+        let kind = permissions::Kind::of_device(kind)?;
+        self.of_page.permission(page, origin, kind, stored)
+    }
+
+    /// What the user has said to the page, until it goes.
+    pub fn answer(&mut self, origin: &ImmutableOrigin, kind: CaptureKind, is_allowed: bool) {
+        match permissions::Kind::of_device(kind) {
+            Some(kind) if is_allowed => self.of_page.allow(origin, kind),
+            Some(kind) => self.of_page.refuse(origin, kind),
+            None => {}
         }
-    }
-
-    fn is_stored(
-        &self,
-        page: Option<&Url>,
-        origin: &ImmutableOrigin,
-        kind: CaptureKind,
-        stored: &Stored,
-    ) -> bool {
-        !self.is_stopped
-            && is_own(page, origin)
-            && site(origin).is_some_and(|site| stored.has(&site, kind))
-    }
-
-    /// Until the page goes.
-    pub fn allow(&mut self, origin: &ImmutableOrigin, kind: CaptureKind) {
-        self.allowed.push((origin.clone(), kind));
-    }
-
-    /// Without another question until the page goes.
-    pub fn refuse(&mut self, origin: &ImmutableOrigin, kind: CaptureKind) {
-        self.refused.push((origin.clone(), kind));
     }
 
     /// Opens what the page may have.
@@ -165,8 +114,10 @@ impl Captures {
         let origin = request.origin.clone();
         // What is allowed for now as well stays when the site is taken off the list.
         let is_stored = |kind| {
-            !self.allowed.contains(&(origin.clone(), kind))
-                && self.is_stored(page, &origin, kind, stored)
+            permissions::Kind::of_device(kind).is_some_and(|kind| {
+                !self.of_page.is_for_now(&origin, kind)
+                    && self.of_page.permission(page, &origin, kind, stored) == Some(true)
+            })
         };
         let open = open::start(request, plans, is_stored, wake);
         self.open.extend(open);
@@ -197,14 +148,16 @@ impl Captures {
     /// The user wants the page to stop. It has to ask before it can go on.
     pub fn stop(&mut self) {
         self.open.clear();
-        self.allowed.clear();
-        self.is_stopped = true;
+        self.of_page.stop_devices();
     }
 
-    /// Closes what is only open because of a site that is not on the lists any more.
+    /// Closes what is blocked now, and what is only open because of a site that is not on the lists
+    /// any more.
     pub fn stored_changed(&mut self, stored: &Stored) {
         self.open.retain(|open| {
-            !open.is_stored || site(&open.origin).is_some_and(|site| stored.has(&site, open.kind))
+            let choice = permissions::Kind::of_device(open.kind)
+                .and_then(|kind| stored.choice(&site(&open.origin)?, kind));
+            choice.unwrap_or(!open.is_stored)
         });
     }
 }
@@ -401,10 +354,8 @@ mod tests {
         let (meet, evil) = (origin("https://meet.test/"), origin("https://evil.test/"));
         let page = Url::parse("https://meet.test/room").unwrap();
         let other = Url::parse("https://evil.test/").unwrap();
-        let stored = Stored {
-            cameras: vec!["meet.test".into()],
-            microphones: Vec::new(),
-        };
+        let mut stored = Stored::default();
+        stored.add(&["meet.test".into()], permissions::Kind::Camera, true);
         let mut captures = Captures::default();
         let camera = CaptureKind::Camera;
         assert_eq!(captures.permission(Some(&page), &meet, camera, &stored), Some(true));
@@ -413,14 +364,14 @@ mod tests {
         assert_eq!(captures.permission(Some(&page), &evil, camera, &stored), None);
         let microphone = CaptureKind::Microphone;
         assert_eq!(captures.permission(Some(&page), &meet, microphone, &stored), None);
-        captures.allow(&meet, microphone);
+        captures.answer(&meet, microphone, true);
         assert_eq!(captures.permission(Some(&page), &meet, microphone, &stored), Some(true));
         assert_eq!(
             captures.permission(Some(&page), &meet, CaptureKind::Speaker, &stored),
             Some(true)
         );
         assert_eq!(captures.permission(Some(&page), &meet, CaptureKind::Screen, &stored), None);
-        captures.refuse(&evil, camera);
+        captures.answer(&evil, camera, false);
         assert_eq!(captures.permission(Some(&page), &evil, camera, &stored), Some(false));
         let insecure = origin("http://meet.test/");
         assert_eq!(captures.permission(Some(&page), &insecure, camera, &stored), Some(false));

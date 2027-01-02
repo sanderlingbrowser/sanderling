@@ -24,7 +24,7 @@ use http::HeaderMap;
 use http::header::{self, HeaderName, HeaderValue};
 use log::{debug, trace, warn};
 use net_traits::cookie_context::CookieContext;
-use net_traits::request::{Origin, RequestBuilder, RequestMode};
+use net_traits::request::{CredentialsMode, Origin, RequestBuilder, RequestMode};
 use net_traits::{CookieSource, MessageData, WebSocketDomAction, WebSocketNetworkEvent};
 use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
 use servo_base::generic_channel::CallbackSetter;
@@ -117,7 +117,9 @@ pub fn create_handshake_request(
     let mut cookie_jar = http_state.cookie_jar.write();
     cookie_jar.remove_expired_cookies_for_url(&request.url);
     let context = CookieContext::for_request_builder(&request);
-    if let Some(cookie_list) =
+    // Changed for Sanderling: the browser's own connections have none.
+    if request.credentials_mode != CredentialsMode::Omit &&
+        let Some(cookie_list) =
         cookie_jar.cookies_for_url(&request.url, CookieSource::HTTP, &context)
     {
         headers.insert("Cookie", HeaderValue::from_str(&cookie_list)?);

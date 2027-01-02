@@ -12,8 +12,8 @@ use servo::accesskit::{
     Action, ActionData, ActionRequest, Node, NodeId, Role, Toggled, TreeId, TreeUpdate,
 };
 use servo::{
-    JSValue, LoadStatus, Opts, RenderingContext, Servo, ServoBuilder, SoftwareRenderingContext,
-    WebView, WebViewBuilder, WebViewDelegate,
+    EmbedderControl, EmbedderControlId, JSValue, LoadStatus, Opts, RenderingContext, Servo,
+    ServoBuilder, SoftwareRenderingContext, WebView, WebViewBuilder, WebViewDelegate,
 };
 use url::Url;
 use winit::dpi::PhysicalSize;
@@ -25,6 +25,7 @@ const PAGE: &str = "<!DOCTYPE html><meta charset=utf-8><title>Shop</title>
 <h1>Buy <em>shoes</em></h1><img src='data:,' alt='A red shoe'><img src='data:,' alt=''>
 <label for=n>Your name</label><input id=n value=Ann>
 <label><input type=checkbox id=c> Gift</label>
+<label>Size <select id=z><option>38<option>39</select></label>
 <input type=range id=r max=10 value=4 aria-label=Amount>
 <input type=password value=secret aria-label=Password>
 <button id=b aria-describedby=d onclick='s.textContent=`Bought ${++count}`'>Buy</button>
@@ -45,6 +46,7 @@ Heading 'Buy shoes' level=1
 Image 'A red shoe'
 TextInput 'Your name' value='Ann'
 CheckBox 'Gift' False
+ComboBox 'Size' value='38' expanded=false
 Slider 'Amount' number=4
 PasswordInput 'Password' value='••••••'
 Button 'Buy' description='Costs 5'
@@ -63,6 +65,8 @@ struct Page {
     is_loaded: Cell<bool>,
     /// The parts of the page and its frames, as they arrived.
     trees: RefCell<HashMap<TreeId, Tree>>,
+    /// The list of a select that is open.
+    list: RefCell<Option<EmbedderControl>>,
 }
 
 #[derive(Default)]
@@ -79,6 +83,14 @@ impl WebViewDelegate for Page {
 
     fn notify_load_status_changed(&self, _: WebView, status: LoadStatus) {
         self.is_loaded.set(status == LoadStatus::Complete);
+    }
+
+    fn show_embedder_control(&self, _: WebView, control: EmbedderControl) {
+        self.list.replace(Some(control));
+    }
+
+    fn hide_embedder_control(&self, _: WebView, _: EmbedderControlId) {
+        self.list.take();
     }
 
     fn notify_accessibility_tree_update(&self, _: WebView, update: TreeUpdate) {
@@ -150,7 +162,7 @@ impl Page {
                 let _ = write!(text, " number={number}");
             }
             if let Some(level) = node.level() {
-                let _ = write!(text, " level={level}");
+                let _ = write!(text, " level={}", level + 1);
             }
             if let Some(toggled) = node.toggled() {
                 let _ = write!(text, " {toggled:?}");
@@ -283,8 +295,39 @@ fn pages_say_what_they_are() {
     let is_expanded = || page.outline(top).contains("'Custom' expanded=true");
     assert!(browser.wait_until(is_expanded), "{}", page.outline(top));
 
+    // The list of a select is the browser's.
+    for (action, is_open) in [
+        (Action::Expand, true),
+        (Action::Collapse, false),
+        (Action::Click, true),
+    ] {
+        let size = page.find(top, Role::ComboBox, "Size").unwrap();
+        browser.ask(&size, action, None);
+        let has_changed = || {
+            page.list.borrow().is_some() == is_open
+                && page
+                    .outline(top)
+                    .contains(&format!("'Size' value='38' expanded={is_open}"))
+        };
+        assert!(browser.wait_until(has_changed), "{}", page.outline(top));
+    }
+
+    // Where one line of text ends and another begins.
+    let breaks_lines = |role, name| {
+        let (_, _, node) = page.find(top, role, name).unwrap();
+        node.is_line_breaking_object()
+    };
+    assert!(breaks_lines(Role::Heading, "Buy shoes"));
+    assert!(breaks_lines(Role::Cell, "38"));
+    assert!(!breaks_lines(Role::Link, "Home"));
+    assert!(!breaks_lines(Role::Button, "Buy"));
+
     let slider = page.find(top, Role::Slider, "Amount").unwrap();
-    browser.ask(&slider, Action::SetValue, Some(ActionData::NumericValue(9.0)));
+    browser.ask(
+        &slider,
+        Action::SetValue,
+        Some(ActionData::NumericValue(9.0)),
+    );
     let has_moved = || page.outline(top).contains("'Amount' number=9");
     assert!(browser.wait_until(has_moved), "{}", page.outline(top));
     assert_eq!(browser.text(&webview, "r.value"), "9");

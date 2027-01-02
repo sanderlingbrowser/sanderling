@@ -1,5 +1,18 @@
 [
   {
+    "version": "0.1.0-preview.32",
+    "title": "Read, watch, get told",
+    "share": "it opens PDF files in a tab now, and plays films with subtitles in a small window.",
+    "items": [
+      ["web", "PDF files in a tab", "With search, links, contents and printing. Files that are locked ask for their password."],
+      ["look", "Subtitles and a small window", "Films show their subtitles and can play in a small window that stays on top. Right-click a film, or use the button in the address bar."],
+      ["privacy", "You decide what sites may do", "Sites can ask where you are and show you notifications. A button in the address bar shows and changes what each site may do."],
+      ["privacy", "Passkeys on Linux and the Mac", "Keep passkeys on this computer behind a PIN, or use a security key or your phone. We have not tried real keys yet, so please tell us how it goes."],
+      ["look", "Spelling", "Misspelled English words are underlined as you type. Right-click for corrections. Nothing you type leaves your computer."],
+      ["speed", "Quicker lists", "To-do apps and other pages that change long lists do so with less work."]
+    ]
+  },
+  {
     "version": "0.1.0-preview.31",
     "title": "Lists that scroll",
     "share": "it runs on Intel Macs too now, and it shows me what is new after each update.",

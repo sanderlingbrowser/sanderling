@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::ops::Range;
 use std::cell::{OnceCell, RefCell};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
@@ -17,6 +18,7 @@ use paint_api::display_list::{PaintDisplayListInfo, SpatialTreeNodeInfo};
 use servo_arc::Arc as ServoArc;
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::id::{PipelineId, ScrollTreeNodeId};
+use servo_base::text::{RangeAny, Utf32CodeUnits};
 use servo_config::opts::{DiagnosticsLogging, DiagnosticsLoggingOption};
 use servo_config::{pref, prefs};
 use servo_url::ServoUrl;
@@ -1908,6 +1910,7 @@ impl Fragment {
             line_box_rect,
             rect,
         );
+        Self::build_display_list_for_misspellings(fragment, parent_style, builder, state, rect);
 
         if let Some(text_decorations) = state.text_decorations.as_deref() {
             for decoration in [
@@ -2270,45 +2273,7 @@ impl Fragment {
             return;
         }
 
-        let mut current_character_index = fragment.character_range_in_dom_node.start;
-        let mut current_advance = Au::zero();
-        let mut start_advance = None;
-        let mut end_advance = None;
-        for glyph_store in fragment.glyphs.iter() {
-            let glyph_store_character_count = glyph_store.character_count();
-            if current_character_index + glyph_store_character_count <
-                selection_character_range.start
-            {
-                current_advance += glyph_store.total_advance() +
-                    (fragment.justification_adjustment *
-                        glyph_store.total_word_separators() as i32);
-                current_character_index += glyph_store_character_count;
-                continue;
-            }
-
-            if current_character_index >= selection_character_range.end {
-                break;
-            }
-
-            for glyph in glyph_store.glyphs() {
-                if current_character_index >= selection_character_range.start {
-                    start_advance = start_advance.or(Some(current_advance));
-                }
-
-                current_character_index += glyph.character_count();
-                current_advance += glyph.advance();
-                if glyph.char_is_word_separator() {
-                    current_advance += fragment.justification_adjustment;
-                }
-
-                if current_character_index <= selection_character_range.end {
-                    end_advance = Some(current_advance);
-                }
-            }
-        }
-
-        let start_x = start_advance.unwrap_or(current_advance);
-        let end_x = end_advance.unwrap_or(current_advance);
+        let (start_x, end_x) = Self::advances_of(fragment, &selection_character_range);
 
         let fragment_origin = fragment_rect.origin + Vector2D::new(start_x, Au::zero());
 
@@ -2362,6 +2327,101 @@ impl Fragment {
             ),
         );
         builder.push_caret(state, insertion_point_rect, parent_style);
+    }
+
+    /// How far some characters of a fragment begin and end from where it starts.
+    fn advances_of(
+        fragment: &TextFragment,
+        selection_character_range: &Range<Utf32CodeUnits>,
+    ) -> (Au, Au) {
+        let mut current_character_index = fragment.character_range_in_dom_node.start;
+        let mut current_advance = Au::zero();
+        let mut start_advance = None;
+        let mut end_advance = None;
+        for glyph_store in fragment.glyphs.iter() {
+            let glyph_store_character_count = glyph_store.character_count();
+            if current_character_index + glyph_store_character_count <
+                selection_character_range.start
+            {
+                current_advance += glyph_store.total_advance() +
+                    (fragment.justification_adjustment *
+                        glyph_store.total_word_separators() as i32);
+                current_character_index += glyph_store_character_count;
+                continue;
+            }
+
+            if current_character_index >= selection_character_range.end {
+                break;
+            }
+
+            for glyph in glyph_store.glyphs() {
+                if current_character_index >= selection_character_range.start {
+                    start_advance = start_advance.or(Some(current_advance));
+                }
+
+                current_character_index += glyph.character_count();
+                current_advance += glyph.advance();
+                if glyph.char_is_word_separator() {
+                    current_advance += fragment.justification_adjustment;
+                }
+
+                if current_character_index <= selection_character_range.end {
+                    end_advance = Some(current_advance);
+                }
+            }
+        }
+
+        (
+            start_advance.unwrap_or(current_advance),
+            end_advance.unwrap_or(current_advance),
+        )
+    }
+
+    /// Added for Sanderling: the wavy lines below misspelled words.
+    fn build_display_list_for_misspellings(
+        fragment: &TextFragment,
+        parent_style: &ServoArc<ComputedValues>,
+        builder: &mut DisplayListBuilder<'_>,
+        state: &TraversalState,
+        fragment_rect: PhysicalRect<Au>,
+    ) {
+        let Some(misspellings) = fragment.run_data.misspellings() else {
+            return;
+        };
+        let metrics = &fragment.font_metrics;
+        let thickness = metrics.underline_size.to_f32_px().round().max(1.0);
+        let top = (metrics.ascent - metrics.underline_offset).to_f32_px();
+        for misspelling in misspellings.iter() {
+            let range = RangeAny::new(
+                Some(Utf32CodeUnits(misspelling.start)),
+                Some(Utf32CodeUnits(misspelling.end)),
+            );
+            let range = fragment.run_data.map_dom_range_to_transformed_range(range);
+            let own = &fragment.character_range_in_dom_node;
+            if range.start >= own.end || range.end <= own.start {
+                continue;
+            }
+            let (start, end) = Self::advances_of(fragment, &range);
+            if end <= start {
+                continue;
+            }
+            let origin = fragment_rect.origin.to_webrender();
+            let mut area = LayoutRect::from_origin_and_size(
+                LayoutPoint::new(origin.x + start.to_f32_px(), origin.y + top - thickness),
+                LayoutSize::new((end - start).to_f32_px(), thickness * 3.0),
+            );
+            let common = builder.common_properties(state, area, parent_style);
+            // The waves of a word that is broken into two fragments fit together, see above.
+            area.min.x = area.min.x.min(0.0);
+            builder.wr().push_line(
+                &common,
+                &area,
+                thickness,
+                wr::LineOrientation::Horizontal,
+                &ColorF::new(0.9, 0.11, 0.14, 1.0),
+                wr::LineStyle::Wavy,
+            );
+        }
     }
 }
 

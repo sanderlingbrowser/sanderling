@@ -549,6 +549,8 @@ impl WorkerGlobalScope {
         if !self.is_closing() {
             job_queue_microtask_checkpoint(cx, vec![DomRoot::from_ref(&self.globalscope)]);
         }
+        #[cfg(feature = "webgpu")]
+        webgpu_traits::send_waiting_requests();
     }
 
     /// Added for Sanderling.

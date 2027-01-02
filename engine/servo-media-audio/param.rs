@@ -28,6 +28,8 @@ pub enum ParamType {
     Ratio,
     Attack,
     Release,
+    /// Sanderling: one that the script of an AudioWorkletNode has, by its number.
+    Worklet(u32),
 }
 
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq, Ord, PartialOrd, MallocSizeOf)]

@@ -31,7 +31,9 @@ use crate::dom::bindings::utils::to_frozen_array;
 use crate::dom::client::Client;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::notification::Notification;
 use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
+use crate::dom::pushsubscription::PushSubscription;
 use crate::dom::serviceworker::ServiceWorker;
 use crate::dom::serviceworkerregistration::ServiceWorkerRegistration;
 use crate::dom::window::Window;
@@ -51,6 +53,9 @@ pub(crate) enum EmptyAnswer {
 struct Question {
     promise: TracedPromise,
     empty_answer: EmptyAnswer,
+    /// The registration that it is about, if the answer needs it.
+    #[no_trace]
+    registration: Option<ServiceWorkerRegistrationId>,
 }
 
 /// What a global has of service workers.
@@ -98,21 +103,39 @@ impl GlobalScope {
         message: impl FnOnce(ServiceWorkerNumber) -> ServiceWorkerMessage,
     ) -> RootedPromise {
         let promise = Promise::new(cx, self);
+        self.ask_service_workers_for(cx, &promise, empty_answer, message);
+        promise
+    }
+
+    /// The same for a promise that there is already.
+    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
+    pub(crate) fn ask_service_workers_for(
+        &self,
+        cx: &mut JSContext,
+        promise: &RootedPromise,
+        empty_answer: EmptyAnswer,
+        message: impl FnOnce(ServiceWorkerNumber) -> ServiceWorkerMessage,
+    ) {
         let objects = self.service_worker_objects();
         let number = objects.last_number.get() + 1;
         objects.last_number.set(number);
-        if self.send_to_service_workers(message(number)) {
+        let message = message(number);
+        let registration = match &message {
+            ServiceWorkerMessage::Push(_, registration, _) => Some(*registration),
+            _ => None,
+        };
+        if self.send_to_service_workers(message) {
             objects.questions.borrow_mut().insert(
                 number,
                 Question {
                     promise: promise.to_traced(),
                     empty_answer,
+                    registration,
                 },
             );
         } else {
             promise.reject_error(cx, Error::Abort(None));
         }
-        promise
     }
 
     /// <https://w3c.github.io/ServiceWorker/#get-the-service-worker-registration-object>
@@ -233,12 +256,12 @@ impl GlobalScope {
         number: ServiceWorkerNumber,
         answer: Result<ServiceWorkerAnswer, ServiceWorkerError>,
     ) {
-        let (promise, empty_answer) = {
+        let (promise, empty_answer, registration) = {
             let mut questions = self.service_worker_objects().questions.borrow_mut();
             let Some(question) = questions.remove(&number) else {
                 return warn!("An answer about service workers that nobody waits for");
             };
-            (question.promise.root(cx), question.empty_answer)
+            (question.promise.root(cx), question.empty_answer, question.registration)
         };
         let answer = match answer {
             Ok(answer) => answer,
@@ -285,6 +308,20 @@ impl GlobalScope {
                 state.headerValue = Some(ByteString::new(header));
                 promise.resolve_native(cx, &state);
             },
+            ServiceWorkerAnswer::Push(info) => match info.zip(registration) {
+                Some((info, registration)) => {
+                    let subscription = PushSubscription::new(cx, self, registration, info);
+                    promise.resolve_native(cx, &*subscription);
+                },
+                None => promise.resolve_native(cx, &NullValue()),
+            },
+            ServiceWorkerAnswer::Notifications(notifications) => {
+                let notifications: Vec<_> = notifications
+                    .into_iter()
+                    .map(|notification| Notification::of_service_worker(cx, self, notification))
+                    .collect();
+                promise.resolve_native(cx, &notifications);
+            },
         }
     }
 }
@@ -297,6 +334,7 @@ fn to_script_error(error: ServiceWorkerError) -> Error {
         ServiceWorkerError::Security(text) => Error::Security(Some(text)),
         ServiceWorkerError::InvalidState(text) => Error::InvalidState(Some(text)),
         ServiceWorkerError::NotAllowed(text) => Error::NotAllowed(Some(text)),
+        ServiceWorkerError::InvalidAccess(text) => Error::InvalidAccess(Some(text)),
         ServiceWorkerError::Abort(text) => Error::Abort(Some(text)),
     }
 }

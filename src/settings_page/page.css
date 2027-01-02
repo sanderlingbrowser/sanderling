@@ -85,6 +85,11 @@ main { max-width: 58.75rem; margin-left: 13.75rem; padding: 2rem 2rem 5rem; }
 .problem { color: var(--danger); }
 .row img { width: 2rem; height: 2rem; }
 
+.site { flex-wrap: wrap; }
+.kinds { display: flex; flex-wrap: wrap; gap: .5rem 1rem; }
+.kinds label { display: grid; gap: .125rem; color: var(--soft); font-size: .75rem; }
+.kinds select { width: 6.25rem; color: var(--text); font-size: .875rem; }
+
 button, select, input {
   height: 2rem;
   border: 1px solid var(--line);

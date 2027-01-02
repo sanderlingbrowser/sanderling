@@ -127,7 +127,7 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
     fn inheritance_parent(&self) -> Option<Self> {
         if self
             .implemented_pseudo_element()
-            .is_some_and(|pseudo| pseudo.is_transition_part())
+            .is_some_and(|pseudo| pseudo.is_transition_part() || pseudo == PseudoElement::Cue)
         {
             // Sanderling: each of these has the values of the one around it.
             return self.traversal_parent();

@@ -94,6 +94,7 @@ pub struct BufferData {
     pub shared: bool,
     immutable: bool,
     wasm_memory: bool,
+    pinned: bool,
     charge: Option<crate::ExternalCharge>,
 }
 
@@ -101,25 +102,35 @@ impl BufferData {
     /// A buffer owning `bytes`, counted in its heap's use by `charge` (from [`crate::Scope::charge_external`] for the length of `bytes`) until the buffer is
     /// collected or detached.
     pub fn new(bytes: Backing, max: Option<usize>, shared: bool, charge: crate::ExternalCharge) -> Self {
-        Self { bytes: Some(bytes), max, shared, immutable: false, wasm_memory: false, charge: Some(charge) }
+        Self { bytes: Some(bytes), max, shared, immutable: false, wasm_memory: false, pinned: false, charge: Some(charge) }
     }
 
     pub fn new_immutable(bytes: Vec<u8>, charge: crate::ExternalCharge) -> Self {
-        Self { bytes: Some(bytes.into()), max: None, shared: false, immutable: true, wasm_memory: false, charge: Some(charge) }
+        Self { bytes: Some(bytes.into()), max: None, shared: false, immutable: true, wasm_memory: false, pinned: false, charge: Some(charge) }
     }
 
     /// A view of a WebAssembly memory, which counts its bytes itself.
     pub fn for_wasm_memory(bytes: Backing) -> Self {
-        Self { bytes: Some(bytes), max: None, shared: false, immutable: false, wasm_memory: true, charge: None }
+        Self { bytes: Some(bytes), max: None, shared: false, immutable: false, wasm_memory: true, pinned: false, charge: None }
     }
 
     /// The bytes of a WebAssembly memory that several threads have, which counts them itself.
     pub fn for_shared_wasm_memory(bytes: crate::SharedBytes) -> Self {
-        Self { bytes: Some(bytes.into()), max: None, shared: true, immutable: false, wasm_memory: true, charge: None }
+        Self { bytes: Some(bytes.into()), max: None, shared: true, immutable: false, wasm_memory: true, pinned: false, charge: None }
     }
 
     pub fn is_detachable(&self) -> bool {
-        !self.shared && !self.immutable && !self.wasm_memory
+        !self.shared && !self.immutable && !self.wasm_memory && !self.pinned
+    }
+
+    /// Only the embedder may detach a pinned buffer, after unpinning it: its bytes belong to something else, as those of a mapped WebGPU buffer do. It is the
+    /// standard's `[[ArrayBufferDetachKey]]`.
+    pub fn set_pinned(&mut self, pinned: bool) {
+        self.pinned = pinned;
+    }
+
+    pub fn is_pinned(&self) -> bool {
+        self.pinned
     }
 
     pub fn is_immutable(&self) -> bool {

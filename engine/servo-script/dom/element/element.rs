@@ -112,6 +112,7 @@ use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::{
 use crate::dom::bindings::codegen::Bindings::WindowBinding::{
     ScrollBehavior, ScrollToOptions, WindowMethods,
 };
+use crate::dom::bindings::codegen::PrototypeList::{ID as PrototypeID, PROTO_OR_IFACE_LENGTH};
 use crate::dom::bindings::codegen::UnionTypes::{
     BooleanOrScrollIntoViewOptions, NodeOrString, TrustedHTMLOrNullIsEmptyString,
     TrustedHTMLOrString,
@@ -161,7 +162,7 @@ use crate::dom::html::htmlelement::{HTMLElement, PopoverState};
 use crate::dom::html::htmlembedelement::HTMLEmbedElement;
 use crate::dom::html::htmlfieldsetelement::HTMLFieldSetElement;
 use crate::dom::html::htmlfontelement::HTMLFontElement;
-use crate::dom::html::htmlformelement::FormControlElementHelpers;
+use crate::dom::html::htmlformelement::{FormControl, FormControlElementHelpers};
 use crate::dom::html::htmlhrelement::{HTMLHRElement, SizePresentationalHint};
 use crate::dom::html::htmliframeelement::HTMLIFrameElement;
 use crate::dom::html::htmlimageelement::HTMLImageElement;
@@ -201,7 +202,7 @@ use crate::dom::node::{
 use crate::dom::nodelist::NodeList;
 use crate::dom::raredata::ElementRareData;
 use crate::dom::sanitizer::Sanitizer;
-use crate::dom::servoparser::ServoParser;
+use crate::dom::servoparser::{KnownClasses, ServoParser};
 use crate::dom::shadowroot::shadowroot::{IsUserAgentWidget, ShadowRoot};
 use crate::dom::svg::geometry;
 use crate::dom::svg::svgelement::SVGElement;
@@ -1563,6 +1564,13 @@ impl<'dom> LayoutDom<'dom, Element> {
         }
 
         // Sanderling: the content is in a shadow tree, and fills the box of the object.
+        if let Some(embed) = self.downcast::<HTMLEmbedElement>() &&
+            embed.shows_content()
+        {
+            push(PropertyDeclaration::Display(
+                specified::Display::InlineBlock,
+            ));
+        }
         let natural_size = if let Some(object) = self.downcast::<HTMLObjectElement>() {
             if object.shows_content() {
                 push(PropertyDeclaration::Display(
@@ -2084,7 +2092,185 @@ impl Element {
         registry: Option<&CustomElementRegistry>,
         no_gc: &NoGC,
     ) {
+        // Sanderling: most elements have none, and get none when they move to another document.
+        if registry.is_none() &&
+            self.rare_data()
+                .as_ref()
+                .is_none_or(|data| data.custom_element_registry.is_none())
+        {
+            return;
+        }
         self.ensure_rare_data(no_gc).custom_element_registry = registry.map(Dom::from_ref);
+    }
+
+    /// Sanderling: whether nothing but the `id` and `name` of this element has to be looked at when
+    /// it joins a tree, and [`Element`]'s own steps are all there is to do when it leaves one.
+    /// That is so for most elements of most pages, and scripts move them a lot: into a fragment,
+    /// from there into the page, and out of it again.
+    ///
+    /// The attributes are those that `HTMLElement` asks for there.
+    pub(crate) fn is_plain_in_trees(&self) -> bool {
+        self.is_of_plain_kind() &&
+            !self
+                .state
+                .get()
+                .contains(ElementState::HAS_DIR_ATTR_LIKE_AUTO) &&
+            self.rare_data().as_ref().is_none_or(|data| {
+                data.shadow_root.is_none() && data.custom_element_definition.is_none()
+            }) &&
+            !self.attrs.borrow().iter().any(|attr| {
+                matches!(
+                    *attr.local_name(),
+                    local_name!("accesskey") | local_name!("autofocus") | local_name!("popover")
+                )
+            })
+    }
+
+    /// Sanderling: whether this can neither be a custom element, nor become one, nor belong to a
+    /// registry of them. Says no for some that cannot either.
+    pub(crate) fn is_surely_built_in(&self) -> bool {
+        self.rare_data().is_none() &&
+            match self.upcast::<Node>().type_id() {
+                NodeTypeId::Element(ElementTypeId::HTMLElement(HTMLElementTypeId::HTMLElement)) => {
+                    !self.local_name().contains('-')
+                },
+                NodeTypeId::Element(ElementTypeId::HTMLElement(_)) => true,
+                _ => false,
+            }
+    }
+
+    /// Sanderling: whether nothing of this but its document changes when it goes to another one
+    /// that has no registry of custom elements either.
+    pub(crate) fn is_adopted_quickly(&self) -> bool {
+        (self.is_of_plain_kind() || self.is::<HTMLInputElement>() || self.is::<HTMLButtonElement>()) &&
+            self.rare_data().is_none() &&
+            !self.attrs.borrow().iter().any(|attr| attr.as_attr().is_some())
+    }
+
+    /// The kinds of elements here must not have `bind_to_tree`, `unbind_from_tree` or
+    /// `adopting_steps` of their own, and must not be form controls.
+    pub(crate) fn is_of_plain_kind(&self) -> bool {
+        // By the class of the object: this is asked for each element that moves, more than once.
+        static IS_PLAIN: [bool; PROTO_OR_IFACE_LENGTH] = {
+            let plain = [
+                PrototypeID::HTMLAnchorElement,
+                PrototypeID::HTMLBRElement,
+                PrototypeID::HTMLDListElement,
+                PrototypeID::HTMLDivElement,
+                PrototypeID::HTMLElement,
+                PrototypeID::HTMLHRElement,
+                PrototypeID::HTMLHeadingElement,
+                PrototypeID::HTMLLIElement,
+                PrototypeID::HTMLLabelElement,
+                PrototypeID::HTMLOListElement,
+                PrototypeID::HTMLParagraphElement,
+                PrototypeID::HTMLPreElement,
+                PrototypeID::HTMLSpanElement,
+                PrototypeID::HTMLTableCellElement,
+                PrototypeID::HTMLTableElement,
+                PrototypeID::HTMLTableRowElement,
+                PrototypeID::HTMLTableSectionElement,
+                PrototypeID::HTMLTimeElement,
+                PrototypeID::HTMLUListElement,
+            ];
+            let mut is_plain = [false; PROTO_OR_IFACE_LENGTH];
+            let mut index = 0;
+            while index < plain.len() {
+                is_plain[plain[index] as usize] = true;
+                index += 1;
+            }
+            is_plain
+        };
+        IS_PLAIN
+            .get(usize::from(self.reflector().proto_id()))
+            .is_some_and(|is_plain| *is_plain)
+    }
+
+    /// Does what `bind_to_tree` would do and returns true, if that is next to nothing. The caller
+    /// has to do the whole of it otherwise. `is_outside_of_forms` is about the new place: see
+    /// [`Node::is_outside_of_forms`].
+    pub(crate) fn bind_quickly(
+        &self,
+        no_gc: &NoGC,
+        is_in_tree: bool,
+        is_outside_of_forms: impl FnOnce() -> bool,
+    ) -> bool {
+        if self.is_plain_in_trees() {
+            return !is_in_tree || self.has_no_id_or_name();
+        }
+        if let Some(input) = self.downcast::<HTMLInputElement>() {
+            return self.is_plain_control() &&
+                input.form_owner().is_none() &&
+                is_outside_of_forms() &&
+                input.bind_quickly(no_gc);
+        }
+        if let Some(button) = self.downcast::<HTMLButtonElement>() {
+            return self.is_plain_control() &&
+                button.form_owner().is_none() &&
+                is_outside_of_forms();
+        }
+        false
+    }
+
+    /// Whether this `input` or `button` only has to know about a form, `fieldset` or `datalist`
+    /// around it when it gets into a tree, and about nothing when it leaves one.
+    fn is_plain_control(&self) -> bool {
+        self.has_no_id_or_name() &&
+            !self.state.get().intersects(
+                ElementState::HAS_DIR_ATTR_LIKE_AUTO.union(ElementState::DISABLED),
+            ) &&
+            !self
+                .upcast::<Node>()
+                .get_flag(NodeFlags::PARSER_ASSOCIATED_FORM_OWNER) &&
+            !self.attrs.borrow().iter().any(|attr| {
+                matches!(
+                    *attr.local_name(),
+                    local_name!("accesskey") |
+                        local_name!("autofocus") |
+                        local_name!("disabled") |
+                        local_name!("form") |
+                        local_name!("popover")
+                )
+            })
+    }
+
+    fn is_unbound_quickly_as_control(&self, no_gc: &NoGC) -> bool {
+        if let Some(input) = self.downcast::<HTMLInputElement>() {
+            return self.is_plain_control() &&
+                input.form_owner().is_none() &&
+                input.unbind_quickly(no_gc);
+        }
+        self.downcast::<HTMLButtonElement>().is_some_and(|button| {
+            self.is_plain_control() && button.form_owner().is_none()
+        })
+    }
+
+    /// The same for `unbind_from_tree`.
+    pub(crate) fn unbind_quickly(&self, no_gc: &NoGC, was_in_tree: bool) -> bool {
+        if !(self.is_plain_in_trees() || self.is_unbound_quickly_as_control(no_gc)) ||
+            (was_in_tree && !self.has_no_id_or_name()) ||
+            self.fullscreen_flag() ||
+            self.focus_within_state()
+        {
+            return false;
+        }
+        let document = self.owner_document_unrooted(no_gc);
+        if document
+            .focus_handler()
+            .focused_area()
+            .element()
+            .is_some_and(|focused| std::ptr::eq(focused, self))
+        {
+            return false;
+        }
+        document.forget_pending_restyle(self);
+        self.dirty_presentational_hints();
+        true
+    }
+
+    /// Whether neither can be registered. The name is in the rare data.
+    fn has_no_id_or_name(&self) -> bool {
+        self.id_attribute.borrow().is_none() && self.rare_data().is_none()
     }
 
     pub(crate) fn custom_element_registry(&self) -> Option<DomRoot<CustomElementRegistry>> {
@@ -2650,25 +2836,40 @@ impl Element {
 
     /// Sanderling: fast attribute insertion for `simple_html`, which has already verified that
     /// attribute names are lowercase ASCII, in the null namespace, and non-duplicate.
-    pub(crate) fn set_attribute_from_simple_parser(
+    pub(crate) fn set_attribute_from_simple_parser<'a>(
         &self,
         cx: &mut JSContext,
         local_name: LocalName,
-        value: DOMString,
+        value: Cow<'a, str>,
+        known_classes: &mut KnownClasses<'a>,
     ) {
-        let value = self.parse_attribute(&ns!(), &local_name, value);
         let mut bits = subtree_filter_bits(&local_name);
-        if local_name == local_name!("class") &&
-            let AttrValue::TokenList(_, ref classes) = value
-        {
-            for class in classes {
-                bits |= subtree_filter_bits(class);
-            }
-        }
+        let is_class = local_name == local_name!("class");
+        let is_for_scripts = local_name.starts_with("data-") || local_name.starts_with("aria-");
+        let value = if is_class {
+            let (value, bits_of_classes) = known_classes.parse(value);
+            bits |= bits_of_classes;
+            value
+        } else if is_for_scripts {
+            AttrValue::String(value.into_owned())
+        } else {
+            // These become atoms, and most others keep the text, which then has its final place.
+            let value = if matches!(
+                local_name,
+                local_name!("id") | local_name!("name") | local_name!("type")
+            ) {
+                DOMString::from(value)
+            } else {
+                DOMString::from(value.into_owned())
+            };
+            self.parse_attribute(&ns!(), &local_name, value)
+        };
         self.subtree_filter.set(self.subtree_filter.get() | bits);
 
         // Sanderling: push `data` directly into `self.attrs` without cloning `AttrValue` upfront;
         // `AttrRef::Stored` borrows `self.attrs` only when callbacks inspect `.value()`.
+        // Nobody has seen this element yet, so nobody has to hear of attributes that no kind of
+        // element gives a meaning to.
         let identifier = AttrName::Unqualified(local_name);
         let data = ContentAttributeData {
             identifier: identifier.clone(),
@@ -2681,6 +2882,9 @@ impl Element {
             index,
         };
         self.note_for_hiding(cx.no_gc(), attr_ref);
+        if is_class || is_for_scripts {
+            return;
+        }
         // `simple_html` only emits attributes in the null namespace, which are always relevant.
         vtable_for(self.upcast()).attribute_mutated(cx, attr_ref, AttributeMutation::Set(None));
     }
@@ -2713,10 +2917,9 @@ impl Element {
     }
 
     pub(crate) fn set_attribute(&self, cx: &mut JSContext, name: &LocalName, value: AttrValue) {
-        debug_assert_eq!(
-            *name,
-            name.to_ascii_lowercase(),
-            "All attribute accesses should use a lowercase ASCII name"
+        debug_assert!(
+            self.is_usable_name(name),
+            "All attribute accesses to HTML elements should use a lowercase ASCII name"
         );
         debug_assert!(!name.contains(':'));
 
@@ -2946,10 +3149,9 @@ impl Element {
     }
 
     pub(crate) fn has_attribute(&self, local_name: &LocalName) -> bool {
-        debug_assert_eq!(
-            *local_name,
-            local_name.to_ascii_lowercase(),
-            "All attribute accesses should use a lowercase ASCII name"
+        debug_assert!(
+            self.is_usable_name(local_name),
+            "All attribute accesses to HTML elements should use a lowercase ASCII name"
         );
         debug_assert!(!local_name.contains(':'));
         self.attrs
@@ -6106,7 +6308,9 @@ impl VirtualMethods for Element {
 
         self.fullscreen_removing_steps(cx);
 
-        self.unregister_current_id_and_name_attribute(cx);
+        if !self.has_no_id_or_name() {
+            self.unregister_current_id_and_name_attribute(cx);
+        }
 
         if element_had_focus_within &&
             let Some(parent_element) = context.parent.downcast::<Element>()
@@ -6447,6 +6651,7 @@ impl Element {
             ElementState::DISABLED |
             ElementState::REQUIRED |
             ElementState::USER_INVALID |
+            ElementState::OPEN |
             ElementState::READWRITE;
         if (previous_state ^ state).intersects(told) && self.is_connected() {
             self.upcast::<Node>()
@@ -6524,20 +6729,19 @@ impl Element {
 
     /// <https://fullscreen.spec.whatwg.org/#removing-steps>
     pub(crate) fn fullscreen_removing_steps(&self, cx: &mut JSContext) {
+        if !self.fullscreen_flag() {
+            return;
+        }
+
         // Step 1. Let document be removedNode’s node document.
         let document = self.owner_document();
 
         // Step 2. Let nodes be removedNode’s shadow-including inclusive descendants that have
         // their fullscreen flag set, in shadow-including tree order.
-        let nodes: Vec<DomRoot<Element>> = self
-            .upcast::<Node>()
-            .traverse_preorder(ShadowIncluding::Yes)
-            .filter_map(DomRoot::downcast::<Element>)
-            .filter(|element| element.fullscreen_flag())
-            .collect();
-
         // Step 3. For each node in nodes:
-        for node in nodes {
+        // Sanderling: these steps are run for each of the descendants too.
+        {
+            let node = DomRoot::from_ref(self);
             // Step 3.1. If node is document’s fullscreen element, exit fullscreen document.
             if document.overlay_handler().fullscreen_element().as_deref() == Some(&*node) {
                 let _ = document.overlay_handler().exit_fullscreen(cx);

@@ -573,6 +573,10 @@ fn several_sizes_are_sent_at_once() {
         .iter()
         .map(|stream| stream.ssrc.unwrap())
         .collect();
+    // Google Meet looks for them in the offer.
+    let offered = |ssrc: &u32| offer.contains(&format!("a=ssrc:{ssrc} cname:"));
+    assert_eq!(offer.matches("a=ssrc-group:FID ").count(), 3, "{offer}");
+    assert!(sources.iter().all(offered), "{sources:?} {offer}");
     assert_eq!(sources.len(), 2);
     assert!(
         stats.outgoing.iter().all(|stream| stream.packets >= 25),

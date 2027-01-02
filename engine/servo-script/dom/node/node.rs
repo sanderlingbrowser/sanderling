@@ -135,6 +135,23 @@ use crate::event_loop::document_loader::DocumentLoader;
 use crate::event_loop::script_thread::ScriptThread;
 use crate::layout_dom::{ServoDangerousStyleElement, ServoDangerousStyleNode};
 
+/// Asks the processor for the first part of a node, where its kind and its relatives are, to go on
+/// meanwhile.
+#[expect(unsafe_code)]
+fn fetch_ahead(node: &Node) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: this reads nothing and never faults.
+    unsafe {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(node).cast());
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: as above.
+    unsafe {
+        std::arch::asm!("prfm pldl1keep, [{}]", in(reg) node, options(nostack, preserves_flags, readonly));
+    }
+}
+
 /// An HTML node.
 #[dom_struct]
 pub struct Node {
@@ -317,6 +334,27 @@ impl Node {
         &self.layout_data
     }
 
+    /// Sanderling: asks the processor for the node after this one in tree order. Scripts that go
+    /// through all elements below `root` do some work with each, and need not wait for the memory
+    /// of the next one after it.
+    pub(crate) fn fetch_next_ahead(&self, no_gc: &NoGC, root: &Node) {
+        if let Some(child) = self.first_child.get_unrooted(no_gc) {
+            return fetch_ahead(&child);
+        }
+        if let Some(next) = self.next_sibling.get_unrooted(no_gc) {
+            return fetch_ahead(&next);
+        }
+        let mut parent = self.parent_node.get_unrooted(no_gc);
+        while let Some(node) = parent &&
+            !std::ptr::eq::<Node>(&**node, root)
+        {
+            if let Some(next) = node.next_sibling.get_unrooted(no_gc) {
+                return fetch_ahead(&next);
+            }
+            parent = node.parent_node.get_unrooted(no_gc);
+        }
+    }
+
     /// Sanderling: fast path for inserting a freshly created detached child into a detached
     /// parser fragment (`simple_html`). Avoids per-node script/layout blockers, ancestor walks,
     /// slot reconciliation, custom element upgrades, and mutation observer checks that cannot
@@ -340,20 +378,137 @@ impl Node {
         note_moved_child(new_child);
         self.children_count.set(self.children_count.get() + 1);
 
-        let context = BindContext::new(self, IsShadowTree::No);
-        vtable_for(new_child).bind_to_tree(cx, &context);
+        let is_done = {
+            let no_gc = cx.no_gc();
+            new_child.bind_quickly(no_gc, false, || self.is_outside_of_forms(no_gc))
+        };
+        if !is_done {
+            let context = BindContext::new(self, IsShadowTree::No);
+            vtable_for(new_child).bind_to_tree(cx, &context);
+        }
+    }
+
+    /// Sanderling: what comes after this node, in tree order, among what is below `root`.
+    fn next_in_subtree<'a>(&self, root: &Node, no_gc: &'a NoGC) -> Option<UnrootedDom<'a, Node>> {
+        if let Some(child) = self.get_first_child_unrooted(no_gc) {
+            return Some(child);
+        }
+        if std::ptr::eq(self, root) {
+            return None;
+        }
+        if let Some(next) = self.get_next_sibling_unrooted(no_gc) {
+            return Some(next);
+        }
+        let mut parent = self.get_parent_node_unrooted(no_gc);
+        while let Some(node) = parent &&
+            !std::ptr::eq::<Node>(&**node, root)
+        {
+            if let Some(next) = node.get_next_sibling_unrooted(no_gc) {
+                return Some(next);
+            }
+            parent = node.get_parent_node_unrooted(no_gc);
+        }
+        None
+    }
+
+    /// Sanderling: visits this node and what is below it, in tree order. Most of them are done by
+    /// `quick`, which says so, and need no root: making and giving back one takes as long as the
+    /// rest. `slow` may run scripts and change the tree. As with [`TreeIterator`], what comes
+    /// after a node is looked up before `slow` has it.
+    fn visit_subtree(
+        &self,
+        cx: &mut JSContext,
+        quick: impl Fn(&NoGC, &Node) -> bool,
+        mut slow: impl FnMut(&mut JSContext, &Node),
+    ) {
+        let mut start = Some(DomRoot::from_ref(self));
+        while let Some(first) = start.take() {
+            let mut left_over = None;
+            {
+                let no_gc = cx.no_gc();
+                let mut current = Some(UnrootedDom::from_ref(&*first, no_gc));
+                while let Some(node) = current {
+                    let next = node.next_in_subtree(self, no_gc);
+                    if !quick(no_gc, &node) {
+                        left_over = Some(node.as_rooted());
+                        start = next.map(|next| next.as_rooted());
+                        break;
+                    }
+                    current = next;
+                }
+            }
+            if let Some(node) = left_over {
+                slow(cx, &node);
+            }
+        }
+    }
+
+    /// Does what this node has to do in a new tree and returns true, if that is next to nothing.
+    /// Asking each of the classes of an element takes long, and most have nothing to do.
+    fn bind_quickly(
+        &self,
+        no_gc: &NoGC,
+        is_in_tree: bool,
+        is_outside_of_forms: impl FnOnce() -> bool,
+    ) -> bool {
+        match self.downcast::<Element>() {
+            Some(element) => element.bind_quickly(no_gc, is_in_tree, is_outside_of_forms),
+            None => matches!(self.type_id(), NodeTypeId::CharacterData(_)),
+        }
+    }
+
+    /// Whether neither this node nor an ancestor changes what the form controls in it have to do.
+    fn is_outside_of_forms(&self, no_gc: &NoGC) -> bool {
+        !self
+            .inclusive_ancestors_unrooted(no_gc, ShadowIncluding::No)
+            .any(|node| node.is_around_form_controls())
+    }
+
+    fn is_around_form_controls(&self) -> bool {
+        matches!(
+            self.type_id(),
+            NodeTypeId::Element(ElementTypeId::HTMLElement(
+                HTMLElementTypeId::HTMLDataListElement |
+                    HTMLElementTypeId::HTMLFieldSetElement |
+                    HTMLElementTypeId::HTMLFormElement,
+            ))
+        )
+    }
+
+    /// The same for the tree that this node was in.
+    fn unbind_quickly(&self, no_gc: &NoGC, was_in_tree: bool) -> bool {
+        match self.downcast::<Element>() {
+            Some(element) => element.unbind_quickly(no_gc, was_in_tree),
+            None => matches!(self.type_id(), NodeTypeId::CharacterData(_)),
+        }
+    }
+
+    /// Does this for a node outside of any document and what is below it, and returns false at the
+    /// first one that has more to do. It does no harm to do the whole of it for all of them then.
+    fn unbind_subtree_quickly(&self, no_gc: &NoGC) -> bool {
+        let mut next = Some(UnrootedDom::from_ref(self, no_gc));
+        while let Some(node) = next {
+            if !node.unbind_quickly(no_gc, false) {
+                return false;
+            }
+            next = node.next_in_subtree(self, no_gc);
+        }
+        true
     }
 
     /// Adds a new child to the end of this node's list of children.
     ///
     /// Fails unless `new_child` is disconnected from the tree.
+    ///
+    /// Sanderling: returns true if neither the new child nor anything in it can be a custom element
+    /// or has anything else to do once it is connected, other than to look at a `nonce`.
     fn add_child(
         &self,
         cx: &mut JSContext,
         operation: MoveOrInsert,
         new_child: &Node,
         before: Option<&Node>,
-    ) {
+    ) -> bool {
         assert!(new_child.parent_node.get().is_none());
         assert!(new_child.prev_sibling.get().is_none());
         assert!(new_child.next_sibling.get().is_none());
@@ -403,31 +558,84 @@ impl Node {
         let parent_is_in_a_document_tree = self.is_in_a_document_tree();
         let parent_in_shadow_tree = self.is_in_a_shadow_tree();
         let parent_is_connected = self.is_connected();
-        let parent_is_in_ua_widget = self.is_in_ua_widget();
+        const WHERE_IT_IS: NodeFlags = NodeFlags::IS_IN_A_DOCUMENT_TREE
+            .union(NodeFlags::IS_IN_SHADOW_TREE)
+            .union(NodeFlags::IS_CONNECTED)
+            .union(NodeFlags::IS_IN_UA_WIDGET);
+        let where_the_parent_is = self.flags.get().intersection(WHERE_IT_IS);
         let context = LazyCell::new(|| BindContext::new(self, IsShadowTree::No));
 
-        for node in new_child.traverse_preorder(ShadowIncluding::No) {
+        // Sanderling: what is new in a text that is looked at for misspelled words counts as changed.
+        let version = {
+            let document = self.owner_doc_unrooted(cx.no_gc());
+            (parent_is_connected && document.spelling().looks_at_something()).then(|| {
+                UnrootedDom::upcast::<Node>(document).inclusive_descendants_version() + 1
+            })
+        };
+
+        let is_in_tree = parent_is_in_a_document_tree || parent_in_shadow_tree;
+        let move_into_tree = |node: &Node| {
+            if let Some(version) = version {
+                let version = version.max(node.inclusive_descendants_version());
+                node.inclusive_descendants_version.set(version);
+            }
             if parent_in_shadow_tree {
                 if let Some(shadow_root) = self.containing_shadow_root() {
                     node.set_containing_shadow_root(Some(&*shadow_root));
                 }
                 debug_assert!(node.containing_shadow_root().is_some());
             }
-            node.set_flag(
-                NodeFlags::IS_IN_A_DOCUMENT_TREE,
-                parent_is_in_a_document_tree,
+            node.flags.set(
+                node.flags
+                    .get()
+                    .difference(WHERE_IT_IS)
+                    .union(where_the_parent_is),
             );
-            node.set_flag(NodeFlags::IS_IN_SHADOW_TREE, parent_in_shadow_tree);
-            node.set_flag(NodeFlags::IS_CONNECTED, parent_is_connected);
-            node.set_flag(NodeFlags::IS_IN_UA_WIDGET, parent_is_in_ua_widget);
 
             // Out-of-document elements never have the descendants flag set.
             debug_assert!(!node.get_flag(NodeFlags::HAS_DIRTY_DESCENDANTS));
+        };
 
-            match operation {
-                MoveOrInsert::Move => {
+        match operation {
+            MoveOrInsert::Insert => {
+                // Asked for the first form control, and no longer true after the first form.
+                let is_outside_of_forms = Cell::new(None);
+                let has_nothing_left_to_do = Cell::new(true);
+                new_child.visit_subtree(
+                    cx,
+                    |no_gc, node| {
+                        move_into_tree(node);
+                        let is_done = node.bind_quickly(no_gc, is_in_tree, || {
+                            is_outside_of_forms.get().unwrap_or_else(|| {
+                                let is_outside = self.is_outside_of_forms(no_gc);
+                                is_outside_of_forms.set(Some(is_outside));
+                                is_outside
+                            })
+                        });
+                        // None of the kinds of elements that are done here has steps for later.
+                        if !is_done ||
+                            node.downcast::<Element>()
+                                .is_some_and(|element| !element.is_surely_built_in())
+                        {
+                            has_nothing_left_to_do.set(false);
+                        }
+                        is_done
+                    },
+                    |cx, node| {
+                        if node.is_around_form_controls() {
+                            is_outside_of_forms.set(Some(false));
+                        }
+                        vtable_for(node).bind_to_tree(cx, &context)
+                    },
+                );
+                has_nothing_left_to_do.get()
+            },
+            MoveOrInsert::Move => {
+                for node in new_child.traverse_preorder(ShadowIncluding::No) {
+                    move_into_tree(&node);
+
                     if let Some(element) = node.downcast::<Element>() {
-                        if parent_is_in_a_document_tree || parent_in_shadow_tree {
+                        if is_in_tree {
                             element.register_current_id_and_name_attribute(cx);
                         }
 
@@ -447,9 +655,9 @@ impl Node {
                             }
                         }
                     }
-                },
-                MoveOrInsert::Insert => vtable_for(&node).bind_to_tree(cx, &context),
-            }
+                }
+                false
+            },
         }
     }
 
@@ -468,9 +676,14 @@ impl Node {
             context.parent.is_in_a_document_tree() ||
             context.parent.is_in_a_shadow_tree();
         if !parent_was_in_tree {
-            for node in root.traverse_preorder(ShadowIncluding::No) {
-                if let Some(element) = node.downcast::<Element>() {
-                    vtable_for(&node).unbind_from_tree(cx, context);
+            root.visit_subtree(
+                cx,
+                |no_gc, node| node.unbind_quickly(no_gc, false),
+                |cx, node| {
+                    let Some(element) = node.downcast::<Element>() else {
+                        return;
+                    };
+                    vtable_for(node).unbind_from_tree(cx, context);
                     if let Some(shadow_root) = element.shadow_root() {
                         for shadow_node in shadow_root
                             .upcast::<Node>()
@@ -481,8 +694,8 @@ impl Node {
                             }
                         }
                     }
-                }
-            }
+                },
+            );
             return;
         }
 
@@ -495,8 +708,14 @@ impl Node {
             .union(NodeFlags::OVERLAPS_DOCUMENT_SELECTION)
             .union(NodeFlags::SELECTION_INHIBITED);
 
-        for node in root.traverse_preorder_unrooted(cx.no_gc(), ShadowIncluding::No) {
-            node.set_flag(RESET_FLAGS | NodeFlags::IS_IN_SHADOW_TREE, false);
+        let mut next = Some(UnrootedDom::from_ref(root, cx.no_gc()));
+        while let Some(node) = next {
+            next = node.next_in_subtree(root, cx.no_gc());
+            node.flags.set(
+                node.flags
+                    .get()
+                    .difference(RESET_FLAGS.union(NodeFlags::IS_IN_SHADOW_TREE)),
+            );
 
             // If the element has a shadow root attached to it then we traverse that as well,
             // but without touching the IS_IN_SHADOW_TREE flags of the children
@@ -538,28 +757,45 @@ impl Node {
             }
         };
 
-        for node in root.traverse_preorder(ShadowIncluding::No) {
-            cleanup_node(cx, &node);
-
-            // Make sure that we don't accidentally initialize the rare data for this node
-            // by setting it to None
-            if node.containing_shadow_root().is_some() {
-                // Reset the containing shadowRoot after we unbind the node, since some elements
-                // require the containing shadowRoot for cleanup logic (e.g. <style>).
-                node.set_containing_shadow_root(None);
-            }
-
-            // If the element has a shadow root attached to it then we traverse that as well,
-            // but without resetting the contained shadow root
-            if let Some(shadow_root) = node.downcast::<Element>().and_then(Element::shadow_root) {
-                for node in shadow_root
-                    .upcast::<Node>()
-                    .traverse_preorder(ShadowIncluding::Yes)
+        root.visit_subtree(
+            cx,
+            |no_gc, node| {
+                // An element that this can say yes to is no custom element, and no shadow host.
+                if node.containing_shadow_root_unrooted(no_gc).is_some() ||
+                    !node.unbind_quickly(no_gc, true)
                 {
-                    cleanup_node(cx, &node);
+                    return false;
                 }
-            }
-        }
+                let document = node.owner_doc_unrooted(no_gc);
+                document.cancel_animations_for_node(node);
+                document.clean_up_style_and_layout_data_for_node(node);
+                true
+            },
+            |cx, node| {
+                cleanup_node(cx, node);
+
+                // Make sure that we don't accidentally initialize the rare data for this node
+                // by setting it to None
+                if node.containing_shadow_root().is_some() {
+                    // Reset the containing shadowRoot after we unbind the node, since some elements
+                    // require the containing shadowRoot for cleanup logic (e.g. <style>).
+                    node.set_containing_shadow_root(None);
+                }
+
+                // If the element has a shadow root attached to it then we traverse that as well,
+                // but without resetting the contained shadow root
+                if let Some(shadow_root) =
+                    node.downcast::<Element>().and_then(Element::shadow_root)
+                {
+                    for node in shadow_root
+                        .upcast::<Node>()
+                        .traverse_preorder(ShadowIncluding::Yes)
+                    {
+                        cleanup_node(cx, &node);
+                    }
+                }
+            },
+        );
 
         // Make sure the node and its subtree aren't GCed until the accessibility tree has had a
         // chance to remove them.
@@ -624,7 +860,11 @@ impl Node {
     ///
     /// Fails unless `child` is a child of this node.
     fn remove_child(&self, cx: &mut JSContext, child: &Node) {
-        assert!(child.parent_node.get().as_deref() == Some(self));
+        assert!(
+            child
+                .get_parent_node_unrooted(cx.no_gc())
+                .is_some_and(|parent| std::ptr::eq::<Node>(&**parent, self))
+        );
         self.owner_doc_unrooted(cx.no_gc())
             .invalidate_has_selectors_before_removal(cx.no_gc(), child);
 
@@ -633,27 +873,18 @@ impl Node {
         }
         self.add_pending_accessibility_damage(cx.no_gc(), AccessibilityDamage::Children);
 
-        let prev_sibling = child.GetPreviousSibling();
-        match prev_sibling {
-            None => {
-                self.first_child.set(child.next_sibling.get().as_deref());
-            },
-            Some(ref prev_sibling) => {
-                prev_sibling
-                    .next_sibling
-                    .set(child.next_sibling.get().as_deref());
-            },
-        }
         let next_sibling = child.GetNextSibling();
-        match next_sibling {
-            None => {
-                self.last_child.set(child.prev_sibling.get().as_deref());
-            },
-            Some(ref next_sibling) => {
-                next_sibling
-                    .prev_sibling
-                    .set(child.prev_sibling.get().as_deref());
-            },
+        {
+            let prev_sibling = child.get_previous_sibling_unrooted(cx.no_gc());
+            let prev_sibling: Option<&Node> = prev_sibling.as_ref().map(|node| &***node);
+            match prev_sibling {
+                None => self.first_child.set(next_sibling.as_deref()),
+                Some(prev_sibling) => prev_sibling.next_sibling.set(next_sibling.as_deref()),
+            }
+            match next_sibling {
+                None => self.last_child.set(prev_sibling),
+                Some(ref next_sibling) => next_sibling.prev_sibling.set(prev_sibling),
+            }
         }
 
         let context = UnbindContext::new(self, next_sibling.as_deref());
@@ -2347,7 +2578,7 @@ impl Node {
                         // > and it has a lang in no namespace attribute set
                         // >     Use the value of that attribute.
                         .or_else(|| {
-                            if element.namespace() == &ns!() || element.namespace() == &ns!(svg) {
+                            if matches!(*element.namespace(), ns!(html) | ns!(svg)) {
                                 element.get_attribute_string_value(&local_name!("lang"))
                             } else {
                                 None
@@ -2854,7 +3085,7 @@ impl Node {
         // of node’s shadow-including inclusive descendants, in shadow-including
         // tree order:
         if &*old_doc != document {
-            for descendant in node.traverse_preorder(ShadowIncluding::Yes) {
+            let adopt_one = |cx: &mut JSContext, descendant: &Node| {
                 // Step 3.1. Set inclusiveDescendant’s node document to document.
                 descendant.set_owner_doc(document);
 
@@ -2923,8 +3154,37 @@ impl Node {
                 }
 
                 // Step 3.4. Run the adopting steps with inclusiveDescendant and oldDocument.
-                vtable_for(&descendant).adopting_steps(cx, &old_doc);
-            }
+                vtable_for(descendant).adopting_steps(cx, &old_doc);
+            };
+
+            // Sanderling: for most nodes only the document changes.
+            let has_no_registry = document.effective_global_custom_element_registry().is_none();
+            node.visit_subtree(
+                cx,
+                |_, descendant| {
+                    let is_quick = match descendant.downcast::<Element>() {
+                        Some(element) => has_no_registry && element.is_adopted_quickly(),
+                        None => descendant.is::<CharacterData>(),
+                    };
+                    if is_quick {
+                        descendant.set_owner_doc(document);
+                    }
+                    is_quick
+                },
+                |cx, descendant| {
+                    adopt_one(cx, descendant);
+                    if let Some(shadow_root) =
+                        descendant.downcast::<Element>().and_then(Element::shadow_root)
+                    {
+                        for descendant in shadow_root
+                            .upcast::<Node>()
+                            .traverse_preorder(ShadowIncluding::Yes)
+                        {
+                            adopt_one(cx, &descendant);
+                        }
+                    }
+                },
+            );
 
             // It's possible that in the process of adopting this node a Range has moved from the
             // old document to the new one. We must iterate a vector here because
@@ -3205,8 +3465,9 @@ impl Node {
         if let NodeTypeId::DocumentFragment(fragment_kind) = node.type_id() {
             // Sanderling: fast-detach children of a plain disconnected `DocumentFragment` in
             // O(count) without per-child blockers, flag-reset walks, or `unbind_from_tree`
-            // traversals when no live ranges, active selection, node iterators, cross-document
-            // move, or `<slot>` descendants can observe individual removals.
+            // traversals when no live ranges, active selection, node iterators, or `<slot>`
+            // descendants can observe individual removals. The content of a template belongs to
+            // another document, which has to forget what it knows of them.
             let mut has_node_iterators = false;
             from_document
                 .node_iterators()
@@ -3215,7 +3476,6 @@ impl Node {
                 !node.is_connected() &&
                 !node.is_in_a_document_tree() &&
                 !node.is_in_a_shadow_tree() &&
-                from_document == parent_document &&
                 from_document.live_ranges().is_empty() &&
                 from_document
                     .selection()
@@ -3223,7 +3483,11 @@ impl Node {
                 !has_node_iterators &&
                 new_nodes
                     .iter()
-                    .all(|kid| !kid.has_slot_descendant(cx.no_gc()));
+                    .all(|kid| !kid.has_slot_descendant(cx.no_gc())) &&
+                (from_document == parent_document ||
+                    new_nodes
+                        .iter()
+                        .all(|kid| kid.unbind_subtree_quickly(cx.no_gc())));
             if can_fast_detach {
                 node.first_child.set(None);
                 node.last_child.set(None);
@@ -3307,7 +3571,7 @@ impl Node {
 
             // Step 7.2. If child is null, then append node to parent’s children.
             // Step 7.3. Otherwise, insert node into parent’s children before child’s index.
-            parent.add_child(cx, MoveOrInsert::Insert, kid, child);
+            let has_nothing_left_to_do = parent.add_child(cx, MoveOrInsert::Insert, kid, child);
 
             // Step 7.4 If parent is a shadow host whose shadow root’s slot assignment is "named"
             // and node is a slottable, then assign a slot for node.
@@ -3343,6 +3607,12 @@ impl Node {
                 root.assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Skip);
             }
 
+            // Sanderling: what follows is about custom elements, shadow roots and elements with
+            // steps to run once they are connected.
+            if has_nothing_left_to_do && !has_header_csp {
+                continue;
+            }
+
             // Step 7.7. For each shadow-including inclusive descendant inclusiveDescendant of node,
             // in shadow-including tree order:
             if !kid.is_connected() {
@@ -3351,6 +3621,7 @@ impl Node {
                 // does not need a temporary GC root for each descendant.
                 for descendant in kid.traverse_preorder_unrooted(cx.no_gc(), ShadowIncluding::Yes) {
                     if let Some(element) = descendant.downcast::<Element>() &&
+                        !element.is_surely_built_in() &&
                         !element.is_custom()
                     {
                         try_upgrade_element(cx, element);
@@ -3373,7 +3644,9 @@ impl Node {
                     let is_connected = descendant.is_connected();
 
                     // Step 7.7.3. If inclusiveDescendant is an element
-                    if let Some(element) = descendant.downcast::<Element>() {
+                    if let Some(element) = descendant.downcast::<Element>() &&
+                        !element.is_surely_built_in()
+                    {
                         if is_connected {
                             // and inclusiveDescendant’s custom element registry is non-null:
                             if let Some(registry) = element.custom_element_registry() {
@@ -3420,11 +3693,12 @@ impl Node {
                     }
 
                     // Step 11.1. Only record descendants that actually have post-connection steps:
-                    // `HTMLIFrameElement`, `HTMLObjectElement`, the two kinds of scripts, or elements
+                    // `HTMLIFrameElement`, `HTMLEmbedElement`, `HTMLObjectElement`, the two kinds of scripts, or elements
                     // with a `nonce` attribute when the document has a header-delivered CSP.
                     let needs_post_connection = match descendant.type_id() {
                         NodeTypeId::Element(ElementTypeId::HTMLElement(
                             HTMLElementTypeId::HTMLIFrameElement |
+                            HTMLElementTypeId::HTMLEmbedElement |
                             HTMLElementTypeId::HTMLObjectElement |
                             HTMLElementTypeId::HTMLScriptElement,
                         )) |
@@ -3637,8 +3911,8 @@ impl Node {
         // Step 2. Assert: parent is non-null.
         // NOTE: We get parent as an argument instead
         assert!(
-            node.GetParentNode()
-                .is_some_and(|node_parent| &*node_parent == parent)
+            node.get_parent_node_unrooted(cx.no_gc())
+                .is_some_and(|node_parent| std::ptr::eq::<Node>(&**node_parent, parent))
         );
 
         // Step 3. Run the live range pre-remove steps.
@@ -3660,17 +3934,19 @@ impl Node {
 
         // Added for Sanderling.
         if parent.is_connected() {
-            document.focus_handler().node_will_be_removed(node);
+            document
+                .focus_handler()
+                .node_will_be_removed(cx.no_gc(), node);
             document
                 .event_handler()
                 .node_will_be_removed(cx.no_gc(), node);
         }
 
-        // Step 5.
-        let old_previous_sibling = node.GetPreviousSibling();
-
-        // Step 6.
-        let old_next_sibling = node.GetNextSibling();
+        // Step 5 and 6. Only for those who are told of this.
+        let (old_previous_sibling, old_next_sibling) = match suppress_observers {
+            SuppressObserver::Unsuppressed => (node.GetPreviousSibling(), node.GetNextSibling()),
+            SuppressObserver::Suppressed => (None, None),
+        };
 
         // Step 7. Remove node from its parent's children.
         // Step 11-14. Run removing steps and enqueue disconnected custom element reactions for the subtree.

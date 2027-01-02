@@ -12,13 +12,19 @@ finish-args:
   - --socket=wayland
   - --socket=fallback-x11
   - --socket=pulseaudio
-  - --device=dri
+  # Graphics, and security keys on USB (/dev/hidraw*), which Flatpak only opens along with all devices.
+  - --device=all
   # Finished downloads go where people look for them.
   - --filesystem=xdg-download
   # The key for what is encrypted on disk.
   - --talk-name=org.freedesktop.secrets
+  - --talk-name=org.freedesktop.Notifications
   - --talk-name=org.kde.kwalletd5
   - --talk-name=org.kde.kwalletd6
+  # Where the user is, for websites they have allowed.
+  - --system-talk-name=org.freedesktop.GeoClue2
+  # Passkeys on a phone: Bluetooth shows that it is near.
+  - --system-talk-name=org.bluez
 modules:
   - name: sanderling
     buildsystem: simple

@@ -309,6 +309,10 @@ impl OriginIsCleanTrait for OffscreenCanvas {
 }
 
 impl OffscreenCanvasTrait for OffscreenCanvas {
+    fn has_context(&self) -> bool {
+        self.context().is_some()
+    }
+
     fn get_image_data(&self) -> Option<Snapshot> {
         OffscreenCanvas::get_image_data(self)
     }

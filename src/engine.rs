@@ -2,6 +2,13 @@
 
 use servo::Preferences;
 
+/// Whether pages can use WebGPU: if the user has written it into the settings, or for one start
+/// with `SANDERLING_WEBGPU=1`.
+pub fn has_webgpu(setting: bool) -> bool {
+    let is_chosen = || std::env::var_os("SANDERLING_WEBGPU").is_some_and(|value| value == "1");
+    cfg!(feature = "webgpu") && (setting || is_chosen())
+}
+
 /// What the engine can do, for every kind of window.
 pub fn preferences(has_webgl: bool) -> Preferences {
     // Parts of the style engine that Servo has no preferences for.
@@ -57,7 +64,10 @@ pub fn preferences(has_webgl: bool) -> Preferences {
         dom_entries_api_enabled: true,
         dom_exec_command_enabled: true,
         dom_fontface_enabled: true,
+        // The browser asks the user, and the system where they are.
+        dom_geolocation_enabled: true,
         dom_intersection_observer_enabled: true,
+        dom_notification_enabled: true,
         dom_permissions_enabled: true,
         dom_serviceworker_enabled: true,
         dom_storage_manager_api_enabled: true,

@@ -430,8 +430,16 @@ impl RootCollection {
                 unsafe {
                     let len = roots.len() - 1;
                     if len != idx {
-                        let base_ptr = roots.as_mut_ptr();
-                        ptr::copy_nonoverlapping(base_ptr.add(len), base_ptr.add(idx), 1);
+                        // Sanderling: word by word, as `push` wrote it. The compiler would
+                        // otherwise read both words at once, for which the processor has to wait
+                        // if they were written just before, and most were.
+                        let base_ptr = roots.as_mut_ptr().cast::<[*const (); 2]>();
+                        let (from, to) = (
+                            base_ptr.add(len).cast::<*const ()>(),
+                            base_ptr.add(idx).cast::<*const ()>(),
+                        );
+                        to.write(from.read_volatile());
+                        to.add(1).write(from.add(1).read_volatile());
                     }
                     roots.set_len(len);
                 }

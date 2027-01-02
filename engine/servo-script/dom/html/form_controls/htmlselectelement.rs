@@ -555,6 +555,14 @@ impl HTMLSelectElement {
         self.upcast::<Element>().set_open_state(cx.no_gc(), true);
     }
 
+    /// Sanderling: closes the list again, with nothing chosen from it.
+    pub(crate) fn hide_menu(&self, cx: &mut JSContext) {
+        self.owner_document()
+            .embedder_controls()
+            .hide_embedder_control_for_element(self.upcast());
+        self.upcast::<Element>().set_open_state(cx.no_gc(), false);
+    }
+
     pub(crate) fn handle_embedder_response(&self, cx: &mut JSContext, selected_values: Vec<usize>) {
         self.upcast::<Element>().set_open_state(cx.no_gc(), false);
         self.choose_options(cx, selected_values);
@@ -1092,9 +1100,7 @@ impl VirtualMethods for HTMLSelectElement {
             // gave the element the focus.
             *event.upcast::<Event>().type_() == *"blur"
         {
-            self.owner_document()
-                .embedder_controls()
-                .hide_embedder_control_for_element(self.upcast());
+            self.hide_menu(cx);
         }
 
         // https://html.spec.whatwg.org/multipage/#select-open-picker

@@ -13,6 +13,9 @@ use servo_constellation_traits::service_workers::{
 };
 use servo_url::ServoUrl;
 
+use crate::dom::bindings::codegen::Bindings::NotificationBinding::{
+    GetNotificationOptions, NotificationOptions,
+};
 use crate::dom::bindings::codegen::Bindings::ServiceWorkerBinding::{
     ServiceWorkerMethods, ServiceWorkerState,
 };
@@ -23,13 +26,15 @@ use crate::dom::bindings::error::Error;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
-use crate::dom::bindings::str::USVString;
+use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::cookiestoremanager::CookieStoreManager;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::exchange::EmptyAnswer;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::navigationpreloadmanager::NavigationPreloadManager;
+use crate::dom::notification::Notification;
 use crate::dom::promise::{Promise, RootedPromise};
+use crate::dom::pushmanager::PushManager;
 use crate::dom::serviceworker::ServiceWorker;
 use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
 
@@ -42,6 +47,7 @@ pub(crate) struct ServiceWorkerRegistration {
     installing: MutNullableDom<ServiceWorker>,
     waiting: MutNullableDom<ServiceWorker>,
     navigation_preload: MutNullableDom<NavigationPreloadManager>,
+    push_manager: MutNullableDom<PushManager>,
     // Each ServiceWorkerRegistration has an associated CookieStoreManager object.
     // https://cookiestore.spec.whatwg.org/#dom-serviceworkerregistration-cookies
     cookie_manager: MutNullableDom<CookieStoreManager>,
@@ -61,6 +67,7 @@ impl ServiceWorkerRegistration {
             installing: MutNullableDom::new(None),
             waiting: MutNullableDom::new(None),
             navigation_preload: MutNullableDom::new(None),
+            push_manager: MutNullableDom::new(None),
             cookie_manager: MutNullableDom::new(None),
             scope: info.scope.clone(),
             update_via_cache: Cell::new(info.update_via_cache),
@@ -203,12 +210,50 @@ impl ServiceWorkerRegistrationMethods<crate::DomTypeHolder> for ServiceWorkerReg
             .or_init(|| NavigationPreloadManager::new(cx, &self.global(), self))
     }
 
+    /// <https://w3c.github.io/push-api/#dom-serviceworkerregistration-pushmanager>
+    fn PushManager(&self, cx: &mut JSContext) -> DomRoot<PushManager> {
+        self.push_manager
+            .or_init(|| PushManager::new(cx, &self.global(), self))
+    }
+
     /// <https://cookiestore.spec.whatwg.org/#dom-serviceworkerregistration-cookies>
     fn Cookies(&self, cx: &mut JSContext) -> DomRoot<CookieStoreManager> {
         // The cookies getter steps are to return this's associated
         // CookieStoreManager object.
         self.cookie_manager
             .or_init(|| CookieStoreManager::new(cx, &self.global(), self))
+    }
+
+    /// <https://notifications.spec.whatwg.org/#dom-serviceworkerregistration-shownotification>
+    fn ShowNotification(
+        &self,
+        cx: &mut JSContext,
+        title: DOMString,
+        options: &NotificationOptions,
+    ) -> RootedPromise {
+        let global = self.global();
+        // Step 3. If this's service worker registration's active worker is null, then reject
+        // promise with a TypeError and return promise.
+        if !self.is_active() {
+            let promise = Promise::new(cx, &global);
+            let error = c"The registration has no active worker".to_owned();
+            promise.reject_error(cx, Error::Type(error));
+            return promise;
+        }
+        Notification::show_for_service_worker(cx, &global, self.registration_id, title, options)
+    }
+
+    /// <https://notifications.spec.whatwg.org/#dom-serviceworkerregistration-getnotifications>
+    fn GetNotifications(
+        &self,
+        cx: &mut JSContext,
+        filter: &GetNotificationOptions,
+    ) -> RootedPromise {
+        self.global()
+            .ask_service_workers(cx, EmptyAnswer::Undefined, |number| {
+                let tag = filter.tag.to_string();
+                ServiceWorkerMessage::GetNotifications(number, self.registration_id, tag)
+            })
     }
 
     // https://w3c.github.io/ServiceWorker/#dom-serviceworkerregistration-onupdatefound

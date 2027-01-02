@@ -1706,7 +1706,10 @@ pub fn get_current_locale() -> &'static (String, HeaderValue) {
     CURRENT_LOCALE.get_or_init(|| {
         let locale_override = servo_config::pref!(intl_locale_override);
         let locale = if locale_override.is_empty() {
-            sys_locale::get_locale().unwrap_or_else(|| "en-US".into())
+            // Sanderling: "C" and "POSIX" are no languages, and scripts stop at them.
+            sys_locale::get_locale()
+                .filter(|locale| locale.len() > 1 && !locale.starts_with("POSIX") && !locale.starts_with("C."))
+                .unwrap_or_else(|| "en-US".into())
         } else {
             locale_override
         };

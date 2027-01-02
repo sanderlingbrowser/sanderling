@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>fields pending</title>
+<div id="shown"></div>
+<script>
+// Chromium gives the same answers, but also says "optional" where "required" has no meaning.
+const names = ["valid", "invalid", "required", "optional", "checked", "read-write", "in-range", "out-of-range", "placeholder-shown", "default", "disabled"];
+const states = element => names.filter(name => element.matches(":" + name)).join(" ");
+const wrong = [];
+const same = (what, got, want) => { if (got !== want) wrong.push(`${what}: ${got}, not ${want}`); };
+
+const fields = [
+    ["class=edit value='Buy milk'", "valid optional read-write"],
+    ["class=toggle type=checkbox", "valid optional"],
+    ["type=checkbox checked class=toggle", "valid optional checked default"],
+    ["type=checkbox required", "invalid required"],
+    ["required type=checkbox checked", "valid required checked default"],
+    ["required", "invalid required read-write"],
+    ["required value=a id=b data-id=1", "valid required read-write"],
+    ["value=a required", "valid required read-write"],
+    ["placeholder=Name class=c", "valid optional read-write placeholder-shown"],
+    ["placeholder=Name value=x", "valid optional read-write"],
+    ["value=x placeholder=Name", "valid optional read-write"],
+    ["value='' placeholder=Name type=search", "valid optional read-write placeholder-shown"],
+    ["value=x placeholder=Name type=checkbox", "valid optional"],
+    ["readonly value=x", "optional"],
+    ["value=12 pattern='[a-z]+' title=t", "invalid optional read-write"],
+    ["pattern='[a-z]+' value=ab", "valid optional read-write"],
+    ["type=number min=3 max=5 value=9", "invalid optional read-write out-of-range"],
+    ["value=4 max=5 min=3 type=number", "valid optional read-write in-range"],
+    ["type=email value=nobody", "invalid optional read-write"],
+    ["value=a@example.com type=email style='color: red'", "valid optional read-write"],
+    ["type=radio name=r required", "invalid required"],
+    ["type=radio name=s checked", "valid optional checked default"],
+    ["type=submit value=Send", "valid"],
+    ["type=button required", ""],
+    ["required readonly", "required"],
+    ["required disabled aria-label=x", "required disabled"],
+    ["type=range min=1 max=3 value=7", "valid in-range"],
+];
+
+const ways = {
+    "set apart": markup => {
+        const div = document.createElement("div");
+        div.innerHTML = `<p>${markup}</p>`;
+        return div.querySelector("input");
+    },
+    "set on the page": markup => {
+        shown.innerHTML = `<p>${markup}</p>`;
+        return shown.querySelector("input");
+    },
+    "set apart, then shown": markup => {
+        const div = document.createElement("div");
+        div.innerHTML = `<b>${markup}</b>`;
+        shown.replaceChildren(div);
+        return shown.querySelector("input");
+    },
+    "read by the full parser": markup => {
+        const div = document.createElement("div");
+        div.innerHTML = `<table><tr><td>${markup}</table>`;
+        return div.querySelector("input");
+    },
+    "set one attribute at a time": markup => {
+        const from = new DOMParser().parseFromString(markup, "text/html").querySelector("input");
+        const input = document.createElement("input");
+        for (const { name, value } of from.attributes) input.setAttribute(name, value);
+        return input;
+    },
+    "copied": markup => {
+        const template = document.createElement("template");
+        template.innerHTML = markup;
+        return document.importNode(template.content, true).querySelector("input");
+    },
+};
+for (const [attributes, want] of fields) {
+    for (const way in ways) {
+        const input = ways[way](`<input ${attributes}>`);
+        same(`${attributes}, ${way}`, states(input), want);
+        const from = new DOMParser().parseFromString(`<input ${attributes}>`, "text/html").querySelector("input");
+        same(`value with ${attributes}, ${way}`, input.value + "/" + input.defaultValue, from.value + "/" + from.defaultValue);
+    }
+}
+
+// What changes later is noticed, whatever was changed in between.
+const form = document.createElement("form");
+form.innerHTML = "<fieldset><input class=a required><input class=b value=1></fieldset>";
+const [first, second] = form.querySelectorAll("input"), group = form.firstChild;
+same("form with an empty required field", states(form) + "/" + states(group), "invalid/invalid");
+first.className = "other"; first.id = "first"; first.dataset.id = "2"; first.style.color = "red";
+same("the field keeps its state", states(first), "invalid required read-write");
+first.value = "text";
+same("with a value", states(first) + "/" + states(form), "valid required read-write/valid");
+first.value = "";
+first.required = false;
+same("no longer required", states(first) + "/" + states(form), "valid optional read-write/valid");
+second.setAttribute("pattern", "[a-z]");
+same("with a pattern", states(second) + "/" + states(form), "invalid optional read-write/invalid");
+second.remove();
+same("without that field", states(form) + "/" + states(second), "valid/invalid optional read-write");
+group.disabled = true;
+same("in a fieldset that is off", states(first), "optional disabled");
+first.remove();
+same("out of it again", states(first), "valid optional read-write");
+
+// Nothing in a datalist is checked. Once out of it, it is.
+const list = document.createElement("datalist");
+list.append(first);
+same("in a datalist", states(first), "optional read-write");
+first.remove();
+same("out of the datalist", states(first), "valid optional read-write");
+list.append(second);
+same("the wrong one in a datalist", states(second), "optional read-write");
+second.remove();
+same("the wrong one out of it", states(second), "invalid optional read-write");
+
+// Fields and buttons that come and go inside of something else, from and to forms, disabled groups and lists.
+const pair = document.createElement("div");
+pair.innerHTML = "<p><input class=a value=1><button>b</button></p>";
+const [field, button] = pair.querySelectorAll("input, button");
+const both = () => `${states(field)}/${button.matches(":disabled") ? "disabled" : "enabled"}/${field.form?.id}/${button.form?.id}`;
+const alone = "valid optional read-write/enabled/undefined/undefined";
+const places = [
+    ["<div><section></section></div>", alone, 0],
+    ["<form id=f><section></section></form>", "valid optional read-write/enabled/f/f", 2],
+    ["<div><form id=f></form><section></section></div>", alone, 0],
+    ["<form id=f><fieldset disabled><section></section></fieldset></form>", "optional disabled/disabled/f/f", 3],
+    ["<fieldset disabled><legend><section></section></legend></fieldset>", alone, 0],
+    ["<fieldset disabled><section></section></fieldset>", "optional disabled/disabled/undefined/undefined", 0],
+    ["<datalist><section></section></datalist>", "optional read-write/enabled/undefined/undefined", 0],
+];
+for (const isShown of [false, true]) {
+    for (const [markup, want, count] of places) {
+        const place = document.createElement("div");
+        place.innerHTML = markup;
+        if (isShown) shown.replaceChildren(place);
+        place.querySelector("section").append(pair.firstChild);
+        same(`moved into ${markup}`, both(), want);
+        same(`fields of ${markup}`, place.querySelector("form")?.elements.length || 0, count);
+        pair.append(place.querySelector("section").firstChild);
+        same(`moved out of ${markup}`, both(), alone);
+        same(`fields left in ${markup}`, place.querySelector("form")?.elements.length || 0, count && count - 2);
+    }
+}
+// The same with the group in what moves.
+const groups = document.createElement("div");
+groups.innerHTML = "<div><input><form id=g><input><button></button></form><input><fieldset disabled><input></fieldset><input><datalist><input></datalist><input></div>";
+for (const way of ["made", "shown", "taken away"]) {
+    if (way === "shown") shown.replaceChildren(groups);
+    if (way === "taken away") groups.remove();
+    same(`groups ${way}`, [...groups.querySelectorAll("input")].map(input => `${states(input)} ${input.form?.id || ""}`.trim()).join("/"),
+        ["", " g", "", "", "", "", ""].map((form, n) => (n === 3 ? "optional disabled" : n === 5 ? "optional read-write" : "valid optional read-write") + form).join("/"));
+}
+// What has a name or is shown is found and has a size, and no longer once it is gone.
+const named = document.createElement("div");
+named.innerHTML = "<input id=by_id name=by_name value=a><input type=checkbox class=c><button id=by_id_too>x</button>";
+shown.replaceChildren(named);
+same("found", [document.getElementById("by_id") === named.firstChild, document.getElementsByName("by_name").length, !!document.getElementById("by_id_too")].join(), "true,1,true");
+same("with a size", [...named.children].every(element => element.getBoundingClientRect().width > 5), true);
+named.remove();
+same("gone", [document.getElementById("by_id"), document.getElementsByName("by_name").length, document.getElementById("by_id_too")].join(), ",0,");
+shown.append(named);
+same("with a size again", [...named.children].every(element => element.getBoundingClientRect().width > 5), true);
+
+// Only one of a group is on, also when all come at once.
+const radios = document.createElement("form");
+radios.innerHTML = "<input type=radio name=g checked><input type=radio name=g checked required><input type=radio name=g>";
+same("radio buttons", [...radios.children].map(states).join("/"), "valid optional checked default/valid required checked default/valid optional".replace("valid optional checked default", "valid optional default"));
+shown.replaceChildren();
+
+document.title = wrong.length ? `${wrong.length} wrong: ${wrong.slice(0, 6).join("; ")}` : "fields ready";
+</script>

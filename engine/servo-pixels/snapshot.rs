@@ -591,6 +591,11 @@ impl SharedSnapshot {
         &(&self.data)[self.byte_range.clone()]
     }
 
+    /// Added for Sanderling: where the data is in the memory.
+    pub fn byte_range(&self) -> Range<usize> {
+        self.byte_range.clone()
+    }
+
     pub fn shared_memory(&self) -> GenericSharedMemory {
         (*self.data).clone()
     }

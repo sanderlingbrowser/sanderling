@@ -404,6 +404,17 @@ impl LayoutBoxBase {
         );
     }
 
+    /// Sanderling: how the layout that is in the cache depends on the block size. Only says something
+    /// else than `Full` right after an independent formatting context was laid out.
+    pub(crate) fn block_size_dependence_of_cached_layout(&self) -> BlockSizeDependence {
+        match &*self.cached_layout_result.borrow() {
+            Some(LayoutResultAndInputs::IndependentFormattingContext(cache)) => {
+                cache.block_size_dependence
+            },
+            _ => BlockSizeDependence::Full,
+        }
+    }
+
     pub(crate) fn cached_same_formatting_context_block_if_applicable(
         &self,
         containing_block: &ContainingBlock,
@@ -684,19 +695,22 @@ impl IndependentFormattingContextLayoutResultAndInputs {
             return false;
         };
 
-        match self.block_size_dependence {
-            BlockSizeDependence::Full => false,
-            BlockSizeDependence::FixedSizeOnly => {
-                fixed_block_size == Some(resolved) &&
-                    (maybe_quirky_block_size == SizeConstraint::Definite(resolved) ||
-                        maybe_quirky_block_size == SizeConstraint::default())
+        let Some(fixed) = fixed_block_size else {
+            return false;
+        };
+        // A flex item in a column often has its size from before as the least one.
+        let allows_fixed_size = match maybe_quirky_block_size {
+            SizeConstraint::Definite(size) => size == fixed,
+            SizeConstraint::MinMax(min, max) => {
+                min <= fixed && max.is_none_or(|max| fixed <= max)
             },
-            BlockSizeDependence::ShrinkingOnly => {
-                matches!(fixed_block_size, Some(h) if h >= resolved &&
-                    (maybe_quirky_block_size == SizeConstraint::Definite(h) ||
-                        maybe_quirky_block_size == SizeConstraint::default()))
-            },
-        }
+        };
+        allows_fixed_size &&
+            match self.block_size_dependence {
+                BlockSizeDependence::Full => false,
+                BlockSizeDependence::FixedSizeOnly => fixed == resolved,
+                BlockSizeDependence::ShrinkingOnly => fixed >= resolved,
+            }
     }
 }
 

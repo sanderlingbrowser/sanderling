@@ -276,8 +276,17 @@ pub(crate) unsafe fn detach(cx: &Cx, obj: *mut root::JSObject) -> Option<f::Back
     b.detach()
 }
 
+/// Scripts can no longer detach or transfer this buffer. `DetachArrayBuffer` still can.
+pub(crate) unsafe fn pin(cx: &Cx, obj: *mut root::JSObject, pinned: bool) {
+    let object = to_object(UnwrapObjectStatic(obj));
+    if let f::ObjectKind::ArrayBuffer(b) = &mut object.get().borrow_mut(cx.scope().mc).kind {
+        b.set_pinned(pinned);
+    }
+}
+
 pub(crate) unsafe fn DetachArrayBuffer(cx: *mut root::JSContext, obj: HandleObject) -> bool {
     let cx = Cx::from_raw(cx);
+    pin(cx, *obj.ptr, false);
     if detach(cx, *obj.ptr).is_some() || IsDetachedArrayBufferObject(*obj.ptr) {
         return true;
     }
@@ -287,10 +296,14 @@ pub(crate) unsafe fn DetachArrayBuffer(cx: *mut root::JSContext, obj: HandleObje
 
 pub(crate) unsafe fn HasDefinedArrayBufferDetachKey(
     _: *mut root::JSContext,
-    _: HandleObject,
+    obj: HandleObject,
     isDefined: *mut bool,
 ) -> bool {
-    *isDefined = false;
+    let object = to_object(UnwrapObjectStatic(*obj.ptr));
+    *isDefined = match &object.get().borrow().kind {
+        f::ObjectKind::ArrayBuffer(b) => b.is_pinned(),
+        _ => false,
+    };
     true
 }
 

@@ -11,9 +11,12 @@ use crate::data::{EagerPseudoStyles, ElementStyles};
 use crate::dom::{TElement, TNode};
 use crate::matching::MatchMethods;
 use crate::properties::longhands::display::computed_value::T as Display;
-use crate::properties::{AnimationDeclarations, ComputedValues, FirstLineReparenting};
+use crate::properties::{
+    AnimationDeclarations, ComputedValues, FirstLineReparenting, LonghandId, PropertyDeclarationId,
+};
 use crate::rule_tree::{RuleCascadeFlags, RuleTree, StrongRuleNode};
 use crate::selector_parser::{PseudoElement, SelectorImpl};
+use crate::shared_lock::StylesheetGuards;
 use crate::stylist::RuleInclusion;
 use log::Level::Trace;
 use selectors::matching::{
@@ -158,6 +161,27 @@ fn eager_pseudo_is_definitely_not_generated(
     }
 
     *style.get_box().get_display() == Display::None || style.ineffective_content_property()
+}
+
+/// Sanderling: whether no rule gives a `::before` or `::after` any `content`, so that it is not
+/// generated whatever its style is. Many pages have rules like `*, ::before, ::after`, which would
+/// have two styles computed for each of their elements, only to be thrown away.
+fn no_rule_has_content(
+    pseudo: &PseudoElement,
+    rules: Option<&StrongRuleNode>,
+    guards: &StylesheetGuards,
+) -> bool {
+    let content = PropertyDeclarationId::Longhand(LonghandId::Content);
+    pseudo.is_before_or_after()
+        && rules.is_some_and(|rules| {
+            rules.self_and_ancestors().all(|node| {
+                node.style_source().is_none_or(|source| {
+                    !source
+                        .read(node.cascade_level().guard(guards))
+                        .contains(content)
+                })
+            })
+        })
 }
 
 impl<'a, 'ctx, 'le, E> StyleResolverForElement<'a, 'ctx, 'le, E>
@@ -432,6 +456,10 @@ where
                     if let Some(inputs) = inputs.take() {
                         let pseudo = PseudoElement::from_eager_index(i);
 
+                        if self.is_certainly_not_generated(&pseudo, inputs.rules.as_ref()) {
+                            continue;
+                        }
+
                         let style = self.cascade_style_and_visited(
                             inputs,
                             Some(primary_style.style()),
@@ -457,6 +485,16 @@ where
         })
     }
 
+    /// Sanderling: whether there is no need to compute the style of a pseudo-element.
+    fn is_certainly_not_generated(
+        &self,
+        pseudo: &PseudoElement,
+        rules: Option<&StrongRuleNode>,
+    ) -> bool {
+        !matches!(self.pseudo_resolution, PseudoElementResolution::Force)
+            && no_rule_has_content(pseudo, rules, &self.context.shared.guards)
+    }
+
     fn resolve_pseudo_style(
         &mut self,
         pseudo: &PseudoElement,
@@ -471,6 +509,10 @@ where
             pseudo,
             VisitedHandlingMode::AllLinksUnvisited,
         )?;
+
+        if self.is_certainly_not_generated(pseudo, Some(&rule_node)) {
+            return None;
+        }
 
         let mut visited_rules = None;
         if originating_element_style.style().visited_style().is_some() {

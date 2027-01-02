@@ -653,6 +653,14 @@ impl ShadowRootMethods<crate::DomTypeHolder> for ShadowRoot {
         result
     }
 
+    /// <https://w3c.github.io/picture-in-picture/#dom-documentorshadowroot-pictureinpictureelement>
+    fn GetPictureInPictureElement(&self) -> Option<DomRoot<Element>> {
+        DocumentOrShadowRoot::get_fullscreen_element(
+            self.upcast::<Node>(),
+            self.document.small_window_video().map(DomRoot::upcast),
+        )
+    }
+
     /// <https://fullscreen.spec.whatwg.org/#dom-document-fullscreenelement>
     fn GetFullscreenElement(&self) -> Option<DomRoot<Element>> {
         DocumentOrShadowRoot::get_fullscreen_element(

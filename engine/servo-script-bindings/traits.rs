@@ -19,4 +19,6 @@ pub trait DomEventTrait<D: DomTypes> {
 /// Trait for subcrates to use DomExceptions.
 pub trait DomExceptionTrait {
     fn new_inherited(message: DOMString, name: DOMString) -> Self;
+    /// Sanderling: gives a new exception its `stack`. For those that inherit from `DOMException`.
+    fn note_stack(&self, cx: &mut js::context::JSContext);
 }

@@ -15,6 +15,7 @@ use super::capturing::CAPTURE;
 use super::extension_installs::Card;
 use crate::menu::Row;
 use crate::notices::Wish;
+use crate::web_notifications::WEBSITE;
 
 /// In place of an extension's id, for what the browser itself asks. No extension has it.
 pub(super) const QUESTION: &str = "";
@@ -93,6 +94,7 @@ impl Browser {
                 buttons: vec!["Allow".into(), "Don't allow".into()],
             })
         }));
+        notifications.extend(self.shared.notifications.over_window());
         notifications.extend(self.capture_notices());
         notifications.extend(self.extension_card.as_ref().map(Card::notification));
         self.notices.update(notifications, &self.context);
@@ -128,6 +130,18 @@ impl Browser {
                 self.shared.are_settings_stale.set(true);
                 self.update_notices();
             }
+            return true;
+        }
+        if extension == WEBSITE {
+            let notifications = &self.shared.notifications;
+            match wish {
+                Wish::Nothing => {}
+                Wish::Open => notifications.click_over_window(id, None),
+                Wish::Button(index) => notifications.click_over_window(id, Some(index)),
+                Wish::Close => notifications.close_over_window(id),
+            }
+            // The windows show the rest with the next turn.
+            servo::EventLoopWaker::wake(&self.waker);
             return true;
         }
         match wish {

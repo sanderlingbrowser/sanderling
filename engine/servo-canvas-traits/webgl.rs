@@ -115,7 +115,9 @@ pub enum WebGLMsg {
         GenericSender<Result<WebGLCreateContextResult, String>>,
     ),
     /// Set an [`ImageKey`] on a `WebGLContext`.
-    SetImageKey(WebGLContextId, ImageKey),
+    ///
+    /// Sanderling: with the proof that the painter gave with it.
+    SetImageKey(WebGLContextId, ImageKey, u64),
     /// Resizes a WebGLContext. Sanderling: the answer is the size that it has then.
     ResizeContext(
         WebGLContextId,
@@ -347,10 +349,10 @@ impl WebGLMsgSender {
 
     /// Set an [`ImageKey`] on this WebGL context.
     #[inline]
-    pub fn set_image_key(&self, image_key: ImageKey) {
+    pub fn set_image_key(&self, image_key: ImageKey, proof: u64) {
         let _ = self
             .sender
-            .send(WebGLMsg::SetImageKey(self.ctx_id, image_key));
+            .send(WebGLMsg::SetImageKey(self.ctx_id, image_key, proof));
     }
 
     /// Send a resize message

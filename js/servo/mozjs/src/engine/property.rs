@@ -63,9 +63,9 @@ unsafe fn outcome(
     cx.checked(r).map(|ok| (*out).code_ = if ok { 0 } else { refused as usize }).is_some()
 }
 
-unsafe fn get(cx: &Cx, obj: HandleObject, key: PropertyKey, vp: root::JS::MutableHandle<JSVal>) -> bool {
+unsafe fn get(cx: &Cx, obj: HandleObject, key: f::Key<'_, 'static>, vp: root::JS::MutableHandle<JSVal>) -> bool {
     let object = to_object(*obj.ptr).into();
-    let r = cx.scope().get_key(object, key.key(), object);
+    let r = cx.scope().get_key(object, key, object);
     give(cx, r, vp)
 }
 
@@ -88,7 +88,48 @@ pub(crate) unsafe fn JS_GetProperty(
     vp: root::JS::MutableHandle<JSVal>,
 ) -> bool {
     let cx = Cx::from_raw(cx);
-    get(cx, obj, named(cx, name), vp)
+    get(cx, obj, f::Key::Str(&text(name)), vp)
+}
+
+/// Gives what the object has under `name` and true, or false if it has no such property: as `JS_HasProperty` and then
+/// `JS_GetProperty`, but ordinary objects are searched once.
+pub(crate) unsafe fn get_if_there(
+    cx: *mut root::JSContext,
+    obj: HandleObject,
+    name: &CStr,
+    vp: root::JS::MutableHandle<JSVal>,
+) -> Result<bool, ()> {
+    let object = to_object(*obj.ptr);
+    give_if_there(Cx::from_raw(cx), object, f::Key::Str(&name.to_string_lossy()), object.into(), vp)
+}
+
+/// As `JS_HasPropertyById` and then `JS_ForwardGetPropertyTo`, in the same way.
+pub(crate) unsafe fn forward_get_if_there(
+    cx: *mut root::JSContext,
+    obj: HandleObject,
+    id: HandleId,
+    receiver: HandleValue,
+    vp: root::JS::MutableHandle<JSVal>,
+) -> Result<bool, ()> {
+    let cx = Cx::from_raw(cx);
+    give_if_there(cx, to_object(*obj.ptr), key(cx, id).key(), to_value(*receiver.ptr), vp)
+}
+
+unsafe fn give_if_there(
+    cx: &Cx,
+    object: Object,
+    key: f::Key<'_, 'static>,
+    receiver: Value,
+    vp: root::JS::MutableHandle<JSVal>,
+) -> Result<bool, ()> {
+    match cx.checked(cx.scope().get_if_there(object, key, receiver)) {
+        Some(Some(v)) => {
+            *vp.ptr = from_value(v);
+            Ok(true)
+        },
+        Some(None) => Ok(false),
+        None => Err(()),
+    }
 }
 
 pub(crate) unsafe fn JS_GetPropertyById(
@@ -98,7 +139,7 @@ pub(crate) unsafe fn JS_GetPropertyById(
     vp: root::JS::MutableHandle<JSVal>,
 ) -> bool {
     let cx = Cx::from_raw(cx);
-    get(cx, obj, key(cx, id), vp)
+    get(cx, obj, key(cx, id).key(), vp)
 }
 
 pub(crate) unsafe fn JS_GetElement(
@@ -177,8 +218,7 @@ pub(crate) unsafe fn JS_HasProperty(
     foundp: *mut bool,
 ) -> bool {
     let cx = Cx::from_raw(cx);
-    let key = named(cx, name);
-    let r = cx.scope().has_key(to_object(*obj.ptr), key.key());
+    let r = cx.scope().has_key(to_object(*obj.ptr), f::Key::Str(&text(name)));
     found(cx, r, foundp)
 }
 

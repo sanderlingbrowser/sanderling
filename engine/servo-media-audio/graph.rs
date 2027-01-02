@@ -446,6 +446,7 @@ impl AudioGraph {
                 }
 
                 for (i, mut blocks) in blocks.drain(..).enumerate() {
+                    curr.set_input_connected(i, !blocks.is_empty());
                     if blocks.is_empty() {
                         if mode == ChannelCountMode::Explicit {
                             // It's silence, but mix it anyway

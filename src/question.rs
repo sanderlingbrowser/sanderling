@@ -11,7 +11,8 @@ use crate::overlay::{
     BUTTON, DIALOG_PADDING, DIALOG_WIDTH, LINE, LONGEST_MESSAGE, MOST_LINES, Outcome, Room,
     draw_button, wrap,
 };
-use crate::parts::{Kind, Part};
+use crate::parts::{self, Part};
+use crate::permissions::Kind;
 use crate::strip::{Colors, TEXT_SIZE, draw_lines, rounded, scaled};
 use crate::text::{Fonts, Line};
 
@@ -49,6 +50,8 @@ pub enum Choice {
     KeepHere,
     OpenApp(Url),
     Consent(Consent),
+    /// The same about something else that a site can have.
+    Permit(Kind, Consent),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -57,6 +60,10 @@ pub enum Consent {
     Now,
     Always,
     Never,
+    /// Not on this site, without another question.
+    Block,
+    /// The user does not want to decide.
+    Later,
 }
 
 /// A question on the screen. Lengths are in pixels of a screen without scaling.
@@ -145,7 +152,19 @@ impl Asked {
     }
 
     pub fn is_consent(&self) -> bool {
+        self.asks_for_devices() || self.permission().is_some()
+    }
+
+    pub fn asks_for_devices(&self) -> bool {
         self.choices.iter().any(|(_, choice)| matches!(choice, Choice::Consent(_)))
+    }
+
+    /// What else it asks for.
+    pub fn permission(&self) -> Option<Kind> {
+        self.choices.iter().find_map(|(_, choice)| match choice {
+            Choice::Permit(kind, _) => Some(*kind),
+            _ => None,
+        })
     }
 
     /// Whether there is something to choose between in the group of a row.
@@ -195,17 +214,17 @@ impl Asked {
             };
             let width = f64::from(line.width) / scale;
             let place = Rect::new(DIALOG_PADDING, top, DIALOG_PADDING + width, top + LINE);
-            parts.push(part(FIRST_LINE + index, Kind::Text, &line.text, place));
+            parts.push(part(FIRST_LINE + index, parts::Kind::Text, &line.text, place));
         }
         for (index, (place, group, name)) in self.rows.iter().enumerate() {
             let kind = match self.is_choice(index) {
-                true => Kind::Radio(self.chosen[*group] == *name),
-                false => Kind::Text,
+                true => parts::Kind::Radio(self.chosen[*group] == *name),
+                false => parts::Kind::Text,
             };
             parts.push(part(FIRST_ROW + index, kind, &self.groups[*group].names[*name], *place));
         }
         for (index, place) in self.buttons.iter().enumerate() {
-            parts.push(part(index, Kind::Button, self.choices[index].0, *place));
+            parts.push(part(index, parts::Kind::Button, self.choices[index].0, *place));
         }
         parts
     }
@@ -215,6 +234,9 @@ impl Asked {
             (Some((_, Choice::OpenApp(url))), _) => Outcome::OpenApp(url),
             (Some((_, Choice::Consent(consent))), Some(page)) => {
                 Outcome::Consent(page, consent, self.chosen)
+            }
+            (Some((_, Choice::Permit(kind, consent))), Some(page)) => {
+                Outcome::Permit(page, kind, consent)
             }
             _ => Outcome::Closed,
         }
@@ -356,7 +378,7 @@ mod tests {
         // There is only one camera, so there is nothing to choose there.
         let ids: Vec<_> = stops.iter().map(|part| part.id).collect();
         assert_eq!(ids, [FIRST_ROW + 1, FIRST_ROW + 2, 0, 1, 2]);
-        assert_eq!(stops[0].kind, Kind::Radio(true));
+        assert_eq!(stops[0].kind, parts::Kind::Radio(true));
         let point = |part: &Part| ((part.point.x - 5.0) / 2.0, (part.point.y - 7.0) / 2.0);
         assert!(asked.choose_at(point(stops[1])));
         assert_eq!(asked.chosen, [0, 1]);

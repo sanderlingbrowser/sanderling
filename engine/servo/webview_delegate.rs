@@ -10,7 +10,7 @@ use embedder_traits::{
     ConfirmResponse, ConsoleLogLevel, ContextMenuAction, ContextMenuElementInformation,
     ContextMenuItem, Cursor, EmbedderControlId, EmbedderControlResponse, FilePickerRequest,
     FilterPattern, InputEventId, InputEventResult, InputMethodType, LoadStatus, MediaSessionEvent,
-    NewWebViewDetails, Notification, PermissionFeature, PromptResponse, RgbColor, ScreenGeometry,
+    NewWebViewDetails, Notification, NotificationEvent, NotificationId, PermissionFeature, PromptResponse, RgbColor, ScreenGeometry,
     SelectElementOptionOrOptgroup, SelectElementRequest, SimpleDialogRequest, TraversalId,
     WebResourceRequest, WebResourceResponse, WebResourceResponseMsg, WorldDocumentId, WorldMessage,
 };
@@ -20,6 +20,7 @@ use servo_base::id::PipelineId;
 use servo_constellation_traits::{EmbedderToConstellationMessage, NavigationRequestId};
 use tokio::sync::mpsc::UnboundedSender as TokioSender;
 use embedder_traits::capture::CaptureKind;
+use embedder_traits::spelling::SpellingAnswer;
 use servo_url::ImmutableOrigin;
 use servo_url::outside::OutsideLink;
 use tokio::sync::oneshot::Sender;
@@ -87,6 +88,7 @@ impl Drop for NavigationRequest {
 /// either by reading a cached value or querying the user for permission via the user
 /// interface.
 pub struct PermissionRequest {
+    pub(crate) origin: Option<ImmutableOrigin>,
     pub(crate) requested_feature: PermissionFeature,
     pub(crate) allow_deny_request: AllowOrDenyRequest,
 }
@@ -95,6 +97,12 @@ impl PermissionRequest {
     /// Get the [`PermissionFeature`] for which permission is being requested by page content.
     pub fn feature(&self) -> PermissionFeature {
         self.requested_feature
+    }
+
+    /// Sanderling: of the page or frame that asks. `None` if the page's process waits for the
+    /// answer and can do nothing else until then.
+    pub fn origin(&self) -> Option<&ImmutableOrigin> {
+        self.origin.as_ref()
     }
 
     /// Grant permission to the web content to access the requested feature.
@@ -433,6 +441,17 @@ impl ContextMenu {
             .send(EmbedderToConstellationMessage::EmbedderControlResponse(
                 self.id,
                 EmbedderControlResponse::ContextMenu(Some(action)),
+            ));
+        self.response_sent = true;
+    }
+
+    /// Sanderling: resolve the context menu by putting this word in place of the misspelled one, see
+    /// [`ContextMenuElementInformation::misspelled`].
+    pub fn correct_spelling(mut self, word: String) {
+        self.constellation_proxy
+            .send(EmbedderToConstellationMessage::EmbedderControlResponse(
+                self.id,
+                EmbedderControlResponse::CorrectSpelling(word),
             ));
         self.response_sent = true;
     }
@@ -1009,6 +1028,17 @@ pub trait WebViewDelegate {
     /// Sanderling: the page wants to make or use a passkey of its site.
     fn request_passkey(&self, _webview: WebView, _request: PasskeyRequest) {}
 
+    /// Added for Sanderling: a page wants to know which of these words, which are in a text field,
+    /// are misspelled. The answer can come later, from any thread.
+    fn check_spelling(
+        &self,
+        _webview: WebView,
+        _words: Vec<String>,
+        answer: GenericCallback<SpellingAnswer>,
+    ) {
+        let _ = answer.send(SpellingAnswer::Off);
+    }
+
     /// Added for Sanderling: a page wants to use a camera, a microphone or a screen. It is
     /// refused if the request is dropped.
     fn request_capture(&self, _webview: WebView, _request: CaptureRequest) {}
@@ -1031,9 +1061,34 @@ pub trait WebViewDelegate {
         Some(false)
     }
 
+    /// Sanderling: whether a page or frame of this origin may do something that the browser keeps for
+    /// each site. `None` if the user will be asked.
+    fn site_permission(
+        &self,
+        _webview: WebView,
+        _origin: ImmutableOrigin,
+        _feature: PermissionFeature,
+    ) -> Option<bool> {
+        Some(false)
+    }
+
     /// Sanderling: the page has asked for a system with keys for protected films, of which there are
     /// none. Many only ask to know. With `is_needed`, it has a film that cannot be played without.
     fn notify_protected_media(&self, _webview: WebView, _is_needed: bool) {}
+
+    /// Sanderling: about a film in a small window, by the number of the window. Refused if this
+    /// does nothing else.
+    fn handle_small_window(
+        &self,
+        _webview: WebView,
+        _id: u64,
+        message: embedder_traits::small_window::SmallWindowMessage,
+    ) {
+        use embedder_traits::small_window::{SmallWindowEvent, SmallWindowMessage};
+        if let SmallWindowMessage::Open { events, .. } = message {
+            let _ = events.send(SmallWindowEvent::Closed(true));
+        }
+    }
 
     /// Sanderling: it no longer wants to.
     fn cancel_passkey(&self, _webview: WebView) {}
@@ -1149,8 +1204,19 @@ pub trait WebViewDelegate {
     /// will call [`crate::ServoDelegate::load_web_resource`].
     fn load_web_resource(&self, _webview: WebView, _load: WebResourceLoad) {}
 
-    /// Request to display a notification.
-    fn show_notification(&self, _webview: WebView, _notification: Notification) {}
+    /// Request to display a notification. Sanderling: has to answer with
+    /// [`NotificationEvent::Shown`] or [`NotificationEvent::Refused`].
+    fn show_notification(&self, _webview: WebView, notification: Notification) {
+        let _ = notification.events.send(NotificationEvent::Refused);
+    }
+
+    /// Sanderling: a page in this webview does not need its notification any longer.
+    fn close_notification(&self, _webview: WebView, _notification: NotificationId) {}
+
+    /// Sanderling: a page wants the user to see this webview, as with `window.focus()`. Most pages
+    /// are not to be trusted with that. If `is_for_worker`, the user has clicked on a notification
+    /// of this page's service worker, which has asked for it.
+    fn request_focus(&self, _webview: WebView, _is_for_worker: bool) {}
 
     /// Sanderling: a script in an isolated world sent a message. The answer can come at any time.
     /// Dropping the request makes the script's promise fail.

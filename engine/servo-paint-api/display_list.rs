@@ -481,24 +481,6 @@ impl ScrollTreeNode {
             },
         };
     }
-
-    fn invalidate_cached_transforms(&self, scroll_tree: &ScrollTree, ancestors_invalid: bool) {
-        let node_invalid = match &self.info {
-            SpatialTreeNodeInfo::Scroll(info) => info.offset_changed.take(),
-            _ => false,
-        };
-
-        let invalid = node_invalid || ancestors_invalid;
-        if invalid {
-            self.transformation_cache.set(None);
-        }
-
-        for child_id in &self.children {
-            scroll_tree
-                .get_node(*child_id)
-                .invalidate_cached_transforms(scroll_tree, invalid);
-        }
-    }
 }
 
 /// A tree of spatial nodes, which mirrors the spatial nodes in the WebRender
@@ -583,8 +565,10 @@ impl ScrollTree {
         scroll_location: &mut ScrollLocation,
         context: ScrollType,
     ) -> Option<(ExternalScrollId, LayoutVector2D)> {
-        let parent = {
-            let node = &mut self.get_node_mut(scroll_node_id);
+        // Sanderling: a loop.
+        let mut next = Some(scroll_node_id);
+        while let Some(scroll_node_id) = next {
+            let node = self.get_node_mut(scroll_node_id);
             let result = node.scroll(*scroll_location, context);
             if result.is_some() {
                 return result;
@@ -603,11 +587,16 @@ impl ScrollTree {
                     return None;
                 }
             }
-            node.parent
-        };
+            next = self.parent_of(scroll_node_id);
+        }
+        None
+    }
 
-        parent
-            .and_then(|parent| self.scroll_node_or_ancestor_inner(parent, scroll_location, context))
+    /// Sanderling: the parent of a node, which always has a lower index.
+    fn parent_of(&self, id: ScrollTreeNodeId) -> Option<ScrollTreeNodeId> {
+        self.get_node(id)
+            .parent
+            .filter(|parent| parent.index < id.index)
     }
 
     fn node_with_external_scroll_node_id(
@@ -825,7 +814,7 @@ impl ScrollTree {
             if let SpatialTreeNodeInfo::ReferenceFrame(reference_frame) = &node.info {
                 return reference_frame.frame_origin_for_query;
             }
-            maybe_node_id = node.parent;
+            maybe_node_id = self.parent_of(node_id);
         }
         Default::default()
     }
@@ -847,8 +836,23 @@ impl ScrollTree {
             return cached_transforms;
         }
 
-        let transforms = self.cumulative_node_transform_inner(node);
-        node.transformation_cache.set(Some(transforms));
+        // Sanderling: the ancestors first, in a loop. Each
+        // has a lower index than what is in it.
+        let mut nodes = vec![node];
+        let mut last_id = node_id;
+        while let Some(parent_id) = self.parent_of(last_id) {
+            let parent = self.get_node(parent_id);
+            if parent.transformation_cache.get().is_some() {
+                break;
+            }
+            nodes.push(parent);
+            last_id = parent_id;
+        }
+        let mut transforms = ScrollTreeNodeTransformationCache::default();
+        for node in nodes.into_iter().rev() {
+            transforms = self.cumulative_node_transform_inner(node);
+            node.transformation_cache.set(Some(transforms));
+        }
         transforms
     }
 
@@ -872,7 +876,11 @@ impl ScrollTree {
         let mut current_node = node;
         let mut ending_cumulative_sticky_offset = LayoutVector2D::zero();
 
-        while let Some(parent_id) = current_node.parent {
+        let mut last_index = usize::MAX;
+        while let Some(parent_id) = current_node.parent
+            && parent_id.index < last_index
+        {
+            last_index = parent_id.index;
             let parent_node = self.get_node(parent_id);
             if let SpatialTreeNodeInfo::Scroll(parent_info) = &parent_node.info {
                 if parent_info.external_id == *scrolling_relative_to {
@@ -890,7 +898,7 @@ impl ScrollTree {
             .then_translate(scroll_offset)
     }
 
-    /// Traverse a scroll node to its root to calculate the transform.
+    /// Calculate the transform of a node. That of its parent has to be in the cache.
     #[servo_tracing::instrument(name = "ScrollTree::cumulative_node_transform_inner", skip_all)]
     fn cumulative_node_transform_inner(
         &self,
@@ -898,7 +906,7 @@ impl ScrollTree {
     ) -> ScrollTreeNodeTransformationCache {
         let parent_transforms = node
             .parent
-            .map(|parent_id| self.cumulative_node_transform(parent_id))
+            .and_then(|parent_id| self.get_node(parent_id).transformation_cache.get())
             .unwrap_or_default();
 
         let node_to_root_transform = |node_to_parent_transform: FastLayoutTransform| {
@@ -973,23 +981,34 @@ impl ScrollTree {
 
     #[servo_tracing::instrument(name = "ScrollTree::invalidate_cached_transforms", skip_all)]
     fn invalidate_cached_transforms(&self) {
-        let Some(root_node) = self.nodes.first() else {
-            return;
-        };
-        root_node.invalidate_cached_transforms(self, false /* ancestors_invalid */);
+        // Sanderling: without recursion. Parents come
+        // before what is in them.
+        let mut are_invalid = Vec::with_capacity(self.nodes.len());
+        for (index, node) in self.nodes.iter().enumerate() {
+            let has_changed = match &node.info {
+                SpatialTreeNodeInfo::Scroll(info) => info.offset_changed.take(),
+                _ => false,
+            };
+            let parent = self.parent_of(ScrollTreeNodeId { index });
+            let is_invalid = has_changed || parent.is_some_and(|parent| are_invalid[parent.index]);
+            if is_invalid {
+                node.transformation_cache.set(None);
+            }
+            are_invalid.push(is_invalid);
+        }
     }
 
     fn external_scroll_id_for_scroll_tree_node(
         &self,
         id: ScrollTreeNodeId,
     ) -> Option<ExternalScrollId> {
-        let mut maybe_node = Some(self.get_node(id));
+        let mut maybe_id = Some(id);
 
-        while let Some(node) = maybe_node {
-            if let Some(external_scroll_id) = node.external_id() {
+        while let Some(id) = maybe_id {
+            if let Some(external_scroll_id) = self.get_node(id).external_id() {
                 return Some(external_scroll_id);
             }
-            maybe_node = node.parent.map(|id| self.get_node(id));
+            maybe_id = self.parent_of(id);
         }
 
         None

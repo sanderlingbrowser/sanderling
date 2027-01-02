@@ -24,7 +24,7 @@ use embedder_traits::user_contents::{
 };
 use embedder_traits::{
     EmbedderControlId, EmbedderControlResponse, InputEventAndId, JavaScriptEvaluationId,
-    MediaSessionActionType, NewWebViewDetails, PaintHitTestResult, Theme, TraversalId, UrlRequest,
+    MediaSessionActionType, NewWebViewDetails, PaintHitTestResult, PermissionFeature, Theme, TraversalId, UrlRequest,
     ViewportDetails, WebDriverCommandMsg,
 };
 pub use from_script_message::*;
@@ -71,6 +71,10 @@ pub enum EmbedderToConstellationMessage {
     ChangeViewportDetails(WebViewId, ViewportDetails, WindowSizeType),
     /// Inform the constellation of a theme change.
     ThemeChange(WebViewId, Theme),
+    /// Sanderling: a page asks what it may do, and is not the one that the browser knows of in this
+    /// webview. Comes back as `ConstellationToEmbedderMsg::SitePermission`, after the news of the
+    /// page if there is a new one.
+    SitePermission(WebViewId, ImmutableOrigin, PermissionFeature, GenericSender<Option<bool>>),
     /// Sanderling: this page has to say again what it looks like, as the painter has lost it.
     PaintAgain(WebViewId),
     /// Requests that the constellation instruct script/layout to try to layout again and tick
@@ -89,7 +93,10 @@ pub enum EmbedderToConstellationMessage {
     /// A log entry, with the top-level browsing context id and thread name
     LogEntry(Option<ScriptEventLoopId>, Option<String>, LogEntry),
     /// Create a new top level browsing context.
-    NewWebView(ServoUrl, NewWebViewDetails),
+    ///
+    /// Sanderling: also has the origin that opens it, if it is not the user. That decides about
+    /// cookies.
+    NewWebView(ServoUrl, Option<ImmutableOrigin>, NewWebViewDetails),
     /// Close a top level browsing context.
     CloseWebView(WebViewId),
     /// Added for Sanderling: how long pages that were left stay in memory for going back.
@@ -131,6 +138,8 @@ pub enum EmbedderToConstellationMessage {
     PreferencesUpdated(Vec<(&'static str, PrefValue)>),
     /// Added for Sanderling: the user has chosen whether Global Privacy Control is sent.
     PrivacyControlTurned,
+    /// Added for Sanderling: what the browser has said about the spelling of words counts no more.
+    SpellingChanged,
     /// Request preparation for a screenshot of the given WebView. The Constellation will
     /// send a message to the Embedder when the screenshot is ready to be taken.
     RequestScreenshotReadiness(WebViewId),

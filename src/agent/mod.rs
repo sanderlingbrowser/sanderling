@@ -209,6 +209,7 @@ impl Start {
             })
             .preferences(Preferences {
                 session_history_max_length: self.kept_pages,
+                dom_webgpu_enabled: sanderling::engine::has_webgpu(settings.webgpu),
                 ..preferences
             })
             .event_loop_waker(waker.clone_box())

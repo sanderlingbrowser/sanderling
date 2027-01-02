@@ -1,0 +1,17 @@
+[package]
+name = "sanderling-push"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Keys and encryption of push messages"
+
+[dependencies]
+aes-gcm = "0.11"
+getrandom = "0.3"
+hkdf = "0.13"
+p256 = { version = "0.14", features = ["ecdh"] }
+sha2 = "0.11"
+
+[dev-dependencies]
+base64 = "0.22"

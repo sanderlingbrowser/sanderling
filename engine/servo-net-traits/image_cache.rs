@@ -12,6 +12,7 @@ use pixels::{CorsStatus, ImageMetadata, RasterImage};
 use profile_traits::mem::Report;
 use resvg::usvg::{self, Font, fontdb};
 use serde::{Deserialize, Serialize};
+use servo_base::Epoch;
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::id::{PipelineId, WebViewId};
 use servo_url::{ImmutableOrigin, ServoUrl};
@@ -312,8 +313,17 @@ pub trait ImageCache: Sync + Send {
     ) -> Option<Vec<u8>>;
 
     /// Sanderling: takes new contents of inline `<svg>` elements, and draws those that the page
-    /// shows already. The answers are in the same order.
-    fn update_inline_svgs(&self, sources: Vec<InlineSvgSource>) -> Vec<InlineSvgUpdate>;
+    /// shows already. The answers are in the same order. If there is an epoch, larger ones may be
+    /// drawn later, and that epoch is sent with their images.
+    fn update_inline_svgs(
+        &self,
+        sources: Vec<InlineSvgSource>,
+        epoch: Option<Epoch>,
+    ) -> Vec<InlineSvgUpdate>;
+
+    /// Sanderling: whether an inline `<svg>` with unknown contents has an image of a size that they
+    /// will not change, so that it need not be drawn before the page is shown.
+    fn can_draw_inline_svg_later(&self, id: &Uuid) -> bool;
 
     /// Sanderling: the image of an inline `<svg>` for a box, drawn right away if necessary, or
     /// by the next call of [`ImageCache::update_inline_svgs`] if its contents are not known yet. There
@@ -360,6 +370,8 @@ pub enum SvgFit {
 pub enum InlineSvgUpdate {
     /// The image that the page shows already has new contents.
     Redrawn,
+    /// The same will happen soon. The painter has to wait for the new contents of this image.
+    Drawing(ImageKey),
     /// Layout has to ask for the image, as it was not shown yet or takes up more space now.
     NeedsLayout,
 }

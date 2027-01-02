@@ -68,7 +68,8 @@ use embedder_traits::frame_features::{FrameFeature, FrameFeatures};
 use embedder_traits::remote_page_filter::WebViews;
 use embedder_traits::user_contents::InheritedAddresses;
 use embedder_traits::{
-    ClipboardContents, EmbedderMsg, EventLoopWaker, FilePickerRequest, ScriptToEmbedderChan,
+    ClipboardContents, EmbedderMsg, EventLoopWaker, FilePickerRequest, GeolocationWatchId,
+    PermissionFeature, ScriptToEmbedderChan,
 };
 use fonts_traits::{SystemFontServiceMessage, SystemFontServiceProxySender};
 use http::Method;
@@ -559,6 +560,16 @@ impl Rights {
         self.known.write().workers.insert(worker);
     }
 
+    /// For a process that has no page, only a service worker of this origin in this place.
+    pub(crate) fn add_site_of_worker(&self, origin: &ImmutableOrigin, place: &FramePlace) {
+        let mut known = self.known.write();
+        known.code.is_barred = true;
+        known.sites.extend(web_site(origin));
+        if place.is_foreign {
+            known.tab_sites.insert(Site::from_origin(&place.top));
+        }
+    }
+
     pub(crate) fn remove_worker(&self, worker: PipelineId) {
         self.known.write().workers.remove(&worker);
     }
@@ -934,18 +945,31 @@ impl Rights {
         origin: &ImmutableOrigin,
         wish: &CaptureWish,
     ) -> bool {
-        let wanted = match wish {
-            CaptureWish::Devices { audio, video } => [
-                audio.as_ref().map(|_| FrameFeature::Microphone),
-                video.as_ref().map(|_| FrameFeature::Camera),
-            ],
-            CaptureWish::Screen(_) => [Some(FrameFeature::DisplayCapture), None],
-        };
+        self.may_use(
+            webview,
+            origin,
+            &match wish {
+                CaptureWish::Devices { audio, video } => [
+                    audio.as_ref().map(|_| FrameFeature::Microphone),
+                    video.as_ref().map(|_| FrameFeature::Camera),
+                ],
+                CaptureWish::Screen(_) => [Some(FrameFeature::DisplayCapture), None],
+            },
+        )
+    }
+
+    /// Whether the pages around one of this origin let it use all of these.
+    fn may_use(
+        &self,
+        webview: WebViewId,
+        origin: &ImmutableOrigin,
+        wanted: &[Option<FrameFeature>],
+    ) -> bool {
         let known = self.known.read();
         let mut pages = known.starters.values().filter(|page| page.webview == webview);
         pages.any(|page| {
             (page.features.as_ref()).is_none_or(|features| {
-                wanted.into_iter().flatten().all(|feature| features.allow(feature, origin))
+                wanted.iter().flatten().all(|feature| features.allow(*feature, origin))
             })
         })
     }
@@ -978,7 +1002,24 @@ impl Rights {
             WatchCaptureDevices(webview, origin, _) |
             CapturePermission(webview, origin, ..) |
             OpenCalls(webview, origin, ..) |
+            SitePermission(Some(webview), origin, ..) |
             Passkey(webview, origin, ..) => self.has_webview(*webview) && self.can_have(origin),
+            // That of a service worker, which belongs to no tab.
+            SitePermission(None, origin, ..) => self.can_have(origin),
+            RequestPermission(webview, origin, feature, _) => {
+                let feature = matches!(feature, PermissionFeature::Geolocation)
+                    .then_some(FrameFeature::Geolocation);
+                self.has_webview(*webview) &&
+                    self.can_have(origin) &&
+                    self.may_use(*webview, origin, &[feature])
+            },
+            RequestGeolocationPosition(webview, origin, ..) |
+            StartGeolocationWatch(GeolocationWatchId { webview_id: webview, .. }, origin, ..) => {
+                self.has_webview(*webview) &&
+                    self.can_have(origin) &&
+                    self.may_use(*webview, origin, &[Some(FrameFeature::Geolocation)])
+            },
+            StopGeolocationWatch(watch) => self.has_webview(watch.webview_id),
             // A page process may read the clipboard only just after input in the very webview it
             // names, and only one of its own. An extension with `clipboardRead` may read it at any
             // time.
@@ -1011,6 +1052,9 @@ impl Rights {
             GetClipboardFiles(webview, ..) => {
                 self.has_webview(*webview) && self.take_look(*webview)
             },
+            CheckSpelling(webview, words, _) => {
+                self.has_webview(*webview) && embedder_traits::spelling::may_ask(words)
+            },
             // All of these name a webview and either act on that tab (clipboard, dialogs, window
             // geometry, print, cursor, favicon, fullscreen), ask the user something as that
             // tab (permission, geolocation, bluetooth, passkey), or report for it. A page process
@@ -1028,6 +1072,7 @@ impl Rights {
             HasOwnPasskeyDevice(webview, ..) |
             Print(webview) |
             ProtectedMedia(webview, _) |
+            SmallWindow(webview, ..) |
             SetCursor(webview, ..) |
             SetFavicon(webview, ..) |
             GetWindowRect(webview, ..) |
@@ -1036,8 +1081,6 @@ impl Rights {
             NotifyLoadStatusChanged(webview, ..) |
             GetSelectedBluetoothDevice(webview, ..) |
             PromptPermission(webview, ..) |
-            RequestPermission(webview, ..) |
-            RequestGeolocationPosition(webview, ..) |
             InputEventsHandled(webview, ..) => self.has_webview(*webview),
             // Each page describes only itself.
             AccessibilityTreeUpdate(webview, update, _) => {
@@ -1047,9 +1090,18 @@ impl Rights {
                     pages.any(|page| TreeId::from(*page) == update.tree_id)
             },
             // The webview is optional here; bind it to one of the process's own when present.
-            ShowNotification(Some(webview), ..) | ShowConsoleApiMessage(Some(webview), ..) => {
-                self.has_webview(*webview)
+            ShowConsoleApiMessage(Some(webview), ..) => self.has_webview(*webview),
+            // The constellation speaks for service workers.
+            ShowNotification(webview, notification) => {
+                webview.is_some_and(|webview| self.has_webview(webview)) &&
+                    matches!(notification.origin, ImmutableOrigin::Tuple(..)) &&
+                    self.can_have(&notification.origin)
             },
+            CloseNotification(webview, _) => {
+                webview.is_some_and(|webview| self.has_webview(webview))
+            },
+            FocusWebView(webview, is_for_worker) => !is_for_worker && self.has_webview(*webview),
+            OpenWindowForWorker(..) | Push(..) => false,
             // The constellation tells titles, as it knows which page a tab shows.
             ChangePageTitle(..) | OnDevtoolsStarted(..) | RequestDevtoolsConnection(_) => false,
             _ => true,

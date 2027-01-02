@@ -319,11 +319,11 @@ impl KnownShapes {
         made
     }
 
-    /// The string with these ASCII characters, at most [`crate::JsStr::SHORT`] of them: the same one as the last time, so that what is known about names by
-    /// their addresses is found for a text put together anew, too.
+    /// The string with this text of at most [`crate::JsStr::SHORT`] bytes: the same one as the last time, so that what is known about names by
+    /// their addresses is found for a text put together anew, too. A page that reads its data again and again makes its texts only once.
     #[inline]
     pub(crate) fn text<'scope>(&self, mc: &Mutation<'scope>, text: &str) -> crate::JsString<'scope> {
-        debug_assert!(text.is_ascii() && text.len() <= crate::JsStr::SHORT, "a short ASCII text");
+        debug_assert!(text.len() <= crate::JsStr::SHORT, "a short text");
         self.renew(mc);
         let mut parts = text.as_bytes().chunks_exact(8);
         let mix = |hash: u64, part: u64| (hash.rotate_left(5) ^ part).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -338,7 +338,7 @@ impl KnownShapes {
                 return known;
             }
         }
-        let made = crate::JsStr::alloc_known(mc, text, true);
+        let made = crate::JsStr::alloc_known(mc, text, text.is_ascii());
         // To make it may have taken a collection.
         self.renew(mc);
         place.store(made.as_ptr().expose_provenance(), Ordering::Relaxed);
