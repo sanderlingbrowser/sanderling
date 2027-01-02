@@ -1,13 +1,15 @@
 name: Run the source agent suite on the exact PR 9 benchmark packages
 on:
-  push:
-    branches: [bench/pr9-exact-agent33]
-    paths: [.github/workflows/check-pr9-exact-agent33.yml]
+  workflow_call:
+    inputs:
+      cases:
+        type: string
+        required: true
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: pr9-exact-agent33
+  group: pr9-exact-agent33-${{ github.workflow }}
   cancel-in-progress: true
 jobs:
   test:
@@ -16,42 +18,20 @@ jobs:
     timeout-minutes: 110
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - label: pr
-            revision: 5ad306456edb9e5407ea2d3be5456102018d737c
-            run: '52978640310'
-            archive: linux-linux-blended-package25
-            sha: e8c4ce38f0d39589ce26fbd1f767edd5ed7ca4188f89bf8b952f60ddf1af18ad
-          - label: merge
-            revision: 1ad955cee212ed056e0666e54e1c7f52713c2bf2
-            run: '53248145570'
-            archive: linux-pr9-merge33
-            sha: 38f0d554809cc22af18550052de3cd2b175cb87c72d15264d6d2799775fc4cc7
-          - label: json
-            revision: 84c0848d2227b0e2e91da464c8b3f98ac490f205
-            run: '53248531777'
-            archive: linux-pr9-json33
-            sha: b0f64778874a221c069bf788383c7db623ad596a8d1dc1f7ea54e09d9b81aa80
-          - label: entry
-            revision: 1a046504445fa5c5a39390742310899562b185fc
-            run: '53248532026'
-            archive: linux-pr9-entry33
-            sha: 16703f60f23352aace09b4b392576d7d9be8d91ad1ed84b163915b8e4d3c5a90
-          - label: keys
-            revision: 5ba3588eaae82416fd8b347580e42e805691a6ba
-            run: '53251491811'
-            archive: linux-pr9-keys33
-          - label: length
-            revision: 176ee9b10157e121bdc48addb83de8f5853bc3fe
-            run: '53251671873'
-            archive: linux-pr9-length33
+      matrix: ${{ fromJSON(inputs.cases) }}
     name: Exact agent suite / ${{ matrix.label }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ matrix.revision }}
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          path: audit
+          sparse-checkout: tools/check_pr9_agent_log.py
+          sparse-checkout-cone-mode: false
       - name: Prepare the original agent test against the existing locked crates
         run: |
           set -euo pipefail
@@ -130,9 +110,7 @@ jobs:
           grep -Fxq 'javascript_property_and_call_feedback: test' receipt/cases.txt
           grep -Fxq 'native_calls_follow_receiver_and_realm_changes: test' receipt/cases.txt
           xvfb-run -a -s '-screen 0 1440x1000x24' "$harness" --test-threads=1 2>receipt/graphics.log | tee receipt/agent.log
-          grep -Fxq 'test javascript_property_and_call_feedback ... ok' receipt/agent.log
-          grep -Fxq 'test native_calls_follow_receiver_and_realm_changes ... ok' receipt/agent.log
-          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;' receipt/agent.log
+          python3 audit/tools/check_pr9_agent_log.py receipt tests/agent.rs
           (cd package && sha256sum -c builds.sha256)
       - uses: actions/upload-artifact@v4
         if: always()

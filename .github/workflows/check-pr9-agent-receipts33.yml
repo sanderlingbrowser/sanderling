@@ -1,0 +1,110 @@
+name: Verify archived source-suite results and both exact package digests
+on:
+  push:
+    branches: [bench/pr9-exact-agent33]
+    paths: [.github/workflows/check-pr9-agent-receipts33.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  receipt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: pr
+            revision: 5ad306456edb9e5407ea2d3be5456102018d737c
+            run: '52978640310'
+            archive: linux-linux-blended-package25
+            sha: e8c4ce38f0d39589ce26fbd1f767edd5ed7ca4188f89bf8b952f60ddf1af18ad
+          - label: merge
+            revision: 1ad955cee212ed056e0666e54e1c7f52713c2bf2
+            run: '53248145570'
+            archive: linux-pr9-merge33
+            sha: 38f0d554809cc22af18550052de3cd2b175cb87c72d15264d6d2799775fc4cc7
+          - label: json
+            revision: 84c0848d2227b0e2e91da464c8b3f98ac490f205
+            run: '53248531777'
+            archive: linux-pr9-json33
+            sha: b0f64778874a221c069bf788383c7db623ad596a8d1dc1f7ea54e09d9b81aa80
+          - label: entry
+            revision: 1a046504445fa5c5a39390742310899562b185fc
+            run: '53248532026'
+            archive: linux-pr9-entry33
+            sha: 16703f60f23352aace09b4b392576d7d9be8d91ad1ed84b163915b8e4d3c5a90
+          - label: keys
+            revision: 5ba3588eaae82416fd8b347580e42e805691a6ba
+            run: '53251491811'
+            archive: linux-pr9-keys33
+          - label: length
+            revision: 176ee9b10157e121bdc48addb83de8f5853bc3fe
+            run: '53251671873'
+            archive: linux-pr9-length33
+    name: Verify archived results / ${{ matrix.label }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: audit
+          sparse-checkout: tools/check_pr9_agent_log.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.revision }}
+          path: source
+          sparse-checkout: tests
+          persist-credentials: false
+      - name: Match the complete test transcript against the checked-out source and archived browser
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LABEL: ${{ matrix.label }}
+          SOURCE_RUN: ${{ matrix.run }}
+          ARCHIVE: ${{ matrix.archive }}
+          SHA: ${{ matrix.sha }}
+          REV: ${{ matrix.revision }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git -C source rev-parse HEAD)" = "$REV"
+          mkdir receipt
+          artifact() {
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$1/artifacts?name=$2" |
+              jq -c --arg n "$2" '[.artifacts[] | select(.name==$n and .expired==false)] | select(length==1) | .[0]'
+          }
+          download() {
+            id=$(jq -er .id "$1")
+            sha=$(jq -er '.digest|capture("^sha256:(?<d>[a-f0-9]{64})$").d' "$1")
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$2"
+            echo "$sha  $2" | sha256sum -c -
+          }
+          for attempt in $(seq 90); do
+            artifact 53253050406 "exact-agent33-$LABEL" > source-test.json
+            if test -s source-test.json; then break; fi
+            status=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/53253050406" --jq .status)
+            if test "$status" = completed; then exit 1; fi
+            sleep 60
+          done
+          download source-test.json "$RUNNER_TEMP/tests.zip"
+          unzip -q "$RUNNER_TEMP/tests.zip" -d receipt
+          test "$(cat receipt/revision.txt)" = "$REV"
+          (cd source && sha256sum -c ../receipt/test-source.sha256)
+          python3 audit/tools/check_pr9_agent_log.py receipt source/tests/agent.rs | tee receipt/verification.log
+          artifact "$SOURCE_RUN" "$ARCHIVE" > source-browser.json
+          test "$(jq -r .id source-browser.json)" = "$(jq -r .id receipt/source-artifact.json)"
+          test "$(jq -r .digest source-browser.json)" = "$(jq -r .digest receipt/source-artifact.json)"
+          if test -n "$SHA"; then test "sha256:$SHA" = "$(jq -r .digest source-browser.json)"; fi
+          download source-browser.json "$RUNNER_TEMP/browser.zip"
+          test "$(unzip -p "$RUNNER_TEMP/browser.zip" revision.txt)" = "$REV"
+          unzip -p "$RUNNER_TEMP/browser.zip" builds.sha256 | cmp - receipt/browser.sha256
+          expected=$(awk '$2=="sanderling" {print $1}' receipt/browser.sha256)
+          observed=$(unzip -p "$RUNNER_TEMP/browser.zip" sanderling | sha256sum | cut -d' ' -f1)
+          test "$expected" = "$observed"
+          echo "$observed  sanderling" | tee -a receipt/verification.log
+          jq '{id,name,digest}' source-test.json > receipt/original-transcript.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-exact-agent33-${{ matrix.label }}
+          path: receipt/
+          retention-days: 30

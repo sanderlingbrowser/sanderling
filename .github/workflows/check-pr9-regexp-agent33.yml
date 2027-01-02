@@ -1,0 +1,13 @@
+name: Verify the original agent suite on the regexp candidate
+on:
+  push:
+    branches: [bench/pr9-exact-agent33]
+    paths: [.github/workflows/check-pr9-regexp-agent33.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  agent:
+    uses: ./.github/workflows/check-pr9-exact-agent33.yml
+    with:
+      cases: '{"include":[{"label":"regexp","revision":"03c75cef68563517104c413c90b3af34ae44c05b","run":"53253449419","archive":"linux-pr9-regexp33"}]}'
