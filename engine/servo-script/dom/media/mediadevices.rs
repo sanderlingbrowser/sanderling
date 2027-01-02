@@ -35,6 +35,42 @@ use crate::dom::mediastreamtrack::Wishes;
 use crate::dom::promise::{Promise, RootedPromise};
 use crate::dom::window::Window;
 
+/// Added for Sanderling: asks whether the page may play sound on the speaker with this id, and calls
+/// `done` in a task. The id is empty for the default one. The browser only tells about those that
+/// the page may know, and only these can be used.
+///
+/// <https://w3c.github.io/mediacapture-output/#dom-htmlmediaelement-setsinkid>
+pub(crate) fn find_speaker(
+    window: &Window,
+    id: String,
+    done: impl FnOnce(&mut JSContext, Result<(), Error>) + Send + 'static,
+) {
+    let global = window.as_global_scope();
+    let task_source = global.task_manager().media_element_task_source().to_sendable();
+    if id.is_empty() {
+        task_source.queue(task!(default_speaker: move |cx| { done(cx, Ok(())); }));
+        return;
+    }
+    let mut done = Some(done);
+    let callback = GenericCallback::new(move |devices: Result<Vec<CaptureDevice>, _>| {
+        let Some(done) = done.take() else {
+            return;
+        };
+        let is_there = devices.unwrap_or_default().iter().any(|device| {
+            matches!(device.kind, CaptureKind::Speaker) && device.id == id
+        });
+        task_source.queue(task!(speaker_found: move |cx| {
+            let why = "There is no such speaker, or the page does not know of it";
+            done(cx, if is_there { Ok(()) } else { Err(Error::NotFound(Some(why.into()))) });
+        }));
+    });
+    window.send_to_embedder(EmbedderMsg::CaptureDevices(
+        window.webview_id(),
+        global.origin().immutable().clone(),
+        callback.expect("Could not create a callback"),
+    ));
+}
+
 #[dom_struct]
 pub(crate) struct MediaDevices {
     eventtarget: EventTarget,

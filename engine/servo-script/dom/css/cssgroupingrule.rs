@@ -9,6 +9,7 @@ use style::shared_lock::{Locked, SharedRwLock, SharedRwLockReadGuard};
 use style::stylesheets::CssRules;
 
 use super::cssconditionrule::CSSConditionRule;
+use super::cssfunctionrule::CSSFunctionRule;
 use super::csslayerblockrule::CSSLayerBlockRule;
 use super::cssrule::CSSRule;
 use super::cssrulelist::{CSSRuleList, RulesSource};
@@ -49,6 +50,8 @@ impl CSSGroupingRule {
             let rules = if let Some(rule) = self.downcast::<CSSConditionRule>() {
                 rule.clone_rules()
             } else if let Some(rule) = self.downcast::<CSSLayerBlockRule>() {
+                rule.clone_rules()
+            } else if let Some(rule) = self.downcast::<CSSFunctionRule>() {
                 rule.clone_rules()
             } else if let Some(rule) = self.downcast::<CSSScopeRule>() {
                 rule.clone_rules()

@@ -79,7 +79,9 @@ pub(crate) trait TextControlElement {
                 EditingAction::InsertCompositionText(_) |
                 EditingAction::Backspace(_) |
                 EditingAction::Delete |
-                EditingAction::DeleteWordForward => true,
+                EditingAction::DeleteWordForward |
+                EditingAction::Undo |
+                EditingAction::Redo => true,
                 // In a field with one line it submits the form.
                 EditingAction::InsertNewline | EditingAction::InsertParagraph => {
                     self.text_input().mode() == Lines::Multiple
@@ -216,6 +218,12 @@ pub(crate) trait TextControlElement {
             },
             EditingAction::Backspace(_) => (None, InputEventType::DeleteContentBackward),
             EditingAction::Delete | EditingAction::DeleteWordForward => (None, InputEventType::DeleteContentForward),
+            EditingAction::Undo if self.text_input().can_undo(false) => {
+                (None, InputEventType::HistoryUndo)
+            },
+            EditingAction::Redo if self.text_input().can_undo(true) => {
+                (None, InputEventType::HistoryRedo)
+            },
             EditingAction::InsertNewline | EditingAction::InsertParagraph
                 if self.text_input().mode() == Lines::Multiple =>
             {

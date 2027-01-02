@@ -435,10 +435,11 @@ impl SystemFontService {
                     .expect("We just filled the keys")
                     .pop()
                     .unwrap();
-                let FontIdentifier::Local(local_font_identifier) = identifier else {
-                    unreachable!("Should never have a web font in the system font service");
-                };
-                paint_api.add_system_font(font_key, local_font_identifier.native_font_handle());
+                // Changed for Sanderling: the fonts of pages are not here. Nobody should ask for
+                // one, but that must not end the browser. It has no letters then.
+                if let FontIdentifier::Local(font) = identifier {
+                    paint_api.add_system_font(font_key, font.native_font_handle());
+                }
                 font_key
             });
 

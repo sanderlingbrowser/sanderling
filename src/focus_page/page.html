@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Focus</title>
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<link rel="stylesheet" href="/settings.css">
+<link rel="stylesheet" href="/page.css">
+<body hidden>
+<main>
+  <section id="ask">
+    <h1 id="question">What are you working on?</h1>
+    <p class="lead">Tell Sanderling in your own words. Pages that don’t fit get a friendly question, until you’re done.</p>
+    <form id="form">
+      <textarea id="task" rows="3" maxlength="300" aria-labelledby="question" placeholder="My science fair report about rocket fuels"></textarea>
+      <div class="bottom">
+        <p id="hint" class="note"></p>
+        <button type="submit" id="start" class="main">Start focusing</button>
+      </div>
+    </form>
+    <p id="result" class="result" role="status" hidden></p>
+  </section>
+
+  <section id="on" hidden>
+    <p class="eyebrow" id="state">You’re focusing on</p>
+    <h1 id="now"></h1>
+    <p class="lead" id="numbers"></p>
+    <div class="buttons">
+      <button type="button" id="done" class="main">I’m done</button>
+      <button type="button" id="pause">Take 5 minutes</button>
+      <button type="button" id="change">Change it</button>
+    </div>
+  </section>
+
+  <div id="model" role="status" hidden>
+    <p id="model-text"></p>
+    <progress id="model-bar" max="100"></progress>
+    <button type="button" id="again" hidden>Try again</button>
+  </div>
+
+  <p class="private note">What you work on and the pages you open stay on this computer.</p>
+</main>
+<script src="/page.js"></script>
+</html>

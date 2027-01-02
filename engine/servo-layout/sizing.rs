@@ -383,6 +383,12 @@ pub(crate) trait ComputeInlineContentSizes {
         constraint_space: &ConstraintSpace,
     ) -> InlineContentSizesResult;
 
+    /// Sanderling: whether finding the sizes lays out what is in the box. Its parts then no longer
+    /// have the places of an earlier layout of the box.
+    fn lays_out_contents_for_sizes(&self) -> bool {
+        false
+    }
+
     /// Returns the same result as [`Self::compute_inline_content_sizes()`], but adjusted
     /// to floor the max-content size by the min-content size.
     /// This is being discussed in <https://github.com/w3c/csswg-drafts/issues/12076>.

@@ -5,7 +5,7 @@
 //! Sanderling: the outlines that `polygon()`, `path()` and `shape()` describe, made of straight
 //! lines. `clip-path` cuts boxes to them, and lines of text run along them with `shape-outside`.
 
-use std::f64::consts::SQRT_2;
+use std::f64::consts::{PI, SQRT_2};
 
 use kurbo::{Affine, Arc, BezPath, PathEl, Point, SvgArc, Vec2};
 use layout_api::DrawnClipPath;
@@ -17,7 +17,9 @@ use style::values::generics::basic_shape::{
     CoordinatePair, FillRule, GenericShapeCommand,
 };
 use webrender_api::BorderRadius;
-use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSize, LayoutVector2D};
+use webrender_api::units::{
+    LayoutPoint, LayoutRect, LayoutSideOffsets, LayoutSize, LayoutVector2D,
+};
 
 /// How far the straight lines may be from a curve, in CSS pixels.
 const TOLERANCE: f64 = 0.05;
@@ -42,13 +44,12 @@ pub(crate) fn path_of_shape(
     let along_y = |length: &LengthPercentage| length.resolve(height).px() as f64;
     let (path, fill) = match shape {
         BasicShape::Polygon(polygon) => {
-            let mut points = polygon
+            let points: Vec<Point> = polygon
                 .coordinates
                 .iter()
-                .map(|point| Point::new(along_x(&point.0), along_y(&point.1)));
-            let mut path = BezPath::new();
-            path.move_to(points.next()?);
-            points.for_each(|point| path.line_to(point));
+                .map(|point| Point::new(along_x(&point.0), along_y(&point.1)))
+                .collect();
+            let path = polygon_path(&points, along_x(&polygon.round).max(0.))?;
             (path, polygon.fill)
         },
         BasicShape::PathOrShape(PathOrShapeFunction::Path(path)) => {
@@ -100,6 +101,49 @@ pub(crate) fn path_of_shape(
     Some((path, fill))
 }
 
+/// A `polygon()`, with corners of this radius. A corner takes no more than half of its two sides.
+/// <https://drafts.csswg.org/css-shapes-1/#funcdef-basic-shape-polygon>
+fn polygon_path(points: &[Point], radius: f64) -> Option<BezPath> {
+    let mut path = BezPath::new();
+    let first = *points.first()?;
+    if radius <= 0. || points.len() < 3 {
+        path.move_to(first);
+        points[1..].iter().for_each(|point| path.line_to(*point));
+        return Some(path);
+    }
+    for (index, corner) in points.iter().enumerate() {
+        let back = points[(index + points.len() - 1) % points.len()] - *corner;
+        let ahead = points[(index + 1) % points.len()] - *corner;
+        let (back_length, ahead_length) = (back.hypot(), ahead.hypot());
+        let mut add = |point| {
+            if path.elements().is_empty() {
+                path.move_to(point);
+            } else {
+                path.line_to(point);
+            }
+        };
+        if back_length <= 0. || ahead_length <= 0. {
+            add(*corner);
+            continue;
+        }
+        let (back, ahead) = (back / back_length, ahead / ahead_length);
+        let angle = back.dot(ahead).clamp(-1., 1.).acos();
+        let slope = (angle / 2.).tan();
+        // Nothing to round where the line goes straight on or comes back the same way.
+        if slope <= 1e-6 || slope >= 1e6 {
+            add(*corner);
+            continue;
+        }
+        let distance = (radius / slope).min(back_length / 2.).min(ahead_length / 2.);
+        let handle = 4. / 3. * ((PI - angle) / 4.).tan() * distance * slope;
+        let (start, end) = (*corner + back * distance, *corner + ahead * distance);
+        add(start);
+        path.curve_to(start - back * handle, end - ahead * handle, end);
+    }
+    path.close_path();
+    Some(path)
+}
+
 /// A rectangle with round corners, clockwise. It begins at the lower end of the first corner, or at
 /// the other end on the upper edge.
 pub(crate) fn rounded_rect_path(
@@ -139,7 +183,200 @@ pub(crate) fn rounded_rect_path(
     path
 }
 
+/// One corner with a `corner-shape`, as if it was the upper left one of a box at the origin: a line
+/// from the left edge to the upper one. The box is larger by `outwards`, or smaller.
+/// <https://drafts.csswg.org/css-borders-4/#corner-shaping>
+fn shaped_corner(size: LayoutSize, curvature: f32, outwards: LayoutVector2D) -> Vec<LayoutPoint> {
+    let (left, top) = (-outwards.x, -outwards.y);
+    if size.width <= 0. || size.height <= 0. {
+        return vec![LayoutPoint::new(left, top)];
+    }
+    /// From here on, nobody can see a difference to a right angle.
+    const SHARP: f32 = 8.;
+    if curvature <= -SHARP {
+        let (right, bottom) = (size.width + left, size.height + top);
+        return vec![
+            LayoutPoint::new(left, bottom),
+            LayoutPoint::new(right, bottom),
+            LayoutPoint::new(right, top),
+        ];
+    }
+    // At least as round as a circle: the corner of the other box is one like this.
+    let is_scaled = curvature >= 1.;
+    let (width, height) = if is_scaled {
+        let other = |size: f32, outwards: f32| (size + outwards).max(0.);
+        (
+            other(size.width, outwards.x),
+            other(size.height, outwards.y),
+        )
+    } else {
+        (size.width, size.height)
+    };
+    if width <= 0. || height <= 0. || curvature >= SHARP {
+        return vec![LayoutPoint::new(left, top)];
+    }
+    let exponent = 2. / 2f32.powf(curvature.abs());
+    let count = ((width.max(height).sqrt() * 4.) as usize).clamp(8, 64);
+    let mut points: Vec<_> = (0..=count)
+        .map(|index| {
+            let angle = std::f32::consts::FRAC_PI_2 * index as f32 / count as f32;
+            // The ends are exact, so that the edges are straight.
+            let (sin, cos) = match index {
+                0 => (0., 1.),
+                index if index == count => (1., 0.),
+                _ => angle.sin_cos(),
+            };
+            let (sin, cos) = (sin.powf(exponent), cos.powf(exponent));
+            if curvature >= 0. {
+                LayoutPoint::new(width * (1. - cos), height * (1. - sin))
+            } else {
+                LayoutPoint::new(width * sin, height * cos)
+            }
+        })
+        .collect();
+    if is_scaled {
+        for point in &mut points {
+            *point += LayoutVector2D::new(left, top);
+        }
+        return points;
+    }
+    if outwards == LayoutVector2D::zero() {
+        return points;
+    }
+    // Other corners keep their distance from the edge of the box everywhere.
+    let direction = |from: LayoutPoint, to: LayoutPoint| (to - from).normalize();
+    let moved: Vec<_> = (0..points.len())
+        .map(|index| {
+            let before = points[index.saturating_sub(1)];
+            let after = points[(index + 1).min(points.len() - 1)];
+            let along = direction(before, after);
+            points[index] + LayoutVector2D::new(along.y * outwards.x, -along.x * outwards.y)
+        })
+        .collect();
+    points = moved;
+    // The line has to reach the edges of a larger box.
+    let first = points[0];
+    let along = direction(points[1], first);
+    if first.x > left && along.x < 0. {
+        points.insert(0, first + along * ((first.x - left) / -along.x));
+    }
+    let last = points[points.len() - 1];
+    let along = direction(points[points.len() - 2], last);
+    if last.y > top && along.y < 0. {
+        points.push(last + along * ((last.y - top) / -along.y));
+    }
+    points
+}
+
+/// What of a closed line is inside of a rectangle.
+fn cut_to_rect(mut line: Vec<LayoutPoint>, rect: LayoutRect) -> Vec<LayoutPoint> {
+    let edges: [&dyn Fn(LayoutPoint) -> f32; 4] = [
+        &|point| point.x - rect.min.x,
+        &|point| rect.max.x - point.x,
+        &|point| point.y - rect.min.y,
+        &|point| rect.max.y - point.y,
+    ];
+    for distance in edges {
+        if line.iter().all(|point| distance(*point) >= 0.) {
+            continue;
+        }
+        let mut inside = Vec::with_capacity(line.len() + 4);
+        for (index, &point) in line.iter().enumerate() {
+            let previous = line[(index + line.len() - 1) % line.len()];
+            let (from, to) = (distance(previous), distance(point));
+            if (from >= 0.) != (to >= 0.) {
+                inside.push(previous + (point - previous) * (from / (from - to)));
+            }
+            if to >= 0. {
+                inside.push(point);
+            }
+        }
+        line = inside;
+    }
+    line
+}
+
+/// The `corner-shape` of the corners of a box: upper left, upper right, lower right, lower left.
+pub(crate) type CornerShapes = [f32; 4];
+
 impl Outline {
+    /// The outline of a box whose corners are not all round. The box is larger by `outwards`, or
+    /// smaller where that is negative.
+    pub(crate) fn of_shaped_rect(
+        rect: LayoutRect,
+        radii: &BorderRadius,
+        shapes: &CornerShapes,
+        outwards: LayoutSideOffsets,
+    ) -> Self {
+        let outer = LayoutRect::new(
+            LayoutPoint::new(rect.min.x - outwards.left, rect.min.y - outwards.top),
+            LayoutPoint::new(rect.max.x + outwards.right, rect.max.y + outwards.bottom),
+        );
+        if outer.is_empty() {
+            return Self {
+                lines: Vec::new(),
+                is_even_odd: false,
+            };
+        }
+        let corners = [
+            (radii.top_left, outwards.left, outwards.top),
+            (radii.top_right, outwards.right, outwards.top),
+            (radii.bottom_right, outwards.right, outwards.bottom),
+            (radii.bottom_left, outwards.left, outwards.bottom),
+        ];
+        let mut line = Vec::new();
+        for (index, (size, across, down)) in corners.into_iter().enumerate() {
+            let is_right = index == 1 || index == 2;
+            let is_lower = index >= 2;
+            let corner = shaped_corner(size, shapes[index], LayoutVector2D::new(across, down));
+            let place = |point: LayoutPoint| {
+                LayoutPoint::new(
+                    if is_right { rect.max.x - point.x } else { rect.min.x + point.x },
+                    if is_lower { rect.max.y - point.y } else { rect.min.y + point.y },
+                )
+            };
+            // Clockwise, so every second corner is the other way round.
+            if index % 2 == 0 {
+                line.extend(corner.into_iter().map(place));
+            } else {
+                line.extend(corner.into_iter().rev().map(place));
+            }
+        }
+        line.dedup();
+        let line = cut_to_rect(line, outer);
+        Self {
+            lines: if line.len() > 2 { vec![line] } else { Vec::new() },
+            is_even_odd: false,
+        }
+    }
+
+    /// The outline of a rectangle.
+    pub(crate) fn of_rect(rect: LayoutRect) -> Self {
+        Self {
+            lines: vec![vec![
+                rect.min,
+                LayoutPoint::new(rect.max.x, rect.min.y),
+                rect.max,
+                LayoutPoint::new(rect.min.x, rect.max.y),
+            ]],
+            is_even_odd: false,
+        }
+    }
+
+    /// What is inside of this one and outside of the other, where one contains the other.
+    pub(crate) fn without(mut self, inner: Self) -> Self {
+        self.lines.extend(inner.lines);
+        self.is_even_odd = true;
+        self
+    }
+
+    pub(crate) fn translate(mut self, by: LayoutVector2D) -> Self {
+        for point in self.lines.iter_mut().flatten() {
+            *point += by;
+        }
+        self
+    }
+
     /// The outline of a `polygon()`, `path()` or `shape()` in a reference box. `zoom` counts for
     /// `path()`, whose numbers have no units.
     pub(crate) fn of_shape(shape: &BasicShape, reference: LayoutRect, zoom: f32) -> Option<Self> {

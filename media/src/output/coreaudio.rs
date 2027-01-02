@@ -1,5 +1,5 @@
-//! Sound through the default device of macOS. The system's output unit goes along when the user
-//! picks another one.
+//! Sound through the default device of macOS, or one that is chosen. The system's output unit for the
+//! default one goes along when the user picks another one.
 
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use objc2_audio_toolbox::*;
 use objc2_core_audio::*;
 use objc2_core_audio_types::*;
+use objc2_core_foundation::CFString;
 
 use super::{BUFFER, Lost, Output};
 
@@ -156,10 +157,17 @@ unsafe extern "C-unwind" fn render(
     0
 }
 
-pub fn open(rate: u32) -> Option<Device> {
+pub fn open(rate: u32, speaker: Option<&str>) -> Option<Device> {
+    let speaker = match speaker {
+        Some(id) => Some(find(id)?),
+        None => None,
+    };
     let mut wanted = AudioComponentDescription {
         componentType: kAudioUnitType_Output,
-        componentSubType: kAudioUnitSubType_DefaultOutput,
+        componentSubType: match speaker {
+            Some(_) => kAudioUnitSubType_HALOutput,
+            None => kAudioUnitSubType_DefaultOutput,
+        },
         componentManufacturer: kAudioUnitManufacturer_Apple,
         componentFlags: 0,
         componentFlagsMask: 0,
@@ -201,7 +209,8 @@ pub fn open(rate: u32) -> Option<Device> {
         inputProc: Some(render),
         inputProcRefCon: ptr::from_ref(&*device.ring).cast_mut().cast(),
     };
-    let set = device.set(kAudioUnitProperty_StreamFormat, &format)
+    let set = speaker.is_none_or(|speaker| device.choose(speaker))
+        && device.set(kAudioUnitProperty_StreamFormat, &format)
         && device.set(kAudioUnitProperty_SetRenderCallback, &callback)
         // SAFETY: it is set up. This fails if there is no device.
         && unsafe { AudioUnitInitialize(device.unit) } == 0;
@@ -241,7 +250,48 @@ fn property<T>(object: AudioObjectID, name: u32, scope: u32, value: &mut T) -> u
     if status == 0 { size as usize } else { 0 }
 }
 
+/// The device that the system has under this name now.
+fn find(id: &str) -> Option<AudioObjectID> {
+    let id = CFString::from_str(id);
+    let id: *const CFString = &*id;
+    let mut address = AudioObjectPropertyAddress {
+        mSelector: kAudioHardwarePropertyTranslateUIDToDevice,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain,
+    };
+    let (mut device, mut size) = (0 as AudioObjectID, size_of::<AudioObjectID>() as u32);
+    // SAFETY: it reads the address of the string, which lives until the end, and there is room for
+    // the number.
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            kAudioObjectSystemObject as AudioObjectID,
+            NonNull::from(&mut address),
+            size_of_val(&id) as u32,
+            ptr::from_ref(&id).cast(),
+            NonNull::from(&mut size),
+            NonNull::from(&mut device).cast(),
+        )
+    };
+    (status == 0 && device != kAudioObjectUnknown).then_some(device)
+}
+
 impl Device {
+    /// Plays through this device. Only for the unit that is not for the default one.
+    fn choose(&self, speaker: AudioObjectID) -> bool {
+        // SAFETY: the number is copied.
+        let status = unsafe {
+            AudioUnitSetProperty(
+                self.unit,
+                kAudioOutputUnitProperty_CurrentDevice,
+                kAudioUnitScope_Global,
+                0,
+                ptr::from_ref(&speaker).cast(),
+                size_of::<AudioObjectID>() as u32,
+            )
+        };
+        status == 0
+    }
+
     /// Sets what comes into the unit.
     fn set<T>(&self, name: AudioUnitPropertyID, value: &T) -> bool {
         // SAFETY: the value is copied.

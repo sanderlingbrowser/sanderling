@@ -51,7 +51,7 @@ use layout_api::{
     PendingImageState, PendingRasterizationImage, PhysicalSides, QueryMsg, ReflowGoal,
     ReflowPhasesRun, ReflowRequest, ReflowRequestAccessibility, ReflowRequestRestyle,
     ReflowStatistics, RestyleReason, ScrollContainerQueryFlags, ScrollContainerResponse,
-    SegmentGranularity, TrustedNodeAddress, combine_id_with_fragment_type,
+    SegmentGranularity, TrustedNodeAddress, combine_id_with_fragment_type, SvgFilters, WrittenFilter,
 };
 use malloc_size_of::MallocSizeOf;
 use media::WindowGLContext;
@@ -62,7 +62,7 @@ use net_traits::image_cache::{
 };
 use net_traits::playback_sites::plays_without_click;
 use net_traits::request::{Origin, Referrer, RequestClient, UpgradeInsecureNavigations};
-use net_traits::{ResourceFetchTiming, ResourceThreads};
+use net_traits::{CoreResourceMsg, ResourceFetchTiming, ResourceThreads};
 use num_traits::ToPrimitive;
 use paint_api::{CrossProcessPaintApi, PinchZoomInfos, VisibleArea};
 use percent_encoding::percent_decode_str;
@@ -209,7 +209,7 @@ use crate::dom::selection_range::RootedSelectionBoundary;
 use crate::dom::serviceworker::cachestorage::CacheStorage;
 use crate::dom::shadowroot::shadowroot::ShadowRoot;
 use crate::dom::storage::Storage;
-use crate::dom::svg::geometry;
+use crate::dom::svg::{geometry, inline_svg};
 #[cfg(feature = "bluetooth")]
 use crate::dom::testrunner::TestRunner;
 use crate::dom::trustedtypes::trustedtypepolicyfactory::TrustedTypePolicyFactory;
@@ -360,6 +360,10 @@ pub(crate) struct Window {
     #[no_trace]
     #[conditional_malloc_size_of]
     webview_state: Rc<WebViewState>,
+    /// Added for Sanderling: what waits until the page is opened, if it was loaded before that.
+    #[no_trace]
+    #[ignore_malloc_size_of = "closures"]
+    when_opened: RefCell<Vec<Box<dyn FnOnce()>>>,
     script_chan: Sender<MainThreadScriptMsg>,
     #[no_trace]
     #[ignore_malloc_size_of = "TODO: Add MallocSizeOf support to layout"]
@@ -577,6 +581,11 @@ pub(crate) struct Window {
     #[ignore_malloc_size_of = "Shared with the layout"]
     clip_paths: RefCell<ClipPaths>,
 
+    /// Added for Sanderling: the same for the `<filter>` elements.
+    #[no_trace]
+    #[ignore_malloc_size_of = "Shared with the layout"]
+    svg_filters: RefCell<SvgFilters>,
+
     /// <https://dom.spec.whatwg.org/#window-current-event>
     current_event: MutNullableDom<Event>,
 
@@ -651,8 +660,39 @@ impl Window {
         self.webview_state.id
     }
 
+    /// Added for Sanderling: does what is left for when the page is opened.
+    pub(crate) fn has_been_opened(&self) {
+        for act in self.when_opened.take() {
+            act();
+        }
+    }
+
     pub(crate) fn webview_state(&self) -> Rc<WebViewState> {
         self.webview_state.clone()
+    }
+
+    /// Added for Sanderling: a page that is loaded before anybody has opened it must not do this yet,
+    /// as others would notice. Others do it at once.
+    pub(crate) fn when_opened(&self, act: impl FnOnce() + 'static) {
+        if self.webview_state.is_prepared.get() {
+            self.when_opened.borrow_mut().push(Box::new(act));
+        } else {
+            act();
+        }
+    }
+
+    /// Added for Sanderling: if nobody has opened the page yet, this is the end of it, as it does
+    /// something that can't wait. A click loads it in the ordinary way. Returns whether that is so.
+    pub(crate) fn gives_up_prepared(&self) -> bool {
+        let is_prepared = self.webview_state.is_prepared.get();
+        if is_prepared {
+            let _ = self
+                .as_global_scope()
+                .resource_threads()
+                .core_thread
+                .send(CoreResourceMsg::GiveUpPrepared(self.webview_id()));
+        }
+        is_prepared
     }
 
     pub(crate) fn as_global_scope(&self) -> &GlobalScope {
@@ -2534,7 +2574,12 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-scrollx>
     fn ScrollX(&self, cx: &mut JSContext) -> f64 {
-        self.scroll_offset(cx).x.into()
+        let mut offset = self.scroll_offset(cx);
+        // Sanderling: the layout may have moved what the page is aligned with.
+        if self.Document().snap_again(cx) {
+            offset = self.scroll_offset(cx);
+        }
+        offset.x.into()
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-pagexoffset>
@@ -2544,7 +2589,12 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-scrolly>
     fn ScrollY(&self, cx: &mut JSContext) -> f64 {
-        self.scroll_offset(cx).y.into()
+        let mut offset = self.scroll_offset(cx);
+        // Sanderling: the layout may have moved what the page is aligned with.
+        if self.Document().snap_again(cx) {
+            offset = self.scroll_offset(cx);
+        }
+        offset.y.into()
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-pageyoffset>
@@ -2553,7 +2603,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-scroll>
-    fn Scroll(&self, cx: &mut JSContext, options: &ScrollToOptions) {
+    fn Scroll(&self, cx: &mut JSContext, options: &ScrollToOptions) -> RootedPromise {
         // Step 1: If invoked with one argument, follow these substeps:
         // Step 1.1: Let options be the argument.
         // Step 1.2: Let x be the value of the left dictionary member of options, if
@@ -2567,35 +2617,38 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         let y = options.top.unwrap_or(current.y.into()) as f32;
 
         // The rest of the specification continues from `Self::scroll`.
-        self.scroll(cx, x, y, options.parent.behavior);
+        self.Document()
+            .promise_of_scrolls(cx, |cx| self.scroll(cx, x, y, options.parent.behavior))
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-scroll>
-    fn Scroll_(&self, cx: &mut JSContext, x: f64, y: f64) {
+    fn Scroll_(&self, cx: &mut JSContext, x: f64, y: f64) -> RootedPromise {
         // Step 2: If invoked with two arguments, follow these substeps:
         // Step 2.1 Let options be null converted to a ScrollToOptions dictionary. [WEBIDL]
         // Step 2.2: Let x and y be the arguments, respectively.
-        self.scroll(cx, x as f32, y as f32, ScrollBehavior::Auto);
+        self.Document().promise_of_scrolls(cx, |cx| {
+            self.scroll(cx, x as f32, y as f32, ScrollBehavior::Auto)
+        })
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-scrollto>
     ///
     /// > When the scrollTo() method is invoked, the user agent must act as if the
     /// > scroll() method was invoked with the same arguments.
-    fn ScrollTo(&self, cx: &mut JSContext, options: &ScrollToOptions) {
-        self.Scroll(cx, options);
+    fn ScrollTo(&self, cx: &mut JSContext, options: &ScrollToOptions) -> RootedPromise {
+        self.Scroll(cx, options)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-scrollto>:
     ///
     /// > When the scrollTo() method is invoked, the user agent must act as if the
     /// > scroll() method was invoked with the same arguments.
-    fn ScrollTo_(&self, cx: &mut JSContext, x: f64, y: f64) {
+    fn ScrollTo_(&self, cx: &mut JSContext, x: f64, y: f64) -> RootedPromise {
         self.Scroll_(cx, x, y)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-scrollby>
-    fn ScrollBy(&self, cx: &mut JSContext, options: &ScrollToOptions) {
+    fn ScrollBy(&self, cx: &mut JSContext, options: &ScrollToOptions) -> RootedPromise {
         // When the scrollBy() method is invoked, the user agent must run these steps:
         // Step 1: If invoked with two arguments, follow these substeps:
         //   This doesn't apply here.
@@ -2615,17 +2668,19 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         options.top.replace(y + f64::from(current.y));
 
         // Step 5: Act as if the scroll() method was invoked with options as the only argument.
-        self.scroll_with_intention(
-            cx,
-            options.left.unwrap_or_default() as f32,
-            options.top.unwrap_or_default() as f32,
-            options.parent.behavior,
-            ScrollIntention::Direction,
-        );
+        self.Document().promise_of_scrolls(cx, |cx| {
+            self.scroll_with_intention(
+                cx,
+                options.left.unwrap_or_default() as f32,
+                options.top.unwrap_or_default() as f32,
+                options.parent.behavior,
+                ScrollIntention::Direction,
+            )
+        })
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-scrollby>
-    fn ScrollBy_(&self, cx: &mut JSContext, x: f64, y: f64) {
+    fn ScrollBy_(&self, cx: &mut JSContext, x: f64, y: f64) -> RootedPromise {
         // When the scrollBy() method is invoked, the user agent must run these steps:
         // Step 1: If invoked with two arguments, follow these substeps:
         // Step 1.1: Let options be null converted to a ScrollToOptions dictionary.
@@ -2639,7 +2694,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         options.top.replace(y);
 
         // Now follow the specification for the one argument option.
-        self.ScrollBy(cx, &options);
+        self.ScrollBy(cx, &options)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-resizeto>
@@ -3003,6 +3058,8 @@ impl Window {
 
     pub(crate) fn clear_js_runtime(&self) {
         self.clear_js_runtime_common();
+        // Added for Sanderling: nobody will open the page any more.
+        drop(self.when_opened.take());
 
         // Clean up any active promises
         // https://github.com/servo/servo/issues/15318
@@ -3129,7 +3186,7 @@ impl Window {
             Some(element) => (element.upcast(), Some(element)),
             None => (document.upcast::<EventTarget>(), root.as_deref()),
         };
-        // Steps 1 and 5. The promises of the other steps are not there yet.
+        // Steps 1 and 5. For the promises, see `promise_of_scrolls`.
         if !document.start_smooth_scroll(cx, target, associated, position, behavior) {
             self.scroll_at_once(cx, position, element);
         }
@@ -3382,7 +3439,7 @@ impl Window {
         drop(note);
         let Some(reflow_result) = reflow_result else {
             self.update_inline_svgs(cx, vec![], is_for_display);
-            if is_for_display && self.update_clip_paths(cx) {
+            if is_for_display && self.update_referred_elements(cx) {
                 return self.reflow(cx, ReflowGoal::UpdateTheRendering);
             }
             return Default::default();
@@ -3420,6 +3477,13 @@ impl Window {
             );
         }
 
+        // Sanderling: what rests at a snap position may have moved.
+        let has_new_snap_containers = !reflow_result.new_snap_containers.is_empty();
+        for scroll_id in reflow_result.new_snap_containers {
+            document.event_handler().handle_new_snap_container(scroll_id);
+        }
+        document.note_layout_for_snapping();
+
         for scroll_id in reflow_result.adjusted_scrolls {
             document.event_handler().handle_scroll_event_for(scroll_id);
         }
@@ -3437,8 +3501,14 @@ impl Window {
             .contains(ReflowPhasesRun::DeferredLayout);
         document.update_animations_post_reflow(layout_was_deferred);
 
+        // Sanderling: which boxes snap is often only known now. They go to their places before
+        // anybody sees them.
+        if is_for_display && has_new_snap_containers {
+            document.snap_again(cx);
+        }
+
         // Otherwise boxes would be seen for a moment that are not cut yet.
-        if is_for_display && self.update_clip_paths(cx) {
+        if is_for_display && self.update_referred_elements(cx) {
             let (phases_run, statistics) = self.reflow(cx, ReflowGoal::UpdateTheRendering);
             return (reflow_result.reflow_phases_run | phases_run, statistics);
         }
@@ -4817,6 +4887,37 @@ impl Window {
         }
     }
 
+    /// Added for Sanderling: tells the layout about the elements that styles of boxes refer to.
+    /// Returns whether anything is new.
+    fn update_referred_elements(&self, cx: &mut JSContext) -> bool {
+        let has_new_clip_paths = self.update_clip_paths(cx);
+        self.update_svg_filters(cx) || has_new_clip_paths
+    }
+
+    fn update_svg_filters(&self, cx: &mut JSContext) -> bool {
+        let wanted = self.layout().wanted_filters();
+        if wanted.is_empty() && self.svg_filters.borrow().is_empty() {
+            return false;
+        }
+        let document = self.Document();
+        let filters: SvgFilters = wanted
+            .into_iter()
+            .filter_map(|id| {
+                let decoded = percent_decode_str(&id).decode_utf8_lossy().into_owned();
+                let element = document.GetElementById(cx, DOMString::from(decoded.clone()))?;
+                let source = inline_svg::serialize_filter(cx, &element)?;
+                Some((id, WrittenFilter { id: decoded, source }))
+            })
+            .collect::<FxHashMap<_, _>>()
+            .into();
+        if *self.svg_filters.borrow() == filters {
+            return false;
+        }
+        *self.svg_filters.borrow_mut() = filters.clone();
+        self.layout().set_filters(filters);
+        true
+    }
+
     /// Added for Sanderling: tells the layout what the `<clipPath>` elements look like that boxes of
     /// the page are cut with. Returns whether anything is new.
     fn update_clip_paths(&self, cx: &mut JSContext) -> bool {
@@ -5083,6 +5184,7 @@ impl Window {
 
         let win = Box::new(Self {
             webview_state,
+            when_opened: RefCell::default(),
             globalscope: GlobalScope::new_inherited(
                 #[cfg(feature = "devtools")]
                 devtools_chan,
@@ -5177,6 +5279,7 @@ impl Window {
             never_shown: Cell::new(false),
             layout_marker: DomRefCell::new(Rc::new(Cell::new(true))),
             clip_paths: Default::default(),
+            svg_filters: Default::default(),
             current_event: MutNullableDom::new(None),
             trusted_types: Default::default(),
             reporting_observer_list: Default::default(),

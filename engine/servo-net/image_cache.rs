@@ -5,7 +5,7 @@
 use std::cell::{Cell, OnceCell};
 use std::cmp::min;
 use std::collections::hash_map::Entry::{Occupied, Vacant};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::ops::Range;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Weak};
@@ -452,7 +452,7 @@ struct AllPendingLoads {
 
     // Get a load key from its url and requesting origin. Used ony when starting and
     // finishing a load or when adding a new listener.
-    url_to_load_key: HashMap<ImageKey, LoadKey>,
+    url_to_load_key: FxHashMap<ImageKey, LoadKey>,
 
     // A counter used to generate instances of LoadKey
     keygen: LoadKeyGenerator,
@@ -462,7 +462,7 @@ impl AllPendingLoads {
     fn new() -> AllPendingLoads {
         AllPendingLoads {
             loads: FxHashMap::default(),
-            url_to_load_key: HashMap::default(),
+            url_to_load_key: FxHashMap::default(),
             keygen: LoadKeyGenerator::new(),
         }
     }
@@ -813,7 +813,7 @@ struct ImageCacheStore {
     pending_loads: AllPendingLoads,
 
     /// Images that have finished loading (successful or not)
-    completed_loads: HashMap<ImageKey, CompletedLoad>,
+    completed_loads: FxHashMap<ImageKey, CompletedLoad>,
 
     /// Vector (e.g. SVG) images that have been sucessfully loaded and parsed
     /// but are yet to be rasterized. Since the same SVG data can be used for
@@ -1264,7 +1264,7 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
             store: Arc::new_cyclic(|this| {
                 Mutex::new(ImageCacheStore {
                     pending_loads: AllPendingLoads::new(),
-                    completed_loads: HashMap::new(),
+                    completed_loads: Default::default(),
                     vector_images: FxHashMap::default(),
                     rasterized_vector_images: FxHashMap::default(),
                     broken_image_icon_image: OnceCell::new(),

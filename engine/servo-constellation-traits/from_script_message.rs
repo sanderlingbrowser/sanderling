@@ -15,7 +15,7 @@ use embedder_traits::frame_features::FrameFeatures;
 use embedder_traits::user_contents::UserContentManagerId;
 use embedder_traits::{
     AnimationState, FocusSequenceNumber, InputEventOutcome, JSValue, JavaScriptEvaluationError,
-    JavaScriptEvaluationId, MediaSessionEvent, ScriptToEmbedderChan, ViewportDetails, WakeLockType,
+    JavaScriptEvaluationId, MediaSessionEvent, ScriptToEmbedderChan, ViewportDetails,
 };
 use encoding_rs::Encoding;
 use euclid::default::Size2D as UntypedSize2D;
@@ -164,6 +164,9 @@ pub struct LoadData {
     /// Added for Sanderling: whether it may use cameras and the like, if this is for a frame. The page
     /// around it says so, as far as the constellation agrees.
     pub frame_features: Option<FrameFeatures>,
+    /// Added for Sanderling: how many bytes the page around it leaves to `fetchLater` in the frame.
+    /// <https://fetch.spec.whatwg.org/#reserved-deferred-fetch-quota>
+    pub reserved_deferred_fetch: u32,
     /// Added for Sanderling: whether the page sends Global Privacy Control. The constellation fills it
     /// in.
     pub privacy_control: bool,
@@ -235,6 +238,7 @@ impl LoadData {
             has_transient_activation: false,
             parent_place: None,
             frame_features: None,
+            reserved_deferred_fetch: 0,
             privacy_control: false,
             scroll_to: None,
             navigation_state: None,
@@ -619,6 +623,8 @@ pub enum ScriptToConstellationMessage {
         PipelineId,
         GenericSender<Option<(OriginSnapshot, Vec<ImmutableOrigin>)>>,
     ),
+    /// Added for Sanderling: what `GetDocumentOriginDetails` answers about this page from now on.
+    DocumentOriginDetails(OriginSnapshot, Vec<ImmutableOrigin>),
     /// Inform the constellation that this pipeline's pending loads are finished, either because
     /// they were completed or because the load has been aborted. In the case it has not been
     /// aborted this indicates that the pipeline's `load` event has already been dispatched.
@@ -729,14 +735,9 @@ pub enum ScriptToConstellationMessage {
     RespondToScreenshotReadinessRequest(ScreenshotReadinessResponse),
     /// Request the constellation to force garbage collection in all `ScriptThread`'s.
     TriggerGarbageCollection,
-    /// Request to acquire a wake lock of the given type. The constellation will track the
-    /// aggregate lock count and notify the provider only when the count transitions from 0 to 1.
-    /// <https://w3c.github.io/screen-wake-lock/#dfn-acquire-wake-lock>
-    AcquireWakeLock(WakeLockType),
-    /// Request to release a wake lock of the given type. The constellation will track the
-    /// aggregate lock count and notify the provider only when the count transitions from N to 0.
-    /// <https://w3c.github.io/screen-wake-lock/#dfn-release-wake-lock>
-    ReleaseWakeLock(WakeLockType),
+    /// Added for Sanderling: whether the screen has to stay on for the page, because it has a lock
+    /// or plays a film. In Servo locks were counted, so one of a page that had crashed stayed.
+    KeepScreenOn(bool),
     /// Added for Sanderling: about the locks that the pages of an origin share.
     WebLocks(ImmutableOrigin, WebLockClient, WebLocksMessage),
     /// Add tuple to upgrade insecure navigations set to keep in sync with global scope.

@@ -2,41 +2,32 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::Cell;
-
 use dom_struct::dom_struct;
-use embedder_traits::{AllowOrDeny, EmbedderMsg};
-use js::context::JSContext;
+use embedder_traits::frame_features::FrameFeature;
 use js::realm::CurrentRealm;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
-use servo_constellation_traits::ScriptToConstellationMessage;
 
-use crate::conversions::Convert;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
     DocumentMethods, DocumentVisibilityState,
 };
 use crate::dom::bindings::codegen::Bindings::WakeLockBinding::{WakeLockMethods, WakeLockType};
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::error::Error;
-use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::{Promise, RootedPromise};
 use crate::dom::wakelock::wakelocksentinel::WakeLockSentinel;
-use crate::routed_promise::{RoutedPromiseListener, callback_promise};
 
 /// <https://w3c.github.io/screen-wake-lock/#the-wakelock-interface>
 #[dom_struct]
 pub(crate) struct WakeLock {
     reflector_: Reflector,
-    type_: Cell<WakeLockType>,
 }
 
 impl WakeLock {
     pub(crate) fn new_inherited() -> Self {
         Self {
             reflector_: Reflector::new(),
-            type_: Cell::new(WakeLockType::Screen),
         }
     }
 
@@ -73,60 +64,17 @@ impl WakeLockMethods<crate::DomTypeHolder> for WakeLock {
 
         // Step 4. Obtain permission for "screen-wake-lock".
         // <https://w3c.github.io/screen-wake-lock/#dfn-obtain-permission>
-        let Some(webview_id) = global.webview_id() else {
-            promise.reject_error(
-                cx,
-                Error::NotAllowed(Some("Unable to obtain WakeLock permission.".to_string())),
-            );
+        // Sanderling: pages get it without a question, as in other browsers, and frames of other
+        // sites if the page says so.
+        if !document.allows(FrameFeature::ScreenWakeLock) {
+            let message = "Failed to execute 'request' on 'WakeLock': Not allowed in this frame.";
+            promise.reject_error(cx, Error::NotAllowed(Some(message.to_string())));
             return promise;
-        };
+        }
 
-        self.type_.set(type_);
-        let task_manager = global.task_manager();
-        let task_source = task_manager.dom_manipulation_task_source();
-        let callback = callback_promise(&promise, self, task_source);
-        global.send_to_embedder(EmbedderMsg::RequestPermission(
-            webview_id,
-            global.origin().immutable().clone(),
-            embedder_traits::PermissionFeature::ScreenWakeLock(self.type_.get().convert()),
-            callback,
-        ));
-
+        let sentinel = WakeLockSentinel::new(cx, &global, type_);
+        document.hold_wake_lock(&sentinel);
+        promise.resolve_native(cx, &sentinel);
         promise
-    }
-}
-
-impl RoutedPromiseListener<crate::DomTypeHolder, AllowOrDeny> for WakeLock {
-    /// <https://w3c.github.io/screen-wake-lock/#the-request-method>
-    fn handle_response(&self, cx: &mut JSContext, response: AllowOrDeny, promise: &RootedPromise) {
-        match response {
-            // Step 7a. If permission is denied, reject with NotAllowedError.
-            AllowOrDeny::Deny => {
-                promise.reject_error(
-                    cx,
-                    Error::NotAllowed(Some(
-                        "Failed to execute 'request' on 'WakeLock': Permission denied.".to_string(),
-                    )),
-                );
-            },
-            // Step 7b-7c. Acquire the lock and resolve with a WakeLockSentinel.
-            AllowOrDeny::Allow => {
-                let global = self.global();
-                global.as_window().send_to_constellation(
-                    ScriptToConstellationMessage::AcquireWakeLock(self.type_.get().convert()),
-                );
-
-                let sentinel = WakeLockSentinel::new(cx, &global, self.type_.get());
-                promise.resolve_native(cx, &sentinel);
-            },
-        }
-    }
-}
-
-impl Convert<embedder_traits::WakeLockType> for WakeLockType {
-    fn convert(self) -> embedder_traits::WakeLockType {
-        match self {
-            WakeLockType::Screen => embedder_traits::WakeLockType::Screen,
-        }
     }
 }

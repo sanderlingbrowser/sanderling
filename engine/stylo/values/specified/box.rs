@@ -1250,7 +1250,7 @@ fn change_bits_for_longhand(longhand: LonghandId) -> WillChangeBits {
         LonghandId::MixBlendMode => {
             WillChangeBits::STACKING_CONTEXT_UNCONDITIONAL | WillChangeBits::BACKDROP_ROOT
         },
-        LonghandId::Isolation | LonghandId::MaskImage => {
+        LonghandId::Isolation | LonghandId::MaskImage | LonghandId::MaskBorderSource => {
             WillChangeBits::STACKING_CONTEXT_UNCONDITIONAL
         },
         LonghandId::ClipPath => {

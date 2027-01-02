@@ -1613,7 +1613,7 @@ mod tests {
                                 false,
                             ),
                             count: None,
-                            direction: CursorDirection::Next,
+                            direction: storage_traits::indexeddb::CursorDirection::Next,
                         }),
                     },
                     KvsOperation {

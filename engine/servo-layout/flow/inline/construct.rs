@@ -444,9 +444,11 @@ impl InlineFormattingContextBuilder {
         // Sanderling: most text is taken over as it is, without a look at each character.
         let trims_white_space = self.last_inline_box_ended_with_collapsible_white_space;
         let stays_the_same = stays_the_same(&text, &info.style, trims_white_space);
-        if stays_the_same && !text.is_empty() {
+        if let Some(unchanged_count) = stays_the_same &&
+            !text.is_empty()
+        {
             new_text.push_str(&text);
-            character_count = Utf32CodeUnits(text.len() as u32);
+            character_count = unchanged_count;
             offset_map.push_range(character_count, character_count);
             self.is_empty = self.is_empty &&
                 match white_space_collapse {
@@ -456,7 +458,7 @@ impl InlineFormattingContextBuilder {
                     _ => false,
                 };
         }
-        let iterations = (!stays_the_same).then(|| {
+        let iterations = stays_the_same.is_none().then(|| {
             TextTransformationIterator::new(
                 &text,
                 &info.style,

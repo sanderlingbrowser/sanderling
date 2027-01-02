@@ -178,6 +178,7 @@ use crate::event_loop::script_window_proxies::ScriptWindowProxies;
 use crate::event_loop::slow_steps::Step;
 use crate::event_loop::svg_font::SvgFontResolver;
 use crate::event_loop::page_transitions::WaitingPage;
+use crate::event_loop::prepared_work;
 use crate::event_loop::webdriver_handlers::{self, jsval_to_webdriver};
 use crate::event_loop::{known_cookies, known_storage};
 use crate::fetch::network_listener::submit_timing;
@@ -622,7 +623,7 @@ unsafe extern "C" fn interrupt_callback(_cx: *mut UnsafeJSContext) -> bool {
     if !res {
         ScriptThread::prepare_for_shutdown();
     }
-    res
+    res && prepared_work::may_go_on()
 }
 
 /// In the event of thread panic, all data on the stack runs its destructor. However, there
@@ -686,7 +687,7 @@ impl ScriptThreadFactory for ScriptThread {
             .name(format!("Script#{script_thread_id}"))
             // Style and layout walk the DOM recursively. The stack is reserved address space, committed only
             // as it is used.
-            .stack_size(32 * 1024 * 1024)
+            .stack_size(64 * 1024 * 1024)
             .spawn(move || {
                 profile_traits::debug_event!(
                     "ScriptThread::spawned",
@@ -832,6 +833,13 @@ impl ScriptThread {
         }
 
         let shared_state = Rc::new(shared_state.clone());
+        if shared_state.is_prepared.get() {
+            prepared_work::begin(
+                shared_state.id,
+                self.resource_threads.core_thread.clone(),
+                self.js_runtime.thread_safe_js_context(),
+            );
+        }
         webview_states.insert(shared_state.id, Rc::downgrade(&shared_state));
         shared_state
     }
@@ -2651,6 +2659,12 @@ impl ScriptThread {
         self.background_hang_monitor
             .notify_activity(HangAnnotation::Script(category.into()));
         let _step = Step::new(category);
+        let _prepared = prepared_work::webview()
+            .filter(|webview| {
+                let document = pipeline_id.and_then(|id| self.documents.borrow().find_document(id));
+                document.is_some_and(|document| document.webview_id() == *webview)
+            })
+            .and_then(|_| prepared_work::Task::new());
         let start = Instant::now();
         let value = if self.profile_script_events {
             let profiler_chan = self.senders.time_profiler_sender.clone();
@@ -2921,9 +2935,6 @@ impl ScriptThread {
             ScriptThreadMessage::GetDocumentOrigin(pipeline_id, result_sender) => {
                 self.handle_get_document_origin(pipeline_id, result_sender);
             },
-            ScriptThreadMessage::GetDocumentOriginDetails(pipeline_id, result_sender) => {
-                self.handle_get_origin_details(pipeline_id, result_sender);
-            },
             ScriptThreadMessage::GetTitle(pipeline_id) => self.handle_get_title_msg(pipeline_id),
             ScriptThreadMessage::SetDocumentActivity(pipeline_id, activity) => {
                 self.handle_set_document_activity_msg(cx, pipeline_id, activity)
@@ -3097,7 +3108,7 @@ impl ScriptThread {
                 panic!("should have handled {:?} already", msg)
             },
             ScriptThreadMessage::SetScrollStates(pipeline_id, scroll_states) => {
-                self.handle_set_scroll_states(pipeline_id, scroll_states)
+                self.handle_set_scroll_states(cx, pipeline_id, scroll_states)
             },
             ScriptThreadMessage::EvaluateJavaScript(
                 webview_id,
@@ -3199,6 +3210,7 @@ impl ScriptThread {
 
     fn handle_set_scroll_states(
         &self,
+        cx: &mut JSContext,
         pipeline_id: PipelineId,
         scroll_states: ScrollStateUpdate,
     ) {
@@ -3221,7 +3233,7 @@ impl ScriptThread {
         window
             .Document()
             .event_handler()
-            .handle_embedder_scroll_event(scroll_states.scrolled_node, before);
+            .handle_embedder_scroll_event(cx, scroll_states.scrolled_node, before);
     }
 
     #[cfg(feature = "webgpu")]
@@ -3970,7 +3982,13 @@ impl ScriptThread {
         let system_focus_changed =
             webview_state.has_system_focus.replace(new_has_system_focus) != new_has_system_focus;
 
-        if !theme_changed && !system_focus_changed {
+        let is_prepared = new_state.is_prepared.get();
+        let has_been_opened = webview_state.is_prepared.replace(is_prepared) && !is_prepared;
+        if has_been_opened {
+            prepared_work::end(new_state.id);
+        }
+
+        if !theme_changed && !system_focus_changed && !has_been_opened {
             return;
         }
 
@@ -3987,6 +4005,9 @@ impl ScriptThread {
         for document in documents {
             if document.webview_id() != new_state.id {
                 continue;
+            }
+            if has_been_opened {
+                document.has_been_opened(cx);
             }
             if theme_changed {
                 document.window().refresh_theme();
@@ -4008,23 +4029,6 @@ impl ScriptThread {
                 .find_document(id)
                 .map(|document| document.origin().snapshot()),
         );
-    }
-
-    fn handle_get_origin_details(
-        &self,
-        id: PipelineId,
-        result_sender: GenericSender<Option<(OriginSnapshot, Vec<ImmutableOrigin>)>>,
-    ) {
-        let origin_details = self.documents.borrow().find_document(id).map(|document| {
-            (
-                document.origin().snapshot(),
-                document
-                    .internal_ancestor_origin_objects_list()
-                    .clone()
-                    .unwrap_or_default(),
-            )
-        });
-        let _ = result_sender.send(origin_details);
     }
 
     // exit_fullscreen creates a new JS promise object, so we need to have entered a realm
@@ -4654,6 +4658,8 @@ impl ScriptThread {
             }
 
             // Clear any active animations and unroot all of the associated DOM objects.
+            crate::dom::bindings::structuredclone::forget_left(pipeline_id);
+
             debug!("{pipeline_id}: Clearing animations");
             document.animation_manager().clear();
 
@@ -5191,6 +5197,7 @@ impl ScriptThread {
             incomplete.parent_info.is_some(),
             policies.as_deref().unwrap_or_default(),
         );
+        document.set_reserved_deferred_fetch(incomplete.load_data.reserved_deferred_fetch);
         document.set_scroll_to(incomplete.load_data.scroll_to);
 
         let referrer_policy = metadata
@@ -5264,6 +5271,13 @@ impl ScriptThread {
             window_proxy.stop_delaying_load_events_mode();
         }
         window.init_window_proxy(&window_proxy);
+        // <https://fetch.spec.whatwg.org/#potentially-free-deferred-fetch-quota>
+        if let Some(container) = window_proxy.frame_element() &&
+            container.owner_document().origin().same_origin(&*document.origin()) &&
+            let Some(container) = container.downcast::<HTMLIFrameElement>()
+        {
+            container.free_deferred_fetch();
+        }
 
         if let Some(parent_pipeline) = parent_info {
             if iframe_in_this_script_thread {

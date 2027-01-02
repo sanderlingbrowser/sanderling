@@ -22,13 +22,14 @@ use style::values::computed::ui::CursorKind;
 use style::values::computed::{Inert, Interactivity};
 use style_traits::CSSPixel;
 use webrender_api::BorderRadius;
-use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSize, RectExt};
+use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSideOffsets, LayoutSize, RectExt};
 
 use crate::display_list::clip::{Clip, ClipId};
 use crate::display_list::paint_traversal::{PaintTraversal, PaintTraversalHandler};
 use crate::display_list::{StackingContext, StackingContextTree, ToWebRender, TraversalState, is_overlay};
 use crate::fragment_tree::{BoxFragment, Fragment, FragmentFlags, TextFragment};
 use crate::geom::PhysicalRect;
+use crate::shapes::{CornerShapes, Outline};
 
 struct DomPositionCandidate {
     fragment: Fragment,
@@ -285,6 +286,7 @@ impl Fragment {
             |style: &ComputedValues,
              fragment_rect: PhysicalRect<Au>,
              border_radius: BorderRadius,
+             corner_shapes: Option<CornerShapes>,
              fragment_flags: FragmentFlags,
              auto_cursor: Cursor| {
                 let is_root_element = fragment_flags.contains(FragmentFlags::IS_ROOT_ELEMENT);
@@ -330,6 +332,16 @@ impl Fragment {
                         viewport_size.cast_unit(),
                     );
                     if !viewport_rect.contains(hit_test.point_to_test) {
+                        return false;
+                    }
+                } else if let Some(shapes) = corner_shapes.filter(|_| !border_radius.is_zero()) {
+                    // Sanderling: outside of a corner is outside of the box.
+                    let rect = fragment_rect.to_webrender();
+                    let outwards = LayoutSideOffsets::zero();
+                    if !rect.contains(point_in_spatial_node) ||
+                        !Outline::of_shaped_rect(rect, &border_radius, &shapes, outwards)
+                            .contains(point_in_spatial_node)
+                    {
                         return false;
                     }
                 } else if !rounded_rect_contains_point(
@@ -380,6 +392,7 @@ impl Fragment {
                 &box_fragment.style(),
                 box_fragment.border_rect(),
                 box_fragment.border_radius(),
+                box_fragment.corner_shapes(),
                 box_fragment.base.flags,
                 Cursor::Default,
             ),
@@ -387,6 +400,7 @@ impl Fragment {
                 &text.style(),
                 text.base.rect(),
                 BorderRadius::zero(),
+                None,
                 FragmentFlags::empty(),
                 Cursor::Text,
             ),

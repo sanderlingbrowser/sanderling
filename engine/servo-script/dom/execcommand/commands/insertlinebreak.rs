@@ -40,8 +40,7 @@ pub(crate) fn execute_insert_line_break_command(
     // Step 2. If the active range's start node is neither editable nor an editing host, return
     //         true.
     let mut active_range = selection
-        .active_range(cx)
-        .expect("Must always have an active range.");
+        .expect_active_range(cx);
     if !active_range.start_container().is_editable_or_editing_host() {
         return true;
     }
@@ -90,8 +89,7 @@ pub(crate) fn execute_insert_line_break_command(
             unreachable!("Should always be able to collapse the selection.");
         }
         active_range = selection
-            .active_range(cx)
-            .expect("Must always have an active range");
+            .expect_active_range(cx);
     }
 
     // Step 6. If the active range's start node is a Text node and its start offset is the length
@@ -112,8 +110,7 @@ pub(crate) fn execute_insert_line_break_command(
             unreachable!("Should always be able to collapse the selection.");
         }
         active_range = selection
-            .active_range(cx)
-            .expect("Must always have an active range");
+            .expect_active_range(cx);
     }
 
     // Step 7. Let br be the result of calling createElement("br") on the context object.
@@ -160,8 +157,7 @@ pub(crate) fn execute_insert_line_break_command(
     }
 
     active_range = selection
-        .active_range(cx)
-        .expect("Must always have an active range");
+        .expect_active_range(cx);
 
     // Step 10. If br is a collapsed line break, call createElement("br") on the context object and
     //          let extra br be the result, then call insertNode(extra br) on the active range.

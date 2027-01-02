@@ -29,6 +29,7 @@ use crate::selector_map::PrecomputedHashSet;
 use crate::selector_parser::SelectorImpl;
 use crate::shared_lock::Locked;
 use crate::stylesheets::container_rule::ContainerSizeQuery;
+use crate::stylesheets::function_rule::result_name;
 use crate::stylesheets::{CssRuleType, Origin, UrlExtraData};
 use crate::stylist::Stylist;
 use crate::typed_om::TypedValueList;
@@ -1552,7 +1553,18 @@ impl<'i> DeclarationParserState<'i> {
         input: &mut Parser<'i>,
         declaration_start: &ParserState,
     ) -> Result<(), ParseError> {
-        let id = match PropertyId::parse(&name, context) {
+        let parsed = if context.rule_types().contains(CssRuleType::Function) {
+            // Added for Sanderling: functions only have custom properties and `result`.
+            if name.eq_ignore_ascii_case("result") {
+                Ok(PropertyId::Custom(result_name().clone()))
+            } else {
+                PropertyId::parse(&name, context)
+                    .and_then(|id| if matches!(id, PropertyId::Custom(_)) { Ok(id) } else { Err(()) })
+            }
+        } else {
+            PropertyId::parse(&name, context)
+        };
+        let id = match parsed {
             Ok(id) => id,
             Err(..) => {
                 return Err(ParseError::custom(StyleParseErrorKind::UnknownProperty));

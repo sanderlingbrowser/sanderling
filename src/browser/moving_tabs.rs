@@ -158,7 +158,7 @@ impl Browser {
         let mut requests = Vec::new();
         for window in std::mem::take(&mut self.password_windows) {
             match window.page == page {
-                true => requests.push((page, window.into_request())),
+                true => requests.extend(window.into_request().map(|request| (page, request))),
                 false => self.password_windows.push(window),
             }
         }

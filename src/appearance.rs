@@ -17,6 +17,11 @@ use serde::{Deserialize, Serialize};
 use servo::EventLoopWaker;
 use winit::window::{Theme, Window};
 
+/// The same for what the browser itself draws.
+pub fn reduces_motion() -> bool {
+    servo::REDUCES_MOTION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Tells the engine whether animations are switched off in the system's settings, which pages can
 /// ask for. A change is seen after the next start.
 pub fn read_reduced_motion() {

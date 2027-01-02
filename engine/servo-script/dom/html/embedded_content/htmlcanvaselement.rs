@@ -26,7 +26,6 @@ use servo_base::generic_channel::GenericSharedMemory;
 #[cfg(feature = "webgl")]
 use servo_canvas_traits::webgl::{GLContextAttributes, WebGLVersion};
 use servo_constellation_traits::BlobImpl;
-#[cfg(feature = "webgpu")]
 use style::attr::AttrValue;
 use webrender_api::units::DeviceIntSize;
 use webrender_api::{ImageDescriptor, ImageDescriptorFlags, ImageFormat, ImageKey};
@@ -419,7 +418,7 @@ impl HTMLCanvasElement {
             RootedHTMLCanvasElementOrOffscreenCanvas::HTMLCanvasElement(DomRoot::from_ref(self));
         let size = self.get_size();
         let context =
-            WebGLRenderingContext::new(cx, &window, &canvas, WebGLVersion::WebGL1, size, attrs)?;
+            WebGLRenderingContext::new(cx, window.upcast(), &canvas, WebGLVersion::WebGL1, size, attrs)?;
         self.set_rendering_context(cx.no_gc(), || {
             RenderingContext::WebGL(Dom::from_ref(&*context))
         });
@@ -446,7 +445,7 @@ impl HTMLCanvasElement {
         let canvas =
             RootedHTMLCanvasElementOrOffscreenCanvas::HTMLCanvasElement(DomRoot::from_ref(self));
         let size = self.get_size();
-        let context = WebGL2RenderingContext::new(cx, &window, &canvas, size, attrs)?;
+        let context = WebGL2RenderingContext::new(cx, window.upcast(), &canvas, size, attrs)?;
         self.set_rendering_context(cx.no_gc(), || {
             RenderingContext::WebGL2(Dom::from_ref(&*context))
         });

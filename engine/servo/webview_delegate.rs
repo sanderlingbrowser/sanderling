@@ -40,6 +40,8 @@ pub struct NavigationRequest {
     pub url: Url,
     /// Sanderling: whether it is for the page of the whole tab, and not for one in a frame.
     pub is_top_level: bool,
+    /// Sanderling: whether it only asks for the address, as a link does. A form may send something.
+    pub is_plain: bool,
     pub(crate) pipeline_id: PipelineId,
     /// Sanderling: so that the answer counts for no other request of the page.
     pub(crate) request_id: NavigationRequestId,
@@ -982,6 +984,10 @@ pub trait WebViewDelegate {
     /// The status text of the currently loaded page in this [`WebView`] has changed. The new
     /// status text can accessed via [`WebView::status_text`].
     fn notify_status_text_changed(&self, _webview: WebView, _status: Option<String>) {}
+    /// Sanderling: the mouse is over a link to a page of the same site that may be made ready before
+    /// anybody opens it, or no longer over one.
+    /// The second is for [`WebViewBuilder::prepared`](crate::WebViewBuilder::prepared).
+    fn notify_link_to_prepare(&self, _webview: WebView, _link: Option<(Url, bool)>) {}
     /// This [`WebView`] has either started to animate or stopped animating. When a
     /// [`WebView`] is animating, it is up to the embedding application ensure that
     /// `Servo::spin_event_loop` is called at regular intervals in order to update the

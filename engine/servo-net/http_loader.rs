@@ -109,9 +109,10 @@ use crate::http_cache::{
     invalidate_cached_resources, is_early_page, refresh,
 };
 use crate::page_order::wait_for_more_important_files;
+use crate::prepared;
 use crate::service_workers;
 use crate::proxy::{self, Routes, Server};
-use crate::inspector;
+use crate::inspector::{self, Meter};
 use crate::request_filter::{self, Action, Stage};
 use crate::resource_thread::{AuthCache, AuthCacheEntry};
 use crate::websocket_loader::start_websocket;
@@ -426,10 +427,9 @@ pub fn determine_requests_referrer(
 fn set_request_cookies(
     url: &ServoUrl,
     headers: &mut HeaderMap,
-    cookie_jar: &RwLock<CookieStorage>,
+    cookie_jar: &mut CookieStorage,
     context: &CookieContext,
 ) {
-    let mut cookie_jar = cookie_jar.write();
     cookie_jar.remove_expired_cookies_for_url(url);
     if let Some(cookie_list) = cookie_jar.cookies_for_url(url, CookieSource::HTTP, context) &&
         let Ok(cookie_list_header_value) = HeaderValue::from_bytes(cookie_list.as_bytes())
@@ -439,25 +439,24 @@ fn set_request_cookies(
 }
 
 fn set_cookie_for_url(
-    cookie_jar: &RwLock<CookieStorage>,
+    store: impl FnOnce(ServoCookie, &ServoUrl, CookieSource),
     request: &ServoUrl,
     cookie_val: &str,
     context: &CookieContext,
 ) {
-    let mut cookie_jar = cookie_jar.write();
     let source = CookieSource::HTTP;
 
     if let Some(cookie) = ServoCookie::from_cookie_string(cookie_val, request, source) &&
         let Some(cookie) = cookie.allowed_in(context)
     {
-        cookie_jar.push(cookie, request, source);
+        store(cookie, request, source);
     }
 }
 
 fn set_cookies_from_headers(
     url: &ServoUrl,
     headers: &HeaderMap,
-    cookie_jar: &RwLock<CookieStorage>,
+    mut store: impl FnMut(ServoCookie, &ServoUrl, CookieSource),
     context: &CookieContext,
 ) {
     for cookie in headers.get_all(header::SET_COOKIE) {
@@ -466,7 +465,7 @@ fn set_cookies_from_headers(
             continue;
         }
         if let Ok(cookie_str) = std::str::from_utf8(cookie_bytes) {
-            set_cookie_for_url(cookie_jar, url, cookie_str, context);
+            set_cookie_for_url(&mut store, url, cookie_str, context);
         }
     }
 }
@@ -504,6 +503,9 @@ fn parse_clear_site_data(headers: &HeaderMap) -> ClearSiteData {
     }
     result
 }
+
+/// How long a response with `Clear-Site-Data: "storage"` waits until the storage is cleared.
+const LONGEST_WAIT_FOR_CLEARING: Duration = Duration::from_secs(10);
 
 /// Processes the `cookies` part of the `Clear-Site-Data` response header.
 ///
@@ -665,7 +667,8 @@ async fn obtain_response(
     fetch_terminated: UnboundedSender<bool>,
 ) -> Result<(HyperResponse<Decoder>, DevtoolsResponse), NetworkError> {
     let post = inspector::post(&fetch_params.request);
-    let meter = inspector::meter(fetch_params.request.id);
+    // Pages can ask for the size too.
+    let meter = Some(inspector::meter(fetch_params.request.id).unwrap_or_default());
     #[cfg(feature = "devtools")]
     let (destination, pipeline_id, browsing_context_id) = {
         let request = &fetch_params.request;
@@ -1109,6 +1112,12 @@ pub(crate) async fn http_fetch(
             context,
         )
         .await;
+        if matches!(fetch_result.cache_state, CacheState::Local) {
+            // Sanderling: nobody had to be asked.
+            fetch_params
+                .timing_info
+                .set_attributes(&[ResourceAttribute::RequestStart, ResourceAttribute::ResponseStart]);
+        }
 
         // Step 4.4. If request’s response tainting is "cors" and a CORS check for request
         // and response returns failure, then return a network error.
@@ -1808,30 +1817,21 @@ async fn http_network_or_cache_fetch_once(
         // Step 8.10.2. Let group be httpRequest’s client’s fetch group.
         // Step 8.10.3. Let inflightRecords be the set of fetch records
         // in group whose request’s keepalive is true and done flag is unset.
-        let in_flight_keep_alive_bytes: u64 = context
-            .in_flight_keep_alive_records
-            .lock()
-            .get(
-                &http_request
-                    .pipeline_id
-                    .expect("Must always set a pipeline ID for keep-alive requests"),
-            )
-            .map(|records| {
-                // Step 8.10.4. For each fetchRecord of inflightRecords:
-                // Step 8.10.4.1. Let inflightRequest be fetchRecord’s request.
-                // Step 8.10.4.2. Increment inflightKeepaliveBytes by inflightRequest’s body’s length.
-                records
+        // Step 8.10.4. For each fetchRecord of inflightRecords:
+        // Step 8.10.4.1. Let inflightRequest be fetchRecord’s request.
+        // Step 8.10.4.2. Increment inflightKeepaliveBytes by inflightRequest’s body’s length.
+        //
+        // Changed for Sanderling: only what the page has sent before this one. Later ones must not
+        // keep it from going out.
+        let in_flight_keep_alive_bytes: u64 = http_request
+            .pipeline_id
+            .and_then(|page| {
+                let records = context.in_flight_keep_alive_records.lock();
+                let earlier = records
+                    .get(&page)?
                     .iter()
-                    .map(|record| {
-                        if record.request_id == http_request.id {
-                            // Don't double count for this request. We have already added it in
-                            // `fetch::methods::fetch`
-                            0
-                        } else {
-                            record.keep_alive_body_length
-                        }
-                    })
-                    .sum()
+                    .take_while(|record| record.request_id != http_request.id);
+                Some(earlier.map(|record| record.keep_alive_body_length).sum())
             })
             .unwrap_or_default();
         // Step 8.10.5. If the sum of contentLength and inflightKeepaliveBytes is greater than 64 kibibytes, then return a network error.
@@ -1871,6 +1871,12 @@ async fn http_network_or_cache_fetch_once(
         let Ok(value) = HeaderValue::from_str("prefetch")
     {
         http_request.headers.insert("Sec-Purpose", value);
+    }
+    // Added for Sanderling: a page that nobody has opened yet may not do everything.
+    if let Some(page) = prepared::of(http_request.target_webview_id) &&
+        !page.may_send(http_request)
+    {
+        return Response::network_error(NetworkError::LoadCancelled);
     }
 
     // Step 8.15: If httpRequest’s header list does not contain `User-Agent`, then user agents
@@ -1914,12 +1920,16 @@ async fn http_network_or_cache_fetch_once(
         // TODO http://mxr.mozilla.org/servo/source/components/net/http_loader.rs#504
         // XXXManishearth http_loader has block_cookies: support content blocking here too
         let cookie_context = CookieContext::for_request(http_request);
-        set_request_cookies(
-            &current_url,
-            &mut http_request.headers,
-            &context.state.cookie_jar,
-            &cookie_context,
-        );
+        // Changed for Sanderling.
+        let headers = &mut http_request.headers;
+        if let Some(page) = prepared::of(http_request.target_webview_id) {
+            page.with_cookies(&context.state, |jar| {
+                set_request_cookies(&current_url, headers, jar, &cookie_context)
+            });
+        } else {
+            let mut jar = context.state.cookie_jar.write();
+            set_request_cookies(&current_url, headers, &mut jar, &cookie_context);
+        }
         // Substep 2
         if !http_request.headers.contains_key(header::AUTHORIZATION) {
             // Substep 3
@@ -2050,7 +2060,10 @@ async fn http_network_or_cache_fetch_once(
 
                 // Per https://httpwg.org/specs/rfc9111.html#response.cacheability we must not cache responses
                 // if the No-Store directive is present
-                if http_request.cache_mode != CacheMode::NoStore {
+                // Changed for Sanderling: nor for a page that nobody has opened yet.
+                if http_request.cache_mode != CacheMode::NoStore &&
+                    prepared::of(http_request.target_webview_id).is_none()
+                {
                     // Step 10.5.2 Store httpRequest and forwardResponse in httpCache, as per the
                     //             "Storing Responses in Caches" chapter of HTTP Caching.
                     cache_guard.insert(http_request, forward_response);
@@ -2098,6 +2111,15 @@ async fn http_network_or_cache_fetch_once(
 
     let http_request = &mut http_fetch_params.request;
     let mut response = response.unwrap();
+
+    // Added for Sanderling.
+    if let Some(page) = prepared::of(http_request.target_webview_id) {
+        page.look_at(http_request, response.status.raw_code(), &response.headers);
+        if response.status.try_code() == Some(StatusCode::UNAUTHORIZED) {
+            // Nobody may be asked for a password.
+            return response;
+        }
+    }
 
     // Step 11. Set response’s URL list to a clone of httpRequest’s URL list.
     response.url_list = http_request
@@ -2773,8 +2795,12 @@ async fn http_network_fetch(
         _ => warn!("Failed to receive confirmation request was streamed without error."),
     }
 
+    fetch_params
+        .timing_info
+        .set_attribute(ResourceAttribute::ResponseStart);
     let timing = fetch_params.timing_info.inner().clone();
     let mut response = Response::new(url.clone(), timing);
+    response.encoded_size = response_stream.extensions().get::<Meter>().map(Meter::count);
 
     if let Some(handshake_info) = response_stream.extensions().get::<TlsHandshakeInfo>() {
         let mut hsts_enabled = url
@@ -3030,21 +3056,26 @@ async fn http_network_fetch(
 
     // TODO this step isn't possible yet
     // Step 15
+    // Changed for Sanderling: a page that nobody has opened yet keeps its cookies for itself and
+    // clears nothing.
+    let prepared = prepared::of(request.target_webview_id);
     if credentials_flag {
-        set_cookies_from_headers(
-            &url,
-            &response.headers,
-            &context.state.cookie_jar,
-            &CookieContext::for_request(request),
-        );
+        let store = |cookie, url: &ServoUrl, source| match &prepared {
+            Some(page) => page.set_cookie(&context.state, cookie, url, source),
+            None => context.state.cookie_jar.write().push(cookie, url, source),
+        };
+        let cookie_context = CookieContext::for_request(request);
+        set_cookies_from_headers(&url, &response.headers, store, &cookie_context);
     }
-    context
-        .state
-        .hsts_list
-        .write()
-        .update_hsts_list_from_response(&url, &response.headers);
-    clear_site_data(&url, &response.headers, &context.state.cookie_jar);
-    if url.is_potentially_trustworthy() {
+    if prepared.is_none() {
+        context
+            .state
+            .hsts_list
+            .write()
+            .update_hsts_list_from_response(&url, &response.headers);
+        clear_site_data(&url, &response.headers, &context.state.cookie_jar);
+    }
+    if prepared.is_none() && url.is_potentially_trustworthy() {
         let directives = parse_clear_site_data(&response.headers);
         if directives.cache {
             context.state.http_cache.clear_for_origin(&url).await;
@@ -3056,13 +3087,18 @@ async fn http_network_fetch(
         if directives.storage {
             // The embedder derives the site from this net-authenticated URL and clears the
             // site's web/session/IndexedDB/Cache storage; the page cannot name another site.
+            let (done, is_done) = tokio::sync::oneshot::channel();
             context
                 .state
                 .embedder_proxy
                 .send(NetToEmbedderMsg::ClearStorageForOrigin(
                     url.clone(),
                     context.state.is_private,
+                    done,
                 ));
+            // The page of this response must not find what was there. A browser that is busy for
+            // very long does not stop the page for good.
+            let _ = timeout(LONGEST_WAIT_FOR_CLEARING, is_done).await;
         }
     }
 

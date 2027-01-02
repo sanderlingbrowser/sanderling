@@ -1216,6 +1216,8 @@ pub struct Script<'a> {
     next: SigRef,
     caller: SigRef,
     seeker: SigRef,
+    /// The calls that code for any page makes by itself, by the instruction: their places among [`Direct::all`].
+    directs: BTreeMap<u32, usize>,
     /// See [`MachineJob::calls`].
     calls: &'a (usize, Vec<(u32, u32)>),
     /// Of what [`MachineCtx::CAREFUL`] is.
@@ -1381,6 +1383,7 @@ impl<'a> Script<'a> {
             caller,
             seeker,
             calls: &job.calls,
+            directs: if source.guesses() { BTreeMap::new() } else { Direct::all(&source.code).map(|(pc, _)| pc).zip(0..).filter(|(pc, _)| source.steady.binary_search(pc).is_ok()).collect() },
             careful,
             find,
             answer,
@@ -5542,14 +5545,18 @@ impl<'a> Script<'a> {
                 return Some(true);
             }
         }
-        if let Some(asks) = self.only_asks(w) {
+        let asks = self.only_asks(w);
+        if let Some(asks) = asks {
             let other = self.cold();
             let before = self.state();
             self.ask_map(w, asks, word, win, other)?;
             self.b.switch_to_block(other);
             self.find_window();
             self.restore(before);
-        } else if self.takes_quick(w) {
+        }
+        // Kept code may be for a page that calls another method there.
+        if (asks.is_none() || !self.source.guesses()) && self.takes_quick(w) {
+            self.unname();
             let other = self.cold();
             let before = self.state();
             self.quick(w, word, win, other)?;
@@ -5704,6 +5711,13 @@ impl<'a> Script<'a> {
                 self.open();
                 let to = self.of_context(I64, MachineCtx::DIRECT);
                 let call = self.bits((self.calls.0 + at * Direct::SIZE) as u64);
+                let call = self.b.ins().call_indirect(self.seeker, to, &[self.ctx, call]);
+                self.returned(call, w.b(), ret);
+            }
+            None if let Some(&at) = u32::try_from(self.pc).ok().filter(|_| self.inner.is_none()).and_then(|pc| self.directs.get(&pc)) => {
+                let to = self.of_context(I64, MachineCtx::DIRECT);
+                let all = self.load(I64, self.prepared, CallLayout::DIRECTS);
+                let call = self.b.ins().iadd_imm_s(all, (at * Direct::SIZE) as i64);
                 let call = self.b.ins().call_indirect(self.seeker, to, &[self.ctx, call]);
                 self.returned(call, w.b(), ret);
             }
@@ -6000,7 +6014,7 @@ impl<'a> Script<'a> {
 
     /// Which method of a map or set the call `w` was always of, if that only looks something up.
     fn only_asks(&self, w: Insn) -> Option<Asks> {
-        self.source.asks(self.pc).filter(|&asks| w.a() >= asks.least() && (asks != Asks::Push || w.a() == 1 && Layout::PLAIN_WRITES) && !self.is_cold() && self.source.trusts(self.pc) && !self.merged.contains_key(&(self.which, self.pc)))
+        self.source.asks(self.pc).filter(|&asks| w.a() >= asks.least() && (asks != Asks::Push || w.a() == 1 && Layout::PLAIN_WRITES) && !self.is_cold() && !self.source.is_missed(self.pc) && !self.merged.contains_key(&(self.which, self.pc)))
     }
 
     /// Does what the call `w` is for if `callee` is that method and the answer is there. Else control goes on at `other`. Nothing changes by it.
@@ -7327,7 +7341,8 @@ impl<'a> Script<'a> {
                 }
             }
             Op::Call => {
-                if let Some(asks) = self.only_asks(w) {
+                let asks = self.only_asks(w);
+                if let Some(asks) = asks {
                     let word = self.word(y);
                     let other = self.cold();
                     let before = self.state();
@@ -7336,7 +7351,8 @@ impl<'a> Script<'a> {
                     self.find_window();
                     self.restore(before);
                     self.unname();
-                } else if self.takes_quick(w) {
+                }
+                if (asks.is_none() || !self.source.guesses()) && self.takes_quick(w) {
                     let word = self.word(y);
                     let other = self.cold();
                     let before = self.state();

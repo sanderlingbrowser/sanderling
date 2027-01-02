@@ -19,11 +19,10 @@ use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
 use style::values::computed::column::ColumnCount;
 use style::values::computed::length::NonNegativeLengthOrAuto;
-use style::values::computed::{Color, ColumnSpan};
+use style::values::computed::{Color, ColumnFill, ColumnSpan, ColumnWrap};
 use style::values::generics::length::GenericLengthPercentageOrNormal;
 use style::values::specified::box_::{BreakBetween, BreakWithin};
 
-use super::inline::InlineFormattingContext;
 use super::{BlockContainer, BlockLevelBox};
 use crate::cell::ArcRefCell;
 use crate::containing_block::ContainingBlock;
@@ -33,11 +32,10 @@ use crate::fragment_tree::{
     PhysicalBoxSides, PositioningFragment, WithLogicalRect,
 };
 use crate::geom::{LogicalRect, LogicalVec2, PhysicalRect, PhysicalSides};
-use crate::sizing::ContentSizes;
+use crate::sizing::{ContentSizes, SizeConstraint};
 
-/// How many lines of a paragraph stay together at each end, if it can be helped: what `orphans`
-/// and `widows` are when a page does not say.
-const LINES_TOGETHER: usize = 2;
+/// More columns than this are not made where they wrap. The last one takes the rest.
+const MOST_COLUMNS: usize = 10_000;
 
 /// The number of columns, their width and the gap between them.
 #[derive(Clone, Copy, Debug)]
@@ -45,6 +43,30 @@ pub(crate) struct Columns {
     count: usize,
     width: Au,
     gap: Au,
+    /// Between two rows of columns.
+    row_gap: Au,
+    /// `column-height`
+    height: Option<Au>,
+    wraps: bool,
+    is_balanced: bool,
+    together: LinesTogether,
+}
+
+/// How many lines of a paragraph stay together at its start and at its end, if it can be helped.
+#[derive(Clone, Copy, Debug)]
+struct LinesTogether {
+    orphans: usize,
+    widows: usize,
+}
+
+impl LinesTogether {
+    fn new(style: &ComputedValues) -> Self {
+        let text = style.get_inherited_text();
+        Self {
+            orphans: text.orphans.0.max(1) as usize,
+            widows: text.widows.0.max(1) as usize,
+        }
+    }
 }
 
 fn gap_of(style: &ComputedValues, inline_size: Au) -> Au {
@@ -91,10 +113,35 @@ impl Columns {
         // More columns than this have no room for anything.
         let count = count.min(1000);
         let gaps = gap * (count as i32 - 1);
+        let row_gap = match &style.get_position().row_gap {
+            GenericLengthPercentageOrNormal::LengthPercentage(gap) => {
+                gap.0.to_used_value(Au::zero())
+            },
+            GenericLengthPercentageOrNormal::Normal => {
+                style.get_font().font_size.computed_size().into()
+            },
+        };
+        let column = style.get_column();
+        let height = match column.column_height {
+            // Nothing would ever fit into less than a pixel.
+            NonNegativeLengthOrAuto::LengthPercentage(height) => {
+                Some(Au::from(height.0).max(Au::from_px(1)))
+            },
+            NonNegativeLengthOrAuto::Auto => None,
+        };
         Some(Self {
             count,
             width: ((inline_size - gaps) / count as i32).max(Au::zero()),
             gap,
+            row_gap,
+            height,
+            wraps: match column.column_wrap {
+                ColumnWrap::Auto => height.is_some(),
+                ColumnWrap::Nowrap => false,
+                ColumnWrap::Wrap => true,
+            },
+            is_balanced: column.column_fill == ColumnFill::Balance,
+            together: LinesTogether::new(style),
         })
     }
 
@@ -103,7 +150,11 @@ impl Columns {
     }
 
     fn start(&self, column: usize) -> Au {
-        (self.width + self.gap) * column as i32
+        let place = match self.wraps {
+            true => column % self.count,
+            false => column,
+        };
+        (self.width + self.gap) * place as i32
     }
 }
 
@@ -167,6 +218,27 @@ struct Column {
     start: Au,
     /// Where the contents of this column end, as seen from its start.
     height: Au,
+    /// Where its row starts, and how high the columns in it are.
+    row_start: Au,
+    row_height: Au,
+}
+
+impl Column {
+    fn new(start: Au, end: Au) -> Self {
+        Self {
+            start,
+            height: (end - start).max(Au::zero()),
+            row_start: Au::zero(),
+            row_height: Au::zero(),
+        }
+    }
+}
+
+/// A place in the contents, and the first cut after it.
+#[derive(Clone, Copy, Default)]
+struct Place {
+    start: Au,
+    next: usize,
 }
 
 #[derive(Default)]
@@ -245,13 +317,13 @@ fn is_in_flow(block: &BlockLevelBox) -> bool {
 }
 
 /// The contents of a block that may be cut.
-fn contents_to_cut(block: &BlockLevelBox) -> Option<&BlockContainer> {
+fn contents_to_cut(block: &BlockLevelBox) -> Option<(&BlockContainer, LinesTogether)> {
     match block {
         BlockLevelBox::SameFormattingContextBlock(block)
             if block.base.style.get_box().break_inside == BreakWithin::Auto ||
                 block.base.style.get_box().break_inside == BreakWithin::AvoidPage =>
         {
-            Some(&block.contents)
+            Some((&block.contents, LinesTogether::new(&block.base.style)))
         },
         _ => None,
     }
@@ -273,12 +345,15 @@ fn start_of(fragment: &Fragment) -> Au {
 
 impl Cuts {
     /// `children` are the fragments of the contents and where they start.
-    fn collect(&mut self, contents: &BlockContainer, children: &[(&Fragment, Au)]) {
+    fn collect(
+        &mut self,
+        contents: &BlockContainer,
+        together: LinesTogether,
+        children: &[(&Fragment, Au)],
+    ) {
         match contents {
             BlockContainer::BlockLevelBoxes(blocks) => self.collect_blocks(blocks, children),
-            BlockContainer::InlineFormattingContext(context) => {
-                self.collect_lines(context, children)
-            },
+            BlockContainer::InlineFormattingContext(..) => self.collect_lines(together, children),
         }
     }
 
@@ -318,8 +393,8 @@ impl Cuts {
                         end,
                         break_after: break_after(block),
                     });
-                    if let Some(contents) = contents_to_cut(block) {
-                        self.collect(contents, &starts(&fragment, *content_start));
+                    if let Some((contents, together)) = contents_to_cut(block) {
+                        self.collect(contents, together, &starts(&fragment, *content_start));
                     }
                 },
                 _ => {},
@@ -327,7 +402,7 @@ impl Cuts {
         }
     }
 
-    fn collect_lines(&mut self, _: &InlineFormattingContext, children: &[(&Fragment, Au)]) {
+    fn collect_lines(&mut self, together: LinesTogether, children: &[(&Fragment, Au)]) {
         let lines: Vec<_> = children
             .iter()
             .filter_map(|(fragment, start)| match fragment {
@@ -350,7 +425,7 @@ impl Cuts {
                 end: pair[0].1,
                 start: pair[1].0,
                 is_forced: false,
-                is_bad: before < LINES_TOGETHER || lines.len() - before < LINES_TOGETHER,
+                is_bad: before < together.orphans || lines.len() - before < together.widows,
             });
         }
     }
@@ -371,11 +446,21 @@ impl Cuts {
     }
 
     /// The columns that contents of this length need, and whether all of the cuts are good ones.
-    fn columns(&self, height: Au, length: Au) -> (Vec<Column>, bool) {
+    /// Starts at `place`, and leaves there where the contents go on after the last column if they
+    /// need more than `most` columns.
+    fn columns(
+        &self,
+        place: &mut Place,
+        most: usize,
+        height: Au,
+        length: Au,
+    ) -> (Vec<Column>, bool) {
         let mut columns = Vec::new();
         let mut are_good = true;
-        let mut start = Au::zero();
-        let mut next = 0;
+        let Place {
+            mut start,
+            mut next,
+        } = *place;
         loop {
             let limit = start + height;
             let mut best: Option<usize> = None;
@@ -412,30 +497,37 @@ impl Cuts {
                 break;
             };
             let cut = self.cuts[index];
-            columns.push(Column {
-                start,
-                height: (cut.end - start).max(Au::zero()),
-            });
+            columns.push(Column::new(start, cut.end));
             start = cut.start.max(start);
             next = index + 1;
+            if columns.len() == most {
+                *place = Place { start, next };
+                return (columns, are_good);
+            }
         }
-        columns.push(Column {
-            start,
-            height: (length - start).max(Au::zero()),
-        });
+        columns.push(Column::new(start, length));
+        *place = Place {
+            start: length.max(start),
+            next: self.cuts.len(),
+        };
         (columns, are_good)
     }
 
     /// Columns that are as short as they can be, without needing more than `count`.
-    fn balanced(&self, count: usize, length: Au) -> Vec<Column> {
-        let forced = self.cuts.iter().filter(|cut| cut.is_forced).count();
+    fn balanced(&self, place: Place, count: usize, length: Au) -> Vec<Column> {
+        let cuts = self.cuts[place.next..].iter();
+        let forced = cuts
+            .filter(|cut| cut.is_forced && cut.end <= length)
+            .count();
         let count = count.max(forced + 1);
         let fits = |height: Au| {
-            let (columns, are_good) = self.columns(height, length);
+            let (columns, are_good) =
+                self.columns(&mut place.clone(), usize::MAX, height, length);
             are_good && columns.len() <= count
         };
-        let mut too_low = length / count as i32 - Au(1);
-        let mut enough = length.max(Au(1));
+        let rest = (length - place.start).max(Au::zero());
+        let mut too_low = rest / count as i32 - Au(1);
+        let mut enough = rest.max(Au(1));
         while enough.0 - too_low.0 > 1 {
             let middle = Au(too_low.0 + (enough.0 - too_low.0) / 2);
             if fits(middle) {
@@ -444,7 +536,45 @@ impl Cuts {
                 too_low = middle;
             }
         }
-        self.columns(enough, length).0
+        self.columns(&mut place.clone(), usize::MAX, enough, length)
+            .0
+    }
+
+    /// Rows of columns, <https://drafts.csswg.org/css-multicol-2/#cwr>. Without a height, only
+    /// breaks that are asked for start a new row.
+    fn rows(&self, layout: &Columns, height: Option<Au>, length: Au) -> Vec<Column> {
+        let mut columns: Vec<Column> = Vec::new();
+        let mut place = Place::default();
+        let mut row_start = Au::zero();
+        loop {
+            let before = place;
+            let count = match columns.len() >= MOST_COLUMNS {
+                true => usize::MAX,
+                false => layout.count,
+            };
+            let (mut row, _) =
+                self.columns(&mut place, count, height.unwrap_or(Au::new(i32::MAX / 4)), length);
+            let is_last = place.next >= self.cuts.len() && place.start >= length;
+            let mut row_height = height;
+            if height.is_none() || (is_last && layout.is_balanced) {
+                let end = row.last().map_or(length, |column| column.start + column.height);
+                row = self.balanced(before, layout.count, end);
+                row_height = None;
+            }
+            // Nothing may stand below the contents of this row.
+            row.truncate(count);
+            let row_height = row_height.unwrap_or_else(|| highest(&row));
+            for column in &mut row {
+                column.row_start = row_start;
+                column.row_height = row_height;
+            }
+            // Each row starts with a column at the start, also after one with too few.
+            columns.extend(row);
+            if is_last {
+                return columns;
+            }
+            row_start += row_height + layout.row_gap;
+        }
     }
 }
 
@@ -484,7 +614,7 @@ impl Placed {
         let column = column_at(&self.columns, place.block);
         LogicalVec2 {
             inline: place.inline + self.layout.start(column),
-            block: place.block - self.columns[column].start,
+            block: place.block - self.columns[column].start + self.columns[column].row_start,
         }
     }
 }
@@ -498,6 +628,7 @@ impl Columns {
         contents: &BlockContents<'_>,
         fragments: Vec<FragmentAndLogicalRect>,
         length: Au,
+        constraint: SizeConstraint,
         available_height: impl FnOnce(Au) -> Au,
     ) -> Placed {
         let mut cuts = Cuts::default();
@@ -506,23 +637,60 @@ impl Columns {
             .map(|child| (&child.fragment, child.logical_rect.start_corner.block))
             .collect();
         match contents {
-            BlockContents::All(contents) => cuts.collect(contents, &children),
+            BlockContents::All(contents) => cuts.collect(contents, self.together, &children),
             BlockContents::Part(blocks) => cuts.collect_blocks(blocks, &children),
         }
         cuts.mind_floats();
-        let mut columns = cuts.balanced(self.count, length);
-        let block_size = highest(&columns);
-        let available = available_height(block_size);
-        let mut height = block_size;
-        if available < block_size {
-            columns = cuts.columns(available, length).0;
-            height = available;
-        }
-
-        let mover = Mover {
-            columns: &columns,
-            height,
+        let whole = Place::default();
+        let (definite, most) = match constraint {
+            SizeConstraint::Definite(size) => (Some(size), Some(size)),
+            SizeConstraint::MinMax(_, most) => (None, most),
         };
+        let (columns, block_size) = if self.wraps {
+            let height = self.height.or(definite).map(|it| it.max(Au::from_px(1)));
+            let columns = cuts.rows(&self, height, length);
+            let block_size = columns
+                .last()
+                .map_or(Au::zero(), |column| column.row_start + column.row_height);
+            (columns, block_size)
+        } else {
+            let limited = |height: Au| {
+                let height = height.max(Au(1));
+                cuts.columns(&mut whole.clone(), usize::MAX, height, length)
+                    .0
+            };
+            let (mut columns, mut height) = match (self.is_balanced, self.height.or(most)) {
+                // One after the other, each as full as it can be.
+                (false, Some(height)) => {
+                    let columns = limited(height);
+                    let highest = highest(&columns);
+                    (columns, if self.height.or(definite).is_some() { height } else { highest })
+                },
+                _ => {
+                    let columns = cuts.balanced(whole, self.count, length);
+                    let height = highest(&columns);
+                    (columns, height)
+                },
+            };
+            if let Some(most) = self.height &&
+                most < height
+            {
+                columns = limited(most);
+                height = most;
+            }
+            let block_size = height;
+            let available = available_height(block_size);
+            if available < block_size {
+                columns = limited(available);
+                height = available;
+            }
+            for column in &mut columns {
+                column.row_height = height;
+            }
+            (columns, block_size)
+        };
+
+        let mover = Mover { columns: &columns };
         let blocks = match contents {
             BlockContents::All(BlockContainer::BlockLevelBoxes(blocks)) => &blocks[..],
             BlockContents::All(BlockContainer::InlineFormattingContext(..)) => &[],
@@ -540,7 +708,7 @@ impl Columns {
                     LogicalRect {
                         start_corner: LogicalVec2 {
                             inline: corner.inline + self.start(piece.column),
-                            block: piece.content_start,
+                            block: piece.content_start + columns[piece.column].row_start,
                         },
                         size: LogicalVec2 {
                             inline: size.inline,
@@ -567,7 +735,7 @@ impl Columns {
         containing_block: &ContainingBlock,
     ) -> Option<FragmentAndLogicalRect> {
         let last = placed.columns.len().checked_sub(1)?;
-        if last < self.count {
+        if last < self.count || self.wraps {
             return None;
         }
         let rect = LogicalRect {
@@ -622,13 +790,20 @@ impl Columns {
         };
         border.border_left_color = Color::Absolute(color);
         let rule = servo_arc::Arc::new(rule);
-        let height = highest(&placed.columns);
         (1..placed.columns.len())
+            .filter(|column| !self.wraps || !column.is_multiple_of(self.count))
             .map(|column| {
+                let Column {
+                    height,
+                    row_start,
+                    row_height,
+                    ..
+                } = placed.columns[column - 1];
+                let height = row_height.max(height).max(placed.columns[column].height);
                 let rect = LogicalRect {
                     start_corner: LogicalVec2 {
                         inline: self.start(column) - (self.gap + width) / 2,
-                        block: Au::zero(),
+                        block: row_start,
                     },
                     size: LogicalVec2 {
                         inline: Au::zero(),
@@ -675,7 +850,6 @@ struct Piece {
 
 struct Mover<'a> {
     columns: &'a [Column],
-    height: Au,
 }
 
 impl Mover<'_> {
@@ -721,7 +895,7 @@ impl Mover<'_> {
             return whole(fragment, start);
         };
         let block = &*block.borrow();
-        let Some(contents) = contents_to_cut(block).filter(|_| last > first) else {
+        let Some((contents, _)) = contents_to_cut(block).filter(|_| last > first) else {
             return whole(fragment, start);
         };
 
@@ -742,7 +916,9 @@ impl Mover<'_> {
                 let end = if column == last {
                     content_end - start_of_column
                 } else {
-                    self.height.max(self.columns[column].height)
+                    self.columns[column]
+                        .row_height
+                        .max(self.columns[column].height)
                 };
                 (start, end.max(start))
             })

@@ -2190,6 +2190,16 @@ fn insert_an_element_at_the_adjusted_insertion_location(
     }
 }
 
+/// How deep the parser nests elements. Chrome has the same limit, Firefox had it too.
+const MAX_DEPTH: usize = 512;
+
+/// The ancestor of `parent` that a new element goes to, if `parent` is too deep.
+fn parent_within_depth(parent: &Node) -> Option<DomRoot<Node>> {
+    let depth = parent.ancestors().count();
+    let levels = depth.checked_sub(MAX_DEPTH)?;
+    parent.ancestors().nth(levels)
+}
+
 #[cfg_attr(crown, expect(crown::unrooted_must_root))]
 fn insert(
     cx: &mut JSContext,
@@ -2201,6 +2211,12 @@ fn insert(
 ) {
     match child {
         NodeOrText::AppendNode(node) => {
+            // Sanderling: no element gets deeper than this, as in Chrome. It becomes a sibling of
+            // those that are as deep.
+            let higher_parent = (reference_child.is_none() && node.is::<Element>())
+                .then(|| parent_within_depth(parent))
+                .flatten();
+            let parent = higher_parent.as_deref().unwrap_or(parent);
             // This encompasses two parts of the specification:
             //  - https://html.spec.whatwg.org/multipage/#insert-a-foreign-element
             //  - https://html.spec.whatwg.org/multipage/#insert-a-comment

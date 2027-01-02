@@ -1,0 +1,16 @@
+[package]
+name = "sanderling-imagine"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Makes a moving 3D figure from a few words, on the computer itself"
+
+[dependencies]
+matrixmultiply = "0.3"
+sanderling-policy = { path = "../policy" }
+sanderling-sculpt = { path = "../sculpt" }
+sha2 = "0.10"
+
+[dev-dependencies]
+serde_json = "1"

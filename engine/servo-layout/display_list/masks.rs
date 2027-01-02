@@ -23,19 +23,29 @@ use style::properties::longhands::background_clip::single_value::computed_value:
 use style::properties::longhands::background_origin::single_value::computed_value::T as Origin;
 use style::values::computed::Image;
 use style::values::computed::url::ComputedUrl;
-use style::values::specified::svg::{MaskComposite, MaskMode};
+use style::values::generics::NonNegative;
+use style::values::computed::NumberOrPercentage;
+use style::values::specified::border::{BorderImageRepeat, BorderImageRepeatKeyword};
+use style::values::specified::svg::{MaskBorderMode, MaskComposite, MaskMode};
 use tiny_skia::{Mask, PathBuilder, Transform};
-use webrender_api::units::{DeviceIntSize, LayoutPoint, LayoutRect, LayoutVector2D};
+use webrender_api::units::{
+    DeviceIntSize, LayoutPoint, LayoutRect, LayoutSideOffsets, LayoutSize, LayoutVector2D,
+};
 use webrender_api::{
+    CommonItemProperties,
     ClipChainId, ClipId, ClipMode, ColorF, ComplexClipRegion, ExtendMode, FillRule, GlyphInstance,
     ImageDescriptor, ImageDescriptorFlags, ImageFormat, ImageKey, ImageMask, SpatialId,
 };
 
 use super::background::{TileProperties, Tiles, get_cyclic, layout_tiles};
 use super::gradient::{self, GradientShape, SizedGradient};
-use super::{BuilderForBoxFragment, DisplayListBuilder, TraversalState, collect_glyphs, rgba};
+use super::conversions::ToWebRender;
+use super::{
+    BuilderForBoxFragment, DisplayListBuilder, TraversalState, collect_glyphs,
+    resolve_border_image_outset, resolve_border_image_width, rgba, size_of_picture,
+};
 use crate::context::{ResolveImageError, ResolvedImage};
-use crate::fragment_tree::{BoxFragment, Fragment, Tag};
+use crate::fragment_tree::{BoxFragment, Fragment, Tag, TextFragment};
 use crate::geom::PhysicalPoint;
 use crate::replaced::NaturalSizes;
 use crate::shapes::Outline;
@@ -88,8 +98,10 @@ impl MaskedBox {
 /// One of the images in a mask.
 #[derive(Clone, PartialEq)]
 struct Layer {
-    /// Without a picture, the layer hides everything.
+    /// Without a picture or border, the layer hides everything.
     picture: Option<LayerPicture>,
+    /// Instead of a picture, the image of `mask-border`.
+    border: Option<Box<BorderPicture>>,
     composite: MaskComposite,
 }
 
@@ -101,6 +113,22 @@ struct LayerPicture {
     by_luminance: bool,
     clip: LayoutRect,
     tiles: Tiles,
+}
+
+/// The image of `mask-border`, in nine pieces. All places are relative to the image of the mask.
+/// <https://drafts.fxtf.org/css-masking-1/#mask-borders>
+#[derive(Clone, PartialEq)]
+struct BorderPicture {
+    source: Source,
+    by_luminance: bool,
+    area: LayoutRect,
+    /// The size of the source, in the units of `slice`.
+    natural_size: LayoutSize,
+    slice: LayoutSideOffsets,
+    /// How wide the pieces at the edges are drawn.
+    widths: LayoutSideOffsets,
+    fill: bool,
+    repeat: BorderImageRepeat,
 }
 
 #[derive(Clone)]
@@ -138,6 +166,8 @@ enum Content {
 struct TextRun {
     font: FontRef,
     glyphs: Vec<GlyphInstance>,
+    /// The width of `-webkit-text-stroke` in CSS pixels. Without it, the letters are filled.
+    stroke: Option<f32>,
 }
 
 /// A mask that is drawn already.
@@ -215,11 +245,17 @@ impl DisplayListBuilder<'_> {
     ) -> SmallVec<[ClipId; 2]> {
         let fragment = &masked_box.fragment.with_style();
         let shape = BuilderForBoxFragment::new(fragment, masked_box.containing_block_origin);
-        let border_rect = shape.border_rect;
         let Some(tag) = fragment.base.tag else {
             return smallvec![];
         };
         let scale = self.device_pixel_ratio.get();
+        let border = self.mask_border(&shape, tag);
+        // `mask-border` may reach out of the box.
+        let border_rect = match &border {
+            Ok(Some(border)) => shape.border_rect.union(&border.area),
+            _ => shape.border_rect,
+        };
+        let has_border = !matches!(border, Ok(None));
         let size = (border_rect.size() * scale).ceil();
         let nothing = LayoutRect::from_origin_and_size(border_rect.min, Default::default());
         if size.is_empty() {
@@ -230,7 +266,7 @@ impl DisplayListBuilder<'_> {
             size.height.min(MAX_SIZE) as i32,
         );
 
-        let key = match self.mask_layers(&shape, tag) {
+        let key = match self.mask_layers(&shape, tag, border_rect.min.to_vector(), border) {
             Layers::Unsupported => return smallvec![],
             // Rather the mask from before than a flash of nothing.
             Layers::Pending => self
@@ -245,7 +281,12 @@ impl DisplayListBuilder<'_> {
                     mask.users.push(Some(tag));
                     mask.key
                 }),
-            Layers::Ready(layers) if layers.iter().all(|layer| layer.picture.is_none()) => None,
+            Layers::Ready(layers) if layers
+                .iter()
+                .all(|layer| layer.picture.is_none() && layer.border.is_none()) =>
+            {
+                None
+            },
             Layers::Ready(layers) => {
                 let reduction = reduction_of(&layers, border_rect, scale);
                 let size = (size.to_f32() / reduction).ceil().to_i32();
@@ -268,7 +309,12 @@ impl DisplayListBuilder<'_> {
         // takes the most usual case, that of the border.
         let radii = shape.border_radius();
         let clip_boxes = &fragment.style().get_svg().mask_clip.0;
-        if !radii.is_zero() && clip_boxes.iter().all(|clip| *clip == Clip::BorderBox) {
+        if has_border || radii.is_zero() || !clip_boxes.iter().all(|clip| *clip == Clip::BorderBox) {
+            return clips;
+        }
+        if let Some(outline) = shape.shaped_outline(LayoutSideOffsets::zero()) {
+            clips.push(self.define_outline_clip(&outline, spatial_id));
+        } else {
             clips.push(self.wr().define_clip_rounded_rect(
                 spatial_id,
                 ComplexClipRegion {
@@ -281,13 +327,114 @@ impl DisplayListBuilder<'_> {
         clips
     }
 
-    fn mask_layers(&self, shape: &BuilderForBoxFragment, tag: Tag) -> Layers {
+    /// What `mask-border` draws, if anything. Its area is relative to the document at first. An
+    /// error means that the image is still on its way.
+    fn mask_border(
+        &self,
+        shape: &BuilderForBoxFragment,
+        tag: Tag,
+    ) -> Result<Option<Box<BorderPicture>>, ()> {
         let style = shape.fragment.style();
         let properties = style.get_svg();
-        let origin = shape.border_rect.min.to_vector();
+        let source = &properties.mask_border_source;
+        if *source == Image::None {
+            return Ok(None);
+        }
+        let image = match self.image_resolver.resolve_image(Some(tag.node), source) {
+            Ok(image) => image,
+            Err(ResolveImageError::ImagePending | ResolveImageError::OnlyMetadata) => {
+                return Err(());
+            },
+            // As the specification says, an image that does not load is ignored.
+            Err(_) => return Ok(None),
+        };
+        let border = shape.fragment.border().to_webrender();
+        let outset = resolve_border_image_outset(properties.mask_border_outset, border);
+        let area = shape.border_rect.to_rect().outer_rect(outset).to_box2d();
+        if area.is_empty() {
+            return Ok(None);
+        }
+        let (natural_size, source) = match image {
+            ResolvedImage::Color(color) => {
+                (area.size(), Source::Color(rgba(style.resolve_color(color))))
+            },
+            ResolvedImage::Gradient(gradient) => (
+                area.size(),
+                Source::Gradient(gradient::resolve(style, gradient, area.size())),
+            ),
+            ResolvedImage::Image { image, size, .. } => {
+                let raster = match image.as_raster_image() {
+                    Some(image) => Some(image),
+                    None => self.image_resolver.raster_image_from_cached_image(
+                        &image,
+                        size_of_picture(
+                            size.width * self.device_pixel_ratio.get(),
+                            size.height * self.device_pixel_ratio.get(),
+                        ),
+                        Some(tag.node),
+                    ),
+                };
+                (size.cast_unit(), Source::Image(raster.ok_or(())?))
+            },
+        };
+        if natural_size.is_empty() {
+            return Ok(None);
+        }
+        let of_slice = |value: NonNegative<NumberOrPercentage>, length: f32| match value.0 {
+            NumberOrPercentage::Percentage(part) => (part.0 * length).min(length),
+            NumberOrPercentage::Number(number) => number.min(length),
+        };
+        let offsets = &properties.mask_border_slice.offsets;
+        let slice = LayoutSideOffsets::new(
+            of_slice(offsets.0, natural_size.height),
+            of_slice(offsets.1, natural_size.width),
+            of_slice(offsets.2, natural_size.height),
+            of_slice(offsets.3, natural_size.width),
+        );
+        // Other than for `border-image`, `auto` is the size of the slice.
+        let mut widths =
+            resolve_border_image_width(&properties.mask_border_width, border, area.size(), slice);
+        let too_large = (area.width() / (widths.left + widths.right))
+            .min(area.height() / (widths.top + widths.bottom));
+        if too_large < 1. {
+            widths = widths * too_large;
+        }
+        Ok(Some(Box::new(BorderPicture {
+            source,
+            by_luminance: properties.mask_border_mode == MaskBorderMode::Luminance,
+            area,
+            natural_size,
+            slice,
+            widths,
+            fill: properties.mask_border_slice.fill,
+            repeat: properties.mask_border_repeat,
+        })))
+    }
+
+    /// The layers, with places relative to `origin`.
+    fn mask_layers(
+        &self,
+        shape: &BuilderForBoxFragment,
+        tag: Tag,
+        origin: LayoutVector2D,
+        border: Result<Option<Box<BorderPicture>>, ()>,
+    ) -> Layers {
+        let style = shape.fragment.style();
+        let properties = style.get_svg();
         let scale = self.device_pixel_ratio.get();
         let mut layers = SmallVec::new();
-        let mut is_pending = false;
+        let mut is_pending = border.is_err();
+        if let Ok(Some(mut border)) = border {
+            border.area = border.area.translate(-origin);
+            layers.push(Layer {
+                picture: None,
+                border: Some(border),
+                composite: MaskComposite::Add,
+            });
+        } else if !is_pending && properties.mask_image.0.iter().all(|i| *i == Image::None) {
+            // There is only a `mask-border` that could not be loaded.
+            return Layers::Unsupported;
+        }
         for (index, image) in properties.mask_image.0.iter().enumerate() {
             // TODO: Support the element `<mask>`.
             if let Image::Url(url) = image &&
@@ -298,6 +445,7 @@ impl DisplayListBuilder<'_> {
             let composite = *get_cyclic(&properties.mask_composite.0, index);
             let empty = Layer {
                 picture: None,
+                border: None,
                 composite,
             };
             let image = match self.image_resolver.resolve_image(Some(tag.node), image) {
@@ -375,6 +523,7 @@ impl DisplayListBuilder<'_> {
                     clip: clip.translate(-origin),
                     tiles,
                 }),
+                border: None,
                 composite,
             });
         }
@@ -525,6 +674,64 @@ impl DisplayListBuilder<'_> {
         Some(self.wr().define_clip_chain(parent, [clip]))
     }
 
+    /// The clip for `-webkit-text-stroke`: lines of this width along the outlines of `glyphs`, as
+    /// far as they are in `bounds`. Returns nothing if there is nothing to paint.
+    pub(super) fn stroked_text_clip(
+        &mut self,
+        fragment: &TextFragment,
+        glyphs: &[GlyphInstance],
+        width: f32,
+        bounds: LayoutRect,
+        common: &CommonItemProperties,
+    ) -> Option<ClipChainId> {
+        let mut scale = self.device_pixel_ratio.get();
+        let largest = bounds.width().max(bounds.height());
+        scale = scale.min(MAX_TEXT_SIZE / largest);
+        let pixels = bounds.width() * bounds.height() * scale * scale;
+        if pixels > MAX_OUTLINE_PIXELS {
+            scale *= (MAX_OUTLINE_PIXELS / pixels).sqrt();
+        }
+        let area = (bounds * scale).round_out();
+        if area.is_empty() {
+            return None;
+        }
+        let size = DeviceIntSize::new(area.width() as i32, area.height() as i32);
+        let run = TextRun {
+            font: fragment.font.clone(),
+            glyphs: glyphs
+                .iter()
+                .map(|glyph| GlyphInstance {
+                    index: glyph.index,
+                    point: glyph.point * scale - area.min.to_vector(),
+                })
+                .collect(),
+            stroke: Some(width),
+        };
+        let content = Content::Text(vec![run]);
+        let image = self.draw_mask_content(size, content, fragment.base.tag, |content| {
+            let mut mask = Mask::new(size.width as u32, size.height as u32)
+                .expect("The size is neither zero nor very large");
+            if let Content::Text(runs) = content {
+                for run in runs {
+                    run.draw(&mut mask, scale);
+                }
+            }
+            mask.take()
+        })?;
+        let mask = ImageMask {
+            image,
+            rect: area / scale,
+        };
+        let clip =
+            self.wr()
+                .define_clip_image_mask(common.spatial_id, mask, &[], FillRule::Nonzero);
+        let parent = match common.clip_chain_id {
+            ClipChainId::INVALID => None,
+            parent => Some(parent),
+        };
+        Some(self.wr().define_clip_chain(parent, [clip]))
+    }
+
     fn draw_text_mask(&mut self, shape: &BuilderForBoxFragment) -> Option<ImageMask> {
         let tag = shape.fragment.base.tag?;
         // The image covers whole pixels, so that the text is as sharp as other text.
@@ -622,6 +829,7 @@ fn collect_text(fragment: &Fragment, origin: PhysicalPoint<Au>, runs: &mut Vec<T
                 runs.push(TextRun {
                     font: text.font.clone(),
                     glyphs,
+                    stroke: None,
                 });
             }
             return;
@@ -650,6 +858,19 @@ impl TextRun {
                 .and_then(|path| path.transform(transform))
             else {
                 continue;
+            };
+            let path = match self.stroke {
+                Some(width) => {
+                    let stroke = tiny_skia::Stroke {
+                        width: width * scale,
+                        ..Default::default()
+                    };
+                    let Some(path) = path.stroke(&stroke, 1.0) else {
+                        continue;
+                    };
+                    path
+                },
+                None => path,
             };
             let bounds = path.bounds();
             let is_outside = bounds.right() <= 0. ||
@@ -698,6 +919,9 @@ impl PathSink for GlyphOutline {
 fn reduction_of(layers: &[Layer], rect: LayoutRect, scale: f32) -> f32 {
     // Places are not exact, and a tenth of a pixel does not show.
     let whole = LayoutRect::from_size(rect.size()).inflate(-0.1, -0.1);
+    if layers.iter().any(|layer| layer.border.is_some()) {
+        return 1.;
+    }
     layers
         .iter()
         .filter_map(|layer| layer.picture.as_ref())
@@ -746,6 +970,9 @@ fn combine(layers: &[Layer], width: usize, height: usize, step: LayoutVector2D) 
         let mut pixels = vec![0; width * height];
         if let Some(picture) = &layer.picture {
             picture.draw(&mut pixels, width, step);
+        }
+        if let Some(border) = &layer.border {
+            border.draw(&mut pixels, width, step);
         }
         pixels
     };
@@ -820,6 +1047,164 @@ impl LayerPicture {
     }
 }
 
+/// Finds the places in the source for the pixels along one axis.
+struct BorderAxis {
+    length: f32,
+    /// How wide the first and last piece are drawn, and how wide they are in the source.
+    widths: (f32, f32),
+    slices: (f32, f32),
+    source_length: f32,
+    repeat: BorderImageRepeatKeyword,
+}
+
+impl BorderAxis {
+    /// Which of the three pieces a place is in.
+    fn piece(&self, position: f32) -> usize {
+        if position < self.widths.0 {
+            0
+        } else if position < self.length - self.widths.1 {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// The place in the source, if something is drawn there. Tiles in the middle are larger than in
+    /// the source by `scale`.
+    fn source_of(&self, position: f32, scale: f32) -> Option<f32> {
+        let (first, last) = self.slices;
+        let middle = self.source_length - first - last;
+        let end = self.length - self.widths.1;
+        let (place, start, length) = match self.piece(position) {
+            0 => (position / self.widths.0, 0., first),
+            2 => (
+                (position - end) / self.widths.1,
+                self.source_length - last,
+                last,
+            ),
+            _ => {
+                let position = position - self.widths.0;
+                let space = end - self.widths.0;
+                let tile = middle * scale;
+                let place = match self.repeat {
+                    _ if tile <= 0. => return None,
+                    BorderImageRepeatKeyword::Stretch => position / space,
+                    BorderImageRepeatKeyword::Repeat => {
+                        // One of the tiles is in the center.
+                        ((position - (space - tile) / 2.) / tile).rem_euclid(1.)
+                    },
+                    BorderImageRepeatKeyword::Round => {
+                        (position / space * (space / tile).round().max(1.)).fract()
+                    },
+                    BorderImageRepeatKeyword::Space => {
+                        let count = (space / tile + 1e-3).floor();
+                        let gap = (space - count * tile) / (count + 1.);
+                        let place = (position - gap).rem_euclid(tile + gap) / tile;
+                        if count < 1. || position < gap || place >= 1. {
+                            return None;
+                        }
+                        place
+                    },
+                };
+                (place, first, middle)
+            },
+        };
+        if length <= 0. {
+            return None;
+        }
+        // Not so close to the edge that the piece next to it shows.
+        let edge = (length / 2.).min(0.5);
+        Some(start + (place * length).clamp(edge, length - edge))
+    }
+}
+
+impl BorderPicture {
+    fn draw(&self, pixels: &mut [u8], width: usize, step: LayoutVector2D) {
+        let BorderImageRepeat(repeat_across, repeat_down) = self.repeat;
+        let across = BorderAxis {
+            length: self.area.width(),
+            widths: (self.widths.left, self.widths.right),
+            slices: (self.slice.left, self.slice.right),
+            source_length: self.natural_size.width,
+            repeat: repeat_across,
+        };
+        let down = BorderAxis {
+            length: self.area.height(),
+            widths: (self.widths.top, self.widths.bottom),
+            slices: (self.slice.top, self.slice.bottom),
+            source_length: self.natural_size.height,
+            repeat: repeat_down,
+        };
+        // The tiles of an edge are scaled as the edge is, and those in the middle as the first edge
+        // that there is.
+        let scales = |(one, two): (f32, f32), (slice_one, slice_two): (f32, f32)| {
+            let scale = |width: f32, slice: f32| {
+                let scale = width / slice;
+                (scale.is_finite() && scale > 0.).then_some(scale)
+            };
+            let (one, two) = (scale(one, slice_one), scale(two, slice_two));
+            let middle = one.or(two).unwrap_or(1.);
+            [one.unwrap_or(1.), middle, two.unwrap_or(1.)]
+        };
+        let scales_across = scales(down.widths, down.slices);
+        let scales_down = scales(across.widths, across.slices);
+
+        let count = |size: f32, step: f32| (size / step).round().max(1.) as usize;
+        let sampler = match &self.source {
+            Source::Image(image) => {
+                // Pieces that are drawn much smaller need averages.
+                let scale = [scales_across, scales_down].concat();
+                let scale = scale.into_iter().fold(0f32, f32::max);
+                let picture = Picture::new(image, self.by_luminance).shrink_to(
+                    count(self.natural_size.width * scale, step.x),
+                    count(self.natural_size.height * scale, step.y),
+                );
+                let scale = LayoutVector2D::new(
+                    picture.width as f32 / self.natural_size.width,
+                    picture.height as f32 / self.natural_size.height,
+                );
+                Sampler::Picture { picture, scale }
+            },
+            Source::Gradient(gradient) => Sampler::for_gradient(gradient, self.by_luminance),
+            Source::Color(color) => Sampler::for_color(color, self.by_luminance),
+        };
+
+        // For each pixel its piece, and its place in the source for each piece of the other axis.
+        let places = |count: usize, step: f32, start: f32, axis: &BorderAxis, scales: [f32; 3]| {
+            (0..count)
+                .map(|index| {
+                    let position = (index as f32 + 0.5) * step - start;
+                    (position >= 0. && position < axis.length).then(|| {
+                        (
+                            axis.piece(position),
+                            scales.map(|scale| axis.source_of(position, scale)),
+                        )
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let columns = places(width, step.x, self.area.min.x, &across, scales_across);
+        let height = pixels.len() / width;
+        let rows = places(height, step.y, self.area.min.y, &down, scales_down);
+        for (row, place) in pixels.chunks_exact_mut(width).zip(rows) {
+            let Some((row_piece, ys)) = place else {
+                continue;
+            };
+            for (pixel, place) in row.iter_mut().zip(&columns) {
+                let Some((column_piece, xs)) = place else {
+                    continue;
+                };
+                if *column_piece == 1 && row_piece == 1 && !self.fill {
+                    continue;
+                }
+                if let (Some(x), Some(y)) = (xs[row_piece], ys[*column_piece]) {
+                    *pixel = sampler.at(x, y);
+                }
+            }
+        }
+    }
+}
+
 /// Says how much of the masked box is let through at a place in a tile.
 enum Sampler {
     Same(u8),
@@ -850,13 +1235,7 @@ fn value_of(red: f32, green: f32, blue: f32, alpha: f32, by_luminance: bool) -> 
 impl Sampler {
     fn new(source: &Source, by_luminance: bool, tiles: &Tiles, step: LayoutVector2D) -> Self {
         match source {
-            Source::Color(color) => Self::Same(value_of(
-                color.r * color.a,
-                color.g * color.a,
-                color.b * color.a,
-                color.a,
-                by_luminance,
-            )),
+            Source::Color(color) => Self::for_color(color, by_luminance),
             Source::Gradient(gradient) => Self::for_gradient(gradient, by_luminance),
             Source::Image(image) => {
                 let size = tiles.tile_size;
@@ -871,6 +1250,16 @@ impl Sampler {
                 Self::Picture { picture, scale }
             },
         }
+    }
+
+    fn for_color(color: &ColorF, by_luminance: bool) -> Self {
+        Self::Same(value_of(
+            color.r * color.a,
+            color.g * color.a,
+            color.b * color.a,
+            color.a,
+            by_luminance,
+        ))
     }
 
     fn for_gradient(gradient: &SizedGradient, by_luminance: bool) -> Self {

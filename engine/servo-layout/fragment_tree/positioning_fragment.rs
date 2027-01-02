@@ -227,10 +227,13 @@ impl PositioningFragment {
             .scrollable_overflow_is_up_to_date
             .load(Ordering::Acquire)
         {
-            self.scrollable_overflow.get()
+            // Sanderling: it is kept relative to this box, which may be moved as a whole later on.
+            let origin = self.base.rect().origin.to_vector();
+            self.scrollable_overflow.get().translate(origin)
         } else {
             let rect = self.calculate_scrollable_overflow();
-            self.scrollable_overflow.set(rect);
+            let origin = self.base.rect().origin.to_vector();
+            self.scrollable_overflow.set(rect.translate(-origin));
             self.scrollable_overflow_is_up_to_date
                 .store(true, Ordering::Release);
             rect

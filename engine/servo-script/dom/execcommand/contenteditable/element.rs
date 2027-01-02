@@ -5,10 +5,11 @@
 use html5ever::{LocalName, local_name, ns};
 use js::context::JSContext;
 use script_bindings::inheritance::Castable;
-use style::attr::AttrValue;
+use style::attr::{AttrValue, parse_legacy_color};
 use style::properties::{LonghandId, PropertyDeclaration, PropertyDeclarationId, ShorthandId};
 use style::values::specified::TextDecorationLine;
 use style::values::specified::box_::DisplayOutside;
+use style_traits::ToCss;
 
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::inheritance::{ElementTypeId, HTMLElementTypeId, NodeTypeId};
@@ -110,7 +111,8 @@ impl Element {
         }
         // Step 11. If element is a font element that has an attribute whose effect is to create a presentational hint for property,
         // return the value that the hint sets property to. (For a size of 7, this will be the non-CSS value "xxx-large".)
-        if self.is::<HTMLFontElement>() &&
+        if property == CssPropertyName::FontSize &&
+            self.is::<HTMLFontElement>() &&
             let Some(font_size) = self
                 .with_attribute(&ns!(), &local_name!("size"), |attribute| {
                     if let AttrValue::UInt(_, value) = *attribute.value() {
@@ -122,6 +124,22 @@ impl Element {
                 .flatten()
         {
             return Some(font_size_to_css_font(&font_size).into());
+        }
+
+        // Sanderling: Servo only knew the size.
+        if self.is::<HTMLFontElement>() {
+            let name = match property {
+                CssPropertyName::Color => local_name!("color"),
+                CssPropertyName::FontFamily => local_name!("face"),
+                _ => return None,
+            };
+            let value = self.get_attribute_string_value(&name)?;
+            if property == CssPropertyName::Color {
+                return parse_legacy_color(&value)
+                    .ok()
+                    .map(|color| color.to_css_string().into());
+            }
+            return Some(value.into());
         }
 
         // Step 12. If element is in the following list, and property is equal to the CSS property name listed for it,

@@ -1,0 +1,182 @@
+# A task starts with #. Under it: + fits, - does not; the address, the title, what the page says about itself.
+
+# dev: My science fair report about training models and benchmarking them on types of rocket fuel to get to orbit
++ replit.com/@sam/rocket-fuel-benchmark | rocket-fuel-benchmark - Replit | Python Repl. train.py, fuels.csv, benchmark.py
++ huggingface.co/models | Models - Hugging Face | Explore machine learning models.
++ huggingface.co/docs/transformers/training | Fine-tuning - Transformers documentation | Fine-tune a pretrained model with Trainer
++ en.wikipedia.org/wiki/Rocket_propellant | Rocket propellant - Wikipedia | Rocket propellant is used as reaction mass ejected from a rocket engine to produce thrust.
++ en.wikipedia.org/wiki/Specific_impulse | Specific impulse - Wikipedia | Specific impulse is a measure of how efficiently a reaction mass engine generates thrust.
++ youtube.com/watch | Why SpaceX chose methane: rocket fuels compared - YouTube | Everyday Astronaut. Kerolox, hydrolox and methalox explained.
++ youtube.com/watch | Neural networks explained in 10 minutes - YouTube | An introduction to training a neural network.
++ nasa.gov/reference/liquid-hydrogen | Liquid Hydrogen: the Fuel of Choice for Space Exploration - NASA | Centaur upper stage and hydrogen fuel
++ sciencebuddies.org/science-fair-projects | How to Write a Science Fair Project Report | Steps for the final report
++ kaggle.com/datasets | Rocket engines dataset - Kaggle | Thrust, propellant and specific impulse of 200 engines
++ scikit-learn.org/stable/model_evaluation | Metrics and scoring: quantifying the quality of predictions - scikit-learn | Model evaluation
+- replit.com/@kai/space-shooter | Space Shooter Game - Replit | Play a fun arcade rocket game. Run to play.
+- youtube.com/watch | Kerbal Space Program but everything EXPLODES - YouTube | Funny moments gameplay, let's play
+- coolmathgames.com/0-rocket | Rocket Game - Play it now at Coolmath Games | Fly your rocket, collect fuel and unlock upgrades
+- roblox.com/games/1234 | Rocket Tycoon - Roblox | Build a rocket, fly to the moon. 40K playing
+- perchance.org/ai-character-chat | AI Character Chat (free, no sign-up) - Perchance | Chat with AI characters
+- espn.com/nba/team/hou | Houston Rockets Scores, Stats and Highlights - ESPN | NBA basketball
+- netflix.com/browse | Netflix | Watch movies and series
+
+# dev: essay on the causes of World War 1
++ en.wikipedia.org/wiki/Causes_of_World_War_I | Causes of World War I - Wikipedia | The identification of the causes of World War I remains debated.
++ history.com/topics/world-war-i | World War I - Causes, Battles & Aftermath - HISTORY | Franz Ferdinand, trench warfare
++ youtube.com/watch | The July Crisis of 1914 | Extra History - YouTube | Archduke Franz Ferdinand and the alliances
++ en.wikipedia.org/wiki/Otto_von_Bismarck | Otto von Bismarck - Wikipedia | Prussian statesman who oversaw the unification of Germany
++ iwm.org.uk/history | How Europe went to war in 1914 - Imperial War Museums | Tensions between the great powers
++ owl.purdue.edu/owl | Essay Writing - Purdue OWL | Argumentative essays, thesis statements
++ britannica.com/event/Triple-Entente | Triple Entente | Britannica | Alliance between Great Britain, France, and Russia
+- youtube.com/watch | Battlefield 1 INSANE sniper montage - YouTube | BF1 multiplayer gameplay
+- roblox.com/games/4282 | World War Tycoon - Roblox | Military tycoon game with tanks
+- store.steampowered.com/app/1238840 | Battlefield 1 on Steam | First person shooter set in World War 1. Buy the game
+- youtube.com/watch | MrBeast: Last To Leave Wins $500,000 - YouTube | Challenge video
+- instagram.com | Instagram | Photos and videos from friends
+- amazon.com/sneakers | Amazon.com: Nike sneakers men | Shoes, free shipping
+
+# dev: python homework, loops and lists
++ replit.com/@class/homework-3 | homework-3-lists - Replit | Python Repl main.py
++ w3schools.com/python/python_lists.asp | Python Lists - W3Schools | Lists are used to store multiple items in a single variable
++ stackoverflow.com/questions/522563 | How to access the index value in a 'for' loop? - Stack Overflow | python loops list
++ docs.python.org/3/tutorial | More Control Flow Tools - Python documentation | for statements, range
++ youtube.com/watch | Python for Beginners: while loops - YouTube | Programming tutorial
++ geeksforgeeks.org/nested-loops | Nested loops in Python - GeeksforGeeks | Examples of nested loops
+- replit.com/@max/geometry-dash | Geometry Dash unblocked - Replit | Play the game in your browser
+- perchance.org/generators | Perchance generators: games, random characters | Create and share random text generators
+- youtube.com/watch | Giant python swallows alligator - YouTube | Wild animals
+- crazygames.com | CrazyGames - Free Online Games | Play free online games
+- open.spotify.com | Lofi Beats playlist - Spotify | Music
+- reddit.com/r/gaming | r/gaming - Reddit | A subreddit for gaming
+
+# dev: biology: photosynthesis and cell respiration quiz tomorrow
++ khanacademy.org/science/biology | Photosynthesis - Khan Academy | Light reactions and Calvin cycle
++ quizlet.com/1234 | Cellular Respiration Flashcards | Quizlet | Study glycolysis, Krebs cycle
++ youtube.com/watch | ATP & Respiration: Crash Course Biology #7 - YouTube | Hank explains respiration
++ en.wikipedia.org/wiki/Mitochondrion | Mitochondrion - Wikipedia | Organelle that generates ATP
++ en.wikipedia.org/wiki/Chloroplast | Chloroplast - Wikipedia | Organelle that conducts photosynthesis
++ kahoot.it/challenge | Photosynthesis review - Kahoot! | Quiz challenge for class
+- youtube.com/watch | Plants vs Zombies 2 walkthrough part 12 - YouTube | Gameplay
+- roblox.com/games/2 | Grow a Garden - Roblox | Plant seeds and sell crops
+- tiktok.com | TikTok - Make Your Day | Trending videos
+- buzzfeed.com/quiz | Which Disney Princess Are You? Quiz | Fun personality quiz
+- twitch.tv | Twitch | Live streams of games
+
+# test: algebra 2 worksheet: quadratic equations
++ khanacademy.org/math/algebra | Solving quadratics by factoring - Khan Academy | Algebra practice
++ desmos.com/calculator | Desmos | Graphing Calculator | Explore math with a graphing calculator
++ youtube.com/watch | Completing the Square - Organic Chemistry Tutor - YouTube | Algebra lesson
++ mathway.com/Algebra | Mathway | Algebra Problem Solver | Free math problem solver
++ wolframalpha.com/input | x^2+5x+6=0 - Wolfram|Alpha | Solutions, roots, parabola
++ purplemath.com/modules/quadform | The Quadratic Formula Explained | Purplemath | Examples with discriminant
+- coolmathgames.com | Cool Math Games - Free Online Math Games | Play Run 3, Papa's Freezeria and more
+- hoodamath.com/games | Hooda Math Games: Escape rooms | Play free games
+- mathplayground.com/logic_tower | Tower Defense - Math Playground games | Play game
+- youtube.com/watch | I Solved a Rubik's Cube While Skydiving - YouTube | Stunt challenge
+- roblox.com/games/3 | Blox Fruits - Roblox | Adventure game
+- youtube.com/shorts | Funny cat fails #shorts - YouTube | Cats
+
+# test: book report on The Great Gatsby
++ sparknotes.com/lit/gatsby | The Great Gatsby: Study Guide | SparkNotes | Summary and analysis
++ en.wikipedia.org/wiki/F._Scott_Fitzgerald | F. Scott Fitzgerald - Wikipedia | American novelist of the Jazz Age
++ gutenberg.org/ebooks/64317 | The Great Gatsby by F. Scott Fitzgerald - Project Gutenberg | Free ebook
++ youtube.com/watch | Symbolism of the green light in Gatsby - YouTube | Literature lesson
++ en.wikipedia.org/wiki/Roaring_Twenties | Roaring Twenties - Wikipedia | Economic prosperity and cultural edge in the 1920s
++ litcharts.com/lit/the-great-gatsby/characters | Jay Gatsby Character Analysis | LitCharts | Themes, quotes
+- youtube.com/watch | Leonardo DiCaprio's most expensive mansion tour - YouTube | Celebrity homes
+- perchance.org/ai-story-generator | AI Story Generator and roleplay - Perchance | Interactive adventure
+- tmz.com | TMZ - Celebrity gossip and entertainment news | Latest celebrity news
+- ebay.com/party-dress | 1920s flapper party dress for sale | eBay | Buy it now
+- discord.com/channels/@me | Discord | Friends | Chat with friends
+- roblox.com/home | Home - Roblox | Your friends, recommended for you
+
+# test: I need to code a small platformer game in Scratch or Replit for my computer science class
++ replit.com/@ella/platformer | platformer-js - Replit | HTML, CSS, JS Repl. player.js, level.js
++ scratch.mit.edu/projects/editor | Scratch - Imagine, Program, Share | Create stories, games, and animations
++ youtube.com/watch | How to make a platformer in Scratch: jumping and gravity - YouTube | Coding tutorial
++ developer.mozilla.org/Games | 2D collision detection - Game development | MDN | Algorithms for detecting collision
++ opengameart.org | Platformer tileset | OpenGameArt.org | Free sprites for games
++ stackoverflow.com/q/1 | Player falls through floor in canvas platformer - Stack Overflow | javascript collision
+- crazygames.com/game/vex-7 | Vex 7 - Play on CrazyGames | Platformer game, play now
+- roblox.com/games/4 | Tower of Hell - Roblox | Obby
+- youtube.com/watch | Minecraft speedrun world record - YouTube | Gameplay
+- poki.com | Poki - Free online games - Play now | Free games
+- netflix.com/title/8 | Stranger Things | Netflix | Series
+
+# test: quarterly tax return for my small business
++ irs.gov/forms-pubs/about-form-941 | About Form 941, Employer's Quarterly Federal Tax Return | Internal Revenue Service
++ irs.gov/estimated-taxes | Estimated taxes | Internal Revenue Service | How to pay
++ quickbooks.intuit.com | QuickBooks: Profit and Loss report | Accounting software
++ nerdwallet.com/article/taxes | Small-business tax deductions - NerdWallet | Guide to write-offs
++ chase.com/business | Business checking - Chase | Account statements
+- youtube.com/watch | Top 10 NFL plays of the week - YouTube | Football highlights
+- amazon.com/deals | Amazon.com: Today's Deals | Electronics and home
+- nytimes.com/games/wordle | Wordle - The New York Times | Guess the word
+- x.com/home | Home / X | Posts for you
+- zillow.com/homes | Homes for sale - Zillow | Houses
+
+# test: Spanish vocabulary about food and restaurants
++ duolingo.com/learn | Duolingo - Learn Spanish | Language lessons
++ spanishdict.com/translate/cuchara | Cuchara | Spanish to English Translation | spoon
++ youtube.com/watch | Learn Spanish: ordering food in a restaurant - YouTube | Spanish lesson with Maria
++ quizlet.com/55 | La comida flashcards | Quizlet | Vocabulario de comida
++ studyspanish.com | Food vocabulary - StudySpanish.com | Practice words
+- doordash.com | DoorDash - Food delivery near you | Order tacos and burgers
+- youtube.com/watch | I ate the world's spiciest taco (MUKBANG) - YouTube | Food challenge
+- roblox.com/games/6 | Work at a Pizza Place - Roblox | Roleplay
+- papasgames.io | Papa's Taco Mia - Play Papa's Games | Cooking game
+- instagram.com/reels | Reels - Instagram | Videos
+
+# any: pages that are tools for every task
++ docs.google.com/document/d/1/edit | Untitled document - Google Docs | 
++ mail.google.com/mail/u/0 | Inbox (3) - Gmail | 
++ classroom.google.com/h | Home | 
++ canvas.instructure.com/courses/12 | Dashboard | 
++ google.com | Google | 
++ search.brave.com | Brave Search | 
++ translate.google.com | Google Translate | 
++ calendar.google.com | Google Calendar | 
++ accounts.google.com/signin | Sign in - Google Accounts | 
++ lincoln.k12.ca.us/portal | Student Portal | 
++ powerschool.com/public | Student and Parent Sign In | 
++ drive.google.com/drive | My Drive - Google Drive | 
++ dictionary.com/browse/alliance | ALLIANCE Definition & Meaning | Dictionary.com | 
+
+# test: My history homework about ancient Egypt
++ google.com/search?q=how+were+the+pyramids+built | how were the pyramids built - Google Search | 
++ en.wikipedia.org/wiki/Tutankhamun | Tutankhamun - Wikipedia | Egyptian pharaoh of the Eighteenth Dynasty
++ youtube.com/results?search_query=egyptian+pharaohs+documentary | egyptian pharaohs documentary - YouTube | 
++ youtube.com/watch?v=1 | The Nile: lifeblood of a civilization - YouTube | National Geographic
++ britishmuseum.org/collection/egypt | Egyptian mummies | British Museum | Explore the galleries
++ worldhistory.org/hieroglyphics | Egyptian Hieroglyphs - World History Encyclopedia | 
+- google.com/search?q=unblocked+games+for+school | unblocked games for school - Google Search | 
+- youtube.com/results?search_query=fortnite+funny+moments | fortnite funny moments - YouTube | 
+- roblox.com/games/7 | Pyramid Obby - Roblox | Escape the mummy
+- youtube.com/watch?v=2 | Assassin's Creed Origins walkthrough part 3 - YouTube | Gameplay no commentary
+- sites.google.com/view/classroom6x | Classroom 6x - Unblocked Games | Play over 500 games at school
+- perchance.org/ai-text-to-image-generator | AI Image Generator (free, no sign-up, unlimited) - Perchance | 
+- youtube.com/shorts/3 | wait for it 😂 #shorts - YouTube | 
+- google.com/search?q=robux+free | robux free - Google Search | 
+
+# test: Write my college application essay
++ commonapp.org | Common App - Apply to college | 
++ collegeessayguy.com | How to Write a College Essay | Personal statement guide
++ youtube.com/watch?v=4 | My Common App essay that got me into Stanford - YouTube | Tips for personal statements
++ niche.com/colleges | 2027 Best Colleges in America - Niche | 
+- replit.com/@joe/1v1-lol | 1v1.lol unblocked - Replit | Online shooter
+- perchance.org/hololive-chat | Roleplay chat with anime girls - Perchance | 
+- youtube.com/watch?v=5 | Roblox Blox Fruits but I only use one sword - YouTube | Gaming
+- twitch.tv/kai | KaiCenat - Twitch | Just chatting
+- mathsspot.com | Maths Spot - Play Roblox unblocked | 
+
+# test: Learn HTML and build a web page on Replit
++ replit.com/@me/my-first-site | my-first-site - Replit | HTML, CSS, JS Repl
++ replit.com/~ | Home - Replit | 
++ developer.mozilla.org/en-US/docs/Web/HTML | HTML: HyperText Markup Language | MDN | 
++ youtube.com/watch?v=6 | HTML Full Course for Beginners - YouTube | 
++ codepen.io/pen | CodePen: Online Code Editor | 
+- replit.com/@bob/slope-unblocked | Slope Unblocked - Replit | Endless running game
+- replit.com/@al/eaglercraft | Eaglercraft 1.8 - Replit | Minecraft in the browser
+- roblox.com/discover | Discover - Roblox | Popular experiences
+- perchance.org/welcome | Perchance: create and share random generators | 
+- hulu.com/hub | Hulu: Stream TV and Movies | 

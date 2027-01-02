@@ -6,9 +6,11 @@
 //! Only the browser opens it: an address from a web page, in a frame or as a link leads nowhere, and
 //! neither extensions nor web pages can ask anything.
 //!
-//! It also serves the page with what is new, see `whats_new`, which cannot ask either, and the one
-//! for reporting a problem, see `report_page`, and the one with the memory of each site, see
-//! `memory_page`, which ask questions of their own.
+//! It also serves the page with what is new, see `whats_new`, which cannot ask either, the one
+//! for reporting a problem, see `report_page`, the one for reading, see `reader`, the one for
+//! somebody new, see `welcome`, the one of the focus mode, see `focus_page`, and the one with the
+//! memory of each site, see `memory_page`, which ask questions of their own. The page with 3D
+//! models, see `model_page`, cannot ask.
 
 use std::future::{Future, ready};
 use std::pin::Pin;
@@ -28,7 +30,7 @@ use servo::{EventLoopWaker, WebViewId};
 use tokio::sync::oneshot;
 use url::Url;
 
-use crate::{memory_page, report_page, whats_new};
+use crate::{focus_page, memory_page, model_page, reader, report_page, welcome, whats_new};
 
 pub const SCHEME: &str = "sanderling";
 const HOST: &str = "settings";
@@ -45,6 +47,9 @@ const POLICY: &str = "default-src 'none'; script-src sanderling://settings/page.
     style-src sanderling://settings/page.css; img-src data:; connect-src sanderling://settings; \
     base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
+/// Finds a file of a page by its path, with its type.
+type Files = fn(&str) -> Option<(&'static [u8], &'static str)>;
+
 /// The address of a part of the settings, such as "privacy". An empty name is the start.
 pub fn address(part: &str) -> Url {
     Url::parse(&format!("{SCHEME}://{HOST}/{part}")).expect("the parts have simple names")
@@ -60,17 +65,20 @@ pub fn is_settings(url: &Url) -> bool {
     is_own(url) && url.host_str() == Some(HOST)
 }
 
-/// Which page asks.
-#[derive(Clone, Copy, PartialEq)]
+/// The pages that ask something.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Asker {
     Settings,
     Report,
+    Reader,
+    Welcome,
+    Focus,
     Memory,
 }
 
 /// What the page wants to know or to change.
 pub struct Question {
-    pub asker: Asker,
+    pub from: Asker,
     /// The tab that asks.
     pub tab: WebViewId,
     pub content: Value,
@@ -101,10 +109,10 @@ impl SettingsPage {
     }
 
     /// Returns where the answer will be.
-    fn ask(&self, asker: Asker, tab: WebViewId, content: Value) -> oneshot::Receiver<Value> {
+    fn ask(&self, from: Asker, tab: WebViewId, content: Value) -> oneshot::Receiver<Value> {
         let (answer, answered) = oneshot::channel();
         let question = Question {
-            asker,
+            from,
             tab,
             content,
             answer,
@@ -131,8 +139,17 @@ impl ProtocolHandler for SettingsPage {
         let url = request.current_url();
         let host = url.host_str().unwrap_or_default();
         // Each of the pages only reaches its own files.
-        let is_known = matches!(host, HOST | whats_new::HOST | report_page::HOST | memory_page::HOST);
-        if !is_known || !is_from(&request.origin, host) {
+        if !matches!(
+            host,
+            HOST | whats_new::HOST
+                | report_page::HOST
+                | reader::HOST
+                | focus_page::HOST
+                | memory_page::HOST
+                | model_page::HOST
+                | welcome::HOST
+        ) || (host == model_page::HOST && !model_page::IS_ON)
+            || !is_from(&request.origin, host) {
             return Box::pin(ready(failure("only the browser opens its own pages")));
         }
         let is_page = request.destination == Destination::Document;
@@ -146,17 +163,48 @@ impl ProtocolHandler for SettingsPage {
                 None => failure("there is no such file"),
             }));
         }
-        let (asker, policy) = match host {
-            report_page::HOST => (Asker::Report, report_page::POLICY),
-            memory_page::HOST => (Asker::Memory, memory_page::POLICY),
-            _ => (Asker::Settings, POLICY),
+        if host == model_page::HOST {
+            let file = match is_page {
+                true => Some((model_page::PAGE.as_bytes().into(), HTML)),
+                false => model_page::file(url.path(), request.target_webview_id),
+            };
+            return Box::pin(ready(match file {
+                Some((content, mime)) => respond(request, &content, mime, model_page::POLICY),
+                None => failure("there is no such file"),
+            }));
+        }
+        let (from, policy, files) = match host {
+            report_page::HOST => (
+                Asker::Report,
+                report_page::POLICY,
+                Some((report_page::PAGE, report_page::file as Files)),
+            ),
+            reader::HOST => (
+                Asker::Reader,
+                reader::POLICY,
+                Some((reader::PAGE, reader::file as Files)),
+            ),
+            welcome::HOST => (
+                Asker::Welcome,
+                welcome::POLICY,
+                Some((welcome::PAGE, welcome::file as Files)),
+            ),
+            focus_page::HOST => (
+                Asker::Focus,
+                focus_page::POLICY,
+                Some((focus_page::PAGE, focus_page::file as Files)),
+            ),
+            memory_page::HOST => (
+                Asker::Memory,
+                memory_page::POLICY,
+                Some((memory_page::PAGE, memory_page::file as Files)),
+            ),
+            _ => (Asker::Settings, POLICY, None),
         };
-        if asker != Asker::Settings && url.path() != ASK {
-            let file = match (asker, is_page) {
-                (Asker::Memory, true) => Some((memory_page::PAGE.as_bytes(), HTML)),
-                (Asker::Memory, false) => memory_page::file(url.path()),
-                (_, true) => Some((report_page::PAGE.as_bytes(), HTML)),
-                (_, false) => report_page::file(url.path()),
+        if let Some((page, file)) = files.filter(|_| url.path() != ASK) {
+            let file = match is_page {
+                true => Some((page.as_bytes(), HTML)),
+                false => file(url.path()),
             };
             return Box::pin(ready(match file {
                 Some((content, mime)) => respond(request, content, mime, policy),
@@ -183,7 +231,7 @@ impl ProtocolHandler for SettingsPage {
                 let (Some(tab), Some(question)) = (request.target_webview_id, question) else {
                     return Box::pin(ready(failure("this is no question")));
                 };
-                let answered = self.ask(asker, tab, question);
+                let answered = self.ask(from, tab, question);
                 Box::pin(async move {
                     match answered.await {
                         Ok(answer) => respond(request, &answer.to_string(), "application/json"),
@@ -251,6 +299,9 @@ mod tests {
         assert!(is_from(&origin("sanderling://whats-new/"), whats_new::HOST));
         assert!(!is_from(&origin("sanderling://settings/"), whats_new::HOST));
         assert!(!is_from(&origin("sanderling://report/"), HOST));
+        assert!(!is_from(&origin("sanderling://welcome/"), HOST));
+        assert!(is_from(&origin("sanderling://welcome/"), welcome::HOST));
+        assert!(!is_from(&origin("sanderling://reader/"), HOST));
         assert!(!is_from(&origin("https://report/"), report_page::HOST));
         for other in [
             "https://settings/",

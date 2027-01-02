@@ -544,6 +544,17 @@ impl IDBFactory {
     }
 
     /// <https://w3c.github.io/IndexedDB/#open-a-database-connection>
+    /// Sanderling: a page that nobody has opened yet gets no databases until then.
+    fn send_when_opened(&self, operation: SyncOperation) {
+        let global = self.global();
+        let storage = global.storage_threads().clone();
+        global.when_opened(move || {
+            if let Err(error) = storage.send(IndexedDBThreadMsg::Sync(operation)) {
+                error!("Could not reach the databases: {error}");
+            }
+        });
+    }
+
     fn open_database(
         &self,
         storage_key: ImmutableOrigin,
@@ -575,13 +586,7 @@ impl IDBFactory {
         );
 
         // Note: algo continues in parallel.
-        if global
-            .storage_threads()
-            .send(IndexedDBThreadMsg::Sync(open_operation))
-            .is_err()
-        {
-            return Err(());
-        }
+        self.send_when_opened(open_operation);
         Ok(())
     }
 
@@ -721,14 +726,7 @@ impl IDBFactoryMethods<crate::DomTypeHolder> for IDBFactory {
             .insert(id, Dom::from_ref(&*request));
         let operation =
             SyncOperation::DeleteDatabase(callback, storage_key, String::from(name), id);
-        if global
-            .storage_threads()
-            .send(IndexedDBThreadMsg::Sync(operation))
-            .is_err()
-        {
-            self.deletions.borrow_mut().remove(&id);
-            return Err(Error::Operation(None));
-        }
+        self.send_when_opened(operation);
 
         // Step 5: Return request
         Ok(request)
@@ -796,13 +794,7 @@ impl IDBFactoryMethods<crate::DomTypeHolder> for IDBFactory {
         .expect("Could not create databases callback");
 
         let get_operation = SyncOperation::GetDatabases(callback, storage_key);
-        if global
-            .storage_threads()
-            .send(IndexedDBThreadMsg::Sync(get_operation))
-            .is_err()
-        {
-            error!("Failed to send SyncOperation::GetDatabases");
-        }
+        self.send_when_opened(get_operation);
 
         // Step 5: Return p.
         p

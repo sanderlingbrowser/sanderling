@@ -76,7 +76,7 @@ pub use self::box_::{
 pub use self::color::{
     Color, ColorOrAuto, ColorPropertyValue, ColorScheme, ForcedColorAdjust, PrintColorAdjust,
 };
-pub use self::column::{ColumnCount, ColumnFill, ColumnSpan};
+pub use self::column::{ColumnCount, ColumnFill, ColumnSpan, ColumnWrap};
 pub use self::corner_shape::{CornerShape, CornerShapeRect};
 pub use self::counters::{Content, ContentItem, CounterIncrement, CounterReset, CounterSet};
 pub use self::easing::TimingFunction;
@@ -115,7 +115,7 @@ pub use self::ratio::Ratio;
 pub use self::rect::NonNegativeLengthOrNumberRect;
 pub use self::resolution::Resolution;
 pub use self::svg::{
-    ColorInterpolation, DProperty, MaskComposite, MaskMode, MaskType, MozContextProperties,
+    ColorInterpolation, DProperty, MaskBorderMode, MaskComposite, MaskMode, MaskType, MozContextProperties,
     ShapeRendering, StrokeLinecap, StrokeLinejoin, TextAnchor,
 };
 pub use self::svg::{SVGLength, SVGOpacity, SVGPaint, SVGPaintKind};

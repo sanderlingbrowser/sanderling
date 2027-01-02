@@ -2383,6 +2383,101 @@ fn substitute_all(
                         };
                         (VarType::Custom(name.0.clone()), var_fn.fallback.as_ref())
                     },
+                    SubstitutionFunction::Dashed(ref function) => {
+                        // Added for Sanderling. What the function itself asks for counts too.
+                        let mut is_in_cycle = false;
+                        for argument in &function.arguments {
+                            is_in_cycle |= check_declaration_value_cycle!(argument);
+                        }
+                        if is_in_cycle {
+                            continue;
+                        }
+                        let (names, flags) = function.outer_names(context.stylist);
+                        *non_custom_references |= flags;
+                        for name in names {
+                            visit_link(
+                                VarType::Custom(name),
+                                index,
+                                references_from_non_custom_properties,
+                                context,
+                                lowlink,
+                                self_ref,
+                            );
+                        }
+                        continue;
+                    },
+                    SubstitutionFunction::Inherit(ref function) => {
+                        // Added for Sanderling. The parent's value does not depend on this element.
+                        if let SubstitutionArgument::Unparsed(arg) = &function.0.name
+                            && check_declaration_value_cycle!(arg)
+                        {
+                            continue;
+                        }
+                        if let Some(ref fallback) = function.0.fallback {
+                            refs_stack.push(&fallback.references);
+                        }
+                        continue;
+                    },
+                    SubstitutionFunction::If(ref if_fn) => {
+                        // Added for Sanderling. Only what is asked for and used counts: branches
+                        // after the first true one are not looked at.
+                        for branch in &if_fn.branches {
+                            let mut is_in_cycle = false;
+                            if let Some(arg) = branch.unparsed_condition() {
+                                is_in_cycle = check_declaration_value_cycle!(arg);
+                            }
+                            let mut names = SmallVec::<[Name; 2]>::new();
+                            let mut values = SmallVec::<[&VariableValue; 2]>::new();
+                            branch.for_each_dependency(&mut |name| names.push(name), &mut |value| {
+                                values.push(value)
+                            });
+                            for name in names {
+                                let mut own_lowlink = usize::MAX;
+                                let mut own_self_ref = false;
+                                visit_link(
+                                    VarType::Custom(name),
+                                    index,
+                                    references_from_non_custom_properties,
+                                    context,
+                                    &mut own_lowlink,
+                                    &mut own_self_ref,
+                                );
+                                *lowlink = cmp::min(*lowlink, own_lowlink);
+                                *self_ref |= own_self_ref;
+                                is_in_cycle |= own_lowlink != usize::MAX || own_self_ref;
+                            }
+                            for value in values {
+                                let mut own_lowlink = usize::MAX;
+                                let mut own_self_ref = false;
+                                visit_value_references(
+                                    var,
+                                    &value.references,
+                                    value,
+                                    index,
+                                    property_id,
+                                    references_from_non_custom_properties,
+                                    context,
+                                    &mut own_lowlink,
+                                    &mut own_self_ref,
+                                    non_custom_references,
+                                );
+                                *lowlink = cmp::min(*lowlink, own_lowlink);
+                                *self_ref |= own_self_ref;
+                                is_in_cycle |= own_lowlink != usize::MAX || own_self_ref;
+                            }
+                            if is_in_cycle {
+                                break;
+                            }
+                            let mut replacement_context = context.replacement_context(property_id);
+                            if branch.is_true(source, &mut replacement_context).0 {
+                                if let Some(ref value) = branch.value {
+                                    refs_stack.push(&value.references);
+                                }
+                                break;
+                            }
+                        }
+                        continue;
+                    },
                 };
 
                 visit_link(

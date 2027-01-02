@@ -5,11 +5,13 @@
 
 const PARTS = [
   ["", "General", general],
+  ["profiles", "Profiles", profiles],
   ["appearance", "Appearance", appearance],
   ["privacy", "Privacy and security", privacy],
   ["sites", "Site permissions", sitePermissions],
   ["downloads", "Downloads", downloads],
   ["extensions", "Extensions", extensions],
+  ["ai", "AI", ai],
   ["performance", "Performance", performance],
   ["updates", "Updates", updates],
 ];
@@ -25,6 +27,10 @@ let filter = "";
 const adding = { how: "allow", kind: "location" };
 /** The button whose question is open. */
 let asking = null;
+/** The profile whose looks are open, by its ID. */
+let editing = null;
+/** What is chosen for a new profile, and for the one that is open. */
+let looks = { new: null, open: null };
 
 // Asking the browser
 
@@ -93,7 +99,7 @@ function make(tag, properties = {}, ...children) {
 
 function row(title, note, ...controls) {
   const words = make("div", { className: "words" }, make("div", {}, title));
-  if (note) words.append(make("div", { className: "note" }, note));
+  for (const line of [note || []].flat()) words.append(make("div", { className: "note" }, line));
   return make("div", { className: "row" }, words, ...controls);
 }
 
@@ -231,10 +237,494 @@ function general() {
   ];
 }
 
+const SVG = "http://www.w3.org/2000/svg";
+
+/** The circle of a profile: a picture, or the first letter of the name. */
+function avatar({ name, color, picture, image }, className = "avatar") {
+  const circle = make("span", { className, "aria-hidden": true });
+  const { colors, pictures } = state.profiles;
+  circle.style.background = (colors.find((one) => one.name === color) ?? colors[0]).value;
+  const known = pictures.find((one) => one.name === picture);
+  if (picture === "own" && image) {
+    circle.append(make("img", { src: `data:image/png;base64,${image}`, alt: "" }));
+  } else if (known) {
+    const svg = document.createElementNS(SVG, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    const path = document.createElementNS(SVG, "path");
+    path.setAttribute("d", known.outline);
+    path.setAttribute("fill", "#ffffff");
+    svg.append(path);
+    circle.append(svg);
+  } else {
+    circle.append(([...name.trim()][0] ?? "?").toUpperCase());
+  }
+  return circle;
+}
+
+/** How wide and high a picture of a profile's own is. */
+const IMAGE_SIZE = 256;
+
+/** Makes a small square PNG, in base64, from the middle of a picture in a file. */
+async function ownPicture(file) {
+  const address = await new Promise((done, fail) => {
+    const reader = new FileReader();
+    reader.onload = () => done(reader.result);
+    reader.onerror = fail;
+    reader.readAsDataURL(file);
+  });
+  const image = new Image();
+  await new Promise((done, fail) => {
+    image.onload = done;
+    image.onerror = fail;
+    image.src = address;
+  });
+  const [width, height] = [image.naturalWidth, image.naturalHeight];
+  const side = Math.min(width, height);
+  const canvas = make("canvas", { width: IMAGE_SIZE, height: IMAGE_SIZE });
+  const context = canvas.getContext("2d");
+  context.imageSmoothingQuality = "high";
+  context.drawImage(image, (width - side) / 2, (height - side) / 2, side, side, 0, 0, IMAGE_SIZE, IMAGE_SIZE);
+  return canvas.toDataURL("image/png").split(",")[1];
+}
+
+// Avatars that the user describes
+
+/** What the browser says about them. Null until it has been asked. */
+let avatars = null;
+/** The pictures of each, by its number. */
+const drawn = new Map();
+/** What is to be made once the download is complete. */
+let waiting = null;
+let isAsking = false;
+/** What the user is describing. Kept here, as the part is built anew when something else changes. */
+let described = "";
+/** Whether the question about the download is open. */
+let isAskingToDownload = false;
+/** Why the last words can't be drawn, and what could be instead. */
+let refusal = null;
+/** The forms that show them, and how each draws them anew. */
+const describers = new Map();
+
+/** A picture that moves, unless the user has asked for calm. */
+function moving(id, className) {
+  const canvas = make("canvas", { className, width: 128, height: 128, "aria-hidden": true });
+  canvas.dataset.avatar = id;
+  paint(canvas, 0);
+  return canvas;
+}
+
+function paint(canvas, frame) {
+  const pictures = drawn.get(canvas.dataset.avatar);
+  if (!pictures?.sheet) return;
+  const { sheet, columns } = pictures;
+  const side = sheet.naturalWidth / columns;
+  const context = canvas.getContext("2d");
+  context.clearRect(0, 0, 128, 128);
+  const [x, y] = [(frame % columns) * side, Math.floor(frame / columns) * side];
+  context.drawImage(sheet, x, y, side, side, 0, 0, 128, 128);
+}
+
+const calm = matchMedia("(prefers-reduced-motion: reduce)");
+let isMoving = false;
+/** One loop for all of them. It ends when none is left. */
+function move() {
+  if (isMoving) return;
+  isMoving = true;
+  let last = -1;
+  const step = (time) => {
+    const all = document.querySelectorAll("canvas[data-avatar]");
+    isMoving = all.length > 0 && !calm.matches;
+    if (!isMoving) return;
+    const frame = Math.floor(time / 62.5) % 64;
+    if (frame !== last) for (const canvas of all) paint(canvas, frame);
+    last = frame;
+    requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
+
+async function fetchDrawn(id) {
+  const { still, sheet, columns } = await send({ avatar_picture: id });
+  const image = new Image();
+  await new Promise((done, fail) => {
+    image.onload = done;
+    image.onerror = fail;
+    image.src = `data:image/png;base64,${sheet}`;
+  });
+  drawn.set(id, { still, sheet: image, columns });
+}
+
+/** Says something to the browser about avatars, and looks again until nothing is going on. */
+async function askAboutAvatars(what) {
+  refusal = null;
+  try {
+    const answer = await send(what);
+    if (answer.refusal) refusal = answer.refusal;
+    else avatars = answer;
+    if (!refusal && what.describe_avatar && avatars.state !== "ready") {
+      waiting = what.describe_avatar;
+      isAskingToDownload = avatars.state === "missing";
+    }
+  } catch (error) {
+    refusal = { text: error.message };
+  }
+  if (refusal) {
+    for (const draw of describers.values()) draw();
+    return;
+  }
+  await lookAtAvatars();
+  if (isAsking) return;
+  isAsking = true;
+  while (describers.size && (avatars.state === "downloading" || avatars.left)) {
+    await new Promise((done) => setTimeout(done, 300));
+    try {
+      avatars = await send("avatars");
+      await lookAtAvatars();
+    } catch (error) {
+      tell(error.message);
+      break;
+    }
+  }
+  isAsking = false;
+}
+
+async function lookAtAvatars() {
+  for (const id of avatars.all) if (!drawn.has(id)) await fetchDrawn(id).catch(() => drawn.set(id, {}));
+  for (const [form, draw] of describers) form.isConnected ? draw() : describers.delete(form);
+  move();
+  if (avatars.state === "ready" && waiting) {
+    const words = waiting;
+    waiting = null;
+    await askAboutAvatars({ describe_avatar: words });
+  }
+}
+
+/** The field for the words and what has come of them. `choose` gets the number of one. */
+function describer(key, look, choose) {
+  const input = make("input", {
+    "data-name": `avatar words ${key}`,
+    "aria-label": "Describe your avatar",
+    placeholder: "Your avatar: a fox astronaut, an old robot, anything you like",
+    maxLength: 200,
+    value: described,
+  });
+  input.oninput = () => {
+    described = input.value;
+    refusal = null;
+    draw();
+  };
+  const order = () => {
+    const words = described.trim();
+    if (!words) return input.focus();
+    askAboutAvatars({ describe_avatar: words });
+  };
+  input.onkeydown = (event) => {
+    if (event.key !== "Enter" || event.isComposing) return;
+    // Enter in the other fields saves the profile.
+    event.preventDefault();
+    order();
+  };
+  const start = button(`make avatar ${key}`, "Make 3", order);
+  const below = make("div", { className: "made" });
+  const tiles = make("div", { className: "tiles" });
+  tiles.setAttribute("role", "radiogroup");
+  tiles.setAttribute("aria-label", "Your avatars");
+  const note = (text, role) => {
+    const it = make("p", { className: "note" }, text);
+    if (role) it.setAttribute("role", role);
+    return it;
+  };
+  const bar = (value, label) => {
+    const it = make("progress", { max: 1, value });
+    it.setAttribute("aria-label", label);
+    return it;
+  };
+  const stop = (what) => button(`stop avatars ${key}`, "Stop", () => {
+    waiting = null;
+    askAboutAvatars(what);
+  });
+  const offer = (idea) => idea && (() => button(`idea ${key}`, "Yes, draw that", () => {
+    described = input.value = idea;
+    input.focus();
+    order();
+  }));
+  /** Who made the models. */
+  const credits = () => {
+    const it = make("p", { className: "note" });
+    const by = (name, href) => make("a", { href, target: "_blank" }, name);
+    it.append(
+      "With thanks to the people whose open models do the work: ",
+      by("MiniT2I", "https://github.com/PeppaKing8/minit2i-jax"), " by Xianbang Wang, Hanhong Zhao, Yiyang Lu, Kangyang Zhou, Linrui Ma and Kaiming He, in a ",
+      by("compact version", "https://huggingface.co/lox9973/MiniT2I-B-16-MF-compact"), " by lox9973, draws the picture. ",
+      by("TripoSR", "https://huggingface.co/stabilityai/TripoSR"), " by Stability AI and Tripo AI makes the figure.",
+    );
+    return it;
+  };
+  /** What is shown below the field: its name, the text, how far it is, and the rest. */
+  const status = () => {
+    if (refusal) return ["refusal", refusal.text, null, offer(refusal.idea)];
+    if (!avatars) return [""];
+    const { state, done, total, left, progress, trouble, idea } = avatars;
+    if (state === "downloading") {
+      return ["download", `Downloading, ${bytes(done)} of ${bytes(total)}`, done / total, () => stop("stop_avatar_download")];
+    }
+    if (state === "missing" && isAskingToDownload) {
+      const no = button(`no avatars ${key}`, "Not now", () => {
+        isAskingToDownload = false;
+        waiting = null;
+        draw();
+      });
+      const yes = button(`download avatars ${key}`, `Download ${bytes(total)}`, () => {
+        isAskingToDownload = false;
+        askAboutAvatars("download_avatars");
+      }, "main");
+      return [
+        "question",
+        `This needs one download of ${bytes(total)}. After that, your avatars are made on this computer, and your words are not sent anywhere.`,
+        null,
+        () => make("div", { className: "made" }, make("div", { className: "buttons" }, yes, no), credits()),
+      ];
+    }
+    if (left) return ["making", `Making ${left} on this computer…`, progress, () => stop("stop_avatars")];
+    return trouble ? ["trouble", trouble, null, offer(idea)] : [""];
+  };
+  let shown = "";
+  /** Only the text and the bar change while the same goes on, so that a button stays under the mouse. */
+  const drawStatus = () => {
+    const [name, text, value, rest] = status();
+    const now = name + (rest && value == null ? text : "");
+    if (now !== shown) {
+      shown = now;
+      below.replaceChildren();
+      if (name) below.append(note(text, name === "download" ? null : "status"));
+      if (value != null) below.append(bar(value, text));
+      if (rest) below.append(rest());
+      return;
+    }
+    const [line, progress] = below.children;
+    if (line && line.textContent !== text) line.textContent = text;
+    if (value != null) progress.value = value;
+  };
+  const tile = (id, index) => {
+    const it = button(`avatar ${id} ${key}`, moving(id, "figure"), () => choose(id), "tile");
+    it.setAttribute("role", "radio");
+    it.setAttribute("aria-label", `Avatar ${index + 1}`);
+    it.dataset.id = id;
+    return it;
+  };
+  const draw = () => {
+    drawStatus();
+    const isBusy = avatars?.left > 0 || avatars?.state === "downloading";
+    const isSame = avatars?.all.length && described.trim() === avatars.wish;
+    start.textContent = isSame ? "Make 3 more" : "Make 3";
+    start.disabled = isBusy;
+    // Only what is new comes in, so that the focus stays where it is.
+    const ids = avatars?.all.filter((id) => drawn.get(id)?.sheet) ?? [];
+    const old = new Map([...tiles.children].filter(({ dataset }) => dataset.id).map((it) => [it.dataset.id, it]));
+    for (const it of tiles.querySelectorAll(".empty")) it.remove();
+    for (const [id, it] of old) if (!ids.includes(id)) it.remove();
+    [...ids].reverse().forEach((id, index) => old.has(id) || tiles.prepend(tile(id, index)));
+    for (let i = 0; i < (avatars?.left ?? 0); i++) tiles.prepend(make("span", { className: "tile empty" }));
+    for (const it of tiles.querySelectorAll("[data-id]")) {
+      it.setAttribute("aria-checked", look.picture === "own" && look.avatar === it.dataset.id);
+    }
+    tiles.hidden = !tiles.children.length;
+  };
+  const whole = make(
+    "div",
+    { className: "describer" },
+    make("div", { className: "wish" }, input, start),
+    below,
+    tiles,
+  );
+  describers.set(whole, draw);
+  draw();
+  if (!avatars) askAboutAvatars("avatars");
+  // It is not on the page yet.
+  else setTimeout(() => (move(), isAsking || askAboutAvatars("avatars")));
+  return { whole, draw };
+}
+
+/** Name, color and picture. `id` is null for a new profile. */
+function profileForm(id, look, submit, ...others) {
+  const key = id ?? "new";
+  const preview = make("div", { className: "preview" }, avatar(look, "avatar large"));
+  const input = make("input", {
+    "data-name": `profile name ${key}`,
+    "aria-label": "Name",
+    placeholder: "Name, such as Work",
+    maxLength: 40,
+    spellcheck: false,
+    value: look.name,
+  });
+  const draw = () => {
+    const circle = avatar(look, "avatar large");
+    if (look.picture === "own" && drawn.get(look.avatar)?.sheet) circle.replaceChildren(moving(look.avatar, "figure"));
+    preview.replaceChildren(circle);
+    avatarField.draw();
+    own.setAttribute("aria-pressed", look.picture === "own" && !look.avatar);
+    for (const choice of form.querySelectorAll("[data-kind]")) {
+      choice.setAttribute("aria-checked", look[choice.dataset.kind] === choice.dataset.value);
+    }
+  };
+  input.oninput = () => {
+    look.name = input.value;
+    draw();
+  };
+  const pick = (kind, value, label, content) => {
+    const it = button(`${kind} ${value} ${key}`, content, () => {
+      look[kind] = value;
+      draw();
+    }, `pick ${kind}`);
+    it.setAttribute("role", "radio");
+    it.setAttribute("aria-label", label);
+    it.title = label;
+    it.dataset.kind = kind;
+    it.dataset.value = value;
+    return it;
+  };
+  const file = make("input", { type: "file", accept: "image/*", hidden: true });
+  file.onchange = async () => {
+    if (!file.files.length) return;
+    try {
+      look.image = await ownPicture(file.files[0]);
+      look.isNewImage = true;
+      look.avatar = null;
+      look.picture = "own";
+      draw();
+    } catch {
+      tell("This file is not a picture that can be shown here.");
+    }
+  };
+  const own = button(`own ${key}`, "Choose a file…", () => file.click());
+  const avatarField = describer(key, look, (number) => {
+    look.image = drawn.get(number).still;
+    look.isNewImage = true;
+    look.picture = "own";
+    look.avatar = number;
+    draw();
+    move();
+  });
+  const group = (label, ...all) => {
+    const it = make("div", { className: "picks" }, ...all);
+    it.setAttribute("role", "radiogroup");
+    it.setAttribute("aria-label", label);
+    return it;
+  };
+  const { colors } = state.profiles;
+  const form = make(
+    "form",
+    { className: "profile" },
+    preview,
+    make(
+      "div",
+      { className: "looks" },
+      input,
+      avatarField.whole,
+      group("Color", ...colors.map(({ name }) => pick("color", name, name, avatar({ name: " ", color: name }, "dot")))),
+      group(
+        "Picture",
+        pick("picture", "", "First letter", "A"),
+        own,
+        file,
+      ),
+      make("div", { className: "buttons" }, make("button", { className: "main" }, submit), ...others),
+    ),
+  );
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const { name, color, picture, isNewImage } = look;
+    const what = {
+      name,
+      color,
+      picture,
+      image: isNewImage ? look.image : null,
+      avatar: isNewImage ? look.avatar ?? null : null,
+    };
+    const isDone = await wish(id === null ? { add_profile: what } : { change_profile: [id, what] });
+    if (!isDone) return;
+    if (id === null) {
+      looks.new = null;
+      // What is typed stays otherwise.
+      field("profile name new").value = "";
+    } else {
+      editing = null;
+    }
+    show();
+  };
+  draw();
+  return make("div", { className: "row" }, form);
+}
+
+function profiles() {
+  const { all, colors } = state.profiles;
+  const rows = all.flatMap((profile) => {
+    const { id, name } = profile;
+    if (editing === id) {
+      const cancel = button(`cancel ${id}`, "Cancel", () => {
+        editing = null;
+        show();
+      });
+      return [profileForm(id, looks.open, "Save", cancel)];
+    }
+    const key = `delete profile ${id}`;
+    const edit = button(`edit ${id}`, "Edit", () => {
+      editing = id;
+      looks.open = { ...profile };
+      show();
+      field(`profile name ${id}`)?.focus();
+    });
+    const open = button(`open ${id}`, "Open", () => wish({ open_profile: id }));
+    const canDelete = !profile.is_current && !profile.is_first;
+    const element = canDelete
+      ? risky(
+        key,
+        name,
+        null,
+        "Delete",
+        [
+          `Delete ${name}? Its bookmarks, history, sign-ins, passkeys, extensions and settings are gone for good.`,
+          ...(profile.has_passkeys
+            ? ["Passkeys for some sites are kept only in this profile. Without them, you may not get into those accounts again."]
+            : []),
+        ],
+        () => wish({ remove_profile: id }),
+      )
+      : row(name, profile.is_current ? "You are using this one" : "The first one. It cannot be deleted.");
+    if (asking !== key) {
+      element.querySelector(".words").after(edit, ...(profile.is_current ? [] : [open]));
+    }
+    element.prepend(avatar(profile));
+    return [element];
+  });
+  if (!looks.new) {
+    const used = new Set(all.map(({ color }) => color));
+    const free = colors.find(({ name }) => !used.has(name)) ?? colors[all.length % colors.length];
+    looks.new = { name: "", color: free.name, picture: "" };
+  }
+  return [
+    card(
+      row(
+        "Each profile is a browser of its own",
+        "With its own tabs, sign-ins, bookmarks, history, extensions and settings. Good for work and home, or for several people who share this computer.",
+      ),
+      ...rows,
+    ),
+    heading("Add a profile"),
+    card(profileForm(null, looks.new, "Add and open")),
+    make(
+      "p",
+      { className: "note below" },
+      "Profiles keep things apart. They are no lock: whoever uses your account on this computer can open all of them.",
+    ),
+  ];
+}
+
 function appearance() {
   const sizes = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300];
   const percent = (zoom) => `${Math.round(zoom * 100)}%`;
   const zooms = sizes.map((size) => [`${size}%`, size / 100]);
+  const readingSpeeds = [0.75, 1, 1.25, 1.5, 1.75, 2].map((speed) => [`${speed}×`, speed]);
   const interfaceSizes = zooms.filter(([, size]) => size >= 0.75 && size <= 2);
   return [
     card(
@@ -272,10 +762,30 @@ function appearance() {
     ),
     space(),
     list("own_words", "My words", "They are never marked.", "A word"),
+    heading("Reading aloud"),
+    card(
+      choice(
+        "reading_voice",
+        "Voice",
+        "For English text. It speaks on this computer, and what it reads is sent nowhere.",
+        state.voices,
+      ),
+      choice(
+        "reading_speed",
+        "Speed",
+        "",
+        withNow("reading_speed", readingSpeeds, (speed) => `${speed}×`),
+      ),
+    ),
     heading("Window"),
     card(
       toggle("bookmarks_bar", "Bookmarks bar"),
       toggle("vertical_tabs", "Tabs at the side"),
+      toggle(
+        "companion",
+        "Companion",
+        "A small sanderling at the bottom of the window. It runs while a page loads and naps when you are away. Websites cannot see it.",
+      ),
       toggle("tabs_in_order", "Ctrl+Tab goes through tabs in order", "Otherwise to the tab used last."),
       toggle("system_frame", "Title bar of the system", state.system_frame_waits ? "Counts from the next start." : undefined),
     ),
@@ -724,6 +1234,69 @@ function otherExtension(item, profile, browser) {
   return element;
 }
 
+const ownKeyWish = (what) => wish({ own_key: what });
+
+/** What the browser asks in a window of its own can be refused there, so what shows is what is set. */
+function pick(name, title, note, options, now, act) {
+  const select = make("select", { "data-name": name, "aria-label": title });
+  select.append(...options.map(([label], index) => make("option", { value: index }, label)));
+  select.selectedIndex = options.findIndex(([, value]) => value === now);
+  select.onchange = async () => {
+    await act(options[select.selectedIndex][1]);
+    show();
+  };
+  return row(title, note, select);
+}
+
+function ai() {
+  const { key, features, models, limits, is_possible, trial } = state.own_key;
+  const about = card(
+    row(
+      "On this computer",
+      "Sanderling uses small models that run here. They need no account, and nothing you type leaves this computer for them.",
+    ),
+  );
+  const add = button("own_key", "Add a key…", () => ownKeyWish("add"));
+  if (!key) {
+    add.disabled = !is_possible;
+    const note = is_possible
+      ? "For better results, some features can ask a large online model of Anthropic or OpenAI. You pay them for it, and can set a limit here."
+      : state.sealing === "later"
+        ? "Not yet: a key must be encrypted, and an older version that is still here could not read that. The next updates change it."
+        : "Sanderling found no safe place for a key on this computer: on Linux an unlocked keyring, such as GNOME Keyring or KWallet.";
+    return [about, heading("Large online model"), card(row("Use your own API key", note, add))];
+  }
+  const spent = key.spent > 0 && key.spent < 0.01 ? "less than $0.01" : `$${key.spent.toFixed(2)}`;
+  const switches = features.map(({ id, name, sends, needs, is_on }) => {
+    const control = button(`own_key ${id}`, "", () => ownKeyWish({ feature: [id, !is_on] }), "switch");
+    control.setAttribute("role", "switch");
+    control.setAttribute("aria-checked", is_on);
+    control.setAttribute("aria-label", name);
+    control.disabled = Boolean(needs);
+    return row(name, needs ? `Needs a key of ${needs}.` : `Sends ${sends}.`, control);
+  });
+  return [
+    about,
+    heading("Large online model"),
+    card(
+      ...key.of.map(({ id, name, end }) => risky(
+        `own_key ${id}`,
+        `Your ${name} API key, ending in ${end}`,
+        `Encrypted on this computer. It goes only to ${name}, and never to websites, extensions or us.`,
+        "Remove",
+        `This takes the key off this computer. To make it useless everywhere, delete it at ${name} too.`,
+        () => ownKeyWish({ remove: id }),
+      )),
+      ...(key.of.length < 2 ? [row("Another company", "A key from both lets you choose between their models.", add)] : []),
+      pick("own_key model", "Model", "Larger ones answer better and cost more.", models.map(({ id, name }) => [name, id]), key.model, (id) => ownKeyWish({ model: id })),
+      pick("own_key limit", "Limit for a month", `${key.spent ? `About ${spent} spent this month.` : "Nothing spent this month."} Sanderling stops before it could go past the limit.`, limits.map((limit) => [`$${limit}`, limit]), key.limit, (limit) => ownKeyWish({ limit })),
+    ),
+    heading("What may use it"),
+    card(...switches),
+    ...(trial === null ? [] : [heading("Compare models"), card(row("The same wishes for each", trial || "Asks the model that is chosen above.", button("own_key trial", "Start…", () => ownKeyWish("trial"))))]),
+  ];
+}
+
 function performance() {
   const minutes = (count) => (count === 1 ? "1 minute" : `${Math.round(count * 10) / 10} minutes`);
   const times = [1, 3, 5, 10, 30, 60].map((count) => [minutes(count), count]);
@@ -776,9 +1349,12 @@ function updates() {
 
 // Showing
 
+/** Nothing about keys as long as no feature uses them. */
+const parts = () => PARTS.filter(([path]) => path !== "ai" || state.own_key);
+
 function part() {
   const name = location.pathname.slice(1);
-  return PARTS.find(([path]) => path === name) ?? PARTS[0];
+  return parts().find(([path]) => path === name) ?? PARTS[0];
 }
 
 function show() {
@@ -790,7 +1366,7 @@ function show() {
   document.title = path ? `Settings - ${title}` : "Settings";
   document.getElementById("version").textContent = `Sanderling ${state.version}`;
   document.getElementById("parts").replaceChildren(
-    ...PARTS.map(([other, label]) => {
+    ...parts().map(([other, label]) => {
       const link = make("a", { href: `/${other}` }, label);
       if (other === path) link.setAttribute("aria-current", "page");
       return link;
@@ -817,7 +1393,7 @@ function show() {
 }
 
 function go(path) {
-  asking = null;
+  asking = editing = null;
   sites = null;
   if (path !== location.pathname) history.pushState(null, "", path);
   show();

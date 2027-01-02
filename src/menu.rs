@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 use servo::{DevicePoint, WindowRenderingContext};
 use vello_cpu::Pixmap;
@@ -10,12 +11,16 @@ use winit::window::Theme;
 
 use crate::canvas::Canvas;
 use crate::keys;
+use crate::moving::Moving;
 use crate::overlay::{Room, below};
 use crate::parts::{Kind, Part, RowState};
-use crate::strip::{self, ICON, TEXT_SIZE, draw_icon, draw_lines, rounded, scaled};
+use crate::profiles::About;
+use crate::strip::{self, ICON, TEXT_SIZE, draw_avatar, draw_icon, draw_lines, rounded, scaled};
 use crate::text::Fonts;
 
 const ROW: f64 = 28.0;
+const PROFILE_ROW: f64 = 46.0;
+const AVATAR: f64 = 34.0;
 const PADDING: f64 = 6.0;
 const SIDE: f64 = 14.0;
 const INDENT: f64 = 16.0;
@@ -30,6 +35,8 @@ pub enum Sign {
     None,
     Page(Option<Arc<Pixmap>>),
     Folder,
+    /// A profile, which has a higher row.
+    Profile(About, Option<Moving>),
 }
 
 pub struct Row<T> {
@@ -107,9 +114,17 @@ impl<T> Row<T> {
     fn text_left(&self) -> f64 {
         let sign = match self.sign {
             Sign::None => 0.0,
+            Sign::Profile(..) => AVATAR + 10.0,
             _ => ICON + 8.0,
         };
         SIDE + self.depth as f64 * INDENT + sign
+    }
+
+    fn height(&self) -> f64 {
+        match self.sign {
+            Sign::Profile(..) => PROFILE_ROW,
+            _ => ROW,
+        }
     }
 }
 
@@ -158,7 +173,8 @@ impl<T> Menu<T> {
             })
             .fold(NARROWEST, f64::max);
         let width = (widest.min(WIDEST) * scale).round().min(room.width);
-        let height = ((rows.len() as f64 * ROW + 2.0 * PADDING) * scale).round();
+        let all: f64 = rows.iter().map(Row::height).sum();
+        let height = ((all + 2.0 * PADDING) * scale).round();
         let place = if is_beside {
             let left = if anchor.x1 + width <= room.width {
                 anchor.x1
@@ -194,9 +210,17 @@ impl<T> Menu<T> {
             return None;
         }
         let y = (f64::from(point.y) - self.place.y0) / self.scale - PADDING + self.offset;
-        let index = (y / ROW).floor();
-        let row = self.rows.get(index as usize).filter(|_| index >= 0.0)?;
-        row.choice.is_some().then_some(index as usize)
+        let mut bottom = 0.0;
+        let index = self.rows.iter().position(|row| {
+            bottom += row.height();
+            y < bottom
+        });
+        index.filter(|index| y >= 0.0 && self.rows[*index].choice.is_some())
+    }
+
+    /// Where a row starts below the first one.
+    fn top(&self, index: usize) -> f64 {
+        self.rows[..index].iter().map(Row::height).sum()
     }
 
     /// Returns whether another row is chosen now.
@@ -220,13 +244,14 @@ impl<T> Menu<T> {
 
     /// Where the chosen row is on the window, as wide as the menu.
     pub fn chosen_area(&self) -> Option<Rect> {
-        let top = self.chosen? as f64 * ROW + PADDING - self.offset;
+        let chosen = self.chosen?;
+        let top = self.top(chosen) + PADDING - self.offset;
         let top = self.place.y0 + top * self.scale;
         Some(Rect::new(
             self.place.x0,
             top,
             self.place.x1,
-            top + ROW * self.scale,
+            top + self.rows[chosen].height() * self.scale,
         ))
     }
 
@@ -274,8 +299,9 @@ impl<T> Menu<T> {
         let is_choice = self.rows.get(index).is_some_and(|row| row.choice.is_some());
         if is_choice {
             self.chosen = Some(index);
-            let top = index as f64 * ROW;
-            self.set_offset(self.offset.min(top).max(top + ROW - self.room()));
+            let top = self.top(index);
+            let bottom = top + self.rows[index].height();
+            self.set_offset(self.offset.min(top).max(bottom - self.room()));
         }
         is_choice
     }
@@ -286,16 +312,21 @@ impl<T> Menu<T> {
 
     /// The rows by their numbers, without the lines between them.
     pub fn parts(&self) -> Vec<Part> {
-        let rows = self.rows.iter().enumerate().filter(|(_, row)| !row.is_separator);
         let width = self.place.width() / self.scale;
-        rows.map(|(index, row)| {
-            let top = PADDING + index as f64 * ROW - self.offset;
+        let mut next = PADDING - self.offset;
+        let rows = self.rows.iter().enumerate().map(|(index, row)| {
+            let top = next;
+            next += row.height();
+            (index, row, top)
+        });
+        let rows = rows.filter(|(_, row, _)| !row.is_separator);
+        rows.map(|(index, row, top)| {
             let state = RowState {
                 is_chosen: self.chosen == Some(index),
                 is_checked: row.is_checked.then_some(true),
                 is_open: row.opens_menu.then_some(self.opened == Some(index)),
             };
-            let place = Rect::new(4.0, top, width - 4.0, top + ROW);
+            let place = Rect::new(4.0, top, width - 4.0, top + row.height());
             Part::new(index, Kind::Row(state), &row.label, place, self.place.origin(), self.scale)
                 .with_value(&row.keys)
                 .enabled(row.choice.is_some())
@@ -313,7 +344,7 @@ impl<T> Menu<T> {
     }
 
     fn set_offset(&mut self, offset: f64) {
-        let most = (self.rows.len() as f64 * ROW - self.room()).max(0.0);
+        let most = (self.top(self.rows.len()) - self.room()).max(0.0);
         self.offset = offset.clamp(0.0, most);
         self.is_drawn = false;
     }
@@ -321,6 +352,30 @@ impl<T> Menu<T> {
     /// Draws it again in the new colours.
     pub fn theme_changed(&mut self) {
         self.is_drawn = false;
+    }
+
+    /// Moves the avatar in the chosen row. Returns when to come again.
+    /// Afterwards `needs_drawing` says whether it looks different.
+    pub fn tick(&mut self, is_calm: bool) -> Option<Instant> {
+        let mut next = None;
+        for (index, row) in self.rows.iter_mut().enumerate() {
+            let Sign::Profile(_, Some(moving)) = &mut row.sign else {
+                continue;
+            };
+            let is_changed = if self.chosen == Some(index) && !is_calm {
+                let is_changed = moving.go((AVATAR * self.scale).round() as u32);
+                next = Some(moving.next());
+                is_changed
+            } else {
+                moving.rest()
+            };
+            self.is_drawn &= !is_changed;
+        }
+        next
+    }
+
+    pub fn needs_drawing(&self) -> bool {
+        !self.is_drawn
     }
 
     pub fn draw(&mut self, fonts: &mut Fonts, theme: Theme) {
@@ -346,12 +401,14 @@ impl<T> Menu<T> {
         canvas.fill(&whole.inset(-scale.round().max(1.0)), colors.front);
         canvas.clip(whole.inset(-(PADDING - 2.0) * scale));
         let size = (TEXT_SIZE * scale) as f32;
+        let mut next = PADDING - self.offset;
         for (index, row) in self.rows.iter().enumerate() {
-            let top = PADDING + index as f64 * ROW - self.offset;
-            if top + ROW < 0.0 || top > height {
+            let (top, row_height) = (next, row.height());
+            next += row_height;
+            if next < 0.0 || top > height {
                 continue;
             }
-            let middle = top + ROW / 2.0;
+            let middle = top + row_height / 2.0;
             if row.is_separator {
                 let line = Rect::new(10.0, middle, width - 10.0, middle + 1.0);
                 canvas.fill(&scaled(line, scale), colors.hover);
@@ -361,11 +418,11 @@ impl<T> Menu<T> {
             // Fainter ones would be hard to read on that.
             let faint = if is_marked { colors.text } else { colors.faint };
             if is_marked {
-                let place = Rect::new(4.0, top, width - 4.0, top + ROW);
+                let place = Rect::new(4.0, top, width - 4.0, next);
                 canvas.fill(&rounded(place, 4.0, scale), colors.selection);
             }
             let icon = match &row.sign {
-                Sign::None => None,
+                Sign::None | Sign::Profile(..) => None,
                 Sign::Page(icon) => Some((icon.as_ref(), false)),
                 Sign::Folder => Some((None, true)),
             };
@@ -373,6 +430,11 @@ impl<T> Menu<T> {
             if let Some((icon, is_folder)) = icon {
                 let center = Point::new(left - 8.0 - ICON / 2.0, middle);
                 draw_icon(canvas, center, icon, is_folder, scale, colors);
+            }
+            if let Sign::Profile(about, moving) = &row.sign {
+                let center = Point::new(left - 10.0 - AVATAR / 2.0, middle);
+                let picture = moving.as_ref().and_then(Moving::picture);
+                draw_avatar(canvas, fonts, about, picture, center, AVATAR, scale);
             }
             let mut right = width - SIDE;
             if row.opens_menu || row.is_checked {
@@ -387,7 +449,7 @@ impl<T> Menu<T> {
                 colors.faint
             };
             let line = fonts.line(&row.label, size);
-            canvas.clip(scaled(Rect::new(left, top, right, top + ROW), scale));
+            canvas.clip(scaled(Rect::new(left, top, right, next), scale));
             let baseline = (middle + TEXT_SIZE * 0.36) * scale;
             canvas.text(&line, size, (left * scale, baseline), color);
             if !row.keys.is_empty() {

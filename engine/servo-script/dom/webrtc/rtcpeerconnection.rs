@@ -1308,6 +1308,10 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
         proto: Option<HandleObject>,
         configuration: &RTCConfiguration,
     ) -> Fallible<DomRoot<RTCPeerConnection>> {
+        // Added for Sanderling: it would tell other machines of the page.
+        if window.gives_up_prepared() {
+            return Err(Error::NotSupported(None));
+        }
         RTCPeerConnection::new(cx, window, proto, configuration)
     }
 

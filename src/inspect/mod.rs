@@ -128,6 +128,8 @@ struct Document {
     /// Which frame it is, as `__sanderlingFrame` says, and the one around it.
     frame: Option<String>,
     parent: Option<String>,
+    /// Whether the programs that drive this tab have heard of the frame.
+    is_announced: bool,
     name: String,
     /// The number that its script has for itself.
     token: u64,
@@ -679,18 +681,27 @@ impl Inspector {
         let mut is_known = false;
         for other in self.documents.borrow_mut().values_mut() {
             if other.tab == tab && other.frame == frame {
-                is_known = true;
+                is_known |= other.is_announced;
                 left.append(&mut other.contexts);
             }
         }
         self.tell_of_left(tab, left);
+        let parent = text("parentId");
+        // A frame can be gone from its page before this message of it arrives. Playwright takes a
+        // frame whose parent it does not know for the main one, and loses the page with it.
+        let is_announced = message.is_top_level || is_known || {
+            let documents = self.documents.borrow();
+            let mut here = documents.values().filter(|it| it.tab == tab).peekable();
+            parent.is_some() && (here.peek().is_none() || here.any(|it| it.frame == parent))
+        };
         let mut document = Document {
             tab,
             number,
             is_top_level: message.is_top_level,
             url: message.url.to_string(),
             frame: frame.clone(),
-            parent: text("parentId"),
+            parent,
+            is_announced,
             name: text("name").unwrap_or_default(),
             token,
             loader: loader.map_or_else(|| format!("document-{token}"), |loader| loader.to_string()),
@@ -710,7 +721,7 @@ impl Inspector {
         }
         let description = document.description();
         self.documents.borrow_mut().insert(id, document);
-        if is_prepared {
+        if is_prepared && is_announced {
             if !message.is_top_level && !is_known {
                 let params = json!({ "frameId": frame, "parentFrameId": description["parentId"] });
                 self.emit(tab, "Page.frameAttached", params);
@@ -726,7 +737,7 @@ impl Inspector {
                 self.send(id, &call.method, call.params, call.done);
             }
             self.emit(tab, "DOM.documentUpdated", json!({}));
-        } else if !is_prepared {
+        } else if !is_prepared && is_announced {
             let params = json!({ "frame": { "id": frame, "url": message.url.as_str() } });
             self.emit(tab, "Page.frameNavigated", params);
         }
@@ -759,7 +770,7 @@ impl Inspector {
             self.tell_of_left(document.tab, std::mem::take(&mut document.contexts));
             let is_replaced = (self.documents.borrow().values())
                 .any(|other| other.tab == document.tab && other.frame == document.frame);
-            if !document.is_top_level && !is_replaced {
+            if document.is_announced && !document.is_top_level && !is_replaced {
                 let params = json!({ "frameId": document.frame, "reason": "remove" });
                 self.emit(document.tab, "Page.frameDetached", params);
             }

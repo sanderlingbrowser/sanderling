@@ -40,7 +40,7 @@ pub const STYLE_THREAD_STACK_SIZE_KB: usize = 256;
 pub const STYLE_THREAD_STACK_SIZE_KB: usize = const {
     // Sanderling: layout runs on these threads too. This is as much as a script thread has. Only
     // what is used takes memory.
-    let default_stack_size = 32 * 1024;
+    let default_stack_size = 64 * 1024;
     if let Some(user_def_size) = option_env!("SERVO_STYLE_THREAD_STACK_SIZE_KB") {
         if let Ok(user_def_size) = usize::from_str_radix(user_def_size, 10) {
             user_def_size

@@ -29,6 +29,8 @@ pub(crate) struct CanvasData<DrawTarget: GenericDrawTarget> {
     draw_target: DrawTarget,
     paint_api: CrossProcessPaintApi,
     image_key: Option<ImageKey>,
+    /// Added for Sanderling: the image of someone else that this was shown as last.
+    taken_over: Option<ImageKey>,
 }
 
 impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
@@ -40,6 +42,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
             draw_target: DrawTarget::new(size.max(MIN_WR_IMAGE_SIZE).cast()),
             paint_api,
             image_key: None,
+            taken_over: None,
         }
     }
 
@@ -377,7 +380,11 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
 
     /// Added for Sanderling: see [`CanvasCommand::Present`]. No page waits for this picture, so the
     /// painter is asked to draw.
-    pub(crate) fn present(&mut self, image_key: ImageKey) {
+    pub(crate) fn present(&mut self, image_key: ImageKey, proof: u64) {
+        // The page can be in another process, whose images are not for this one.
+        if self.taken_over.replace(image_key) != Some(image_key) {
+            self.paint_api.take_over_image(image_key, proof);
+        }
         let (descriptor, data) = self.draw_target.image_descriptor_and_serializable_data();
         self.paint_api.update_images(
             image_key.into(),

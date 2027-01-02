@@ -1,6 +1,8 @@
 //! Draws the same scene with WebGL 2 and with WebGPU, each as pages usually do: many small
 //! triangles, whose places and colors change in every frame. Run it by hand, with
-//! `--ignored --nocapture`, in a release build. Prints how many frames a second each page gets, and
+//! `--ignored --nocapture`, in a release build. The variable `SANDERLING_TEST_TRIANGLES` takes other
+//! numbers of triangles, separated by commas. Few of them only show how often the engine lets a page
+//! draw, which is about 64 times a second on Windows. Prints how many frames a second each page gets, and
 //! how many milliseconds its script needs for one.
 
 #![cfg(all(feature = "webgl", feature = "webgpu"))]
@@ -184,7 +186,9 @@ fn webgpu_against_webgl() {
         .build();
     let port = serve();
     // In turns, as other programs can slow the computer down for a while.
-    for draws in [100, 2000, 10_000] {
+    let counts = std::env::var("SANDERLING_TEST_TRIANGLES");
+    let counts = counts.unwrap_or("2000,10000,30000,60000".to_owned());
+    for draws in counts.split(',').map(|count| count.parse::<u32>().unwrap()) {
         for kind in ["webgl", "webgpu", "webgl", "webgpu"] {
             let window = Rc::new(Window::default());
             let url = format!("http://127.0.0.1:{port}/?{kind},{draws}");
@@ -200,7 +204,8 @@ fn webgpu_against_webgl() {
                         view.paint();
                         context.present();
                     }
-                    thread::sleep(Duration::from_millis(1));
+                    // Sleeping takes at least 15 milliseconds on Windows.
+                    thread::yield_now();
                 }
             };
             show(Duration::from_secs(2));

@@ -15,6 +15,7 @@ use image::codecs::jpeg::JpegEncoder;
 use image::{ExtendedColorType, ImageEncoder as _};
 
 use crate::document::{self, Document, Picture, Problem, View};
+use crate::form;
 
 /// Larger files are only for saving.
 pub const MOST_BYTES: usize = 512 * 1024 * 1024;
@@ -35,13 +36,17 @@ enum Order {
     Draw(usize, View, Answer<Picture>),
     Print(usize, View, Answer<String>),
     File(Answer<Arc<Vec<u8>>>),
+    Fill(String, Answer<String>),
 }
 
 impl Order {
     fn refuse(self, problem: Problem) {
         match self {
             Self::Add(_) | Self::End => {}
-            Self::Open(_, answer) | Self::Read(_, _, answer) | Self::Print(_, _, answer) => {
+            Self::Open(_, answer)
+            | Self::Read(_, _, answer)
+            | Self::Print(_, _, answer)
+            | Self::Fill(_, answer) => {
                 answer(Err(problem));
             }
             Self::Draw(_, _, answer) => answer(Err(problem)),
@@ -129,7 +134,18 @@ impl Worker {
         self.order(Order::Print(page, view, Box::new(answer)));
     }
 
-    /// The file as it came.
+    /// Fills in the fields with these keys, all others are as in the file that came. From then on
+    /// everything is about the filled copy. The answer has the keys of fields with letters that the
+    /// pictures of the copy do not show. Both are JSON.
+    pub fn fill(
+        &self,
+        values: String,
+        answer: impl FnOnce(Result<String, Problem>) + Send + 'static,
+    ) {
+        self.order(Order::Fill(values, Box::new(answer)));
+    }
+
+    /// The file as it came, or as it was filled in last.
     pub fn file(&self, answer: impl FnOnce(Result<Arc<Vec<u8>>, Problem>) + Send + 'static) {
         self.order(Order::File(Box::new(answer)));
     }
@@ -164,7 +180,17 @@ fn run(orders: &Receiver<Order>, is_stopped: &Arc<AtomicBool>) {
         match order {
             Order::Open(password, answer) => {
                 match guarded(|| document::open(bytes.clone(), &password)) {
-                    Ok(pdf) => return serve(&pdf, &bytes, is_stopped, answer, orders),
+                    Ok(pdf) => {
+                        let mut copy = None;
+                        let info = guarded(|| Ok(Document::new(&pdf, is_stopped.clone()).info()));
+                        answer(info);
+                        while let Some(next) =
+                            serve(&pdf, &bytes, copy.as_ref(), is_stopped, &mut orders)
+                        {
+                            copy = next;
+                        }
+                        return;
+                    }
                     // A page that could not be read is a file that could not be, here.
                     Err(Problem::Page) => answer(Err(Problem::Broken)),
                     Err(problem) => answer(Err(problem)),
@@ -176,18 +202,34 @@ fn run(orders: &Receiver<Order>, is_stopped: &Arc<AtomicBool>) {
     }
 }
 
+/// A filled copy of the file.
+type Copy = (Pdf, Arc<Vec<u8>>);
+
+fn fill(pdf: &Pdf, values: &str, is_stopped: &AtomicBool) -> Result<(Copy, String), Problem> {
+    let (copy, unknown) = form::fill(pdf, values, is_stopped)?;
+    let copy = Arc::new(copy);
+    let opened = document::open(copy.clone(), "")?;
+    if opened.pages().len() != pdf.pages().len() {
+        return Err(Problem::Page);
+    }
+    let unknown = serde_json::to_string(&unknown).unwrap_or_default();
+    Ok(((opened, copy), unknown))
+}
+
+/// Answers until the file is filled in, and returns the copy, or None if nothing is filled in any
+/// more. At the end it returns nothing.
 fn serve(
-    pdf: &Pdf,
+    original: &Pdf,
     bytes: &Arc<Vec<u8>>,
+    copy: Option<&Copy>,
     is_stopped: &Arc<AtomicBool>,
-    opened: Answer<String>,
     orders: impl Iterator<Item = Order>,
-) {
+) -> Option<Option<Copy>> {
+    let (pdf, bytes) = copy.map_or((original, bytes), |(pdf, bytes)| (pdf, bytes));
     let document = Document::new(pdf, is_stopped.clone());
-    opened(guarded(|| Ok(document.info())));
     for order in orders {
         if is_stopped.load(Ordering::Relaxed) {
-            return;
+            return None;
         }
         let draw = |page, view| {
             let picture = guarded(|| document.draw(page, view));
@@ -206,8 +248,20 @@ fn serve(
                 answer(draw(page, view).and_then(|picture| jpeg(&picture)));
             }
             Order::File(answer) => answer(Ok(bytes.clone())),
+            Order::Fill(values, answer) if values == "{}" => {
+                answer(Ok("[]".to_owned()));
+                return Some(None);
+            }
+            Order::Fill(values, answer) => match guarded(|| fill(original, &values, is_stopped)) {
+                Ok((copy, unknown)) => {
+                    answer(Ok(unknown));
+                    return Some(Some(copy));
+                }
+                Err(problem) => answer(Err(problem)),
+            },
         }
     }
+    None
 }
 
 fn jpeg(picture: &Picture) -> Result<String, Problem> {

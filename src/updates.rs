@@ -79,7 +79,7 @@ fn installation() -> Option<(Installation, Version)> {
 /// The same for an AppImage or an app, if it is one that people download.
 fn whole(program: &Path) -> Option<(Installation, Version)> {
     let version = Version::parse(release()?).ok()?;
-    let files = crate::browser::data_folder().ok()?;
+    let files = crate::browser::shared_folder().ok()?;
     Some((Installation::whole(program, &files)?, version))
 }
 
@@ -105,8 +105,10 @@ pub fn run_instead(program: &Path) -> Result<(), Box<dyn std::error::Error>> {
     use std::os::unix::process::CommandExt;
     let arguments = std::env::args_os().skip(1);
     let command = std::process::Command::new(program);
-    Err(sanderling_updater::whole::on_its_own(command)
-        .args(arguments)
+    let mut command = sanderling_updater::whole::on_its_own(command);
+    Err(crate::profiles::on_current(&mut command)
+        // It may be an older one, which does not know the option. It has the same in the environment.
+        .args(arguments.filter(|argument| !argument.to_string_lossy().starts_with(crate::profiles::OPTION)))
         .exec()
         .into())
 }
@@ -195,8 +197,7 @@ pub fn was_no_try() {
     }
 }
 
-/// The same for an AppImage that starts itself once more, which counts again.
-#[cfg(target_os = "linux")]
+/// The same for an AppImage or an app that starts itself once more, which counts again.
 pub fn starts_again() {
     let program = std::env::current_exe().ok();
     if let Some((installation, version)) = program.as_deref().and_then(whole) {

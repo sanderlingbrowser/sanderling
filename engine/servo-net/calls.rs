@@ -6,6 +6,7 @@
 //! `sanderling_calls::relay`, but the same rules hold for them.
 
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use url::Url;
@@ -17,16 +18,27 @@ use crate::proxy::{self, Choice, Route};
 use crate::request_filter::allowed_addresses;
 
 static TLS: OnceLock<Arc<TlsConfig>> = OnceLock::new();
+/// Whether only what the system trusts counts, as it should outside of tests.
+static IS_STRICT: AtomicBool = AtomicBool::new(false);
 
 /// Nobody can make an exception for the certificate of such a server.
 pub(crate) fn use_certificates(certificates: CACertificates<'static>, ignores_errors: bool) {
+    let is_strict = !ignores_errors && matches!(certificates, CACertificates::Default);
     let manager = CertificateErrorOverrideManager::new();
-    TLS.get_or_init(|| Arc::new(create_tls_config(certificates, ignores_errors, manager)));
+    TLS.get_or_init(|| {
+        IS_STRICT.store(is_strict, Ordering::Release);
+        Arc::new(create_tls_config(certificates, ignores_errors, manager))
+    });
 }
 
 /// None before the network has started.
 pub fn tls_config() -> Option<Arc<TlsConfig>> {
     TLS.get().cloned()
+}
+
+/// For secrets of the user. None also if certificates are not checked, or others count as well.
+pub(crate) fn strict_tls_config() -> Option<Arc<TlsConfig>> {
+    tls_config().filter(|_| IS_STRICT.load(Ordering::Acquire))
 }
 
 /// Finds the addresses of a server that a page has named, like for any request. Blocks.

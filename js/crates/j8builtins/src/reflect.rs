@@ -25,7 +25,7 @@ impl Reflects {
     fn revocable<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let p = Self::create(a, args.at(0), args.at(1))?;
         let revoke = ObjectData {
-            kind: ObjectKind::NativeClosure(NativeClosure { f: Self::revoke, slots: alloc::vec![p.into()], constructor: false, constant: false }),
+            kind: ObjectKind::NativeClosure(NativeClosure { f: Self::revoke, slots: alloc::vec![p.into()], constructor: false, constant: false, quiet: None }),
             proto: Some(a.context.function_proto),
             ..ObjectData::default()
         }

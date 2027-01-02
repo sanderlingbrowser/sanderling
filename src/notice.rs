@@ -14,7 +14,7 @@ use crate::strip::{self, CROSS, TEXT_SIZE, draw_lines, rounded};
 use crate::text::{Fonts, Line};
 
 const PADDING: f64 = 16.0;
-const HEIGHT: f64 = 52.0;
+pub const HEIGHT: f64 = 52.0;
 const BUTTON: f64 = 30.0;
 const CLOSE: f64 = 28.0;
 const MARGIN: f64 = 12.0;

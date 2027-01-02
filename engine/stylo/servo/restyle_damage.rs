@@ -188,12 +188,22 @@ fn augmented_restyle_damage_rebuild_box(old: &ComputedValues, new: &ComputedValu
         || old.get_effects().filter.0.is_empty() != new.get_effects().filter.0.is_empty()
 }
 
+/// Sanderling: the ids of `<filter>` elements are collected along with the stacking contexts.
+fn asks_for_other_filters(old: &ComputedValues, new: &ComputedValues) -> bool {
+    use crate::values::computed::Filter;
+    let (old, new) = (old.get_effects(), new.get_effects());
+    let has_url = |filters: &[Filter]| filters.iter().any(|f| matches!(f, Filter::Url(_)));
+    (has_url(&new.filter.0) && old.filter != new.filter)
+        || (has_url(&new.backdrop_filter.0) && old.backdrop_filter != new.backdrop_filter)
+}
+
 fn augmented_restyle_damage_rebuild_stacking_context(
     old: &ComputedValues,
     new: &ComputedValues,
 ) -> bool {
     restyle_damage_rebuild_stacking_context(old, new)
         || old.guarantees_stacking_context() != new.guarantees_stacking_context()
+        || asks_for_other_filters(old, new)
 }
 
 fn compute_damage(old: &ComputedValues, new: &ComputedValues) -> ServoRestyleDamage {
@@ -248,10 +258,11 @@ impl ComputedValues {
         box_style.container_type & (ContainerType::SIZE | ContainerType::INLINE_SIZE)
     }
 
-    /// Sanderling: whether `mask-image` is anything but `none`.
+    /// Sanderling: whether `mask-image` or `mask-border-source` is anything but `none`.
     pub fn has_mask(&self) -> bool {
-        let images = &self.get_svg().mask_image.0;
-        images.iter().any(|image| *image != Image::None)
+        let svg = self.get_svg();
+        svg.mask_image.0.iter().any(|image| *image != Image::None)
+            || svg.mask_border_source != Image::None
     }
 }
 

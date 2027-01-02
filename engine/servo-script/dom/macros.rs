@@ -690,6 +690,8 @@ macro_rules! global_event_handlers(
         event_handler!(ratechange, GetOnratechange, SetOnratechange);
         event_handler!(reset, GetOnreset, SetOnreset);
         event_handler!(scrollend, GetOnscrollend, SetOnscrollend);
+        event_handler!(scrollsnapchange, GetOnscrollsnapchange, SetOnscrollsnapchange);
+        event_handler!(scrollsnapchanging, GetOnscrollsnapchanging, SetOnscrollsnapchanging);
         event_handler!(securitypolicyviolation, GetOnsecuritypolicyviolation, SetOnsecuritypolicyviolation);
         event_handler!(seeked, GetOnseeked, SetOnseeked);
         event_handler!(seeking, GetOnseeking, SetOnseeking);

@@ -468,6 +468,9 @@ slot {
   display: contents;
 }
 
+/* If this is the only rule for an element, its `::selection` has no style: see
+   `has_usual_selection` in style_resolver.rs, and `selection_color` in display_list/mod.rs, which
+   has the same color. */
 *::selection {
   background: rgba(176, 214, 255, 1.0);
 }

@@ -40,7 +40,7 @@ impl IDBRecord {
         rooted!(&in(cx) let mut value = UndefinedValue());
         key_type_to_jsval(cx, &record.key, key.handle_mut());
         key_type_to_jsval(cx, &record.primary_key, primary_key.handle_mut());
-        let data = postcard::from_bytes(&record.value).map_err(|_| Error::Data(None))?;
+        let data = structuredclone::from_stored(&record.value)?;
         structuredclone::read(cx, global, data, value.handle_mut())?;
 
         let object = reflect_dom_object(

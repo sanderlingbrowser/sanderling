@@ -749,6 +749,7 @@ impl DocumentFocusHandler {
     /// Sanderling: with the focus from a key or a script, the caret goes to the start of an editable
     /// element, unless it is in there already. Without it, the keys did nothing.
     fn put_caret_in_editing_host(&self, cx: &mut JSContext) {
+        self.window.Document().put_caret_in_edited_document(cx);
         let Some(host) = self
             .focused_area()
             .element()

@@ -447,6 +447,9 @@ pub struct Bound<'scope> {
 
 pub type ClosureFn = for<'scope, 'x> fn(&mut Scope<'scope, 'x>, JsObject<'scope>, Value<'scope>, &[Value<'scope>]) -> Result<Value<'scope>, Error>;
 
+/// What a getter, the first object, gives for the second, without a call. None if it takes one after all.
+pub type QuietFn = for<'scope> fn(JsObject<'scope>, JsObject<'scope>) -> Option<Value<'scope>>;
+
 #[derive(Collect)]
 #[collect(no_drop)]
 pub struct NativeClosure<'scope> {
@@ -458,6 +461,9 @@ pub struct NativeClosure<'scope> {
     /// It is a getter that always gives the same for an object, so that it need not be called again and again.
     #[collect(require_static)]
     pub constant: bool,
+    /// For a getter that only reads: it runs no script, throws nothing and never has the heap collected, so that it needs nothing of a call.
+    #[collect(require_static)]
+    pub quiet: Option<QuietFn>,
 }
 
 impl fmt::Debug for NativeClosure<'_> {

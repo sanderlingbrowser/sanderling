@@ -10,7 +10,7 @@ use crate::values::computed::url::ComputedUrl;
 use crate::values::computed::{LengthPercentage, NonNegativeLengthPercentage, Opacity};
 use crate::values::generics::svg as generic;
 pub use crate::values::specified::svg::{
-    ColorInterpolation, MaskComposite, MaskMode, MaskType, ShapeRendering, StrokeLinecap,
+    ColorInterpolation, MaskBorderMode, MaskComposite, MaskMode, MaskType, ShapeRendering, StrokeLinecap,
     StrokeLinejoin, TextAnchor,
 };
 

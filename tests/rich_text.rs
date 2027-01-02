@@ -261,6 +261,45 @@ fn rich_text_can_be_edited() {
     assert_eq!(text("paragraphs"), "one three\nfour蚊");
     assert_eq!(browser.evaluate("log.at(-1)"), "compositionend||蚊|true|");
 
+    // What the window does with Option+E and E on a Mac: it empties the text and then says what it
+    // has become. In a text field, and in an editor that puts nodes of its own in place.
+    browser.evaluate(
+        "document.body.insertAdjacentHTML('beforeend', `<input id=field value=a><p id=swapping contenteditable>b</p>`),
+         heard = [], field.addEventListener('input', () => heard.push(field.value)),
+         field.addEventListener('compositionend', () => heard.push('end ' + field.value)),
+         swapping.addEventListener('input', event => { if (event.data == '´') return;
+            swapping.replaceChildren(swapping.textContent); getSelection().selectAllChildren(swapping);
+            getSelection().collapseToEnd(); })",
+    );
+    for (id, before) in [("field", "a"), ("swapping", "b")] {
+        browser.evaluate(&format!("{id}.focus(), {id}.setSelectionRange?.(1, 1)"));
+        browser.press(NamedKey::End);
+        for _ in 0..2 {
+            browser.compose(CompositionState::Start, "");
+            browser.compose(CompositionState::Update, "´");
+            browser.compose(CompositionState::Update, "");
+            browser.compose(CompositionState::End, "é");
+        }
+        browser.type_text("c");
+        let value = browser.evaluate(&format!("{id}.value ?? {id}.textContent"));
+        assert_eq!(value, format!("{before}ééc"));
+    }
+    assert_eq!(
+        browser.evaluate("heard.slice(0, 4).join()"),
+        "a´,a,aé,end aé"
+    );
+    // One that ends with what it had, and one that is given up.
+    browser.evaluate("field.focus(), field.select()");
+    browser.compose(CompositionState::Start, "");
+    browser.compose(CompositionState::Update, "か");
+    browser.compose(CompositionState::End, "か");
+    browser.compose(CompositionState::Start, "");
+    browser.compose(CompositionState::Update, "k");
+    browser.compose(CompositionState::Update, "");
+    browser.compose(CompositionState::End, "");
+    assert_eq!(browser.evaluate("field.value"), "か");
+    browser.evaluate("field.remove(), swapping.remove()");
+
     // Selecting with the mouse, also from the empty space beside a line.
     browser.mouse(MouseButtonAction::Down, 310., 30.);
     browser.mouse(MouseButtonAction::Up, 5., 30.);
@@ -314,4 +353,126 @@ fn rich_text_can_be_edited() {
     browser.type_text("a");
     let line = browser.evaluate("JSON.stringify(line.textContent)");
     assert!(line.starts_with(r#""\na"#), "{line}");
+
+    // A simple box without a paragraph: Enter in the middle of a line, and keys for formats.
+    browser.evaluate(
+        "document.body.insertAdjacentHTML('beforeend', '<div id=box contenteditable></div>'),
+        box.focus()",
+    );
+    browser.type_text("abcdef");
+    for _ in 0..3 {
+        browser.press(NamedKey::ArrowLeft);
+    }
+    browser.press(NamedKey::Enter);
+    browser.type_text("x");
+    assert_eq!(html("box"), "<div>abc</div><div>xdef</div>");
+    browser.control("b");
+    browser.type_text("y");
+    browser.control("b");
+    browser.type_text("z");
+    assert_eq!(html("box"), "<div>abc</div><div>x<b>y</b>zdef</div>");
+
+    // Backspace after a line break takes only that, for scripts too.
+    browser.evaluate("box.innerHTML = 'foo<br>bar', getSelection().collapse(box.lastChild, 0)");
+    browser.evaluate("document.execCommand('delete')");
+    assert_eq!(text("box"), "foobar");
+
+    // After two lines are joined, the text looks like the line before.
+    browser.evaluate(
+        "box.innerHTML = '<p><b>one</b></p><p>two</p>',
+        getSelection().collapse(box.lastChild.firstChild, 0)",
+    );
+    browser.press(NamedKey::Backspace);
+    browser.type_text("a");
+    assert_eq!(html("box"), "<p><b>onea</b>two</p>");
+
+    // What is typed after a link is not a part of it.
+    browser.evaluate(
+        "box.innerHTML = '<p><a href=\"#\">link</a></p>',
+        getSelection().collapse(box.querySelector('a').firstChild, 4)",
+    );
+    browser.type_text(" ab");
+    assert_eq!(browser.evaluate("box.querySelector('a').textContent"), "link");
+    assert_eq!(text("box"), "link ab");
+
+    // The commands of a toolbar.
+    browser.evaluate(
+        "box.innerHTML = '<p>one</p><p>two</p>', getSelection().selectAllChildren(box)",
+    );
+    let command = |name: &str, value: &str| {
+        let script = format!("document.execCommand('{name}', false, '{value}')");
+        assert_eq!(browser.evaluate(&script), "true", "{name}");
+    };
+    command("insertUnorderedList", "");
+    assert_eq!(html("box"), "<ul><li>one</li><li>two</li></ul>");
+    assert_eq!(
+        browser.evaluate("document.queryCommandState('insertUnorderedList')"),
+        "true"
+    );
+    command("insertOrderedList", "");
+    assert_eq!(html("box"), "<ol><li>one</li><li>two</li></ol>");
+    browser.evaluate("box.innerHTML = '<p>one</p>', getSelection().selectAllChildren(box)");
+    command("formatBlock", "h2");
+    assert_eq!(html("box"), "<h2>one</h2>");
+    assert_eq!(
+        browser.evaluate("document.queryCommandValue('formatBlock')"),
+        "h2"
+    );
+    command("justifyCenter", "");
+    assert_eq!(
+        browser.evaluate("getComputedStyle(box.firstElementChild).textAlign"),
+        "center"
+    );
+
+    // Undo in ordinary text fields, word by word.
+    browser.evaluate(
+        "document.body.insertAdjacentHTML('beforeend', '<textarea id=area></textarea>'),
+        window.kinds = [],
+        area.addEventListener('input', event => kinds.push(event.inputType)),
+        area.focus()",
+    );
+    let value = || browser.evaluate("area.value");
+    browser.type_text("one two");
+    browser.press(NamedKey::Backspace);
+    browser.press(NamedKey::Backspace);
+    assert_eq!(value(), "one t");
+    browser.control("z");
+    assert_eq!(value(), "one two");
+    browser.control("z");
+    assert_eq!(value(), "one ");
+    browser.control("z");
+    assert_eq!(value(), "");
+    browser.control("z");
+    assert_eq!(value(), "");
+    browser.control("y");
+    browser.control("y");
+    assert_eq!(value(), "one two");
+    assert_eq!(browser.evaluate("kinds.at(-1)"), "historyRedo");
+    browser.control("a");
+    browser.type_text("x");
+    browser.control("z");
+    assert_eq!(value(), "one two");
+    assert_eq!(
+        browser.evaluate("area.selectionStart + ' ' + area.selectionEnd"),
+        "0 7"
+    );
+    // Another text from the page ends what can be undone.
+    browser.evaluate("area.value = 'new'");
+    browser.control("z");
+    assert_eq!(value(), "new");
+
+    // A whole document that is edited, in a frame as in older editors, without a click.
+    browser.evaluate(
+        "document.body.insertAdjacentHTML('beforeend', '<iframe id=frame></iframe>'),
+        frame.contentDocument.designMode = 'on',
+        frame.contentWindow.focus()",
+    );
+    browser.type_text("in");
+    browser.control("b");
+    browser.type_text("side");
+    assert_eq!(
+        browser.evaluate("frame.contentDocument.body.innerHTML"),
+        "in<b>side</b>"
+    );
+    assert_eq!(browser.evaluate("frame.contentDocument.designMode"), "on");
 }

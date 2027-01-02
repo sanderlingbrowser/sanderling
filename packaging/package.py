@@ -2,9 +2,12 @@
 the profile `preview`.
 
     python packaging/package.py VERSION [TARGET]
+    python packaging/package.py parts [TARGET]
 
 Needs cargo-about, and LLVM for llvm-readobj. Writes to target/package. The programs are signed if
-signing.py was run before. TARGET is one of TARGETS below, for x64 if there is none. That for ARM is
+signing.py was run before. `parts` makes only what does not need the browser, into target/parts: the
+licenses, the launcher and what removes the installation, and the program that packs. They take the
+longest here, so that can be done while the browser is built. TARGET is one of TARGETS below, for x64 if there is none. That for ARM is
 built on x64 too, with `--target`.
 """
 
@@ -24,6 +27,7 @@ import signing
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "target" / "package"
 UPDATER = ROOT / "target" / "updater"
+PARTS = ROOT / "target" / "parts"
 REPOSITORY = "https://github.com/sanderlingbrowser/sanderling"
 # What the files are called, and Microsoft's name for the processor.
 TARGETS = {"x86_64-pc-windows-msvc": ("windows-x64", "x64"), "aarch64-pc-windows-msvc": ("windows-arm64", "arm64")}
@@ -127,6 +131,9 @@ def native_licenses(target):
     sections.append(f"{'=' * 80}\nUnicode Common Locale Data Repository (CLDR)\n\n{cldr}\n")
     gabarito = (ROOT / "src/whats_new/gabarito.LICENSE").read_text(encoding="utf-8").strip()
     sections.append(f"{'=' * 80}\nGabarito, the font of the page with what is new\n\n{gabarito}\n")
+    for font, name in (("literata", "Literata"), ("atkinson", "Atkinson Hyperlegible")):
+        terms = (ROOT / f"src/reader/fonts/{font}.LICENSE").read_text(encoding="utf-8").strip()
+        sections.append(f"{'=' * 80}\n{name}, a font of the reader\n\n{terms}\n")
     words = (ROOT / "src/spelling/LICENSE.txt").read_text(encoding="utf-8").strip()
     sections.append(f"{'=' * 80}\nSCOWL, the words of the spelling checker\n\n{words}\n")
     return "\n".join(sections)
@@ -179,16 +186,30 @@ def check_stands_alone(program, processor):
         sys.exit(f"{program.name} needs {names}, which Windows does not come with")
 
 
-def updates(version, folder, name, target):
-    """Makes the setup program and the package for updates from the files of the zip."""
+def parts(target=None):
+    target = target or TARGET
+    shutil.rmtree(PARTS, ignore_errors=True)
+    PARTS.mkdir(parents=True)
     # The program that packs and signs runs here, the others where they are installed.
-    built, tools = UPDATER / target / "preview", UPDATER / "preview"
     build_updater("-p", "sanderling-updater", "--target", target)
     build_updater("-p", "sanderling-release")
+    for program in ("launcher", "uninstall"):
+        shutil.copy2(UPDATER / target / "preview" / f"sanderling-{program}.exe", PARTS)
+    shutil.copy2(UPDATER / "preview" / "sanderling-release.exe", PARTS)
+    licenses = run("cargo", "about", "generate", "--fail", "--target", target, "-c", "packaging/about.toml", "packaging/about.hbs")
+    (PARTS / "THIRD-PARTY-LICENSES.txt").write_text(
+        f"The filter lists are not part of the program. See lists/README.txt for theirs.\n\n"
+        f"{licenses}\n{native_licenses(target)}",
+        encoding="utf-8",
+    )
+
+
+def updates(version, folder, name, target):
+    """Makes the setup program and the package for updates from the files of the zip."""
     files = OUT / "installed"
     shutil.copytree(folder, files)
-    shutil.copy2(built / "sanderling-launcher.exe", files / "launcher.exe")
-    shutil.copy2(built / "sanderling-uninstall.exe", files / "uninstall.exe")
+    shutil.copy2(PARTS / "sanderling-launcher.exe", files / "launcher.exe")
+    shutil.copy2(PARTS / "sanderling-uninstall.exe", files / "uninstall.exe")
     readme = files / "README.txt"
     text = readme.read_text(encoding="utf-8")
     text = text.replace(about_signature(ZIP_ONLY), INSTALLED)
@@ -198,19 +219,19 @@ def updates(version, folder, name, target):
     # Before their checksums are taken: a signature changes the file.
     signing.sign(files / "launcher.exe", files / "uninstall.exe")
     package = OUT / f"{name}.tar.zst"
-    run(str(tools / "sanderling-release.exe"), "pack", str(files), str(package))
+    run(str(PARTS / "sanderling-release.exe"), "pack", str(files), str(package))
     build_updater(
         "-p", "sanderling-updater", "--bin", "sanderling-setup", "--target", target,
         SANDERLING_PACKAGE=str(package),
         SANDERLING_PACKAGE_VERSION=version,
     )
     setup = OUT / f"{name}-setup.exe"
-    shutil.copy2(built / "sanderling-setup.exe", setup)
+    shutil.copy2(UPDATER / target / "preview" / "sanderling-setup.exe", setup)
     signing.sign(setup)
-    for program in ("launcher", "uninstall", "setup"):
-        check_stands_alone(built / f"sanderling-{program}.exe", TARGETS[target][1])
+    for program in (files / "launcher.exe", files / "uninstall.exe", setup):
+        check_stands_alone(program, TARGETS[target][1])
     # For signing the announcement of the release.
-    shutil.copy2(tools / "sanderling-release.exe", OUT / "sanderling-release.exe")
+    shutil.copy2(PARTS / "sanderling-release.exe", OUT / "sanderling-release.exe")
     return setup, package
 
 
@@ -223,6 +244,8 @@ def main(version, target=None):
     system, processor = TARGETS[target]
     name = f"sanderling-{version}-{system}"
     folder = OUT / name
+    if not PARTS.exists():
+        parts(target)
     shutil.rmtree(OUT, ignore_errors=True)
     folder.mkdir(parents=True)
 
@@ -246,12 +269,7 @@ def main(version, target=None):
     shutil.copytree(ROOT / "lists", folder / "lists")
     (folder / "extensions").mkdir()
     shutil.copy2(ROOT / "packaging" / "extensions.txt", folder / "extensions" / "README.txt")
-    licenses = run("cargo", "about", "generate", "--fail", "--target", target, "-c", "packaging/about.toml", "packaging/about.hbs")
-    (folder / "THIRD-PARTY-LICENSES.txt").write_text(
-        f"The filter lists are not part of the program. See lists/README.txt for theirs.\n\n"
-        f"{licenses}\n{native_licenses(target)}",
-        encoding="utf-8",
-    )
+    shutil.copy2(PARTS / "THIRD-PARTY-LICENSES.txt", folder)
     (folder / "SOURCE.txt").write_text(
         source_note(version, f"{name}-source.zip"), encoding="utf-8"
     )
@@ -275,4 +293,7 @@ def main(version, target=None):
 if __name__ == "__main__":
     if len(sys.argv) not in (2, 3) or sys.argv[2:] and sys.argv[2] not in TARGETS:
         sys.exit(__doc__)
-    main(*sys.argv[1:])
+    if sys.argv[1] == "parts":
+        parts(*sys.argv[2:])
+    else:
+        main(*sys.argv[1:])

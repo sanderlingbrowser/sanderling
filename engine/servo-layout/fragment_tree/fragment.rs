@@ -298,7 +298,15 @@ impl Fragment {
         self.retrieve_box_fragment().map_or_else(
             || self.scrollable_overflow_for_parent(),
             |box_fragment| {
-                let mut area = box_fragment.with_style().scrollable_overflow();
+                let with_style = box_fragment.with_style();
+                // Changed for Sanderling: a bit more for boxes that don't scroll.
+                let flags = box_fragment.ensure_style_flags();
+                let mut area = match flags.intersects(
+                    BoxStyleFlags::ESTABLISHES_SCROLL_CONTAINER | BoxStyleFlags::IS_INLINE_BOX,
+                ) {
+                    true => with_style.scrollable_overflow(),
+                    false => with_style.scrolling_area_without_scrolling(),
+                };
                 area.origin -= box_fragment.padding_rect().origin.to_vector();
                 area
             },
@@ -394,36 +402,51 @@ impl Fragment {
     /// > edge” of the scroll container’s content.
     pub(crate) fn scrollable_overflow_padding_contribution_for_parent(
         &self,
+        container: &BoxFragment,
     ) -> Option<PhysicalRect<Au>> {
         match self {
-            // TODO: This should consider the box in pre-relative-adjusted position state.
-            Fragment::Box(fragment) | Fragment::Float(fragment)
-                if !fragment
-                    .ensure_style_flags()
-                    .intersects(BoxStyleFlags::IS_ABS_POS | BoxStyleFlags::IS_FIXED_POS) =>
-            {
-                Some(fragment.margin_rect())
-            },
-            Fragment::LayoutRoot(layout_root) => {
-                // Sanderling: in-flow layout roots contribute to their parent's scrollable
-                // overflow padding just like `Fragment::Box`, while abspos/fixed layout roots
-                // do not.
-                let inner = layout_root.inner_box_fragment();
-                if !inner
-                    .ensure_style_flags()
-                    .intersects(BoxStyleFlags::IS_ABS_POS | BoxStyleFlags::IS_FIXED_POS)
-                {
-                    Some(inner.margin_rect())
-                } else {
-                    None
-                }
-            },
             // Absolutely positioned elements do not affect scrollable overflow for parents.
-            Fragment::Box(..) | Fragment::Float(..) => None,
-            // TODO: This rectangle does not include extra size from overflowing inline items. As
-            // this measurement is concerned with the actual fragments, it's quite likely that this
-            // rectangle should include that.
-            Fragment::Positioning(fragment) => Some(fragment.base.rect()),
+            Fragment::Box(fragment) | Fragment::Float(fragment) => {
+                fragment.in_flow_margin_rect(container)
+            },
+            // Sanderling: in-flow layout roots contribute to their parent's scrollable
+            // overflow padding just like `Fragment::Box`, while abspos/fixed layout roots
+            // do not.
+            Fragment::LayoutRoot(layout_root) => {
+                layout_root.inner_box_fragment().in_flow_margin_rect(container)
+            },
+            // Sanderling: what is on a line can be longer than the line.
+            Fragment::Positioning(fragment) => {
+                let rect = fragment.base.rect();
+                let origin = rect.origin.to_vector();
+                let is_horizontal = container.style().writing_mode.is_horizontal();
+                let mut area = rect.to_box2d();
+                for child in &fragment.children {
+                    let of_child = match child {
+                        Fragment::Text(text) => Some(text.scrollable_overflow_for_parent()),
+                        _ => child.scrollable_overflow_padding_contribution_for_parent(container),
+                    };
+                    let Some(of_child) = of_child.map(|area| area.translate(origin).to_box2d())
+                    else {
+                        continue;
+                    };
+                    // The height of the line stays. Less than a pixel comes from rounding.
+                    let much = Au::from_px(1);
+                    if is_horizontal && area.min.x - of_child.min.x >= much {
+                        area.min.x = of_child.min.x;
+                    }
+                    if is_horizontal && of_child.max.x - area.max.x >= much {
+                        area.max.x = of_child.max.x;
+                    }
+                    if !is_horizontal && area.min.y - of_child.min.y >= much {
+                        area.min.y = of_child.min.y;
+                    }
+                    if !is_horizontal && of_child.max.y - area.max.y >= much {
+                        area.max.y = of_child.max.y;
+                    }
+                }
+                Some(area.to_rect())
+            },
             Fragment::AbsoluteOrFixedPositionedPlaceholder(_) => None,
             Fragment::Text(..) | Fragment::Image(..) | Fragment::IFrame(..) => {
                 Some(self.base()?.rect())

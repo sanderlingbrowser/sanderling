@@ -51,6 +51,8 @@ use profile_traits::{
     mem as profile_mem, time as profile_time,
 };
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+#[cfg(feature = "webgl")]
+use servo_canvas_traits::webgl::WebGLChan;
 use script_bindings::callback::{OwnerWindow, RootedCallback, TracedCallback};
 use script_bindings::cell::{DomRefCell, RefMut};
 use script_bindings::domstring::TracedDOMString;
@@ -896,9 +898,8 @@ impl GlobalScope {
             let _ = self.script_to_constellation_chan().send(
                 ScriptToConstellationMessage::ScheduleBroadcast(*router_id, msg),
             );
-        } else {
-            panic!("Attemps to broadcast a message via global not managing any channels.");
         }
+        // Changed for Sanderling: the channels of a prepared page can be gone when it is opened.
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-broadcastchannel-postmessage>
@@ -1694,7 +1695,6 @@ impl GlobalScope {
                     BlobData::Memory(v) => v.len() as u64,
                     BlobData::Sliced(_, _) => panic!("Blob ancestry should be only one level."),
                 };
-                let parent_size = rel_pos.to_abs_range(parent_size as usize).len() as u64;
                 let blob_info = blob_state
                     .get_mut(blob_id)
                     .expect("Blob whose url is requested is unknown.");
@@ -1719,8 +1719,13 @@ impl GlobalScope {
     ) -> Uuid {
         let origin = self.origin().immutable().clone();
 
+        // Sanderling: the file manager does not know how long a parent is that is itself a part.
+        let range = rel_pos.to_abs_range(parent_len as usize);
+        let size = range.len() as u64;
+        let range = RelativePos::from_opts(Some(range.start as i64), Some(range.end as i64));
+
         let (tx, rx) = profile_generic_channel::channel(self.time_profiler_chan().clone()).unwrap();
-        let msg = FileManagerThreadMsg::AddSlicedURLEntry(*parent_file_id, *rel_pos, tx, origin);
+        let msg = FileManagerThreadMsg::AddSlicedURLEntry(*parent_file_id, range, tx, origin);
         self.send_to_file_manager(msg);
         match rx.recv().expect("File manager thread is down.") {
             Ok(new_id) => {
@@ -1728,7 +1733,7 @@ impl GlobalScope {
                     new_id,
                     None,
                     None,
-                    rel_pos.to_abs_range(parent_len as usize).len() as u64,
+                    size,
                 ));
 
                 // Return the indirect id reference
@@ -2318,6 +2323,14 @@ impl GlobalScope {
             return u64::MAX;
         }
         receiver.recv().unwrap_or(u64::MAX)
+    }
+
+    /// Added for Sanderling, see [`Window::when_opened`]. Workers only start when the page is opened.
+    pub(crate) fn when_opened(&self, act: impl FnOnce() + 'static) {
+        match self.downcast::<Window>() {
+            Some(window) => window.when_opened(act),
+            None => act(),
+        }
     }
 
     /// Added for Sanderling: where the page is, or the page of the worker, for its cookies.
@@ -3048,6 +3061,17 @@ impl GlobalScope {
             return worker_global_scope.online();
         }
         ScriptThread::online()
+    }
+
+    /// Sanderling: the way to WebGL, for pages and workers.
+    #[cfg(feature = "webgl")]
+    pub(crate) fn webgl_chan(&self) -> Option<WebGLChan> {
+        if let Some(window) = self.downcast::<Window>() {
+            return window.webgl_chan();
+        }
+        // The page's end takes its contexts away. Those that a worker makes after that would stay.
+        let worker = self.downcast::<WorkerGlobalScope>()?;
+        (!worker.is_closing()).then(|| worker.webgl_chan())?
     }
 
     #[cfg(feature = "webgpu")]

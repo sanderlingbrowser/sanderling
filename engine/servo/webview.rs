@@ -20,7 +20,7 @@ use embedder_traits::{
 };
 use euclid::{Scale, Size2D};
 use image::RgbaImage;
-use log::debug;
+use log::{debug, warn};
 use paint_api::WebViewTrait;
 use paint_api::rendering_context::RenderingContext;
 use servo_base::Epoch;
@@ -162,6 +162,7 @@ pub(crate) struct WebViewInner {
 impl Drop for WebViewInner {
     fn drop(&mut self) {
         net::written_pages::forget(self.id);
+        net::prepared::give_up(self.id);
         self.servo
             .constellation_proxy()
             .send(EmbedderToConstellationMessage::CloseWebView(self.id));
@@ -179,6 +180,11 @@ impl WebView {
         let id = WebViewId::new(painter_id);
         if let Some(html) = builder.html {
             net::written_pages::set(id, html);
+        }
+        if builder.prepared_from.is_some() &&
+            let Some(url) = &builder.url
+        {
+            net::prepared::begin(id, &ServoUrl::from_url(url.clone()));
         }
         let webview = Self(Rc::new(RefCell::new(WebViewInner {
             id,
@@ -240,6 +246,7 @@ impl WebView {
             webview_id: webview.id(),
             viewport_details,
             user_content_manager_id,
+            prepared_from: builder.prepared_from,
         };
 
         // There are two possibilities here. Either the WebView is a new toplevel
@@ -457,6 +464,31 @@ impl WebView {
     }
 
     /// Whether or not this [`WebView`] currently has system focus.
+    /// Sanderling: whether a page loaded with [`WebViewBuilder::prepared`] may be opened. If not, the
+    /// link has to be followed in the ordinary way.
+    pub fn is_prepared_page_sound(&self) -> bool {
+        net::prepared::is_sound(self.id()) && storage::is_prepared_sound(self.id())
+    }
+
+    /// Sanderling: the user has opened the page that was loaded with [`WebViewBuilder::prepared`].
+    pub fn open_prepared(&self) {
+        net::prepared::open(self.id());
+        self.inner()
+            .servo
+            .constellation_proxy()
+            .send(EmbedderToConstellationMessage::OpenPrepared(self.id()));
+    }
+
+    /// Sanderling: the page is left for one in another webview, and is only kept for going back, or
+    /// it is not any more. `notify_left_pages_gone` tells when it can't be kept: then this webview is
+    /// of no use.
+    pub fn set_left(&self, is_left: bool) {
+        self.inner()
+            .servo
+            .constellation_proxy()
+            .send(EmbedderToConstellationMessage::SetWebViewLeft(self.id(), is_left));
+    }
+
     pub fn focused(&self) -> bool {
         self.inner().focused
     }
@@ -583,6 +615,15 @@ impl WebView {
         self.servo()
             .paint()
             .show_webview(self.id())
+            .expect("BUG: invalid WebView instance");
+    }
+
+    /// Sanderling: shows this [`WebView`] and hides another of the same [`RenderingContext`]. The page
+    /// of that stays in sight until this one has something to see.
+    pub fn show_in_place_of(&self, before: &WebView) {
+        self.servo()
+            .paint()
+            .replace_webview(before.id(), self.id())
             .expect("BUG: invalid WebView instance");
     }
 
@@ -1013,7 +1054,7 @@ impl WebView {
                 })
             },
             EmbedderControlRequest::FilePicker { .. } => {
-                unreachable!("This message should be routed through the FileManagerThread")
+                return warn!("Files are asked for through the FileManagerThread");
             },
             EmbedderControlRequest::Tooltip(tooltip_request) => {
                 EmbedderControl::Tooltip(TooltipControl {
@@ -1283,6 +1324,7 @@ pub struct WebViewBuilder {
     url: Option<Url>,
     hidpi_scale_factor: Scale<f32, DeviceIndependentPixel, DevicePixel>,
     is_paper: bool,
+    prepared_from: Option<(WebViewId, ServoUrl)>,
     html: Option<String>,
     create_new_webview_responder: Option<AutomaticResponder<Option<NewWebViewDetails>>>,
     user_content_manager: Option<Rc<UserContentManager>>,
@@ -1306,6 +1348,7 @@ impl WebViewBuilder {
             url: None,
             hidpi_scale_factor: Scale::new(1.0),
             is_paper: false,
+            prepared_from: None,
             html: None,
             delegate: Rc::new(DefaultWebViewDelegate),
             create_new_webview_responder: None,
@@ -1360,6 +1403,22 @@ impl WebViewBuilder {
     /// Sanderling: lay the page out for printing, with the styles for `print`.
     pub fn for_paper(mut self) -> Self {
         self.is_paper = true;
+        self
+    }
+
+    /// Sanderling: load the page before anybody has opened it. What it writes and sends waits for
+    /// [`WebView::open_prepared`], and is lost if the webview goes before. `from` is the page with the
+    /// link, which has to be of the same origin. With `tells_only_origin` the address of that page
+    /// stays between the user and the browser, as the page wants it.
+    pub fn prepared(mut self, from: &WebView, tells_only_origin: bool) -> Self {
+        self.prepared_from = from.url().map(|mut url| {
+            if tells_only_origin {
+                url.set_path("");
+                url.set_query(None);
+                url.set_fragment(None);
+            }
+            (from.id(), ServoUrl::from_url(url))
+        });
         self
     }
 

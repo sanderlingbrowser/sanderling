@@ -19,11 +19,11 @@ use crate::id::*;
 use crate::{
     BindGroupDescriptor, BindGroupLayoutDescriptor, BufferAccessError, BufferDescriptor,
     BufferUpdate, CommandBufferDescriptor, CommandEncoderCommand, CommandEncoderDescriptor,
-    ComputePassEncoderCommand, ComputePipelineDescriptor, ContextConfiguration, DeviceDescriptor,
+    Commands, ComputePipelineDescriptor, ContextConfiguration, DeviceDescriptor,
     Error, ErrorFilter, Extent3d, HostMap, Label, Mapping,
-    PassTimestampWrites, PipelineLayoutDescriptor, QuerySetDescriptor, RenderBundleDescriptor,
-    RenderBundleEncoderCommand, RenderBundleEncoderDescriptor, RenderPassColorAttachment,
-    RenderPassDepthStencilAttachment, RenderPassEncoderCommand, RenderPipelineDescriptor,
+    Pass, PassTimestampWrites, PipelineLayoutDescriptor, QuerySetDescriptor, RenderBundleDescriptor,
+    RenderBundleEncoderDescriptor, RenderPassColorAttachment,
+    RenderPassDepthStencilAttachment, RenderPipelineDescriptor,
     RequestAdapterOptions, SamplerDescriptor, ShaderCompilationInfo, TexelCopyBufferLayout,
     TexelCopyTextureInfo, TextureDescriptor, TextureViewDescriptor, WebGPUAdapter,
     WebGPUAdapterResponse, WebGPUComputePipelineResponse, WebGPUContextId, WebGPUDeviceResponse,
@@ -205,17 +205,18 @@ pub enum WebGPURequest {
         queue_id: QueueId,
         pipeline_id: PipelineId,
     },
+    /// Sanderling: from [`Requests::send_command`](crate::Requests::send_command).
+    PassCommands {
+        pass: Pass,
+        device_id: DeviceId,
+        commands: Commands,
+    },
     // Compute Pass
     BeginComputePass {
         command_encoder_id: CommandEncoderId,
         compute_pass_id: ComputePassEncoderId,
         label: Label<'static>,
         timestamp_writes: Option<PassTimestampWrites>,
-        device_id: DeviceId,
-    },
-    ComputePassCommand {
-        compute_pass_id: ComputePassEncoderId,
-        compute_command: ComputePassEncoderCommand,
         device_id: DeviceId,
     },
     EndComputePass {
@@ -231,11 +232,6 @@ pub enum WebGPURequest {
         depth_stencil_attachment: Option<RenderPassDepthStencilAttachment>,
         timestamp_writes: Option<PassTimestampWrites>,
         occlusion_query_set: Option<QuerySetId>,
-        device_id: DeviceId,
-    },
-    RenderPassCommand {
-        render_pass_id: RenderPassEncoderId,
-        render_command: RenderPassEncoderCommand,
         device_id: DeviceId,
     },
     EndRenderPass {
@@ -330,11 +326,6 @@ pub enum WebGPURequest {
         device_id: DeviceId,
         render_bundle_encoder_id: RenderBundleEncoderId,
         desc: RenderBundleEncoderDescriptor<'static>,
-    },
-    RenderBundleEncoderCommand {
-        render_bundle_encoder_id: RenderBundleEncoderId,
-        render_command: RenderBundleEncoderCommand,
-        device_id: DeviceId,
     },
     DropRenderBundleEncoder(RenderBundleEncoderId),
 }

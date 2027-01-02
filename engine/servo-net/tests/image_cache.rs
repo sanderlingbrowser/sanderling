@@ -50,7 +50,7 @@ impl FontResolver for DummyFontResolver {
 fn create_test_image_cache() -> (Arc<dyn ImageCache>, Receiver<PipelineId>) {
     let (sender, receiver) = unbounded();
     let paint_api = CrossProcessPaintApi::dummy_with_callback(Some(Box::new(move |msg| {
-        if let PaintMessage::GenerateImageKeysForPipeline(_, pipeline_id) = msg {
+        if let PaintMessage::GenerateImageKeysForPipeline(_, pipeline_id, _) = msg {
             let _ = sender.send(pipeline_id);
         }
     })));

@@ -49,7 +49,7 @@ use crate::dom::node::NodeTraits;
 use crate::dom::offscreencanvasrenderingcontext2d::OffscreenCanvasRenderingContext2D;
 use crate::dom::promise::Promise;
 #[cfg(feature = "webgl")]
-use crate::dom::types::{WebGLRenderingContext, Window};
+use crate::dom::types::WebGLRenderingContext;
 #[cfg(feature = "webgpu")]
 use crate::dom::webgpu::gpucanvascontext::GPUCanvasContext;
 #[cfg(feature = "webgl")]
@@ -126,7 +126,15 @@ impl OffscreenCanvas {
         // TODO: `bitmaprenderer`.
         match &*self.context.borrow() {
             Some(OffscreenRenderingContext::Context2d(context)) => {
-                context.send_canvas_command_immediate(CanvasCommand::Present(image_key));
+                context.send_canvas_command_immediate(CanvasCommand::Present(image_key, proof));
+            },
+            #[cfg(feature = "webgl")]
+            Some(OffscreenRenderingContext::WebGL(context)) => {
+                context.present_in_image(image_key, proof)
+            },
+            #[cfg(feature = "webgl")]
+            Some(OffscreenRenderingContext::WebGL2(context)) => {
+                context.base_context().present_in_image(image_key, proof)
             },
             #[cfg(feature = "webgpu")]
             Some(OffscreenRenderingContext::WebGPU(context)) => {
@@ -275,11 +283,7 @@ impl OffscreenCanvas {
         let canvas =
             RootedHTMLCanvasElementOrOffscreenCanvas::OffscreenCanvas(DomRoot::from_ref(self));
         let size = self.get_size();
-        self.global()
-            .downcast::<Window>()
-            .and_then(|window| {
-                WebGLRenderingContext::new(cx, window, &canvas, WebGLVersion::WebGL1, size, attrs)
-            })
+        WebGLRenderingContext::new(cx, &self.global(), &canvas, WebGLVersion::WebGL1, size, attrs)
             .map(|context| {
                 // Step 2. If context is null, then return null;
                 // otherwise set this's context mode to webgl or webgl2.
@@ -315,9 +319,7 @@ impl OffscreenCanvas {
         let canvas =
             RootedHTMLCanvasElementOrOffscreenCanvas::OffscreenCanvas(DomRoot::from_ref(self));
         let size = self.get_size();
-        self.global()
-            .downcast::<Window>()
-            .and_then(|window| WebGL2RenderingContext::new(cx, window, &canvas, size, attrs))
+        WebGL2RenderingContext::new(cx, &self.global(), &canvas, size, attrs)
             .map(|context| {
                 // Step 2. If context is null, then return null;
                 // otherwise set this's context mode to webgl or webgl2.

@@ -36,8 +36,8 @@ function drawing(kind) {
   return svg;
 }
 
-/** "0.1.0-preview.30" as people say it. */
-const spoken = (version) => version.replace(/^.*-preview\./, "Preview ");
+/** "0.1.0-preview.30" and "0.2.0" as people say them. */
+const spoken = (version) => version.replace(/^.*-preview\./, "Preview ").replace(/^(\d+\.\d+)\.0$/, "Sanderling $1");
 
 function version(note, hasTitle) {
   const items = note.items.map(([kind, title, text]) =>

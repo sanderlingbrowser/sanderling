@@ -1,8 +1,17 @@
-// node join.js chromium|ours zoom|meet|teams LINK
+// node join.js chromium|plain|ours zoom|meet|teams LINK
 const { chromium } = require('playwright');
 const fs = require('fs'), path = require('path');
 const [, , which, service, link] = process.argv;
 const NAME = which === 'ours' ? 'Sanderling test' : 'Chromium test';
+// Chromium with our name and without what we lack, so that sites give both the same code.
+const USER_AGENT = 'Mozilla/5.0 (X11; Linux x86_64; rv:153.0) Gecko/20100101 Servo/0.9.0 Sanderling/0.1.0 Firefox/153.0';
+const LACKS = `for (const name of ['VideoFrame', 'VideoDecoder', 'VideoEncoder', 'AudioData', 'AudioDecoder', 'AudioEncoder', 'EncodedVideoChunk', 'MediaStreamTrackProcessor', 'MediaStreamTrackGenerator', 'VideoTrackGenerator', 'RTCRtpScriptTransform', 'WebTransport', 'CaptureController', 'documentPictureInPicture', 'chrome', 'NavigatorUAData']) delete self[name];
+  delete (self.Navigator ?? self.WorkerNavigator).prototype.userAgentData;
+  for (const type of [self.HTMLCanvasElement, self.OffscreenCanvas]) if (type) {
+    const real = type.prototype.getContext;
+    type.prototype.getContext = function (name, options) { return real.call(this, name, options && { ...options, failIfMajorPerformanceCaveat: false }); };
+  }
+`;
 const started = Date.now();
 const say = (kind, text = '') => console.log(`${((Date.now() - started) / 1000).toFixed(1)} ${kind} ${String(text).slice(0, 1600)}`);
 // Playwright throws when a frame goes at the wrong moment.
@@ -20,9 +29,12 @@ const place = address => { try { const url = new URL(address); return url.host +
     context = await browser.newContext();
   } else {
     browser = await chromium.launch({ headless: false, args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] });
-    context = await browser.newContext();
+    context = await browser.newContext(which === 'plain' ? { userAgent: USER_AGENT } : {});
   }
   await context.addInitScript({ path: path.join(__dirname, 'spy.js') });
+  // It goes into workers too, and needs its own text for that.
+  const canvases = (which === 'plain' ? LACKS : '') + fs.readFileSync(path.join(__dirname, 'canvases.js'), 'utf8');
+  await context.addInitScript(`{ const SPY_SOURCE = ${JSON.stringify(canvases)}; ${canvases} }`);
   const hosts = new Set();
   const watch = page => {
     page.on('console', message => {
@@ -148,7 +160,7 @@ const place = address => { try { const url = new URL(address); return url.host +
       if (number) {
         // The button does nothing here, so open the page that it leads to.
         await page.goto(`https://app.zoom.us/wc/join/${number[1]}${number[2] || ''}`, { timeout: 60000, waitUntil: 'domcontentloaded' }).catch(error => say('goto', error.message.slice(0, 200)));
-        await wait(15);
+        await wait(25);
       }
       await look('name');
       await press(['i agree', '^agree$'], 3);

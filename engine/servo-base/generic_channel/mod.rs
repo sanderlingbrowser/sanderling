@@ -506,6 +506,21 @@ where
         );
     }
 
+    /// Sanderling: like [`Self::route_to`], but on the thread of [`ROUTER`]. So `callback` must never
+    /// wait for anything.
+    pub fn route_at_once_to(self, mut callback: impl FnMut(Result<T, SendError>) + Send + 'static)
+    where
+        T: Send + 'static,
+    {
+        let GenericReceiverVariants::Ipc(receiver) = self.0 else {
+            unreachable!("Page processes only have IPC channels");
+        };
+        ROUTER.add_typed_route(
+            receiver,
+            Box::new(move |message| callback(message.map_err(SendError::from))),
+        );
+    }
+
     /// Route to a crossbeam receiver, preserving any errors.
     ///
     /// For `Crossbeam` receivers this is a no-op, while for `Ipc` receivers

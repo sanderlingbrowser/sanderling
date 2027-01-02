@@ -98,7 +98,6 @@ use servo_media::ServoMedia;
 use servo_url::ImmutableOrigin;
 use servo_url::outside::OutsideLink;
 use servo_media::player::context::GlContext;
-use servo_wakelock::DefaultWakeLockDelegate;
 use storage::new_storage_threads;
 use storage_traits::StorageThreads;
 #[cfg(feature = "multiprocess")]
@@ -568,7 +567,7 @@ impl ServoInner {
                 let origin = url.origin().ascii_serialization().into_owned();
                 servo_constellation::forget_machine_code_at_request_of(&origin);
             },
-            NetToEmbedderMsg::ClearStorageForOrigin(url, is_private) => {
+            NetToEmbedderMsg::ClearStorageForOrigin(url, is_private, done) => {
                 // The origin is derived here from the net-authenticated response URL, never from a
                 // value the page supplied. Clear-Site-Data "storage" is scoped per origin, so a
                 // sibling subdomain's storage is left alone (unlike cookies, which are domain-wide).
@@ -581,6 +580,7 @@ impl ServoInner {
                         is_private,
                     );
                 }
+                let _ = done.send(());
             },
         }
     }
@@ -596,6 +596,12 @@ impl ServoInner {
             EmbedderMsg::Status(webview_id, status_text) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview.set_status_text(status_text);
+                }
+            },
+            EmbedderMsg::LinkToPrepare(webview_id, link) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    let link = link.map(|(url, tells_only_origin)| (url.into_url(), tells_only_origin));
+                    webview.delegate().notify_link_to_prepare(webview, link);
                 }
             },
             EmbedderMsg::ChangePageTitle(webview_id, title) => {
@@ -701,6 +707,13 @@ impl ServoInner {
                     webview.set_pasted_files(Vec::new());
                     let request = ClipboardFilesRequest::new(webview.clone(), result_sender);
                     webview.clipboard_delegate().get_files(webview, request);
+                }
+            },
+            EmbedderMsg::GetClipboardHtml(webview_id, result_sender) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview
+                        .clipboard_delegate()
+                        .get_html(webview, StringRequest::from(result_sender));
                 }
             },
             EmbedderMsg::CheckSpelling(webview_id, words, answer) => {
@@ -1102,11 +1115,13 @@ impl ServoInner {
                 request_id,
                 servo_url,
                 is_top_level,
+                is_plain,
             ) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     let request = NavigationRequest {
                         url: servo_url.into_url(),
                         is_top_level,
+                        is_plain,
                         pipeline_id,
                         request_id,
                         constellation_proxy: self.constellation_proxy.clone(),
@@ -1781,7 +1796,7 @@ fn create_constellation(
         canvas_fronts: paint.canvas_fronts(),
         async_runtime,
         privileged_urls,
-        wake_lock_provider: Box::new(DefaultWakeLockDelegate),
+        wake_lock_provider: Box::new(Screen),
     };
 
     let layout_factory = Arc::new(LayoutFactoryImpl());
@@ -2241,4 +2256,26 @@ fn register_system_memory_reporter_for_event_loop(
             format!("system-content-{}", std::process::id()),
             Reporter(callback),
         ));
+}
+
+/// Added for Sanderling: called with whether the screen has to stay on, as somebody watches a film
+/// or is in a call. Servo's own way asks nobody, and neither does a browser that agents drive.
+pub static KEEP_SCREEN_ON: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
+
+struct Screen;
+
+impl embedder_traits::WakeLockDelegate for Screen {
+    fn acquire(&self, _: embedder_traits::WakeLockType) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some(keep) = KEEP_SCREEN_ON.get() {
+            keep(true);
+        }
+        Ok(())
+    }
+
+    fn release(&self, _: embedder_traits::WakeLockType) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some(keep) = KEEP_SCREEN_ON.get() {
+            keep(false);
+        }
+        Ok(())
+    }
 }

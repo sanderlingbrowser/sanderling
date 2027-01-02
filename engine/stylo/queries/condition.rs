@@ -146,6 +146,87 @@ where
         .ok()
 }
 
+/// Added for Sanderling: whose custom properties a `style()` condition is about.
+#[derive(Clone, Copy)]
+pub enum StyleQueryTarget<'a> {
+    /// Those of the container, in `@container`.
+    Container,
+    /// Those of the element itself, in `if()`.
+    Element(&'a custom_properties::ComputedSubstitutionFunctions),
+}
+
+thread_local! {
+    /// Whether a value is being resolved for a condition, so that values that refer to
+    /// themselves end.
+    static IS_RESOLVING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl<'a> StyleQueryTarget<'a> {
+    /// The value of the custom property.
+    pub(super) fn get(
+        &self,
+        registration: &PropertyDescriptors,
+        name: &custom_properties::Name,
+        stylist: &Stylist,
+        ctx: &'a computed::Context,
+        attribute_tracker: &mut AttributeTracker,
+    ) -> Option<Cow<'a, ComputedRegisteredValue>> {
+        let functions = match *self {
+            Self::Container => {
+                return ctx
+                    .inherited_custom_properties()
+                    .get(registration, name)
+                    .map(Cow::Borrowed);
+            },
+            Self::Element(functions) => functions,
+        };
+        let value = functions.get_var(registration, name)?;
+        let Some(unresolved) = value.as_universal().filter(|v| v.has_references()) else {
+            return Some(Cow::Borrowed(value));
+        };
+        // Custom properties are being worked out, and this one's turn comes later.
+        if IS_RESOLVING.replace(true) {
+            return None;
+        }
+        let css = substitution::substitute(
+            unresolved,
+            /* property_id */ None,
+            functions,
+            stylist,
+            ctx,
+            attribute_tracker,
+        )
+        .ok()
+        .and_then(|result| {
+            custom_properties::compute_value(
+                &result.css,
+                &unresolved.url_data,
+                registration,
+                ctx,
+                result.attr_taint,
+                /* property_id */ None,
+            )
+            .ok()
+        });
+        IS_RESOLVING.set(false);
+        css.map(Cow::Owned)
+    }
+
+    /// The functions that values inside of the condition are substituted with.
+    pub(super) fn substitution_functions(
+        &self,
+        ctx: &computed::Context,
+    ) -> Cow<'a, custom_properties::ComputedSubstitutionFunctions> {
+        match *self {
+            Self::Container => Cow::Owned(custom_properties::ComputedSubstitutionFunctions::new(
+                Some(ctx.inherited_custom_properties().clone()),
+                None,
+            )),
+            Self::Element(functions) => Cow::Borrowed(functions),
+        }
+    }
+}
+
 /// https://drafts.csswg.org/css-conditional-5/#typedef-style-query
 #[derive(Clone, Debug, MallocSizeOf, PartialEq, ToShmem)]
 pub enum StyleQuery {
@@ -218,7 +299,8 @@ impl StyleQuery {
         crate::pref!("layout.css.style-queries.enabled") && feature_type == FeatureType::Container
     }
 
-    fn parse(
+    /// Parses what is inside of `style()`.
+    pub(crate) fn parse(
         context: &ParserContext,
         input: &mut Parser,
         feature_type: FeatureType,
@@ -249,29 +331,43 @@ impl StyleQuery {
         Err(feature_error)
     }
 
-    fn matches(
+    /// Whether the condition is true.
+    pub(crate) fn matches(
         &self,
         ctx: &computed::Context,
+        target: StyleQueryTarget,
         attribute_tracker: &mut AttributeTracker,
     ) -> KleeneValue {
-        ctx.builder
-            .add_flags(ComputedValueFlags::DEPENDS_ON_CONTAINER_STYLE_QUERY);
+        if matches!(target, StyleQueryTarget::Container) {
+            ctx.builder
+                .add_flags(ComputedValueFlags::DEPENDS_ON_CONTAINER_STYLE_QUERY);
+        }
         match *self {
-            StyleQuery::Feature(ref f) => f.matches(ctx, attribute_tracker),
-            StyleQuery::Not(ref c) => !c.matches(ctx, attribute_tracker),
-            StyleQuery::InParens(ref c) => c.matches(ctx, attribute_tracker),
+            StyleQuery::Feature(ref f) => f.matches(ctx, target, attribute_tracker),
+            StyleQuery::Not(ref c) => !c.matches(ctx, target, attribute_tracker),
+            StyleQuery::InParens(ref c) => c.matches(ctx, target, attribute_tracker),
             StyleQuery::Operation(ref conditions, op) => {
                 debug_assert!(!conditions.is_empty(), "We never create an empty op");
                 match op {
                     Operator::And => KleeneValue::any_false(conditions.iter(), |c| {
-                        c.matches(ctx, attribute_tracker)
+                        c.matches(ctx, target, attribute_tracker)
                     }),
                     Operator::Or => {
-                        KleeneValue::any(conditions.iter(), |c| c.matches(ctx, attribute_tracker))
+                        KleeneValue::any(conditions.iter(), |c| c.matches(ctx, target, attribute_tracker))
                     },
                 }
             },
             StyleQuery::GeneralEnclosed(_) => KleeneValue::Unknown,
+        }
+    }
+
+    /// Calls `f` for each feature that is asked for.
+    pub(crate) fn for_each_feature<'q>(&'q self, f: &mut dyn FnMut(&'q StyleFeature)) {
+        match self {
+            Self::Feature(feature) => f(feature),
+            Self::GeneralEnclosed(_) => {},
+            Self::InParens(c) | Self::Not(c) => c.for_each_feature(f),
+            Self::Operation(c, _) => c.iter().for_each(|c| c.for_each_feature(f)),
         }
     }
 
@@ -349,11 +445,30 @@ impl StyleFeature {
     fn matches(
         &self,
         ctx: &computed::Context,
+        target: StyleQueryTarget,
         attribute_tracker: &mut AttributeTracker,
     ) -> KleeneValue {
         match self {
-            Self::Plain(plain) => plain.matches(ctx, attribute_tracker),
-            Self::Range(range) => range.evaluate(ctx, attribute_tracker),
+            Self::Plain(plain) => plain.matches(ctx, target, attribute_tracker),
+            Self::Range(range) => range.evaluate(ctx, target, attribute_tracker),
+        }
+    }
+
+    /// Calls `name` for each custom property that is asked for, and `value` for each value that
+    /// can have references.
+    pub(crate) fn for_each_dependency<'q>(
+        &'q self,
+        name: &mut dyn FnMut(custom_properties::Name),
+        value: &mut dyn FnMut(&'q custom_properties::SpecifiedValue),
+    ) {
+        match self {
+            Self::Plain(plain) => {
+                name(plain.name.clone());
+                if let StyleFeatureValue::Value(Some(ref v)) = plain.value {
+                    value(v);
+                }
+            },
+            Self::Range(range) => range.for_each_dependency(name, value),
         }
     }
 
@@ -426,13 +541,11 @@ impl StyleFeaturePlain {
         registration: &PropertyDescriptors,
         stylist: &Stylist,
         ctx: &computed::Context,
+        target: StyleQueryTarget,
         attribute_tracker: &mut AttributeTracker,
         current_value: Option<&ComputedRegisteredValue>,
     ) -> bool {
-        let substitution_functions = custom_properties::ComputedSubstitutionFunctions::new(
-            Some(ctx.inherited_custom_properties().clone()),
-            None,
-        );
+        let substitution_functions = target.substitution_functions(ctx);
         let substitution::SubstitutionResult { css, attr_taint } = match substitution::substitute(
             value,
             /* property_id */ None,
@@ -442,7 +555,10 @@ impl StyleFeaturePlain {
             attribute_tracker,
         ) {
             Ok(sub) => sub,
-            Err(_) => return current_value.is_none(),
+            Err(_) => {
+                // In if(), a comparison with a value that is invalid is false.
+                return matches!(target, StyleQueryTarget::Container) && current_value.is_none();
+            },
         };
         if registration.is_universal() {
             return match current_value {
@@ -467,6 +583,7 @@ impl StyleFeaturePlain {
     fn matches(
         &self,
         ctx: &computed::Context,
+        target: StyleQueryTarget,
         attribute_tracker: &mut AttributeTracker,
     ) -> KleeneValue {
         // FIXME(emilio): Confirm this is the right style to query.
@@ -475,12 +592,11 @@ impl StyleFeaturePlain {
             .stylist
             .expect("container queries should have a stylist around");
         let registration = stylist.get_custom_property_registration(&self.name);
-        let current_value = ctx
-            .inherited_custom_properties()
-            .get(registration, &self.name);
+        let current_value = target.get(registration, &self.name, stylist, ctx, attribute_tracker);
+        let current_value = current_value.as_deref();
         KleeneValue::from(match self.value {
             StyleFeatureValue::Value(Some(ref v)) => {
-                if ctx.container_info.is_none() {
+                if matches!(target, StyleQueryTarget::Container) && ctx.container_info.is_none() {
                     // If no container, custom props are guaranteed-unknown.
                     false
                 } else if v.has_references() {
@@ -491,6 +607,7 @@ impl StyleFeaturePlain {
                         registration,
                         stylist,
                         ctx,
+                        target,
                         attribute_tracker,
                         current_value,
                     )
@@ -521,6 +638,11 @@ impl StyleFeaturePlain {
                         } else {
                             current_value.is_none()
                         }
+                    },
+                    CSSWideKeyword::Inherit if matches!(target, StyleQueryTarget::Element(_)) => {
+                        ctx.inherited_custom_properties()
+                            .get(registration, &self.name)
+                            == current_value
                     },
                     CSSWideKeyword::Inherit => {
                         if let Some(inherited) = ctx
@@ -745,7 +867,8 @@ impl QueryCondition {
         Self::parse_internal(context, input, feature_type, AllowOr::Yes)
     }
 
-    fn visit<F>(&self, visitor: &mut F)
+    /// Calls `visitor` for this condition and those inside of it.
+    pub(crate) fn visit<F>(&self, visitor: &mut F)
     where
         F: FnMut(&Self),
     {
@@ -790,7 +913,8 @@ impl QueryCondition {
         Self::parse_internal(context, input, feature_type, AllowOr::No)
     }
 
-    fn parse_in_parenthesis_block(
+    /// Parses what is inside of the parentheses of a condition.
+    pub(crate) fn parse_in_parenthesis_block(
         context: &ParserContext,
         input: &mut Parser,
         feature_type: FeatureType,
@@ -833,7 +957,9 @@ impl QueryCondition {
             },
             Self::InParens(ref c) => c.matches(context, custom, attribute_tracker),
             Self::Not(ref c) => !c.matches(context, custom, attribute_tracker),
-            Self::Style(ref c) => c.matches(context, attribute_tracker),
+            Self::Style(ref c) => {
+                c.matches(context, StyleQueryTarget::Container, attribute_tracker)
+            },
             Self::MozPref(ref c) => c.matches(context),
             Self::Operation(ref conditions, op) => {
                 debug_assert!(!conditions.is_empty(), "We never create an empty op");

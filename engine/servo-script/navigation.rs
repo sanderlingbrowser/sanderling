@@ -11,15 +11,15 @@ use std::rc::Rc;
 
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use crossbeam_channel::Sender;
-use embedder_traits::ViewportDetails;
+use embedder_traits::{EmbedderMsg, ViewportDetails};
 use embedder_traits::user_contents::UserContentManagerId;
 use http::{HeaderValue, Method, header};
 use js::context::JSContext;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::page_redirects;
 use net_traits::request::{
-    CredentialsMode, InsecureRequestsPolicy, Origin, PreloadedResources, RedirectMode,
-    RequestBuilder, RequestClient, RequestMode,
+    CredentialsMode, Destination, InsecureRequestsPolicy, Origin, PreloadedResources, RedirectMode,
+    Referrer, RequestBuilder, RequestClient, RequestMode,
 };
 use net_traits::response::ResponseInit;
 use net_traits::{
@@ -267,6 +267,14 @@ fn page_request(
         _ => ImmutableOrigin::new_opaque(),
     };
 
+    // Changed for Sanderling: a link, a form or a script can lead a frame somewhere, as the standard
+    // says with the purpose of the frame. Servo took it for a whole tab, which may go to an address
+    // that is not encrypted.
+    let destination = match load_data.destination {
+        Destination::Document if is_nested => Destination::IFrame,
+        destination => destination,
+    };
+
     let insecure_requests_policy = load_data
         .inherited_insecure_requests_policy
         .unwrap_or(InsecureRequestsPolicy::DoNotUpgrade);
@@ -291,7 +299,7 @@ fn page_request(
         load_data.referrer.clone(),
     )
     .method(load_data.method.clone())
-    .destination(load_data.destination)
+    .destination(destination)
     .mode(RequestMode::Navigate)
     .credentials_mode(CredentialsMode::Include)
     .use_url_credentials(true)
@@ -319,10 +327,15 @@ fn page_request(
     // Sanderling: the person opened this address with the browser itself, such as by typing it,
     // so no site sent them there. Servo said that another site did.
     if matches!(load_data.load_origin, LoadOrigin::Constellation) && !is_nested {
+        // One that is loaded before anybody has opened it is behind a link of the same origin.
+        let site = match load_data.referrer {
+            Referrer::NoReferrer => "none",
+            _ => "same-origin",
+        };
         request_builder
             .headers
-            .insert("Sec-Fetch-Site", HeaderValue::from_static("none"));
-        request_builder.user_activation = true;
+            .insert("Sec-Fetch-Site", HeaderValue::from_static(site));
+        request_builder.user_activation = site == "none";
     }
 
     request_builder
@@ -357,6 +370,19 @@ pub(crate) fn fetch_next_page_early(
         may_do_something(url)
     {
         return;
+    }
+    // The embedder gives the address of this page to the next one.
+    if matches!(channels, FetchChannels::Hover(_)) &&
+        !matches!(load_data.referrer, Referrer::NoReferrer) &&
+        load_data.referrer_policy != ReferrerPolicy::NoReferrer
+    {
+        let page = window.webview_id();
+        let tells_only_origin = matches!(
+            load_data.referrer_policy,
+            ReferrerPolicy::Origin | ReferrerPolicy::StrictOrigin
+        );
+        let link = Some((url.clone(), tells_only_origin));
+        window.send_to_embedder(EmbedderMsg::LinkToPrepare(page, link));
     }
     load_data.has_transient_activation = true;
     let url_list = vec![UrlWithBlobClaim::from_url_without_having_claimed_blob(

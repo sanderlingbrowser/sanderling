@@ -2157,7 +2157,6 @@ impl<'a> SceneBuilder<'a> {
         }
     }
 
-    /// Push a new stacking context. Returns context that must be passed to pop_stacking_context().
     /// Whether one more stacking context or backdrop with these filters would exceed
     /// `MAX_NESTED_SURFACES`.
     fn is_too_deep(&self, filters: &[Filter]) -> bool {
@@ -2168,6 +2167,7 @@ impl<'a> SceneBuilder<'a> {
         depth + 1 + nested_pictures(filters) > MAX_NESTED_SURFACES
     }
 
+    /// Push a new stacking context. Returns context that must be passed to pop_stacking_context().
     fn push_stacking_context(
         &mut self,
         mut composite_ops: CompositeOps,

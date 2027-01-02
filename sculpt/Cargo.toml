@@ -1,0 +1,10 @@
+[package]
+name = "sanderling-sculpt"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Living 3D figures from a few kilobytes of text, drawn on the processor"
+
+# On purpose without dependencies: everything a figure needs is in here.
+[dependencies]

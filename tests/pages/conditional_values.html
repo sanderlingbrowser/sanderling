@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>values running</title>
+<!-- if(), what colors lack, round polygons and the fonts of the system. The expected values are those
+     of the specifications. The page shows "values ready". -->
+<style>
+    #box { --size: large; --dark: 1; width: 10px }
+    #box {
+        width: if(style(--size: small): 20px; style(--size: large): 30px; else: 40px);
+        height: if(media(width > 100000px): 1px; supports(display: grid): 50px; else: 2px);
+        color: if(style(--missing): red; else: rgb(1, 2, 3));
+        --chained: if(style(--dark: 1) and (not style(--size: small)): calc(1px + 2px));
+        padding-left: var(--chained);
+        margin-left: if(style(--size: small): 7px);
+        --loop: if(style(--loop: 1): 1; else: 2);
+    }
+    #box.small { --size: small }
+    @function --double(--x <length>) returns <length> { result: calc(var(--x) * 2) }
+    @function --padded(--x, --y: --double(var(--x))) {
+        --sum: calc(var(--x) + var(--y));
+        @media (width > 100000px) { result: 1px }
+        result: var(--sum);
+    }
+    @function --ping() { result: --pong() }
+    @function --pong() { result: --ping() }
+    @function --itself() { --a: if(style(--a: 1): 1; else: 2); result: var(--a) }
+    #called {
+        --sum: 50px;
+        width: --double(4px);
+        height: --padded(3px);
+        margin-left: --double(red);
+        margin-right: --unknown();
+        padding-left: --ping();
+        --itself: --itself();
+    }
+</style>
+<div id="box"></div>
+<div id="called"></div>
+<script>
+const box = document.getElementById("box"), errors = [];
+const expect = (what, found, wanted) => {
+    if (found !== wanted) errors.push(`${what}: ${found} instead of ${wanted}`);
+};
+const style = getComputedStyle(box);
+expect("the second branch", style.width, "30px");
+expect("media and supports", style.height, "50px");
+expect("else", style.color, "rgb(1, 2, 3)");
+expect("through a custom property", style.paddingLeft, "3px");
+expect("without a true branch", style.marginLeft, "0px");
+expect("a condition on itself", style.getPropertyValue("--loop"), "");
+box.className = "small";
+expect("after a change", style.width, "20px");
+expect("after a change, the first branch", style.marginLeft, "7px");
+
+const computed = (property, value) => {
+    const element = document.createElement("i");
+    document.body.append(element);
+    element.style.setProperty(property, value);
+    const result = getComputedStyle(element).getPropertyValue(property);
+    element.remove();
+    return result;
+};
+expect("a missing part", computed("color", "lch(from lch(50 none 30) l c h)"), "lch(50 none 30)");
+expect("the hue of a gray", computed("color", "lch(from rgb(0 0 0) l c h)"), "lch(0 0 none)");
+expect("parts of 0 %", computed("color", "color-mix(in srgb, red 0%, blue 0%)"), "color(srgb 0.5 0 0.5 / 0)");
+expect("round corners", computed("clip-path", "polygon(evenodd round 1em, 0 0, 10px 0, 0 10px)"),
+    "polygon(evenodd round 16px, 0px 0px, 10px 0px, 0px 10px)");
+expect("percentages for corners", CSS.supports("clip-path", "polygon(round 5%, 0 0, 1px 1px)"), false);
+expect("a rule without a comma", CSS.supports("clip-path", "polygon(evenodd 0 0, 1px 1px)"), false);
+expect("the font of menus", CSS.supports("font", "menu"), true);
+expect("mask-border", computed("mask-border-slice", "1 2 fill"), "1 2 fill");
+box.style.maskBorder = "url(a.png) 5 / 6px / 7px round luminance";
+box.style.mask = "none";
+expect("mask sets mask-border back", box.style.maskBorderSource, "none");
+const called = getComputedStyle(document.getElementById("called"));
+expect("a function", called.width, "8px");
+expect("a function with a default and a local value", called.height, "9px");
+expect("an argument of the wrong type", called.marginLeft, "0px");
+expect("a function that is missing", called.marginRight, "0px");
+expect("functions that call each other", called.paddingLeft, "0px");
+expect("a function's value that asks for itself", typeof called.getPropertyValue("--itself"), "string");
+const functions = [...document.styleSheets[0].cssRules].filter(rule => rule instanceof CSSFunctionRule);
+expect("the text of a function", functions[0].cssText,
+    "@function --double(--x <length>) returns <length> { result: calc(var(--x) * 2); }");
+functions[0].cssRules[0].style.result = "calc(var(--x) * 3)";
+expect("a changed function", called.width, "12px");
+document.title = errors.length ? errors.join("; ") : "values ready";
+</script>

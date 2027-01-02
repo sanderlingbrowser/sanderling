@@ -66,7 +66,7 @@ impl FromAsync {
 impl<'scope> Installer<'_, 'scope> {
     /// `Array.fromAsync`, on `array`.
     pub(crate) fn from_async(&self, array: JsObject<'scope>) {
-        let kind = ObjectKind::NativeClosure(NativeClosure { f: FromAsync::from_async, slots: Vec::new(), constructor: false, constant: false });
+        let kind = ObjectKind::NativeClosure(NativeClosure { f: FromAsync::from_async, slots: Vec::new(), constructor: false, constant: false, quiet: None });
         let f = ObjectData { kind, proto: Some(self.context.function_proto), ..ObjectData::default() }.alloc(self.mc);
         self.context.name_function(self.mc, f, "fromAsync", Some(1));
         self.set(array, "fromAsync", f.into());

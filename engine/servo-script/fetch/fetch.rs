@@ -255,11 +255,20 @@ impl FetchGroup {
             url: deferred_fetch.request.url(),
         };
         let task_source = global.task_manager().networking_task_source().to_sendable();
+        let request = request_init_from_request(deferred_fetch.request.clone(), global);
+        let id = request.id;
+        // Changed for Sanderling: these have a quota of their own, which is larger. All of them go
+        // out at once when the page ends, so those of one page would not fit into the 64 KiB that
+        // the network code allows for other requests that outlive it. As in Chrome, they are not
+        // counted there. They still go on without the page.
         self.fetch(
-            request_init_from_request(deferred_fetch.request.clone(), global),
+            request.keep_alive(false),
             NetworkListener::new(fetch_later_listener, task_source),
             None, /* state */
         );
+        if let Some(controller) = self.fetch_controller(&id) {
+            controller.set_keep_alive();
+        }
         // Step 4 is handled by caller
     }
 
@@ -292,6 +301,7 @@ fn request_init_from_request(request: NetTraitsRequest, global: &GlobalScope) ->
     .cryptographic_nonce_metadata(request.cryptographic_nonce_metadata)
     .parser_metadata(request.parser_metadata)
     .initiator(request.initiator)
+    .keep_alive(request.keep_alive)
     .client(global.request_client(None))
     .response_tainting(request.response_tainting);
     builder.id = request.id;
@@ -549,7 +559,7 @@ pub(crate) fn FetchLater(
     }
     // Step 11. If the available deferred-fetch quota given request’s client and request’s URL’s
     // origin is less than request’s total request length, then throw a "QuotaExceededError" DOMException.
-    let quota = document.available_deferred_fetch_quota(request.url().origin());
+    let quota = document.available_deferred_fetch_quota(Some(&request.url().origin()));
     let requested = request.total_request_length() as isize;
     if quota < requested {
         return Err(Error::QuotaExceeded {

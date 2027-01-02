@@ -139,6 +139,9 @@ pub trait Player: Send + MediaInstance + MallocSizeOf {
     /// Sanderling: whether the video is in a tab that is hidden. The player may leave its pictures
     /// out after a while. The sound goes on.
     fn set_in_hidden_tab(&self, _is_hidden: bool) {}
+    /// Sanderling: the name that the page has for the speaker that is to play the sound. None for
+    /// the one that the user has chosen for the whole computer.
+    fn set_speaker(&self, _speaker: Option<String>) {}
     /// Sanderling: waits a moment for the first picture after pictures were left out, for a script
     /// that reads it.
     fn wait_for_picture(&self) {}

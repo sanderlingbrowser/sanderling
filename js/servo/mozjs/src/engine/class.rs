@@ -9,6 +9,7 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 
 use super::*;
+use crate::consts::{JSCLASS_IS_DOMJSCLASS, JSCLASS_IS_GLOBAL};
 use crate::sys::jsval::{PrivateValue, UNDEFINED_VALUE};
 
 /// What the engine keeps for an object of a `JSClass`, if it has no `Shell`.
@@ -299,6 +300,20 @@ impl AnyShell {
         shell.head.set(self.head() | HAS_OBJECT);
         object
     }
+}
+
+/// What the page has behind `obj` if it is an object of a shell made in the realm `owner` and has the interface that
+/// `info` is of a member of. Null if not, and for windows, which others may see from elsewhere.
+#[inline]
+pub(super) unsafe fn behind(obj: *mut root::JSObject, owner: u16, info: &root::JSJitInfo) -> *mut c_void {
+    let Some(shell) = AnyShell::of(obj).filter(|shell| shell.owner() == owner) else { return ptr::null_mut() };
+    let class = shell.class();
+    let flags = (*class).flags;
+    if flags & JSCLASS_IS_DOMJSCLASS == 0 || flags & JSCLASS_IS_GLOBAL != 0 || !misc::has_interface_of(class, info) {
+        return ptr::null_mut();
+    }
+    let behind = shell.slots()[0].get();
+    if behind.is_undefined() { ptr::null_mut() } else { behind.to_private().cast_mut() }
 }
 
 /// What the object that came out of a shell keeps: the way back.

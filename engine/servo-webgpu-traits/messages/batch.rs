@@ -13,11 +13,14 @@ use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use servo_base::generic_channel::{GenericSender, SendResult};
 
-use crate::WebGPURequest;
+use crate::id::DeviceId;
+use crate::{Commands, TakesCommands, WebGPURequest};
 
 /// How many requests wait at most. The other side can start with these while the page makes more.
 const MOST_WAITING: usize = 256;
-/// How many bytes of uploads wait at most. With the requests they nearly always fit into one message
+/// The same for the commands of passes, which are smaller.
+const MOST_COMMANDS: usize = 2048;
+/// How many bytes of uploads and commands wait at most. With the requests they nearly always fit into one message
 /// of Windows, which needs shared memory for more than 64 KiB.
 const MOST_BYTES: usize = 32 * 1024;
 /// How many pieces of shared memory wait at most. A message on Linux and macOS takes 64.
@@ -28,6 +31,8 @@ const MOST_BYTES_IN_MESSAGE: usize = 4096;
 #[derive(Default)]
 struct Waiting {
     requests: Vec<WebGPURequest>,
+    /// Of passes.
+    commands: usize,
     bytes: usize,
     pieces: usize,
 }
@@ -69,6 +74,19 @@ pub fn send_waiting_requests() {
 }
 
 impl Shared {
+    fn keep_or_flush(&self, mut waiting: MutexGuard<'_, Waiting>, can_wait: bool) -> SendResult {
+        if can_wait &&
+            waiting.requests.len() < MOST_WAITING &&
+            waiting.commands < MOST_COMMANDS &&
+            waiting.bytes < MOST_BYTES &&
+            waiting.pieces < MOST_PIECES
+        {
+            IS_ANY_WAITING.store(true, Ordering::Release);
+            return Ok(());
+        }
+        self.flush(&mut waiting)
+    }
+
     /// The lock is held meanwhile, so that nothing overtakes.
     fn flush(&self, waiting: &mut Waiting) -> SendResult {
         let Waiting { requests, .. } = std::mem::take(waiting);
@@ -108,19 +126,35 @@ impl Requests {
             waiting.bytes += upload;
         }
         let can_wait = request.can_wait();
-        if waiting.requests.capacity() == 0 && can_wait {
-            waiting.requests.reserve_exact(MOST_WAITING);
-        }
         waiting.requests.push(request);
-        if can_wait &&
-            waiting.requests.len() < MOST_WAITING &&
-            waiting.bytes < MOST_BYTES &&
-            waiting.pieces < MOST_PIECES
-        {
-            IS_ANY_WAITING.store(true, Ordering::Release);
-            return Ok(());
+        self.shared.keep_or_flush(waiting, can_wait)
+    }
+
+    /// The same for a command of a pass. Those that follow each other share a request.
+    pub fn send_command<To: TakesCommands>(
+        &self,
+        to: To,
+        device_id: DeviceId,
+        command: &To::Command,
+    ) -> SendResult {
+        let to = to.into();
+        let mut waiting = lock(&self.shared.waiting);
+        let waiting_now = &mut *waiting;
+        waiting_now.commands += 1;
+        match waiting_now.requests.last_mut() {
+            Some(WebGPURequest::PassCommands { pass, device_id: device, commands })
+                if *pass == to && *device == device_id =>
+            {
+                waiting_now.bytes += commands.push(command);
+            },
+            _ => {
+                let mut commands = Commands::default();
+                waiting_now.bytes += commands.push(command);
+                let request = WebGPURequest::PassCommands { pass: to, device_id, commands };
+                waiting_now.requests.push(request);
+            },
         }
-        self.shared.flush(&mut waiting)
+        self.shared.keep_or_flush(waiting, true)
     }
 }
 
@@ -184,5 +218,64 @@ impl<'de> Deserialize<'de> for Requests {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let (sender, number) = Deserialize::deserialize(deserializer)?;
         Ok(Self::known(sender, number))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use servo_base::generic_channel;
+
+    use super::*;
+    use crate::id::{BufferId, RenderPassEncoderId};
+    use crate::{RenderPassEncoderCommand, messages::pass::Pass};
+
+    /// Commands of passes, and requests between them, arrive in the order in which they were sent,
+    /// however many there are.
+    #[test]
+    fn nothing_overtakes() {
+        let (sender, receiver) = generic_channel::channel().unwrap();
+        let requests = Requests::new(sender);
+        let device = DeviceId(1);
+        let mut sent = Vec::new();
+        for number in 0..10_000 {
+            let pass = RenderPassEncoderId(2 + u64::from(number / 300 % 2));
+            let command = RenderPassEncoderCommand::SetStencilReference(number);
+            requests.send_command(pass, device, &command).unwrap();
+            sent.push((pass.0, number));
+            if number % 1000 == 999 {
+                requests.send(WebGPURequest::DestroyBuffer(BufferId(number.into()))).unwrap();
+                sent.push((0, number));
+            }
+            if number % 4000 == 3999 {
+                requests
+                    .send(WebGPURequest::EndRenderPass { render_pass_id: pass, device_id: device })
+                    .unwrap();
+                sent.push((1, pass.0 as u32));
+            }
+        }
+        send_waiting_requests();
+        let (mut got, mut messages) = (Vec::new(), 0);
+        while got.len() < sent.len() {
+            messages += 1;
+            for request in receiver.recv().unwrap() {
+                match request {
+                    WebGPURequest::PassCommands { pass: Pass::Render(pass), commands, .. } => {
+                        assert!(commands.for_each(|command| match command {
+                            RenderPassEncoderCommand::SetStencilReference(number) => {
+                                got.push((pass.0, number));
+                            },
+                            other => panic!("{other:?}"),
+                        }));
+                    },
+                    WebGPURequest::DestroyBuffer(buffer) => got.push((0, buffer.0 as u32)),
+                    WebGPURequest::EndRenderPass { render_pass_id, .. } => {
+                        got.push((1, render_pass_id.0 as u32));
+                    },
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+        assert_eq!(got, sent);
+        assert!(messages < 10, "{messages}");
     }
 }

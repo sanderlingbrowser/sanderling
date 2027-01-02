@@ -677,6 +677,18 @@ pub struct ProxyConnector {
     door: Option<Door>,
 }
 
+impl ProxyConnector {
+    /// For one connection that nothing else uses.
+    pub(crate) fn alone(routes: Routes, tls_config: TlsConfig) -> Self {
+        Self {
+            client: ServoHttpConnector::new(),
+            routes,
+            tls_config,
+            door: None,
+        }
+    }
+}
+
 impl Service<Destination> for ProxyConnector {
     type Error = ConnectionError;
     type Future = std::pin::Pin<

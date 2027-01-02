@@ -17,6 +17,8 @@ use super::cssfontfeaturevaluesrule::CSSFontFeatureValuesRule;
 use super::cssimportrule::CSSImportRule;
 use super::csskeyframerule::CSSKeyframeRule;
 use super::csskeyframesrule::CSSKeyframesRule;
+use super::cssfunctiondeclarations::CSSFunctionDeclarations;
+use super::cssfunctionrule::CSSFunctionRule;
 use super::csslayerblockrule::CSSLayerBlockRule;
 use super::csslayerstatementrule::CSSLayerStatementRule;
 use super::cssviewtransitionrule::CSSViewTransitionRule;
@@ -36,6 +38,18 @@ use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::cssgroupingrule::CSSGroupingRule;
 use crate::dom::window::Window;
+
+/// Added for Sanderling: whether what is directly in `rule` is part of a `@function` rule.
+fn is_in_function(rule: Option<&CSSGroupingRule>) -> bool {
+    let mut next = rule.map(DomRoot::from_ref);
+    while let Some(rule) = next {
+        if rule.is::<CSSFunctionRule>() {
+            return true;
+        }
+        next = rule.upcast::<CSSRule>().parent_rule().map(DomRoot::from_ref);
+    }
+    false
+}
 
 #[dom_struct]
 pub(crate) struct CSSRule {
@@ -88,6 +102,10 @@ impl CSSRule {
         } else if let Some(rule) = self.downcast::<CSSViewTransitionRule>() {
             rule as &dyn SpecificCSSRule
         } else if let Some(rule) = self.downcast::<CSSLayerStatementRule>() {
+            rule as &dyn SpecificCSSRule
+        } else if let Some(rule) = self.downcast::<CSSFunctionRule>() {
+            rule as &dyn SpecificCSSRule
+        } else if let Some(rule) = self.downcast::<CSSFunctionDeclarations>() {
             rule as &dyn SpecificCSSRule
         } else if let Some(rule) = self.downcast::<CSSNestedDeclarations>() {
             rule as &dyn SpecificCSSRule
@@ -255,6 +273,22 @@ impl CSSRule {
                     rule,
                 ))
             },
+            StyleCssRule::Function(s) => DomRoot::upcast(CSSFunctionRule::new(
+                cx,
+                window,
+                parent_rule,
+                parent_stylesheet,
+                s,
+            )),
+            StyleCssRule::NestedDeclarations(s) if is_in_function(parent_rule) => {
+                DomRoot::upcast(CSSFunctionDeclarations::new(
+                    cx,
+                    window,
+                    parent_rule,
+                    parent_stylesheet,
+                    s,
+                ))
+            },
             StyleCssRule::NestedDeclarations(s) => DomRoot::upcast(CSSNestedDeclarations::new(
                 cx,
                 window,
@@ -316,7 +350,7 @@ impl CSSRule {
         match style_rule {
             StyleCssRule::Import(s) => {
                 if let Some(rule) = self.downcast::<CSSImportRule>() {
-                    rule.update_rule(s.clone());
+                    rule.update_rule(s.clone(), guard);
                 }
             },
             StyleCssRule::Style(s) => {
@@ -413,7 +447,15 @@ impl CSSRule {
                     rule.update_rule(style_rule.clone());
                 }
             },
+            StyleCssRule::Function(s) => {
+                if let Some(rule) = self.downcast::<CSSFunctionRule>() {
+                    rule.update_rule(s.clone(), guard);
+                }
+            },
             StyleCssRule::NestedDeclarations(s) => {
+                if let Some(rule) = self.downcast::<CSSFunctionDeclarations>() {
+                    rule.update_rule(s.clone(), guard);
+                }
                 if let Some(rule) = self.downcast::<CSSNestedDeclarations>() {
                     rule.update_rule(s.clone(), guard);
                 }

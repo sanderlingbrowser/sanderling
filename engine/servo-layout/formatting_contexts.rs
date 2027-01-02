@@ -805,6 +805,15 @@ impl IndependentFormattingContext {
         }
     }
 
+    /// Sanderling: a flexbox whose items are below each other says that its contents are as high as it
+    /// was made, so how high they want to be has to be asked for on its own.
+    pub(crate) fn reports_used_block_size(&self) -> bool {
+        match &self.contents {
+            IndependentFormattingContextContents::Flex(flex) => flex.is_column(),
+            _ => false,
+        }
+    }
+
     #[inline]
     pub(crate) fn is_grid(&self) -> bool {
         matches!(
@@ -1161,6 +1170,13 @@ impl IndependentFormattingContext {
 }
 
 impl ComputeInlineContentSizes for IndependentFormattingContextContents {
+    fn lays_out_contents_for_sizes(&self) -> bool {
+        match self {
+            Self::Flex(contents) => contents.lays_out_contents_for_sizes(),
+            _ => false,
+        }
+    }
+
     fn compute_inline_content_sizes(
         &self,
         layout_context: &LayoutContext,

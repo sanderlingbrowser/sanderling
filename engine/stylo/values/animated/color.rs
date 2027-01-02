@@ -68,8 +68,16 @@ impl Animate for Color {
     fn animate(&self, other: &Self, procedure: Procedure) -> Result<Self, ()> {
         let (left_weight, right_weight) = procedure.weights();
 
+        // Sanderling: as for `color`, if both are known.
+        let interpolation = match (self, other) {
+            (Self::Absolute(from), Self::Absolute(to)) => {
+                ColorInterpolationMethod::best_interpolation_between(from, to)
+            },
+            _ => ColorInterpolationMethod::srgb(),
+        };
+
         Ok(Self::from_color_mix(ColorMix {
-            interpolation: ColorInterpolationMethod::srgb(),
+            interpolation,
             items: OwnedSlice::from_slice(&[
                 GenericColorMixItem {
                     color: self.clone(),

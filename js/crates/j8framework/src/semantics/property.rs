@@ -242,13 +242,37 @@ impl<'scope> Scope<'scope, '_> {
             && !o.is_callable()
             && o.elements().is_empty()
         {
-            return Some(o.position(&key).is_some());
+            return Some(self.has_position(o, key));
         }
         if !matches!(key.kind(), ValueKind::String(_) | ValueKind::Number(_) | ValueKind::Symbol(_)) {
             return None;
         }
         let key = self.to_property_key(key).ok()?;
         self.has_own_property(o, key.key()).ok()
+    }
+
+    /// Whether `o` has a property called `key` where those of ordinary objects are. A loop over the keys of an object asks for each of them, and the next object
+    /// is often of the same shape: so the last answers are kept, by the shape and the text. Neither changes or is at another place before the next collection.
+    fn has_position(&self, o: JsObject<'scope>, key: JsString<'scope>) -> bool {
+        const SIZE: usize = 1 << 8;
+        /// The shape, the text as a value, the collections so far, and the answer.
+        type Answer = (usize, u64, u64, bool);
+        std::thread_local! {
+            static LAST: [core::cell::Cell<Answer>; SIZE] = const { [const { core::cell::Cell::new((0, 0, 0, false)) }; SIZE] };
+        }
+        let Some(shape) = o.props().shape_id().filter(|_| !o.props().is_dict()) else { return o.position(&key).is_some() };
+        let (text, now) = (Value::from(key).bits(), self.mc.generation());
+        LAST.with(|last| {
+            let at = (shape >> 4 ^ shape >> 12) as u64 ^ text >> 4 ^ text >> 12;
+            let last = &last[at as usize % SIZE];
+            let (of, asked, then, answer) = last.get();
+            if (of, asked, then) == (shape, text, now) {
+                return answer;
+            }
+            let answer = o.position(&key).is_some();
+            last.set((shape, text, now, answer));
+            answer
+        })
     }
 
     pub fn has_own_property(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>) -> Result<bool, Error> {

@@ -100,6 +100,12 @@ pub(crate) struct ConstellationWebView {
     /// tracks the frame with focus regardless of system focus state.
     has_system_focus: bool,
 
+    /// Added for Sanderling: nobody has opened the page yet.
+    pub(crate) is_prepared: bool,
+
+    /// Added for Sanderling: the page is only kept for going back to it.
+    pub(crate) is_left: bool,
+
     /// Whether accessibility is active for this webview.
     ///
     /// Set by [`crate::Constellation::set_accessibility_active()`], and forwarded to the
@@ -142,6 +148,8 @@ impl ConstellationWebView {
             theme: Theme::Light,
             hidden: false,
             has_system_focus: true,
+            is_prepared: false,
+            is_left: false,
             accessibility_active: false,
             accessible_frames: Default::default(),
             screenshot_readiness_requests: Default::default(),
@@ -185,6 +193,7 @@ impl ConstellationWebView {
             id: self.webview_id,
             theme: Cell::new(self.theme),
             has_system_focus: Cell::new(self.has_system_focus),
+            is_prepared: Cell::new(self.is_prepared),
         }
     }
 
@@ -631,7 +640,7 @@ fn is_paste(event: &InputEvent) -> bool {
                 event.event.modifiers.contains(command) &&
                 matches!(&event.event.key, Key::Character(key) if key.eq_ignore_ascii_case("v"))
         },
-        InputEvent::EditingAction(ClipboardAction::Paste) => true,
+        InputEvent::EditingAction(ClipboardAction::Paste | ClipboardAction::PastePlain) => true,
         _ => false,
     }
 }

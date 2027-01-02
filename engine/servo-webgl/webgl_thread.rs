@@ -28,7 +28,6 @@ use pixels::{self, PixelFormat, SnapshotAlphaMode, unmultiply_inplace};
 use rustc_hash::FxHashMap;
 use sanderling_picture::{Front, RECTANGLES};
 use sanderling_webgl::{Context as Gl, ContextOptions, Gpu, stats};
-use servo_base::Epoch;
 use servo_base::generic_channel::{
     GenericReceiver, GenericSender, GenericSharedMemory, RoutedReceiver,
 };
@@ -40,7 +39,7 @@ use servo_canvas_traits::webgl::{
     WebGLContextId, WebGLCreateContextResult, WebGLFramebufferBindingRequest,
     WebGLMsg, WebGLMsgSender, WebGLProgramId, WebGLRenderbufferId, WebGLSLVersion,
     WebGLShaderId, WebGLTextureId, WebGLVersion, WebGLVertexArrayId,
-    YAxisTreatment,
+    YAxisTreatment, browsers_word,
 };
 use webrender_api::units::DeviceIntSize;
 use webrender_api::{
@@ -48,7 +47,7 @@ use webrender_api::{
     ImageDescriptorFlags, ImageFormat, ImageKey,
 };
 
-use crate::apart::Pictures;
+use crate::apart::{Pictures, Shown};
 use crate::webgl_limits;
 
 /// Where the painter finds the last finished picture of each canvas.
@@ -234,7 +233,9 @@ impl WebGLThread {
             WebGLMsg::RemoveContext(ctx_id) => {
                 self.remove_webgl_context(ctx_id);
             },
-            WebGLMsg::RemoveContextsOf(page) => {
+            // Pages can count what others are called.
+            WebGLMsg::RemoveContextsOf(_, word) if word != browsers_word() => {},
+            WebGLMsg::RemoveContextsOf(page, _) => {
                 let of_page = |(id, data): (&WebGLContextId, &ContextData)| {
                     (data.page == Some(page)).then_some(*id)
                 };
@@ -284,7 +285,8 @@ impl WebGLThread {
                             stats::PICTURES.time(|| painter.finish(context_id, finishing))
                         });
                     }
-                    self.update_webrender_image_for_context(context_id, canvas_epoch);
+                    let when = canvas_epoch.map_or(Shown::Now, Shown::With);
+                    self.update_webrender_image_for_context(context_id, when);
                 }
             },
             WebGLMsg::Exit => {
@@ -412,7 +414,7 @@ impl WebGLThread {
             data.gl.drawing_buffer_size()
         };
         let size = self.with_context(context_id, resize).ok_or_else(missing)?;
-        self.update_webrender_image_for_context(context_id, None);
+        self.update_webrender_image_for_context(context_id, Shown::Later);
         Ok(size.into())
     }
 
@@ -439,7 +441,7 @@ impl WebGLThread {
     fn update_webrender_image_for_context(
         &self,
         context_id: WebGLContextId,
-        canvas_epoch: Option<Epoch>,
+        when: Shown,
     ) {
         let Some(data) = self.contexts.get(&context_id) else {
             return;
@@ -447,7 +449,7 @@ impl WebGLThread {
         if let Some(key) = data.image_key {
             let (size, alpha) = (data.gl.drawing_buffer_size(), data.attributes.alpha);
             self.messenger.tell(move |painter| {
-                painter.update_image(context_id, key, size, alpha, canvas_epoch)
+                painter.update_image(context_id, key, size, alpha, when)
             });
         }
     }

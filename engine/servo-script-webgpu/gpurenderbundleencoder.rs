@@ -184,6 +184,22 @@ where
     }
 }
 
+impl<D: DomTypes> GPURenderBundleEncoder<D>
+where
+    D: Equivalence,
+    <D::Promise as PromiseHelpers<D>>::StackRoot: WebGPUPromise<D>,
+{
+    fn send_command(&self, command: RenderBundleEncoderCommand) {
+        if let Err(error) = self.droppable.channel.0.send_command(
+            self.droppable.render_bundle_encoder.0,
+            self.device.id().0,
+            &command,
+        ) {
+            warn!("Error sending a command of a render bundle: {error:?}")
+        }
+    }
+}
+
 impl<D> GPURenderBundleEncoderMethods<D> for GPURenderBundleEncoder<D>
 where
     D: Equivalence,
@@ -201,27 +217,13 @@ where
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpuprogrammablepassencoder-setbindgroup>
     fn SetBindGroup(&self, _cx: &mut JSContext, index: u32, bind_group: Option<&GPUBindGroup<D>>, dynamic_offsets: Vec<u32>) -> Fallible<()> {
-        if let Err(error) =
-            self.droppable
-                .channel
-                .0
-                .send(WebGPURequest::RenderBundleEncoderCommand {
-                    render_bundle_encoder_id: self.droppable.render_bundle_encoder.0,
-                    render_command: RenderBundleEncoderCommand::BindingCommand(
-                        BindingCommand::SetBindGroup {
-                            index,
-                            bind_group: bind_group.map(|group| group.id().0),
-                            dynamic_offsets,
-                        },
-                    ),
-                    device_id: self.device.id().0,
-                })
-        {
-            warn!(
-                "Failed to send WebGPURequest::RenderBundleEncoderSetBindGroup({:?}) ({error})",
-                self.droppable.render_bundle_encoder.0
-            );
-        }
+        self.send_command(RenderBundleEncoderCommand::BindingCommand(
+            BindingCommand::SetBindGroup {
+                index,
+                bind_group: bind_group.map(|group| group.id().0),
+                dynamic_offsets,
+            },
+        ));
         Ok(())
     }
 
@@ -235,20 +237,9 @@ where
         size: Option<u64>,
     ) -> Fallible<()> {
         let data = immediates(cx, &data, data_offset, size)?;
-        if let Err(error) =
-            self.droppable
-                .channel
-                .0
-                .send(WebGPURequest::RenderBundleEncoderCommand {
-                    render_bundle_encoder_id: self.droppable.render_bundle_encoder.0,
-                    render_command: RenderBundleEncoderCommand::BindingCommand(
-                        BindingCommand::SetImmediates { range_offset, data },
-                    ),
-                    device_id: self.device.id().0,
-                })
-        {
-            warn!("Error sending RenderBundleEncoderCommand::SetImmediates: {error:?}")
-        }
+        self.send_command(RenderBundleEncoderCommand::BindingCommand(
+            BindingCommand::SetImmediates { range_offset, data },
+        ));
         Ok(())
     }
 
@@ -268,23 +259,9 @@ where
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpurenderencoderbase-setpipeline>
     fn SetPipeline(&self, pipeline: &GPURenderPipeline<D>) {
-        if let Err(error) =
-            self.droppable
-                .channel
-                .0
-                .send(WebGPURequest::RenderBundleEncoderCommand {
-                    render_bundle_encoder_id: self.droppable.render_bundle_encoder.0,
-                    render_command: RenderBundleEncoderCommand::RenderCommand(
-                        RenderCommand::SetPipeline(pipeline.id().0),
-                    ),
-                    device_id: self.device.id().0,
-                })
-        {
-            warn!(
-                "Failed to send WebGPURequest::RenderBundleEncoderSetPipeline({:?}) ({error})",
-                self.droppable.render_bundle_encoder.0
-            );
-        }
+        self.send_command(RenderBundleEncoderCommand::RenderCommand(
+            RenderCommand::SetPipeline(pipeline.id().0),
+        ));
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpurenderencoderbase-setindexbuffer>
@@ -295,80 +272,38 @@ where
         offset: u64,
         size: u64,
     ) {
-        if let Err(error) =
-            self.droppable
-                .channel
-                .0
-                .send(WebGPURequest::RenderBundleEncoderCommand {
-                    render_bundle_encoder_id: self.droppable.render_bundle_encoder.0,
-                    render_command: RenderBundleEncoderCommand::RenderCommand(
-                        RenderCommand::SetIndexBuffer {
-                            buffer: buffer.id().0,
-                            index_format: index_format.convert(),
-                            offset,
-                            size: BufferSize::new(size),
-                        },
-                    ),
-                    device_id: self.device.id().0,
-                })
-        {
-            warn!(
-                "Failed to send WebGPURequest::RenderBundleEncoderSetIndexBuffer({:?}) ({error})",
-                self.droppable.render_bundle_encoder.0
-            );
-        }
+        self.send_command(RenderBundleEncoderCommand::RenderCommand(
+            RenderCommand::SetIndexBuffer {
+                buffer: buffer.id().0,
+                index_format: index_format.convert(),
+                offset,
+                size: BufferSize::new(size),
+            },
+        ));
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpurenderencoderbase-setvertexbuffer>
     fn SetVertexBuffer(&self, slot: u32, buffer: Option<&GPUBuffer<D>>, offset: u64, size: u64) {
-        if let Err(error) =
-            self.droppable
-                .channel
-                .0
-                .send(WebGPURequest::RenderBundleEncoderCommand {
-                    render_bundle_encoder_id: self.droppable.render_bundle_encoder.0,
-                    render_command: RenderBundleEncoderCommand::RenderCommand(
-                        RenderCommand::SetVertexBuffer {
-                            slot,
-                            buffer: buffer.map(|b| b.id().0),
-                            offset,
-                            size: BufferSize::new(size),
-                        },
-                    ),
-                    device_id: self.device.id().0,
-                })
-        {
-            warn!(
-                "Failed to send WebGPURequest::RenderBundleEncoderSetVertexBuffer({:?}) ({error})",
-                self.droppable.render_bundle_encoder.0
-            );
-        }
+        self.send_command(RenderBundleEncoderCommand::RenderCommand(
+            RenderCommand::SetVertexBuffer {
+                slot,
+                buffer: buffer.map(|b| b.id().0),
+                offset,
+                size: BufferSize::new(size),
+            },
+        ));
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpurenderencoderbase-draw>
     fn Draw(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) {
-        if let Err(error) =
-            self.droppable
-                .channel
-                .0
-                .send(WebGPURequest::RenderBundleEncoderCommand {
-                    render_bundle_encoder_id: self.droppable.render_bundle_encoder.0,
-                    render_command: RenderBundleEncoderCommand::RenderCommand(
-                        RenderCommand::Draw {
-                            vertex_count,
-                            instance_count,
-                            first_vertex,
-                            first_instance,
-                        },
-                    ),
-                    device_id: self.device.id().0,
-                })
-        {
-            warn!(
-                "Failed to send WebGPURequest::RenderBundleEncoderDraw({:?}) ({error})",
-                self.droppable.render_bundle_encoder.0
-            );
-        }
+        self.send_command(RenderBundleEncoderCommand::RenderCommand(
+            RenderCommand::Draw {
+                vertex_count,
+                instance_count,
+                first_vertex,
+                first_instance,
+            },
+        ));
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpurenderencoderbase-drawindexed>
@@ -380,140 +315,56 @@ where
         base_vertex: i32,
         first_instance: u32,
     ) {
-        if let Err(error) =
-            self.droppable
-                .channel
-                .0
-                .send(WebGPURequest::RenderBundleEncoderCommand {
-                    render_bundle_encoder_id: self.droppable.render_bundle_encoder.0,
-                    render_command: RenderBundleEncoderCommand::RenderCommand(
-                        RenderCommand::DrawIndexed {
-                            index_count,
-                            instance_count,
-                            first_index,
-                            base_vertex,
-                            first_instance,
-                        },
-                    ),
-                    device_id: self.device.id().0,
-                })
-        {
-            warn!(
-                "Failed to send WebGPURequest::RenderBundleEncoderDrawIndexed({:?}) ({error})",
-                self.droppable.render_bundle_encoder.0
-            );
-        }
+        self.send_command(RenderBundleEncoderCommand::RenderCommand(
+            RenderCommand::DrawIndexed {
+                index_count,
+                instance_count,
+                first_index,
+                base_vertex,
+                first_instance,
+            },
+        ));
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpurenderencoderbase-drawindirect>
     fn DrawIndirect(&self, indirect_buffer: &GPUBuffer<D>, indirect_offset: u64) {
-        if let Err(error) =
-            self.droppable
-                .channel
-                .0
-                .send(WebGPURequest::RenderBundleEncoderCommand {
-                    render_bundle_encoder_id: self.droppable.render_bundle_encoder.0,
-                    render_command: RenderBundleEncoderCommand::RenderCommand(
-                        RenderCommand::DrawIndirect {
-                            indirect_buffer: indirect_buffer.id().0,
-                            indirect_offset,
-                        },
-                    ),
-                    device_id: self.device.id().0,
-                })
-        {
-            warn!(
-                "Failed to send WebGPURequest::RenderBundleEncoderDrawIndirect({:?}) ({error})",
-                self.droppable.render_bundle_encoder.0
-            );
-        }
+        self.send_command(RenderBundleEncoderCommand::RenderCommand(
+            RenderCommand::DrawIndirect {
+                indirect_buffer: indirect_buffer.id().0,
+                indirect_offset,
+            },
+        ));
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpurenderencoderbase-drawindexedindirect>
     fn DrawIndexedIndirect(&self, indirect_buffer: &GPUBuffer<D>, indirect_offset: u64) {
-        if let Err(error) =
-            self.droppable
-                .channel
-                .0
-                .send(WebGPURequest::RenderBundleEncoderCommand {
-                    render_bundle_encoder_id: self.droppable.render_bundle_encoder.0,
-                    render_command: RenderBundleEncoderCommand::RenderCommand(
-                        RenderCommand::DrawIndexedIndirect {
-                            indirect_buffer: indirect_buffer.id().0,
-                            indirect_offset,
-                        },
-                    ),
-                    device_id: self.device.id().0,
-                })
-        {
-            warn!(
-                "Failed to send WebGPURequest::RenderBundleEncoderDrawIndexedIndirect({:?}) ({error})",
-                self.droppable.render_bundle_encoder.0
-            );
-        }
+        self.send_command(RenderBundleEncoderCommand::RenderCommand(
+            RenderCommand::DrawIndexedIndirect {
+                indirect_buffer: indirect_buffer.id().0,
+                indirect_offset,
+            },
+        ));
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpudebugcommandsmixin-pushdebuggroup>
     fn PushDebugGroup(&self, group_label: USVString) {
-        if let Err(error) =
-            self.droppable
-                .channel
-                .0
-                .send(WebGPURequest::RenderBundleEncoderCommand {
-                    render_bundle_encoder_id: self.droppable.render_bundle_encoder.0,
-                    render_command: RenderBundleEncoderCommand::DebugCommand(
-                        DebugCommand::PushDebugGroup(group_label.to_string()),
-                    ),
-                    device_id: self.device.id().0,
-                })
-        {
-            warn!(
-                "Failed to send WebGPURequest::RenderBundleEncoderPushDebugGroup({:?}) ({error})",
-                self.droppable.render_bundle_encoder.0
-            );
-        }
+        self.send_command(RenderBundleEncoderCommand::DebugCommand(
+            DebugCommand::PushDebugGroup(group_label.to_string()),
+        ));
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpudebugcommandsmixin-popdebuggroup>
     fn PopDebugGroup(&self) {
-        if let Err(error) =
-            self.droppable
-                .channel
-                .0
-                .send(WebGPURequest::RenderBundleEncoderCommand {
-                    render_bundle_encoder_id: self.droppable.render_bundle_encoder.0,
-                    render_command: RenderBundleEncoderCommand::DebugCommand(
-                        DebugCommand::PopDebugGroup,
-                    ),
-                    device_id: self.device.id().0,
-                })
-        {
-            warn!(
-                "Failed to send WebGPURequest::RenderBundleEncoderPopDebugGroup({:?}) ({error})",
-                self.id()
-            );
-        }
+        self.send_command(RenderBundleEncoderCommand::DebugCommand(
+            DebugCommand::PopDebugGroup,
+        ));
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpudebugcommandsmixin-insertdebugmarker>
     fn InsertDebugMarker(&self, marker_label: USVString) {
-        if let Err(error) =
-            self.droppable
-                .channel
-                .0
-                .send(WebGPURequest::RenderBundleEncoderCommand {
-                    render_bundle_encoder_id: self.droppable.render_bundle_encoder.0,
-                    render_command: RenderBundleEncoderCommand::DebugCommand(
-                        DebugCommand::InsertDebugMarker(marker_label.to_string()),
-                    ),
-                    device_id: self.device.id().0,
-                })
-        {
-            warn!(
-                "Failed to send WebGPURequest::RenderBundleEncoderInsertDebugMarker({:?}) ({error})",
-                self.id()
-            );
-        }
+        self.send_command(RenderBundleEncoderCommand::DebugCommand(
+            DebugCommand::InsertDebugMarker(marker_label.to_string()),
+        ));
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpurenderbundleencoder-finish>

@@ -103,6 +103,8 @@ pub(crate) struct HTMLIFrameElement {
     script_window_proxies: Rc<ScriptWindowProxies>,
     /// <https://html.spec.whatwg.org/multipage/#current-navigation-was-lazy-loaded>
     current_navigation_was_lazy_loaded: Cell<bool>,
+    /// Sanderling: the page around it was loaded before anybody has opened it.
+    waits_for_opening: Cell<bool>,
     /// <https://html.spec.whatwg.org/multipage/#lazy-load-resumption-steps>
     #[no_trace]
     lazy_load_resumption_steps: Cell<LazyLoadResumptionSteps>,
@@ -124,6 +126,8 @@ pub(crate) struct HTMLIFrameElement {
     frozen_name: DomRefCell<Option<TracedDOMString>>,
     /// <https://fullscreen.spec.whatwg.org/#iframe-fullscreen-flag>
     iframe_fullscreen_flag: Cell<bool>,
+    /// <https://fetch.spec.whatwg.org/#reserved-deferred-fetch-quota>
+    reserved_deferred_fetch: Cell<u32>,
     /// The size of the document, if this frame shows it for an `<object>`.
     #[no_trace]
     natural_size: Cell<Option<Size2D<f32>>>,
@@ -364,7 +368,31 @@ impl HTMLIFrameElement {
             url.filter(|url| url.scheme() != "about" && url.scheme() != "javascript")
                 .map_or(own, |url| url.origin())
         };
-        document.features_for_frame(allow.as_deref().unwrap_or_default(), &source)
+        let mut allow = allow.unwrap_or_default();
+        if element.has_attribute(&local_name!("allowfullscreen")) {
+            // If `allow` has something about it too, that comes first and counts.
+            allow.push_str("; fullscreen *");
+        }
+        document.features_for_frame(&allow, &source)
+    }
+
+    pub(crate) fn reserved_deferred_fetch(&self) -> u32 {
+        self.reserved_deferred_fetch.get()
+    }
+
+    /// Step 1 of <https://fetch.spec.whatwg.org/#reserve-deferred-fetch-quota>, and all of
+    /// <https://fetch.spec.whatwg.org/#potentially-free-deferred-fetch-quota> but its condition.
+    pub(crate) fn free_deferred_fetch(&self) {
+        self.reserved_deferred_fetch.set(0);
+    }
+
+    /// The page in the frame, if it is of exactly the same origin as this one.
+    pub(crate) fn document_of_same_origin(&self) -> Option<DomRoot<Document>> {
+        let document = ScriptThread::find_document(self.pipeline_id.get()?)?;
+        let is_same = document
+            .origin()
+            .same_origin(&*self.owner_document().origin());
+        is_same.then_some(document)
     }
 
     fn continue_navigation(
@@ -388,7 +416,20 @@ impl HTMLIFrameElement {
         let window = self.owner_window();
         load_data.parent_place = Some(window.Document().frame_place());
         load_data.privacy_control = window.Document().privacy_control();
-        load_data.frame_features = Some(self.features(&window.Document()));
+        let features = self.features(&window.Document());
+        // Only what this page itself opens in the frame.
+        if load_data
+            .creator_pipeline_id
+            .is_none_or(|creator| creator == window.pipeline_id())
+        {
+            self.free_deferred_fetch();
+            let reserved = window
+                .Document()
+                .deferred_fetch_quota_for_frame(&features, &load_data.page_origin());
+            self.reserved_deferred_fetch.set(reserved);
+        }
+        load_data.reserved_deferred_fetch = self.reserved_deferred_fetch.get();
+        load_data.frame_features = Some(features);
         let old_pipeline_id = self.pipeline_id();
         let new_pipeline_id = PipelineId::new();
         self.pending_pipeline_id.set(Some(new_pipeline_id));
@@ -563,6 +604,13 @@ impl HTMLIFrameElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#process-the-iframe-attributes>
+    /// Sanderling: the page with this frame is opened.
+    pub(crate) fn has_been_opened(&self, cx: &mut JSContext) {
+        if self.waits_for_opening.take() {
+            self.process_the_iframe_attributes(cx, ProcessingMode::NotFirstTime);
+        }
+    }
+
     fn process_the_iframe_attributes(&self, cx: &mut JSContext, mode: ProcessingMode) {
         let element = self.upcast::<Element>();
 
@@ -621,6 +669,15 @@ impl HTMLIFrameElement {
                 .queue(task!(blocked_frame_loaded: move |cx| {
                     this.root().run_iframe_load_event_steps(cx);
                 }));
+            return;
+        }
+
+        // Sanderling: other sites must not hear of a page that nobody has opened yet.
+        if window.webview_state().is_prepared.get() &&
+            matches!(url.scheme(), "http" | "https") &&
+            url.origin() != *self.owner_document().origin().immutable()
+        {
+            self.waits_for_opening.set(true);
             return;
         }
 
@@ -860,10 +917,12 @@ impl HTMLIFrameElement {
             load_blocker: DomRefCell::new(None),
             script_window_proxies: ScriptThread::window_proxies(),
             current_navigation_was_lazy_loaded: Default::default(),
+            waits_for_opening: Cell::default(),
             lazy_load_resumption_steps: Default::default(),
             lazy_load_data: Default::default(),
             pending_navigation: Default::default(),
             iframe_fullscreen_flag: Default::default(),
+            reserved_deferred_fetch: Default::default(),
             natural_size: Default::default(),
             frozen_name: Default::default(),
         }

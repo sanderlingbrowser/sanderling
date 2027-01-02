@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use crate::dom::bindings::codegen::Bindings::BroadcastChannelBinding::BroadcastChannelMethods;
 use crate::dom::bindings::error::{Error, ErrorResult};
+use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
@@ -99,7 +100,9 @@ impl BroadcastChannelMethods<crate::DomTypeHolder> for BroadcastChannel {
             data,
         };
 
-        global.schedule_broadcast(msg, &self.id);
+        // Changed for Sanderling: a prepared page tells others only when it is opened.
+        let (channel_id, sender) = (self.id, Trusted::new(&*global));
+        global.when_opened(move || sender.root().schedule_broadcast(msg, &channel_id));
         Ok(())
     }
 

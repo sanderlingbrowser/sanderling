@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender};
 use servo::{
-    ClipboardDelegate, CreateNewWebViewRequest, DeviceIndependentIntRect, DeviceIntPoint,
+    ClipboardDelegate, ClipboardWriteRequest, CreateNewWebViewRequest, DeviceIndependentIntRect, DeviceIntPoint,
     DeviceIntRect, DeviceIntSize, EmbedderControl, EventLoopWaker, GenericSender, InputEventId,
     InputEventResult, JSValue, NavigationRequest, NewWindowTypeHint, Notification,
     NotificationEvent, NotificationId, Opts, PermissionFeature, PermissionRequest, PrefValue,
@@ -566,18 +566,35 @@ impl ServoDelegate for ForWorkers {
 }
 
 #[derive(Default)]
-struct Clipboard(RefCell<String>);
+struct Clipboard {
+    text: RefCell<String>,
+    html: RefCell<Option<String>>,
+}
 
 impl ClipboardDelegate for Clipboard {
     fn clear(&self, _: WebView) {
-        self.0.borrow_mut().clear();
+        self.text.borrow_mut().clear();
+        *self.html.borrow_mut() = None;
     }
 
     fn get_text(&self, _: WebView, request: StringRequest) {
-        request.success(self.0.borrow().clone());
+        request.success(self.text.borrow().clone());
+    }
+
+    fn get_html(&self, _: WebView, request: StringRequest) {
+        if let Some(html) = self.html.borrow().clone() {
+            request.success(html);
+        }
     }
 
     fn set_text(&self, _: WebView, text: String) {
-        *self.0.borrow_mut() = text;
+        *self.text.borrow_mut() = text;
+        *self.html.borrow_mut() = None;
+    }
+
+    fn set_contents(&self, _: WebView, request: ClipboardWriteRequest) {
+        *self.text.borrow_mut() = request.text().unwrap_or_default().to_owned();
+        *self.html.borrow_mut() = request.html().map(str::to_owned);
+        request.done();
     }
 }

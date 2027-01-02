@@ -4,14 +4,14 @@
 
 //! The core DOM types. Defines the basic DOM hierarchy as well as all the HTML elements.
 
-use std::cell::{Cell, LazyCell};
+use std::cell::{Cell, LazyCell, RefCell};
 use std::cmp::Ordering;
 use std::default::Default;
 use std::f64::consts::PI;
 use std::ops::Deref;
 use std::rc::Rc;
 use std::slice::from_ref;
-use std::{cmp, fmt, iter};
+use std::{cmp, fmt, iter, mem};
 
 use app_units::Au;
 use bitflags::bitflags;
@@ -65,6 +65,7 @@ use crate::dom::bindings::codegen::Bindings::CharacterDataBinding::CharacterData
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLCollectionBinding::HTMLCollectionMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLElementBinding::HTMLElementMethods;
+use crate::dom::bindings::codegen::Bindings::HTMLTemplateElementBinding::HTMLTemplateElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::{
     GetRootNodeOptions, NodeConstants, NodeMethods,
 };
@@ -110,6 +111,7 @@ use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlformelement::FormControl;
 use crate::dom::html::htmllinkelement::HTMLLinkElement;
 use crate::dom::html::htmlslotelement::{HTMLSlotElement, Slottable};
+use crate::dom::html::htmltemplateelement::HTMLTemplateElement;
 use crate::dom::htmlelement::PopoverState;
 use crate::dom::iterators::{
     ShadowIncluding, UnrootedAncestorIterator, UnrootedFollowingFlatTreeNodesTraversal,
@@ -3071,7 +3073,26 @@ impl Node {
     }
 
     /// <https://dom.spec.whatwg.org/#concept-node-adopt>
+    ///
+    /// Changed for Sanderling: what is in templates follows after the rest, without recursion.
     pub(crate) fn adopt(cx: &mut JSContext, node: &Node, document: &Document) {
+        let templates = RefCell::new(Vec::new());
+        Self::adopt_without_templates(cx, node, document, &templates);
+        loop {
+            let Some(template) = templates.borrow_mut().pop() else {
+                return;
+            };
+            let (contents, document) = template.contents_to_adopt(cx);
+            Self::adopt_without_templates(cx, contents.upcast(), &document, &templates);
+        }
+    }
+
+    fn adopt_without_templates(
+        cx: &mut JSContext,
+        node: &Node,
+        document: &Document,
+        templates: &RefCell<Vec<DomRoot<HTMLTemplateElement>>>,
+    ) {
         document.add_script_and_layout_blocker();
 
         // Step 1. Let oldDocument be node’s node document.
@@ -3155,6 +3176,9 @@ impl Node {
 
                 // Step 3.4. Run the adopting steps with inclusiveDescendant and oldDocument.
                 vtable_for(descendant).adopting_steps(cx, &old_doc);
+                if let Some(template) = descendant.downcast::<HTMLTemplateElement>() {
+                    templates.borrow_mut().push(DomRoot::from_ref(template));
+                }
             };
 
             // Sanderling: for most nodes only the document changes.
@@ -4003,7 +4027,103 @@ impl Node {
     }
 
     /// <https://dom.spec.whatwg.org/#concept-node-clone>
+    ///
+    /// Sanderling: without recursion.
     pub(crate) fn clone(
+        cx: &mut JSContext,
+        node: &Node,
+        maybe_doc: Option<&Document>,
+        clone_children: CloneChildrenFlag,
+        registry: Option<DomRoot<CustomElementRegistry>>,
+    ) -> DomRoot<Node> {
+        /// A node whose children are being cloned.
+        struct Open {
+            node: DomRoot<Node>,
+            copy: DomRoot<Node>,
+            /// Where the copies of the children go: the contents of `copy` if it is a template, then
+            /// `copy`, and after that its shadow root.
+            target: DomRoot<Node>,
+            next_child: Option<DomRoot<Node>>,
+            part: Part,
+        }
+        enum Part {
+            Template,
+            Children,
+            ShadowRoot,
+        }
+        let open = |cx: &mut JSContext, node: &Node, copy: DomRoot<Node>, clone_children| {
+            let mut open = Open {
+                node: DomRoot::from_ref(node),
+                target: copy.clone(),
+                copy,
+                next_child: None,
+                part: Part::Children,
+            };
+            if clone_children == CloneChildrenFlag::CloneChildren {
+                open.next_child = node.GetFirstChild();
+                // <https://html.spec.whatwg.org/multipage/#the-template-element:concept-node-clone-ext>
+                if let (Some(template), Some(copy)) = (
+                    node.downcast::<HTMLTemplateElement>(),
+                    open.copy.downcast::<HTMLTemplateElement>(),
+                ) {
+                    open.next_child = template.Content(cx).upcast::<Node>().GetFirstChild();
+                    open.target = DomRoot::upcast(copy.Content(cx));
+                    open.part = Part::Template;
+                }
+            }
+            open
+        };
+
+        let copy = Self::clone_without_children(cx, node, maybe_doc, clone_children, registry);
+        let mut innermost = open(cx, node, copy, clone_children);
+        let mut ancestors = Vec::new();
+        loop {
+            // Step 6. If the clone children flag is set, then for each child child of node, in tree order: append the
+            // result of cloning child with document and the clone children flag set, to copy.
+            if let Some(child) = innermost.next_child.take() {
+                innermost.next_child = child.GetNextSibling();
+                let document = innermost.target.owner_doc();
+                let clone_children = CloneChildrenFlag::CloneChildren;
+                let copy =
+                    Self::clone_without_children(cx, &child, Some(&document), clone_children, None);
+                let child = open(cx, &child, copy, clone_children);
+                ancestors.push(mem::replace(&mut innermost, child));
+                continue;
+            }
+
+            if matches!(innermost.part, Part::Template) {
+                innermost.part = Part::Children;
+                innermost.next_child = innermost.node.GetFirstChild();
+                innermost.target = innermost.copy.clone();
+                continue;
+            }
+
+            // Step 7. If node is a shadow host whose shadow root’s clonable is true:
+            if matches!(innermost.part, Part::Children) {
+                innermost.part = Part::ShadowRoot;
+                if let Some((shadow_root, copy)) =
+                    Self::clone_shadow_root(cx, &innermost.node, &innermost.copy)
+                {
+                    // Step 7.4 For each child child of node’s shadow root, in tree order: append the result of
+                    // cloning child with document and the clone children flag set, to copy’s shadow root.
+                    innermost.next_child = shadow_root.upcast::<Node>().GetFirstChild();
+                    innermost.target = DomRoot::upcast(copy);
+                    continue;
+                }
+            }
+
+            // Step 8. Return copy.
+            let Some(parent) = ancestors.pop() else {
+                return innermost.copy;
+            };
+            let copy = mem::replace(&mut innermost, parent).copy;
+            // TODO: Should we handle the error case here?
+            let _inserted_node = Node::pre_insert(cx, &copy, &innermost.target, None);
+        }
+    }
+
+    /// Steps 1 to 5 of cloning a node.
+    fn clone_without_children(
         cx: &mut JSContext,
         node: &Node,
         maybe_doc: Option<&Document>,
@@ -4159,63 +4279,47 @@ impl Node {
         // node, document, and the clone children flag if set, as parameters.
         vtable_for(node).cloning_steps(cx, &copy, maybe_doc, clone_children);
 
-        // Step 6. If the clone children flag is set, then for each child child of node, in tree order: append the
-        // result of cloning child with document and the clone children flag set, to copy.
-        if clone_children == CloneChildrenFlag::CloneChildren {
-            for child in node.children() {
-                let child_copy = Node::clone(cx, &child, Some(&document), clone_children, None);
-                let _inserted_node = Node::pre_insert(cx, &child_copy, &copy, None);
-            }
-        }
-
-        // Step 7. If node is a shadow host whose shadow root’s clonable is true:
-        // NOTE: Only elements can be shadow hosts
-        if matches!(node.type_id(), NodeTypeId::Element(_)) {
-            let node_elem = node.downcast::<Element>().unwrap();
-            let copy_elem = copy.downcast::<Element>().unwrap();
-
-            if let Some(shadow_root) = node_elem.shadow_root().filter(|r| r.Clonable()) {
-                // Step 7.1 Assert: copy is not a shadow host.
-                assert!(!copy_elem.is_shadow_host());
-
-                // Step 7.2 Run attach a shadow root with copy, node’s shadow root’s mode, true,
-                // node’s shadow root’s serializable, node’s shadow root’s delegates focus,
-                // and node’s shadow root’s slot assignment.
-                let copy_shadow_root =
-                    copy_elem.attach_shadow(
-                        cx,
-                        IsUserAgentWidget::No,
-                        shadow_root.Mode(),
-                        shadow_root.Clonable(),
-                        shadow_root.Serializable(),
-                        shadow_root.DelegatesFocus(),
-                        shadow_root.SlotAssignment(),
-                    )
-                    .expect("placement of attached shadow root must be valid, as this is a copy of an existing one");
-
-                // Step 7.3 Set copy’s shadow root’s declarative to node’s shadow root’s declarative.
-                copy_shadow_root.set_declarative(shadow_root.is_declarative());
-
-                // Step 7.4 For each child child of node’s shadow root, in tree order: append the result of
-                // cloning child with document and the clone children flag set, to copy’s shadow root.
-                for child in shadow_root.upcast::<Node>().children() {
-                    let child_copy = Node::clone(
-                        cx,
-                        &child,
-                        Some(&document),
-                        CloneChildrenFlag::CloneChildren,
-                        None,
-                    );
-
-                    // TODO: Should we handle the error case here and in step 6?
-                    let _inserted_node =
-                        Node::pre_insert(cx, &child_copy, copy_shadow_root.upcast::<Node>(), None);
-                }
-            }
-        }
-
-        // Step 8. Return copy.
         copy
+    }
+
+    /// Steps 7.1 to 7.3 of cloning a node, for one with a shadow root that can be cloned. Returns that
+    /// and its copy, which is still empty.
+    fn clone_shadow_root(
+        cx: &mut JSContext,
+        node: &Node,
+        copy: &Node,
+    ) -> Option<(DomRoot<ShadowRoot>, DomRoot<ShadowRoot>)> {
+        // NOTE: Only elements can be shadow hosts
+        let shadow_root = node
+            .downcast::<Element>()?
+            .shadow_root()
+            .filter(|root| root.Clonable())?;
+        let copy_elem = copy.downcast::<Element>()?;
+
+        // Step 7.1 Assert: copy is not a shadow host.
+        assert!(!copy_elem.is_shadow_host());
+
+        // Step 7.2 Run attach a shadow root with copy, node’s shadow root’s mode, true,
+        // node’s shadow root’s serializable, node’s shadow root’s delegates focus,
+        // and node’s shadow root’s slot assignment.
+        let copy_shadow_root = copy_elem
+            .attach_shadow(
+                cx,
+                IsUserAgentWidget::No,
+                shadow_root.Mode(),
+                shadow_root.Clonable(),
+                shadow_root.Serializable(),
+                shadow_root.DelegatesFocus(),
+                shadow_root.SlotAssignment(),
+            )
+            .expect(
+                "placement of attached shadow root must be valid, as this is a copy of an existing one",
+            );
+
+        // Step 7.3 Set copy’s shadow root’s declarative to node’s shadow root’s declarative.
+        copy_shadow_root.set_declarative(shadow_root.is_declarative());
+
+        Some((shadow_root, copy_shadow_root))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#child-text-content>
@@ -4865,15 +4969,25 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
 
     /// <https://dom.spec.whatwg.org/#dom-node-normalize>
     fn Normalize(&self, cx: &mut JSContext) {
-        let mut children = self.children().peekable();
-
         let document = self.owner_document();
         let selection = document.selection();
-        while let Some(node) = children.next() {
+        // Changed for Sanderling: the nodes whose children are being looked at, without recursion.
+        let mut ancestors = Vec::new();
+        let mut parent = DomRoot::from_ref(self);
+        let mut children = parent.children().peekable();
+        loop {
+            let Some(node) = children.next() else {
+                match ancestors.pop() {
+                    Some(next) => (parent, children) = next,
+                    None => return,
+                }
+                continue;
+            };
             // The normalize() method steps are to run these steps for each descendant
             // exclusive Text node node of this:
             let Some(text) = node.downcast::<Text>() else {
-                node.Normalize(cx);
+                let inner = node.children().peekable();
+                ancestors.push((mem::replace(&mut parent, node), mem::replace(&mut children, inner)));
                 continue;
             };
             if text.is::<CDATASection>() {
@@ -4887,7 +5001,7 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
             // Step 2: If length is zero, then remove node and continue with the next
             // exclusive Text node, if any.
             if length == 0 {
-                Node::remove(cx, &node, self, SuppressObserver::Unsuppressed);
+                Node::remove(cx, &node, &parent, SuppressObserver::Unsuppressed);
                 continue;
             }
 
@@ -4930,7 +5044,7 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
                 // Steps 6.1-6.4: The live range update steps.
                 if let Some(selection) = &selection {
                     selection.normalization_steps(
-                        self,
+                        &parent,
                         &node,
                         current_node.upcast(),
                         &index,
@@ -4939,7 +5053,7 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
                 }
                 document.live_range_normalization_steps(
                     cx.no_gc(),
-                    self,
+                    &parent,
                     &node,
                     current_node.upcast(),
                     &index,
@@ -4957,7 +5071,7 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
                 Node::remove(
                     cx,
                     current_node.upcast(),
-                    self,
+                    &parent,
                     SuppressObserver::Unsuppressed,
                 );
             }
@@ -5037,7 +5151,12 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
             })
         }
 
-        fn is_equal_node(this: &Node, node: &Node) -> bool {
+        /// Changed for Sanderling: `waiting` gets the children, which still have to be compared.
+        fn is_equal_node(
+            this: &Node,
+            node: &Node,
+            waiting: &mut Vec<(DomRoot<Node>, DomRoot<Node>)>,
+        ) -> bool {
             // Step 2.
             if this.NodeType() != node.NodeType() {
                 return false;
@@ -5071,15 +5190,22 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
             }
 
             // Step 6.
-            this.children()
-                .zip(node.children())
-                .all(|(child, other_child)| is_equal_node(&child, &other_child))
+            waiting.extend(this.children().zip(node.children()));
+            true
         }
         match maybe_node {
             // Step 1.
             None => false,
             // Step 2-6.
-            Some(node) => is_equal_node(self, node),
+            Some(node) => {
+                let mut waiting = vec![(DomRoot::from_ref(self), DomRoot::from_ref(node))];
+                while let Some((this, node)) = waiting.pop() {
+                    if !is_equal_node(&this, &node, &mut waiting) {
+                        return false;
+                    }
+                }
+                true
+            },
         }
     }
 

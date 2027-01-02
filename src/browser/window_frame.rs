@@ -8,6 +8,7 @@ use winit::dpi::PhysicalPosition;
 use winit::event::{ElementState, MouseButton};
 use winit::window::ResizeDirection;
 
+use super::leaving::Leaving;
 use super::{Browser, DOUBLE_CLICK};
 use crate::strip::{self, Target};
 
@@ -84,7 +85,7 @@ impl Browser {
         match target {
             Target::Minimize => self.window.set_minimized(true),
             Target::Maximize => self.toggle_maximized(),
-            Target::CloseWindow => self.is_closing = true,
+            Target::CloseWindow => self.leave(Leaving::Window),
             _ => {}
         }
     }

@@ -30,6 +30,8 @@ const BETWEEN_TRIES: Duration = Duration::from_millis(50);
 const PATIENCE: Duration = Duration::from_secs(1);
 /// Addresses with data in them can be long.
 const LONGEST: u64 = 4 << 20;
+/// In place of an address, for a window in front and no new tab. It is no address.
+const FRONT: &str = "front";
 
 /// As long as this exists, no other one starts.
 pub struct Only {
@@ -64,6 +66,32 @@ pub fn become_only(data: &Path, url: Option<&Url>) -> Result<Option<Only>, Strin
         }
         thread::sleep(BETWEEN_TRIES);
     }
+}
+
+/// Makes a folder that only this user can look into.
+pub fn create_folder(folder: &Path) -> io::Result<()> {
+    system::create_folder(folder)
+}
+
+/// Whether a browser runs with this data folder.
+pub fn is_running(data: &Path) -> io::Result<bool> {
+    let lock = match File::options().write(true).open(data.join(LOCK)) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    match lock.try_lock() {
+        // It is free again when the file closes.
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
+/// Asks the browser with this data folder to come to the front. Returns whether there is one.
+pub fn bring_to_front(data: &Path) -> bool {
+    // A version from before this opens a tab at least.
+    system::hand_over(data, FRONT).is_ok() || system::hand_over(data, "").is_ok()
 }
 
 impl Only {
@@ -116,6 +144,7 @@ fn receive(stream: impl Read) -> Option<Request> {
         .ok()?;
     match line.strip_suffix('\n')? {
         "" => Some(Request::Open(None)),
+        FRONT => Some(Request::Front),
         address => Some(Request::Open(Some(Url::parse(address).ok()?))),
     }
 }
@@ -335,6 +364,9 @@ mod tests {
         assert_eq!(requests.recv().unwrap(), Request::Open(Some(url.clone())));
         assert_eq!(requests.recv().unwrap(), Request::Open(None));
 
+        assert!(is_running(&data).unwrap() && bring_to_front(&data));
+        assert_eq!(requests.recv().unwrap(), Request::Front);
+
         for text in ["", "no address\n", "https://example.com/not-all"] {
             send(&data, text);
         }
@@ -354,6 +386,7 @@ mod tests {
         assert!(!next.is_finished());
         drop(first);
         assert!(next.join().unwrap());
+        assert!(!is_running(&data).unwrap() && !bring_to_front(&data));
         fs::remove_dir_all(&data).unwrap();
     }
 

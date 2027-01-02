@@ -1,0 +1,64 @@
+# How every figure moves. Parts that a figure lacks are left out.
+animate body
+  move breathe .008 every 3.1
+  move run hold x 7
+  move run bob y .011 every .135
+  move run swing z 2 every .27
+  move nap breathe .018 every 4.2
+  move look hold x 5
+  move look keys turn-z every 3.4 0 0 .3 5 1.5 5 1.8 -6 3.1 -6
+  move nudge keys turn-x every 1.6 0 0 .25 -7 .42 17 .6 9 .75 17 .95 0
+  move nudge keys move-z every 1.6 0 0 .25 -.04 .42 .09 .6 .05 .75 .09 .95 0
+  move nudge keys tall every 1.6 0 0 .25 .05 .42 -.05 .6 .02 .75 -.05 .95 0
+  move cheer keys move-y every .8 0 0 .16 -.1 .22 -.06 .42 .24 .6 0 .68 -.06 .8 0
+  move cheer keys tall every .8 0 0 .16 -.16 .3 .14 .42 .05 .58 .06 .67 -.14 .8 0
+  move cheer keys turn-y every 1.6 0 -9 .25 -9 .6 9 1.05 9 1.4 -9
+  move peck keys turn-x every 2.6 0 0 .3 42 .42 38 .52 44 .64 38 .74 44 1.05 0
+  move roost breathe .018 every 4.4
+  move roost hold z 5
+animate head
+  move follow 30
+  move run keys turn-x every .135 0 -7 .07 -5
+  move nap hold x 16
+  move nap hold y 38
+  move nap shift y -.07
+  move nap keys move-y every 4.2 0 0 2.1 -.012
+  move look keys turn-z every 3.4 0 0 .22 22 1.45 22 1.7 -20 3.1 -20 3.3 0
+  move look keys turn-y every 3.4 0 0 .25 16 1.5 16 1.75 -18 3.1 -18
+  move look keys move-z every 3.4 0 0 .3 .05 1.5 .05 1.9 .02 3.1 .03
+  move nudge keys turn-z every 1.6 0 0 .3 12 .95 12 1.2 -4
+  move nudge hold x -6
+  move cheer hold x -10
+  move cheer keys turn-x every .8 0 0 .16 12 .4 -12 .66 10
+  move cheer keys turn-z every 1.6 0 10 .4 10 .8 -10 1.2 -10
+  move peck keys turn-x every 2.6 0 0 .3 14 1.05 0 1.25 -12 1.6 -12 1.9 0
+  move roost hold x 20
+  move roost hold y 64
+  move roost shift y -.05
+animate jaw
+  move cheer keys turn-x every .8 0 0 .25 20 .4 8 .5 18 .62 0
+  move peck keys turn-x every 2.6 .2 0 .4 9 .8 0 1.3 9 1.45 0 1.55 7 1.65 0
+  move nudge keys turn-x every 1.6 0 0 .36 15 .5 0 .66 15 .82 0
+animate eye
+  move blink every 3.7
+  move nap hold x 0
+  move nap blink every .1
+  move roost blink every .1
+animate body
+  move cheer keys lid every 1.6 0 .32 .6 .1 .8 .32
+  move look keys lid every 3.4 0 0 .2 -.5 1.3 -.3 1.5 .9 1.6 0 1.75 -.5 3 -.3
+  move nap keys fluff every 8 0 .65
+  move roost keys fluff every 8 0 .75
+animate wing
+  move run hold z 3
+  move cheer keys turn-z every .2 0 20 .1 85
+  move nudge keys turn-z every 1.6 0 0 .3 16 .5 4 .7 16 1 0
+animate leg
+  move swing x 0 every 1
+animate foot'
+  move roost shift y .29
+  move roost shift z .04
+  move roost shift x .05
+animate tail
+  move run swing x 5 every .135
+  move cheer swing x 14 every .2

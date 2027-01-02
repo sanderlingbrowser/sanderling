@@ -6,6 +6,7 @@ use std::cell::Cell;
 use std::default::Default;
 
 use embedder_traits::EmbedderMsg;
+use embedder_traits::frame_features::FrameFeature;
 use html5ever::local_name;
 use js::context::{JSContext, NoGC};
 use js::realm::CurrentRealm;
@@ -17,7 +18,6 @@ use style::dom::OpaqueNode;
 use stylo_dom::ElementState;
 
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
-use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::error::Error;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
@@ -474,19 +474,8 @@ impl DocumentOverlayHandler {
 
         // 3. If the result of running is feature enabled in document for origin on feature,
         // document, and document's origin is "Enabled", then return true.
-        //
-        // FIXME: Properly check if feature is enabled, for now we do a makeshift attribute check
-        // for iFrames and otherwise assume it always is.
-        if self.document.window().is_top_level() {
-            true
-        } else {
-            self.document
-                .window()
-                .GetFrameElement()
-                .is_some_and(|el| el.has_attribute(&local_name!("allowfullscreen")))
-        }
-
-        // FIXME: Return false.
+        // 4. Return false.
+        self.document.allows(FrameFeature::Fullscreen)
     }
 
     pub(crate) fn open_dialogs_list_contains(&self, dialog: &HTMLDialogElement) -> bool {

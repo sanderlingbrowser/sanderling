@@ -154,9 +154,10 @@ impl MessagePort {
         }
 
         // Step 5
-        let data = structuredclone::write(cx, message, Some(transfer))?;
+        let data = structuredclone::write_for_port(cx, &self.global(), message, Some(transfer))?;
 
         if doomed {
+            structuredclone::forget_shared(data);
             // TODO: The spec says to optionally report such a case to a dev console.
             return Ok(());
         }

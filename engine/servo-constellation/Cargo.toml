@@ -36,7 +36,7 @@ devtools = [
     "script_traits/devtools",
 ]
 gamepad = ["embedder_traits/gamepad"]
-multiprocess = []
+multiprocess = ["servo-base/multiprocess"]
 tracing = [
     "dep:tracing",
     "servo-canvas/tracing",
@@ -267,6 +267,9 @@ package = "servo-fonts"
 
 [dev-dependencies.servo-default-resources]
 version = "=0.9.0"
+
+[dev-dependencies.webrender_api]
+version = "0.70"
 
 [target.'cfg(any(target_os="macos", all(not(target_os = "windows"), not(target_os = "ios"), not(target_os="android"), not(target_env="ohos"), not(target_arch="arm"), not(target_arch="aarch64"), not(target_arch="riscv32"), not(target_arch="riscv64"))))'.dependencies.gaol]
 version = "0.2.1"

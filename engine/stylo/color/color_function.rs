@@ -341,7 +341,7 @@ impl ColorFunction<ComputedColor> {
 
                 let mut result = AbsoluteColor::new(
                     ColorSpace::Hsl,
-                    h.resolve()?.map(|angle| normalize_hue(angle.degrees())),
+                    h.resolve()?.map(|angle| normalize(normalize_hue(angle.degrees()))),
                     s.resolve()?.map(|s| {
                         if use_rgb_sytax {
                             s.to_number(SATURATION_RANGE).clamp(0.0, SATURATION_RANGE)
@@ -374,7 +374,7 @@ impl ColorFunction<ComputedColor> {
 
                 let mut result = AbsoluteColor::new(
                     ColorSpace::Hwb,
-                    h.resolve()?.map(|angle| normalize_hue(angle.degrees())),
+                    h.resolve()?.map(|angle| normalize(normalize_hue(angle.degrees()))),
                     w.resolve()?.map(|w| w.to_number(WHITENESS_RANGE)),
                     b.resolve()?.map(|b| b.to_number(BLACKNESS_RANGE)),
                     alpha!(alpha),
@@ -410,7 +410,7 @@ impl ColorFunction<ComputedColor> {
                     ColorSpace::Lch,
                     l.resolve()?.map(|l| l.to_number(LIGHTNESS_RANGE)),
                     c.resolve()?.map(|c| c.to_number(CHROMA_RANGE)),
-                    h.resolve()?.map(|angle| normalize_hue(angle.degrees())),
+                    h.resolve()?.map(|angle| normalize(normalize_hue(angle.degrees()))),
                     alpha!(alpha),
                 )
             },
@@ -438,7 +438,7 @@ impl ColorFunction<ComputedColor> {
                     ColorSpace::Oklch,
                     l.resolve()?.map(|l| l.to_number(LIGHTNESS_RANGE)),
                     c.resolve()?.map(|c| c.to_number(CHROMA_RANGE)),
-                    h.resolve()?.map(|angle| normalize_hue(angle.degrees())),
+                    h.resolve()?.map(|angle| normalize(normalize_hue(angle.degrees()))),
                     alpha!(alpha),
                 )
             },

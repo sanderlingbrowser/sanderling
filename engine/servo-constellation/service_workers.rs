@@ -43,7 +43,8 @@ use pixels::SharedRasterImage;
 use script_traits::ScriptThreadMessage;
 use servo_base::generic_channel::{self, GenericCallback, GenericSender};
 use servo_base::id::{
-    BrowsingContextId, PipelineId, ServiceWorkerId, ServiceWorkerRegistrationId, TEST_WEBVIEW_ID,
+    BrowsingContextId, PipelineId, ScriptEventLoopId, ServiceWorkerId,
+    ServiceWorkerRegistrationId, TEST_WEBVIEW_ID,
 };
 use servo_constellation_traits::service_workers::{
     FetchAnswer, FetchEventInfo, FromServiceWorker, NewServiceWorker, NotificationAct,
@@ -53,6 +54,7 @@ use servo_constellation_traits::service_workers::{
     ServiceWorkerNumber, ServiceWorkerRegistrationInfo, ServiceWorkerState, ServiceWorkerType,
     ToServiceWorker, UpdateViaCache,
 };
+use servo_constellation_traits::StructuredSerializedData;
 use servo_url::{ImmutableOrigin, ServoUrl};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
@@ -126,6 +128,8 @@ pub(crate) trait World {
         url: &ServoUrl,
     ) -> Option<Rc<EventLoop>>;
     fn tell_embedder(&self, message: EmbedderMsg);
+    /// The process is about to get this message, and may use the ports in it.
+    fn give_ports(&mut self, data: &StructuredSerializedData, process: ScriptEventLoopId);
     /// Shows the tab of this page to the user.
     fn focus(&self, page: PipelineId);
     /// Frees what this run of a worker had.
@@ -2333,6 +2337,9 @@ impl ServiceWorkers {
                 let Some(run) = self.start(world, id, near) else {
                     return;
                 };
+                if let Some(run) = self.runs.get(&run) {
+                    world.give_ports(&data, run.event_loop.id());
+                }
                 let number = next_number();
                 let message = ToServiceWorker::Message {
                     number,
@@ -2545,6 +2552,7 @@ impl ServiceWorkers {
                 let Some(source) = self.workers.get(&worker).map(Worker::info) else {
                     return;
                 };
+                world.give_ports(&data, page.event_loop.id());
                 let event = ServiceWorkerEvent::Message {
                     source,
                     origin: partition.0.origin.clone(),

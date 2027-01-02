@@ -25,6 +25,50 @@ pub(crate) const PATH_METHODS: Keywords = &[(1, "align"), (2, "stretch")];
 pub(crate) const PATH_SPACINGS: Keywords = &[(1, "auto"), (2, "exact")];
 pub(crate) const PATH_SIDES: Keywords = &[(1, "left"), (2, "right")];
 pub(crate) const MARKER_UNITS: Keywords = &[(1, "userSpaceOnUse"), (2, "strokeWidth")];
+pub(crate) const BLEND_MODES: Keywords = &[
+    (1, "normal"),
+    (2, "multiply"),
+    (3, "screen"),
+    (4, "darken"),
+    (5, "lighten"),
+    (6, "overlay"),
+    (7, "color-dodge"),
+    (8, "color-burn"),
+    (9, "hard-light"),
+    (10, "soft-light"),
+    (11, "difference"),
+    (12, "exclusion"),
+    (13, "hue"),
+    (14, "saturation"),
+    (15, "color"),
+    (16, "luminosity"),
+];
+pub(crate) const COLOR_MATRIX_TYPES: Keywords = &[
+    (1, "matrix"),
+    (2, "saturate"),
+    (3, "hueRotate"),
+    (4, "luminanceToAlpha"),
+];
+pub(crate) const TRANSFER_TYPES: Keywords = &[
+    (1, "identity"),
+    (2, "table"),
+    (3, "discrete"),
+    (4, "linear"),
+    (5, "gamma"),
+];
+pub(crate) const COMPOSITE_OPERATORS: Keywords = &[
+    (1, "over"),
+    (2, "in"),
+    (3, "out"),
+    (4, "atop"),
+    (5, "xor"),
+    (6, "arithmetic"),
+];
+pub(crate) const EDGE_MODES: Keywords = &[(1, "duplicate"), (2, "wrap"), (3, "none")];
+pub(crate) const CHANNELS: Keywords = &[(1, "R"), (2, "G"), (3, "B"), (4, "A")];
+pub(crate) const MORPHOLOGY_OPERATORS: Keywords = &[(1, "erode"), (2, "dilate")];
+pub(crate) const TURBULENCE_TYPES: Keywords = &[(1, "fractalNoise"), (2, "turbulence")];
+pub(crate) const STITCH_OPTIONS: Keywords = &[(1, "stitch"), (2, "noStitch")];
 /// Everything else in `orient` counts as an angle.
 pub(crate) const MARKER_ORIENTS: Keywords =
     &[(1, "auto"), (2, "0"), (3, "auto-start-reverse")];

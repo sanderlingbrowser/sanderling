@@ -137,6 +137,7 @@ use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::NodeFilterBinding::NodeFilter;
 use crate::dom::bindings::codegen::Bindings::PerformanceBinding::PerformanceMethods;
 use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::PermissionName;
+use crate::dom::bindings::codegen::Bindings::SelectionBinding::SelectionMethods;
 use crate::dom::bindings::codegen::Bindings::SanitizerBinding::{
     SetHTMLOptions, SetHTMLUnsafeOptions,
 };
@@ -214,6 +215,7 @@ use crate::dom::html::htmlhtmlelement::HTMLHtmlElement;
 use crate::dom::html::htmliframeelement::HTMLIFrameElement;
 use crate::dom::html::htmlimageelement::HTMLImageElement;
 use crate::dom::html::htmlmediaelement::HTMLMediaElement;
+use crate::dom::wakelock::wakelocksentinel::WakeLockSentinel;
 use crate::dom::html::htmlscriptelement::{HTMLScriptElement, ScriptResult, TracedScriptResult};
 use crate::dom::html::htmltitleelement::HTMLTitleElement;
 use crate::dom::html::htmlvideoelement::HTMLVideoElement;
@@ -244,7 +246,7 @@ use crate::dom::sanitizer::Sanitizer;
 use crate::dom::selection::Selection;
 use crate::dom::servoparser::ServoParser;
 use crate::dom::shadowroot::shadowroot::ShadowRoot;
-use crate::dom::window::scrolling::{OngoingScroll, SnappedBox};
+use crate::dom::window::scrolling::{AwaitedScrolls, OngoingScroll, SnappedBox};
 use crate::dom::storageevent::StorageEvent;
 use crate::dom::svg::sprite::SpriteFiles;
 use crate::dom::svg::svgscriptelement::SVGScriptElement;
@@ -814,6 +816,14 @@ pub(crate) struct Document {
     ongoing_scrolls: DomRefCell<Vec<OngoingScroll>>,
     /// Added for Sanderling: the boxes that rest at a snap position.
     snapped_boxes: DomRefCell<Vec<SnappedBox>>,
+    /// Added for Sanderling: those that have to be snapped for the first time.
+    new_snap_containers: DomRefCell<Vec<Dom<EventTarget>>>,
+    /// Added for Sanderling: whether there was a layout since these were last looked at.
+    layout_moved_snapped_boxes: Cell<bool>,
+    /// Added for Sanderling: the promises for smooth scrolls that go on, and the boxes that the
+    /// method that runs has started to scroll, if it returns such a promise.
+    awaited_scrolls: DomRefCell<Vec<AwaitedScrolls>>,
+    started_scrolls: DomRefCell<Option<Vec<Dom<EventTarget>>>>,
     /// Other reasons that a rendering update might be required for this [`Document`].
     rendering_update_reasons: Cell<RenderingUpdateReason>,
     /// Whether or not this [`Document`] is waiting on canvas image updates. If it is
@@ -864,6 +874,10 @@ pub(crate) struct Document {
     /// <https://html.spec.whatwg.org/multipage/#playing-the-media-resource>
     /// Active media elements that are kept alive while playing or eligible for autoplay.
     active_media_elements: DomRefCell<FxHashSet<Dom<HTMLMediaElement>>>,
+    /// Added for Sanderling: what scripts hold so that the screen stays on.
+    wake_locks: DomRefCell<Vec<Dom<WakeLockSentinel>>>,
+    /// Added for Sanderling: the browser has heard that the screen has to stay on.
+    keeps_screen_on: Cell<bool>,
 
     /// Added for Sanderling: they load once the page is shown for the first time.
     waiting_media_elements: DomRefCell<FxHashSet<Dom<HTMLMediaElement>>>,
@@ -885,6 +899,15 @@ pub(crate) struct Document {
     /// <https://w3c.github.io/editing/docs/execCommand/#value-override>
     #[no_trace]
     value_override: DomRefCell<FxHashMap<CommandName, DOMString>>,
+
+    /// Sanderling: Whether the text that was typed last is at the end of a link and belongs to it,
+    /// as it replaced text of the link. What is typed next does then too.
+    typing_in_link: Cell<bool>,
+    /// <https://html.spec.whatwg.org/multipage/#design-mode-enabled>
+    design_mode_enabled: Cell<bool>,
+
+    /// Sanderling: Whether the command that runs comes from a person and not from a script.
+    is_person_typing: Cell<bool>,
 
     /// <https://w3c.github.io/editing/docs/execCommand/#default-single-line-container-name>
     #[no_trace]
@@ -959,6 +982,8 @@ pub(crate) struct Document {
     frame_features: RefCell<Option<FrameFeatures>>,
     #[no_trace]
     declared_features: RefCell<DeclaredFeatures>,
+    /// Added for Sanderling: how many bytes the page around this one leaves to `fetchLater` here.
+    reserved_deferred_fetch: Cell<u32>,
     /// Added for Sanderling: whether the browser knows that the page has asked for a key system, and
     /// that it has a film that needs one.
     has_asked_for_keys: Cell<bool>,
@@ -980,6 +1005,13 @@ pub(crate) struct Document {
     #[ignore_malloc_size_of = "mozjs"]
     module_map: DomRefCell<HashMapTracedValues<ModuleRequest, ModuleStatus>>,
 }
+
+/// <https://fetch.spec.whatwg.org/#reserved-deferred-fetch-quota-minimal-quota>
+const MINIMAL_DEFERRED_FETCH_QUOTA: u32 = 8 * 1024;
+/// <https://fetch.spec.whatwg.org/#reserved-deferred-fetch-quota-normal-quota>
+const NORMAL_DEFERRED_FETCH_QUOTA: u32 = 64 * 1024;
+/// <https://fetch.spec.whatwg.org/#quota-reserved-for-deferred-fetch-minimal>
+const RESERVED_FOR_MINIMAL_DEFERRED_FETCH: u32 = 128 * 1024;
 
 impl Document {
     pub(crate) fn module_map(
@@ -1090,6 +1122,27 @@ impl Document {
             }
         });
         closed_any_websocket
+    }
+
+    pub(crate) fn hold_wake_lock(&self, lock: &WakeLockSentinel) {
+        self.wake_locks.borrow_mut().push(Dom::from_ref(lock));
+        self.update_screen();
+    }
+
+    pub(crate) fn forget_wake_lock(&self, lock: &WakeLockSentinel) {
+        self.wake_locks.borrow_mut().retain(|it| &**it != lock);
+        self.update_screen();
+    }
+
+    /// Added for Sanderling: the screen stays on while a page that can be seen wants that, or
+    /// shows a film or somebody in a call.
+    pub(crate) fn update_screen(&self) {
+        let is_kept = !self.Hidden() &&
+            (!self.wake_locks.borrow().is_empty() ||
+                (self.active_media_elements.borrow().iter()).any(|it| it.keeps_screen_on()));
+        if self.keeps_screen_on.replace(is_kept) != is_kept {
+            self.window.send_to_constellation(ScriptToConstellationMessage::KeepScreenOn(is_kept));
+        }
     }
 
     pub(crate) fn register_active_media_element(&self, element: &HTMLMediaElement) {
@@ -2244,12 +2297,15 @@ impl Document {
         for target in boxes_that_were_scrolled.into_iter() {
             // Step 1.2: If box belongs to a snap container, snapcontainer, run the
             // update scrollsnapchange targets steps for snapcontainer.
-            // TODO: Implement this.
+            // Sanderling: `snapped_boxes` has them.
 
             if !self.is_scrolling(&target) {
                 self.add_scroll_end(&target);
             }
         }
+
+        // Changed for Sanderling: the snap events come before the others, not in their midst.
+        self.fire_snap_events(cx);
 
         // Step 2: For each item (target, type) in doc’s pending scroll events, in
         // the order they were added to the list, run these substeps:
@@ -2261,12 +2317,7 @@ impl Document {
             if pending_event.target.is::<Document>() {
                 pending_event.target.fire_bubbling_event(cx, event);
             }
-            // Step 2.2: Otherwise, if type is "scrollsnapchange", then:
-            //  ....
-            // TODO: Implement this.
-            // Step 2.3: Otherwise, if type is "scrollsnapchanging", then:
-            //  ...
-            // TODO: Implement this.
+            // Steps 2.2 and 2.3 are in `fire_snap_events`.
             //
             // Step 2.4: Otherwise, fire an event named type at target.
             else {
@@ -2306,6 +2357,27 @@ impl Document {
         &self.snapped_boxes
     }
 
+    pub(crate) fn new_snap_containers(&self) -> &DomRefCell<Vec<Dom<EventTarget>>> {
+        &self.new_snap_containers
+    }
+
+    pub(crate) fn layout_moved_snapped_boxes(&self) -> &Cell<bool> {
+        &self.layout_moved_snapped_boxes
+    }
+
+    pub(crate) fn awaited_scrolls(&self) -> &DomRefCell<Vec<AwaitedScrolls>> {
+        &self.awaited_scrolls
+    }
+
+    pub(crate) fn started_scrolls(&self) -> &DomRefCell<Option<Vec<Dom<EventTarget>>>> {
+        &self.started_scrolls
+    }
+
+    /// Added for Sanderling: the element that the fragment of the address names.
+    pub(crate) fn target_element(&self) -> Option<DomRoot<Element>> {
+        self.target_element.get()
+    }
+
     /// <https://drafts.csswg.org/cssom-view/#scrolling-events>
     ///
     /// > Whenever a viewport gets scrolled (whether in response to user interaction or
@@ -2319,7 +2391,7 @@ impl Document {
         // > for doc with doc’s eventual snap target in the block axis as newBlockTarget and
         // > doc’s eventual snap target in the inline axis as newInlineTarget.
         //
-        // TODO(#7673): Implement scroll snapping
+        // Sanderling: this is in `fire_snap_events`.
 
         // Steps 3 and 4 are shared with other scroll targets.
         self.finish_handle_scroll_event(self.upcast());
@@ -2684,32 +2756,99 @@ impl Document {
 
     /// <https://fetch.spec.whatwg.org/#deferred-fetch-control-document>
     fn deferred_fetch_control_document(&self) -> DomRoot<Document> {
-        match self.window().window_proxy().frame_element() {
-            // Step 1. If document’ node navigable’s container document is null
-            // or a document whose origin is not same origin with document, then return document;
-            None => DomRoot::from_ref(self),
-            // otherwise, return the deferred-fetch control document given document’s node navigable’s container document.
-            Some(container) => container.owner_document().deferred_fetch_control_document(),
+        // If document’ node navigable’s container document is null
+        // or a document whose origin is not same origin with document, then return document;
+        // otherwise, return the deferred-fetch control document given document’s node navigable’s container document.
+        //
+        // One in another process is never of the same origin.
+        let container = self.window().window_proxy().frame_element().map(|container| container.owner_document());
+        match container {
+            Some(container) if container.origin().same_origin(&*self.origin()) => {
+                container.deferred_fetch_control_document()
+            },
+            _ => DomRoot::from_ref(self),
+        }
+    }
+
+    /// Added for Sanderling: this page and those in its frames, as far as they share its quota for
+    /// deferred fetches, and all frames in them.
+    fn deferred_fetch_group(&self) -> (Vec<DomRoot<Document>>, Vec<DomRoot<HTMLIFrameElement>>) {
+        let mut documents = vec![DomRoot::from_ref(self)];
+        let mut frames = Vec::new();
+        let mut next = 0;
+        while let Some(document) = documents.get(next).cloned() {
+            for frame in document.iframes().iter() {
+                documents.extend(frame.document_of_same_origin());
+                frames.push(frame);
+            }
+            next += 1;
+        }
+        (documents, frames)
+    }
+
+    pub(crate) fn set_reserved_deferred_fetch(&self, bytes: u32) {
+        self.reserved_deferred_fetch.set(bytes);
+    }
+
+    /// Steps 2 to 4 of <https://fetch.spec.whatwg.org/#reserve-deferred-fetch-quota>, for a frame in
+    /// this page that goes to a page of this origin. `features` is what it allows there.
+    pub(crate) fn deferred_fetch_quota_for_frame(
+        &self,
+        features: &FrameFeatures,
+        origin: &ImmutableOrigin,
+    ) -> u32 {
+        // Step 2. Let controlDocument be container’s node document’s deferred-fetch control document.
+        let control_document = self.deferred_fetch_control_document();
+        // Step 3. If the inherited policy for "deferred-fetch", container and originToNavigateTo is "Enabled",
+        // and the available deferred-fetch quota for controlDocument is equal or greater than
+        // normal quota, then set container’s reserved deferred-fetch quota to normal quota and return.
+        if features.allow(FrameFeature::DeferredFetch, origin) &&
+            control_document.available_deferred_fetch_quota(None) >= NORMAL_DEFERRED_FETCH_QUOTA as isize
+        {
+            return NORMAL_DEFERRED_FETCH_QUOTA;
+        }
+        // Step 4. If all of the following conditions are true:
+        // - controlDocument’s node navigable is a top-level traversable;
+        // - the inherited policy for "deferred-fetch-minimal", container and originToNavigateTo is "Enabled"; and
+        // - the size of controlDocument’s node navigable’s descendant navigables, removing any navigable
+        //   whose navigable container’s reserved deferred-fetch quota is not minimal quota,
+        //   is less than quota reserved for deferred-fetch-minimal / minimal quota,
+        if !control_document.window().is_top_level() ||
+            !features.allow(FrameFeature::DeferredFetchMinimal, origin)
+        {
+            return 0;
+        }
+        let (_, frames) = control_document.deferred_fetch_group();
+        let count = frames
+            .iter()
+            .filter(|frame| frame.reserved_deferred_fetch() == MINIMAL_DEFERRED_FETCH_QUOTA)
+            .count();
+        // then set container’s reserved deferred-fetch quota to minimal quota.
+        if count < (RESERVED_FOR_MINIMAL_DEFERRED_FETCH / MINIMAL_DEFERRED_FETCH_QUOTA) as usize {
+            MINIMAL_DEFERRED_FETCH_QUOTA
+        } else {
+            0
         }
     }
 
     /// <https://fetch.spec.whatwg.org/#available-deferred-fetch-quota>
-    pub(crate) fn available_deferred_fetch_quota(&self, origin: ImmutableOrigin) -> isize {
+    pub(crate) fn available_deferred_fetch_quota(&self, origin: Option<&ImmutableOrigin>) -> isize {
         // Step 1. Let controlDocument be document’s deferred-fetch control document.
         let control_document = self.deferred_fetch_control_document();
         // Step 2. Let navigable be controlDocument’s node navigable.
-        let navigable = control_document.window();
         // Step 3. Let isTopLevel be true if controlDocument’s node navigable
         // is a top-level traversable; otherwise false.
-        let is_top_level = navigable.is_top_level();
+        let is_top_level = control_document.window().is_top_level();
         // Step 4. Let deferredFetchAllowed be true if controlDocument is allowed
         // to use the policy-controlled feature "deferred-fetch"; otherwise false.
-        // TODO
-        let deferred_fetch_allowed = true;
+        let deferred_fetch_allowed = control_document.allows(FrameFeature::DeferredFetch);
         // Step 5. Let deferredFetchMinimalAllowed be true if controlDocument
         // is allowed to use the policy-controlled feature "deferred-fetch-minimal"; otherwise false.
-        // TODO
-        let deferred_fetch_minimal_allowed = true;
+        let deferred_fetch_minimal_allowed =
+            control_document.allows(FrameFeature::DeferredFetchMinimal);
+        // Changed for Sanderling: what the container has reserved has come with the page, as the
+        // container can be in another process.
+        let reserved = control_document.reserved_deferred_fetch.get();
         // Step 6. Let quota be the result of the first matching statement:
         let mut quota = match is_top_level {
             // isTopLevel is true and deferredFetchAllowed is false
@@ -2717,15 +2856,15 @@ impl Document {
             // isTopLevel is true and deferredFetchMinimalAllowed is false
             true if !deferred_fetch_minimal_allowed => 640 * 1024,
             // isTopLevel is true
-            true => 512 * 1024,
+            true => 640 * 1024 - RESERVED_FOR_MINIMAL_DEFERRED_FETCH,
             // deferredFetchAllowed is true, and navigable’s navigable container’s
             // reserved deferred-fetch quota is normal quota
-            // TODO
-            _ if deferred_fetch_allowed => 0,
+            _ if deferred_fetch_allowed && reserved == NORMAL_DEFERRED_FETCH_QUOTA => reserved,
             // deferredFetchMinimalAllowed is true, and navigable’s navigable container’s
             // reserved deferred-fetch quota is minimal quota
-            // TODO
-            _ if deferred_fetch_minimal_allowed => 8 * 1024,
+            _ if deferred_fetch_minimal_allowed && reserved == MINIMAL_DEFERRED_FETCH_QUOTA => {
+                reserved
+            },
             // Otherwise
             _ => 0,
         } as isize;
@@ -2733,26 +2872,34 @@ impl Document {
         let mut quota_for_request_origin = 64 * 1024_isize;
         // Step 8. For each navigable in controlDocument’s node navigable’s
         // inclusive descendant navigables whose active document’s deferred-fetch control document is controlDocument:
-        // TODO
+        let (documents, frames) = control_document.deferred_fetch_group();
         // Step 8.1. For each container in navigable’s active document’s shadow-including inclusive descendants
         // which is a navigable container, decrement quota by container’s reserved deferred-fetch quota.
-        // TODO
+        //
+        // Changed for Sanderling: without the minimal ones, for which step 6 has left out 128
+        // kibibytes already. The text counts them twice, and its own example does not.
+        for frame in frames {
+            if frame.reserved_deferred_fetch() == NORMAL_DEFERRED_FETCH_QUOTA {
+                quota -= NORMAL_DEFERRED_FETCH_QUOTA as isize;
+            }
+        }
         // Step 8.2. For each deferred fetch record deferredRecord of navigable’s active document’s
         // relevant settings object’s fetch group’s deferred fetch records:
-        let deferred_fetches = navigable.as_global_scope().fetch_group().deferred_fetches();
-        for deferred_fetch in deferred_fetches {
-            // Step 8.2.1. If deferredRecord’s invoke state is not "pending", then continue.
-            if deferred_fetch.invoke_state.get() != DeferredFetchRecordInvokeState::Pending {
-                continue;
-            }
-            // Step 8.2.2. Let requestLength be the total request length of deferredRecord’s request.
-            let request_length = deferred_fetch.request.total_request_length();
-            // Step 8.2.3. Decrement quota by requestLength.
-            quota -= request_length as isize;
-            // Step 8.2.4. If deferredRecord’s request’s URL’s origin is same origin with origin,
-            // then decrement quotaForRequestOrigin by requestLength.
-            if deferred_fetch.request.url().origin() == origin {
-                quota_for_request_origin -= request_length as isize;
+        for document in documents {
+            for deferred_fetch in document.window().as_global_scope().fetch_group().deferred_fetches() {
+                // Step 8.2.1. If deferredRecord’s invoke state is not "pending", then continue.
+                if deferred_fetch.invoke_state.get() != DeferredFetchRecordInvokeState::Pending {
+                    continue;
+                }
+                // Step 8.2.2. Let requestLength be the total request length of deferredRecord’s request.
+                let request_length = deferred_fetch.request.total_request_length();
+                // Step 8.2.3. Decrement quota by requestLength.
+                quota -= request_length as isize;
+                // Step 8.2.4. If deferredRecord’s request’s URL’s origin is same origin with origin,
+                // then decrement quotaForRequestOrigin by requestLength.
+                if origin.is_some_and(|origin| deferred_fetch.request.url().origin() == *origin) {
+                    quota_for_request_origin -= request_length as isize;
+                }
             }
         }
         // Step 9. If quota is equal or less than 0, then return 0.
@@ -2939,11 +3086,14 @@ impl Document {
             .unwrap()
             .ReturnValue()
             .is_empty();
-        if default_prevented || return_value_not_empty {
+        // Sanderling: only once the user has done something with the page. Otherwise every page could
+        // hold on to its visitors.
+        if (default_prevented || return_value_not_empty) && self.window.has_sticky_activation() {
             let (chan, port) = generic_channel::channel().expect("Failed to create IPC channel!");
             let msg = EmbedderMsg::AllowUnload(self.webview_id(), chan);
             self.send_to_embedder(msg);
-            can_unload = port.recv().unwrap() == AllowOrDeny::Allow;
+            // Sanderling: without an answer, such as when the browser closes, it may go.
+            can_unload = !matches!(port.recv(), Ok(AllowOrDeny::Deny));
         }
         // Step 9
         if !recursive_flag {
@@ -2952,7 +3102,10 @@ impl Document {
             let iframes: Vec<_> = self.iframes().iter().collect();
             for iframe in &iframes {
                 // TODO: handle the case of cross origin iframes.
-                let document = iframe.owner_document();
+                // Sanderling: the page in the frame, and not this one once more.
+                let Some(document) = iframe.GetContentDocument() else {
+                    continue;
+                };
                 can_unload = document.check_if_unloading_is_cancelled(cx, true);
                 if !document.salvageable() {
                     self.salvageable.set(false);
@@ -3784,6 +3937,13 @@ impl Document {
         &self,
         internal_ancestor_origin_objects_list: Vec<ImmutableOrigin>,
     ) {
+        // Added for Sanderling: pages in frames that are in other processes ask the browser for this.
+        self.window().send_to_constellation(
+            ScriptToConstellationMessage::DocumentOriginDetails(
+                self.origin().snapshot(),
+                internal_ancestor_origin_objects_list.clone(),
+            ),
+        );
         *self.internal_ancestor_origin_objects_list.borrow_mut() =
             Some(internal_ancestor_origin_objects_list);
     }
@@ -4136,7 +4296,7 @@ impl Document {
         if self.event_handler.has_pending_input_events() {
             return true;
         }
-        if self.has_pending_scroll_events() {
+        if self.has_pending_scroll_events() || self.has_snap_events() {
             return true;
         }
         if self.time_until_next_scroll_step() == Some(Duration::ZERO) {
@@ -5300,6 +5460,7 @@ impl Document {
             privacy_control: Default::default(),
             frame_features: Default::default(),
             declared_features: Default::default(),
+            reserved_deferred_fetch: Default::default(),
             has_asked_for_keys: Default::default(),
             has_protected_film: Default::default(),
             is_edited: Cell::default(),
@@ -5379,6 +5540,10 @@ impl Document {
             pending_scroll_events: Default::default(),
             ongoing_scrolls: Default::default(),
             snapped_boxes: Default::default(),
+            new_snap_containers: Default::default(),
+            layout_moved_snapped_boxes: Default::default(),
+            awaited_scrolls: Default::default(),
+            started_scrolls: Default::default(),
             rendering_update_reasons: Default::default(),
             waiting_on_canvas_image_updates: Cell::new(false),
             root_removal_noted: Cell::new(true),
@@ -5392,12 +5557,17 @@ impl Document {
             websockets: DOMTracker::new(),
             audio_contexts: DOMTracker::new(),
             active_media_elements: Default::default(),
+            wake_locks: Default::default(),
+            keeps_screen_on: Default::default(),
             waiting_media_elements: Default::default(),
             details_name_groups: Default::default(),
             protocol_handler_automation_mode: Default::default(),
             layout_animations_test_enabled: pref!(layout_animations_test_enabled),
             state_override: Default::default(),
             value_override: Default::default(),
+            typing_in_link: Default::default(),
+            design_mode_enabled: Default::default(),
+            is_person_typing: Default::default(),
             default_single_line_container_name: Default::default(),
             css_styling_flag: Default::default(),
             edit_history: Default::default(),
@@ -6562,6 +6732,15 @@ impl Document {
         // Step 6 Run any page visibility change steps which may be defined in other specifications, with visibility
         // state and document. Any other specs' visibility steps will go here.
 
+        // <https://w3c.github.io/screen-wake-lock/#handling-document-loss-of-visibility>
+        if visibility_state == DocumentVisibilityState::Hidden {
+            let locks: Vec<_> = self.wake_locks.borrow().iter().map(|it| it.as_rooted()).collect();
+            for lock in locks {
+                lock.let_go(cx);
+            }
+        }
+        self.update_screen();
+
         // <https://www.w3.org/TR/geolocation/#dfn-request-a-position>
         // Position requests made while the document was hidden resume once it becomes visible.
         if let Some(geolocation) = self.window.maybe_geolocation() {
@@ -6627,6 +6806,32 @@ impl Document {
                 if document.is_fully_active() {
                     document.follow_tab_visibility(cx);
                 }
+            }));
+    }
+
+    /// Added for Sanderling: the page was loaded before anybody had opened it, and is opened now.
+    ///
+    /// <https://wicg.github.io/nav-speculation/prerendering.html#prerendering-browsing-context-activate>
+    pub(crate) fn has_been_opened(&self, cx: &mut JSContext) {
+        self.window.has_been_opened();
+        let iframes: Vec<_> = self
+            .iframes()
+            .iter()
+            .map(|iframe| DomRoot::from_ref(&*iframe))
+            .collect();
+        for iframe in iframes {
+            iframe.has_been_opened(cx);
+        }
+        // After `set_tab_hidden`, so that it is visible then.
+        let document = Trusted::new(self);
+        self.owner_global()
+            .task_manager()
+            .user_interaction_task_source()
+            .queue(task!(fire_prerenderingchange: move |cx| {
+                document
+                    .root()
+                    .upcast::<EventTarget>()
+                    .fire_bubbling_event(cx, atom!("prerenderingchange"));
             }));
     }
 
@@ -6827,7 +7032,8 @@ impl Document {
         if let Some(state) = state {
             self.state_override.borrow_mut().insert(command_name, state);
         } else {
-            self.value_override.borrow_mut().remove(&command_name);
+            // Sanderling: Servo removed the value instead.
+            self.state_override.borrow_mut().remove(&command_name);
         }
     }
 
@@ -6850,6 +7056,36 @@ impl Document {
     pub(crate) fn clear_command_overrides(&self) {
         self.state_override.borrow_mut().clear();
         self.value_override.borrow_mut().clear();
+        self.typing_in_link.set(false);
+    }
+
+    /// Sanderling: see the field.
+    pub(crate) fn is_person_typing(&self) -> bool {
+        self.is_person_typing.get()
+    }
+
+    /// Sanderling: see the field.
+    pub(crate) fn set_person_typing(&self, value: bool) {
+        self.is_person_typing.set(value);
+    }
+
+    /// Sanderling: see the field.
+    /// Sanderling: Whether the format of the next text was chosen for the caret.
+    pub(crate) fn has_overrides(&self) -> bool {
+        !self.state_override.borrow().is_empty() || !self.value_override.borrow().is_empty()
+    }
+
+    pub(crate) fn is_in_design_mode(&self) -> bool {
+        self.design_mode_enabled.get()
+    }
+
+    pub(crate) fn typing_in_link(&self) -> bool {
+        self.typing_in_link.get()
+    }
+
+    /// Sanderling: see the field. It holds until the caret is moved.
+    pub(crate) fn set_typing_in_link(&self, value: bool) {
+        self.typing_in_link.set(value);
     }
 
     /// <https://w3c.github.io/editing/docs/execCommand/#default-single-line-container-name>
@@ -7096,6 +7332,13 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     global_event_handlers!();
 
     // Added for Sanderling.
+    // <https://wicg.github.io/nav-speculation/prerendering.html#dom-document-onprerenderingchange>
+    event_handler!(
+        prerenderingchange,
+        GetOnprerenderingchange,
+        SetOnprerenderingchange
+    );
+
     // https://html.spec.whatwg.org/multipage/#handler-onvisibilitychange
     event_handler!(
         visibilitychange,
@@ -7302,6 +7545,33 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     /// <https://dom.spec.whatwg.org/#dom-documentorshadowroot-customelementregistry>
     fn GetCustomElementRegistry(&self) -> Option<DomRoot<CustomElementRegistry>> {
         self.custom_element_registry()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#designMode>
+    fn DesignMode(&self) -> DOMString {
+        DOMString::from(if self.is_in_design_mode() { "on" } else { "off" })
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#designMode>
+    fn SetDesignMode(&self, cx: &mut JSContext, value: DOMString) {
+        let value = value.str().to_ascii_lowercase();
+        if value == "off" {
+            self.design_mode_enabled.set(false);
+            return;
+        }
+        if value != "on" || self.design_mode_enabled.replace(true) {
+            return;
+        }
+        // > Reset this's active range's start and end boundary points to be at the start of this.
+        if let Some(selection) = self.GetSelection(cx) &&
+            selection.RangeCount() > 0
+        {
+            let _ = selection.Collapse(cx, Some(self.upcast()), 0);
+        }
+        // > Run the focusing steps for this's document element, if non-null.
+        //
+        // It can't have the focus, so the document keeps it. Like other browsers, this doesn't take
+        // the focus from another frame.
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-document-hasfocus>
@@ -8328,6 +8598,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
                 tx,
                 NonHTTP,
                 place.clone(),
+                webview_id,
             ));
         let cookies = rx.recv().unwrap().unwrap_or_default();
         known_cookies::keep(webview_id, url, place, cookies.clone());
@@ -8370,6 +8641,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
                 cookies,
                 NonHTTP,
                 self.frame_place(),
+                Some(self.window.webview_id()),
             ));
         Ok(())
     }
@@ -9019,6 +9291,11 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     /// <https://html.spec.whatwg.org/multipage/#dom-document-hidden>
     fn Hidden(&self) -> bool {
         self.visibility_state.get() == DocumentVisibilityState::Hidden
+    }
+
+    /// <https://wicg.github.io/nav-speculation/prerendering.html#dom-document-prerendering>
+    fn Prerendering(&self) -> bool {
+        self.window.webview_state().is_prepared.get()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-document-visibilitystate>

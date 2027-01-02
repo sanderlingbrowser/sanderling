@@ -732,6 +732,8 @@ impl DocumentEventHandler {
             return;
         }
         if old_link.is_some() {
+            let page = self.window.webview_id();
+            self.window.send_to_embedder(EmbedderMsg::LinkToPrepare(page, None));
             let _ = self
                 .window
                 .as_global_scope()
@@ -2660,6 +2662,18 @@ impl DocumentEventHandler {
             matches!(editing_context, EditingContext::Document(..)) &&
             editing_context.perform_editing_action(cx, editing_action.clone());
 
+        // Sanderling: text fields only take what comes with an update, and the window empties the text
+        // before it says what it has become. An accent on a Mac left nothing.
+        if composition_event.state == CompositionState::End &&
+            let EditingContext::TextControl(field) = &editing_context &&
+            !composition_event.data.is_empty() &&
+            field.text_control_element().text_input().selection_content().as_ref() !=
+                Some(&composition_event.data)
+        {
+            let last = EditingAction::InsertCompositionText(composition_event.data.clone());
+            editing_context.perform_editing_action(cx, last);
+        }
+
         let cancelable = composition_event.state == CompositionState::Start;
         let event = CompositionEvent::new(
             cx,
@@ -3015,13 +3029,14 @@ impl DocumentEventHandler {
     /// <https://drafts.csswg.org/cssom-view/#scrolling-events>
     pub(crate) fn handle_embedder_scroll_event(
         &self,
+        cx: &mut JSContext,
         scrolled_node: ExternalScrollId,
         before: LayoutVector2D,
     ) {
         let document = self.window.Document();
         match self.scrolled_element(scrolled_node) {
-            Some(Some(element)) => document.note_scroll_by_hand(element.upcast(), before),
-            Some(None) => document.note_scroll_by_hand(document.upcast(), before),
+            Some(Some(element)) => document.note_scroll_by_hand(cx, element.upcast(), before),
+            Some(None) => document.note_scroll_by_hand(cx, document.upcast(), before),
             None => return,
         }
         self.handle_scroll_event_for(scrolled_node);
@@ -3032,6 +3047,16 @@ impl DocumentEventHandler {
         match self.scrolled_element(scrolled_node) {
             Some(Some(element)) => element.handle_scroll_event(),
             Some(None) => self.window.Document().handle_viewport_scroll_event(),
+            None => {},
+        }
+    }
+
+    /// Added for Sanderling: this box snaps since the last layout, or does so in another way.
+    pub(crate) fn handle_new_snap_container(&self, scrolled_node: ExternalScrollId) {
+        let document = self.window.Document();
+        match self.scrolled_element(scrolled_node) {
+            Some(Some(element)) => document.note_new_snap_container(element.upcast()),
+            Some(None) => document.note_new_snap_container(document.upcast()),
             None => {},
         }
     }
@@ -3115,6 +3140,9 @@ impl DocumentEventHandler {
         let event = &event.event;
         // Added for Sanderling.
         if self.handle_key_for_control(cx, node, event) {
+            return input_event_result | InputEventResult::Consumed;
+        }
+        if document.perform_formatting_key(cx, event) {
             return input_event_result | InputEventResult::Consumed;
         }
         if let Some(editing_action) = editing_action_from_keyboard_event(event) {

@@ -65,7 +65,7 @@ use crate::fetch::cors_cache::CorsCache;
 use crate::fetch::fetch_params::{FetchParams, SharedPreloadedResources};
 use crate::fetch::methods::{
     AutoRequestBodyStreamCloser, CancellationListener, FetchContext,
-    SharedInflightKeepAliveRecords, WebSocketChannel, fetch,
+    SharedInflightKeepAliveRecords, WebSocketChannel, fetch, note_keep_alive,
     transfers_request_body_stream_to_later_manual_redirect,
 };
 use crate::filemanager_thread::FileManager;
@@ -78,6 +78,7 @@ use crate::link_guesses::{Guess, LinkGuesses};
 use crate::page_order::ImportantFile;
 use crate::protocols::ProtocolRegistry;
 use crate::request_interceptor::RequestInterceptor;
+use crate::prepared;
 use crate::service_workers;
 use crate::websocket_loader::create_handshake_request;
 
@@ -362,7 +363,9 @@ impl ResourceChannelManager {
                                 .filemanager
                                 .get_token_for_file(&refresh_request.blob_id, true)
                             else {
-                                unreachable!();
+                                // Changed for Sanderling: there is no such file, or no longer.
+                                // Whoever asks hears that the channel is closed.
+                                continue;
                             };
                             let _ = refresh_request.new_token_sender.send(refreshed_token);
                         } else if id == reporter_id {
@@ -589,6 +592,7 @@ impl ResourceChannelManager {
                     cancellation_listener.cancel();
                 }
             },
+            CoreResourceMsg::GiveUpPrepared(webview) => prepared::give_up(webview),
             CoreResourceMsg::DeleteCookiesForSites(sites, sender) => {
                 http_state
                     .cookie_jar
@@ -655,8 +659,20 @@ impl ResourceChannelManager {
                     let _ = sender.send(());
                 }
             },
-            CoreResourceMsg::SetCookiesForUrl(request, cookies, source, place) => {
+            CoreResourceMsg::SetCookiesForUrl(request, cookies, source, place, webview) => {
                 let context = CookieContext::for_place(&place, &request);
+                // Added for Sanderling.
+                if let Some(page) = prepared::of(webview) {
+                    for cookie in cookies {
+                        let cookie = cookie.into_inner();
+                        if let Some(cookie) = ServoCookie::new_wrapped(cookie, &request, source)
+                            .and_then(|cookie| cookie.allowed_in(&context))
+                        {
+                            page.set_cookie(http_state, cookie, &request, source);
+                        }
+                    }
+                    return true;
+                }
                 for cookie in cookies {
                     self.resource_manager.set_cookie_for_url(
                         &request,
@@ -681,11 +697,18 @@ impl ResourceChannelManager {
                     .read()
                     .send_response(cookie_store_id, CookieData::Set(Ok(())));
             },
-            CoreResourceMsg::GetCookieStringForUrl(url, consumer, source, place) => {
+            CoreResourceMsg::GetCookieStringForUrl(url, consumer, source, place, webview) => {
                 let context = CookieContext::for_place(&place, &url);
-                let mut cookie_jar = http_state.cookie_jar.write();
-                cookie_jar.remove_expired_cookies_for_url(&url);
-                consumer.send_or_ignore(cookie_jar.cookies_for_url(&url, source, &context));
+                // Changed for Sanderling.
+                let read = |cookie_jar: &mut CookieStorage| {
+                    cookie_jar.remove_expired_cookies_for_url(&url);
+                    cookie_jar.cookies_for_url(&url, source, &context)
+                };
+                let cookies = match prepared::of(Some(webview)) {
+                    Some(page) => page.with_cookies(http_state, read),
+                    None => read(&mut http_state.cookie_jar.write()),
+                };
+                consumer.send_or_ignore(cookies);
             },
             CoreResourceMsg::GetCookiesForUrl(url, consumer, source) => {
                 let mut cookie_jar = http_state.cookie_jar.write();
@@ -1060,6 +1083,10 @@ impl CoreResourceManager {
             let mut preloaded_resources = self.preloaded_resources.lock().unwrap();
             let entry = PreloadEntry::new(request.integrity_metadata.clone());
             preloaded_resources.insert(preload_id.clone(), entry);
+        }
+
+        if res_init_.is_none() && guess.is_none() {
+            note_keep_alive(&self.in_flight_keep_alive_records, &request);
         }
 
         spawn_task(async move {

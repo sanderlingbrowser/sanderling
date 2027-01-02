@@ -35,7 +35,7 @@ impl Env<'_> {
     pub fn function<'scope>(&self, a: &Scope<'scope, '_>, name: &str, cb: unsafe extern "C" fn(*mut Env<'_>, *mut CallbackInfo) -> Handle, data: *mut c_void, constructor: bool) -> JsObject<'scope> {
         let hook = Self::host(a, Hook { env: NonNull::from(self).cast::<Env<'scope>>(), cb, data });
         let f = ObjectData {
-            kind: ObjectKind::NativeClosure(NativeClosure { f: Self::trampoline, slots: alloc::vec![hook.into()], constructor, constant: false }),
+            kind: ObjectKind::NativeClosure(NativeClosure { f: Self::trampoline, slots: alloc::vec![hook.into()], constructor, constant: false, quiet: None }),
             proto: Some(a.context.function_proto),
             ..ObjectData::default()
         }

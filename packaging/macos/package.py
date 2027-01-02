@@ -93,6 +93,10 @@ def make_app(version, profile="preview"):
     about["CFBundleVersion"] = ".".join(re.findall(r"\d+", version.split("-test")[0])[:4])
     (APP / "Contents" / "Info.plist").write_bytes(plistlib.dumps(about))
     shutil.copy2(HERE / "sanderling.icns", resources)
+    shutil.copy2(HERE / "Sanderling.sdef", resources)
+    definition = about.get("OSAScriptingDefinition")
+    if not isinstance(definition, str) or not (resources / definition).is_file():
+        sys.exit("the AppleScript dictionary is missing")
     shutil.copy2(ROOT / "LICENSE", resources / "LICENSE.txt")
     # With the credit for their authors.
     shutil.copytree(ROOT / "lists", resources / "lists")

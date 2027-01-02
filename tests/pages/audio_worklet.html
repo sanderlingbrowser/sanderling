@@ -25,6 +25,7 @@ registerProcessor("module", class extends AudioWorkletProcessor {
   constructor({ processorOptions: { module } }) {
     super();
     WebAssembly.instantiate(module).then(({ exports }) => this.port.postMessage(exports.add(2, 3)));
+    this.port.onmessage = ({ data }) => this.port.postMessage(data);
   }
   process() { return true; }
 });
@@ -79,6 +80,10 @@ const render = async (name, options) => {
     127, 3, 2, 1, 0, 7, 7, 1, 3, 97, 100, 100, 0, 0, 10, 9, 1, 7, 0, 32, 0, 32, 1, 106, 11]));
   const counting = await render("module", { processorOptions: { module } });
   check("module", await new Promise((done) => counting.node.port.onmessage = ({ data }) => done(data)), 5);
+  check("module through its port", await new Promise((done) => {
+    counting.node.port.onmessage = ({ data }) => done(data instanceof WebAssembly.Module);
+    counting.node.port.postMessage(module);
+  }), true);
   check("module in a worker", await new Promise((done) => {
     const worker = new Worker(file("onmessage = ({ data }) => postMessage([new WebAssembly.Instance(data).exports.add(3, 4), data])"));
     worker.onmessage = ({ data: [sum, back] }) => done([sum, back instanceof WebAssembly.Module]);

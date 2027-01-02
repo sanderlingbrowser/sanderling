@@ -65,6 +65,8 @@ mod from_embedder {
                 Self::CloseWebView(..) => target!("CloseWebView"),
                 Self::KeepLeftPagesFor(..) => target!("KeepLeftPagesFor"),
                 Self::SetWebViewHasSystemFocus(..) => target!("SetWebViewHasSystemFocus"),
+                Self::OpenPrepared(..) => target!("OpenPrepared"),
+                Self::SetWebViewLeft(..) => target!("SetWebViewLeft"),
                 Self::ForwardInputEvent(_webview_id, event, ..) => event.log_target(),
                 Self::SetHeldModifiers(..) => target!("SetHeldModifiers"),
                 Self::RefreshCursor(..) => target!("RefreshCursor"),
@@ -176,6 +178,7 @@ mod from_script {
                 Self::GetBrowsingContextInfo(..) => target!("GetBrowsingContextInfo"),
                 Self::GetDocumentOrigin(..) => target!("GetDocumentOrigin"),
                 Self::IsCurrentlyFullyActive(..) => target!("IsCurrentlyFullyActive"),
+                Self::DocumentOriginDetails(..) => target!("DocumentOriginDetails"),
                 Self::GetDocumentOriginDetails(..) => {
                     target!("GetDocumentOriginDetails")
                 },
@@ -226,8 +229,7 @@ mod from_script {
                 },
                 Self::TriggerGarbageCollection => target!("TriggerGarbageCollection"),
                 Self::WebLocks(..) => target!("WebLocks"),
-                Self::AcquireWakeLock(..) => target!("AcquireWakeLock"),
-                Self::ReleaseWakeLock(..) => target!("ReleaseWakeLock"),
+                Self::KeepScreenOn(..) => target!("KeepScreenOn"),
                 Self::AddTupleToUpgradeInsecureNavigationsSet(..) => {
                     target!("AddTupleToUpgradeInsecureNavigationsSet")
                 },

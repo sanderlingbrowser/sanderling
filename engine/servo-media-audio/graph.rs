@@ -152,6 +152,14 @@ impl Edge {
         self.connections.retain(|i| i.output_idx != output_idx)
     }
 
+    /// Sanderling: leaves the connections to parameters of the node, which are others to scripts.
+    fn remove_ports(&mut self, output_idx: Option<PortIndex<OutputPort>>) {
+        self.connections.retain(|i| {
+            matches!(i.input_idx, PortIndex::Param(_)) ||
+                output_idx.is_some_and(|output_idx| i.output_idx != output_idx)
+        })
+    }
+
     fn remove_by_input(&mut self, input_idx: PortIndex<InputPort>) {
         self.connections.retain(|i| i.input_idx != input_idx)
     }
@@ -264,8 +272,15 @@ impl AudioGraph {
             .edges(from.0)
             .find(|e| e.target() == to.0)
             .map(|e| e.id());
-        if let Some(i) = edge {
-            self.graph.remove_edge(i);
+        if let Some(edge) = edge {
+            let mut e = self
+                .graph
+                .remove_edge(edge)
+                .expect("Edge index is known to exist");
+            e.remove_ports(None);
+            if !e.connections.is_empty() {
+                self.graph.add_edge(from.0, to.0, e);
+            }
         }
     }
 
@@ -283,7 +298,7 @@ impl AudioGraph {
                 .graph
                 .remove_edge(edge)
                 .expect("Edge index is known to exist");
-            e.remove_by_output(out.1);
+            e.remove_ports(Some(out.1));
             if !e.connections.is_empty() {
                 self.graph.add_edge(out.node().0, to.0, e);
             }

@@ -185,20 +185,7 @@ pub(crate) fn serialize(cx: &mut JSContext, svg: &Element) -> String {
     writer.viewport = writer.root.as_ref().and_then(|svg| svg.view_box_size());
     writer.element(svg, None, 0);
 
-    // What the drawing refers to in other places of the page, and what that refers to.
-    let mut others = String::new();
-    while let Some(id) = writer.wanted.pop() {
-        if writer.ids.contains(&id) {
-            continue;
-        }
-        if let Some(element) = find(cx, svg, &id) {
-            let main = std::mem::take(&mut writer.xml);
-            writer.element(&element, None, 1);
-            others.push_str(&std::mem::replace(&mut writer.xml, main));
-        }
-        // Also if there is none, or it has another id by now, to not look for it again.
-        writer.ids.insert(id);
-    }
+    let mut others = writer.others(cx, svg);
     for (_, element) in &writer.sprite_elements {
         others.push_str(element);
     }
@@ -210,6 +197,24 @@ pub(crate) fn serialize(cx: &mut JSContext, svg: &Element) -> String {
         writer.xml.insert_str(end, "<defs>");
     }
     writer.xml
+}
+
+/// Writes a `<filter>`, and what it refers to, for a box of the page that uses it. Nothing if this is
+/// another element.
+pub(crate) fn serialize_filter(cx: &mut JSContext, filter: &Element) -> Option<String> {
+    if !filter.is_svg_element() || &**filter.local_name() != "filter" {
+        return None;
+    }
+    let mut page = filter.owner_document().url().into_url();
+    page.set_fragment(None);
+    let mut writer = Writer {
+        page: page.into(),
+        ..Default::default()
+    };
+    writer.element(filter, None, 1);
+    let others = writer.others(cx, filter);
+    writer.xml.push_str(&others);
+    Some(writer.xml)
 }
 
 /// Whether this is a `<switch>` that shows the HTML in its `<foreignObject>`, which layout does,
@@ -263,6 +268,24 @@ struct Writer {
 }
 
 impl Writer {
+    /// What the drawing refers to in other places of the page, and what that refers to.
+    fn others(&mut self, cx: &mut JSContext, place: &Element) -> String {
+        let mut others = String::new();
+        while let Some(id) = self.wanted.pop() {
+            if self.ids.contains(&id) {
+                continue;
+            }
+            if let Some(element) = find(cx, place, &id) {
+                let main = std::mem::take(&mut self.xml);
+                self.element(&element, None, 1);
+                others.push_str(&std::mem::replace(&mut self.xml, main));
+            }
+            // Also if there is none, or it has another id by now, to not look for it again.
+            self.ids.insert(id);
+        }
+        others
+    }
+
     fn element(&mut self, element: &Element, parent: Option<&ComputedValues>, depth: usize) {
         let name = element.local_name();
         if !element.is_svg_element() ||
@@ -454,6 +477,11 @@ impl Writer {
             let is_text = matches!(&**name, "text" | "tspan" | "textPath");
             let style_start = self.style_buf.len();
             write_style(&mut self.style_buf, style, parent, written, is_root, is_text);
+            // The addresses of filters are written as they are, and with that of the page.
+            if let Cow::Owned(local) = local_urls(&self.page, &self.style_buf[style_start..]) {
+                self.style_buf.truncate(style_start);
+                self.style_buf.push_str(&local);
+            }
             want_urls(&mut self.wanted, &self.style_buf[style_start..]);
         }
         if !self.style_buf.is_empty() {

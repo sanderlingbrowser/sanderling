@@ -230,6 +230,12 @@ impl PdfFileMethods<crate::DomTypeHolder> for PdfFile {
         promise
     }
 
+    fn Fill(&self, realm: &mut CurrentRealm, values: DOMString) -> RootedPromise {
+        let (promise, answer) = self.text_promise(realm);
+        self.worker.fill(values.to_string(), answer);
+        promise
+    }
+
     fn File(&self, realm: &mut CurrentRealm) -> RootedPromise {
         let (promise, answer) = self.promise(realm, |cx, this, bytes: Arc<Vec<u8>>, promise| {
             let file = BlobImpl::new_from_bytes(bytes.to_vec(), "application/pdf".to_owned());

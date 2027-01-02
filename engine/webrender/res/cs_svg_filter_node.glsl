@@ -364,8 +364,8 @@ void main(void) {
         case FILTER_MORPHOLOGY_DILATE_CONVERTSRGB:
         case FILTER_MORPHOLOGY_ERODE:
         case FILTER_MORPHOLOGY_ERODE_CONVERTSRGB:
-            // morphology filters have radius values in second input rect
-            vFilterData0 = aFilterInput2ContentScaleAndOffset;
+            // Sanderling: the radii are in the GPU buffer, like the color of a flood.
+            vFilterData0 = fetch_from_gpu_buffer_1f(aFilterExtraDataAddress);
             break;
         case FILTER_SPECULAR_LIGHTING_DISTANT:
         case FILTER_SPECULAR_LIGHTING_DISTANT_CONVERTSRGB:
@@ -735,10 +735,29 @@ void main(void) {
         // TODO - we need to get the uvrect set up in the code before
         // this shader case will matter, best to leave it at the fallback
         // color for now when it is known to be broken.
-    } else if (vFilterKind == FILTER_MORPHOLOGY_DILATE || vFilterKind == FILTER_MORPHOLOGY_DILATE_CONVERTSRGB) {
-        // TODO
-    } else if (vFilterKind == FILTER_MORPHOLOGY_ERODE || vFilterKind == FILTER_MORPHOLOGY_ERODE_CONVERTSRGB) {
-        // TODO
+    } else if (vFilterKind == FILTER_MORPHOLOGY_DILATE || vFilterKind == FILTER_MORPHOLOGY_DILATE_CONVERTSRGB ||
+               vFilterKind == FILTER_MORPHOLOGY_ERODE || vFilterKind == FILTER_MORPHOLOGY_ERODE_CONVERTSRGB) {
+        // Sanderling: the largest or smallest value around each pixel. Radii over this limit are cut,
+        // as every pixel has to look at all others in reach.
+        ivec2 radius = ivec2(clamp(floor(vFilterData0.xy + 0.5), 0.0, 16.0));
+        bool dilate = vFilterKind == FILTER_MORPHOLOGY_DILATE || vFilterKind == FILTER_MORPHOLOGY_DILATE_CONVERTSRGB;
+        vec2 texel = 1.0 / vec2(TEX_SIZE(sColor0).xy);
+        result = Rs;
+        for (int y = -radius.y; y <= radius.y; y++) {
+            for (int x = -radius.x; x <= radius.x; x++) {
+                vec2 uv = vInput1Uv + vec2(float(x), float(y)) * texel;
+                vec4 other = vec4(0.0, 0.0, 0.0, 0.0);
+                // Around the picture there is nothing. The rect ends half a texel inside of it.
+                if (all(greaterThan(uv, vInput1UvRect.xy - texel * 0.75)) &&
+                    all(lessThan(uv, vInput1UvRect.zw + texel * 0.75))) {
+                    other = sampleInUvRect(sColor0, uv, vInput1UvRect);
+                    if ((vFilterKind & FILTER_BITFLAGS_CONVERTSRGB) != 0) {
+                        other.rgb = SrgbToLinear(other.rgb * (1.0 / max(0.000001, other.a))) * other.a;
+                    }
+                }
+                result = dilate ? max(result, other) : min(result, other);
+            }
+        }
     } else if (vFilterKind == FILTER_SPECULAR_LIGHTING_DISTANT || vFilterKind == FILTER_SPECULAR_LIGHTING_DISTANT_CONVERTSRGB) {
         // TODO
     } else if (vFilterKind == FILTER_SPECULAR_LIGHTING_POINT || vFilterKind == FILTER_SPECULAR_LIGHTING_POINT_CONVERTSRGB) {

@@ -15,6 +15,7 @@ use winit::event::{KeyEvent, MouseButton};
 use winit::keyboard::{Key, NamedKey};
 
 use super::keyboard::Spot;
+use super::leaving::Leaving;
 use super::print_page::PrintChoice;
 use super::tab_menu::TabAction;
 use super::{Browser, TextAction, edit};
@@ -28,6 +29,7 @@ use crate::permissions;
 use crate::picture;
 use crate::private;
 use crate::report_page::Kind;
+use super::focusing::FocusChoice;
 use crate::session::SavedTab;
 use crate::strip::{self, BookmarkView, BookmarksView, DropPlace, Target};
 use crate::tabs::TabId;
@@ -70,10 +72,16 @@ pub enum Choice {
     CheckForUpdates,
     /// Opens this part of the settings.
     OpenSettings(&'static str),
+    /// Opens the menu with the profiles next to this one.
+    Profiles,
+    /// By its ID.
+    OpenProfile(String),
     ShowDownloads,
     Find,
     SavePage,
     PrintPage,
+    /// Shows the story of the page as a book, or the page again.
+    Read,
     Watch(TabId, String),
     FullScreen,
     /// Opens or closes the side panel of an extension. By its id, like the next ones.
@@ -84,14 +92,17 @@ pub enum Choice {
     Forget(String),
     /// Opens the page for reporting a problem.
     Report,
+    Focus(FocusChoice),
     /// Opens the page with the memory of each site.
     ShowMemory,
     ToggleUpdates,
     WhatsNew,
+    Welcome,
     /// Ends the browser and starts the new version with the same tabs.
     Restart,
     ClearHistory(Option<Duration>),
     ToggleHistory,
+    HideCompanion,
     /// Turns the ad blocker on or off.
     ToggleAdBlocking,
     /// The same for one site only.
@@ -128,6 +139,7 @@ impl Choice {
             Self::Folder(_)
                 | Self::History
                 | Self::Updates
+                | Self::Profiles
                 | Self::SitePermission(_)
         )
     }
@@ -223,7 +235,7 @@ impl Browser {
 
     /// Finds out whether the page on the screen is a bookmark, for the star.
     pub(super) fn update_star(&mut self) {
-        let url = self.tabs.url().filter(|url| url.scheme() != "about");
+        let url = self.tabs.shown_url().filter(|url| url.scheme() != "about");
         self.is_bookmarked = self
             .bookmarks
             .as_ref()
@@ -326,8 +338,7 @@ impl Browser {
         } else if in_new_tab {
             self.tabs.open(Some(url), false);
         } else {
-            self.drop_password_window();
-            self.tabs.load(url);
+            self.load(url);
             self.focus_address(false);
         }
     }
@@ -441,6 +452,7 @@ impl Browser {
             let rows = match choice {
                 Choice::Folder(folder) => self.rows(&folder, 0),
                 Choice::Updates => self.update_rows(),
+                Choice::Profiles => self.profile_rows(),
                 Choice::SitePermission(kind) => self.permission_rows(kind),
                 _ => self.history_rows(),
             };
@@ -553,17 +565,22 @@ impl Browser {
             Choice::PasteAndGo => self.paste_and_go(),
             Choice::ClearHistory(last) => self.clear_history(last),
             Choice::ToggleHistory => self.toggle_history(),
+            Choice::HideCompanion => self.set_companion(false),
             Choice::CheckForUpdates => self.check_for_updates(),
             Choice::ToggleUpdates => self.toggle_updates(),
             Choice::WhatsNew => self.show_news(),
+            Choice::Welcome => self.show_welcome(),
+            Choice::Focus(choice) => self.choose_focus(choice),
             Choice::Report => self.report_problem(Kind::Site),
             Choice::ShowMemory => self.open_memory(),
-            Choice::Restart => self.restart(),
+            Choice::Restart => self.leave(Leaving::Restart),
             Choice::OpenSettings(part) => self.open_settings(part),
+            Choice::OpenProfile(id) => self.open_profile(&id),
             Choice::ShowDownloads => self.show_downloads(),
             Choice::Find => self.open_find_bar(),
             Choice::SavePage => self.save_page(),
             Choice::PrintPage => self.print_page(),
+            Choice::Read => self.toggle_reader(),
             Choice::Watch(tab, url) => self.watch(tab, url),
             Choice::FullScreen => self.tabs.set_fullscreen(!self.tabs.is_fullscreen.get()),
             Choice::SidePanel(id) => self.toggle_side_panel(&id),
@@ -588,6 +605,7 @@ impl Browser {
             Choice::Folder(_)
             | Choice::History
             | Choice::Updates
+            | Choice::Profiles
             | Choice::SitePermission(_)
             | Choice::MoveTo(_) => {}
         }
@@ -649,7 +667,7 @@ impl Browser {
 
     /// Makes the page a bookmark if it is not one, and shows it in the editor.
     pub(super) fn bookmark_page(&mut self) {
-        let Some(url) = self.tabs.url() else { return };
+        let Some(url) = self.tabs.shown_url() else { return };
         self.close_popup();
         self.update_star();
         let Some(is_bookmarked) = self.is_bookmarked else {

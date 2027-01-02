@@ -655,7 +655,7 @@ impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
         }
         // Step 7.1. Let req be a new request, initialized as follows:
         let request = RequestBuilder::new(
-            None,
+            global.webview_id(),
             UrlWithBlobClaim::for_url(url.clone()).expect("blob URLs were checked earlier"),
             global.get_referrer(),
         )

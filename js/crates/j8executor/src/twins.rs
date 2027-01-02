@@ -92,7 +92,7 @@ impl Executor<'_> {
             let write = write.expect("each of them has one");
             *write = Insn::dab(Op::SetInArrayLiteral, write.d(), write.a(), write.b());
         }
-        let main = self.load_script(a.mc, unit, source.file, source.text.into());
+        let main = self.load_own(a.mc, unit, source.text.into());
         let level = self.deeper(a)?;
         let twins = self.deep(level, || self.run_script(a, main))?;
         let twins = twins.as_object();

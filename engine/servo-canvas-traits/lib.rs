@@ -6,26 +6,7 @@
 #![crate_type = "rlib"]
 #![deny(unsafe_code)]
 
-use crossbeam_channel::Sender;
-use euclid::default::Size2D;
-use profile_traits::mem::ReportsChan;
-use servo_base::id::ScriptEventLoopId;
-
-use crate::canvas::CanvasId;
-
 pub mod canvas;
 #[macro_use]
 pub mod webgl;
 
-pub enum ConstellationCanvasMsg {
-    Create {
-        sender: Sender<Option<CanvasId>>,
-        size: Size2D<u64>,
-        /// Sanderling: whose it is.
-        owner: Option<ScriptEventLoopId>,
-    },
-    /// Sanderling: the process of the owner has ended, perhaps without giving its canvases back.
-    RemoveCanvasesOf(ScriptEventLoopId),
-    CollectMemoryReport(ReportsChan),
-    Exit(Sender<()>),
-}

@@ -690,6 +690,46 @@
             const timeline = get("bar").getAnimations()[0].timeline;
             return [seen, events[0], see("near"), see("lost"), timeline.source === get("s"), timeline.currentTime.toString(), followed.playState];
         }, [["0 0 0 0", "0.5 0 22.5 0", "1 0 25 0", "1 0.5 27.5 0", "1 1 50 0", "1 0.5 52.5 2.5", "1 0 100 50", "1 1 50 0"], "animationstart", 1, 1, true, "50%", "running"]);
+        await once("scrolling: promises, snap events, sticky boxes that are moved", async () => {
+            const box = make(`<div style="position:fixed;left:0;top:0;width:200px;height:200px">
+                <div id=snap style="width:100px;height:100px;overflow:auto;scroll-snap-type:y mandatory">${"<p style='height:100px;margin:0;scroll-snap-align:start'></p>".repeat(3)}</div>
+                <div id=around style="width:100px;height:100px;overflow:auto"><div style="height:300px;padding-top:50px">
+                    <div id=bar style="position:sticky;top:10px;height:20px;transform:translateY(-5px)"></div></div></div></div>`);
+            const get = id => box.querySelector("#" + id);
+            const snap = get("snap"), around = get("around");
+            const changed = new Promise(resolve => snap.addEventListener("scrollsnapchange", event => resolve(event.snapTargetBlock === snap.children[1]), { once: true }));
+            const atOnce = await snap.scrollTo(0, 90);
+            around.scrollTop = 200;
+            const top = get("bar").getBoundingClientRect().top - around.getBoundingClientRect().top;
+            return [atOnce.interrupted, snap.scrollTop, await changed, top, get("bar").offsetTop];
+        }, [false, 100, true, 5, 310]);
+        await once("boxes whose contents grow", async () => {
+            const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            const seen = [];
+            for (const style of ["min-height:0", "overflow:hidden", ""]) {
+                const box = make(`<div style="display:flex;flex-direction:column;width:100px"><div style="display:flex;flex-direction:column;${style}"><p style="height:140px;margin:0"></p></div></div>`);
+                await frame();
+                box.firstChild.insertAdjacentHTML("afterbegin", "<p style='height:200px;margin:0'></p>");
+                seen.push(box.offsetHeight);
+                box.firstChild.firstChild.style.height = "20px";
+                seen.push(box.offsetHeight);
+            }
+            // What moves as a whole is not scrollable any further than before.
+            const box = make(`<div style="width:100px"><p style="height:10px;margin:0"></p><div><div><p style="height:20px;margin:0"></p></div></div></div>`);
+            seen.push(box.lastChild.scrollHeight);
+            box.firstChild.style.height = "30px";
+            seen.push(box.lastChild.scrollHeight, box.lastChild.firstChild.scrollHeight);
+            // Boxes in columns that could wrap keep their places.
+            const wrapped = make(`<div style="display:flex;flex-direction:column;align-items:center;width:200px"><div style="display:flex;flex-flow:column wrap">some text<div><p style="height:20px;margin:0">more</p></div></div></div>`);
+            await frame();
+            seen.push(wrapped.querySelector("p").getBoundingClientRect().height);
+            return seen;
+        }, [340, 160, 340, 160, 340, 160, 20, 20, 20, 20]);
+        await once("rows of columns", () => {
+            const box = make(`<div style="width:100px;columns:2/20px;gap:10px 0;line-height:10px">${"<p style='height:10px;margin:0'></p>".repeat(7)}</div>`);
+            const at = box.getBoundingClientRect();
+            return [box.offsetHeight, ...Array.from(box.children, child => { const r = child.getBoundingClientRect(); return `${r.left - at.left} ${r.top - at.top}`; })];
+        }, [50, "0 0", "0 10", "50 0", "50 10", "0 30", "0 40", "50 30"]);
         window.answer = wrong.join("\n") || "ok";
     };
     window.onload = run;

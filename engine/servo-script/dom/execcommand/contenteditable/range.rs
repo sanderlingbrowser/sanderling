@@ -140,6 +140,88 @@ impl Range {
         }
     }
 
+    /// Sanderling: The nodes contained in the range for which `is_wanted` is true, in tree order.
+    /// Looks only at the range and not, as [`Self::contained_nodes`] does, at all of the editor.
+    pub(crate) fn all_contained_nodes(
+        &self,
+        cx: &mut JSContext,
+        mut is_wanted: impl FnMut(&mut JSContext, &Node) -> bool,
+    ) -> Vec<DomRoot<Node>> {
+        let (start_node, end_node) = (self.start_container(), self.end_container());
+        let root = self.CommonAncestorContainer();
+        // The first node after the end of the range.
+        let after = end_node
+            .children()
+            .nth(self.end_offset() as usize)
+            .or_else(|| {
+                end_node
+                    .following_nodes(&start_node.GetRootNode(&Default::default()), ShadowIncluding::No)
+                    .next_skipping_children()
+            });
+        let mut nodes = vec![];
+        let (mut node, mut following) =
+            match start_node.children().nth(self.start_offset() as usize) {
+                Some(child) => (
+                    Some(child.clone()),
+                    child.following_nodes(&root, ShadowIncluding::No),
+                ),
+                None => {
+                    let mut following = start_node.following_nodes(&root, ShadowIncluding::No);
+                    (following.next_skipping_children(), following)
+                },
+            };
+        while let Some(current) = node.take() {
+            if Some(&current) == after.as_ref() {
+                break;
+            }
+            if !current.is_inclusive_ancestor_of(&end_node) {
+                nodes.push(current);
+            }
+            node = following.next();
+        }
+        nodes.retain(|node| is_wanted(cx, node));
+        nodes
+    }
+
+    /// Sanderling: As above, without those that are inside another one of them.
+    pub(crate) fn outermost_contained_nodes(
+        &self,
+        cx: &mut JSContext,
+        mut is_wanted: impl FnMut(&mut JSContext, &Node) -> bool,
+    ) -> Vec<DomRoot<Node>> {
+        let mut last: Option<DomRoot<Node>> = None;
+        self.all_contained_nodes(cx, |cx, node| {
+            let is_outermost = last
+                .as_ref()
+                .is_none_or(|last| !last.is_ancestor_of(node)) &&
+                is_wanted(cx, node);
+            if is_outermost {
+                last = Some(DomRoot::from_ref(node));
+            }
+            is_outermost
+        })
+    }
+
+    /// Sanderling: The visible editable nodes without children that are contained in the range.
+    pub(crate) fn visible_editable_leaves(&self, cx: &mut JSContext) -> Vec<DomRoot<Node>> {
+        self.all_contained_nodes(cx, |cx, node| {
+            node.children_count() == 0 && node.is_editable(cx) && node.is_visible(cx)
+        })
+    }
+
+    /// Sanderling: All `li`s that are inclusive ancestors of the start or the end, in tree order.
+    pub(crate) fn list_items_around(&self) -> Vec<DomRoot<Node>> {
+        let mut items: Vec<DomRoot<Node>> = vec![];
+        for container in [self.start_container(), self.end_container()] {
+            let found: Vec<_> = container
+                .inclusive_ancestors(ShadowIncluding::No)
+                .filter(|ancestor| ancestor.is::<HTMLLIElement>() && !items.contains(ancestor))
+                .collect();
+            items.extend(found.into_iter().rev());
+        }
+        items
+    }
+
     /// <https://w3c.github.io/editing/docs/execCommand/#block-extend>
     pub(crate) fn block_extend(&self, cx: &mut JSContext, document: &Document) -> DomRoot<Range> {
         // Step 1. Let start node, start offset, end node,

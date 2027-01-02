@@ -212,6 +212,7 @@ sessionavailable
 show
 signalingstatechange
 slotchange
+sinkchange
 sourceclose
 sourceended
 sourceopen
@@ -254,6 +255,7 @@ url
 use
 video
 visibilitychange
+prerenderingchange
 volumechange
 waiting
 wbr

@@ -14,41 +14,72 @@ use profile_traits::mem::{
     ProcessReports, ProfilerChan, Report, ReportsChan, perform_memory_report,
 };
 use rustc_hash::FxHashMap;
-use servo_base::generic_channel::GenericSender;
+use servo_base::generic_channel::{GenericSender, SendError};
 use servo_base::id::ScriptEventLoopId;
 use servo_base::{Epoch, generic_channel};
-use servo_canvas_traits::ConstellationCanvasMsg;
 use servo_canvas_traits::canvas::*;
 use webrender_api::ImageKey;
 
 use crate::canvas_data::*;
 
+/// Changed for Sanderling: this was in `servo-canvas-traits`.
+pub enum ConstellationCanvasMsg {
+    Create {
+        /// Also where the page sends what it draws.
+        sender: Sender<Option<(GenericSender<CanvasMsg>, CanvasId)>>,
+        size: Size2D<u64>,
+        owner: Option<CanvasOwner>,
+    },
+    /// Sanderling: the process of the owner has ended, perhaps without giving its canvases back.
+    RemoveCanvasesOf(ScriptEventLoopId),
+    CollectMemoryReport(ReportsChan),
+    Exit(Sender<()>),
+}
+
+/// Sanderling: the page process that a canvas is for.
+pub struct CanvasOwner {
+    pub event_loop: ScriptEventLoopId,
+    /// Lets through only what this process may change.
+    pub paint_api: CrossProcessPaintApi,
+}
+
+type MessageOfProcess = (ScriptEventLoopId, Result<CanvasMsg, SendError>);
+
 pub struct CanvasPaintThread {
     canvases: FxHashMap<CanvasId, Canvas>,
     /// Sanderling: whose each of them is.
     owners: FxHashMap<CanvasId, ScriptEventLoopId>,
+    /// Sanderling: each process has a channel of its own, which says who speaks.
+    senders: FxHashMap<ScriptEventLoopId, GenericSender<CanvasMsg>>,
+    from_processes: Sender<MessageOfProcess>,
     next_canvas_id: CanvasId,
     paint_api: CrossProcessPaintApi,
 }
 
 impl CanvasPaintThread {
-    fn new(paint_api: CrossProcessPaintApi) -> CanvasPaintThread {
+    fn new(
+        paint_api: CrossProcessPaintApi,
+        from_processes: Sender<MessageOfProcess>,
+    ) -> CanvasPaintThread {
         CanvasPaintThread {
             canvases: FxHashMap::default(),
             owners: FxHashMap::default(),
+            senders: FxHashMap::default(),
+            from_processes,
             next_canvas_id: CanvasId(0),
             paint_api,
         }
     }
 
-    /// Creates a new `CanvasPaintThread` and returns an `IpcSender` to
-    /// communicate with it.
+    /// Creates a new `CanvasPaintThread` and returns a sender to communicate with it.
     pub fn start(
         paint_api: CrossProcessPaintApi,
         mem_profiler_chan: ProfilerChan,
-    ) -> (Sender<ConstellationCanvasMsg>, GenericSender<CanvasMsg>) {
-        let (ipc_sender, ipc_receiver) = generic_channel::channel::<CanvasMsg>().unwrap();
-        let msg_receiver = ipc_receiver.route_preserving_errors();
+    ) -> Sender<ConstellationCanvasMsg> {
+        // For pages in this process.
+        let (own_sender, own_receiver) = generic_channel::channel::<CanvasMsg>().unwrap();
+        let msg_receiver = own_receiver.route_preserving_errors();
+        let (from_processes, process_receiver) = unbounded();
         let (create_sender, create_receiver) = unbounded();
         let registration = mem_profiler_chan.prepare_memory_reporting(
             "canvas".into(),
@@ -59,14 +90,13 @@ impl CanvasPaintThread {
             .name("Canvas".to_owned())
             .spawn(move || {
                 let _registration = registration;
-                let mut canvas_paint_thread = CanvasPaintThread::new(
-                    paint_api);
+                let mut canvas_paint_thread = CanvasPaintThread::new(paint_api, from_processes);
                 loop {
                     select! {
                         recv(msg_receiver) -> msg => {
                             match msg {
                                 Ok(Ok((canvas_id, command))) => {
-                                    canvas_paint_thread.process_command(command, canvas_id);
+                                    canvas_paint_thread.process_command(command, canvas_id, None);
                                 },
                                 Ok(Err(e)) => {
                                     warn!("CanvasPaintThread message deserialization error: {e:?}");
@@ -77,13 +107,29 @@ impl CanvasPaintThread {
                                 },
                             }
                         }
+                        recv(process_receiver) -> msg => {
+                            match msg {
+                                Ok((process, Ok((canvas_id, command)))) => {
+                                    canvas_paint_thread.process_command(command, canvas_id, Some(process));
+                                },
+                                Ok((_, Err(error))) => {
+                                    warn!("CanvasPaintThread message deserialization error: {error:?}");
+                                },
+                                // It has a sender itself.
+                                Err(_disconnected) => break,
+                            }
+                        }
                         recv(create_receiver) -> msg => {
                             match msg {
                                 Ok(ConstellationCanvasMsg::Create { sender: creator, size, owner }) => {
-                                    let canvas = canvas_paint_thread.create_canvas(size);
-                                    if let (Some(canvas), Some(owner)) = (canvas, owner) {
-                                        canvas_paint_thread.owners.insert(canvas, owner);
-                                    }
+                                    let canvas = match owner {
+                                        Some(owner) => canvas_paint_thread.create_canvas_for(owner, size),
+                                        None => {
+                                            let paint_api = canvas_paint_thread.paint_api.clone();
+                                            let canvas = canvas_paint_thread.create_canvas(size, paint_api);
+                                            canvas.map(|canvas| (own_sender.clone(), canvas))
+                                        },
+                                    };
                                     if let Err(error) = creator.send(canvas) {
                                         warn!("Create canvas response failed ({error})");
                                     }
@@ -109,21 +155,43 @@ impl CanvasPaintThread {
             })
             .expect("Thread spawning failed");
 
-        (create_sender, ipc_sender)
+        create_sender
+    }
+
+    fn create_canvas_for(
+        &mut self,
+        owner: CanvasOwner,
+        size: Size2D<u64>,
+    ) -> Option<(GenericSender<CanvasMsg>, CanvasId)> {
+        let process = owner.event_loop;
+        let sender = match self.senders.get(&process) {
+            Some(sender) => sender.clone(),
+            None => {
+                let (sender, receiver) = generic_channel::channel()?;
+                let to = self.from_processes.clone();
+                receiver.route_at_once_to(move |message| _ = to.send((process, message)));
+                self.senders.insert(process, sender.clone());
+                sender
+            },
+        };
+        let canvas = self.create_canvas(size, owner.paint_api)?;
+        self.owners.insert(canvas, process);
+        Some((sender, canvas))
     }
 
     #[servo_tracing::instrument(skip_all)]
-    pub fn create_canvas(&mut self, size: Size2D<u64>) -> Option<CanvasId> {
+    fn create_canvas(&mut self, size: Size2D<u64>, paint_api: CrossProcessPaintApi) -> Option<CanvasId> {
         let canvas_id = self.next_canvas_id;
         self.next_canvas_id.0 += 1;
 
-        let canvas = Canvas::new(size, self.paint_api.clone())?;
+        let canvas = Canvas::new(size, paint_api)?;
         self.canvases.insert(canvas_id, canvas);
 
         Some(canvas_id)
     }
 
     fn remove_canvases_of(&mut self, owner: ScriptEventLoopId) {
+        self.senders.remove(&owner);
         let canvases = &mut self.canvases;
         self.owners.retain(|canvas, its_owner| {
             let stays = *its_owner != owner;
@@ -151,9 +219,16 @@ impl CanvasPaintThread {
         skip_all,
         fields(message = message.to_string())
     )]
-    fn process_command(&mut self, message: CanvasCommand, canvas_id: CanvasId) {
+    fn process_command(
+        &mut self,
+        message: CanvasCommand,
+        canvas_id: CanvasId,
+        process: Option<ScriptEventLoopId>,
+    ) {
         // Sanderling: what a process has sent can still arrive after its canvases are gone.
-        let is_there = |id| self.canvases.contains_key(id);
+        let is_there = |id| {
+            self.canvases.contains_key(id) && self.owners.get(id).copied() == process
+        };
         let has_target = match &message {
             CanvasCommand::DrawImageInOther(other, ..) => is_there(other),
             _ => true,
@@ -366,11 +441,13 @@ impl CanvasPaintThread {
             CanvasCommand::UpdateImage(canvas_epoch) => {
                 self.canvas(canvas_id).update_image_rendering(canvas_epoch);
             },
-            CanvasCommand::Present(image_key) => self.canvas(canvas_id).present(image_key),
+            CanvasCommand::Present(image_key, proof) => {
+                self.canvas(canvas_id).present(image_key, proof)
+            },
             CanvasCommand::PopClips(clips) => self.canvas(canvas_id).pop_clips(clips),
             CanvasCommand::ProcessBatchMessages(messages) => {
                 for message in messages {
-                    self.process_command(message, canvas_id);
+                    self.process_command(message, canvas_id, process);
                 }
             },
         }
@@ -680,11 +757,11 @@ impl Canvas {
         }
     }
 
-    fn present(&mut self, image_key: ImageKey) {
+    fn present(&mut self, image_key: ImageKey, proof: u64) {
         match self {
             #[cfg(feature = "vello")]
-            Canvas::Vello(canvas_data) => canvas_data.present(image_key),
-            Canvas::VelloCPU(canvas_data) => canvas_data.present(image_key),
+            Canvas::Vello(canvas_data) => canvas_data.present(image_key, proof),
+            Canvas::VelloCPU(canvas_data) => canvas_data.present(image_key, proof),
         }
     }
 
@@ -694,5 +771,42 @@ impl Canvas {
             Canvas::Vello(canvas_data) => canvas_data.recreate(size),
             Canvas::VelloCPU(canvas_data) => canvas_data.recreate(size),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn processes_use_only_their_own_canvases() {
+        let (from_processes, _messages) = unbounded();
+        let mut thread = CanvasPaintThread::new(CrossProcessPaintApi::dummy(), from_processes);
+        let [one, other] = [ScriptEventLoopId::new(), ScriptEventLoopId::new()];
+        let mut add = |process| {
+            let paint_api = CrossProcessPaintApi::dummy();
+            let canvas = thread.create_canvas(Size2D::new(4, 4), paint_api).unwrap();
+            thread.owners.extend(Some(canvas).zip(process));
+            canvas
+        };
+        let [of_one, of_other, of_nobody] = [Some(one), Some(other), None].map(&mut add);
+
+        let can_read = |thread: &mut CanvasPaintThread, process, canvas| {
+            let (sender, receiver) = generic_channel::channel().unwrap();
+            let read = CanvasCommand::GetImageData(None, sender);
+            thread.process_command(CanvasCommand::ProcessBatchMessages(vec![read]), canvas, process);
+            receiver.recv().is_ok()
+        };
+        for (process, own) in [(Some(one), of_one), (Some(other), of_other), (None, of_nobody)] {
+            for canvas in [of_one, of_other, of_nobody] {
+                assert_eq!(can_read(&mut thread, process, canvas), canvas == own);
+            }
+        }
+
+        thread.process_command(CanvasCommand::Destroy, of_one, Some(other));
+        assert!(can_read(&mut thread, Some(one), of_one), "only its own process ends it");
+        thread.remove_canvases_of(one);
+        assert!(!can_read(&mut thread, Some(one), of_one));
+        assert!(can_read(&mut thread, Some(other), of_other));
     }
 }

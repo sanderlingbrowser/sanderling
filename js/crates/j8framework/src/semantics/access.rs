@@ -138,6 +138,20 @@ impl<'scope> Scope<'scope, '_> {
     /// a script or takes more than ordinary objects.
     pub fn find_slot(&self, o: JsObject<'scope>, key: Key<'_, 'scope>) -> Option<Option<Slot<'scope>>> {
         let mut cur = o;
+        if let Key::Str(text) = key {
+            let name = crate::storage::shape::Name::new(text);
+            loop {
+                // None of these is a list.
+                if !cur.has_ordinary_properties() {
+                    return None;
+                }
+                if let Some(p) = cur.get_own_name(self.mc, &name) {
+                    return Some(Some(p.slot));
+                }
+                let Some(next) = cur.proto() else { return Some(None) };
+                cur = next;
+            }
+        }
         loop {
             // Symbols are nothing special for lists and texts.
             let plain = || matches!(key, Key::Sym(_)) && (cur.is_array() || matches!(cur.borrow().kind, crate::ObjectKind::Primitive(_) | crate::ObjectKind::Arguments(_)));
@@ -405,6 +419,13 @@ impl<'scope> Scope<'scope, '_> {
         *(if setter { &mut set } else { &mut get }) = Some(f);
         o.borrow_mut(self.mc).store(k.key(), Property { slot: Slot::Accessor { get, set }, enumerable, writable: true, configurable: true });
         Ok(())
+    }
+
+    /// What `o`, an object of the embedder's, answers for the index `key`. None if it is another kind of object or has nothing of its own for this.
+    #[inline]
+    pub fn get_listed(&mut self, o: JsObject<'scope>, key: f64) -> Option<Result<Value<'scope>, Error>> {
+        let by = o.get().exotic()?;
+        by.get_index(self, o, index_of_number(key)?)
     }
 
     pub fn get_keyed(&mut self, target: Value<'scope>, key: Value<'scope>) -> Result<Value<'scope>, Error> {

@@ -18,6 +18,10 @@ Windows: all of them share one engine, and with it cookies, history, bookmarks a
 
 Private windows are purple, and run in a process of their own that gets no folder to write to (`src/private.rs`). Cookies, site data and downloaded pages are only in its memory, and end with the last private window. They show the bookmarks and suggest pages from the history, but add nothing to it. What you choose to keep stays: downloaded files and new bookmarks. Extensions are off there. `sanderling --private` starts with one.
 
+Profiles: "Profiles" in the menu button adds more browsers to this one, for work and home or for several people. Each has its own tabs, cookies, bookmarks, history, extensions and settings, and a name with a color and a picture, which can be a 3D avatar. Once there are two, a round button next to the menu button shows which one a window belongs to and opens the others. A link from another program opens in the profile that was used last, and `sanderling --profile=ID` starts a certain one. Each open profile is a process with its own engine, so two take about twice the memory of one. Profiles keep things apart, but they are no lock: whoever uses your account on the computer can open all of them. The first profile is the data folder itself, and the others are in the folder `profiles` in it, where older versions of Sanderling do not see them. Updates and the count of users are the same for all. `src/profiles.rs` describes the rest.
+
+Avatars: in the settings of a profile, say what your avatar should be, in any words. Sanderling makes three 3D figures that move, one after the other, and "Make 3 more" makes others while the first ones stay. All of it happens on your computer, by models that are fetched once, after a question (491 MB), and your words are not sent or stored anywhere. Three take about a minute on four processors. Animals, creatures, robots and things are welcome; people are not, and get an animal offered with the same curls or glasses. `policy/POLICY.md` says what else is not drawn, and no check finds everything. `imagine` has the models and `src/avatars.rs` the rest.
+
 If Sanderling is started while it runs, the new link opens in the running window (`src/running.rs`). That is for each data folder, so a copy with another `LOCALAPPDATA`, or `XDG_DATA_HOME` outside of Windows, runs beside it. So does one that is started with `--left-monitor`, `--allow-ads`, `--extension` or `--measure`.
 
 | Keys | |
@@ -41,6 +45,7 @@ If Sanderling is started while it runs, the new link opens in the running window
 | Alt+Left, Alt+Right, F5, Alt+Home | back, forward, reload, start page |
 | Escape, while a page loads | stop loading |
 | Ctrl+plus, Ctrl+minus, Ctrl+0 | zoom |
+| F9 | Read Mode: read the story of the page as a book, and back |
 | F11 | full screen |
 | Ctrl+Shift+W | close the window |
 
@@ -94,11 +99,21 @@ If 3D pages make trouble with your graphics driver, the settings turn WebGL off 
 
 Pages run in a sandbox. If the system does not allow it, no page opens and the tab says why. `"sandbox": false` in the same file turns the sandbox off. That is less safe: a page that finds a bug in the browser can then reach your files.
 
+## Copying and pasting
+
+Text keeps its headings, lists, links and bold when you copy it and paste it into a rich text box, such as a mail or a document. Ctrl+Shift+V (Cmd+Shift+V on the Mac) pastes only the text. Scripts, hidden text and tracking pictures are left out of what Sanderling pastes itself. Some sites, such as online documents, handle pasting on their own.
+
 ## Spell checking
 
 Sanderling underlines misspelled English words in text fields and rich text boxes. A right click on one offers corrections, and "Add to dictionary" for words that are right. The dictionary is part of the program, so nothing that you type leaves your computer. The word that you are typing gets its line once you go on to the next one.
 
 It goes by the language of your system: American, British, Canadian or Australian English, and no checking if the system speaks another language. You can choose another one, or turn it off, in the settings under "Appearance", where your own words are too (`spelling` in `settings.json`). Passwords, addresses, names, numbers, code, links, and texts in other languages are left alone, and so are fields that a page marks with `spellcheck="false"`. The words come from [SCOWL](http://wordlist.aspell.net/); `src/spelling` describes how it works.
+
+## Reading aloud
+
+A right click on selected text offers "Read aloud". The voice is a small neural one that runs on your computer, so what it reads goes to nobody. It reads English only. It is not part of the program: Sanderling asks before it gets it from Sanderling's releases on GitHub the first time, 66 MB, and then keeps it in the folder `voice` of the data folder. Files that do not have the expected checksum are not used. A small bar pauses the voice, stops it, and changes its speed from 0.75 to 2 times the normal one, which Sanderling remembers. Four other voices, two of them British, are in the settings under "Appearance" (`reading_voice` and `reading_speed` in `settings.json`). Nothing is read unless you ask for it, and a screen reader keeps its own voice.
+
+The voice runs in a process of its own, in a sandbox without access to files or the network, which ends half a minute after the reading. The voice is [Phonon](https://huggingface.co/gradium/phonon-31m-en) by Gradium, under the Apache License 2.0, and the speaker is called Juniper unless you choose another one. The code is in `voice/`.
 
 ## Counting users
 
@@ -108,7 +123,9 @@ Once on each day that you use it, Sanderling reports that it was used, with its 
 
 On a Netflix title, watch or browse page, or on the page or play link of a Disney+ title, open the main menu or right-click the address bar. Choose **Watch in Edge player window** or **Watch in Chrome player window**. The menu names the browser Sanderling found. Standard installations of Edge or Chrome work as launch targets on Windows, macOS and Linux.
 
-The player is a separate window owned by that browser. It uses its own profile, history and sign-in. You may need to sign in there and press Play. Sanderling sends a public page address with no query string or fragment. On Netflix browse pages it uses the selected title number when available. Private windows omit the action.
+On Windows, the player opens over the page's area of its tab. It moves with Sanderling, hides while another tab or a menu shows, and closes with its tab. Drag it away by its title bar to make it a window of its own. On macOS and Linux it is a separate window.
+
+The player belongs to that browser. It uses its own profile, history and sign-in. You may need to sign in there and press Play. Sanderling sends a public page address with no query string or fragment. On Netflix browse pages it uses the selected title number when available. Private windows omit the action.
 
 Playback depends on the streaming service, your subscription and the browser's protected media support. Close the player to return to Sanderling.
 
@@ -134,13 +151,29 @@ A site that may show notifications can also send you messages while none of its 
 
 In `settings.json` the sites are in `camera_allowed_on`, `camera_blocked_on`, and the same for `microphone`, `location` and `notifications`. `location_questions` and `notification_questions` are `false` if no site may ask. `SANDERLING_PRETEND_POSITION=52.5,13.4` puts a made-up place, which slowly moves north, in the place of the real one, for tests.
 
+## Read Mode
+
+Read Mode shows the story of a page as a book, and reads it to you if you like. Where a page has a story, a small book stands in the address bar. Click it, or press F9, and the story opens as a book: set in a typeface made for long texts, two pages side by side if the window has room, and nothing around it. Arrows, the space bar, the wheel, a swipe or a click at the edge turn the page. "Aa" changes the letters, their size, the width, the paper and whether you turn pages or scroll. Click the book or press F9 again, and the page is back.
+
+The loudspeaker reads the story aloud, from the page that is open. It marks the sentence and turns the pages. The voice is English, so the loudspeaker is missing in stories in other languages. It is the same voice that reads selected text, runs on your computer, and is fetched once, after you have agreed (`src/browser/reading.rs`).
+
+Sanderling keeps your place in the last stories you have read, and opens them there, also after a restart. Places belong to the history: they are not kept in private windows or while the history is off, and clearing the history clears them. They are in `reading.json` in the data folder, encrypted like the rest.
+
+The book is a page of the browser, `sanderling://reader`, in a process of its own. `src/reader/extract.js` looks for the story in the page. `src/reader/mod.rs` lets through only text, addresses of the web and pictures, so no scripts or styles of the site come along. Pictures of devices in your own network are not shown in it.
+
 ## PDF files
 
 A PDF file opens in its tab, or in the page that has it in a frame. The bar on top has the contents, the page number, the size, turning, printing and saving. Ctrl+F finds text, text can be selected and copied, and links work. `#page=5` at the end of the address opens page 5. A site that wants its file to be downloaded still gets its way.
 
 Files from the web can be made to do harm, so the program that reads them (`pdf/`, in Rust, on top of [hayro](https://github.com/LaurenzV/hayro)) runs inside the locked-in process of the page, and the page that shows the file belongs to no site. Scripts in PDF files never run, and links only lead to web and mail addresses.
 
-Not there yet: filling in forms, signatures, and showing the first pages while the rest is still on its way.
+Forms can be filled in: text, boxes to tick, and choices. What was filled in is in the file that you save, for every other PDF program too, and on the paper when you print. Before you leave with something that is not saved, the browser asks. As scripts never run, a form does not add up sums by itself. Forms that someone has signed stay as they are, because a change would break the signature. The saved copy of a file with a password opens without one, and the browser says so.
+
+Not there yet: signing, fields of the newer kind that only Adobe's programs know (XFA), and showing the first pages while the rest is still on its way.
+
+## Leaving a page with something unsaved
+
+Sites can say that something on a page is not saved yet, such as a form that is half filled in. Before you close such a tab or its window, go elsewhere or load the page again, the browser asks whether you really want to. Only pages that you have clicked on or typed in are heard, and one that does not answer within a second is not waited for. The code is in `src/browser/leaving.rs`.
 
 ## Updates
 

@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use script_bindings::reflector::reflect_dom_object;
 use style::font_face::DescriptorId;
 
@@ -24,7 +24,7 @@ pub(crate) struct CSSFontFaceDescriptors {
 impl CSSFontFaceDescriptors {
     pub(crate) fn new_inherited(font_face_rule: &CSSFontFaceRule) -> CSSFontFaceDescriptors {
         CSSFontFaceDescriptors {
-            // FIXME: Don't use CSSModificationAccess::Readonly (requires using something other than CSSStyleOwner::Null as well)
+            // The descriptors are in the rule: all methods that use them ask for this type.
             style_declaration: CSSStyleDeclaration::new_inherited(
                 CSSStyleOwner::Null,
                 None,
@@ -53,159 +53,70 @@ impl CSSFontFaceDescriptors {
         };
         self.font_face_rule.get_descriptor(descriptor_id)
     }
+
+    /// Sanderling: sets a descriptor, or takes it away if `value` is empty. Values that are not
+    /// valid change nothing.
+    pub(crate) fn set_property_value(&self, no_gc: &NoGC, property: &str, value: &str) {
+        if let Ok(descriptor_id) = DescriptorId::from_ident(property) {
+            self.font_face_rule
+                .set_descriptor(no_gc, descriptor_id, value);
+        }
+    }
+
+    pub(crate) fn rule(&self) -> &CSSFontFaceRule {
+        &self.font_face_rule
+    }
 }
 
+/// Attributes in camel case and with dashes, and the descriptor that both are for.
+macro_rules! descriptors(
+    ( $([$getter:ident, $setter:ident, $descriptor:ident],)* ) => (
+        $(
+            /// <https://drafts.csswg.org/css-fonts/#cssfontfacedescriptors>
+            fn $getter(&self) -> DOMString {
+                self.font_face_rule.get_descriptor(DescriptorId::$descriptor)
+            }
+            /// <https://drafts.csswg.org/css-fonts/#cssfontfacedescriptors>
+            fn $setter(&self, cx: &mut JSContext, value: DOMString) {
+                self.font_face_rule
+                    .set_descriptor(cx.no_gc(), DescriptorId::$descriptor, &value.str());
+            }
+        )*
+    );
+);
+
 impl CSSFontFaceDescriptorsMethods<crate::DomTypeHolder> for CSSFontFaceDescriptors {
-    /// <https://drafts.csswg.org/css-fonts/#dom-cssfontfacedescriptors-src>
-    fn Src(&self) -> DOMString {
-        self.font_face_rule.get_descriptor(DescriptorId::Src)
-    }
-
-    /// <https://drafts.csswg.org/css-fonts/#dom-cssfontfacedescriptors-fontfamily>
-    fn FontFamily(&self) -> DOMString {
-        self.font_face_rule.get_descriptor(DescriptorId::FontFamily)
-    }
-
-    /// <https://drafts.csswg.org/css-fonts/#dom-cssfontfacedescriptors-font-family>
-    fn Font_family(&self) -> DOMString {
-        self.font_face_rule.get_descriptor(DescriptorId::FontFamily)
-    }
-
-    /// <https://drafts.csswg.org/css-fonts/#dom-cssfontfacedescriptors-fontstyle>
-    fn FontStyle(&self) -> DOMString {
-        self.font_face_rule.get_descriptor(DescriptorId::FontStyle)
-    }
-
-    /// <https://drafts.csswg.org/css-fonts/#dom-cssfontfacedescriptors-font-style>
-    fn Font_style(&self) -> DOMString {
-        self.font_face_rule.get_descriptor(DescriptorId::FontStyle)
-    }
-
-    /// <https://drafts.csswg.org/css-fonts/#dom-cssfontfacedescriptors-fontweight>
-    fn FontWeight(&self) -> DOMString {
-        self.font_face_rule.get_descriptor(DescriptorId::FontWeight)
-    }
-
-    /// <https://drafts.csswg.org/css-fonts/#dom-cssfontfacedescriptors-font-weight>
-    fn Font_weight(&self) -> DOMString {
-        self.font_face_rule.get_descriptor(DescriptorId::FontWeight)
-    }
-
-    /// <https://drafts.csswg.org/css-fonts/#dom-cssfontfacedescriptors-fontstretch>
-    fn FontStretch(&self) -> DOMString {
-        self.font_face_rule.get_descriptor(DescriptorId::FontWidth)
-    }
-
-    /// <https://drafts.csswg.org/css-fonts/#dom-cssfontfacedescriptors-font-stretch>
-    fn Font_stretch(&self) -> DOMString {
-        self.font_face_rule.get_descriptor(DescriptorId::FontWidth)
-    }
-
-    /// <https://drafts.csswg.org/css-fonts/#dom-cssfontfacedescriptors-fontwidth>
-    fn FontWidth(&self) -> DOMString {
-        self.font_face_rule.get_descriptor(DescriptorId::FontWidth)
-    }
-
-    /// <https://drafts.csswg.org/css-fonts/#dom-cssfontfacedescriptors-font-width>
-    fn Font_width(&self) -> DOMString {
-        self.font_face_rule.get_descriptor(DescriptorId::FontWidth)
-    }
-
-    /// <https://drafts.csswg.org/css-fonts/#dom-cssfontfacedescriptors-unicoderange>
-    fn UnicodeRange(&self) -> DOMString {
-        self.font_face_rule
-            .get_descriptor(DescriptorId::UnicodeRange)
-    }
-
-    /// <https://drafts.csswg.org/css-fonts/#dom-cssfontfacedescriptors-unicode-range>
-    fn Unicode_range(&self) -> DOMString {
-        self.font_face_rule
-            .get_descriptor(DescriptorId::UnicodeRange)
-    }
-
-    /// <https://drafts.csswg.org/css-fonts/#dom-cssfontfacedescriptors-fontfeaturesettings>
-    fn FontFeatureSettings(&self) -> DOMString {
-        self.font_face_rule
-            .get_descriptor(DescriptorId::FontFeatureSettings)
-    }
-
-    /// <https://drafts.csswg.org/css-fonts/#dom-cssfontfacedescriptors-font-feature-settings>
-    fn Font_feature_settings(&self) -> DOMString {
-        self.font_face_rule
-            .get_descriptor(DescriptorId::FontFeatureSettings)
-    }
-
-    /// <https://drafts.csswg.org/css-fonts/#dom-cssfontfacedescriptors-fontvariationsettings>
-    fn FontVariationSettings(&self) -> DOMString {
-        self.font_face_rule
-            .get_descriptor(DescriptorId::FontVariationSettings)
-    }
-
-    /// <https://drafts.csswg.org/css-fonts/#dom-cssfontfacedescriptors-font-variation-settings>
-    fn Font_variation_settings(&self) -> DOMString {
-        self.font_face_rule
-            .get_descriptor(DescriptorId::FontVariationSettings)
-    }
-
-    /// <https://drafts.csswg.org/css-fonts/#dom-cssfontfacedescriptors-fontdisplay>
-    fn FontDisplay(&self) -> DOMString {
-        self.font_face_rule
-            .get_descriptor(DescriptorId::FontDisplay)
-    }
-
-    /// <https://drafts.csswg.org/css-fonts/#dom-cssfontfacedescriptors-font-display>
-    fn Font_display(&self) -> DOMString {
-        self.font_face_rule
-            .get_descriptor(DescriptorId::FontDisplay)
-    }
-
-    /// <https://drafts.csswg.org/css-fonts/#dom-cssfontfacedescriptors-fontlanguageoverride>
-    fn FontLanguageOverride(&self) -> DOMString {
-        self.font_face_rule
-            .get_descriptor(DescriptorId::FontLanguageOverride)
-    }
-
-    /// <https://drafts.csswg.org/css-fonts/#dom-cssfontfacedescriptors-font-language-override>
-    fn Font_language_override(&self) -> DOMString {
-        self.font_face_rule
-            .get_descriptor(DescriptorId::FontLanguageOverride)
-    }
-
-    /// <https://drafts.csswg.org/css-fonts/#dom-cssfontfacedescriptors-ascentoverride>
-    fn AscentOverride(&self) -> DOMString {
-        self.font_face_rule
-            .get_descriptor(DescriptorId::AscentOverride)
-    }
-
-    /// <https://drafts.csswg.org/css-fonts/#dom-cssfontfacedescriptors-ascent-override>
-    fn Ascent_override(&self) -> DOMString {
-        self.font_face_rule
-            .get_descriptor(DescriptorId::AscentOverride)
-    }
-
-    /// <https://drafts.csswg.org/css-fonts/#dom-cssfontfacedescriptors-descentoverride>
-    fn DescentOverride(&self) -> DOMString {
-        self.font_face_rule
-            .get_descriptor(DescriptorId::DescentOverride)
-    }
-
-    /// <https://drafts.csswg.org/css-fonts/#dom-cssfontfacedescriptors-descent-override>
-    fn Descent_override(&self) -> DOMString {
-        self.font_face_rule
-            .get_descriptor(DescriptorId::DescentOverride)
-    }
-
-    /// <https://drafts.csswg.org/css-fonts/#dom-cssfontfacedescriptors-linegapoverride>
-    fn LineGapOverride(&self) -> DOMString {
-        self.font_face_rule
-            .get_descriptor(DescriptorId::LineGapOverride)
-    }
-
-    /// <https://drafts.csswg.org/css-fonts/#dom-cssfontfacedescriptors-line-gap-override>
-    fn Line_gap_override(&self) -> DOMString {
-        self.font_face_rule
-            .get_descriptor(DescriptorId::LineGapOverride)
-    }
+    descriptors!(
+        [Src, SetSrc, Src],
+        [FontFamily, SetFontFamily, FontFamily],
+        [Font_family, SetFont_family, FontFamily],
+        [FontStyle, SetFontStyle, FontStyle],
+        [Font_style, SetFont_style, FontStyle],
+        [FontWeight, SetFontWeight, FontWeight],
+        [Font_weight, SetFont_weight, FontWeight],
+        [FontStretch, SetFontStretch, FontWidth],
+        [Font_stretch, SetFont_stretch, FontWidth],
+        [FontWidth, SetFontWidth, FontWidth],
+        [Font_width, SetFont_width, FontWidth],
+        [SizeAdjust, SetSizeAdjust, SizeAdjust],
+        [Size_adjust, SetSize_adjust, SizeAdjust],
+        [UnicodeRange, SetUnicodeRange, UnicodeRange],
+        [Unicode_range, SetUnicode_range, UnicodeRange],
+        [FontFeatureSettings, SetFontFeatureSettings, FontFeatureSettings],
+        [Font_feature_settings, SetFont_feature_settings, FontFeatureSettings],
+        [FontVariationSettings, SetFontVariationSettings, FontVariationSettings],
+        [Font_variation_settings, SetFont_variation_settings, FontVariationSettings],
+        [FontDisplay, SetFontDisplay, FontDisplay],
+        [Font_display, SetFont_display, FontDisplay],
+        [FontLanguageOverride, SetFontLanguageOverride, FontLanguageOverride],
+        [Font_language_override, SetFont_language_override, FontLanguageOverride],
+        [AscentOverride, SetAscentOverride, AscentOverride],
+        [Ascent_override, SetAscent_override, AscentOverride],
+        [DescentOverride, SetDescentOverride, DescentOverride],
+        [Descent_override, SetDescent_override, DescentOverride],
+        [LineGapOverride, SetLineGapOverride, LineGapOverride],
+        [Line_gap_override, SetLine_gap_override, LineGapOverride],
+    );
 
     fn IndexedGetter(&self, index: u32) -> Option<DOMString> {
         self.font_face_rule.get_descriptor_by_index(index)

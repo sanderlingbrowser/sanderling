@@ -43,6 +43,7 @@ use crate::values::specified::TransitionBehavior;
 use debug_unreachable::debug_unreachable;
 use parking_lot::RwLock;
 use servo_arc::Arc;
+use smallvec::SmallVec;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -2160,46 +2161,57 @@ pub fn start_transitions_if_applicable(
     // Reversing the transition order here means that transitions defined later in the list
     // have preference, in accordance with the specification.
     //
-    // TODO: It would be better to be able to do this without having to allocate an array.
-    // We should restructure the code or make `transition_properties()` return a reversible
-    // iterator in order to avoid the allocation.
-    let mut transition_properties = new_style.transition_properties().collect::<Vec<_>>();
-    transition_properties.reverse();
+    // Sanderling: nothing starts, ends or turns around for a property that stays as it is and has no
+    // transition. With `transition: all` that is nearly every one, so only the others are looked at.
+    // The result is only used for properties that have a transition.
+    use crate::values::computed::TransitionProperty;
 
-    let different = AnimationValue::different_longhands(old_style, new_style);
+    let writing_mode = new_style.writing_mode;
+    let mut of_interest = AnimationValue::different_longhands(old_style, new_style);
+    for transition in &animation_state.transitions {
+        if let PropertyDeclarationId::Longhand(id) = transition.property_animation.property_id() {
+            of_interest.insert(id);
+        }
+    }
+
     let mut properties_that_transition = PropertyDeclarationIdSet::default();
-    for transition in transition_properties {
-        let physical_property = transition
-            .property
-            .as_borrowed()
-            .to_physical(new_style.writing_mode);
-        if properties_that_transition.contains(physical_property) {
-            continue;
+    let mut consider = |property: PropertyDeclarationId, index: usize| {
+        if properties_that_transition.contains(property) {
+            return;
         }
-
-        properties_that_transition.insert(physical_property);
-
-        // Sanderling: nothing starts, ends or turns around for a property that stays as it is and
-        // has no transition. With `transition: all` that is nearly every one.
-        let is_different = match physical_property {
-            PropertyDeclarationId::Longhand(id) => different.contains(id),
-            PropertyDeclarationId::Custom(..) => true,
-        };
-        if !is_different
-            && !animation_state.transitions.iter().any(|transition| {
-                transition.property_animation.property_id() == physical_property
-            })
-        {
-            continue;
-        }
-
+        properties_that_transition.insert(property);
         animation_state.start_transition_if_applicable(
-            context,
-            &physical_property,
-            transition.index,
-            old_style,
-            new_style,
+            context, &property, index, old_style, new_style,
         );
+    };
+
+    let ui = new_style.get_ui();
+    for index in (0..ui.transition_property_count()).rev() {
+        match ui.transition_property_at(index) {
+            TransitionProperty::Custom(name) => {
+                consider(PropertyDeclarationId::Custom(&name), index);
+            },
+            TransitionProperty::Unsupported(..) => {},
+            TransitionProperty::NonCustom(_) if of_interest.is_empty() => {},
+            TransitionProperty::NonCustom(id) => match id.longhand_or_shorthand() {
+                Ok(longhand) => {
+                    let longhand = longhand.to_physical(writing_mode);
+                    if of_interest.contains(longhand) {
+                        consider(PropertyDeclarationId::Longhand(longhand), index);
+                    }
+                },
+                Err(shorthand) => {
+                    let longhands = shorthand
+                        .longhands()
+                        .map(|longhand| longhand.to_physical(writing_mode))
+                        .filter(|longhand| of_interest.contains(*longhand))
+                        .collect::<SmallVec<[_; 8]>>();
+                    for longhand in longhands.into_iter().rev() {
+                        consider(PropertyDeclarationId::Longhand(longhand), index);
+                    }
+                },
+            },
+        }
     }
 
     properties_that_transition

@@ -76,7 +76,7 @@ impl<'scope> Scope<'scope, '_> {
             a.private_set(this, key, args.first().copied().unwrap_or_default())?;
             Ok(Value::Undefined)
         }
-        let kind = ObjectKind::NativeClosure(crate::NativeClosure { f: if setter { set } else { get }, slots: alloc::vec![key], constructor: false, constant: false });
+        let kind = ObjectKind::NativeClosure(crate::NativeClosure { f: if setter { set } else { get }, slots: alloc::vec![key], constructor: false, constant: false, quiet: None });
         let f = crate::ObjectData { kind, proto: Some(self.context.function_proto), ..crate::ObjectData::default() }.alloc(self.mc);
         self.context.name_function(self.mc, f, name, Some(u32::from(setter)));
         f

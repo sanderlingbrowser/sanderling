@@ -17,6 +17,9 @@ interface PdfFile {
     unsigned long left, unsigned long top, unsigned long width, unsigned long height);
   // A whole page for paper, as a `data:` address.
   [NewObject] Promise<DOMString> print(unsigned long page, unsigned long turns, double scale);
-  // The file itself.
+  // Fills in the fields of its form, from JSON with their keys. All others are as they came. The
+  // answer is JSON with the keys of those whose letters the pictures do not show.
+  [NewObject] Promise<DOMString> fill(DOMString values);
+  // The file itself, as it was filled in last.
   [NewObject] Promise<Blob> file();
 };

@@ -226,7 +226,10 @@ impl MessageEvent {
         messageevent.upcast::<Event>().fire(cx, target);
     }
 
+    #[expect(unsafe_code)]
     pub(crate) fn dispatch_error(cx: &mut JSContext, target: &EventTarget, scope: &GlobalScope) {
+        // Sanderling: what reading the message threw is caught here, and not for the console.
+        unsafe { js::rust::wrappers2::JS_ClearPendingException(cx) };
         let init = MessageEventInit::empty();
         let messageevent = MessageEvent::new(
             cx,

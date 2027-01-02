@@ -66,10 +66,11 @@ use crate::dom::bindings::codegen::UnionTypes::{
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::num::Finite;
-use crate::dom::bindings::refcounted::Trusted;
+use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom, UnrootedDom};
 use crate::dom::bindings::str::{DOMString, USVString};
+use crate::dom::mediadevices::find_speaker;
 use crate::dom::blob::Blob;
 use crate::dom::csp::{GlobalCspReporting, Violation};
 use crate::dom::document::Document;
@@ -296,6 +297,8 @@ pub(crate) struct HTMLMediaElement {
     default_playback_start_position: Cell<f64>,
     /// <https://html.spec.whatwg.org/multipage/#dom-media-volume>
     volume: Cell<f64>,
+    /// <https://w3c.github.io/mediacapture-output/#dom-htmlmediaelement-sinkid>
+    speaker: RefCell<String>,
     /// <https://html.spec.whatwg.org/multipage/#dom-media-seeking>
     seeking: Cell<bool>,
     /// The latest seek position (in seconds) is used to distinguish whether the seek request was
@@ -527,6 +530,7 @@ impl HTMLMediaElement {
             position_was_read: Cell::new(false),
             default_playback_start_position: Cell::new(0.),
             volume: Cell::new(1.0),
+            speaker: RefCell::default(),
             seeking: Cell::new(false),
             current_seek_position: Cell::new(f64::NAN),
             resource_url: DomRefCell::new(None),
@@ -685,6 +689,10 @@ impl HTMLMediaElement {
         }
     }
 
+    fn speaker_name(&self) -> Option<String> {
+        Some(self.speaker.borrow().clone()).filter(|name| !name.is_empty())
+    }
+
     fn is_in_small_window(&self) -> bool {
         self.downcast::<HTMLVideoElement>()
             .is_some_and(HTMLVideoElement::is_in_small_window)
@@ -743,6 +751,16 @@ impl HTMLMediaElement {
         } else {
             document.unregister_active_media_element(self);
         }
+        document.update_screen();
+    }
+
+    /// Added for Sanderling: somebody watches this. Silent films are mostly decoration, but not
+    /// the pictures of a call, whose sound comes from elsewhere.
+    pub(crate) fn keeps_screen_on(&self) -> bool {
+        let is_stream = matches!(&*self.src_object.borrow(), Some(SrcObject::MediaStream(_)));
+        self.is_potentially_playing() &&
+            self.is::<HTMLVideoElement>() &&
+            (is_stream || !self.is_muted() && self.volume.get() > 0.)
     }
 
     pub(crate) fn clean_up_on_document_unload(&self, unloading_doc: &Document, no_gc: &NoGC) {
@@ -1535,6 +1553,13 @@ impl HTMLMediaElement {
             return;
         }
         *self.waiting_base_url.borrow_mut() = None;
+        // Sanderling: Documents that are never shown, such as those of a `DOMParser`, load nothing.
+        // It goes on when the element moves into the page.
+        if !self.owner_document().has_browsing_context() {
+            *self.waiting_base_url.borrow_mut() = Some(base_url);
+            self.delay_load_event(cx, false);
+            return;
+        }
 
         // TODO Step 5. If the media element's blocked-on-parser flag is false, then populate the
         // list of pending text tracks.
@@ -2677,6 +2702,7 @@ impl HTMLMediaElement {
                 warn!("Could not set download buffering: {error:?}");
             }
 
+            player_guard.set_speaker(self.speaker_name());
             if let Err(error) = player_guard.set_mute(self.is_muted()) {
                 warn!("Could not set mute state: {error:?}");
             }
@@ -3854,6 +3880,31 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
         }
     }
 
+    /// <https://w3c.github.io/mediacapture-output/#dom-htmlmediaelement-sinkid>
+    fn SinkId(&self) -> DOMString {
+        DOMString::from(&**self.speaker.borrow())
+    }
+
+    /// <https://w3c.github.io/mediacapture-output/#dom-htmlmediaelement-setsinkid>
+    fn SetSinkId(&self, cx: &mut CurrentRealm, id: DOMString) -> RootedPromise {
+        let promise = Promise::new_in_realm(cx);
+        let (element, trusted) = (Trusted::new(self), TrustedPromise::from(&promise));
+        let id = id.to_string();
+        let wanted = id.clone();
+        find_speaker(&self.owner_window(), id, move |cx, found| {
+            let (element, promise) = (element.root(), trusted.root(cx));
+            if let Err(error) = found {
+                return promise.reject_error(cx, error);
+            }
+            *element.speaker.borrow_mut() = wanted;
+            if let Some(player) = &*element.player.borrow() {
+                player.lock().unwrap().set_speaker(element.speaker_name());
+            }
+            promise.resolve_native(cx, &());
+        });
+        promise
+    }
+
     /// <https://w3c.github.io/mediacapture-fromelement/#dom-htmlmediaelement-capturestream>
     fn CaptureStream(&self, cx: &mut JSContext) -> Fallible<DomRoot<MediaStream>> {
         if !self.origin_is_clean() {
@@ -4315,6 +4366,9 @@ impl VirtualMethods for HTMLMediaElement {
 
         old_doc.unregister_active_media_element(self);
         self.update_keep_alive();
+        if !old_doc.has_browsing_context() && self.waiting_base_url.borrow_mut().take().is_some() {
+            self.invoke_resource_selection_algorithm(cx);
+        }
 
         // Sanderling: from now on the new document watches where the video is.
         if self.is_watched.get() {

@@ -253,8 +253,7 @@ impl Browser {
             self.tabs.open(Some(url), show);
             self.tabs.note_choice(!show);
         } else {
-            self.drop_password_window();
-            self.tabs.load(url);
+            self.load(url);
             self.tabs.note_choice(false);
             self.focus_address(false);
         }
@@ -272,6 +271,7 @@ impl Browser {
             return false;
         };
         history.borrow_mut().forget(&url);
+        self.forget_reading(&url);
         self.address.set(&self.typed);
         if self.typed.is_empty() {
             self.suggest_favorites();
@@ -441,8 +441,10 @@ impl Browser {
     }
 
     pub(super) fn clear_history(&mut self, last: Option<Duration>) {
+        self.shared.focus.forget_pages();
         if let Some(history) = &self.history {
             history.borrow_mut().clear(last);
+            self.shared.reading.borrow_mut().forget(last);
             self.page_icons.clear();
             self.kept_icons.clear();
             self.servo.site_data_manager().forget_machine_code();

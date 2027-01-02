@@ -567,6 +567,12 @@ pub trait Layout {
 
     /// Sanderling: what these elements look like. Only to be called if something has changed.
     fn set_clip_paths(&self, clip_paths: ClipPaths);
+
+    /// Sanderling: the ids of the `<filter>` elements that boxes of the last layout ask for.
+    fn wanted_filters(&self) -> Vec<String>;
+
+    /// Sanderling: what these elements are. Only to be called if something has changed.
+    fn set_filters(&self, filters: SvgFilters);
     fn hit_test(&self, flags: HitTestFlags, point: LayoutPoint) -> HitTestResult;
     fn query_effective_overflow(&self, node: TrustedNodeAddress) -> Option<AxesOverflow>;
     /// Sanderling: the elements with a `view-transition-name`, in the order in which they are painted.
@@ -851,6 +857,8 @@ pub struct ReflowResult {
     pub container_timing_records: Vec<ContainerTimingRecord>,
     /// Sanderling: what layout has scrolled to keep what is shown in its place.
     pub adjusted_scrolls: Vec<ExternalScrollId>,
+    /// Sanderling: what has got a `scroll-snap-type`, or another one, since the last reflow.
+    pub new_snap_containers: Vec<ExternalScrollId>,
 }
 
 bitflags! {
@@ -947,6 +955,18 @@ pub struct DrawnClipPath {
 
 /// By the ids of the elements, as they are written in addresses. Those that cannot be used are left out.
 pub type ClipPaths = Arc<FxHashMap<String, DrawnClipPath>>;
+
+/// Sanderling: a `<filter>` element.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WrittenFilter {
+    /// The id, as it is in `source`.
+    pub id: String,
+    /// The element, and what it refers to, as SVG.
+    pub source: String,
+}
+
+/// By the ids of the elements, as they are written in addresses.
+pub type SvgFilters = Arc<FxHashMap<String, WrittenFilter>>;
 
 /// Sanderling: an element that can take part in a view transition, as it is now.
 #[derive(Clone, Debug, MallocSizeOf)]

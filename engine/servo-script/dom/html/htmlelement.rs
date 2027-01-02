@@ -233,9 +233,24 @@ impl HTMLElement {
     /// <https://html.spec.whatwg.org/multipage/#editing-host>
     pub(crate) fn is_editing_host(&self) -> bool {
         // > An editing host is either an HTML element with its contenteditable attribute in the true state or plaintext-only state,
-        matches!(&*self.ContentEditable().str(), "true" | "plaintext-only")
+        match &*self.ContentEditable().str() {
+            "true" | "plaintext-only" => return true,
+            "false" => return false,
+            _ => {},
+        }
         // > or a child HTML element of a Document whose design mode enabled is true.
-        // TODO
+        //
+        // Sanderling: The body if there is one, see `Document::edited_body`.
+        let document = self.owner_document();
+        if !document.is_in_design_mode() {
+            return false;
+        }
+        match document.GetBody() {
+            Some(body) => *body == *self,
+            None => document
+                .GetDocumentElement()
+                .is_some_and(|root| *root == *self.upcast::<Element>()),
+        }
     }
 
     pub(crate) fn previously_focused_element(&self, no_gc: &NoGC) -> Option<DomRoot<Element>> {
@@ -2526,7 +2541,7 @@ impl VirtualMethods for HTMLElement {
         if self.element.has_attribute(&local_name!("accesskey")) {
             self.update_assigned_access_key();
         }
-        if context.tree_connected && self.Autofocus() {
+        if context.tree_connected && self.Autofocus() && self.owner_document().has_browsing_context() {
             self.owner_document()
                 .focus_handler()
                 .add_autofocus_candidate(self.as_element());

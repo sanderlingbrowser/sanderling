@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::collections::hash_map::Entry;
 use std::io::ErrorKind;
 use std::path::PathBuf;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, mpsc};
 use std::thread;
 
 use log::warn;
@@ -28,7 +28,9 @@ use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{self, GenericReceiver, GenericSender};
 use servo_base::id::WebViewId;
 use servo_url::{ImmutableOrigin, ServoUrl};
-use storage_traits::webstorage_thread::{OriginDescriptor, WebStorageThreadMsg, WebStorageType};
+use storage_traits::webstorage_thread::{
+    OriginDescriptor, PreparedStorage, WebStorageThreadMsg, WebStorageType,
+};
 use uuid::Uuid;
 
 use crate::shared::StoreError;
@@ -351,6 +353,41 @@ struct WebStorageManager {
     /// Sanderling: with `localStorage` of all origins. Opened when the first page needs it.
     store: Option<Arc<Store>>,
     environments: FxHashMap<ImmutableOrigin, WebStorageEnvironment>,
+    /// Sanderling: for pages that nobody has opened yet. Those that were given up stay here, as a
+    /// last message of theirs can come later than that.
+    prepared: FxHashMap<WebViewId, Prepared>,
+    /// Sanderling: whose `sessionStorage` a page has that was prepared and then opened in the place of
+    /// another. Both belong to one tab.
+    sessions: FxHashMap<WebViewId, WebViewId>,
+}
+
+/// Sanderling: prepared pages whose copy of `localStorage` is out of date.
+static UNSOUND: LazyLock<Mutex<FxHashSet<WebViewId>>> = LazyLock::new(Mutex::default);
+
+fn unsound() -> MutexGuard<'static, FxHashSet<WebViewId>> {
+    UNSOUND.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Sanderling: whether nobody has changed what a prepared page has read.
+pub fn is_prepared_sound(webview_id: WebViewId) -> bool {
+    !unsound().contains(&webview_id)
+}
+
+/// Sanderling: `localStorage` for a page that nobody has opened yet.
+#[derive(Default)]
+struct Prepared {
+    /// The page with the link.
+    from: Option<WebViewId>,
+    data: FxHashMap<ImmutableOrigin, OriginEntry>,
+    /// What to do to the real one, and to `sessionStorage`, when the page is opened.
+    changes: Vec<(WebStorageType, ImmutableOrigin, Change)>,
+    is_over: bool,
+}
+
+enum Change {
+    Set(String, String),
+    Remove(String),
+    Clear,
 }
 
 impl WebStorageManager {
@@ -372,6 +409,8 @@ impl WebStorageManager {
             persister: None,
             store: None,
             environments: FxHashMap::default(),
+            prepared: FxHashMap::default(),
+            sessions: FxHashMap::default(),
         }
     }
 }
@@ -415,6 +454,9 @@ impl WebStorageManager {
                 } => {
                     self.clone(src_webview_id, dest_webview_id);
                     let _ = sender.send(());
+                },
+                WebStorageThreadMsg::Prepared(webview_id, step) => {
+                    self.prepared_step(webview_id, step);
                 },
                 WebStorageThreadMsg::ListOrigins(sender, storage_type) => {
                     let _ = sender.send(self.origin_descriptors(storage_type));
@@ -585,6 +627,110 @@ impl WebStorageManager {
             .expect("environment should exist after add_new_environment"))
     }
 
+    /// Sanderling.
+    fn prepared_step(&mut self, webview_id: WebViewId, step: PreparedStorage) {
+        match step {
+            PreparedStorage::Begin { from } => {
+                self.clone(from, webview_id);
+                let page = Prepared {
+                    from: Some(from),
+                    ..Prepared::default()
+                };
+                self.prepared.insert(webview_id, page);
+            },
+            PreparedStorage::Open => {
+                let Some(page) = self.prepared.remove(&webview_id) else {
+                    return;
+                };
+                // The tab has one. What the page before has written since is in it.
+                if let Some(from) = page.from {
+                    self.session_data.remove(&webview_id);
+                    self.sessions.insert(webview_id, self.session_of(from));
+                }
+                let is_sound = !unsound().remove(&webview_id);
+                for (kind, origin, change) in page.changes {
+                    // Somebody was faster than the click. What they wrote stays.
+                    if kind == WebStorageType::Local && !is_sound {
+                        continue;
+                    }
+                    // Nobody waits for the answers.
+                    match change {
+                        Change::Set(name, value) => {
+                            self.set(kind, webview_id, origin, name, value, |_| {});
+                        },
+                        Change::Remove(name) => {
+                            self.remove(kind, webview_id, origin, name, |_| {});
+                        },
+                        Change::Clear => {
+                            self.clear_all(kind, webview_id, origin, |_| {});
+                        },
+                    }
+                }
+            },
+            PreparedStorage::GiveUp => {
+                self.session_data.remove(&webview_id);
+                unsound().remove(&webview_id);
+                let page = Prepared {
+                    is_over: true,
+                    ..Prepared::default()
+                };
+                self.prepared.insert(webview_id, page);
+            },
+        }
+    }
+
+    /// Sanderling: what the page has for itself, if nobody has opened it yet.
+    fn prepared_data(
+        &mut self,
+        webview_id: WebViewId,
+        origin: &ImmutableOrigin,
+    ) -> Option<&mut OriginEntry> {
+        let page = self.prepared.get(&webview_id)?;
+        if !page.is_over && !page.data.contains_key(origin) {
+            let real = self.get_environment(origin).map(|real| real.data.clone());
+            let page = self.prepared.get_mut(&webview_id)?;
+            page.data.insert(origin.clone(), real.unwrap_or_default());
+        }
+        let page = self.prepared.get_mut(&webview_id)?;
+        Some(page.data.entry(origin.clone()).or_default())
+    }
+
+    /// Sanderling: keeps a change for later. Returns whether the page has not been opened yet.
+    fn note_prepared(
+        &mut self,
+        storage_type: WebStorageType,
+        webview_id: WebViewId,
+        origin: &ImmutableOrigin,
+        change: impl FnOnce() -> Change,
+    ) -> bool {
+        let Some(page) = self.prepared.get_mut(&webview_id) else {
+            return false;
+        };
+        if !page.is_over {
+            page.changes
+                .push((storage_type, origin.clone(), change()));
+        }
+        true
+    }
+
+    /// Sanderling: whose `sessionStorage` this is.
+    fn session_of(&self, webview_id: WebViewId) -> WebViewId {
+        self.sessions
+            .get(&webview_id)
+            .copied()
+            .unwrap_or(webview_id)
+    }
+
+    /// Sanderling: `localStorage` has changed, so a page that has read it before may not be opened. It
+    /// could bring back what was deleted, as when the user signs out in another tab.
+    fn note_change(&self, origin: &ImmutableOrigin) {
+        for (webview_id, page) in &self.prepared {
+            if !page.is_over && page.data.contains_key(origin) {
+                unsound().insert(*webview_id);
+            }
+        }
+    }
+
     fn select_data(
         &mut self,
         storage_type: WebStorageType,
@@ -594,9 +740,13 @@ impl WebStorageManager {
         match storage_type {
             WebStorageType::Session => self
                 .session_data
-                .get(&webview_id)
+                .get(&self.session_of(webview_id))
                 .and_then(|origin_map| origin_map.get(&origin)),
             WebStorageType::Local => {
+                // Sanderling.
+                if self.prepared.contains_key(&webview_id) {
+                    return self.prepared_data(webview_id, &origin).map(|data| &*data);
+                }
                 match self.get_environment(&origin) {
                     Ok(env) => Some(&env.data),
                     Err(e) => {
@@ -617,9 +767,13 @@ impl WebStorageManager {
         match storage_type {
             WebStorageType::Session => self
                 .session_data
-                .get_mut(&webview_id)
+                .get_mut(&self.session_of(webview_id))
                 .and_then(|origin_map| origin_map.get_mut(&origin)),
             WebStorageType::Local => {
+                // Sanderling.
+                if self.prepared.contains_key(&webview_id) {
+                    return self.prepared_data(webview_id, &origin);
+                }
                 match self.get_environment_mut(&origin) {
                     Ok(env) => Some(&mut env.data),
                     Err(e) => {
@@ -641,15 +795,20 @@ impl WebStorageManager {
             WebStorageType::Session => {
                 self.session_storage_origins
                     .ensure_origin_descriptor(&origin);
+                let session = self.session_of(webview_id);
                 Some(
                     self.session_data
-                        .entry(webview_id)
+                        .entry(session)
                         .or_default()
                         .entry(origin)
                         .or_default(),
                 )
             },
             WebStorageType::Local => {
+                // Sanderling.
+                if self.prepared.contains_key(&webview_id) {
+                    return self.prepared_data(webview_id, &origin);
+                }
                 match self.get_environment_mut(&origin) {
                     Ok(env) => Some(&mut env.data),
                     Err(e) => {
@@ -715,9 +874,24 @@ impl WebStorageManager {
         name: String,
         value: String,
     ) {
-        let persist_to_disk = storage_type == WebStorageType::Local && self.config_dir.is_some();
+        self.set(storage_type, webview_id, origin, name, value, |answer| {
+            sender.send(answer).unwrap();
+        });
+    }
+
+    fn set(
+        &mut self,
+        storage_type: WebStorageType,
+        webview_id: WebViewId,
+        origin: ImmutableOrigin,
+        name: String,
+        value: String,
+        answer: impl FnOnce(Result<(bool, Option<String>), ()>),
+    ) {
+        let persist_to_disk = self.prepared.contains_key(&webview_id) ||
+            storage_type == WebStorageType::Local && self.config_dir.is_some();
         let Some(entry) = self.ensure_data_mut(storage_type, webview_id, origin.clone()) else {
-            sender.send(Err(())).unwrap();
+            answer(Err(()));
             return;
         };
         let total_size = entry.size();
@@ -725,7 +899,7 @@ impl WebStorageManager {
         let mut new_total_size = total_size + value.len();
         if let Some(old_value) = entry.inner().get(&name) {
             if old_value == &value {
-                sender.send(Ok((false, None))).unwrap();
+                answer(Ok((false, None)));
                 return;
             }
             new_total_size -= old_value.len();
@@ -734,7 +908,7 @@ impl WebStorageManager {
         }
 
         if new_total_size > QUOTA_SIZE_LIMIT {
-            sender.send(Err(())).unwrap();
+            answer(Err(()));
             return;
         }
         // Sanderling: the page does not have to wait for the disk, as when it removes something.
@@ -744,8 +918,16 @@ impl WebStorageManager {
         } else {
             (entry.insert(name, value), None)
         };
-        sender.send(Ok((true, old_value))).unwrap();
+        answer(Ok((true, old_value)));
+        // Sanderling.
+        if self.prepared.contains_key(&webview_id) {
+            if let Some((name, value)) = persist_kv {
+                self.note_prepared(storage_type, webview_id, &origin, || Change::Set(name, value));
+            }
+            return;
+        }
         if storage_type == WebStorageType::Local {
+            self.note_change(&origin);
             if self.local_storage_origins.ensure_origin_descriptor(&origin) {
                 self.save_local_storage_origins();
             }
@@ -778,10 +960,30 @@ impl WebStorageManager {
         origin: ImmutableOrigin,
         name: String,
     ) {
+        self.remove(storage_type, webview_id, origin, name, |old_value| {
+            sender.send(old_value).unwrap();
+        });
+    }
+
+    fn remove(
+        &mut self,
+        storage_type: WebStorageType,
+        webview_id: WebViewId,
+        origin: ImmutableOrigin,
+        name: String,
+        answer: impl FnOnce(Option<String>),
+    ) {
         let data = self.select_data_mut(storage_type, webview_id, origin.clone());
         let old_value = data.and_then(|entry| entry.remove(&name));
         let removed = old_value.is_some();
-        sender.send(old_value).unwrap();
+        answer(old_value);
+        // Sanderling.
+        if self.note_prepared(storage_type, webview_id, &origin, || Change::Remove(name.clone())) {
+            return;
+        }
+        if storage_type == WebStorageType::Local && removed {
+            self.note_change(&origin);
+        }
         if storage_type == WebStorageType::Local &&
             removed &&
             let Ok(Some(file)) = self.get_environment_mut(&origin).map(|env| env.file())
@@ -797,6 +999,18 @@ impl WebStorageManager {
         webview_id: WebViewId,
         origin: ImmutableOrigin,
     ) {
+        self.clear_all(storage_type, webview_id, origin, |cleared| {
+            sender.send(cleared).unwrap();
+        });
+    }
+
+    fn clear_all(
+        &mut self,
+        storage_type: WebStorageType,
+        webview_id: WebViewId,
+        origin: ImmutableOrigin,
+        answer: impl FnOnce(bool),
+    ) {
         let data = self.select_data_mut(storage_type, webview_id, origin.clone());
         let cleared = data.is_some_and(|entry| {
             if !entry.inner().is_empty() {
@@ -806,7 +1020,14 @@ impl WebStorageManager {
                 false
             }
         });
-        sender.send(cleared).unwrap();
+        answer(cleared);
+        // Sanderling.
+        if self.note_prepared(storage_type, webview_id, &origin, || Change::Clear) {
+            return;
+        }
+        if storage_type == WebStorageType::Local && cleared {
+            self.note_change(&origin);
+        }
         if storage_type == WebStorageType::Local &&
             cleared &&
             let Ok(Some(file)) = self.get_environment_mut(&origin).map(|env| env.file())
@@ -816,7 +1037,7 @@ impl WebStorageManager {
     }
 
     fn clone(&mut self, src_webview_id: WebViewId, dest_webview_id: WebViewId) {
-        let Some(src_origin_entries) = self.session_data.get(&src_webview_id) else {
+        let Some(src_origin_entries) = self.session_data.get(&self.session_of(src_webview_id)) else {
             return;
         };
 
@@ -886,6 +1107,15 @@ impl WebStorageManager {
             origins.retain(|origin, _| !sites.contain(&origin.ascii_serialization()));
             !origins.is_empty()
         });
+        // A page that nobody has opened yet must not bring it back.
+        for (webview_id, page) in &mut self.prepared {
+            unsound().insert(*webview_id);
+            *page = Prepared {
+                from: page.from,
+                is_over: true,
+                ..Prepared::default()
+            };
+        }
         let mut origins = self.local_storage_origins.take(sites);
         // Those that have only been read are not in the list.
         for origin in self.environments.keys() {

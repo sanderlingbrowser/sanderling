@@ -2,10 +2,11 @@
 # attached to the run, and a person puts it in a release. That for ARM is built on an x64 machine
 # too, as GitHub's ARM machines are small, and then tried on one of those.
 #
-# Three steps, because only the middle one may sign as us:
+# Steps, because only one of them may sign as us:
 # - `compile` makes the browser itself, and has no rights.
+# - `parts` makes what else belongs to a package, at the same time.
 # - `package` may sign. So it takes nothing from a cache, which any job could have written, and never
-#   starts the browser. It checks that it got the very file that `compile` made.
+#   starts the browser. It checks that it got the very files that the other two made.
 # - `try` and `try-arm` open and install what people get, without any rights.
 name: Package
 
@@ -61,7 +62,7 @@ jobs:
           # Only a version for people to download counts its users, see src/usage.rs.
           [ "$GITHUB_REF_TYPE" != tag ] || VERSION="${VERSION:-${GITHUB_REF_NAME#v}}"
           export SANDERLING_RELEASE="$VERSION"
-          mkdir compiled
+          rm -rf compiled; mkdir compiled
           compile() {
             target=; [ "$1" != arm64 ] || target=aarch64-pc-windows-msvc
             # Cargo lets only one build at a time use a folder.
@@ -103,10 +104,60 @@ jobs:
           path: compiled/arm64/sanderling.exe
           retention-days: 7
 
+  # What a package has besides the browser: the licenses, the launcher, and what packs and removes it.
+  # On GitHub's machines and without a cache, because `package` starts one of them. It has no rights.
+  parts:
+    name: parts ${{ matrix.system }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: x64
+          - system: arm64
+            target: aarch64-pc-windows-msvc
+    runs-on: windows-2022
+    timeout-minutes: 60
+    outputs:
+      x64: ${{ steps.made.outputs.x64 }}
+      arm64: ${{ steps.made.outputs.arm64 }}
+    env:
+      CARGO_INCREMENTAL: 0
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+    steps:
+      - *code
+      # From its makers. It collects the licenses.
+      - name: Get cargo-about
+        shell: bash
+        env:
+          VERSION: 0.9.3
+          SHA256: 9e2942533ef1c592c4a70bdb384cae1550a3f5fc9ae40379b6662e3d2f16fe02
+        run: |
+          name="cargo-about-$VERSION-x86_64-pc-windows-msvc"
+          curl -sSfLo "$RUNNER_TEMP/about.tar.gz" "https://github.com/EmbarkStudios/cargo-about/releases/download/$VERSION/$name.tar.gz"
+          echo "$SHA256 *$RUNNER_TEMP/about.tar.gz" | sha256sum --check
+          mkdir about
+          tar xzf "$(cygpath "$RUNNER_TEMP/about.tar.gz")" -C about --strip-components 1
+          cygpath -w "$PWD/about" >> "$GITHUB_PATH"
+      - if: matrix.target
+        run: rustup target add ${{ matrix.target }}
+      # cargo-about refuses to work under PowerShell.
+      - shell: bash
+        run: python packaging/package.py parts ${{ matrix.target }}
+      - name: Note which files they are
+        id: made
+        shell: bash
+        run: |
+          tar cf parts.tar -C target parts
+          echo "${{ matrix.system }}=$(sha256sum < parts.tar | cut -d' ' -f1)" | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: parts-${{ matrix.system }}
+          path: parts.tar
+          retention-days: 7
+
   package:
     name: package ${{ matrix.system }}
-    needs: compile
-    if: ${{ !cancelled() && needs.compile.result == 'success' }}
+    needs: [compile, parts]
     strategy:
       fail-fast: false
       matrix:
@@ -125,6 +176,7 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       MADE: ${{ matrix.system == 'x64' && needs.compile.outputs.x64 || needs.compile.outputs.arm64 }}
+      PARTS: ${{ matrix.system == 'x64' && needs.parts.outputs.x64 || needs.parts.outputs.arm64 }}
       COMMIT: ${{ needs.compile.outputs.commit }}
       CARGO_INCREMENTAL: 0
       LIBCLANG_PATH: C:\Program Files\LLVM\bin
@@ -137,7 +189,11 @@ jobs:
         with:
           name: compiled-${{ matrix.system }}
           path: compiled
-      - name: Check that it is the program that this run compiled from this commit
+      - uses: actions/download-artifact@v4
+        with:
+          name: parts-${{ matrix.system }}
+          path: compiled
+      - name: Check that these are the files that this run made from this commit
         shell: bash
         run: |
           # Each on its own: in `a && b` a failing `a` does not end this.
@@ -148,19 +204,18 @@ jobs:
           folder="target/${TARGET:+$TARGET/}preview"
           mkdir -p "$folder"
           mv compiled/sanderling.exe "$folder/"
-      # From its makers. It collects the licenses.
-      - name: Get cargo-about
-        shell: bash
-        env:
-          VERSION: 0.9.3
-          SHA256: 9e2942533ef1c592c4a70bdb384cae1550a3f5fc9ae40379b6662e3d2f16fe02
-        run: |
-          name="cargo-about-$VERSION-x86_64-pc-windows-msvc"
-          curl -sSfLo "$RUNNER_TEMP/about.tar.gz" "https://github.com/EmbarkStudios/cargo-about/releases/download/$VERSION/$name.tar.gz"
-          echo "$SHA256 *$RUNNER_TEMP/about.tar.gz" | sha256sum --check
-          mkdir about
-          tar xzf "$(cygpath "$RUNNER_TEMP/about.tar.gz")" -C about --strip-components 1
-          cygpath -w "$PWD/about" >> "$GITHUB_PATH"
+          [ "${#PARTS}" = 64 ]
+          echo "$PARTS *compiled/parts.tar" | sha256sum --check
+          # Apart from the code, and nothing but these.
+          files="sanderling-launcher.exe sanderling-uninstall.exe sanderling-release.exe THIRD-PARTY-LICENSES.txt"
+          mkdir unpacked target/parts
+          tar xf compiled/parts.tar -C unpacked $(printf 'parts/%s ' $files)
+          for file in $files; do
+            [ ! -L unpacked/parts ]
+            [ ! -L "unpacked/parts/$file" ]
+            [ -f "unpacked/parts/$file" ]
+            mv "unpacked/parts/$file" target/parts/
+          done
       - if: matrix.target
         run: rustup target add ${{ matrix.target }}
       # Only what people download. A copy of this repository elsewhere may not sign as us.

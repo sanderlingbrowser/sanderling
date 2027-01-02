@@ -1384,9 +1384,14 @@ impl Executor<'_> {
     }
 
     pub fn load(&self, mc: &j8framework::Mutation<'_>, unit: CodeUnit, file: &str, text: ScriptText) -> FuncId {
+        let shelf = self.wasm_tier.as_ref().and_then(|t| t.shelf(file, &text));
+        self.load_with(mc, unit, text, shelf)
+    }
+
+    /// As [`Self::load`], with the machine code from before.
+    fn load_with(&self, mc: &j8framework::Mutation<'_>, unit: CodeUnit, text: ScriptText, shelf: Option<Arc<dyn Shelf>>) -> FuncId {
         let base = self.next_function();
         let waiting = unit.functions.iter().find(|f| f.waits()).and_then(|f| f.deferred.clone());
-        let shelf = self.wasm_tier.as_ref().and_then(|t| t.shelf(file, &text));
         self.load_functions(mc, base, base, unit.functions, Arc::new(source::Script::new(text, shelf)));
         let main = FuncId(base + CodeUnit::MAIN);
         if let Some(deferred) = waiting {

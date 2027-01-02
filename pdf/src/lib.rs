@@ -6,6 +6,7 @@
 //! the answer on that thread.
 
 mod document;
+mod form;
 mod text;
 mod worker;
 

@@ -148,6 +148,18 @@ impl CookieListener {
 }
 
 impl CookieStore {
+    /// Sanderling: a page that nobody has opened yet has cookies of its own until then.
+    fn send_when_opened(&self, message: CoreResourceMsg) -> Result<(), ()> {
+        let global = self.global();
+        let network = global.resource_threads().clone();
+        global.when_opened(move || {
+            if let Err(error) = network.send(message) {
+                error!("Could not reach the cookies: {error}");
+            }
+        });
+        Ok(())
+    }
+
     fn new_inherited(unregister_channel: GenericSender<CoreResourceMsg>) -> CookieStore {
         CookieStore {
             eventtarget: EventTarget::new_inherited(),
@@ -284,10 +296,7 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
         let name = CookieStore::normalize(&name);
 
         // 6. Run the following steps in parallel:
-        let res = self
-            .global()
-            .resource_threads()
-            .send(CoreResourceMsg::GetCookieDataForUrlAsync(
+        let res = self.send_when_opened(CoreResourceMsg::GetCookieDataForUrlAsync(
                 self.droppable.store_id,
                 creation_url,
                 Some(name),
@@ -367,10 +376,7 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
         }
 
         // 6. Run the following steps in parallel:
-        let res = self
-            .global()
-            .resource_threads()
-            .send(CoreResourceMsg::GetCookieDataForUrlAsync(
+        let res = self.send_when_opened(CoreResourceMsg::GetCookieDataForUrlAsync(
                 self.droppable.store_id,
                 final_url,
                 options.name.clone().map(|val| CookieStore::normalize(&val)),
@@ -411,9 +417,7 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
 
         // 6. Run the following steps in parallel:
         let res =
-            self.global()
-                .resource_threads()
-                .send(CoreResourceMsg::GetAllCookieDataForUrlAsync(
+            self.send_when_opened(CoreResourceMsg::GetAllCookieDataForUrlAsync(
                     self.droppable.store_id,
                     creation_url,
                     Some(name),
@@ -487,9 +491,7 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
 
         // 7. Run the following steps in parallel:
         let res =
-            self.global()
-                .resource_threads()
-                .send(CoreResourceMsg::GetAllCookieDataForUrlAsync(
+            self.send_when_opened(CoreResourceMsg::GetAllCookieDataForUrlAsync(
                     self.droppable.store_id,
                     final_url,
                     options.name.clone().map(|val| CookieStore::normalize(&val)),
@@ -546,10 +548,7 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
 
         // 6. Run the following steps in parallel:
         known_cookies::forget();
-        let res = self
-            .global()
-            .resource_threads()
-            .send(CoreResourceMsg::SetCookieForUrlAsync(
+        let res = self.send_when_opened(CoreResourceMsg::SetCookieForUrlAsync(
                 self.droppable.store_id,
                 creation_url.clone(),
                 Serde(cookie),
@@ -599,10 +598,7 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
 
         // 6. Run the following steps in parallel:
         known_cookies::forget();
-        let res = self
-            .global()
-            .resource_threads()
-            .send(CoreResourceMsg::SetCookieForUrlAsync(
+        let res = self.send_when_opened(CoreResourceMsg::SetCookieForUrlAsync(
                 self.droppable.store_id,
                 creation_url.clone(),
                 Serde(cookie),
@@ -664,13 +660,12 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
                 vec![Serde(other)],
                 NonHTTP,
                 self.frame_place(),
+                global.webview_id(),
             ));
 
         // 6. Run the following steps in parallel:
         known_cookies::forget();
-        let res = global
-            .resource_threads()
-            .send(CoreResourceMsg::SetCookieForUrlAsync(
+        let res = self.send_when_opened(CoreResourceMsg::SetCookieForUrlAsync(
                 self.droppable.store_id,
                 creation_url.clone(),
                 Serde(cookie),
@@ -719,9 +714,7 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
 
         // 6. Run the following steps in parallel:
         known_cookies::forget();
-        let res = global
-            .resource_threads()
-            .send(CoreResourceMsg::SetCookieForUrlAsync(
+        let res = self.send_when_opened(CoreResourceMsg::SetCookieForUrlAsync(
                 self.droppable.store_id,
                 creation_url.clone(),
                 Serde(cookie),

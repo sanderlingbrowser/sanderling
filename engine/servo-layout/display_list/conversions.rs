@@ -44,8 +44,7 @@ impl FilterToWebRender for ComputedFilter {
                 offset: units::LayoutVector2D::new(shadow.horizontal.px(), shadow.vertical.px()),
                 color: super::rgba(style.resolve_color(&shadow.color)),
             }),
-            // TODO: Support SVG filter references. These are only parsed behind the
-            // `layout.css.filter-urls.enabled` Stylo pref which Servo does not yet enable.
+            // Sanderling: lists with these go through `svg_filters.rs`.
             ComputedFilter::Url(_) => FilterOp::Identity,
         }
     }

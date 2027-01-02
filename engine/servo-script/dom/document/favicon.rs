@@ -149,7 +149,10 @@ impl ResourceTimingListener for FaviconFetchContext {
 impl Document {
     /// Added for Sanderling: fetches only the icon that suits a tab best, the last of equals.
     pub(crate) fn fetch_best_favicon(&self) {
-        if !self.window().is_top_level() || !self.ever_had_favicon_link() {
+        if !self.has_browsing_context() ||
+            !self.window().is_top_level() ||
+            !self.ever_had_favicon_link()
+        {
             return;
         }
         let best = self

@@ -93,3 +93,25 @@ impl SVGAnimatedStringMethods<crate::DomTypeHolder> for SVGAnimatedString {
         self.BaseVal()
     }
 }
+
+/// Defines the getters for the attributes of an SVG element that are text.
+macro_rules! svg_string_attributes {
+    ($($getter:ident => $field:ident, $name:literal;)*) => {
+        $(
+            fn $getter(
+                &self,
+                cx: &mut js::context::JSContext,
+            ) -> DomRoot<crate::dom::svg::svganimatedstring::SVGAnimatedString> {
+                self.$field.or_init(|| {
+                    crate::dom::svg::svganimatedstring::SVGAnimatedString::new(
+                        cx,
+                        self.upcast(),
+                        html5ever::LocalName::from($name),
+                    )
+                })
+            }
+        )*
+    };
+}
+
+pub(crate) use svg_string_attributes;

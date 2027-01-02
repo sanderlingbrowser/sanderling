@@ -378,7 +378,7 @@ natives! {
 impl<'scope> Api<'_, 'scope> {
     fn closure(&self, f: j8framework::ClosureFn, realm: Value<'scope>, name: &str, length: u32, constructor: bool) -> JsObject<'scope> {
         let o =
-            ObjectData { kind: ObjectKind::NativeClosure(NativeClosure { f, slots: alloc::vec![realm], constructor, constant: false }), proto: Some(self.cx.function_proto), ..ObjectData::default() }.alloc(self.mc);
+            ObjectData { kind: ObjectKind::NativeClosure(NativeClosure { f, slots: alloc::vec![realm], constructor, constant: false, quiet: None }), proto: Some(self.cx.function_proto), ..ObjectData::default() }.alloc(self.mc);
         self.cx.name_function(self.mc, o, name, Some(length));
         o
     }
@@ -772,7 +772,7 @@ impl Js {
         })();
         let compiled = Self::settle(a, r)?;
         let later = ObjectData {
-            kind: ObjectKind::NativeClosure(NativeClosure { f: Natives::instantiate_later, slots: alloc::vec![realm.object.into(), imports], constructor: false, constant: false }),
+            kind: ObjectKind::NativeClosure(NativeClosure { f: Natives::instantiate_later, slots: alloc::vec![realm.object.into(), imports], constructor: false, constant: false, quiet: None }),
             proto: Some(a.context.function_proto),
             ..ObjectData::default()
         }
@@ -798,7 +798,7 @@ impl Js {
     /// A promise for what `then` makes of the value of `promise`. `then` finds `slots` behind the realm.
     fn chain<'scope>(a: &mut Scope<'scope, '_>, realm: Realm<'scope>, promise: JsObject<'scope>, then: j8framework::ClosureFn, slots: &[Value<'scope>]) -> JsObject<'scope> {
         let slots = core::iter::once(realm.object.into()).chain(slots.iter().copied()).collect();
-        let kind = ObjectKind::NativeClosure(NativeClosure { f: then, slots, constructor: false, constant: false });
+        let kind = ObjectKind::NativeClosure(NativeClosure { f: then, slots, constructor: false, constant: false, quiet: None });
         let then = ObjectData { kind, proto: Some(a.context.function_proto), ..ObjectData::default() }.alloc(a.mc);
         let made = a.new_promise();
         let (resolve, reject) = a.promise_resolvers(made);
@@ -1054,7 +1054,7 @@ impl Js {
         Self::cached(a, &f.get().js, || {
             let target = Self::wrap(mc, Kind::Func, Ptr::of(f), None, &[], None);
             let o = ObjectData {
-                kind: ObjectKind::NativeClosure(NativeClosure { f: Natives::exported, slots: alloc::vec![realm.object.into(), target.into()], constructor: false, constant: false }),
+                kind: ObjectKind::NativeClosure(NativeClosure { f: Natives::exported, slots: alloc::vec![realm.object.into(), target.into()], constructor: false, constant: false, quiet: None }),
                 proto: Some(cx.function_proto),
                 ..ObjectData::default()
             }

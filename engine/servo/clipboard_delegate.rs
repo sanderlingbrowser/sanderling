@@ -175,12 +175,21 @@ pub trait ClipboardDelegate {
     /// Sanderling: A request to get the picture or the files in the system clipboard.
     fn get_files(&self, _webview: WebView, _request: ClipboardFilesRequest) {}
 
+    /// Sanderling: A request to get the HTML in the system clipboard, as another program wrote it.
+    /// Without an answer, there is none.
+    fn get_html(&self, _webview: WebView, _request: StringRequest) {}
+
     /// A request to set the text contents of the system clipboard to `new_contents`.
     fn set_text(&self, _webview: WebView, _new_contents: String) {}
 
     /// Sanderling: A request to put text, HTML or a picture into the system clipboard, in place of
-    /// all that is there.
-    fn set_contents(&self, _webview: WebView, _request: ClipboardWriteRequest) {}
+    /// all that is there. Without an own answer, only the text is taken.
+    fn set_contents(&self, webview: WebView, request: ClipboardWriteRequest) {
+        if let Some(text) = request.text() {
+            self.set_text(webview, text.to_owned());
+            request.done();
+        }
+    }
 }
 
 pub(crate) struct DefaultClipboardDelegate;
@@ -196,6 +205,10 @@ impl ClipboardDelegate for DefaultClipboardDelegate {
 
     fn get_files(&self, _webview: WebView, request: ClipboardFilesRequest) {
         clipboard::get_files(request);
+    }
+
+    fn get_html(&self, _webview: WebView, request: StringRequest) {
+        clipboard::get_html(request);
     }
 
     fn set_text(&self, _webview: WebView, new_contents: String) {
@@ -249,6 +262,7 @@ mod clipboard {
     use std::sync::OnceLock;
 
     use arboard::{Clipboard, ImageData};
+    use embedder_traits::ClipboardContents;
     use image::RgbaImage;
     use parking_lot::Mutex;
 
@@ -301,6 +315,14 @@ mod clipboard {
         }
     }
 
+    pub(super) fn get_html(request: StringRequest) {
+        if let Ok(html) = with_shared_clipboard(|clipboard| clipboard.get().html()) &&
+            html.len() <= ClipboardContents::MOST_TEXT
+        {
+            request.success(html);
+        }
+    }
+
     pub(super) fn set_text(new_contents: String) {
         if with_shared_clipboard(|clipboard| clipboard.set_text(&new_contents)).is_err() {
             fallback_clipboard::set_text(new_contents);
@@ -308,8 +330,8 @@ mod clipboard {
     }
 
     pub(super) fn set_contents(request: ClipboardWriteRequest) {
-        // A large picture takes a moment, because it is written as a new file.
-        std::thread::spawn(move || {
+        let has_picture = request.contents.picture.is_some();
+        let write = move || {
             let result = if let Some(picture) = request.picture() {
                 let (width, height) = picture.dimensions();
                 let picture = ImageData {
@@ -327,9 +349,22 @@ mod clipboard {
             };
             match result {
                 Ok(()) => request.done(),
-                Err(error) => log::warn!("Could not write to the clipboard: {error}"),
+                Err(error) => {
+                    log::warn!("Could not write to the clipboard: {error}");
+                    // The program itself can still paste it.
+                    if let Some(text) = request.text() {
+                        fallback_clipboard::set_text(text.to_owned());
+                    }
+                },
             }
-        });
+        };
+        // A large picture takes a moment, because it is written as a new file. All else is there at
+        // once, for a paste that comes right after.
+        if has_picture {
+            std::thread::spawn(write);
+        } else {
+            write();
+        }
     }
 }
 
@@ -361,6 +396,8 @@ mod clipboard {
     }
 
     pub(super) fn get_files(_: ClipboardFilesRequest) {}
+
+    pub(super) fn get_html(_: StringRequest) {}
 
     pub(super) fn set_text(new_contents: String) {
         if let Err(error) = ohos_pasteboard::set_text(&new_contents) {
@@ -396,6 +433,8 @@ mod clipboard {
     }
 
     pub(super) fn get_files(_: ClipboardFilesRequest) {}
+
+    pub(super) fn get_html(_: StringRequest) {}
 
     pub(super) fn set_text(new_contents: String) {
         fallback_clipboard::set_text(new_contents);

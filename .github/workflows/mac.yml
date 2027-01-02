@@ -411,8 +411,8 @@ jobs:
         with:
           path: *cached
           key: mac-${{ runner.arch }}-${{ github.run_id }}
-      # Macs answer only at 127.0.0.1 by themselves. The tests of processes need a second site.
-      - run: sudo ifconfig lo0 alias 127.0.0.2
+      # Macs answer only at 127.0.0.1 by themselves. The tests of processes need a second site and a third one.
+      - run: for end in 2 3; do sudo ifconfig lo0 alias 127.0.0.$end; done
       - name: Test the browser
         id: tests
         if: always() && steps.tests-build.outcome == 'success'
@@ -602,7 +602,7 @@ jobs:
           cargo test --release --locked --no-run --test "$name"
           program=$(cargo test --release --locked --no-run --test "$name" 2>&1 | sed -n 's/.*Executable .*(\(.*\))$/\1/p')
           echo "PROGRAM=$PWD/$program" >> "$GITHUB_ENV"
-      - run: sudo ifconfig lo0 alias 127.0.0.2
+      - run: for end in 2 3; do sudo ifconfig lo0 alias 127.0.0.$end; done
       - name: Repeat
         run: |
           export SANDERLING_CONTENT_PROGRAM="$PWD/target/release/sanderling"
@@ -678,3 +678,59 @@ jobs:
             CI=true packaging/macos/try.sh report/pages-$i || code=1
           done
           exit $code
+
+  size:
+    if: github.event_name == 'push' && contains(github.event.head_commit.message, '[mac size]')
+    runs-on: macos-15
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        source: [new, old]
+    env:
+      CARGO_INCREMENTAL: 0
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - *code
+      - run: mkdir report
+      - *restore
+      - name: Take the source before the last commit
+        if: matrix.source == 'old'
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          header="Authorization: Basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
+          git -c http.extraheader="$header" fetch --quiet --depth 2 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_REF"
+          git checkout --quiet FETCH_HEAD~1 -- src
+      - run: python3 packaging/macos/unchanged.py before
+      - run: |
+          cargo build --release --locked --bin sanderling
+          python3 packaging/macos/package.py app 0.0.0-test release
+          python3 packaging/macos/try_size.py "$PWD/target/package/macos/Sanderling.app/Contents/MacOS/sanderling" 4
+
+  script:
+    if: github.event_name == 'push' && contains(github.event.head_commit.message, '[mac script]')
+    runs-on: macos-15
+    timeout-minutes: 70
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [app, tests]
+    env:
+      CARGO_INCREMENTAL: 0
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - *code
+      - run: mkdir report
+      - *restore
+      - run: python3 packaging/macos/unchanged.py before
+      - if: matrix.what == 'tests'
+        run: |
+          cargo test --release --locked --bin sanderling -- mac:: private:: running::
+      - if: matrix.what == 'app'
+        run: |
+          cargo build --release --locked --bin sanderling
+          python3 packaging/macos/package.py app 0.0.0-test release
+          python3 packaging/macos/try_script.py "$PWD/target/package/macos/Sanderling.app"

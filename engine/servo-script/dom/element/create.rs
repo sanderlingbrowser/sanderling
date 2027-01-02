@@ -105,6 +105,31 @@ use crate::dom::svg::svgpolylineelement::SVGPolylineElement;
 use crate::dom::svg::svgradialgradientelement::SVGRadialGradientElement;
 use crate::dom::svg::svgrectelement::SVGRectElement;
 use crate::dom::svg::svgclippathelement::SVGClipPathElement;
+use crate::dom::svg::svgfeblendelement::SVGFEBlendElement;
+use crate::dom::svg::svgfecolormatrixelement::SVGFEColorMatrixElement;
+use crate::dom::svg::svgfecomponenttransferelement::SVGFEComponentTransferElement;
+use crate::dom::svg::svgfecompositeelement::SVGFECompositeElement;
+use crate::dom::svg::svgfeconvolvematrixelement::SVGFEConvolveMatrixElement;
+use crate::dom::svg::svgfediffuselightingelement::SVGFEDiffuseLightingElement;
+use crate::dom::svg::svgfedisplacementmapelement::SVGFEDisplacementMapElement;
+use crate::dom::svg::svgfedistantlightelement::SVGFEDistantLightElement;
+use crate::dom::svg::svgfedropshadowelement::SVGFEDropShadowElement;
+use crate::dom::svg::svgfefloodelement::SVGFEFloodElement;
+use crate::dom::svg::svgfefuncaelement::SVGFEFuncAElement;
+use crate::dom::svg::svgfefuncbelement::SVGFEFuncBElement;
+use crate::dom::svg::svgfefuncgelement::SVGFEFuncGElement;
+use crate::dom::svg::svgfefuncrelement::SVGFEFuncRElement;
+use crate::dom::svg::svgfegaussianblurelement::SVGFEGaussianBlurElement;
+use crate::dom::svg::svgfeimageelement::SVGFEImageElement;
+use crate::dom::svg::svgfemergeelement::SVGFEMergeElement;
+use crate::dom::svg::svgfemergenodeelement::SVGFEMergeNodeElement;
+use crate::dom::svg::svgfemorphologyelement::SVGFEMorphologyElement;
+use crate::dom::svg::svgfeoffsetelement::SVGFEOffsetElement;
+use crate::dom::svg::svgfepointlightelement::SVGFEPointLightElement;
+use crate::dom::svg::svgfespecularlightingelement::SVGFESpecularLightingElement;
+use crate::dom::svg::svgfespotlightelement::SVGFESpotLightElement;
+use crate::dom::svg::svgfetileelement::SVGFETileElement;
+use crate::dom::svg::svgfeturbulenceelement::SVGFETurbulenceElement;
 use crate::dom::svg::svgfilterelement::SVGFilterElement;
 use crate::dom::svg::svgmarkerelement::SVGMarkerElement;
 use crate::dom::svg::svgmaskelement::SVGMaskElement;
@@ -168,6 +193,31 @@ fn create_svg_element(
         local_name!("radialGradient") => make!(SVGRadialGradientElement),
         local_name!("clipPath") => make!(SVGClipPathElement),
         local_name!("filter") => make!(SVGFilterElement),
+        local_name!("feBlend") => make!(SVGFEBlendElement),
+        local_name!("feColorMatrix") => make!(SVGFEColorMatrixElement),
+        local_name!("feComponentTransfer") => make!(SVGFEComponentTransferElement),
+        local_name!("feFuncR") => make!(SVGFEFuncRElement),
+        local_name!("feFuncG") => make!(SVGFEFuncGElement),
+        local_name!("feFuncB") => make!(SVGFEFuncBElement),
+        local_name!("feFuncA") => make!(SVGFEFuncAElement),
+        local_name!("feComposite") => make!(SVGFECompositeElement),
+        local_name!("feConvolveMatrix") => make!(SVGFEConvolveMatrixElement),
+        local_name!("feDiffuseLighting") => make!(SVGFEDiffuseLightingElement),
+        local_name!("feDistantLight") => make!(SVGFEDistantLightElement),
+        local_name!("fePointLight") => make!(SVGFEPointLightElement),
+        local_name!("feSpotLight") => make!(SVGFESpotLightElement),
+        local_name!("feDisplacementMap") => make!(SVGFEDisplacementMapElement),
+        local_name!("feDropShadow") => make!(SVGFEDropShadowElement),
+        local_name!("feFlood") => make!(SVGFEFloodElement),
+        local_name!("feGaussianBlur") => make!(SVGFEGaussianBlurElement),
+        local_name!("feImage") => make!(SVGFEImageElement),
+        local_name!("feMerge") => make!(SVGFEMergeElement),
+        local_name!("feMergeNode") => make!(SVGFEMergeNodeElement),
+        local_name!("feMorphology") => make!(SVGFEMorphologyElement),
+        local_name!("feOffset") => make!(SVGFEOffsetElement),
+        local_name!("feSpecularLighting") => make!(SVGFESpecularLightingElement),
+        local_name!("feTile") => make!(SVGFETileElement),
+        local_name!("feTurbulence") => make!(SVGFETurbulenceElement),
         local_name!("marker") => make!(SVGMarkerElement),
         local_name!("mask") => make!(SVGMaskElement),
         local_name!("script") => make!(SVGScriptElement, creator),

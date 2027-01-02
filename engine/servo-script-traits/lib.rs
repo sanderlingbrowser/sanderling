@@ -77,6 +77,8 @@ pub struct WebViewState {
     /// Whether or not the `WebView` has system focus. More than one `WebView` may have
     /// system focus at one time.
     pub has_system_focus: Cell<bool>,
+    /// Added for Sanderling: nobody has opened the page yet, see `document.prerendering`.
+    pub is_prepared: Cell<bool>,
 }
 
 /// The initial data required to create a new `Pipeline` attached to an existing `ScriptThread`.
@@ -205,13 +207,6 @@ pub enum ScriptThreadMessage {
     /// Retrieve the origin of a document for a pipeline, in case a child needs to retrieve the
     /// origin of a parent in a different script thread.
     GetDocumentOrigin(PipelineId, GenericSender<Option<OriginSnapshot>>),
-    /// Retrieve the origin and internal ancestor origin objects list of a
-    /// `Document` for a given `PipelineId`, in case a child needs to retrieve
-    /// the origin of a parent in a different event loop.
-    GetDocumentOriginDetails(
-        PipelineId,
-        GenericSender<Option<(OriginSnapshot, Vec<ImmutableOrigin>)>>,
-    ),
     /// Notifies script thread of a change to one of its document's activity
     SetDocumentActivity(PipelineId, DocumentActivity),
     /// Set whether to use less resources by running timers at a heavily limited rate.

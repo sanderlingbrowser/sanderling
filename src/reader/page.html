@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Read Mode</title>
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231f7480'/%3E%3Cpath d='M16 10C13 7.600 9 7 5 7.500V23c4-.5 8 .1 11 2.500 3-2.400 7-3 11-2.500V7.500C23 7 19 7.600 16 10z' fill='%23fffdf8'/%3E%3Cpath d='M16 10v15.500' stroke='%23c8552b' stroke-width='1.800'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/page.css">
+<body hidden>
+<header id="top" class="bar">
+  <button id="leave" type="button" aria-keyshortcuts="F9"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M12 4l-6 6 6 6"/></svg><span id="site"></span></button>
+  <p id="running" aria-hidden="true"></p>
+  <div>
+    <button id="aloud-button" type="button" title="Read aloud" aria-label="Read aloud" hidden><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 8v4h2.500L10.500 15.500v-11L6.500 8zM13 7.500a3.500 3.500 0 0 1 0 5M15 5a7 7 0 0 1 0 10"/></svg></button>
+    <button id="contents-button" type="button" aria-expanded="false" aria-controls="contents" title="Contents" aria-label="Contents" hidden><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M7 5h9M7 10h9M7 15h9M3.500 5h.01M3.500 10h.01M3.500 15h.01"/></svg></button>
+    <button id="look-button" type="button" aria-expanded="false" aria-controls="look" title="Text and colors" aria-label="Text and colors"><span class="aa" aria-hidden="true">A<small>a</small></span></button>
+  </div>
+</header>
+<main id="view" tabindex="-1"><article id="book"></article></main>
+<button id="previous" class="edge" type="button" aria-label="Previous page"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M12 4l-6 6 6 6"/></svg></button>
+<button id="next" class="edge" type="button" aria-label="Next page"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M8 4l6 6-6 6"/></svg></button>
+<footer id="bottom" class="bar">
+  <span id="page" role="status"></span>
+  <input id="progress" type="range" min="0" max="0" value="0" step="1" aria-label="Page">
+  <div id="player" role="group" aria-label="Read aloud" hidden></div>
+  <span id="left"></span>
+</footer>
+<nav id="contents" class="panel" aria-label="Contents" hidden></nav>
+<section id="look" class="panel" aria-label="Text and colors" hidden></section>
+<p id="note" role="status" hidden></p>
+<script src="/page.js"></script>

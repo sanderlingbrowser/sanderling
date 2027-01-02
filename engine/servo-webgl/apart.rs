@@ -18,7 +18,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 
 use log::{error, warn};
-use paint_api::{CrossProcessPaintApi, WebRenderExternalImageIdManager, WebRenderImageHandlerType};
+use paint_api::{
+    CrossProcessPaintApi, ImageUpdate, SerializableImageData, WebRenderExternalImageIdManager,
+    WebRenderImageHandlerType,
+};
 use rustc_hash::FxHashMap;
 use sanderling_picture::{Copied, Finishing, Front, Look, Memory, Reply, Sent};
 use serde::{Deserialize, Serialize};
@@ -26,8 +29,9 @@ use servo_base::Epoch;
 use servo_base::generic_channel::{
     self, GenericReceiver, GenericSender, GenericSharedMemory, SystemHandle,
 };
-use servo_canvas_traits::webgl::{WebGLContextId, WebGLMsg};
-use webrender_api::ImageKey;
+use servo_canvas_traits::webgl::{WebGLContextId, WebGLMsg, browsers_word, set_browsers_word};
+use smallvec::{SmallVec, smallvec};
+use webrender_api::{ImageDescriptor, ImageKey};
 
 use crate::webgl_thread::{WebGLFront, WebGLFronts, WebGLThread, external_image_data, image_descriptor};
 
@@ -48,6 +52,8 @@ pub type Start = fn(Content) -> Option<Box<dyn Send>>;
 #[derive(Deserialize, Serialize)]
 pub struct Content {
     messages: GenericReceiver<WebGLMsg>,
+    /// See [`browsers_word`].
+    word: u64,
     /// Where contexts send their commands: to the process itself.
     sender: GenericSender<WebGLMsg>,
     news: GenericSender<News>,
@@ -66,7 +72,7 @@ pub(crate) enum News {
     Alive(WebGLContextId, Vec<u64>),
     /// With the proof that the page got with the name.
     AddImage(WebGLContextId, ImageKey, u64, [i32; 2]),
-    UpdateImage(WebGLContextId, [i32; 2], Option<Epoch>),
+    UpdateImage(WebGLContextId, [i32; 2], Shown),
     /// The painter should look at the last picture again.
     Again(WebGLContextId),
     /// There are no contexts any more, after so many pages asked for one.
@@ -192,6 +198,7 @@ impl Opening {
 
 /// Runs WebGL until the browser says that it is no longer needed, or is gone. `prepare` ran before.
 pub fn serve(content: Content) {
+    set_browsers_word(content.word);
     let news = content.news.clone();
     let before = content.shaders.map(|shaders| shaders.to_vec());
     sanderling_webgl::gpu::kept::start(before, move |shaders| {
@@ -304,13 +311,13 @@ impl Painter {
         key: ImageKey,
         size: [i32; 2],
         alpha: bool,
-        epoch: Option<Epoch>,
+        when: Shown,
     ) {
         let Self::Here(paint_api) = self else {
-            return self.send(News::UpdateImage(context, size, epoch));
+            return self.send(News::UpdateImage(context, size, when));
         };
         let descriptor = image_descriptor(size, alpha);
-        paint_api.update_image(key, descriptor, external_image_data(context), epoch);
+        when.update(paint_api, key, descriptor, external_image_data(context));
     }
 
     fn send(&self, news: News) {
@@ -438,9 +445,7 @@ impl Desk {
         while let Ok(message) = messages.recv() {
             match message {
                 Ok(message @ WebGLMsg::CreateContext(..)) => self.ask(message),
-                // A page may say this as well, and only harms itself or has to know the number of
-                // another page.
-                Ok(message @ WebGLMsg::RemoveContextsOf(_)) => {
+                Ok(message @ WebGLMsg::RemoveContextsOf(..)) => {
                     if let Some(helper) = &lock(&self.state).helper {
                         helper.messages.send(message);
                     }
@@ -478,6 +483,7 @@ impl Desk {
         let (news_there, news) = generic_channel::channel()?;
         let shaders = Shaders::new();
         let process = (self.start)(Content {
+            word: browsers_word(),
             shaders: shaders.read().map(|bytes| GenericSharedMemory::from_bytes(&bytes)),
             messages: messages_there,
             sender: messages.clone(),
@@ -556,6 +562,38 @@ impl Shaders {
         if let Err(error) = written {
             warn!("WebGL: could not keep shaders: {error}");
         }
+    }
+}
+
+/// When the painter shows the new picture of a context.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub(crate) enum Shown {
+    /// Together with what the page has changed in this frame, which waits for the picture.
+    With(Epoch),
+    /// Right away: a worker has drawn it, and its page may be busy or change nothing.
+    Now,
+    /// Whenever something is painted next.
+    Later,
+}
+
+impl Shown {
+    fn update(
+        self,
+        paint_api: &CrossProcessPaintApi,
+        key: ImageKey,
+        descriptor: ImageDescriptor,
+        data: SerializableImageData,
+    ) {
+        let epoch = match self {
+            Self::With(epoch) => Some(epoch),
+            Self::Now | Self::Later => None,
+        };
+        let mut updates: SmallVec<[_; 1]> =
+            smallvec![ImageUpdate::UpdateImage(key, descriptor, data, epoch)];
+        if matches!(self, Self::Now) {
+            updates.push(ImageUpdate::Redraw);
+        }
+        paint_api.update_images(key.into(), updates);
     }
 }
 
@@ -689,17 +727,17 @@ impl Follower {
                     self.delete_image(before);
                 }
             },
-            News::UpdateImage(context, size, epoch) => {
+            News::UpdateImage(context, size, when) => {
                 if let Some(followed) = self.contexts.get_mut(&context)
                     && is_possible(size)
                 {
                     followed.size = size;
-                    followed.update(&self.paint_api, epoch);
+                    followed.update(&self.paint_api, when);
                 }
             },
             News::Again(context) => {
                 if let Some(followed) = self.contexts.get(&context) {
-                    followed.update(&self.paint_api, None);
+                    followed.update(&self.paint_api, Shown::Now);
                 }
             },
             News::Idle(_) | News::Shaders(_) => {},
@@ -724,10 +762,10 @@ impl Follower {
 }
 
 impl Followed {
-    fn update(&self, paint_api: &CrossProcessPaintApi, epoch: Option<Epoch>) {
+    fn update(&self, paint_api: &CrossProcessPaintApi, when: Shown) {
         if let Some(key) = self.key {
             let descriptor = image_descriptor(self.size, self.alpha);
-            paint_api.update_image(key, descriptor, external_image_data(self.image), epoch);
+            when.update(paint_api, key, descriptor, external_image_data(self.image));
         }
     }
 }

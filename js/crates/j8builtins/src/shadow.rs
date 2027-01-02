@@ -38,7 +38,7 @@ impl Shadow {
         if !a.is_callable(v) {
             return Err(a.throw(ErrorKind::Type, "only primitive values and functions go from one realm to another"));
         }
-        let closure = NativeClosure { f: Self::call, slots: alloc::vec![v], constructor: false, constant: false };
+        let closure = NativeClosure { f: Self::call, slots: alloc::vec![v], constructor: false, constant: false, quiet: None };
         let wrapped = ObjectData { kind: ObjectKind::NativeClosure(closure), proto: Some(a.context.function_proto), ..ObjectData::default() }.alloc(a.mc);
         match Self::name_and_length(a, v) {
             Ok((name, length)) => a.context.name_with(a.mc, wrapped, name, length),
@@ -104,7 +104,7 @@ impl Shadow {
         let ValueKind::String(name) = args.at(1).kind() else { return Err(a.throw(ErrorKind::Type, "ShadowRealm.prototype.importValue expects the name of an export")) };
         let result = a.new_promise();
         let (resolve, reject) = a.promise_resolvers(result);
-        let closure = |f, slots| NativeClosure { f, slots, constructor: false, constant: false };
+        let closure = |f, slots| NativeClosure { f, slots, constructor: false, constant: false, quiet: None };
         let function = |a: &Scope<'scope, '_>, c| ObjectData { kind: ObjectKind::NativeClosure(c), proto: Some(a.context.function_proto), ..ObjectData::default() }.alloc(a.mc);
         let on_fulfilled = function(a, closure(Self::exported, alloc::vec![name.into()]));
         let on_rejected = function(a, closure(Self::not_imported, alloc::vec::Vec::new()));

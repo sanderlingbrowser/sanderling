@@ -1,13 +1,17 @@
 //! Let an installed browser play protected titles in its own app window.
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sanderling::ad_block::site;
 use url::Url;
+#[cfg(windows)]
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use super::Browser;
 use super::bookmark_bar::Choice;
+#[cfg(windows)]
+use crate::docked::{Docked, Place};
 use crate::menu::Row;
 use crate::private;
 use crate::tabs::TabId;
@@ -196,6 +200,15 @@ impl Browser {
             .as_ref()
             .and_then(|url| destination(url, private::is_private()));
         let is_service = url.as_ref().is_some_and(is_of_service);
+        // It plays already.
+        #[cfg(windows)]
+        if self
+            .film
+            .as_ref()
+            .is_some_and(|(film, _)| self.tabs.index_of(*film) == Some(self.tabs.active_index()))
+        {
+            return;
+        }
         // Another notice stays until it has gone or has an answer.
         if !(news.is_needed || is_service) || self.notice.is_some() {
             return;
@@ -239,7 +252,14 @@ impl Browser {
             return;
         }
         if let Some((_, path)) = player() {
+            #[cfg(windows)]
+            let film = self.expect_film(&path, &target);
             if let Ok(child) = player_command(path, &target).spawn() {
+                #[cfg(windows)]
+                {
+                    // One that is there already closes.
+                    self.film = film.map(|film| (tab, film));
+                }
                 #[cfg(unix)]
                 std::thread::spawn(move || {
                     let mut child = child;
@@ -257,6 +277,79 @@ impl Browser {
             anchor,
             false,
         );
+    }
+}
+
+#[cfg(not(windows))]
+impl Browser {
+    /// Elsewhere, the other browser's window stands by itself.
+    pub(super) fn tick_film(&mut self) -> Option<Instant> {
+        None
+    }
+}
+
+#[cfg(windows)]
+impl Browser {
+    fn expect_film(&self, program: &std::path::Path, target: &str) -> Option<Docked> {
+        let host = Url::parse(target).ok()?;
+        let owner = self.handle()?;
+        Some(Docked::expect(owner, program.into(), host.host_str()?))
+    }
+
+    fn handle(&self) -> Option<windows_sys::Win32::Foundation::HWND> {
+        match self.window.window_handle().ok()?.as_raw() {
+            RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as _),
+            _ => None,
+        }
+    }
+
+    /// Keeps the film over its page. Returns when to come again.
+    pub(super) fn tick_film(&mut self) -> Option<Instant> {
+        let (tab, _) = self.film.as_ref()?;
+        let index = self.tabs.index_of(*tab);
+        let is_in_front = index == Some(self.tabs.active_index());
+        // It closes with its tab, and when the user goes to another site there.
+        if index.is_none() || is_in_front && !self.tabs.url().as_ref().is_some_and(is_of_service) {
+            self.film = None;
+            return None;
+        }
+        let place = (is_in_front && !self.has_something_over_page())
+            .then(|| self.film_place())
+            .flatten();
+        let (_, film) = self.film.as_mut()?;
+        let next = film.tick(place);
+        if next.is_none() {
+            self.film = None;
+        }
+        next
+    }
+
+    fn film_place(&self) -> Option<Place> {
+        let corner = self.window.inner_position().ok()?;
+        let (inside, size) = self.tabs.page_rect();
+        Some(Place {
+            left: corner.x + inside.x as i32,
+            top: corner.y + inside.y as i32,
+            width: size.width as i32,
+            height: size.height as i32,
+        })
+    }
+
+    /// Our menus and windows are drawn in the window, where the film would cover them.
+    fn has_something_over_page(&mut self) -> bool {
+        self.popup.is_some()
+            || self.download_list.is_some()
+            || self.editor.is_some()
+            || !self.menus.is_empty()
+            || self.suggestions.is_some()
+            || self.extension_card.is_some()
+            || self.find_bar.is_some()
+            || self.notice.is_some()
+            || self.import.is_some()
+            || self.capture_dialog.is_some()
+            || self.printing.is_some()
+            || self.password_window().is_some()
+            || super::overlay(&mut self.overlays, &self.tabs).is_some()
     }
 }
 

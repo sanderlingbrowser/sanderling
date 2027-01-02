@@ -20,6 +20,7 @@ mod event_loop;
 mod gateway;
 mod logging;
 mod pipeline;
+mod port_holders;
 #[cfg(feature = "multiprocess")]
 mod process_manager;
 #[cfg(feature = "multiprocess")]

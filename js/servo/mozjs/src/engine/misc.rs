@@ -4,6 +4,8 @@
 
 //! Settings and services of SpiderMonkey's that mean nothing here, and other small calls.
 
+use std::sync::atomic::{AtomicPtr, Ordering};
+
 use super::*;
 
 type HandleObject = root::JS::HandleObject;
@@ -171,7 +173,21 @@ pub(crate) unsafe fn JS_SetTrustedPrincipals(
     _: *mut root::JSPrincipals,
 ) {}
 
-pub(crate) unsafe fn SetDOMCallbacks(_: *mut root::JSContext, _: *const root::js::DOMCallbacks) {}
+pub(crate) unsafe fn SetDOMCallbacks(_: *mut root::JSContext, callbacks: *const root::js::DOMCallbacks) {
+    DOM_CALLBACKS.store(callbacks.cast_mut(), Ordering::Relaxed);
+}
+
+/// The same for all runtimes, and there as long as the program.
+static DOM_CALLBACKS: AtomicPtr<root::js::DOMCallbacks> = AtomicPtr::new(ptr::null_mut());
+
+/// Whether the objects of `class`, which is one of a page, have the interface that `info` is of a member of.
+#[inline]
+pub(super) unsafe fn has_interface_of(class: *const root::JSClass, info: &root::JSJitInfo) -> bool {
+    let callbacks = DOM_CALLBACKS.load(Ordering::Relaxed).as_ref();
+    callbacks.and_then(|all| all.instanceClassMatchesProto).is_some_and(|matches| {
+        matches(class, info.__bindgen_anon_2.protoID.into(), info.__bindgen_anon_3.depth.into())
+    })
+}
 
 pub(crate) unsafe fn SetPreserveWrapperCallbacks(
     _: *mut root::JSContext,
@@ -470,6 +486,10 @@ pub(crate) unsafe fn JS_InitializePropertiesFromCompatibleNativeObject(
     src: HandleObject,
 ) -> bool {
     let cx = Cx::from_raw(cx);
+    // Every event of a page comes here, with one property.
+    if to_object(*dst.ptr).get().start_with(cx.scope().mc, to_object(*src.ptr).get()) {
+        return true;
+    }
     let r = cx.scope().own_property_keys(to_object(*src.ptr));
     let Some(keys) = cx.checked(r) else { return false };
     for key in keys {

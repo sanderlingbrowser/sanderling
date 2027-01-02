@@ -6,12 +6,13 @@ use std::sync::Arc;
 
 use servo::WindowRenderingContext;
 use vello_cpu::Pixmap;
-use vello_cpu::kurbo::{BezPath, Point, Rect, RoundedRect, Vec2};
+use vello_cpu::kurbo::{Affine, BezPath, Circle, Point, Rect, RoundedRect, Vec2};
 use winit::window::Theme;
 
 use crate::canvas::{Canvas, Color};
 use crate::capture_sign::{self, CaptureSign, dot_color};
 use crate::frame::FrameView;
+use crate::profiles::About;
 use crate::tab_color::{self, TabColor};
 use crate::text::{Fonts, Line};
 use crate::text_field::TextField;
@@ -40,6 +41,8 @@ const NARROWEST_TAB: f64 = 44.0;
 /// Pinned tabs have only an icon.
 const PINNED_TAB: f64 = 44.0;
 const BUTTON: f64 = 32.0;
+/// The circle of a profile on its button.
+const AVATAR: f64 = 22.0;
 const CLOSE: f64 = 20.0;
 const STAR: f64 = 24.0;
 /// The widest that the name of a bookmark gets.
@@ -147,13 +150,19 @@ pub enum Target {
     Shield,
     /// Shows when there is something to do about updates.
     Update,
+    /// Shows while the user wants to keep to one thing.
+    Focus,
     Downloads,
     Extension(usize),
+    /// The circle of the profile. Shows if there is more than one.
+    Profile,
     /// The button at the right end, for everything else.
     Menu,
     Star,
     /// Puts the film of the page into the small window, or back.
     Film,
+    /// Shows the story of the page as a book, or the page again.
+    Reader,
     /// By its place on the bar.
     Bookmark(usize),
     /// The button for those that do not fit.
@@ -274,6 +283,32 @@ impl UpdateView {
     }
 }
 
+/// The button of the focus mode.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FocusView {
+    /// Since it has begun, or until the break ends.
+    pub minutes: u64,
+    pub is_break: bool,
+}
+
+impl FocusView {
+    pub const WIDTH: f64 = 100.0;
+    /// On a narrow window there is only a dot.
+    pub const NARROW: f64 = 28.0;
+
+    pub fn label(self) -> String {
+        if self.minutes == 0 {
+            return "Focusing".into();
+        }
+        let (minutes, hours) = (self.minutes % 60, self.minutes / 60);
+        let time = match hours {
+            0 => format!("{minutes} min"),
+            _ => format!("{hours} h {minutes:02}"),
+        };
+        format!("{} {time}", if self.is_break { "Break" } else { "Focus" })
+    }
+}
+
 /// The button for downloads.
 #[derive(Clone, Copy)]
 pub struct DownloadsView {
@@ -302,10 +337,13 @@ pub struct View<'a> {
     pub site: Option<SiteView>,
     pub shield: ShieldView,
     pub update: Option<UpdateView>,
+    pub focus: Option<FocusView>,
     /// None until something has been downloaded.
     pub downloads: Option<DownloadsView>,
     /// The buttons of the extensions, in order.
     pub extensions: &'a [ButtonView],
+    /// None if there is only one profile.
+    pub profile: Option<&'a About>,
     /// None if the bar does not show.
     pub bookmarks: Option<&'a BookmarksView>,
     pub capture: Option<&'a CaptureSign>,
@@ -313,6 +351,8 @@ pub struct View<'a> {
     pub is_bookmarked: Option<bool>,
     /// Whether the page's film is in the small window. None if it has no film.
     pub film: Option<bool>,
+    /// Whether this is the book. None if the page has no story.
+    pub reader: Option<bool>,
     /// Where a bookmark goes if the mouse lets go of it now.
     pub drop: Option<DropPlace>,
     pub hovered: Option<Target>,
@@ -382,11 +422,14 @@ struct Parts<'a> {
     pinned: usize,
     active: usize,
     update: Option<UpdateView>,
+    has_focus: bool,
     has_downloads: bool,
     extensions: usize,
+    has_profile: bool,
     has_site: bool,
     has_star: bool,
     has_film: bool,
+    has_reader: bool,
     bookmarks: Option<&'a BookmarksView>,
     /// How wide the button is that stops cameras and such.
     capture: Option<f64>,
@@ -411,10 +454,13 @@ struct Layout {
     site: Option<Rect>,
     star: Option<Rect>,
     film: Option<Rect>,
+    reader: Option<Rect>,
     update: Option<Rect>,
+    focus: Option<Rect>,
     shield: Rect,
     downloads: Option<Rect>,
     extensions: Vec<Rect>,
+    profile: Option<Rect>,
     menu: Rect,
     /// The bar with all the bookmarks.
     bar: Option<Rect>,
@@ -434,8 +480,10 @@ impl Layout {
             pinned,
             active,
             update,
+            has_focus,
             has_downloads,
             extensions,
+            has_profile,
             ..
         } = parts;
         let has_tabs = tabs.is_some();
@@ -494,7 +542,8 @@ impl Layout {
         let middle = height - BAR_HEIGHT / 2.0;
         let after_tabs = tabs.last().map_or(tabs_left, |(_, tab)| tab.x1 + 4.0);
         let menu_left = bar_right - BUTTON;
-        let extensions_left = menu_left - extensions as f64 * BUTTON;
+        let profile_left = menu_left - if has_profile { BUTTON } else { 0.0 };
+        let extensions_left = profile_left - extensions as f64 * BUTTON;
         let downloads_left = extensions_left - if has_downloads { BUTTON } else { 0.0 };
         let address_left = bar_left + 0.5 * MARGIN + 3.0 * BUTTON;
         let shield_left = downloads_left - BUTTON;
@@ -506,7 +555,17 @@ impl Layout {
                 let left = shield_left - 4.0 - label;
                 Rect::new(left, middle - 12.0, left + label, middle + 12.0)
             });
-        let address_end = update.map_or(shield_left, |update| update.x0 - 2.0);
+        let after_focus = update.map_or(shield_left, |update| update.x0 - 2.0);
+        // Always there, because someone who forgets that it is on wonders about the questions.
+        let focus = has_focus.then(|| {
+            let width = match after_focus - address_left - FocusView::WIDTH > 180.0 {
+                true => FocusView::WIDTH,
+                false => FocusView::NARROW,
+            };
+            let left = (after_focus - 4.0 - width).max(address_left + 1.0);
+            Rect::new(left, middle - 12.0, left + width, middle + 12.0)
+        });
+        let address_end = focus.map_or(after_focus, |focus| focus.x0 - 2.0);
         let address_right = (address_end - MARGIN / 2.0).max(address_left + 1.0);
         let address = Rect::new(address_left, middle - 15.0, address_right, middle + 15.0);
         let has_star = parts.has_star && address.width() > 120.0;
@@ -514,7 +573,9 @@ impl Layout {
         let site = Point::new(address.x0 + 5.0 + STAR / 2.0, middle);
         let star = Point::new(address.x1 - 5.0 - STAR / 2.0, middle);
         let has_film = parts.has_film && address.width() > 160.0;
-        let film = Point::new(star.x - if has_star { STAR + 2.0 } else { 0.0 }, middle);
+        let has_reader = parts.has_reader && address.width() > 140.0;
+        let reader = Point::new(star.x - if has_star { STAR + 2.0 } else { 0.0 }, middle);
+        let film = Point::new(reader.x - if has_reader { STAR + 2.0 } else { 0.0 }, middle);
 
         let bar = Rect::new(0.0, height, width, height + BOOKMARKS_HEIGHT);
         let bookmark = |left: f64, width: f64| {
@@ -568,12 +629,15 @@ impl Layout {
             site: has_site.then(|| Rect::from_center_size(site, (STAR, STAR))),
             star: has_star.then(|| Rect::from_center_size(star, (STAR, STAR))),
             film: has_film.then(|| Rect::from_center_size(film, (STAR, STAR))),
+            reader: has_reader.then(|| Rect::from_center_size(reader, (STAR, STAR))),
             update,
+            focus,
             shield: button(shield_left, middle),
             downloads: has_downloads.then(|| button(downloads_left, middle)),
             extensions: (0..extensions)
                 .map(|index| button(extensions_left + index as f64 * BUTTON, middle))
                 .collect(),
+            profile: has_profile.then(|| button(profile_left, middle)),
             menu: button(menu_left, middle),
             bar: parts.bookmarks.map(|_| bar),
             bookmarks,
@@ -608,11 +672,14 @@ impl Layout {
         .chain(one(self.site, Target::Site))
         .chain(one(self.star, Target::Star))
         .chain(one(self.film, Target::Film))
+        .chain(one(self.reader, Target::Reader))
         .chain([
             (self.address, Target::Address),
             (self.shield, Target::Shield),
             (self.menu, Target::Menu),
         ])
+        .chain(one(self.focus, Target::Focus))
+        .chain(one(self.profile, Target::Profile))
         .chain(one(self.update, Target::Update))
         .chain(one(self.downloads, Target::Downloads))
         .chain(
@@ -649,14 +716,17 @@ impl Layout {
             Target::Address => Some(self.address),
             Target::Shield => Some(self.shield),
             Target::Update => self.update,
+            Target::Focus => self.focus,
             Target::Downloads => self.downloads,
             Target::Extension(index) => self.extensions.get(index).copied(),
+            Target::Profile => self.profile,
             Target::Menu => Some(self.menu),
             Target::Capture => self.capture.map(|(sign, _)| sign),
             Target::StopCapture => self.capture.map(|(_, stop)| stop),
             Target::Site => self.site,
             Target::Star => self.star,
             Target::Film => self.film,
+            Target::Reader => self.reader,
             Target::Bookmark(index) => self.bookmarks.get(index).copied(),
             Target::MoreBookmarks => self.more,
             Target::OtherBookmarks => self.other,
@@ -671,6 +741,7 @@ impl Layout {
     fn text_area(&self) -> Rect {
         let right = self
             .film
+            .or(self.reader)
             .or(self.star)
             .map_or(self.address.x1 - 12.0, |star| star.x0 - 4.0);
         let left = self.site.map_or(self.address.x0 + 12.0, |site| site.x1 + 4.0);
@@ -854,6 +925,12 @@ impl Strip {
             canvas.stroke(&arc, 1.5 * scale, colors.text);
         }
 
+        if let (Some(place), Some(about)) = (layout.profile, view.profile) {
+            if view.hovered == Some(Target::Profile) {
+                canvas.fill(&rounded(place, 6.0, scale), colors.hover);
+            }
+            draw_avatar(canvas, fonts, about, None, place.center(), AVATAR, scale);
+        }
         if view.hovered == Some(Target::Menu) {
             canvas.fill(&rounded(layout.menu, 6.0, scale), colors.hover);
         }
@@ -866,6 +943,9 @@ impl Strip {
 
         if let (Some(place), Some(update)) = (layout.update, view.update) {
             draw_update(canvas, fonts, view, colors, update, place);
+        }
+        if let (Some(place), Some(focus)) = (layout.focus, view.focus) {
+            draw_focus(canvas, fonts, view, colors, focus, place);
         }
 
         if let (Some(place), Some(downloads)) = (layout.downloads, view.downloads) {
@@ -977,6 +1057,14 @@ impl Strip {
             canvas.fill(&rounded(film, 0.5, scale), color);
         }
 
+        if let (Some(place), Some(is_reading)) = (layout.reader, view.reader) {
+            if view.hovered == Some(Target::Reader) {
+                canvas.fill(&rounded(place, STAR / 2.0, scale), colors.hover);
+            }
+            let color = if is_reading { colors.accent } else { colors.faint };
+            draw_book(canvas, place.center(), scale, color);
+        }
+
         let field = view.address;
         let composing = field.composing();
         let cursor = field.cursor() + composing.len();
@@ -1047,11 +1135,14 @@ impl View<'_> {
             pinned: self.tabs.iter().take_while(|tab| tab.is_pinned).count(),
             active: self.in_sight,
             update: self.update,
+            has_focus: self.focus.is_some(),
             has_downloads: self.downloads.is_some(),
             extensions: self.extensions.len(),
+            has_profile: self.profile.is_some(),
             has_site: self.site.is_some(),
             has_star: self.is_bookmarked.is_some(),
             has_film: self.film.is_some(),
+            has_reader: self.reader.is_some(),
             bookmarks: self.bookmarks,
             capture: self.capture.map(|sign| sign.button),
         })
@@ -1085,8 +1176,9 @@ impl View<'_> {
             targets.insert(0, target);
         }
         let shown = |target| layout.area(target).map(|_| target);
-        targets.extend([Target::Film, Target::Star, Target::Update, Target::Shield, Target::Downloads].into_iter().filter_map(shown));
+        targets.extend([Target::Film, Target::Reader, Target::Star, Target::Focus, Target::Update, Target::Shield, Target::Downloads].into_iter().filter_map(shown));
         targets.extend((0..self.extensions.len()).map(Target::Extension));
+        targets.extend(shown(Target::Profile));
         targets.push(Target::Menu);
         targets.extend([Target::Capture, Target::StopCapture].into_iter().filter_map(shown));
         targets
@@ -1147,6 +1239,11 @@ impl View<'_> {
     /// None if the button does not show.
     pub fn update_area(&self) -> Option<Rect> {
         self.layout().update
+    }
+
+    /// None if the button does not show.
+    pub fn focus_area(&self) -> Option<Rect> {
+        self.layout().focus
     }
 
     pub fn shield_area(&self) -> Rect {
@@ -1554,6 +1651,21 @@ fn draw_sliders(canvas: &mut Canvas, center: Point, scale: f64, color: Color) {
     }
 }
 
+/// An open book.
+fn draw_book(canvas: &mut Canvas, center: Point, scale: f64, color: Color) {
+    let point = |x: f64, y: f64| Point::new((center.x + x) * scale, (center.y + y) * scale);
+    let mut book = BezPath::new();
+    for side in [-1.0, 1.0] {
+        book.move_to(point(0.0, -4.0));
+        book.curve_to(point(side * 2.0, -5.6), point(side * 4.6, -5.8), point(side * 7.0, -5.2));
+        book.line_to(point(side * 7.0, 4.4));
+        book.curve_to(point(side * 4.6, 3.8), point(side * 2.0, 4.0), point(0.0, 5.6));
+    }
+    book.move_to(point(0.0, -4.0));
+    book.line_to(point(0.0, 5.6));
+    canvas.stroke(&book, 1.3 * scale, color);
+}
+
 /// A shield, with a line through it while the ad blocker is off.
 fn draw_shield(
     canvas: &mut Canvas,
@@ -1619,6 +1731,35 @@ fn draw_update(
     canvas.text(&line, size, (x, baseline), text);
 }
 
+fn draw_focus(
+    canvas: &mut Canvas,
+    fonts: &mut Fonts,
+    view: &View,
+    colors: &Colors,
+    focus: FocusView,
+    place: Rect,
+) {
+    let scale = view.scale;
+    let shape = rounded(place, 12.0, scale);
+    let (back, text) = match focus.is_break {
+        true => (colors.hover, colors.text),
+        false => (FOCUS, Color::WHITE),
+    };
+    canvas.fill(&shape, back);
+    if view.hovered == Some(Target::Focus) {
+        let path = vello_cpu::kurbo::Shape::to_path(&shape, 0.1);
+        canvas.stroke(&path, scale, colors.accent);
+    }
+    let size = (BOOKMARK_TEXT * scale) as f32;
+    if place.width() < FocusView::WIDTH {
+        return canvas.fill(&vello_cpu::kurbo::Circle::new((place.center().x * scale, place.center().y * scale), 4.0 * scale), text);
+    }
+    let line = fonts.line(&focus.label(), size);
+    let x = place.center().x * scale - f64::from(line.width) / 2.0;
+    let baseline = (place.center().y + BOOKMARK_TEXT * 0.36) * scale;
+    canvas.text(&line, size, (x, baseline), text);
+}
+
 /// A few letters or digits over an icon.
 fn draw_badge(
     canvas: &mut Canvas,
@@ -1650,6 +1791,9 @@ fn draw_badge(
 
 /// What Windows has behind its button for closing.
 const CLOSE_RED: Color = Color::from_rgb8(0xc4, 0x2b, 0x1c);
+
+/// The sea of the start page. Dark enough for white letters.
+const FOCUS: Color = Color::from_rgb8(0x1a, 0x64, 0x70);
 
 /// Dark enough for white letters.
 const URGENT: Color = Color::from_rgb8(0xb3, 0x3a, 0x1e);
@@ -1768,6 +1912,41 @@ pub fn rounded(place: Rect, radius: f64, scale: f64) -> RoundedRect {
     RoundedRect::from_rect(scaled(place, scale), radius * scale)
 }
 
+/// The circle of a profile, with its picture or its first letter.
+pub fn draw_avatar(
+    canvas: &mut Canvas,
+    fonts: &mut Fonts,
+    about: &About,
+    // In place of its own picture, as large as that.
+    instead: Option<Arc<Pixmap>>,
+    center: Point,
+    size: f64,
+    scale: f64,
+) {
+    let [red, green, blue] = about.rgb();
+    let center = Point::new(center.x * scale, center.y * scale);
+    let circle = Circle::new(center, size / 2.0 * scale);
+    canvas.fill(&circle, Color::from_rgb8(red, green, blue));
+    let side = (size * scale).round();
+    if let Some(image) = instead.or_else(|| about.image(side as u32)) {
+        canvas.clip_to(&circle);
+        canvas.image(&image, (center.x - side / 2.0, center.y - side / 2.0));
+        return canvas.unclip();
+    }
+    if let Some(mut outline) = about.outline().and_then(|outline| BezPath::from_svg(outline).ok()) {
+        // The pictures are on a square of 24.
+        let zoom = size * 0.6 * scale / 24.0;
+        let corner = center - Vec2::new(12.0 * zoom, 12.0 * zoom);
+        outline.apply_affine(Affine::scale(zoom).then_translate(corner.to_vec2()));
+        return canvas.fill(&outline, Color::WHITE);
+    }
+    let text_size = (size * 0.54 * scale) as f32;
+    let letter = fonts.line(&about.letter(), text_size);
+    let left = center.x - f64::from(letter.width) / 2.0;
+    let baseline = center.y + f64::from(text_size) * 0.36;
+    canvas.text(&letter, text_size, (left, baseline), Color::WHITE);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1856,7 +2035,7 @@ mod tests {
 
     #[test]
     fn everything_can_be_clicked() {
-        for width in [500.0, 1280.0, 3840.0] {
+        for (width, has_focus) in [(500.0, false), (500.0, true), (1280.0, true), (3840.0, true)] {
             let mut fonts = Fonts::new();
             let mut bookmark =
                 |name| BookmarkView::new(name, None, name == "folder", &mut fonts, 1.0);
@@ -1870,11 +2049,14 @@ mod tests {
                 tabs: Some(5),
                 active: 2,
                 update: Some(UpdateView::Urgent),
+                has_focus,
                 has_downloads: true,
                 extensions: 2,
+                has_profile: true,
                 has_site: true,
                 has_star: true,
                 has_film: true,
+                has_reader: true,
                 bookmarks: Some(&bookmarks),
                 ..Parts::default()
             });
@@ -1900,13 +2082,17 @@ mod tests {
                 Target::Menu,
                 Target::Site,
                 Target::Star,
-                Target::Film,
+                Target::Reader,
                 Target::Bookmark(1),
                 Target::MoreBookmarks,
                 Target::OtherBookmarks,
             ] {
                 assert_eq!(at(layout.area(target).unwrap()), target);
             }
+            assert_eq!(layout.area(Target::Focus).map(at), has_focus.then_some(Target::Focus));
+            // With everything else there too, a narrow window has no room for both.
+            let has_film = width > 500.0 || !has_focus;
+            assert_eq!(layout.area(Target::Film).map(at), has_film.then_some(Target::Film));
             assert_eq!(layout.area(Target::Tab(5)), None);
             assert_eq!(at(layout.new_tab.unwrap()), Target::NewTab);
             assert_eq!(at(layout.back), Target::Back);
@@ -1915,6 +2101,7 @@ mod tests {
             assert_eq!(at(layout.address), Target::Address);
             assert_eq!(at(layout.shield), Target::Shield);
             assert_eq!(at(layout.menu), Target::Menu);
+            assert_eq!(at(layout.profile.unwrap()), Target::Profile);
             assert_eq!(layout.update.is_some(), width > 500.0);
             if let Some(update) = layout.update {
                 assert_eq!(at(update), Target::Update);

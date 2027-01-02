@@ -436,7 +436,6 @@ fn where_it_does_not_go(browser: &Browser) {
     for script in [
         "history.pushState(it, '')",
         "new BroadcastChannel('a').postMessage(it)",
-        "new MessageChannel().port1.postMessage(it)",
         "performance.mark('a', { detail: it })",
         "structuredClone(it, { transfer: [it] })",
         "structuredClone(module, { transfer: [module] })",
@@ -466,6 +465,34 @@ fn where_it_does_not_go(browser: &Browser) {
         const it = new SharedArrayBuffer(8);
         return [thrown(() => store.put(it, 1)), thrown(() => store.put(1, new Uint8Array(it)))].join();";
     assert_eq!(browser.ask(&view, database), "DataCloneError,DataError");
+
+    // Through a port it gets to workers of the page, in both ways, but not to a shared worker.
+    let ports = "
+        const it = new SharedArrayBuffer(8), seen = new Int32Array(it), module = new WebAssembly.Module(MODULE);
+        const source = `
+            const serve = (port) => {
+                port.onmessage = ({ data }) => {
+                    if (data instanceof WebAssembly.Module) port.postMessage(data);
+                    else port.postMessage(Atomics.add(new Int32Array(data), 0, 5));
+                };
+                port.onmessageerror = () => port.postMessage('error');
+            };
+            onmessage = ({ ports }) => serve(ports[0]);
+            onconnect = onmessage;`;
+        const file = URL.createObjectURL(new Blob([source]));
+        const ask = (port, what) => new Promise((resolve) => {
+            port.onmessage = ({ data }) => resolve(data instanceof WebAssembly.Module ? 'module' : data);
+            port.onmessageerror = () => resolve('error here');
+            port.postMessage(what);
+            setTimeout(() => resolve('nothing'), 5000);
+        });
+        const { port1, port2 } = new MessageChannel();
+        new Worker(file).postMessage(0, [port2]);
+        const { port } = new SharedWorker(file);
+        const answers = [];
+        for (const to of [port1, port]) for (const what of [it, module]) answers.push(await ask(to, what));
+        return [...answers, seen[0]].join();";
+    assert_eq!(browser.ask(&view, ports), "0,module,error,error,5");
 
     // A frame of another site is told that it could not be read, whatever process it is in.
     let other = browser.at("localhost", "/frame?coep=require-corp&corp=cross-origin");

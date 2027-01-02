@@ -25,7 +25,7 @@ use crate::values::specified::length::LengthPercentageOrAuto;
 use crate::values::specified::position::Position;
 use crate::values::specified::url::SpecifiedUrl;
 use crate::values::specified::{
-    LengthPercentage, NoCalcPercentage, NonNegativeLengthPercentage, SVGPathData,
+    LengthPercentage, NoCalcPercentage, NonNegativeLength, NonNegativeLengthPercentage, SVGPathData,
 };
 use cssparser::{Parser, match_ignore_ascii_case};
 use std::fmt::{self, Write};
@@ -198,7 +198,10 @@ bitflags! {
             Self::RECT.bits() |
             Self::CIRCLE.bits() |
             Self::ELLIPSE.bits() |
-            Self::POLYGON.bits();
+            Self::POLYGON.bits() |
+            // Added for Sanderling.
+            Self::PATH.bits() |
+            Self::SHAPE.bits();
     }
 }
 
@@ -490,7 +493,24 @@ impl Polygon {
         input: &mut Parser,
         shape_type: ShapeType,
     ) -> Result<Self, ParseError> {
-        let fill = parse_fill_rule(input, shape_type, true /* has comma */);
+        // Changed for Sanderling: `round <length>` may follow the rule.
+        let fill = match shape_type {
+            // See parse_fill_rule().
+            ShapeType::Outline => None,
+            ShapeType::Filled => input.try_parse(FillRule::parse).ok(),
+        };
+        let is_round = input
+            .try_parse(|i| i.expect_ident_matching("round"))
+            .is_ok();
+        let round = if is_round {
+            LengthPercentage::from(NonNegativeLength::parse(context, input)?.0)
+        } else {
+            LengthPercentage::zero()
+        };
+        if fill.is_some() || is_round {
+            input.expect_comma()?;
+        }
+        let fill = fill.unwrap_or_default();
         let coordinates = input
             .parse_comma_separated(|i| {
                 Ok(PolygonCoord(
@@ -500,7 +520,11 @@ impl Polygon {
             })?
             .into();
 
-        Ok(Polygon { fill, coordinates })
+        Ok(Polygon {
+            fill,
+            round,
+            coordinates,
+        })
     }
 }
 

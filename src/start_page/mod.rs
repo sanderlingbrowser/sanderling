@@ -472,7 +472,7 @@ fn wave(width: f64, top: f64, height: f64, length: f64, start: f64) -> BezPath {
 }
 
 /// The bird of `brand/bird.svg`, 210 wide and 176 high before `place`.
-fn draw_bird(canvas: &mut Canvas, place: Affine, scale: f64, step: usize) {
+pub(crate) fn draw_bird(canvas: &mut Canvas, place: Affine, scale: f64, step: usize) {
     const LEGS: [[&str; 2]; 3] = [
         [
             "M97 118L102 144L128 167L141 167",

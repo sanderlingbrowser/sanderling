@@ -64,9 +64,6 @@ pub(crate) struct PerformanceResourceTiming {
     next_hop: Option<TracedDOMString>,
     #[no_trace]
     domain_lookup_end: Option<CrossProcessInstant>,
-    transfer_size: u64,     // size in octets
-    encoded_body_size: u64, // size in octets
-    decoded_body_size: u64, // size in octets
 }
 
 // TODO(#21269): next_hop
@@ -102,9 +99,6 @@ impl PerformanceResourceTiming {
             },
             next_hop: None,
             domain_lookup_end: None,
-            transfer_size: 0,
-            encoded_body_size: 0,
-            decoded_body_size: 0,
         }
     }
 
@@ -136,6 +130,16 @@ impl PerformanceResourceTiming {
         self.global()
             .performance(cx)
             .maybe_to_dom_high_res_time_stamp(instant)
+    }
+
+    /// Added for Sanderling.
+    fn size(&self, of: impl FnOnce(&ResourceFetchTiming) -> u64) -> u64 {
+        match &self.timing {
+            TimingSource::Snapshot(timing) => of(timing),
+            TimingSource::Document(document) => {
+                document.resource_fetch_timing().as_ref().map_or(0, of)
+            },
+        }
     }
 
     /// Return a resource timing timestamp.
@@ -199,17 +203,17 @@ impl PerformanceResourceTimingMethods<crate::DomTypeHolder> for PerformanceResou
 
     /// <https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-transfersize>
     fn TransferSize(&self) -> u64 {
-        self.transfer_size
+        self.size(|timing| timing.transfer_size)
     }
 
     /// <https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-encodedbodysize>
     fn EncodedBodySize(&self) -> u64 {
-        self.encoded_body_size
+        self.size(|timing| timing.encoded_body_size)
     }
 
     /// <https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-decodedbodysize>
     fn DecodedBodySize(&self) -> u64 {
-        self.decoded_body_size
+        self.size(|timing| timing.decoded_body_size)
     }
 
     /// <https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-requeststart>

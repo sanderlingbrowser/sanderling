@@ -44,6 +44,9 @@
 
   // ---- Where things are. All of this is calculated, so that the page is never laid out for it.
 
+  // For what was placed on the page as it is when it is not turned. `unit` is of CSS.
+  const turned = ({ width, height }, unit = (length) => `${length}px`) =>
+    ["", `translate(${unit(height)}, 0px) rotate(90deg)`, `translate(${unit(width)}, ${unit(height)}) rotate(180deg)`, `translate(0px, ${unit(width)}) rotate(270deg)`][turns];
   const fitted = () => {
     const widest = Math.max(...pages.slice(0, 200).map((page) => sizeOf(page)[0]));
     return Math.min(Math.max((document.documentElement.clientWidth - 2 * GAP) / widest, 0.1), innerWidth < 700 ? 2 : 1.5);
@@ -60,6 +63,7 @@
         page.element.style.height = `${height}px`;
       }
       if (page.over) page.over.style.transform = `scale(${zoom})`;
+      if (page.form) page.form.style.transform = `scale(${zoom}) ${turned(page)}`;
       top += height + GAP;
     }
   };
@@ -206,6 +210,98 @@
     page.over = over;
     over.hidden = isFar(index, shown());
     page.element.append(over);
+    if (!page.form && content.fields?.length) addForm(index, content.fields);
+  };
+
+  // ---- Forms. The fields of a page lie over its picture. What is in them gets into the file when it
+  // is saved or printed. Scripts that a file has for its fields are never run.
+
+  // What was filled in, by the key of the field: a text, the state of a box, or what was chosen.
+  const filled = new Map();
+  // All elements of a field, which can have several places.
+  const places = new Map();
+  let isLocked = false, isInFile = true, notShown = new Set();
+
+  const put = (element, field, value) => {
+    if (field.on !== undefined) element.checked = value === field.on;
+    else if (field.kind === "choice") for (const option of element.options) option.selected = [value].flat().includes(option.value);
+    else if (element.value !== value) element.value = value;
+  };
+  const take = (element, field) => {
+    if (field.on !== undefined) return element.checked ? field.on : "Off";
+    return field.many ? [...element.selectedOptions].map((option) => option.value) : element.value;
+  };
+  const noteChange = (element, field) => {
+    const value = take(element, field);
+    filled.set(field.key, value);
+    isInFile = false;
+    for (const [other, its] of places.get(field.key)) if (other !== element) put(other, its, value);
+    // The browser asks before this is lost, and does not put the tab to sleep.
+    window.onbeforeunload = (event) => event.preventDefault();
+  };
+  const fieldElement = (field, index) => {
+    if (field.kind === "choice") {
+      const select = create("select", { multiple: field.many, size: field.list ? Math.max(Math.floor(field.area[3] / 18), 2) : 1 });
+      const values = [field.value].flat();
+      const choices = [...field.choices];
+      // Such as nothing, or what someone typed in elsewhere.
+      if (!field.many) for (const value of values) if (!choices.some(([other]) => other === value)) choices.unshift([value, value]);
+      select.append(...choices.map(([value, text]) => create("option", { value, textContent: text, defaultSelected: values.includes(value) })));
+      return select;
+    }
+    if (field.lines) return create("textarea", { defaultValue: field.value });
+    if (field.kind === "text") return create("input", { type: "text", defaultValue: field.value });
+    const box = create("input", { type: field.kind === "radio" ? "radio" : "checkbox", defaultChecked: field.value === field.on });
+    if (field.kind === "radio") box.name = `${index} ${field.key}`;
+    return box;
+  };
+  const addForm = (index, fields) => {
+    const page = pages[index];
+    const form = create("div", { className: "form" });
+    form.style.cssText = `width: ${page.width}px; height: ${page.height}px; transform: scale(${zoom}) ${turned(page)};`;
+    for (const field of fields) {
+      const element = fieldElement(field, index);
+      const [left, top, width, height] = field.area;
+      const size = field.size || Math.min(Math.max(field.lines || field.list ? 14 : height * 0.68, 6), 16);
+      element.style.cssText = `left: ${left.toFixed(2)}px; top: ${top.toFixed(2)}px; width: ${width.toFixed(2)}px; height: ${height.toFixed(2)}px; font-size: ${size.toFixed(2)}px; text-align: ${["left", "center", "right"][field.side]};`;
+      if (field.comb) {
+        element.style.fontFamily = "monospace";
+        element.style.letterSpacing = `calc(${(width / field.most).toFixed(3)}px - 1ch)`;
+        element.style.padding = `0 0 0 calc(${(width / field.most / 2).toFixed(3)}px - 0.5ch)`;
+      }
+      if (field.kind === "text" && field.most) element.maxLength = field.most;
+      element.autocomplete = "off";
+      element.setAttribute("aria-label", field.label);
+      if (field.label !== field.key) element.title = field.label;
+      if (!places.has(field.key)) places.set(field.key, []);
+      places.get(field.key).push([element, field]);
+      if (filled.has(field.key)) put(element, field, filled.get(field.key));
+      element.addEventListener(field.kind === "text" ? "input" : "change", () => noteChange(element, field));
+      form.append(element);
+    }
+    form.hidden = isFar(index, shown());
+    page.form = form;
+    page.fields = fields;
+    page.element.append(form);
+  };
+  // Until this is done, the file is as it was. Rejects when the fields cannot be filled in.
+  const fill = async () => {
+    if (isInFile) return;
+    isInFile = true;
+    try {
+      notShown = new Set(JSON.parse(await file.fill(JSON.stringify(Object.fromEntries(filled)))));
+    } catch (problem) {
+      isInFile = false;
+      tell("The form of this file could not be filled in.");
+      throw problem;
+    }
+  };
+  const tell = (text) => {
+    get("told")?.remove();
+    const told = create("div", { id: "told", textContent: text });
+    told.setAttribute("role", "status");
+    document.body.append(told);
+    setTimeout(() => told.remove(), 10000);
   };
 
   // What is copied has the lines and spaces that the page has.
@@ -279,6 +375,7 @@
       const page = pages[index];
       const far = isFar(index, [first, last]);
       if (page.over && page.over.hidden !== far) page.over.hidden = far;
+      if (page.form && page.form.hidden !== far) page.form.hidden = far;
       if (far) {
         if (page.whole) drop(page, "whole");
         if (page.part) drop(page, "part");
@@ -346,8 +443,11 @@
   get("page").addEventListener("keydown", (event) => event.key === "Enter" && event.target.blur());
   get("print").addEventListener("click", () => print());
   const save = async () => {
+    await fill();
     const url = URL.createObjectURL(await file.file());
     create("a", { href: url, download: name }).click();
+    if (isInFile) window.onbeforeunload = null;
+    if (filled.size && isLocked) tell("The saved copy is not locked: it opens without a password.");
     setTimeout(() => URL.revokeObjectURL(url), 60000);
   };
   get("save").addEventListener("click", save);
@@ -358,7 +458,7 @@
   };
   get("contents").addEventListener("click", toggleOutline);
   addEventListener("keydown", (event) => {
-    if (event.ctrlKey || event.metaKey || event.altKey || event.target.localName === "input" || !pages.length) return;
+    if (event.ctrlKey || event.metaKey || event.altKey || /^(input|textarea|select)$/.test(event.target.localName) || !pages.length) return;
     const isWide = document.documentElement.scrollWidth > innerWidth + 1;
     if (event.key === "ArrowRight" && !isWide) go(pageAt(scrollY + BAR + 10) + 1);
     else if (event.key === "ArrowLeft" && !isWide) go(pageAt(scrollY + BAR - 10));
@@ -378,11 +478,13 @@
     const dots = pages.length <= 12 ? 300 : pages.length <= 150 ? 200 : 150;
     const sheets = [];
     try {
+      paper = { done: 0 };
+      await fill();
       for (const [index, page] of pages.entries()) {
         paper = { done: index };
         const [width, height] = sizeOf(page);
         const picture = await file.print(index, turns, Math.min(dots / 96, Math.sqrt(MOST_PIXELS * 1.5 / (width * height))));
-        const { pieces, links } = JSON.parse(await file.read(index, turns));
+        const { pieces, links, fields } = JSON.parse(await file.read(index, turns));
         const sheet = document.createElement("div");
         sheet.className = "sheet";
         sheet.style.cssText = `--u: min(100vw / ${width}, 100vh / ${height}); width: calc(var(--u) * ${width}); height: calc(var(--u) * ${height});`;
@@ -400,6 +502,18 @@
           link.style.cssText = `left: ${at(area[0])}; top: ${at(area[1])}; width: ${at(area[2])}; height: ${at(area[3])};`;
           sheet.append(link);
         }
+        // Letters that the copy of the file has, but no font for.
+        const form = create("div", { className: "form" });
+        form.style.cssText = `width: ${at(page.width)}; height: ${at(page.height)}; transform: ${turned(page, at) || "none"};`;
+        for (const { key, area, value, choices = [], lines, size, side } of fields) {
+          if (!notShown.has(key)) continue;
+          const texts = [value].flat().map((text) => choices.find(([other]) => other === text)?.[1] ?? text);
+          const text = create("div", { textContent: texts.join("\n") });
+          const own = size || Math.min(Math.max(lines ? 14 : area[3] * 0.68, 6), 16);
+          text.style.cssText = `left: ${at(area[0])}; top: ${at(area[1])}; width: ${at(area[2])}; height: ${at(area[3])}; font-size: ${at(own)}; line-height: ${lines ? 1.15 : at(area[3])}; text-align: ${["left", "center", "right"][side]};`;
+          form.append(text);
+        }
+        if (form.firstChild) sheet.append(form);
         sheets.push(sheet.outerHTML);
       }
       const title = create("title", { textContent: document.title }).outerHTML;
@@ -409,6 +523,8 @@
         img { display: block; width: 100%; height: 100%; }
         span { position: absolute; white-space: pre; line-height: 1; color: transparent; font-family: sans-serif; transform-origin: 0 0; }
         a { position: absolute; display: block; }
+        .form { position: absolute; top: 0; left: 0; transform-origin: 0 0; }
+        .form div { position: absolute; box-sizing: border-box; overflow: hidden; padding: 0 2px; white-space: pre-wrap; color: #000; font-family: sans-serif; }
       </style></head><body>${sheets.join("")}</body></html>` };
     } catch {
       paper = { html: "" };
@@ -487,6 +603,7 @@
     clearInterval(timer);
     get("progress").hidden = true;
     get("note")?.remove();
+    isLocked = info.lock;
     if (info.title.trim()) {
       document.title = info.title;
       get("name").textContent = info.title;

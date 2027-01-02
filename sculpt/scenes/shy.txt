@@ -1,0 +1,23 @@
+# Shy: makes itself small, looks away, and peeks when it thinks nobody sees.
+animate body
+  move rest hold x 6
+  move rest shift y -.07
+  move rest keys fluff every 10 0 .45 3.4 .45 3.6 .15 5.2 .2 5.4 .95 6.4 .7 9 .45
+  move rest keys turn-y every 10 0 -14 2.8 -14 3.5 -3 5.1 -3 5.25 -24 9 -18
+  move rest keys move-y every 10 0 0 2.8 0 3.6 .05 5.1 .05 5.28 -.07 6.5 -.05 8 0
+  move rest keys move-z every 10 2.8 0 3.6 .03 5.1 .03 5.25 -.06 7 -.04 9 0
+  move rest keys tall every 10 2.8 0 3.6 .06 5.1 .06 5.25 -.1 6 -.05 8 0
+  move rest keys lid every 10 0 .22 2.6 .22 2.7 .9 2.85 .1 3.7 -.45 5.1 -.55 5.22 1 5.8 .8 6.3 .25 9 .22
+  move rest keys brow every 10 0 -.95
+  move rest keys glance-x every 10 0 -.5 1.2 -.5 1.35 .3 2.4 .3 2.6 -.3 3.6 .2 5.1 .2 5.3 -.8 7.4 -.8 7.6 .5 8.6 .5
+  move rest keys glance-y every 10 0 -.7 2.6 -.7 3.6 .3 5.1 .3 5.3 -.8 8 -.7
+  move rest keys turn-z every 10 5.6 0 5.65 1.6 5.7 -1.6 5.75 1.6 5.8 -1.6 5.85 1.6 5.9 -1.6 5.95 1.4 6 -1.4 6.05 1 6.1 0
+animate head
+  move rest shift y -.035
+  move rest keys turn-x every 10 0 20 2.8 20 3.6 -5 5.1 -6 5.25 28 7 24 9 20
+  move rest keys turn-y every 10 0 -26 2.8 -26 3.7 20 5.1 22 5.25 -36 7.4 -34 8 -26
+  move rest keys turn-z every 10 0 -6 2.8 -6 3.8 18 5.1 20 5.25 -10 9 -6
+animate foot
+  move rest shift x -.022
+animate toes
+  move rest keys turn-y every 10 0 -14

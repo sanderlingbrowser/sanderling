@@ -57,7 +57,7 @@ pub fn start_without_driver(error: &(dyn Error + 'static)) {
     };
     eprintln!("sanderling: {error}. Trying without the driver, which is slower.");
     let mut command = Command::new(program);
-    command
+    crate::profiles::on_current(&mut command)
         .args(std::env::args_os().skip(1))
         .env(TRIED, "1")
         .env("LIBGL_ALWAYS_SOFTWARE", "1");

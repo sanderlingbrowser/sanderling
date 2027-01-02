@@ -813,8 +813,8 @@ pub enum CanvasCommand {
     ),
     UpdateImage(Option<Epoch>),
     /// Added for Sanderling: shows the canvas as this image, which belongs to someone else. This is
-    /// how a worker draws into a canvas of a page.
-    Present(ImageKey),
+    /// how a worker draws into a canvas of a page. The number proves that the page gave it away.
+    Present(ImageKey, u64),
     ProcessBatchMessages(Vec<CanvasCommand>),
 }
 

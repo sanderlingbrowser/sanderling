@@ -473,6 +473,11 @@ impl Meter {
     pub(crate) fn get(&self) -> u64 {
         self.0.load(Ordering::Relaxed)
     }
+
+    /// The count itself, which goes on.
+    pub(crate) fn count(&self) -> Arc<AtomicU64> {
+        self.0.clone()
+    }
 }
 
 // What the loader says.

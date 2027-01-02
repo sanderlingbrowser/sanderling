@@ -29,6 +29,7 @@ pub(crate) mod pointerevent;
 pub(crate) mod popstateevent;
 pub(crate) mod progressevent;
 pub(crate) mod promiserejectionevent;
+pub(crate) mod snapevent;
 pub(crate) mod storageevent;
 pub(crate) mod submitevent;
 pub(crate) mod textevent;

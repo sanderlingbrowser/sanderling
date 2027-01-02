@@ -95,13 +95,14 @@ impl LockManager {
     fn send(&self, message: WebLocksMessage) {
         let global = self.global();
         let send = |client, message| {
-            let _ = global
-                .script_to_constellation_chan()
-                .send(ScriptToConstellationMessage::WebLocks(
-                    global.origin().immutable().clone(),
-                    client,
-                    message,
+            let constellation = global.script_to_constellation_chan().clone();
+            let origin = global.origin().immutable().clone();
+            // A page that nobody has opened must not make others wait.
+            global.when_opened(move || {
+                let _ = constellation.send(ScriptToConstellationMessage::WebLocks(
+                    origin, client, message,
                 ));
+            });
         };
         let client = self.client.get().unwrap_or_else(|| {
             let client = WebLockClient(Uuid::new_v4());

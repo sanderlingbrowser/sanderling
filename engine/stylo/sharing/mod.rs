@@ -784,17 +784,18 @@ impl<E: TElement> StyleSharingCache<E> {
         debug_assert!(target.matches_user_and_content_rules());
         debug_assert!(candidate.element.matches_user_and_content_rules());
 
+        // Sanderling: this is first because it is the cheapest test.
+        if target.local_name() != candidate.element.local_name() {
+            trace!("Miss: Local Name");
+            return None;
+        }
+
         // Check that we have the same parent, or at least that the parents
         // share styles and permit sharing across their children. The latter
         // check allows us to share style between cousins if the parents
         // shared style.
         if !checks::parents_allow_sharing(target, candidate) {
             trace!("Miss: Parent");
-            return None;
-        }
-
-        if target.local_name() != candidate.element.local_name() {
-            trace!("Miss: Local Name");
             return None;
         }
 

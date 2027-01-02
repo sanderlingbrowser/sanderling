@@ -62,7 +62,9 @@ pub use crate::decode::{hardware_decoding, set_hardware_decoding};
 pub use crate::decode::live::{LiveAudio, LiveVideo};
 pub use crate::decode::{Failed, Picture, Sound, supports};
 pub use crate::format::{Codec, Micros};
-pub use crate::output::listen_to_outputs;
+pub use crate::output::{
+    Lost, Output, allow_speakers, forget_speakers, listen_to_outputs, open_here as open_output,
+};
 pub use crate::player::MediaPlayer;
 pub use crate::protection::{PROTECTED, Protection, protection};
 #[cfg(target_os = "linux")]
@@ -71,6 +73,7 @@ pub use crate::record::{Recorded, Recording, RecordingSettings};
 pub use crate::remote::{
     Decoders, Host, Job, StartDecoders, prepare_decoders, serve_decoders, use_host,
 };
+pub use crate::stretch::Stretch;
 pub use crate::source::{AppendError, Appended, MediaSource, parser};
 pub use crate::stream::StreamPlayer;
 pub use crate::support::{Playing, Stream, Type};

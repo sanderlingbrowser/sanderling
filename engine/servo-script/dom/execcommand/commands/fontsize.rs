@@ -154,6 +154,9 @@ pub(crate) fn maybe_normalize_pixels(
             .parse::<f32>()
             .ok()
             .map(|value| legacy_font_size_for(value, document))
+    } else if *command_value == "xx-small" {
+        // No number stands for it, and "1" is the nearest.
+        Some(DOMString::from_static("1"))
     } else {
         Some(css_font_to_font_size(&command_value.str()).into())
     }
