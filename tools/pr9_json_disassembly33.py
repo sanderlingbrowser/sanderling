@@ -43,15 +43,35 @@ assert len(targets) == 1, [(hex(p),named[p]) for p in targets]
 key, = targets
 print("Shape::key",hex(key),named[key])
 callsite = re.compile(r"^\s*([a-f0-9]+):\s+(callq?|j[a-z]+)\s+(?:0x)?([0-9a-f]+)\b")
+indirect = re.compile(r"^\s*([a-f0-9]+):\s+(callq?|jmp)\s+QWORD PTR \[rip[^]]*\]\s+#\s*([0-9a-f]+)\b")
+relocs = {}
+for line in subprocess.check_output(["readelf","-rW","browser"],text=True).splitlines():
+    cols=line.split()
+    if len(cols)>=4 and cols[2]=="R_X86_64_RELATIVE":
+        relocs[int(cols[0],16)]=int(cols[-1],16)
+regions=[]
+for name,size,vma,fileoff in re.findall(r"^\s*\d+\s+(\S+)\s+([a-f0-9]+)\s+([a-f0-9]+)\s+[a-f0-9]+\s+([a-f0-9]+)",sections,re.M):
+    if name in (".got",".got.plt",".data.rel.ro"):
+        regions.append(tuple(int(v,16) for v in (vma,size,fileoff)))
+def destination(address):
+    if address in relocs:
+        return relocs[address]
+    for low,size,fileoff in regions:
+        if low<=address and address+8<=low+size:
+            at=fileoff+address-low
+            return int.from_bytes(exe[at:at+8],"little")
+    return 0
 found, all_calls = [], []
 for start, size, name in units:
     asm = subprocess.check_output(["objdump","-d","--no-show-raw-insn","-M","intel",f"--start-address={start}",f"--stop-address={start+size}","browser"],text=True)
     pretty = []
     hit = False
     for line in asm.splitlines():
-        m = callsite.match(line)
+        m = callsite.match(line) or indirect.match(line)
         if m:
             pc,opcode,target = int(m[1],16),m[2],int(m[3],16)
+            if m.re is indirect:
+                target=destination(target)
             dest = ",".join(named.get(target,[]))
             if opcode.startswith("call"):
                 all_calls.append([name,hex(pc),dest,hex(target)])
