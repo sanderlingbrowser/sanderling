@@ -78,6 +78,24 @@ In 16 fresh, alternating pairs on a page that exercises network and cosmetic blo
 
 The x64 tar archive, deb, rpm and AppImage each contained the expected executable and index after extraction. The production Flatpak manifest and site script also built a local preview repository. Checking out its x64 ref and hashing the installed files gave the same two digests. These packaging checks used an Ubuntu 24.04 benchmark binary. A separate Ubuntu 22.04 build exercises the release toolchain on the combined candidate. [Native packages](https://github.com/sanderlingbrowser/sanderling/actions/runs/53269084947/artifacts/18454256362) · [Flatpak checkout](https://github.com/sanderlingbrowser/sanderling/actions/runs/53270336917/artifacts/18454219150) · [Release build](https://github.com/sanderlingbrowser/sanderling/actions/runs/53270191267)
 
+Across six GitHub VMs, 1,800 fresh visits compared five executables on the original pages. The table gives the indexed build's change in elapsed time. Negative percentages mean faster. Each workload ran on three independent VMs. The original page outputs, layout and RGB frames matched. The table comes from the six completed timing jobs. A separate test job was interrupted while building the comparison parent's test runners. [Original measurements](https://github.com/sanderlingbrowser/sanderling/actions/runs/53268494511) · [Parent test recovery](https://github.com/sanderlingbrowser/sanderling/actions/runs/53265261668)
+
+| Workload | Versus shipped Preview 33 | Versus PR #9 |
+| --- | ---: | ---: |
+| Pricing page load | −19.62% | −8.70% |
+| First pricing calls | −3.09% | +7.42% |
+| Eight warmed pricing calls | +9.12% | +17.01% |
+| Report page load | −37.08% | −26.88% |
+| Report aggregation | +0.95% | +21.56% |
+
+Three additional VMs launched the **same** executable from the **same** directory, with both raw lists installed. Alternating only the presence of the index reduced pricing page load by 10.91% (95% interval −15.97% to −5.54%) and report page load by 33.88% (−43.20% to −23.03%). Warmed pricing changed +0.99% (−15.08% to +20.11%) and aggregation changed +3.26% (−15.10% to +25.61%). These visits isolate the page-load gain from differences in the compiled executable. [144 original page visits and blocking checks](https://github.com/sanderlingbrowser/sanderling/actions/runs/53272044582/artifacts/18454863110)
+
+## Report key counts
+
+With a weak reference to the original builtin, the generated key-count path reduced aggregation by 2.95% against its direct parent (95% interval −5.51% to −0.33%) and by 3.89% against the shipped preview (−7.13% to −0.54%). Aggregation still took 16.22% longer than the PR (+8.42% to +24.59%). Pricing load increased 2.33% against the parent (+1.33% to +3.34%), and warmed calls changed +0.63% (−5.98% to +7.70%). The separate primitive Number conversion trial changed aggregation by −0.86% against its parent (−3.45% to +1.80%). [Guarded key count](https://github.com/sanderlingbrowser/sanderling/actions/runs/53268010027) · [Primitive conversion](https://github.com/sanderlingbrowser/sanderling/actions/runs/53265660741)
+
+The scalar type test reduced original aggregation by 2.86% against the parent (−4.60% to −1.09%) and report page load by 2.22% (−3.15% to −1.29%). Aggregation changed −0.82% against the shipped preview and +21.57% against PR #9. On a separate instrumented visit, five thousand consecutive warmed records used J8's script implementation of the array predicate in each stock browser. Calls to the native iteration loop were concentrated in the first thousand records. The counts identify which implementation ran. The timing results use ordinary, uninstrumented binaries. [Page comparison](https://github.com/sanderlingbrowser/sanderling/actions/runs/53267089013) · [Execution counts and controls](https://github.com/sanderlingbrowser/sanderling/actions/runs/53271857949)
+
 ## Pricing arithmetic
 
 The original pricing page has 128 validation functions that evaluate a remainder with two numeric literal operands. J8 can evaluate these literals with its existing runtime arithmetic while compiling. In the hosted compiler inspection, each validator went from 11 instructions to 9 and from 9 registers to 7. A second inspection covered the lazy compilation path the browser uses. Debugger bytecode and metadata matched the original. The source, output hashes and page measurements are recorded separately so the instruction counts can be checked independently of elapsed time. [Compiler comparison](https://github.com/sanderlingbrowser/sanderling/actions/runs/53267804720) · [Lazy compilation](https://github.com/sanderlingbrowser/sanderling/actions/runs/53268376925) · [Original page comparison](https://github.com/sanderlingbrowser/sanderling/actions/runs/53267729729)
