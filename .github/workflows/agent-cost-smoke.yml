@@ -1,0 +1,47 @@
+name: Agent cold-read smoke test
+on:
+  push:
+    branches: [codex/agent-cost-baseline]
+    paths:
+      - .github/workflows/agent-cost-smoke.yml
+      - tools/agent_cost.py
+      - tools/test_agent_cost.py
+
+permissions:
+  contents: read
+
+jobs:
+  cold-read:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: tools
+      - run: python3 tools/test_agent_cost.py -v
+      - name: Verify the official Linux archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[] | .tagName | select(. == "0.2.0" or . == "v0.2.0")' | head -1)
+          test -n "$tag"
+          archive=sanderling-0.2.0-linux-x64.tar.xz
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" -p "$archive" -p SHA256SUMS.txt
+          grep -F "$archive" SHA256SUMS.txt | sha256sum --check --strict -
+          mkdir release
+          tar -xJf "$archive" -C release
+      - name: Measure three local fixtures with the release binary
+        run: |
+          set -euo pipefail
+          binary=$(find release -type f -name sanderling -print -quit)
+          test -x "$binary"
+          lscpu | grep 'Model name'
+          xvfb-run -a python3 tools/agent_cost.py "$binary" --build 0.2.0-linux-x64 --runs 5 | tee cold.jsonl
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('cold.jsonl') != ''
+        with:
+          name: cold-read
+          path: cold.jsonl
+          retention-days: 7
