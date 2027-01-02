@@ -1,0 +1,14 @@
+name: Build PR 9 literal type comparison
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/build-pr9-typetest33.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '33'
+      revision: f06edc8ab8829fcba8b28f6bb455a6ae63068ebb
+      artifact: linux-pr9-typetest33
