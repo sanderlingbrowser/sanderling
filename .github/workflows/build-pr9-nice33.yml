@@ -1,0 +1,14 @@
+name: Build PR 9 Linux background JIT priority on current main
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/build-pr9-nice33.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '33'
+      revision: 14d5b19abee33c7924433beac6fa9a733471020a
+      artifact: linux-pr9-nice33
