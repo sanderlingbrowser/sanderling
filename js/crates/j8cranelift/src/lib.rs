@@ -348,11 +348,24 @@ impl Workers {
         WORKERS.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The most threads there may be.
-    fn limit() -> usize {
+    fn logical_cpus() -> usize {
         // Asking takes about 10 microseconds on Linux, which reads files for it, and scripts wait
-        static THREADS: OnceLock<usize> = OnceLock::new();
-        *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, Self::MOST)))
+        static CPUS: OnceLock<usize> = OnceLock::new();
+        *CPUS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+    }
+
+    /// The CPU budget used to decide what can be compiled for a later visit.
+    fn limit() -> usize {
+        (Self::logical_cpus() / 2).clamp(1, Self::MOST)
+    }
+
+    fn worker_limit() -> usize {
+        if cfg!(target_os = "linux") {
+            // Leave a pair of logical CPUs for the page and the other browser threads.
+            (Self::logical_cpus().saturating_sub(2) / 2).clamp(1, Self::MOST)
+        } else {
+            Self::limit()
+        }
     }
 
     /// Takes a job on, unless there are no threads.
@@ -365,7 +378,7 @@ impl Workers {
             MORE.notify_one();
             return true;
         }
-        if workers.threads < Self::limit() {
+        if workers.threads < Self::worker_limit() {
             workers.hire();
         }
         if workers.threads == 0 {
