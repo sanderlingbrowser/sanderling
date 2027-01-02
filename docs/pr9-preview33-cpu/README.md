@@ -46,3 +46,23 @@ A diagnostic build ran every script compiler job twice on the same input, altern
 | Reports | 27 | 313,944 | 123 | 21 | 85.9 | 80.5 |
 
 The inputs, return values and CPU clocks come from normal browser navigations. Double compilation changes the timing of the worker queue. Ordinary product builds supply the end-to-end benchmark. [Product build](https://github.com/sanderlingbrowser/sanderling/actions/runs/53252124698) · [Matched product comparison](https://github.com/sanderlingbrowser/sanderling/actions/runs/53252482620)
+
+The uninstrumented candidate also passed the upstream WebAssembly and content-policy pages over file and HTTP. The permitted HTTP page recorded 3.74 core-ms in the WebAssembly compiler while exercising imported JS calls, a 100,000-iteration loop, SIMD and streaming. [Native Wasm page checks](https://github.com/sanderlingbrowser/sanderling/actions/runs/53254844052)
+
+### Comparing script work with the older PR
+
+Rebuilding the older PR with its original Rust compiler, package inputs and native profile reproduced the earlier training executable's text section. The measured PR package has a text section of equal length at a different offset, with 345,504 different bytes. Crediting only entire functions whose bytes were equal and unique in both executables identified 88 of its 473 native reports samples. That coverage leaves many possible explanations for the gap. [Symbol-recovery receipt](https://github.com/sanderlingbrowser/sanderling/actions/runs/53253011383) · [Per-function validation](https://github.com/sanderlingbrowser/sanderling/actions/runs/53253274680)
+
+A second Linux VM rotated the measured PR, its symbolized rebuild and the merge through all six possible run orders for each original workload. This produced full native symbol maps for two separately measured builds. The first 250 ms after response covered script execution. Every visit returned the expected JS values. [Measurements, sample records and symbol tables](https://github.com/sanderlingbrowser/sanderling/actions/runs/53255490937)
+
+| Workload and measure | Measured PR | Symbolized rebuild | Merge |
+| --- | ---: | ---: | ---: |
+| Reports JS, median ms | 24.03 | 24.37 | 28.19 |
+| Reports script thread, mean core-ms | 23.54 | 23.58 | 26.38 |
+| Reports load, median ms | 98.13 | 95.72 | 104.67 |
+| Pricing initial calls, median ms | 6.59 | 7.39 | 8.20 |
+| Pricing repeated calls, median ms | 36.16 | 36.92 | 39.45 |
+| Pricing script thread, mean core-ms | 116.67 | 117.67 | 119.62 |
+| Pricing load, median ms | 199.76 | 191.80 | 235.19 |
+
+On reports, the merge spent 0.92 more core-ms per visit in runtime-generated code and 0.71 more in the interpreter's dispatch routines than the symbolized rebuild. Each category increased in five pairs and tied in the sixth. JSON and regular-expression functions used 0.29 and 0.13 fewer core-ms per visit respectively. The generated-code samples had no JS function names. On pricing, the largest increase for a single named routine was the interpreter's short named-property read, up 1.29 core-ms per visit. Compiler inlining changes where samples appear, and a six-pair sample has limited precision for individual functions.
