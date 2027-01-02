@@ -3,30 +3,51 @@
 //! Which process is whose comes from the engine in this process, and never from a page. Private
 //! windows have a browser process of their own, so this one knows nothing of them.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::thread;
 
 use net_traits::pub_domains::Site;
 use sanderling::memory;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use servo::{PageRole, ProcessOwner, ProcessUse, ServoUrl, WebViewId};
 use url::Url;
+use winit::event_loop::ActiveEventLoop;
 
 use super::windows::Shared;
 use super::{App, Browser};
 use crate::memory_page::{address, is_memory};
 use crate::settings_page::Question;
+use crate::tabs::{OpenTab, TabId};
 
-/// What all tabs are, those of all windows.
-type OpenTabs = Vec<(Option<WebViewId>, Option<Url>)>;
+/// A window and one of its tabs. Only together do they name a tab.
+type Place = (u64, TabId);
+
+/// The tabs of all windows.
+type OpenTabs = Vec<(u64, OpenTab)>;
+
+/// What the page asks for.
+#[derive(Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Wish {
+    List,
+    Show(Place),
+    Sleep(Place),
+    Close(Place),
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+struct Line {
+    place: Place,
+    name: String,
+    is_asleep: bool,
+}
 
 #[derive(Debug, Default, PartialEq, Serialize)]
 struct Row {
     name: String,
-    /// How many tabs show it, and how many more would if they did not sleep.
-    awake: usize,
-    asleep: usize,
+    /// Those that show it, or would if they did not sleep.
+    tabs: Vec<Line>,
     /// The sites of the tabs that have it in a frame.
     inside: BTreeSet<String>,
     /// Whether a tab can go back to it.
@@ -55,11 +76,55 @@ impl Browser {
 }
 
 impl App {
-    pub(super) fn answer_memory(&self, shared: &Shared, question: Question) {
-        if question.content != "list" {
-            return question.answer(json!({ "error": "This is no question." }));
+    pub(super) fn answer_memory(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        shared: &Shared,
+        question: Question,
+    ) {
+        let wish = match Wish::deserialize(&question.content) {
+            Ok(wish) => wish,
+            Err(error) => return question.answer(json!({ "error": error.to_string() })),
+        };
+        let (Wish::Show((id, tab)) | Wish::Sleep((id, tab)) | Wish::Close((id, tab))) = wish else {
+            return self.list_memory(shared, question);
+        };
+        // It can have closed since the page has listed it.
+        let window = self.windows.iter_mut().find(|window| window.id == id);
+        let found = window.and_then(|window| {
+            let index = window.tabs.index_of(tab)?;
+            Some((window, index))
+        });
+        let Some((window, index)) = found else {
+            return question.answer(json!({ "error": "This tab is no longer there." }));
+        };
+        match wish {
+            Wish::List => {}
+            Wish::Show(_) => {
+                window.tabs.activate(index);
+                window.come_to_front(event_loop);
+            }
+            Wish::Sleep(_) => {
+                return window.tabs.put_to_sleep(index, |sleeps| {
+                    question.answer(if sleeps {
+                        json!({})
+                    } else {
+                        json!({ "error": "This tab stays awake. It is in view, in use or still \
+                            loading, or something in it would be lost." })
+                    });
+                });
+            }
+            // Asks first if something in it is not saved.
+            Wish::Close(_) => window.close_tabs([index]),
         }
-        let tabs: OpenTabs = self.windows.iter().flat_map(|window| window.tabs.pages()).collect();
+        question.answer(json!({}));
+    }
+
+    fn list_memory(&self, shared: &Shared, question: Question) {
+        let tabs = self.windows.iter().flat_map(|window| {
+            window.tabs.list().into_iter().map(|tab| (window.id, tab))
+        });
+        let tabs: OpenTabs = tabs.collect();
         // The engine only knows their ids.
         let names = shared.extensions.names();
         let processes = shared.servo.list_processes();
@@ -94,7 +159,7 @@ fn uses(
     bytes_of: impl Fn(u32) -> Option<u64>,
 ) -> Uses {
     let urls: HashMap<WebViewId, &Option<Url>> =
-        tabs.iter().filter_map(|(tab, url)| Some(((*tab)?, url))).collect();
+        tabs.iter().filter_map(|(_, tab)| Some((tab.page?, &tab.url))).collect();
     let name_of = |owner: &ProcessOwner| match owner {
         ProcessOwner::Site(site) => Some(site.clone()),
         ProcessOwner::Extension(id) => {
@@ -115,7 +180,6 @@ fn uses(
         .collect();
 
     let mut rows: BTreeMap<String, Row> = BTreeMap::new();
-    let mut awake: HashMap<String, HashSet<WebViewId>> = HashMap::new();
     let mut browser = own;
     for process in processes {
         let bytes = bytes_of(process.id);
@@ -142,24 +206,20 @@ fn uses(
         }
         for (tab, role) in pages() {
             match role {
-                PageRole::Top => {
-                    awake.entry(name.clone()).or_default().insert(*tab);
-                }
                 PageRole::Frame => row.inside.extend(shown.get(tab).cloned()),
                 PageRole::Left => row.left = true,
-                // Counted below.
-                PageRole::Asleep => {}
+                // Listed below.
+                PageRole::Top | PageRole::Asleep => {}
             }
         }
     }
-    for (name, tabs) in awake {
-        rows.entry(name).or_default().awake = tabs.len();
-    }
-    // Also those that have had no page yet since the browser started.
-    for (tab, url) in tabs {
-        let is_shown = tab.is_some_and(|tab| shown.contains_key(&tab));
-        if let Some(name) = url.as_ref().filter(|_| !is_shown).and_then(site) {
-            rows.entry(name).or_default().asleep += 1;
+    for (window, tab) in tabs {
+        let shows = tab.page.and_then(|page| shown.get(&page)).cloned();
+        // Also those that have had no page yet since the browser started.
+        let is_asleep = shows.is_none();
+        if let Some(site) = shows.or_else(|| site(tab.url.as_ref()?)) {
+            let line = Line { place: (*window, tab.id), name: tab.name.clone(), is_asleep };
+            rows.entry(site).or_default().tabs.push(line);
         }
     }
     let mut sites: Vec<Row> =
@@ -190,6 +250,26 @@ mod tests {
         Some(Url::parse(address).unwrap())
     }
 
+    fn tab(page: Option<WebViewId>, url: Option<Url>) -> (u64, OpenTab) {
+        (1, OpenTab { id: TabId::default(), page, url, name: "A page".into() })
+    }
+
+    /// How many tabs are awake, and how many sleep.
+    fn count(row: &Row) -> (usize, usize) {
+        let asleep = row.tabs.iter().filter(|tab| tab.is_asleep).count();
+        (row.tabs.len() - asleep, asleep)
+    }
+
+    #[test]
+    fn what_the_page_can_ask_for() {
+        let read = |text| serde_json::from_str::<Wish>(text).ok();
+        assert_eq!(read(r#""list""#), Some(Wish::List));
+        assert_eq!(read(r#"{"close":[2,0]}"#), Some(Wish::Close((2, TabId::default()))));
+        for other in [r#""close""#, r#"{"close":0}"#, r#"{"close":[2,-1]}"#, r#"{"quit":[2,0]}"#] {
+            assert_eq!(read(other), None, "{other}");
+        }
+    }
+
     /// Each process has ten times its number.
     fn list(processes: &[ProcessUse], tabs: OpenTabs) -> Uses {
         let names = HashMap::from([("abc".to_owned(), "example.com".to_owned())]);
@@ -215,18 +295,18 @@ mod tests {
                 process(8, of("ahead.example"), &[(hidden, Top)]),
             ],
             vec![
-                (Some(one), url("https://www.example.com/")),
-                (Some(two), url("https://example.com/a")),
-                (Some(three), url("https://example.org/")),
+                tab(Some(one), url("https://www.example.com/")),
+                tab(Some(two), url("https://example.com/a")),
+                tab(Some(three), url("https://example.org/")),
             ],
         );
         let names: Vec<_> = found.sites.iter().map(|row| row.name.as_str()).collect();
         assert_eq!(names, ["ads.example", "example.com", "example.org", "before.example"]);
         let [ads, example, _, before] = &found.sites[..] else { panic!() };
-        assert_eq!((example.awake, example.asleep, example.bytes), (2, 0, Some(60)));
-        assert_eq!((ads.awake, ads.bytes), (0, Some(400)));
+        assert_eq!((count(example), example.bytes), ((2, 0), Some(60)));
+        assert_eq!((count(ads), ads.bytes), ((0, 0), Some(400)));
         assert!(ads.inside.iter().eq(["example.com", "example.org"]));
-        assert!(before.left && before.awake == 0);
+        assert!(before.left && before.tabs.is_empty());
         assert_eq!(found.browser, 1000 + 70 + 80);
     }
 
@@ -239,17 +319,17 @@ mod tests {
                 process(2, Nobody, &[(two, Asleep)]),
             ],
             vec![
-                (Some(one), url("https://example.com/")),
-                (Some(two), url("https://example.com/")),
+                tab(Some(one), url("https://example.com/")),
+                tab(Some(two), url("https://example.com/")),
                 // From the last time, and not loaded yet.
-                (None, url("https://example.org/")),
+                tab(None, url("https://example.org/")),
                 // An empty one.
-                (None, None),
+                tab(None, None),
             ],
         );
         let [example, other] = &found.sites[..] else { panic!("{found:?}") };
-        assert_eq!((example.awake, example.asleep, example.bytes), (1, 1, Some(30)));
-        assert_eq!((other.awake, other.asleep, other.bytes), (0, 1, None));
+        assert_eq!((count(example), example.bytes), ((1, 1), Some(30)));
+        assert_eq!((count(other), other.bytes), ((0, 1), None));
     }
 
     #[test]
@@ -278,10 +358,10 @@ mod tests {
     #[test]
     fn a_process_that_has_ended_has_no_memory() {
         let [one] = new_tabs();
-        let tabs = vec![(Some(one), url("https://example.com/"))];
+        let tabs = vec![tab(Some(one), url("https://example.com/"))];
         let processes = [process(1, ProcessOwner::Site("example.com".into()), &[(one, Top)])];
         let found = uses(&processes, &tabs, &HashMap::new(), 5, |_| None);
-        assert_eq!((found.sites[0].awake, found.sites[0].bytes), (1, None));
+        assert_eq!((count(&found.sites[0]), found.sites[0].bytes), ((1, 0), None));
         assert_eq!(found.browser, 5);
     }
 }

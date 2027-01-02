@@ -3469,7 +3469,7 @@ impl App {
             }
         }
         self.update_locations();
-        self.answer_settings_pages(&shared, changes.has_update_news);
+        self.answer_settings_pages(event_loop, &shared, changes.has_update_news);
         self.share_changes(&shared);
         self.fulfil_wishes(event_loop, &shared);
         let travel_needs = self.travel(event_loop, &shared);
