@@ -1,8 +1,5 @@
 name: Screen fixed property cache ordinals on pricing across three independent VMs
-on:
-  push:
-    branches: [bench/pr9-cpu33]
-    paths: [.github/workflows/measure-pr9-fixed-pricing33.yml, tools/measure_pr9_fixed_pricing33.py]
+on: workflow_dispatch
 permissions:
   contents: read
   actions: read
@@ -58,6 +55,8 @@ jobs:
           path: receipts/
           merge-multiple: true
       - name: Report the worker-paired intervals
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: python3 -B tools/measure_pr9_fixed_pricing33.py summarize
       - uses: actions/upload-artifact@v4
         with:

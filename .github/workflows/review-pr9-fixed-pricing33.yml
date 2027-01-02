@@ -1,0 +1,37 @@
+name: Reduce the three completed fixed-slot pricing receipts
+on:
+  push:
+    branches: [bench/pr9-cpu33]
+    paths: [.github/workflows/review-pr9-fixed-pricing33.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  receipts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            tools
+            metrics
+            tests
+            pages
+      - name: Verify three original archives and their independent hosted workers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir receipts
+          download() { gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$1/zip" > "$2.zip"; echo "$3  $2.zip" | sha256sum -c -; unzip -q "$2.zip" -d receipts; }
+          download 18450481379 w1 d0f8f53e83e79ccbb5b2c2389ed1987e8a5bb77d65bfd1a45217b96aa9961ecd
+          download 18449849798 w2 f68f54a06f518158111487ec7e0a104227c10871d789e0a8fdb5d9e31cf54551
+          download 18449654016 w3 176ed3d1fd11087b02cf146f5d87bbeb3c38b666e5d78414d569973e11876e65
+          python3 -B tools/measure_pr9_fixed_pricing33.py summarize
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pr9-fixed-pricing-screen33
+          path: receipts/
+          retention-days: 14

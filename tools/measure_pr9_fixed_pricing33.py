@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 from statistics import mean, median, stdev
 import subprocess
@@ -83,7 +84,19 @@ def measure(worker):
 
 def summarize():
     workers=[json.loads(Path("receipts",f"worker-{w}.json").read_text()) for w in (1,2,3)]
-    assert len({d["host"]["hostname"] for d in workers})==3
+    runs={w["host"]["run"] for w in workers}
+    assert len(runs)==1
+    repo="repos/sanderlingbrowser/sanderling/actions/"
+    jobs=json.loads(subprocess.check_output(["gh","api",repo+"runs/"+runs.pop()+"/jobs?per_page=100"]))["jobs"]
+    identities=[]
+    for index in (1,2,3):
+        job,=(j for j in jobs if j["name"]==f"price ({index})" and j["conclusion"]=="success")
+        logs=subprocess.check_output(["gh","api",repo+f"jobs/{job['id']}/logs"]).decode(errors="replace")
+        guid,=re.findall(r"Worker ID: \{([a-f0-9-]{36})\}",logs)
+        identities.append(dict(worker=index,job=job["id"],provisioner=guid,start=job["started_at"],end=job["completed_at"]))
+    assert len({j["provisioner"] for j in identities})==3
+    assert max(j["start"] for j in identities)<min(j["end"] for j in identities)
+    Path("receipts/workers.json").write_text(json.dumps(identities,indent=2))
     groups=[]
     for w,worker in enumerate(workers,1):
         assert worker["host"]["fixture"]==FIXT and worker["host"]["hashes"]==HASHES and worker["host"]["worker"]==w
