@@ -38,6 +38,9 @@ pub trait RenderingContext {
         false
     }
 
+    /// Expand a deferred backing surface before drawing the first visible frame.
+    fn ensure_full_surface(&self) {}
+
     /// Prepare this [`RenderingContext`] to be rendered upon by Servo. For instance,
     /// by binding a framebuffer to the current OpenGL context.
     fn prepare_for_rendering(&self) {}
@@ -257,17 +260,26 @@ impl SurfmanRenderingContext {
 ///
 /// The results of the render can be accessed via [`RenderingContext::read_to_image`].
 pub struct SoftwareRenderingContext {
-    defer_composite: bool,
+    defer_composite: Cell<bool>,
     size: Cell<PhysicalSize<u32>>,
     surfman_rendering_info: SurfmanRenderingContext,
     swap_chain: SwapChain<Device>,
 }
 
 impl SoftwareRenderingContext {
-    /// Opt in only if no one reads the surface directly before the first screenshot.
-    pub fn defer_until_screenshot(mut self) -> Self {
-        self.defer_composite = true;
-        self
+    /// Keep the CSS viewport and hit testing at full size. The agent only reads
+    /// pixels on a screenshot, so the initial bound surface can be minimal.
+    pub fn new_deferred(
+        size: PhysicalSize<u32>,
+        refresh_driver: Rc<dyn RefreshDriver>,
+    ) -> Result<Self, Error> {
+        if size.width == 0 || size.height == 0 {
+            return Err(Error::Failed);
+        }
+        let context = Self::new_with_refresh_driver(PhysicalSize::new(1, 1), refresh_driver)?;
+        context.size.set(size);
+        context.defer_composite.set(true);
+        Ok(context)
     }
 
     pub fn new(size: PhysicalSize<u32>) -> Result<Self, Error> {
@@ -305,7 +317,7 @@ impl SoftwareRenderingContext {
 
         let swap_chain = surfman_rendering_info.create_attached_swap_chain()?;
         Ok(SoftwareRenderingContext {
-            defer_composite: false,
+            defer_composite: Cell::new(false),
             size: Cell::new(size),
             surfman_rendering_info,
             swap_chain,
@@ -323,7 +335,16 @@ impl Drop for SoftwareRenderingContext {
 
 impl RenderingContext for SoftwareRenderingContext {
     fn defer_composite(&self) -> bool {
-        self.defer_composite
+        self.defer_composite.get()
+    }
+
+    fn ensure_full_surface(&self) {
+        if self.defer_composite.replace(false) {
+            // Use the ordinary resize path with the actual backing dimensions.
+            let requested = self.size.replace(PhysicalSize::new(1, 1));
+            self.resize(requested);
+            self.prepare_for_rendering();
+        }
     }
 
     fn prepare_for_rendering(&self) {
@@ -349,6 +370,9 @@ impl RenderingContext for SoftwareRenderingContext {
         }
 
         self.size.set(size);
+        if self.defer_composite.get() {
+            return;
+        }
 
         let device = &mut self.surfman_rendering_info.device.borrow_mut();
         let context = &mut self.surfman_rendering_info.context.borrow_mut();
