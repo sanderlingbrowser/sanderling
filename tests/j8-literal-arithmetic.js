@@ -69,5 +69,49 @@
   minusZero += -0 * 4;
   same(minusZero, 0);
   same(1 / (0 / -4), -Infinity);
+
+  function accumulate(read, rows) {
+    let sum = 2;
+    for (let i = 0; i < rows.length; ++i) sum += read(rows[i]);
+    return sum;
+  }
+  let visits = 0;
+  const rows = [3, {valueOf() { ++visits; return 5; }}];
+  function identity(x) { return x; }
+  for (let i = 0; i < 1800; ++i) same(accumulate(identity, rows), 10);
+  same(visits, 1800);
+  same(accumulate(identity, ["x", 5]), "2x5");
+  function guards() {
+    let a = 3, b = 4, c = 5, d = 6;
+    a += identity(a = 10);
+    b *= identity((b = 7, 2));
+    c += eval("c = 40; 3");
+    const getter = { get x() { d = 20; return 5; } };
+    d += identity(getter.x);
+    return [a, b, c, d].join();
+  }
+  same(guards(), "13,8,8,11");
+  function assignedInArgument() {
+    let a = 3, b = 4, c = 5;
+    a += identity(a = 10);
+    b *= identity([7, 2][b = 1]);
+    c -= identity(...[c = 2]);
+    return [a, b, c].join();
+  }
+  same(assignedInArgument(), "13,8,3");
+  function parameter(p) {
+    const args = arguments;
+    function update() { args[0] = 9; return 4; }
+    p += update();
+    return p;
+  }
+  same(parameter(3), 7);
+  function caught(read) {
+    let total = 17;
+    try { total += read(); } catch (error) { if (error !== marker) throw error; }
+    return total;
+  }
+  same(caught(() => { throw marker; }), 17);
+  same(caught(() => ({valueOf() { throw marker; }})), 17);
   return "literal arithmetic ok";
 })()

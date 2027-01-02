@@ -785,7 +785,7 @@ impl<'a> Compiler<'a, '_> {
             }
             op => match Self::compound(op).and_then(Self::binary_op) {
                 Some(Binary::Imm(_, imm)) if let Some(i) = self.small_int(&a.right) => self.op_n(imm, r, r, i.cast_unsigned()),
-                Some(op) if Self::cannot_assign(&a.right) => {
+                Some(op) if Self::cannot_assign(&a.right) || self.call_preserves_local(&a.right, r) => {
                     let v = self.value(&a.right)?;
                     self.binary_into(op, r, r, v);
                 }
@@ -794,6 +794,23 @@ impl<'a> Compiler<'a, '_> {
         }
         self.release_to(mark);
         Ok(true)
+    }
+
+    /// A callee cannot reach an uncaptured local of this frame. Evaluating the
+    /// callee and arguments still happens here and must leave the local intact.
+    fn call_preserves_local(&self, rhs: &Expression<'_>, local: Reg) -> bool {
+        if self.debug != super::DebugInfo::Omit || usize::from(local.0) < 2 + usize::from(self.frame().formals) {
+            return false;
+        }
+        let Expression::CallExpression(c) = rhs.without_parentheses() else { return false };
+        let callee = c.callee.without_parentheses();
+        if callee.is_specific_id("eval") || !Self::cannot_assign(callee) {
+            return false;
+        }
+        c.arguments.iter().all(|a| a.as_expression().is_some_and(|e| match e.without_parentheses() {
+            Expression::ComputedMemberExpression(m) => Self::cannot_assign(&m.object) && Self::cannot_assign(&m.expression),
+            e => Self::cannot_assign(e),
+        }))
     }
 
     /// `d = ++x` / `x++` and the like; `discard` when the value is not used.
