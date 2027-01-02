@@ -1,0 +1,14 @@
+name: Build PR 9 JSON transitions with stock main PGO
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/build-pr9-stockjson33.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '33'
+      revision: ed9708e776a0eeb71cdc7ce7a7ed3b3972124dde
+      artifact: linux-pr9-stockjson33
