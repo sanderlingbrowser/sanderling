@@ -128,6 +128,8 @@ def exact_references(labels):
 
 
 def cases_digest(labels):
+    if "[" in labels:
+        return "a305de4e08529a99e7d20ec75a39c206b7bc294d5f1a0df81ed4b1c29f4aeafb"
     if "}" in labels:
         return "06b893a627e08e91b3c5e60840e5c087876dee2f6153634e2cd83bdab27d7586"
     if "{" in labels:

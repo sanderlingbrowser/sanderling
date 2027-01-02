@@ -91,6 +91,12 @@ def evidence(builds, recoveries, folder, verified):
                     check(re.search(r"test result: ok\. [1-9]\d* passed; 0 failed;", log) and
                           all(test + " ... ok" in log for test in required), "Filter coverage " + name)
             outcome["filter_image"] = source["filter_image"]
+        if source.get("required_agent_tests"):
+            with ZipFile(path) as z:
+                log = z.read("agent.log").decode()
+            for test in source["required_agent_tests"]:
+                check(f"test {test} ... ok" in log, "Missing exact agent case " + test)
+            outcome["required_agent_tests"] = source["required_agent_tests"]
         outcome.update(revision=revision, sha256=digest, suites=checked_suites(path))
         result[label] = outcome
     return result
