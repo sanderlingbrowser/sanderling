@@ -18,7 +18,15 @@ DIGESTS = {
     "varied-versions": "77ad946ea3060cf932f2e5018183a380467c81110e246b79acce44d315bb7c86",
 }
 BLOCKS = 12
-ENGINES = {key: Path("engines", key, "sanderling").resolve() for key in ("parent","template","jit")}
+if os.environ.get("REPORT_STUDY") == "forof":
+    builds = ("parent", "forof", "w")
+    comparisons = (("forof", "parent"), ("forof", "w"))
+    semantics = ("j8-for-of.js", "for of steps ok")
+else:
+    builds = ("parent", "template", "jit")
+    comparisons = (("template", "parent"), ("jit", "parent"))
+    semantics = ("j8-json-records.js", "json records ok")
+ENGINES = {key: Path("engines", key, "sanderling").resolve() for key in builds}
 ORDERS = list(permutations(ENGINES))
 
 
@@ -41,14 +49,13 @@ def normal(host):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         url=f"http://127.0.0.1:{server.server_port}/suite"
         try:
-            # A real page in both archived installations must return all the primitive-template
-            # invariants and foreign-realm checks before comparing their report timings.
-            js=Path("product/tests/j8-json-records.js").read_bytes()
+            fixture, expected = semantics
+            js=(Path("product/tests") / fixture).read_bytes()
             server.pages={"/suite":b"<!doctype html><body><script>document.title=("+js+b")</script>"}
             for key,exe in ENGINES.items():
                 proc=subprocess.run([exe,"--measure",url], capture_output=True, text=True, check=True, timeout=60)
                 rows=[json.loads(line) for line in proc.stdout.splitlines() if line.lstrip().startswith("{")]
-                assert len(rows)==1 and rows[0]["title"]=="json records ok", (key,rows,proc.stderr[-900:])
+                assert len(rows)==1 and rows[0]["title"]==expected, (key,rows,proc.stderr[-900:])
                 save(out/(key+"-semantics.json"),rows[0])
             for b in range(BLOCKS):
                 shift=(b+host)%len(names)
@@ -76,7 +83,7 @@ def summary():
     assert all(len(rows)==len(ENGINES)*BLOCKS*len(DIGESTS) for rows in records)
     results=[]
     for page in DIGESTS:
-        for metric, test in product(("aggregation","page_load"), ("template","jit")):
+        for metric, (test, reference) in product(("aggregation","page_load"), comparisons):
             hosts=[]
             for host,rows in enumerate(records):
                 paired=[]
@@ -85,14 +92,14 @@ def summary():
                     assert set(pair)==set(ENGINES) and {r["position"] for r in pair.values()}=={0,1,2}
                     def elapsed(k):
                         return pair[k]["ms"]["script"] if metric=="aggregation" else pair[k]["load_ms"]
-                    paired.append((elapsed(test),elapsed("parent")))
+                    paired.append((elapsed(test),elapsed(reference)))
                 avg=mean(math.log(t/p) for t,p in paired)
                 hosts.append(dict(host=host,log_ratio=avg,paired_pct=100*math.expm1(avg),
                                   candidate_median_ms=median(t for t,p in paired),parent_median_ms=median(p for t,p in paired)))
             local=[r["log_ratio"] for r in hosts]
             avg=mean(local)
             half=4.30265273*stdev(local)/math.sqrt(3)
-            results.append(dict(page=page,metric=metric,test=test,paired_pct=100*math.expm1(avg),low_pct=100*math.expm1(avg-half),
+            results.append(dict(page=page,metric=metric,test=test,reference=reference,paired_pct=100*math.expm1(avg),low_pct=100*math.expm1(avg-half),
                                 high_pct=100*math.expm1(avg+half),hosts=hosts))
     save(root/"paired-streams.json",results)
 
