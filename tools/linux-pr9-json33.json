@@ -21,10 +21,11 @@
   "description": "nested JSON transitions on latest Preview 33 and the current PR",
   "cycles": 1,
   "builds": {
-    "0": {
-      "run": 53248145475,
-      "revision": "c7c8cb551d60ea53be5d2e0e5adff9bd6ed862bd",
-      "artifact": "linux-pr9-main33"
+    "W": {
+      "run": 52978640310,
+      "artifact": "linux-linux-blended-package25",
+      "revision": "5ad306456edb9e5407ea2d3be5456102018d737c",
+      "sha256": "3950059e83441a9f2bad4223b75efb2b973ddc3117cc8ac8a24eca77f0b045c6"
     },
     "3": {
       "tag": "v0.1.0-preview.33",
@@ -35,21 +36,20 @@
       "sha256": "15c88771a7751cea666f944a4a5e81a75e6630afba2b104617c286f77e4de0d9",
       "checksums_sha256": "ef65fca58019a3526ee503c98f4b231035ba8aeada6361c91b3be376d741699d"
     },
-    "4": {
-      "run": 53248399769,
-      "revision": "1260af74498552c6421c8bf960075fbac52c7bbb",
-      "artifact": "linux-pr9-json33"
-    },
-    "W": {
-      "run": 52978640310,
-      "artifact": "linux-linux-blended-package25",
-      "revision": "5ad306456edb9e5407ea2d3be5456102018d737c",
-      "sha256": "3950059e83441a9f2bad4223b75efb2b973ddc3117cc8ac8a24eca77f0b045c6"
+    "0": {
+      "run": 53248145475,
+      "revision": "c7c8cb551d60ea53be5d2e0e5adff9bd6ed862bd",
+      "artifact": "linux-pr9-main33"
     },
     "X": {
       "run": 53248145570,
       "revision": "1ad955cee212ed056e0666e54e1c7f52713c2bf2",
       "artifact": "linux-pr9-merge33"
+    },
+    "4": {
+      "run": 53248399769,
+      "revision": "1260af74498552c6421c8bf960075fbac52c7bbb",
+      "artifact": "linux-pr9-json33"
     }
   },
   "extra_references": {

@@ -1,4 +1,7 @@
 name: Compare PR 9 nested JSON transitions on Preview 33
+concurrency:
+  group: bench-pr9-nested-json
+  cancel-in-progress: true
 on:
   push:
     branches: [bench/pr9-measure33]
