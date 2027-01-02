@@ -1,0 +1,45 @@
+name: Verify the startup rule classifier against both complete bundled filter lists
+on:
+  push:
+    branches: [bench/pr9-native-training33]
+    paths: [.github/workflows/pr9-rule-scan33.yml]
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: stock
+          ref: ca73d742a269f540bfb250790c11bf6b3ba94d6a
+          sparse-checkout: |
+            src/ad_block
+            lists
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: candidate
+          ref: 3d91e2f968285672b9b14392797fe86fd903f285
+          sparse-checkout: src/ad_block
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: tools
+          persist-credentials: false
+      - name: Compare every rule and measure the two classifiers
+        run: |
+          set -euo pipefail
+          rustc --version > compiler.txt
+          sha256sum stock/lists/*.txt stock/src/ad_block/own.txt > files.sha256
+          python3 -B harness/tools/compare_pr9_rule_scan33.py | tee comparison.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pr9-startup-rule-scan
+          path: |
+            comparison.txt
+            files.sha256
+            compiler.txt
+            scan.rs
