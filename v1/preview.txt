@@ -1,44 +1,44 @@
 untrusted comment: signature from rsign secret key
-RUTMWmsIQPL9MY2sn7hgwMptF+si0pPvDpvfsJTVArzXE6yFmT/WtL7YfROudlhwXK/QGF+hAvLQXHV1V1P+w6hoDc4ykOGJ7w8=
-trusted comment: timestamp:1798853693
-aI8FfCEg/cZhi0BErQ/e+P94pIfwyEo3G8DUvC9ge1VANoaMXu2QeUeAIis6nBMQKBhzdBs2bLargCd7uHvCDQ==
+RUTMWmsIQPL9MQpSr+pacr588l0smYb70UIy1pRd29jpleVUj4bbv/3sNkVGxIRUo1XKoTs6Uv+01ZTdX4nfK1Z9nClr8ROb5Ak=
+trusted comment: timestamp:1798863605
+Ur/RaqFZ1exKQ3vEOe1ogssoPSNe3+3pxalNFzTX8rI1xJzr2Au8PMOojfoCkkrX5vXz4Z+gMbghp8h3kfOIDg==
 {
   "product": "sanderling",
   "channel": "preview",
-  "version": "0.1.0-preview.32",
-  "is_urgent": false,
+  "version": "0.1.0-preview.33",
+  "is_urgent": true,
   "oldest_safe": "0.1.0-preview.7",
-  "expires": 1806629693,
+  "expires": 1806639605,
   "packages": {
     "linux-arm64-appimage": {
-      "url": "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.32/sanderling-0.1.0-preview.32-aarch64.AppImage",
-      "size": 63785480,
-      "sha256": "1281e7227aa6f96794af1910707865f256f0f267f366127ff0ca0c0fa8638a09"
+      "url": "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.33/sanderling-0.1.0-preview.33-aarch64.AppImage",
+      "size": 66566664,
+      "sha256": "bf255279f84fcf72af7956d9507c61201e04d7bd0df6f5ee2ff8c9c7b4b60b4a"
     },
     "linux-x64-appimage": {
-      "url": "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.32/sanderling-0.1.0-preview.32-x86_64.AppImage",
-      "size": 70224376,
-      "sha256": "a2af845027f61822afd170fe04dfccd8a0915cb36466d563d247428c44dd57df"
+      "url": "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.33/sanderling-0.1.0-preview.33-x86_64.AppImage",
+      "size": 73824760,
+      "sha256": "af41baf4ac5cc857d746b8abb0906dd869a817a4a2157e49fe5adf35aa52b190"
     },
     "macos-arm64": {
-      "url": "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.32/sanderling-0.1.0-preview.32-macos-arm64.tar.zst",
-      "size": 49257294,
-      "sha256": "42bb5508cd6c301407653a1b09740921fea57a0b351240ce7bf55ecd30dd7913"
+      "url": "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.33/sanderling-0.1.0-preview.33-macos-arm64.tar.zst",
+      "size": 51447364,
+      "sha256": "2b4f8d9783aff6ad1ce0dbb7d32246a324ffc0d734d0a2317fe7f1b4665493ce"
     },
     "macos-x64": {
-      "url": "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.32/sanderling-0.1.0-preview.32-macos-x64.tar.zst",
-      "size": 55874369,
-      "sha256": "042f896b1e1273b130e1fb665a24870717533b5acc0b55d1db91c6fd2e5f8cc6"
+      "url": "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.33/sanderling-0.1.0-preview.33-macos-x64.tar.zst",
+      "size": 58676939,
+      "sha256": "1a82c07387d207cb06be7650e79e8af1dd043ab14875223f11fbd60828259d16"
     },
     "windows-arm64": {
-      "url": "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.32/sanderling-0.1.0-preview.32-windows-arm64.tar.zst",
-      "size": 51773606,
-      "sha256": "6e3b7fa431373e2e3c60d55b9374d08d4cc0083da36889e8a518e00180a096a1"
+      "url": "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.33/sanderling-0.1.0-preview.33-windows-arm64.tar.zst",
+      "size": 54589393,
+      "sha256": "c3fb0c51495fd9860862f60aa152392fe0c0c1a86adb86c431cf831f0bb61b6c"
     },
     "windows-x64": {
-      "url": "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.32/sanderling-0.1.0-preview.32-windows-x64.tar.zst",
-      "size": 55791726,
-      "sha256": "99deaddb84e02569a16c85af20d5496e5088f5877f472cf50860eaab6355ac95"
+      "url": "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.33/sanderling-0.1.0-preview.33-windows-x64.tar.zst",
+      "size": 58781577,
+      "sha256": "898d1b66f5f55c2d8ca44d8aa9cfab45638a0fc02138513857ecf74cda9d8327"
     }
   }
 }
