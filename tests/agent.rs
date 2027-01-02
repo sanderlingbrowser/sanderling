@@ -351,6 +351,16 @@ fn hot_callers_follow_target_changes_and_unwind() {
 }
 
 #[test]
+fn native_loops_follow_the_current_callback_and_realm() {
+    let site = serve(None);
+    let mut agent = Agent::start();
+    agent.call("open", json!({ "url": format!("{}/frame", site.address) })).unwrap();
+    let script = include_str!("j8-twin-callback.js");
+    let answer = agent.call("evaluate", json!({ "script": script })).unwrap();
+    has(&answer, &["twin callbacks ok"]);
+}
+
+#[test]
 fn geometry_reads_follow_ancestor_mutations() {
     let site = serve(None);
     let mut agent = Agent::start();
