@@ -15,6 +15,10 @@
     check(changed[last] === 87 && changed.extra === 42);
     check(JSON.stringify(JSON.parse('{"k0":1}')) === '{"k0":1}');
   }
+  const wide = {};
+  for (let i = 0; i < 80; ++i) wide["k" + i] = i;
+  const mixed = JSON.parse("[" + JSON.stringify(wide) + ',{"k0":[{"k0":1}],"tail":2}]');
+  check(mixed[0].k79 === 79 && mixed[1].k0[0].k0 === 1 && mixed[1].tail === 2);
   const escaped = '{"a\\\\n":1,"b\\\"c":2,"line\\nbreak":3}';
   check(JSON.stringify(JSON.parse(escaped)) === escaped);
   for (const invalid of ['{"line\nbreak":1}', '{"a\\q":1}', '{"k0":1,}', '{"k0":}']) {

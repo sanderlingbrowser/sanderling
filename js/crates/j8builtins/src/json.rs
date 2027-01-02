@@ -326,20 +326,19 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
             return Ok(None);
         }
         let mut small = self.small_record.take_if(|_| n <= SMALL_RECORD);
-        let mut heap = Vec::new();
-        let items = if let Some(buf) = small.as_deref_mut() {
-            &mut buf[..n]
-        } else {
-            heap = self.spare_items.pop().unwrap_or_default();
-            heap.resize(n, Value::Undefined);
-            &mut heap[..]
-        };
+        let mut heap = if small.is_none() { self.spare_items.pop().unwrap_or_default() } else { Vec::new() };
+        heap.clear();
         let mut count = 0;
         let ended = loop {
             self.pos += shape.key(count).len() + 2;
             self.skip_ws();
             self.expect(b':', "expected ':'")?;
-            items[count] = self.value()?;
+            let value = self.value()?;
+            if let Some(buf) = small.as_deref_mut() {
+                buf[count] = value;
+            } else {
+                heap.push(value);
+            }
             count += 1;
             match self.peek() {
                 Some(b',') => self.pos += 1,
@@ -351,7 +350,7 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
                 break false;
             }
         };
-        let items = &items[..count];
+        let items = small.as_deref().map_or(heap.as_slice(), |buf| &buf[..count]);
         let o = if ended && count == n {
             let o = self.a.object_with(n);
             o.fill(self.a.mc, shape, items.iter().map(|&v| Slot::Data(v)));
