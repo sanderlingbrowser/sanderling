@@ -1,0 +1,108 @@
+name: Compare JSON record templates on repeated and distinct reports
+on:
+  push:
+    branches: [bench/pr9-package-proof33]
+    paths: [.github/workflows/measure-pr9-json-streams33.yml, tools/measure_pr9_json_streams33.py]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        worker: [0, 1, 2]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: tools
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: a97d18ddbafd65204e884d0914865c4850803d6a
+          path: base
+          sparse-checkout: |
+            tools
+            metrics
+            tests
+            pages
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 4bf2a66ae6059881b3c16b1ec24bb4736acb50af
+          path: batches
+          sparse-checkout: tools
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: f4dd469808f1772f008d60ae331d4b0b45b645da
+          path: product
+          sparse-checkout: |
+            tests
+            lists
+            packaging
+          persist-credentials: false
+      - name: Stage and check both source-matched native packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p results engines/{parent,template,jit}
+          stage() {
+            name="$1" id="$2" archive_sha="$3" elf="$4" revision="$5"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$name.zip"
+            echo "$archive_sha  $name.zip" | sha256sum -c -
+            unzip -q "$name.zip" -d "engines/$name"
+            (
+              cd "engines/$name"
+              test "$(cat revision.txt)" = "$revision"
+              sha256sum -c builds.sha256
+              echo "$elf  sanderling" | sha256sum -c -
+              chmod +x sanderling
+              cp -r ../../product/lists .
+              mkdir extensions
+              cp ../../product/packaging/extensions.txt extensions/README.txt
+              test ! -f lists/compiled-v1.bin
+              sha256sum sanderling lists/*.txt extensions/README.txt > "../../results/$name-files.sha256"
+            )
+          }
+          stage parent 18452111205 ad3b4188592b065ecd536d8689a8b8c66372be9b2f3daf9c7f9e9c19655ddc92 2f9ca132b4b0d8952b9ba31e3785de5b12d93ea0cfafba3fff8d053e75925c59 4718ab0cd35b6c95b354b792460b8c771018e6a8
+          stage jit 18458082194 73a8ec7f4ea8f1f1f723f45c1f0ec36004a48fec3b1fe28aaa5e42165407ef76 69e937aa74d230aa4e70e42d1617456dfaeb9f5faa813f0978b9ac462224e752 472b06c69460b03c77a2ad0d2c88f76929bf1a2c
+          stage template 18458580423 4d2d3e34d944523f56164252adaa9ccee5bad656c79a764daf8ff30364ce7ef6 f8871a08f85c321f44de4ee243a3335c3d98e484db2da2a90db62fc4d4ef90fb f4dd469808f1772f008d60ae331d4b0b45b645da
+          cmp <(tail -n+2 results/parent-files.sha256) <(tail -n+2 results/template-files.sha256)
+          cmp <(tail -n+2 results/parent-files.sha256) <(tail -n+2 results/jit-files.sha256)
+          cp batches/tools/pr9_report_batches33.py base/tools/
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+      - name: Check exact semantics and run twelve paired fresh-process blocks per page
+        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -uB harness/tools/measure_pr9_json_streams33.py ${{ matrix.worker }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr9-json-stream-host-${{ matrix.worker }}
+          path: results/
+          if-no-files-found: error
+          retention-days: 21
+  summary:
+    needs: compare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: receipts
+          pattern: pr9-json-stream-host-*
+      - run: python3 -B tools/measure_pr9_json_streams33.py summary
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pr9-json-paired-streams
+          path: receipts/paired-streams.json
+          if-no-files-found: error
+          retention-days: 21
