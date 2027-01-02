@@ -859,19 +859,21 @@ impl Regexps {
         places.push(at);
         let start = places.partition_point(|&at| at < from);
         let there = |r: core::ops::Range<usize>| places[r.start]..places[r.end];
-        let found = Self::quickly(c, &points, start, false, None, stop, |r, room| (there(r), room.groups().map(|g| g.map(there)).collect()))?;
+        let found = Self::quickly::<true, _, _>(c, &points, start, false, None, stop, |r, room| (there(r), room.groups().map(|g| g.map(there)).collect()))?;
         Ok(found.map(|found| found.map(|(range, groups)| c.regex().matched(range, groups))))
     }
 
     /// Searches with the program for single units: `take` gets the match and its groups. None if there is no such program, or the search took more
     /// than `steps`.
-    fn quickly<U: regress::fast::Unit, R>(
+    fn quickly<const CAPTURES: bool, U: regress::fast::Unit, R>(
         c: &Compiled, units: &[U], start: usize, here: bool, steps: Option<u32>, stop: &Termination, take: impl FnOnce(core::ops::Range<usize>, &regress::fast::Room) -> R,
     ) -> Result<Option<Option<R>>, Error> {
         thread_local!(static ROOM: core::cell::Cell<Option<Box<regress::fast::Room>>> = const { core::cell::Cell::new(None) });
         let Some(fast) = c.fast() else { return Ok(None) };
         let mut room = ROOM.take().unwrap_or_default();
-        let found = match fast.find(units, start, here, &mut room, steps, &|| stop.observe()) {
+        let watch = || stop.observe();
+        let found = if CAPTURES { fast.find(units, start, here, &mut room, steps, &watch) } else { fast.find_span(units, start, here, &mut room, steps, &watch) };
+        let found = match found {
             Ok(found) => Ok(Some(found.map(|r| take(r, &room)))),
             Err(regress::fast::Left::Steps) => Ok(None),
             Err(regress::fast::Left::Halt(halt)) => Err(Self::halted(halt)),
@@ -894,7 +896,7 @@ impl Regexps {
     fn find(c: &Compiled, units: &[u16], start: usize, here: bool, stop: &Termination) -> Result<Option<Found>, Error> {
         if !c.unicode() {
             Self::awake(stop)?;
-            if let Some(found) = Self::quickly(c, units, start, here, None, stop, |r, room| (r, room.groups().collect()))? {
+            if let Some(found) = Self::quickly::<true, _, _>(c, units, start, here, None, stop, |r, room| (r, room.groups().collect()))? {
                 return Ok(found.map(|(range, groups)| Self::found(c, range, groups)));
             }
         }
@@ -903,7 +905,7 @@ impl Regexps {
     }
 
     /// As [`Self::find`] in ASCII, for whom `take` and `other` tell the rest of a match from.
-    fn seek_ascii<R>(
+    fn seek_ascii<const CAPTURES: bool, R>(
         c: &Compiled, s: &str, start: usize, here: bool, stop: &Termination, take: impl Fn(core::ops::Range<usize>, &regress::fast::Room) -> R,
         other: impl Fn(core::ops::Range<usize>, Vec<Option<core::ops::Range<usize>>>) -> R, dfa: impl Fn(&crate::dfa::Dfa) -> Option<(core::ops::Range<usize>, R)>,
     ) -> Result<Option<R>, Error> {
@@ -918,7 +920,7 @@ impl Regexps {
             Some(None) => {}
             Some(Some(d)) if much() => return Ok(kept(d)),
             _ => {
-                if let Some(found) = Self::quickly(c, units, start, here, Some(Compiled::STEPS), stop, &take)? {
+                if let Some(found) = Self::quickly::<CAPTURES, _, _>(c, units, start, here, Some(Compiled::STEPS), stop, &take)? {
                     return Ok(found);
                 }
                 if let Some(d) = c.dfa() {
@@ -928,7 +930,7 @@ impl Regexps {
                 }
             }
         }
-        if let Some(found) = Self::quickly(c, units, start, here, None, stop, &take)? {
+        if let Some(found) = Self::quickly::<CAPTURES, _, _>(c, units, start, here, None, stop, &take)? {
             return Ok(found);
         }
         let found = c.regex().first_from(s, start, &|| stop.observe()).map_err(Self::halted)?.filter(|m| !here || m.range.start == start);
@@ -947,7 +949,7 @@ impl Regexps {
             return Ok(Self::atom_at(atom, s, start, here).map(|range| Found { range, groups: Vec::new(), named: Vec::new() }));
         }
         let take = |r, room: &regress::fast::Room| Self::found(c, r, room.groups().collect());
-        Self::seek_ascii(c, s, start, here, stop, take, |r, groups| Self::found(c, r, groups), |d| d.find(s, start).map(|(r, groups)| (r.clone(), Self::found(c, r, groups))))
+        Self::seek_ascii::<true, _>(c, s, start, here, stop, take, |r, groups| Self::found(c, r, groups), |d| d.find(s, start).map(|(r, groups)| (r.clone(), Self::found(c, r, groups))))
     }
 
     fn span(c: &Compiled, s: &str, start: usize, here: bool, stop: &Termination) -> Result<Option<core::ops::Range<usize>>, Error> {
@@ -958,7 +960,7 @@ impl Regexps {
         if let Some(atom) = &c.atom {
             return Ok(Self::atom_at(atom, s, start, here));
         }
-        Self::seek_ascii(c, s, start, here, stop, |r, _| r, |r, _| r, |d| d.find_at(s, start).map(|r| (r.clone(), r)))
+        Self::seek_ascii::<false, _>(c, s, start, here, stop, |r, _| r, |r, _| r, |d| d.find_at(s, start).map(|r| (r.clone(), r)))
     }
 
     fn text<'scope>(a: &Scope<'scope, '_>, units: &[u16], r: Option<core::ops::Range<usize>>) -> Value<'scope> {
@@ -1396,7 +1398,7 @@ impl Regexps {
             Units::Wide(w) => {
                 if !c.unicode() {
                     Self::awake(stop)?;
-                    if let Some(found) = Self::quickly(c, w, start, here, None, stop, |r, _| r)? {
+                    if let Some(found) = Self::quickly::<true, _, _>(c, w, start, here, None, stop, |r, _| r)? {
                         return Ok(found);
                     }
                 }

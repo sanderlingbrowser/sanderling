@@ -328,6 +328,7 @@ pub struct Fast {
     start: Start,
     window: Window,
     groups: usize,
+    span_groups: usize,
     loops: usize,
     unicode: bool,
 }
@@ -380,15 +381,20 @@ impl Fast {
 
     /// The first match from the unit `start` on, or if `here` only one that begins there. The groups are in `room` then. `steps`: how many it may take, if there is a limit.
     pub fn find<U: Unit>(&self, units: &[U], start: usize, here: bool, room: &mut Room, steps: Option<u32>, watch: &dyn Fn() -> bool) -> Result<Option<Range<usize>>, Left> {
-        self.search::<U, false>(units, start, here, room, steps, watch)
+        self.search::<U, false>(units, start, here, room, self.groups, steps, watch)
+    }
+
+    /// As [`Self::find`] when only the range will be read, without recording unused groups when possible.
+    pub fn find_span<U: Unit>(&self, units: &[U], start: usize, here: bool, room: &mut Room, steps: Option<u32>, watch: &dyn Fn() -> bool) -> Result<Option<Range<usize>>, Left> {
+        self.search::<U, false>(units, start, here, room, self.span_groups, steps, watch)
     }
 
     /// As [`Self::find`], but no way is tried twice.
     #[cold]
     #[inline(never)]
-    fn noted<U: Unit>(&self, units: &[U], start: usize, here: bool, room: &mut Room, watch: &dyn Fn() -> bool) -> Result<Option<Range<usize>>, Left> {
+    fn noted<U: Unit>(&self, units: &[U], start: usize, here: bool, room: &mut Room, groups: usize, watch: &dyn Fn() -> bool) -> Result<Option<Range<usize>>, Left> {
         room.tried = Some(Box::new(self.tried(units.len())));
-        let found = self.search::<U, true>(units, start, here, room, None, watch);
+        let found = self.search::<U, true>(units, start, here, room, groups, None, watch);
         room.tried = None;
         found
     }
@@ -397,7 +403,7 @@ impl Fast {
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     fn search<U: Unit, const NOTES: bool>(
-        &self, units: &[U], start: usize, here: bool, room: &mut Room, steps: Option<u32>, watch: &dyn Fn() -> bool,
+        &self, units: &[U], start: usize, here: bool, room: &mut Room, groups: usize, steps: Option<u32>, watch: &dyn Fn() -> bool,
     ) -> Result<Option<Range<usize>>, Left> {
         if start > units.len() || here && self.start.anchored && start != 0 {
             return Ok(None);
@@ -407,7 +413,7 @@ impl Fast {
         room.spent = 0;
         room.back.clear();
         room.groups.clear();
-        room.groups.resize(self.groups, [NONE; 2]);
+        room.groups.resize(groups, [NONE; 2]);
         room.loops.clear();
         room.loops.resize(self.loops, [0; 2]);
         let mut run = Run { fast: self, units, room, steps: 0, most: steps.unwrap_or(u32::MAX), next: steps.unwrap_or(STEPS).min(STEPS), left: None, watch };
@@ -428,7 +434,7 @@ impl Fast {
                 break run.left.unwrap_or(Left::Steps);
             }
         };
-        if !NOTES && steps.is_none() && left == Left::Steps { self.noted(units, at, here, room, watch) } else { Err(left) }
+        if !NOTES && steps.is_none() && left == Left::Steps { self.noted(units, at, here, room, groups, watch) } else { Err(left) }
     }
 }
 
@@ -778,23 +784,24 @@ impl<U: Unit> Run<'_, U> {
                     false
                 }
                 &Op::Open(id) => {
-                    let held = &mut self.room.groups[id as usize];
-                    let [start, end] = *held;
-                    *held = if FORWARD { [pos as u32, NONE] } else { [NONE, pos as u32] };
-                    // With no way back there is nothing to undo.
-                    if self.room.back.len() > base {
-                        self.room.back.push(Back::Group { id, start, end });
+                    if let Some(held) = self.room.groups.get_mut(id as usize) {
+                        let [start, end] = *held;
+                        *held = if FORWARD { [pos as u32, NONE] } else { [NONE, pos as u32] };
+                        if self.room.back.len() > base {
+                            self.room.back.push(Back::Group { id, start, end });
+                        }
                     }
                     true
                 }
                 &Op::Close(id) => {
-                    self.room.groups[id as usize][usize::from(FORWARD)] = pos as u32;
+                    if let Some(held) = self.room.groups.get_mut(id as usize) {
+                        held[usize::from(FORWARD)] = pos as u32;
+                    }
                     true
                 }
                 &Op::Reset(id) => {
-                    let held = &mut self.room.groups[id as usize];
-                    let [start, end] = *held;
-                    if [start, end] != [NONE; 2] {
+                    if let Some(held) = self.room.groups.get_mut(id as usize) && *held != [NONE; 2] {
+                        let [start, end] = *held;
                         *held = [NONE; 2];
                         if self.room.back.len() > base {
                             self.room.back.push(Back::Group { id, start, end });
@@ -1131,7 +1138,20 @@ impl<'a> Maker<'a> {
             }
         }
         ops.shrink_to_fit();
-        Some(Fast { ops, classes: self.classes, text, start: self.re.start.clone(), window, groups: self.re.groups as usize, loops: self.re.loops as usize, unicode: self.re.flags.unicode })
+        let groups = self.re.groups as usize;
+        // In this subset no instruction reads a capture. Each branch advances and each compound loop can take its
+        // body at most once. Each instruction can leave at most four undo records on one path, including the loop
+        // count and its possible next round. Dropping group records cannot mask the backtracking stack limit.
+        const _: () = assert!(4 * LONGEST < MOST_BACKS);
+        let discard = groups != 0 && ops.iter().enumerate().all(|(at, op)| match op {
+            Op::BackRef { .. } | Op::Look { .. } => false,
+            Op::Loop { max, .. } => *max <= 1,
+            Op::Jump(to) => *to as usize > at,
+            Op::Alt { a, b, .. } => *a as usize > at && *b as usize > at,
+            _ => true,
+        });
+        let span_groups = if discard { 0 } else { groups };
+        Some(Fast { ops, classes: self.classes, text, start: self.re.start.clone(), window, groups, span_groups, loops: self.re.loops as usize, unicode: self.re.flags.unicode })
     }
 
     fn part(&self, a: usize, b: usize) -> Op {
@@ -1166,17 +1186,44 @@ mod tests {
             let here = fast.find(&units, from, true, &mut room, None, &|| false).expect("nobody stops it").map(|r| (r, room.groups().collect::<Vec<_>>()));
             assert_eq!(here, expected.clone().filter(|(r, _)| r.start == from), "/{pattern}/{flags} at {from} in {text:?}");
             for here in [false, true] {
-                let noted = fast.noted(&units, from, here, &mut room, &|| false).expect("nobody stops it").map(|r| (r, room.groups().collect::<Vec<_>>()));
+                let noted = fast.noted(&units, from, here, &mut room, fast.groups, &|| false).expect("nobody stops it").map(|r| (r, room.groups().collect::<Vec<_>>()));
                 assert_eq!(noted, expected.clone().filter(|(r, _)| !here || r.start == from), "/{pattern}/{flags} in {text:?} from {from} with notes");
             }
             if text.is_ascii() {
                 let found = fast.find(text.as_bytes(), from, false, &mut room, None, &|| false).expect("nobody stops it").map(|r| (r, room.groups().collect::<Vec<_>>()));
                 assert_eq!(found, expected, "/{pattern}/{flags} in the bytes {text:?} from {from}");
+                let span = fast.find_span(text.as_bytes(), from, false, &mut room, None, &|| false).expect("nobody stops it");
+                assert_eq!(span, expected.as_ref().map(|(r, _)| r.clone()), "/{pattern}/{flags} span in {text:?} from {from}");
             }
         }
     }
 
     struct Dice(u64);
+
+    #[test]
+    fn span_preserves_captures_when_referenced_and_obeys_the_same_limits() {
+        for source in [r"(a)\1", "(?=(a))a", "(a+)+"] {
+            let fast = Fast::new(&Regex::new(source).unwrap()).unwrap();
+            assert_ne!(fast.span_groups, 0, "{source}");
+        }
+        let source = r"^\d{1,3}\.\d{1,3}\.\d{1,3}(-(preview|beta|rc)\.\d{1,3})?$";
+        let fast = Fast::new(&Regex::new(source).unwrap()).unwrap();
+        assert_eq!(fast.span_groups, 0);
+        for text in ["0.1.0", "27.3.111-beta.3", "a.1.0", "0.1.0-rc."] {
+            for limit in [None, Some(1), Some(2), Some(3), Some(16)] {
+                let mut room = Room::default();
+                let full = fast.find(text.as_bytes(), 0, true, &mut room, limit, &|| false);
+                assert_eq!(full, fast.find_span(text.as_bytes(), 0, true, &mut room, limit, &|| false));
+            }
+        }
+        let fast = Fast::new(&Regex::new("^(a+)(x|y)$").unwrap()).unwrap();
+        assert_eq!(fast.span_groups, 0);
+        let text = "a".repeat(200_000) + "z";
+        let mut room = Room::default();
+        let interrupted = fast.find(text.as_bytes(), 0, true, &mut room, None, &|| true);
+        assert_eq!(interrupted, Err(super::Left::Halt(crate::Halt::Stopped)));
+        assert_eq!(interrupted, fast.find_span(text.as_bytes(), 0, true, &mut room, None, &|| true));
+    }
 
     impl Dice {
         fn roll(&mut self, sides: usize) -> usize {
