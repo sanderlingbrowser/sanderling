@@ -137,7 +137,13 @@ impl Tier for Cranelift {
         /// What matters less counts as so many times as much work: that of a thread nobody waits for, and better code for what has some.
         const LATER: usize = 4;
         let key = job.key();
-        let insns = job.source.code.insns.len() + job.callees.iter().map(|c| c.source.code.insns.len()).sum::<usize>();
+        // The first page-local job can cover several calls on each turn of a hot loop.
+        // Queue it by the caller's size so that inlining a helper does not push it behind
+        // the same caller compiled alone. Background work still pays for the whole job.
+        let mut insns = job.source.code.insns.len();
+        if self.behind || job.again || job.shelf.is_some() {
+            insns += job.callees.iter().map(|c| c.source.code.insns.len()).sum::<usize>();
+        }
         let work = insns * if self.behind { LATER } else { 1 } * if job.again { LATER } else { 1 };
         let better = job.again;
         let job: Job = Box::new(move |c: &mut Compiler, batch: &mut Batch| {
