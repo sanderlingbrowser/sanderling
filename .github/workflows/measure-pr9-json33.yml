@@ -1,4 +1,4 @@
-name: Compare PR 9 nested JSON transitions on Preview 33
+name: Compare corrected nested JSON transitions with both PR 9 controls
 concurrency:
   group: bench-pr9-nested-json
   cancel-in-progress: true
