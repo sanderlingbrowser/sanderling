@@ -1,0 +1,14 @@
+name: Build PR 9 weak intrinsic identity for enumeration counts
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/build-pr9-weak33.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '33'
+      revision: 81c223fbeaa55adc6fbc4f1a35da9b2accf82df6
+      artifact: linux-pr9-weak33
