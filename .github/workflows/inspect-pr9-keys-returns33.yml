@@ -1,0 +1,63 @@
+name: Observe the final enumeration helper on the original report page
+on:
+  push:
+    branches: [bench/pr9-keys-sites33]
+    paths: [.github/workflows/inspect-pr9-keys-returns33.yml, tools/inspect_pr9_keys_returns.py]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  observe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            tools
+            lists
+            packaging
+            tests
+            pages
+            metrics
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 9701ee582e1f660271a0f2a113e5c8842d79b56c
+          path: product
+          sparse-checkout: tests
+      - name: Install the release runtime and locate Linux perf
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+          find_perf() {
+            for p in /usr/lib/linux-tools/*/perf /usr/lib/linux-tools-*/perf /usr/lib/linux-azure-tools-*/perf; do
+              if [[ -x "$p" ]] && "$p" --version >/dev/null; then readlink -f "$p"; return 0; fi
+            done
+            return 1
+          }
+          if ! perf=$(find_perf); then
+            sudo apt-get install -y --no-install-recommends linux-tools-generic
+            perf=$(find_perf)
+          fi
+          test "$(stat -c %u "$perf")" = 0
+          sudo -n "$perf" stat -e cpu-clock:u -- true 2> /tmp/pr9-perf-stat.txt
+          "$perf" --version > /tmp/pr9-perf-version.txt
+          echo "PERF=$perf" >> "$GITHUB_ENV"
+      - name: Compare the original fixture and record helper results outside timed jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FINAL_RUN: '53263270735'
+          FINAL_ARTIFACT: linux-pr9-enumfinal33
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          xvfb-run -a -s '-screen 0 1440x1000x24' python3 -Bu tools/inspect_pr9_keys_returns.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr9-enumeration-returns33
+          path: receipt
+          retention-days: 14
