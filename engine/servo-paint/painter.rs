@@ -204,6 +204,8 @@ pub(crate) struct Painter {
     is_frame_after_release_built: Arc<AtomicBool>,
     /// Added for Sanderling: whether the user will see pages here. See [`Self::warm_up`].
     pub(crate) wants_warm_up: bool,
+    /// For an opt-in offscreen context, stop deferring permanently on first capture.
+    defer_composite: bool,
 
     /// The GL bindings for webrender
     webrender_gl: Rc<dyn gleam::gl::Gl>,
@@ -358,6 +360,7 @@ impl Painter {
             embedder_to_constellation_sender,
             fonts_of: Default::default(),
             webview_renderers: Default::default(),
+            defer_composite: rendering_context.defer_composite() && webrender_renderer.is_some(),
             rendering_context,
             left: 0,
             needs_repaint: Cell::default(),
@@ -652,17 +655,27 @@ impl Painter {
                     renderer.update();
                 }
 
-                // Paint the scene.
-                // TODO(gw): Take notice of any errors the renderer returns!
-                self.clear_background();
-                if let Some(renderer) = self.webrender_renderer.as_mut() {
-                    // Changed for Sanderling: up to the right edge of the page.
-                    let mut size = self.rendering_context.size2d().to_i32();
-                    size.width += self.left;
-                    renderer.render(size, 0 /* buffer_age */).ok();
+                // Keep renderer.update() above for scene changes and required
+                // intermediate targets. Only the final framebuffer is optional.
+                if self.defer_composite && self.screenshot_taker.has_requests() {
+                    self.defer_composite = false;
+                    if let Some(renderer) = self.webrender_renderer.as_mut() {
+                        renderer.force_redraw();
+                    }
                 }
-                if let Api::Apart(link) = &mut self.webrender_api {
-                    link.show(&*self.rendering_context, &self.webgl_importer);
+                if !self.defer_composite {
+                    // Paint the scene.
+                    // TODO(gw): Take notice of any errors the renderer returns!
+                    self.clear_background();
+                    if let Some(renderer) = self.webrender_renderer.as_mut() {
+                        // Changed for Sanderling: up to the right edge of the page.
+                        let mut size = self.rendering_context.size2d().to_i32();
+                        size.width += self.left;
+                        renderer.render(size, 0 /* buffer_age */).ok();
+                    }
+                    if let Api::Apart(link) = &mut self.webrender_api {
+                        link.show(&*self.rendering_context, &self.webgl_importer);
+                    }
                 }
             }
         );
