@@ -83,4 +83,14 @@ A separate instrumented binary counted short named reads in the interpreter. For
 | Speedometer React TodoMVC startup | 3,284 | 1,586 | 1,302 |
 | Speedometer Vue TodoMVC startup | 8,620 | 4,024 | 2,512 |
 
-The browser executed the original application scripts, including the three pinned Speedometer builds. A load listener requested the count. Compiler instrumentation can change the time spent in each JIT tier. These counts measure exposure to the path. The ordinary build provides the timing comparison when one is run.
+The browser executed the original application scripts, including the three pinned Speedometer builds. A load listener requested the count. Compiler instrumentation can change the time spent in each JIT tier. These counts measure exposure to the path.
+
+Three GitHub Linux VMs then loaded the original pricing page with the four ordinary packages. Each ran twelve scored blocks in balanced order. Every build occupied every position three times per worker. The 95% intervals below use the three independent workers' median within-block log ratios. Negative percentages mean the trial took less time. [Original 144 scored visits](https://github.com/sanderlingbrowser/sanderling/actions/runs/53260007579) · [Verified report and raw data](https://github.com/sanderlingbrowser/sanderling/actions/runs/53260571654/artifacts/18449454147)
+
+| Fixed-position trial relative to | Cold pricing calls | Warm pricing calls | Page load |
+| --- | ---: | ---: | ---: |
+| Merge | −6.0% [−17.7, +7.4] | +0.7% [−2.1, +3.7] | +0.2% [−3.6, +4.0] |
+| Shipped Preview 33 | +1.1% [−9.0, +12.4] | −1.0% [−4.2, +2.3] | +2.5% [−0.3, +5.4] |
+| Current PR | +24.1% [+20.2, +28.1] | +11.2% [−1.6, +25.7] | +16.0% [+13.7, +18.3] |
+
+The fixed-position trial did not reduce overall pricing load in this screen. Its cold-call estimate favored the trial on each worker, with a wide interval. The source remains a staging experiment.
