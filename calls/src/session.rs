@@ -48,6 +48,8 @@ pub struct Transceiver {
     preferences: Vec<Codec>,
     ssrc: u32,
     again: u32,
+    /// The same for the other simulcast encodings, in their order.
+    more: Vec<(u32, u32)>,
     /// Stopped, and both sides know it.
     gone: bool,
 }
@@ -99,7 +101,8 @@ pub struct AgreedSection {
     pub direction: Direction,
     pub ssrc: u32,
     pub again: Option<u32>,
-    pub rids: Vec<Arc<str>>,
+    /// Each with its source and the one that repeats lost packets. Empty without simulcast.
+    pub rids: Vec<(Arc<str>, u32, Option<u32>)>,
 }
 
 /// Orders to the calls thread.
@@ -350,6 +353,7 @@ impl Session {
             preferences: Vec::new(),
             ssrc: random_u32().max(1),
             again: random_u32().max(1),
+            more: (1..MOST_ENCODINGS).map(|_| (random_u32().max(1), random_u32().max(1))).collect(),
             gone: false,
         };
         self.transceivers.push(made);
@@ -1555,16 +1559,20 @@ impl Session {
                         );
                         if !dead {
                             group.push(mid_for_packets(&slot.mid));
+                            let has_again = codecs.iter().any(|(_, theirs)| theirs.again.is_some());
                             sections.push(AgreedSection {
                                 mid: slot.mid.clone(),
                                 kind,
                                 direction,
                                 ssrc: transceiver.ssrc,
-                                again: codecs
-                                    .iter()
-                                    .any(|(_, theirs)| theirs.again.is_some())
-                                    .then_some(transceiver.again),
-                                rids,
+                                again: has_again.then_some(transceiver.again),
+                                rids: rids
+                                    .into_iter()
+                                    .map(|rid| {
+                                        let (ssrc, again) = transceiver.sources_of(&rid);
+                                        (rid, ssrc, has_again.then_some(again))
+                                    })
+                                    .collect(),
                             });
                         }
                     }
@@ -2017,16 +2025,23 @@ impl Session {
                 _ = write!(text, "a=rid:{rid} send\r\n");
             }
             _ = write!(text, "a=simulcast:send {}\r\n", rids.join(";"));
-            return;
         }
-        let Transceiver { ssrc, again, .. } = transceiver;
+        // With simulcast the names would be enough, and Chromium leaves it at that. But Google Meet
+        // takes a section without sources for one that has no camera.
+        let sources = match rids.is_empty() {
+            true => vec![(transceiver.ssrc, transceiver.again)],
+            false => rids.iter().map(|rid| transceiver.sources_of(rid)).collect(),
+        };
         let has_again = codecs.iter().map(numbers).any(|(_, again)| again.is_some());
         if has_again {
-            _ = write!(text, "a=ssrc-group:FID {ssrc} {again}\r\n");
+            for (ssrc, again) in &sources {
+                _ = write!(text, "a=ssrc-group:FID {ssrc} {again}\r\n");
+            }
         }
         let stream = transceiver.streams.first().map_or("-", String::as_str);
-        for ssrc in [Some(ssrc), has_again.then_some(again)]
-            .into_iter()
+        for ssrc in sources
+            .iter()
+            .flat_map(|(ssrc, again)| [Some(ssrc), has_again.then_some(again)])
             .flatten()
         {
             _ = write!(text, "a=ssrc:{ssrc} cname:{}\r\n", self.id);
@@ -2047,6 +2062,13 @@ struct Written<'a> {
 }
 
 impl Transceiver {
+    /// The source of a simulcast encoding, and the one that repeats its lost packets.
+    fn sources_of(&self, rid: &str) -> (u32, u32) {
+        let index = self.encodings.iter().position(|other| other.rid.as_deref() == Some(rid));
+        let more = index.and_then(|index| index.checked_sub(1)).and_then(|index| self.more.get(index));
+        more.copied().unwrap_or((self.ssrc, self.again))
+    }
+
     fn offered_rids(&self) -> Vec<Arc<str>> {
         if self.encodings.len() < 2 {
             return Vec::new();

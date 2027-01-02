@@ -49,7 +49,7 @@
           <progress id="buffer-bar" class="bufferBar" value="0" max="100"></progress>
           <progress id="progress-bar" class="progressBar" value="0" max="100"></progress>
         </div>
-        <input type="range" id="scrubber" class="scrubber" value="0" min="0" max="100" step="1">
+        <input type="range" id="scrubber" class="scrubber" value="0" min="0" max="100" step="0.1">
       </div>
       <span id="position-duration-box" class="positionDurationBox">
         <span id="position-text">#1</span>
@@ -57,8 +57,24 @@
       </span>
       <button id="mute-button" class="button muteButton"></button>
       <input type="range" id="volume-level" class="volumeLevel" value="100" min="0" max="100" step="1">
-      ${isAudioOnly ? "" : '<button id="fullscreen-switch" class="button fullscreenSwitch"></button>'}
+      ${isAudioOnly ? "" : `
+        <button id="subtitles-button" class="button subtitlesButton" title="Subtitles" hidden></button>
+        <button id="small-window-button" class="button smallWindowButton" title="Play in a small window" hidden></button>
+        <button id="fullscreen-switch" class="button fullscreenSwitch"></button>
+      `}
     `;
+  }
+
+  // Sanderling: what the menu calls a track.
+  function trackName(track, index) {
+    if (track.label) {
+      return track.label;
+    }
+    try {
+      return new Intl.DisplayNames(undefined, { type: "language" }).of(track.language);
+    } catch {
+      return track.language || `Track ${index + 1}`;
+    }
   }
 
   function camelCase(str) {
@@ -103,27 +119,11 @@
             }
             return;
           }
-          // Here we handle element removal from DOM.
-          if (mutation.type === "childList") {
-            for (const node of mutation.removedNodes) {
-              if (node === this.media) {
-                this.cleanupDom();
-                this.cleanupCompleteControls();
-                return;
-              }
-            }
-          }
         }
       });
       this.mutationObserver.observe(this.media, {
         attributeFilter: ["controls"]
       });
-      if (this.media.parentNode) {
-        this.mutationObserver.observe(this.media.parentNode, {
-          childList: true
-        });
-      }
-
       this.isAudioOnly = this.media.localName == "audio";
 
       // We also render the shadowtree for cues, which means that the
@@ -159,6 +159,9 @@
         "mute-button",
         "volume-level"
       ];
+      if (!this.isAudioOnly) {
+        elementNames.push("subtitles-button", "small-window-button", "fullscreen-switch");
+      }
 
       // Import elements.
       this.elements = {};
@@ -238,6 +241,23 @@
         { el: this.elements.scrubber, type: "input" },
         { el: this.elements.volumeLevel, type: "input" }
       ];
+      if (!this.isAudioOnly) {
+        // Sanderling: the controls of films, which the script did not know of.
+        for (const el of [
+          this.elements.subtitlesButton,
+          this.elements.smallWindowButton,
+          this.elements.fullscreenSwitch
+        ]) {
+          this.controlEvents.push({ el, type: "click" });
+        }
+        for (const type of ["addtrack", "removetrack", "change"]) {
+          this.controlEvents.push({ el: this.media.textTracks, type });
+        }
+        this.controlEvents.push({ el: this.media, type: "fullscreenchange" });
+        for (const type of ["enterpictureinpicture", "leavepictureinpicture"]) {
+          this.controlEvents.push({ el: this.media, type });
+        }
+      }
 
       this.controlEvents.forEach(({ el, type }) => {
         el.addEventListener(type, this);
@@ -274,6 +294,10 @@
         };
       }
 
+      if (!this.isAudioOnly) {
+        this.updateFilmButtons();
+      }
+
       // Set initial state.
       this.state = this.media.paused ? PAUSED : PLAYING;
       this.onStateChange();
@@ -289,15 +313,9 @@
       this.controlEvents.forEach(({ el, type }) => {
         el.removeEventListener(type, this);
       });
+      this.closeSubtitlesMenu();
       this.root.remove();
       this.root = null;
-    }
-
-    cleanupCompleteControls() {
-      this.mutationObserver.disconnect();
-      this.mutationObserver = null;
-      this.media = null;
-      this.controls = null;
     }
 
     // State change handler
@@ -396,10 +414,30 @@
             case this.elements.fullscreenSwitch:
               this.toggleFullscreen();
               break;
+            case this.elements.subtitlesButton:
+              this.toggleSubtitles();
+              break;
+            case this.elements.smallWindowButton:
+              this.toggleSmallWindow();
+              break;
           }
+          break;
+        case "addtrack":
+        case "removetrack":
+        case "change":
+          this.closeSubtitlesMenu();
+          this.updateFilmButtons();
+          break;
+        case "fullscreenchange":
+        case "enterpictureinpicture":
+        case "leavepictureinpicture":
+          this.updateFilmButtons();
           break;
         case "input":
           switch (event.currentTarget) {
+            case this.elements.scrubber:
+              this.changePosition();
+              break;
             case this.elements.volumeLevel:
               this.changeVolume();
               break;
@@ -456,18 +494,86 @@
     }
 
     toggleFullscreen() {
-      const { fullscreenEnabled, fullscreenElement } = document;
-
-      const isElementFullscreen = fullscreenElement && fullscreenElement === this.media;
-
-      if (fullscreenEnabled && isElementFullscreen) {
-        document.exitFullscreen().then(() => {
-          this.elements.fullscreenSwitch.removeAttribute("fullscreen-active");
-        });
+      if (document.fullscreenElement === this.media) {
+        document.exitFullscreen();
       } else {
-        this.media.requestFullscreen().then(() => {
-          this.elements.fullscreenSwitch.setAttribute("fullscreen-active","");
-        });
+        this.media.requestFullscreen().catch(() => {});
+      }
+    }
+
+    toggleSmallWindow() {
+      if (document.pictureInPictureElement === this.media) {
+        document.exitPictureInPicture();
+      } else {
+        this.media.requestPictureInPicture().catch(() => {});
+      }
+    }
+
+    // Shows which of the buttons for films are of use, and what they do now.
+    updateFilmButtons() {
+      const { subtitlesButton, smallWindowButton, fullscreenSwitch } = this.elements;
+      const tracks = this.subtitles();
+      subtitlesButton.hidden = !tracks.length;
+      subtitlesButton.toggleAttribute("active", tracks.some(track => track.mode == "showing"));
+      smallWindowButton.hidden =
+        !document.pictureInPictureEnabled || this.media.disablePictureInPicture;
+      const isSmall = !!document.pictureInPictureElement
+        && document.pictureInPictureElement === this.media;
+      smallWindowButton.toggleAttribute("active", isSmall);
+      const isFull = document.fullscreenElement === this.media;
+      fullscreenSwitch.toggleAttribute("fullscreen-active", isFull);
+    }
+
+    subtitles() {
+      return Array.from(this.media.textTracks)
+        .filter(track => track.kind == "subtitles" || track.kind == "captions");
+    }
+
+    chooseSubtitles(chosen) {
+      for (const track of this.subtitles()) {
+        track.mode = track === chosen ? "showing" : "disabled";
+      }
+      this.closeSubtitlesMenu();
+    }
+
+    toggleSubtitles() {
+      if (this.menu) {
+        this.closeSubtitlesMenu();
+        return;
+      }
+      const tracks = this.subtitles();
+      if (tracks.length == 1) {
+        this.chooseSubtitles(tracks[0].mode == "showing" ? null : tracks[0]);
+        return;
+      }
+      this.menu = document.createElement("div");
+      this.menu.className = "subtitlesMenu";
+      this.menu.setAttribute("role", "menu");
+      const isOff = !tracks.some(track => track.mode == "showing");
+      const add = (name, track, isChosen) => {
+        const button = document.createElement("button");
+        button.textContent = name;
+        button.setAttribute("role", "menuitemradio");
+        button.setAttribute("aria-checked", isChosen);
+        button.addEventListener("click", () => this.chooseSubtitles(track));
+        this.menu.appendChild(button);
+      };
+      add("Off", null, isOff);
+      tracks.forEach((track, index) => {
+        add(trackName(track, index), track, track.mode == "showing");
+      });
+      this.controls.firstChild.appendChild(this.menu);
+    }
+
+    closeSubtitlesMenu() {
+      this.menu?.remove();
+      this.menu = null;
+    }
+
+    changePosition() {
+      const { duration } = this.media;
+      if (Number.isFinite(duration)) {
+        this.media.currentTime = this.elements.scrubber.value / 100 * duration;
       }
     }
 

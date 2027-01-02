@@ -1,6 +1,12 @@
 // Writes the page down as it is now, as HTML without scripts, so that a second page can be laid out
 // for paper while the first stays as it is. Runs in the page as `(code)()`.
+//
+// The page that shows a PDF file (engine/servo-script/dom/pdf/viewer.js) takes longer, as it draws all
+// pages first. Until it is done, the answer is [pages that are done, pages].
 () => {
+  const pdf = window[Symbol.for("sanderling.pdf")];
+  if (pdf) return pdf.paper();
+
   dispatchEvent(new Event("beforeprint"));
 
   const rulesOf = (sheet) => {

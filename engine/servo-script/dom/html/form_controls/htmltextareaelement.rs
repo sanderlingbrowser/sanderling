@@ -28,6 +28,7 @@ use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::characterdata::CharacterData;
 use crate::dom::document::Document;
 use crate::dom::document_embedder_controls::ControlElement;
 use crate::dom::element::attributes::storage::AttrRef;
@@ -304,6 +305,10 @@ impl TextControlElement for HTMLTextAreaElement {
     fn select_all(&self) {
         self.text_input.borrow_mut().select_all();
         self.maybe_update_shared_selection();
+    }
+
+    fn value_character_data(&self) -> Option<DomRoot<CharacterData>> {
+        self.text_input_widget.borrow().value_character_data()
     }
 
     fn maybe_update_shared_selection(&self) {

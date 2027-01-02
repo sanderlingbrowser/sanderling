@@ -1592,6 +1592,11 @@ impl ElementQueue {
 
 /// <https://html.spec.whatwg.org/multipage/#valid-custom-element-name>
 pub(crate) fn is_valid_custom_element_name(name: &str) -> bool {
+    // The names of HTML's own elements have no '-', and every new element is asked.
+    if !name.as_bytes().contains(&b'-') {
+        return false;
+    }
+
     // Custom elment names must match:
     // PotentialCustomElementName ::= [a-z] (PCENChar)* '-' (PCENChar)*
     let mut chars = name.chars();
@@ -1599,20 +1604,7 @@ pub(crate) fn is_valid_custom_element_name(name: &str) -> bool {
         return false;
     }
 
-    let mut has_dash = false;
-
-    for c in chars {
-        if c == '-' {
-            has_dash = true;
-            continue;
-        }
-
-        if !is_potential_custom_element_char(c) {
-            return false;
-        }
-    }
-
-    if !has_dash {
+    if !chars.all(is_potential_custom_element_char) {
         return false;
     }
 

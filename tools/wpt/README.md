@@ -27,6 +27,8 @@ PROCESSES=4 tools/wpt/run.sh WPT-FOLDER RESULT-FOLDER --test-types testharness -
 
 `RESULT-FOLDER` gets `report.json`, in the format of [wpt.fyi](https://wpt.fyi), and `raw.log` with one line per event. `SANDERLING_WPT` names another program, to compare two versions. `--binary-arg=--pref --binary-arg=NAME` before `--` switches on a preference that the browser still has off, such as `dom_serviceworker_enabled`.
 
+`SANDERLING_WPT_NOTIFICATIONS=1` allows notifications, for the folder `notifications` alone. Tests that first want to be asked cannot run then.
+
 ## Reading the results
 
 - Say how many of the checks inside of the tests pass, and which folders were run. A test whose page stops has fewer checks than it should, so also look at timeouts and errors.

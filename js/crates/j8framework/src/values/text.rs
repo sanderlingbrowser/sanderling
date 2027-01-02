@@ -163,10 +163,36 @@ impl Hash for SmallStr {
 /// How many UTF-16 code units the UTF-8 text `bytes` has: one for every byte that starts a character, and two for those that start with four ones.
 pub(crate) fn units_in(bytes: &[u8]) -> usize {
     const PART: usize = 64;
+    /// One in each byte.
+    const ONES: u64 = u64::MAX / 0xFF;
     let count = |part: &[u8]| part.iter().fold(0_u8, |n, &b| n + u8::from(b & 0xC0 != 0x80) + u8::from(b >= 0xF0));
+    // The same for eight bytes, as one number with the count of each in its byte. Multiplying adds them up in the highest.
+    let count_eight = |part: &[u8; 8]| {
+        let w = u64::from_le_bytes(*part);
+        let goes_on = w >> 7 & !(w >> 6) & ONES;
+        let has_two_units = w >> 7 & w >> 6 & w >> 5 & w >> 4 & ONES;
+        ((ONES - goes_on + has_two_units).wrapping_mul(ONES) >> 56) as usize
+    };
     // At most two for each byte, so that those of a part fit into a byte: the processor then counts many at once.
     let (parts, rest) = bytes.as_chunks::<PART>();
-    parts.iter().map(|part| usize::from(count(part))).sum::<usize>() + usize::from(count(rest))
+    // Most texts are shorter than a part, and what is left after the last is as long as most texts.
+    let (eights, rest) = rest.as_chunks();
+    parts.iter().map(|part| usize::from(count(part))).sum::<usize>() + eights.iter().map(count_eight).sum::<usize>() + usize::from(count(rest))
+}
+
+/// Writes ASCII letters as code units, as many as there is room for.
+fn widen_ascii(to: &mut [MaybeUninit<u16>], from: &[u8]) {
+    const PART: usize = 8;
+    let n = to.len().min(from.len());
+    let ((to, to_rest), (from, from_rest)) = (to[..n].as_chunks_mut::<PART>(), from[..n].as_chunks::<PART>());
+    for (to, from) in to.iter_mut().zip(from) {
+        for (to, &b) in to.iter_mut().zip(from) {
+            to.write(u16::from(b));
+        }
+    }
+    for (to, &b) in to_rest.iter_mut().zip(from_rest) {
+        to.write(u16::from(b));
+    }
 }
 
 /// Writes the code units of `text`, or as many as there is room for. Returns how many.
@@ -533,11 +559,7 @@ impl<'scope> JsStr<'scope> {
         let to = Self::as_units(to);
         let n = to.len().min(from.len());
         match from {
-            Units::Ascii(bytes) => {
-                for (to, &b) in to.iter_mut().zip(bytes) {
-                    to.write(u16::from(b));
-                }
-            }
+            Units::Ascii(bytes) => widen_ascii(to, bytes),
             Units::Wide(units) => {
                 to[..n].write_copy_of_slice(&units[..n]);
             }

@@ -40,6 +40,10 @@
 	<string>A website you allowed wants to use your camera.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>A website you allowed wants to use your microphone.</string>
+	<key>NSLocationUsageDescription</key>
+	<string>A website you allowed wants to know where you are.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>A website you allowed wants to know where you are.</string>
 	<key>NSScreenCaptureUsageDescription</key>
 	<string>A website you allowed wants to show your screen to others.</string>
 	<key>CFBundleURLTypes</key>
@@ -56,6 +60,8 @@
 			</array>
 		</dict>
 	</array>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Sanderling finds out whether your phone is near when you use a passkey that is on it.</string>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>

@@ -2,9 +2,10 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-//! Added for Sanderling: which pages in frames may use cameras, microphones and screens. This is the
-//! part of <https://w3c.github.io/webappsec-permissions-policy/> that is about these three. All
-//! three are for the site of the tab alone, unless the pages around a frame say otherwise.
+//! Added for Sanderling: which pages in frames may use cameras, microphones, screens and
+//! the location. This is the
+//! part of <https://w3c.github.io/webappsec-permissions-policy/> that is about these four. All
+//! of them are for the site of the tab alone, unless the pages around a frame say otherwise.
 
 use malloc_size_of_derive::MallocSizeOf;
 use serde::{Deserialize, Serialize};
@@ -19,16 +20,19 @@ pub enum FrameFeature {
     Camera,
     Microphone,
     DisplayCapture,
+    Geolocation,
 }
 
 impl FrameFeature {
-    const ALL: [Self; 3] = [Self::Camera, Self::Microphone, Self::DisplayCapture];
+    const ALL: [Self; 4] =
+        [Self::Camera, Self::Microphone, Self::DisplayCapture, Self::Geolocation];
 
     fn named(name: &str) -> Option<Self> {
         Some(match name {
             "camera" => Self::Camera,
             "microphone" => Self::Microphone,
             "display-capture" => Self::DisplayCapture,
+            "geolocation" => Self::Geolocation,
             _ => return None,
         })
     }
@@ -103,7 +107,7 @@ impl Allowlist {
 
 /// What the header `Permissions-Policy` of a page says, by [`FrameFeature`]. None if it says nothing.
 #[derive(Clone, Debug, Default, MallocSizeOf, PartialEq)]
-pub struct DeclaredFeatures([Option<Allowlist>; 3]);
+pub struct DeclaredFeatures([Option<Allowlist>; 4]);
 
 impl DeclaredFeatures {
     /// `header` is all of them, with commas between, and `origin` that of the page. The header is a
@@ -255,7 +259,7 @@ enum Item<'a> {
 /// What the pages around a frame allow in it. It counts for whatever page is there, so it is kept
 /// with who they allow and not with whether.
 #[derive(Clone, Debug, Default, Deserialize, MallocSizeOf, PartialEq, Serialize)]
-pub struct FrameFeatures([Option<FrameAllowlist>; 3]);
+pub struct FrameFeatures([Option<FrameAllowlist>; 4]);
 
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
 struct FrameAllowlist {
@@ -277,7 +281,7 @@ impl FrameFeatures {
         features: Option<&FrameFeatures>,
         declared: &DeclaredFeatures,
     ) -> Self {
-        let mut frame: [Option<Allowlist>; 3] = Default::default();
+        let mut frame: [Option<Allowlist>; 4] = Default::default();
         for directive in allow.split(';') {
             let mut words = directive.split_ascii_whitespace();
             let Some(feature) =
@@ -342,7 +346,7 @@ pub fn is_allowed(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use FrameFeature::{Camera, DisplayCapture, Microphone};
+    use FrameFeature::{Camera, DisplayCapture, Geolocation, Microphone};
 
     fn origin(address: &str) -> ImmutableOrigin {
         ImmutableOrigin::new(&Url::parse(address).unwrap())
@@ -397,6 +401,9 @@ mod tests {
             FrameFeatures::for_frame("camera *", &top, &call, Some(outer), &nothing)
         };
         assert!(!inner(&frame("", "")).allow(Camera, &top));
+        assert!(!frame("", "").allow(Geolocation, &call));
+        assert!(frame("geolocation", "").allow(Geolocation, &call));
+        assert!(!frame("geolocation", "geolocation=(self)").allow(Geolocation, &call));
         let mut allowed = inner(&frame("camera", ""));
         assert!(allowed.allow(Camera, &top));
         assert!(!allowed.allow(Microphone, &call));

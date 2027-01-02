@@ -69,6 +69,7 @@ impl Browser {
             Panel::DevTools,
             Panel::Overlay,
             Panel::Password,
+            Panel::Passkey,
             Panel::Find,
             Panel::Notice,
             Panel::Suggestions,
@@ -312,6 +313,7 @@ impl Browser {
             Panel::Find => self.find_bar.as_mut().map(|bar| &mut bar.field),
             Panel::Editor => self.editor.as_mut().map(|editor| editor.field()),
             Panel::Password => self.password_window().map(|window| window.field()),
+            Panel::Passkey => self.passkey_window()?.field(),
             Panel::Printing => self
                 .printing
                 .as_mut()
@@ -359,8 +361,8 @@ impl Browser {
             let mut node = Node::new(Role::Tab);
             node.set_label(view.title.as_str());
             node.set_selected(index == active);
-            node.set_position_in_set(index + 1);
-            node.set_size_of_set(count);
+            // It counts from nought, and the list says how many there are.
+            node.set_position_in_set(index);
             let states = [
                 (view.is_pinned, "pinned"),
                 (view.is_loading, "loading"),
@@ -405,6 +407,7 @@ impl Browser {
         }
         let mut node = Node::new(Role::TabList);
         node.set_label("Tabs");
+        node.set_size_of_set(count);
         node.set_orientation(match is_on_side {
             true => Orientation::Vertical,
             false => Orientation::Horizontal,
@@ -481,6 +484,10 @@ impl Browser {
                 }
             }
             Target::Shield => shield_name(&self.shield_view()),
+            Target::Site => match self.site_view() {
+                Some(view) if view.is_located => "Site permissions, location in use".into(),
+                _ => "Site permissions".into(),
+            },
             Target::Update => match self.update_view() {
                 Some(update) => update.label().0.into(),
                 None => "Update".into(),
@@ -498,6 +505,7 @@ impl Browser {
             Target::Menu => "Main menu".into(),
             Target::Star if self.is_bookmarked == Some(true) => "Edit bookmark".into(),
             Target::Star => "Bookmark this page".into(),
+            Target::Film => "Small video window".into(),
             Target::Bookmark(index) => {
                 let bookmark = self.bookmarks_view.items.get(index);
                 match bookmark.map(|bookmark| bookmark.name()) {
@@ -521,6 +529,7 @@ impl Browser {
         let is_folder = match target {
             Target::Menu
             | Target::Shield
+            | Target::Site
             | Target::Update
             | Target::MoreBookmarks
             | Target::OtherBookmarks => true,
@@ -536,6 +545,7 @@ impl Browser {
         }
         match target {
             Target::Star => node.set_toggled(Toggled::from(self.is_bookmarked == Some(true))),
+            Target::Film => node.set_toggled(Toggled::from(self.tabs.film() == Some(true))),
             Target::Extension(index) => {
                 node.add_action(Action::ShowContextMenu);
                 if let Some(button) = self.buttons.get(index) {
@@ -701,6 +711,12 @@ impl Browser {
                 place = self.password_windows[self.shown_password_window()?].area();
                 is_modal = true;
             }
+            Panel::Passkey => {
+                let window = self.shown_passkey_window()?;
+                name = window.title().into();
+                place = window.area();
+                is_modal = true;
+            }
             Panel::Import => {
                 name = "Import from another browser".into();
                 place = self.import.as_ref()?.area();
@@ -744,14 +760,16 @@ impl Browser {
             node.set_live(live);
         }
         let count = parts.iter().filter(|part| is_row(&part.kind)).count();
+        if count > 0 {
+            node.set_size_of_set(count);
+        }
         let mut row = 0;
         let mut children = Vec::new();
         for part in &parts {
             let mut child = part_item(panel, role, part);
             if is_row(&part.kind) {
-                row += 1;
                 child.node.set_position_in_set(row);
-                child.node.set_size_of_set(count);
+                row += 1;
             }
             children.push(child);
         }

@@ -34,6 +34,7 @@ use profile_traits::path;
 use resvg::tiny_skia;
 use resvg::usvg::{self, fontdb};
 use rustc_hash::{FxHashMap, FxHashSet};
+use servo_base::Epoch;
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::id::{PipelineId, WebViewId};
 use servo_base::threadpool::ThreadPool;
@@ -1279,7 +1280,12 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
             svg_id_image_id_map: Arc::new(Mutex::new(FxHashMap::default())),
             broken_image_icon_data: self.broken_image_icon_data.clone(),
             thread_pool: self.thread_pool.clone(),
-            inline_svgs: InlineSvgs::new(paint_api.clone(), webview_id, inline_options, pictures),
+            inline_svgs: Arc::new(InlineSvgs::new(
+                paint_api.clone(),
+                webview_id,
+                inline_options,
+                pictures,
+            )),
             usvg_options: opt,
             usvg_font_resolver: font_resolver.clone(),
         })
@@ -1297,7 +1303,7 @@ pub struct ImageCacheImpl {
     /// same process.
     thread_pool: Arc<ThreadPool>,
     /// Sanderling: the inline `<svg>` elements of the page.
-    inline_svgs: InlineSvgs,
+    inline_svgs: Arc<InlineSvgs>,
     /// The options for usvg. Contains a fontdb::Database and fontresolver.
     usvg_options: Arc<usvg::Options<'static>>,
     /// A font resolve used for resolving fonts when rasterizing SVGs.
@@ -1852,8 +1858,16 @@ impl ImageCache for ImageCacheImpl {
         self.inline_svgs.clear();
     }
 
-    fn update_inline_svgs(&self, sources: Vec<InlineSvgSource>) -> Vec<InlineSvgUpdate> {
-        self.inline_svgs.update(sources)
+    fn update_inline_svgs(
+        &self,
+        sources: Vec<InlineSvgSource>,
+        epoch: Option<Epoch>,
+    ) -> Vec<InlineSvgUpdate> {
+        InlineSvgs::update(&self.inline_svgs, sources, epoch)
+    }
+
+    fn can_draw_inline_svg_later(&self, id: &Uuid) -> bool {
+        self.inline_svgs.can_draw_later(id)
     }
 
     fn inline_svg_image(&self, id: &Uuid, svg_box: InlineSvgBox) -> Option<InlineSvgImage> {

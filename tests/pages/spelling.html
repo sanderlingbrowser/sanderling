@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<title>loading</title>
+<style>
+  body { margin: 20px; font: 16px/24px sans-serif; background: #fff; color: #000 }
+  textarea, input, div { display: block; box-sizing: border-box; width: 300px; height: 40px;
+    margin: 0 0 20px; padding: 4px; border: 0; outline: none; font: inherit; resize: none }
+</style>
+<textarea id="area"></textarea>
+<input id="line">
+<div id="rich" contenteditable="true"><p style="margin: 0"><br></p></div>
+<input id="off" spellcheck="false">
+<input id="secret" type="password">
+<input id="mail" type="email">
+<div id="german" lang="de" contenteditable="true"></div>
+<script>
+  const log = [];
+  for (const type of ['beforeinput', 'input'])
+    document.addEventListener(type, event => {
+      if (event.inputType === 'insertReplacementText')
+        log.push([type, event.data, event.dataTransfer?.getData('text/plain'), event.target.id].join('|'));
+    });
+  document.title = 'ready';
+</script>

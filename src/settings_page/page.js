@@ -7,6 +7,7 @@ const PARTS = [
   ["", "General", general],
   ["appearance", "Appearance", appearance],
   ["privacy", "Privacy and security", privacy],
+  ["sites", "Site permissions", sitePermissions],
   ["downloads", "Downloads", downloads],
   ["extensions", "Extensions", extensions],
   ["performance", "Performance", performance],
@@ -20,6 +21,8 @@ let extensionList = [];
 /** The extensions of other browsers. */
 let moves = { is_looking: true, profiles: [] };
 let filter = "";
+/** What is chosen for a site that is being typed. */
+const adding = { how: "allow", kind: "location" };
 /** The button whose question is open. */
 let asking = null;
 
@@ -251,6 +254,24 @@ function appearance() {
       ),
       choice("zoom", "Websites", "Ctrl and + or - changes a single page.", withNow("zoom", zooms, percent)),
     ),
+    heading("Spelling"),
+    card(
+      choice(
+        "spelling",
+        "Check spelling when I write",
+        "Right-click a marked word to correct it. Words are checked on this computer and sent nowhere.",
+        [
+          ["In the system's language, if it is English", null],
+          ["English (United States)", "american-english"],
+          ["English (United Kingdom)", "british-english"],
+          ["English (Canada)", "canadian-english"],
+          ["English (Australia)", "australian-english"],
+          ["Off", "off"],
+        ],
+      ),
+    ),
+    space(),
+    list("own_words", "My words", "They are never marked.", "A word"),
     heading("Window"),
     card(
       toggle("bookmarks_bar", "Bookmarks bar"),
@@ -334,6 +355,24 @@ function siteData() {
   ];
 }
 
+/** Null where the system keeps them. */
+function passkeys() {
+  if (!state.passkeys) return [];
+  const rows = state.passkeys.map(({ id, site, name, made_at }) => {
+    const day = new Date(made_at * 1000).toLocaleDateString();
+    return risky(
+      `passkey ${id}`,
+      site,
+      `${name}, made on ${day}`,
+      "Remove",
+      `Remove the passkey for ${site}? You can no longer sign in with it, and it can't be brought back.`,
+      () => wish({ remove_passkey: id }),
+    );
+  });
+  const none = row("No passkeys on this computer", "Sites can offer to make one when you sign in.");
+  return [heading("Passkeys on this computer"), card(...(rows.length ? rows : [none]))];
+}
+
 /** Only copies that count their users have a switch for it. */
 function usageReport() {
   if (state.usage_report === null) return [];
@@ -394,6 +433,7 @@ function privacy() {
         "With Global Privacy Control, which many companies must follow in California and some other places. Counts for a page once it loads again.",
       ),
     ),
+    ...passkeys(),
     heading("Cookies and site data"),
     card(row(...sealing())),
     space(),
@@ -444,6 +484,86 @@ function privacy() {
       ),
       ...usageReport(),
     ),
+  );
+  return parts;
+}
+
+const KINDS = [
+  ["camera", "Camera"],
+  ["microphone", "Microphone"],
+  ["location", "Location"],
+  ["notifications", "Notifications"],
+];
+
+/** What a site may do, with what `state.site_permissions` has for it. */
+function sitePermission(site, [kind, label]) {
+  const options = [["Ask", null], ["Allow", true], ["Block", false]];
+  const now = state.site_permissions[site]?.[kind] ?? null;
+  const select = make("select", { "data-name": `${kind} ${site}`, "aria-label": `${label} for ${site}` });
+  select.append(...options.map(([text], index) => make("option", { value: index }, text)));
+  select.selectedIndex = options.findIndex(([, value]) => value === now);
+  select.onchange = () => wish({ permit: [site, kind, options[select.selectedIndex][1]] });
+  return make("label", {}, label, select);
+}
+
+function addSite() {
+  const input = make("input", {
+    "data-name": "new site",
+    "aria-label": "Address of a site",
+    placeholder: "example.com",
+    spellcheck: false,
+  });
+  const pick = (name, label, options) => {
+    const select = make("select", { "aria-label": label });
+    select.append(...options.map(([value, text]) => make("option", { value }, text)));
+    select.value = adding[name];
+    select.onchange = () => (adding[name] = select.value);
+    return select;
+  };
+  const how = pick("how", "Allow or block", [["allow", "Allow"], ["block", "Block"]]);
+  const form = make("form", {}, input, how, pick("kind", "What", KINDS), make("button", {}, "Add"));
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const typed = input.value.trim();
+    if (!typed) return;
+    if (await wish({ permit: [typed, adding.kind, adding.how === "allow"] })) field("new site").value = "";
+  };
+  return make("div", { className: "row" }, form);
+}
+
+function sitePermissions() {
+  const decided = Object.keys(state.site_permissions).sort();
+  const rows = decided.map((site) =>
+    make(
+      "div",
+      { className: "row site" },
+      make("div", { className: "words" }, site),
+      make("div", { className: "kinds" }, ...KINDS.map((kind) => sitePermission(site, kind))),
+      button(`reset ${site}`, "Reset", () => wish({ reset_site: site })),
+    ),
+  );
+  return [
+    card(
+      toggle(
+        "location_questions",
+        "Sites may ask for your location",
+        "Your system finds out where you are, and only while a site that you have allowed wants to know.",
+      ),
+      toggle(
+        "notification_questions",
+        "Sites may ask to show notifications",
+        "Only after you have clicked something on them.",
+      ),
+    ),
+    heading("What you have decided"),
+    card(
+      row(
+        rows.length ? "Sites that need not ask" : "No site yet",
+        "The button at the left end of the address bar shows the same for the page you are on.",
+      ),
+      ...rows,
+      addSite(),
+    ),
     heading("Exceptions"),
     list("ads_allowed_on", "Sites that may show ads", null, "example.com"),
     space(),
@@ -455,22 +575,7 @@ function privacy() {
       "Other sites cannot reach this computer, your router or your printer.",
       "example.com",
     ),
-    space(),
-    list(
-      "camera_allowed_on",
-      "Sites that may use your camera",
-      "Other sites have to ask each time. A red sign shows while one uses it.",
-      "example.com",
-    ),
-    space(),
-    list(
-      "microphone_allowed_on",
-      "Sites that may use your microphone",
-      "Other sites have to ask each time.",
-      "example.com",
-    ),
-  );
-  return parts;
+  ];
 }
 
 function downloads() {

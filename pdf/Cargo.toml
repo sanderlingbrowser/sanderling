@@ -1,0 +1,17 @@
+[package]
+name = "sanderling-pdf"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Reads and draws PDF files for the engine's viewer, on a thread of its own"
+
+[dependencies]
+base64 = "0.22"
+bytes = "1"
+# Reads and draws PDF files. All Rust, and without unsafe code in the drawing part.
+hayro = "0.10"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -310,12 +310,6 @@ impl Painter {
             external_image_handlers.set_handler(image_handler, WebRenderImageHandlerType::WebGl);
         }
 
-        #[cfg(feature = "webgpu")]
-        external_image_handlers.set_handler(
-            Box::new(webgpu::WebGpuExternalImages::new(paint.webgpu_image_map())),
-            WebRenderImageHandlerType::WebGpu,
-        );
-
         WindowGLContext::initialize_image_handler(&mut external_image_handlers);
 
         let embedder_to_constellation_sender = paint.embedder_to_constellation_sender.clone();
@@ -1821,8 +1815,10 @@ impl Painter {
         &mut self,
         pipeline_id: PipelineId,
         canvas_epoch: Epoch,
-        image_keys: Vec<ImageKey>,
+        mut image_keys: Vec<ImageKey>,
     ) {
+        // Sanderling: the page may have sent this before it heard that its WebGL is gone.
+        image_keys.retain(|key| !self.external_image_id_manager.is_gone_webgl_key(key));
         let can_go_on = self
             .frame_delayer
             .add_delay(pipeline_id, canvas_epoch, image_keys);

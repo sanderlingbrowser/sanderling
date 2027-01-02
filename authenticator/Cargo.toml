@@ -1,0 +1,69 @@
+[package]
+name = "sanderling-authenticator"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Passkeys on this computer, on security keys and on phones, where the system has no window for them"
+
+[target.'cfg(not(windows))'.dependencies]
+# The versions that `crypto` uses.
+aes = "0.9"
+aes-gcm = "0.11"
+getrandom = "0.3"
+hkdf = "0.13"
+hmac = "0.13"
+log = "0.4"
+p256 = { version = "0.14", features = ["ecdh", "ecdsa"] }
+sanderling-passkeys = { path = "../passkeys" }
+sanderling-vault = { path = "../vault" }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.11"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+# Talks to BlueZ. The version and the runtime that Servo and the screen reader support use.
+zbus = { version = "5", default-features = false, features = ["tokio", "blocking-api"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }
+objc2 = { version = "0.6", default-features = false, features = ["std"] }
+objc2-core-bluetooth = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "dispatch2",
+    "CBAdvertisementData",
+    "CBCentralManager",
+    "CBCentralManagerConstants",
+    "CBManager",
+    "CBPeer",
+    "CBPeripheral",
+    "CBUUID",
+] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CFBase",
+    "CFDictionary",
+    "CFNumber",
+    "CFRunLoop",
+    "CFSet",
+    "CFString",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "NSArray",
+    "NSBundle",
+    "NSData",
+    "NSDictionary",
+    "NSError",
+    "NSObject",
+    "NSString",
+    "NSValue",
+] }
+objc2-io-kit = { version = "0.3.2", default-features = false, features = ["std", "libc", "hid"] }
+objc2-local-authentication = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "LAContext",
+] }

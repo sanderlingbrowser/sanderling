@@ -13,4 +13,5 @@ sanderling = { path = "../.." }
 servo = { version = "=0.9.0", default-features = false }
 servo-allocator = "=0.9.0"
 servo-base = "=0.9.0"
+servo-url = "=0.9.0"
 servo-webdriver-server = { version = "=0.9.0", features = ["server"] }

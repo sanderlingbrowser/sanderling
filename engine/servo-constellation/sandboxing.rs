@@ -32,7 +32,7 @@ use crate::event_loop::NewScriptEventLoopProcessInfo;
 /// Sanderling: the first argument of a process with decoders.
 pub const DECODER_PROCESS: &str = "--decoder-process";
 
-/// Sanderling: the first argument of the process with WebGL.
+/// Sanderling: the first argument of the process with WebGL, and of those with WebGPU.
 pub const GRAPHICS_PROCESS: &str = "--graphics-process";
 
 /// Sanderling: the first argument of a process that draws pages.
@@ -65,6 +65,15 @@ pub fn start_decoders() -> Option<sanderling_media::Decoders> {
 pub fn start_graphics(content: webgl::apart::Content) -> Option<Box<dyn Send>> {
     start_helper(|opts, prefs| {
         UnprivilegedContent::Graphics(GraphicsContent { opts, prefs, content })
+    })
+    .map(|process| Box::new(process) as _)
+}
+
+/// Sanderling: starts a process with WebGPU. Whoever drops the result waits for its end.
+#[cfg(feature = "webgpu")]
+pub fn start_webgpu(content: webgpu::apart::Content) -> Option<Box<dyn Send>> {
+    start_helper(|opts, prefs| {
+        UnprivilegedContent::WebGpu(WebGpuContent { opts, prefs, content })
     })
     .map(|process| Box::new(process) as _)
 }
@@ -118,6 +127,18 @@ pub enum UnprivilegedContent {
     Drawing(DrawingContent),
     /// Sanderling: no pages, but what servers send to all of them.
     Network(NetworkContent),
+    /// Sanderling: no pages, but WebGPU for those of one page process.
+    #[cfg(feature = "webgpu")]
+    WebGpu(WebGpuContent),
+}
+
+/// Sanderling: all that a process with WebGPU gets.
+#[cfg(feature = "webgpu")]
+#[derive(Deserialize, Serialize)]
+pub struct WebGpuContent {
+    pub opts: Opts,
+    pub prefs: Box<Preferences>,
+    pub content: webgpu::apart::Content,
 }
 
 /// Sanderling: all that the process for the network gets.
@@ -164,6 +185,8 @@ impl UnprivilegedContent {
             #[cfg(feature = "webgl")]
             UnprivilegedContent::Drawing(content) => content.opts.clone(),
             UnprivilegedContent::Network(content) => content.opts.clone(),
+            #[cfg(feature = "webgpu")]
+            UnprivilegedContent::WebGpu(content) => content.opts.clone(),
         }
     }
 
@@ -176,6 +199,20 @@ impl UnprivilegedContent {
             #[cfg(feature = "webgl")]
             UnprivilegedContent::Drawing(content) => &content.prefs,
             UnprivilegedContent::Network(content) => &content.prefs,
+            #[cfg(feature = "webgpu")]
+            UnprivilegedContent::WebGpu(content) => &content.prefs,
+        }
+    }
+
+    /// Sanderling: whether the new process gets the driver of the graphics card.
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    fn has_driver(&self) -> bool {
+        match self {
+            #[cfg(feature = "webgl")]
+            UnprivilegedContent::Graphics(_) | UnprivilegedContent::Drawing(_) => true,
+            #[cfg(feature = "webgpu")]
+            UnprivilegedContent::WebGpu(_) => true,
+            _ => false,
         }
     }
 
@@ -184,8 +221,7 @@ impl UnprivilegedContent {
     fn variables(&self) -> &'static [&'static str] {
         match self {
             // Where the driver is and which one, and switches for tests.
-            #[cfg(feature = "webgl")]
-            UnprivilegedContent::Graphics(_) | UnprivilegedContent::Drawing(_) => &[
+            _ if self.has_driver() => &[
                 "LIBGL_ALWAYS_SOFTWARE",
                 "GALLIUM_DRIVER",
                 "__EGL_VENDOR_LIBRARY_FILENAMES",
@@ -229,6 +265,8 @@ impl UnprivilegedContent {
             #[cfg(feature = "webgl")]
             UnprivilegedContent::Drawing(_) => DRAWING_PROCESS,
             UnprivilegedContent::Network(_) => NETWORK_PROCESS,
+            #[cfg(feature = "webgpu")]
+            UnprivilegedContent::WebGpu(_) => GRAPHICS_PROCESS,
             _ => "--content-process",
         }
     }
@@ -357,8 +395,7 @@ fn note_sandbox(error: Option<&impl ToString>) {
 pub fn spawn_multiprocess(
     content: UnprivilegedContent,
 ) -> Result<crate::process_manager::Process, ipc_channel::IpcError> {
-    #[cfg(feature = "webgl")]
-    if matches!(content, UnprivilegedContent::Graphics(_) | UnprivilegedContent::Drawing(_)) {
+    if content.has_driver() {
         static DRIVERS: std::sync::Once = std::sync::Once::new();
         DRIVERS.call_once(|| {
             for (file, error) in sanderling_sandbox::open_vulkan_drivers() {
@@ -383,10 +420,7 @@ pub fn spawn_multiprocess(
         sanderling_sandbox::error_output(),
         match content {
             UnprivilegedContent::Decoders(_) => sanderling_sandbox::Policy::for_decoders(),
-            #[cfg(feature = "webgl")]
-            UnprivilegedContent::Graphics(_) | UnprivilegedContent::Drawing(_) => {
-                sanderling_sandbox::Policy::for_graphics()
-            },
+            _ if content.has_driver() => sanderling_sandbox::Policy::for_graphics(),
             UnprivilegedContent::Network(_) => sanderling_sandbox::Policy::for_network(),
             _ => sanderling_sandbox::Policy::default(),
         },

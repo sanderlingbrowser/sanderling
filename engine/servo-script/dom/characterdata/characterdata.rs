@@ -128,6 +128,18 @@ impl CharacterData {
             })
     }
 
+    /// Added for Sanderling: returns whether there is a text run that has got these places.
+    pub(crate) fn set_misspellings(
+        &self,
+        misspellings: Option<std::sync::Arc<[std::ops::Range<u32>]>>,
+    ) -> bool {
+        self.upcast::<Node>()
+            .layout_data()
+            .borrow()
+            .as_ref()
+            .is_some_and(|layout_data| layout_data.set_misspellings(misspellings))
+    }
+
     /// Returns the rendered text for this [`CharacterData`].
     pub(crate) fn rendered_text(&self, range: RangeAny<Utf32CodeUnits>) -> Option<String> {
         self.upcast::<Node>()

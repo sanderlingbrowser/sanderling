@@ -1,5 +1,5 @@
-//! Cameras, microphones and screens in the real program, on a screen that nobody sees. The devices
-//! are made up. It needs Xvfb and the system's libraries for drawing, and is left out without them:
+//! What a page has to ask the user for, in the real program, on a screen that nobody sees: cameras,
+//! microphones, screens, and where the user is. The devices and the place are made up. It needs Xvfb and the system's libraries for drawing, and is left out without them:
 //! `cargo test --release --test capture -- --ignored --test-threads 1`.
 //!
 //! `SANDERLING_PICTURES` is a folder for pictures of what the user sees, and `SANDERLING_PROGRAM` a
@@ -110,6 +110,9 @@ fn answer(mut stream: TcpStream, scripts: &Scripts, said: &Sender<String>) -> st
 struct Person {
     screen: Child,
     browser: Option<Child>,
+    /// Where the user is, or "denied" if the system does not tell. None is a system without any
+    /// service for it.
+    position: Option<&'static str>,
     x: RustConnection,
     root: xproto::Window,
     display: String,
@@ -161,7 +164,7 @@ impl Person {
                 thread::spawn(move || answer(stream, &scripts, &sender));
             }
         });
-        Self { screen, browser: None, x, root, display, home, port, scripts, said, unheard: RefCell::default() }
+        Self { screen, browser: None, position: Some("52.5,13.4"), x, root, display, home, port, scripts, said, unheard: RefCell::default() }
     }
 
     fn address(&self, script: &str) -> String {
@@ -172,11 +175,15 @@ impl Person {
 
     /// Starts the browser with a page that runs a script.
     fn open(&mut self, script: &str) {
+        self.open_address(&self.address(script));
+    }
+
+    fn open_address(&mut self, address: &str) {
         let program = std::env::var("SANDERLING_PROGRAM");
         let program = program.unwrap_or_else(|_| env!("CARGO_BIN_EXE_sanderling").into());
         let mut command = Command::new(program);
         command
-            .arg(self.address(script))
+            .arg(address)
             .env("DISPLAY", &self.display)
             .env_remove("WAYLAND_DISPLAY")
             .env("HOME", &self.home)
@@ -188,6 +195,12 @@ impl Person {
             .env("SANDERLING_PRETEND_DEVICES", "1")
             .env_remove("SANDERLING_ALLOW_CAPTURE")
             .env("WINIT_X11_SCALE_FACTOR", SCALE.to_string());
+        match self.position {
+            Some(position) => command.env("SANDERLING_PRETEND_POSITION", position),
+            // There is no bus there, so nobody is asked where this computer really is.
+            None => (command.env_remove("SANDERLING_PRETEND_POSITION"))
+                .env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nowhere"),
+        };
         self.browser = Some(command.spawn().unwrap());
         let start = Instant::now();
         // There is no window manager to give the window its place and the keyboard.
@@ -537,4 +550,172 @@ fn a_tab_in_a_call_does_not_sleep() {
         let still = person.said.recv_timeout(Duration::from_secs(4));
         assert_eq!(still.is_ok(), is_answered, "{still:?}");
     }
+}
+
+/// `place` asks where the user is, and `state` what the page knows about that.
+const PLACES: &str = "
+    const where = ({ coords }) => coords.latitude.toFixed(1) + ',' + coords.longitude.toFixed(1);
+    const place = name => new Promise(done => navigator.geolocation.getCurrentPosition(
+        position => done(say(name + ' ' + where(position))),
+        error => done(say(name + ' error ' + error.code))));
+    const state = async (name, what = 'geolocation') =>
+        say(name + ' ' + (await navigator.permissions.query({ name: what })).state);
+    const onKey = (key, act) => addEventListener('keydown', event => event.key === key && act());";
+
+const B: u8 = 56;
+
+#[test]
+#[ignore = "needs Xvfb"]
+fn a_place_is_told_until_the_page_goes() {
+    let mut person = Person::new("place", "light");
+    person.open(&format!(
+        "{PLACES} state('first').then(() => place('one')).then(() => state('then'))
+            .then(() => place('two'));
+        onKey('n', () => location.reload());"
+    ));
+    person.hear("first prompt");
+    person.sees_question();
+    person.keep("place-question");
+    // The first shows what the second does.
+    person.press(ENTER);
+    person.hears_nothing();
+    person.press(ENTER);
+    person.hear("one 52.5,13.4");
+    person.hear("then granted");
+    person.hear("two 52.5,13.4");
+    person.press(N);
+    person.hear("first prompt");
+    person.sees_question();
+    person.press(ESCAPE);
+    person.hear("one error 1");
+    person.hear("then denied");
+    person.hear("two error 1");
+    assert!(!person.settings().contains("localhost"));
+}
+
+/// A frame of another site may only ask if the page lets it, and then the question names both.
+#[test]
+#[ignore = "needs Xvfb"]
+fn frames_need_the_page_to_let_them() {
+    let mut person = Person::new("frames", "light");
+    let frame = |person: &Person, name: &str| {
+        let address = person.address(&format!("{PLACES} state('{name}').then(() => place('{name}'))"));
+        address.replace("localhost", "127.0.0.1")
+    };
+    let (closed, open) = (frame(&person, "closed"), frame(&person, "open"));
+    person.open(&format!(
+        "const add = (src, allow) => document.body.append(Object.assign(
+            document.createElement('iframe'), {{ src, allow, style: 'position: fixed; top: 9999px' }}));
+        onload = () => {{ add('{closed}', ''); onkeydown = event => event.key === 'n' && add('{open}', 'geolocation'); }}"
+    ));
+    person.hear("closed error 1");
+    person.click(900, 700);
+    person.press(N);
+    person.sees_question();
+    person.keep("frame-question");
+    person.press(ENTER);
+    person.press(ENTER);
+    person.hear("open 52.5,13.4");
+}
+
+#[test]
+#[ignore = "needs Xvfb"]
+fn the_system_can_say_no() {
+    no_location("denied", Some("denied"), 1);
+}
+
+#[test]
+#[ignore = "needs Xvfb"]
+fn the_system_can_have_no_service() {
+    no_location("missing", None, 2);
+}
+
+/// The page gets an error, and the user reads why.
+fn no_location(name: &str, position: Option<&'static str>, code: u8) {
+    let mut person = Person::new(name, "light");
+    person.position = position;
+    person.open(&format!("{PLACES} place('one').then(() => place('two'))"));
+    person.sees_question();
+    person.press(ENTER);
+    person.press(ENTER);
+    person.hear(&format!("one error {code}"));
+    person.hear(&format!("two error {code}"));
+    person.sees_question();
+    person.keep(&format!("no-location-{name}"));
+}
+
+/// The button is at the left end of the address bar.
+const SITE: (i32, i32) = (8 + 4 + 3 * 32 + 5 + 12, 60);
+
+#[test]
+#[ignore = "needs Xvfb"]
+fn the_button_for_the_site_takes_it_back() {
+    let mut person = Person::new("take-back", "light");
+    person.open(&format!(
+        "{PLACES} let last = ''; let count = 0;
+        navigator.geolocation.watchPosition(
+            ({{ coords }}) => coords.latitude !== last && (last = coords.latitude, ++count === 3) && say('moved'),
+            error => say('watch error ' + error.code));
+        onKey('b', () => state('now').then(() => place('again')));"
+    ));
+    person.sees_question();
+    person.press(TAB);
+    person.press(TAB);
+    person.press(ENTER);
+    person.hear("moved");
+    let site = format!("http://localhost:{}", person.port);
+    assert!(person.settings().contains("\"location_allowed_on\""), "{}", person.settings());
+    assert!(person.settings().contains(&site));
+    person.click(SITE.0, SITE.1);
+    person.keep("site-menu");
+    // The name and the connection cannot be chosen: camera, microphone, location.
+    for _ in 0..3 {
+        person.press(DOWN);
+    }
+    person.press(RIGHT);
+    person.keep("site-menu-location");
+    // Ask, Allow, Block.
+    person.press(END);
+    person.press(ENTER);
+    person.hear("watch error 1");
+    assert!(person.settings().contains("\"location_blocked_on\""), "{}", person.settings());
+    person.click(900, 700);
+    person.press(B);
+    person.hear("now denied");
+    person.hear("again error 1");
+}
+
+const DOWN: u8 = 116;
+const END: u8 = 115;
+
+#[test]
+#[ignore = "needs Xvfb"]
+fn what_is_allowed_shows_in_the_settings() {
+    let mut person = Person::new("settings", "light");
+    let settings = person.home.join("sanderling/settings.json");
+    std::fs::write(
+        settings,
+        r#"{"appearance":"light","location_allowed_on":["maps.example"],
+            "camera_allowed_on":["meet.example"],"notifications_blocked_on":["meet.example"]}"#,
+    )
+    .unwrap();
+    person.open_address("sanderling://settings/sites");
+    // The list with both sites, where the page has its words.
+    let start = Instant::now();
+    loop {
+        let picture = person.picture();
+        let dark = (600..1700).flat_map(|x| (300..900).map(move |y| (x, y)));
+        let dark = dark.filter(|(x, y)| picture.get_pixel(*x, *y).0[0] < 100).count();
+        // Before the window is there, all is black.
+        if (2000..100_000).contains(&dark) {
+            break;
+        }
+        if start.elapsed() > TIMEOUT {
+            person.keep("failed");
+            panic!("the settings are empty");
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    thread::sleep(CALM);
+    person.keep("site-settings");
 }

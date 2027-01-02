@@ -654,8 +654,8 @@ pub(crate) fn write(
 }
 
 /// Sanderling: like [`write`], for data that goes to a global of the same process or to another
-/// one of its agents. If `global` is isolated, it may share memory and WebAssembly modules that
-/// way. [`read`] gives them only to globals that are isolated too.
+/// one of its agents. It may share WebAssembly modules that way, which never change, and if
+/// `global` is isolated also memory. [`read`] gives memory only to globals that are isolated too.
 pub(crate) fn write_shared(
     cx: &mut JSContext,
     global: &GlobalScope,
@@ -670,6 +670,11 @@ const NOTHING_SHARED: CloneDataPolicy = CloneDataPolicy {
     allowSharedMemoryObjects_: false,
 };
 
+const MODULES_SHARED: CloneDataPolicy = CloneDataPolicy {
+    allowIntraClusterClonableSharedObjects_: true,
+    allowSharedMemoryObjects_: false,
+};
+
 const ALL_SHARED: CloneDataPolicy = CloneDataPolicy {
     allowIntraClusterClonableSharedObjects_: true,
     allowSharedMemoryObjects_: true,
@@ -680,7 +685,7 @@ fn policy_of(global: &GlobalScope) -> &'static CloneDataPolicy {
     if script_bindings::shared_memory::is_isolated(&global.origin()) {
         &ALL_SHARED
     } else {
-        &NOTHING_SHARED
+        &MODULES_SHARED
     }
 }
 

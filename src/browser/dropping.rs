@@ -89,7 +89,8 @@ impl Browser {
             || self.popup.is_some()
             || self.import.is_some()
             || self.printing.is_some()
-            || self.shown_password_window().is_some();
+            || self.shown_password_window().is_some()
+            || self.shown_passkey_window().is_some();
         let page = self.tabs.page().filter(|_| is_on_page && !is_covered)?;
         Some((page, point))
     }

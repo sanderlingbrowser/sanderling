@@ -38,6 +38,7 @@ use crate::dom::reporting::reportingobserver::ReportingObserver;
 use crate::dom::security::cspviolationreporttask::CSPViolationReportTask;
 use crate::dom::trustedtypes::trustedscript::TrustedScript;
 use crate::dom::window::Window;
+use crate::dom::workletglobalscope::WorkletGlobalScope;
 use crate::tasks::task::TaskOnce;
 
 /// Whether the directive of this policy that decides about script elements has 'strict-dynamic'.
@@ -283,6 +284,14 @@ impl CspReporting for Option<CspList> {
             type_,
             InlineCheckType::Style | InlineCheckType::StyleAttribute
         ) && script_bindings::isolated_world::in_world(cx)
+        {
+            return false;
+        }
+        // Sanderling: nor for what the browser itself puts into an element, as the controls of a film
+        // and its subtitles.
+        if el
+            .containing_shadow_root()
+            .is_some_and(|root| root.is_user_agent_widget())
         {
             return false;
         }
@@ -605,6 +614,11 @@ impl GlobalCspReporting for GlobalScope {
         element: Option<&Element>,
         source_position: Option<SourcePosition>,
     ) {
+        // Sanderling: worklets have no events for this.
+        if self.is::<WorkletGlobalScope>() {
+            warn!("Content Security Policy stopped a worklet: {violations:?}");
+            return;
+        }
         // Step 3: Queue a task to run the following steps:
         for task in csp_violation_report_tasks(cx, self, violations, element, source_position) {
             self.task_manager()

@@ -73,6 +73,11 @@ impl<T> Row<T> {
         }
     }
 
+    /// What is set now, at the right end.
+    pub fn with_value(self, value: &str) -> Self {
+        Self { keys: value.to_owned(), ..self }
+    }
+
     pub fn with_sign(self, sign: Sign) -> Self {
         Self { sign, ..self }
     }

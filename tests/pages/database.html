@@ -74,6 +74,13 @@
     same("multiEntry", await result(store.index("tags").getAllKeys()), [1, 1, 2, 3]);
     same("two keys", await result(store.index("both").getKey(["Bo", "c@example"])), 3);
     same("source", names.get("Bo").source === names, true);
+    const within = (levels) => { let key = 1; while (levels--) key = [key]; return key; };
+    same("arrays in a key", await result(store.getKey(within(60))) ?? "nothing", "nothing");
+    for (const levels of [300, 20000]) {
+      let error = "no error";
+      try { store.getKey(within(levels)); } catch ({ name }) { error = name; }
+      same(`${levels} arrays in a key`, error, "DataError");
+    }
   }
 
   async function cursors(database) {

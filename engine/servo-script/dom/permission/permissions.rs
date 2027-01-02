@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::sync::atomic::Ordering;
+
 use dom_struct::dom_struct;
 use embedder_traits::capture::CaptureKind;
 use embedder_traits::{self, AllowOrDeny, EmbedderMsg, PermissionFeature, WakeLockType};
@@ -306,6 +308,13 @@ pub(crate) fn descriptor_permission_state(
 
     // Step 3. Let feature be descriptor's name.
     // The caller has already converted the descriptor into a name.
+    // Added for Sanderling: push messages have to show something, so there is one question for both.
+    let feature = match feature {
+        PermissionName::Push if embedder_traits::HAS_PUSH.load(Ordering::Relaxed) => {
+            PermissionName::Notifications
+        },
+        other => other,
+    };
 
     // Step 4. If there exists a policy-controlled feature for feature and settings'
     // relevant global object has an associated Document run the following step:
@@ -325,6 +334,9 @@ pub(crate) fn descriptor_permission_state(
     };
     if let Some(device) = device {
         return capture_permission_state(device, &global_scope);
+    }
+    if feature.convert().is_kept_by_browser() {
+        return site_permission_state(feature.convert(), &global_scope);
     }
 
     // Step 5. Let key be the result of generating a permission key for descriptor with settings.
@@ -356,10 +368,30 @@ fn capture_permission_state(device: CaptureKind, global_scope: &GlobalScope) -> 
     let origin = global_scope.origin().immutable().clone();
     let question = EmbedderMsg::CapturePermission(webview_id, origin, device, sender);
     global_scope.send_to_embedder(question);
-    match receiver.recv() {
-        Ok(Some(true)) => PermissionState::Granted,
-        Ok(None) => PermissionState::Prompt,
-        Ok(Some(false)) | Err(_) => PermissionState::Denied,
+    state_of(receiver.recv().unwrap_or(Some(false)))
+}
+
+/// Added for Sanderling: also for service workers, which have no webview.
+fn site_permission_state(
+    feature: PermissionFeature,
+    global_scope: &GlobalScope,
+) -> PermissionState {
+    let Some((sender, receiver)) = generic_channel::channel() else {
+        return PermissionState::Denied;
+    };
+    let origin = global_scope.origin().immutable().clone();
+    let question =
+        EmbedderMsg::SitePermission(global_scope.webview_id(), origin, feature, sender);
+    global_scope.send_to_embedder(question);
+    state_of(receiver.recv().unwrap_or(Some(false)))
+}
+
+/// What the browser has answered. It says `None` if the user has not decided.
+fn state_of(answer: Option<bool>) -> PermissionState {
+    match answer {
+        Some(true) => PermissionState::Granted,
+        Some(false) => PermissionState::Denied,
+        None => PermissionState::Prompt,
     }
 }
 
@@ -374,10 +406,12 @@ pub(crate) fn request_permission_to_use(
     }
 
     let state = prompt_user_from_embedder(name, global_scope);
-    global_scope
-        .permission_state_invocation_results()
-        .borrow_mut()
-        .insert(name, state);
+    if !name.convert().is_kept_by_browser() {
+        global_scope
+            .permission_state_invocation_results()
+            .borrow_mut()
+            .insert(name, state);
+    }
     descriptor_permission_state(name, Some(global_scope))
 }
 
@@ -436,6 +470,7 @@ pub(crate) fn request_permission_to_use_async(
 
     global_scope.send_to_embedder(EmbedderMsg::RequestPermission(
         webview_id,
+        global_scope.origin().immutable().clone(),
         name.convert(),
         callback,
     ));
@@ -453,10 +488,12 @@ pub(crate) fn record_permission_request_result(
         AllowOrDeny::Allow => PermissionState::Granted,
         AllowOrDeny::Deny => PermissionState::Denied,
     };
-    global_scope
-        .permission_state_invocation_results()
-        .borrow_mut()
-        .insert(name, state);
+    if !name.convert().is_kept_by_browser() {
+        global_scope
+            .permission_state_invocation_results()
+            .borrow_mut()
+            .insert(name, state);
+    }
     descriptor_permission_state(name, Some(global_scope))
 }
 

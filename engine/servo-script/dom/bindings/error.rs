@@ -372,7 +372,7 @@ pub(crate) fn report_pending_exception(cx: &mut CurrentRealm) {
     }
 }
 
-fn error_info_from_pending_exception(
+pub(crate) fn error_info_from_pending_exception(
     cx: &mut JSContext,
     value: MutableHandleValue,
 ) -> Option<ErrorInfo> {

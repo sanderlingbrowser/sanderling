@@ -127,6 +127,7 @@ webgl_backtrace = [
     "servo-canvas-traits/webgl_backtrace",
 ]
 webgpu = [
+    "webgl",
     "dep:webgpu",
     "script/webgpu",
     "paint/webgpu",

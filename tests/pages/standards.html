@@ -174,10 +174,10 @@
     same("nested", nested.contentDocument?.title, "inner");
     same("unused fallback", unused.contentDocument?.title, "inner");
     same("waiting", waiting.contentDocument, null);
-    same("PDF", pdf.firstChild.offsetWidth > 0, true);
+    same("PDF", pdf.firstChild.offsetWidth > 0, false);
     same("Flash", flash.firstChild.offsetWidth > 0, true);
     same("events", [...new Set(events)].sort(),
-      ["drawing", "missing error", "nested", "page", "pdf error", "picture", "unused"]);
+      ["drawing", "missing error", "nested", "page", "pdf", "picture", "unused"]);
   }
 
   // Elements that have their style already get the new one.

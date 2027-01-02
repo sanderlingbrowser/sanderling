@@ -10,12 +10,14 @@ use js::rust::HandleObject;
 use script_bindings::cell::DomRefCell;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
+use servo_webvtt::region::WebVttRegion;
 
 use crate::dom::bindings::codegen::Bindings::VTTRegionBinding::{ScrollSetting, VTTRegionMethods};
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
 use crate::dom::bindings::num::Finite;
-use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::element::Element;
 use crate::dom::window::Window;
 
 #[dom_struct]
@@ -29,6 +31,8 @@ pub(crate) struct VTTRegion {
     viewport_anchor_x: Cell<f64>,
     viewport_anchor_y: Cell<f64>,
     scroll: Cell<ScrollSetting>,
+    /// Sanderling: what shows its cues on the video, see `cue_boxes.rs`.
+    shown: MutNullableDom<Element>,
 }
 
 impl VTTRegion {
@@ -43,7 +47,47 @@ impl VTTRegion {
             viewport_anchor_x: Cell::new(0_f64),
             viewport_anchor_y: Cell::new(100_f64),
             scroll: Cell::new(Default::default()),
+            shown: Default::default(),
         }
+    }
+
+    /// Sanderling: one of a WebVTT file.
+    pub(crate) fn create_from_vtt(
+        cx: &mut JSContext,
+        window: &Window,
+        region: WebVttRegion,
+    ) -> DomRoot<Self> {
+        let result = Self::new(cx, window, None);
+        *result.id.borrow_mut() = DOMString::from(region.identifier).traced();
+        result.width.set(region.width);
+        result.lines.set(region.lines);
+        result.region_anchor_x.set(region.anchor.0);
+        result.region_anchor_y.set(region.anchor.1);
+        result.viewport_anchor_x.set(region.viewport_anchor.0);
+        result.viewport_anchor_y.set(region.viewport_anchor.1);
+        if region.scrolls_up {
+            result.scroll.set(ScrollSetting::Up);
+        }
+        result
+    }
+
+    pub(crate) fn shown(&self) -> Option<DomRoot<Element>> {
+        self.shown.get()
+    }
+
+    pub(crate) fn set_shown(&self, shown: &Element) {
+        self.shown.set(Some(shown));
+    }
+
+    /// Where it is on the video.
+    pub(crate) fn style(&self) -> String {
+        let (width, lines) = (self.width.get(), self.lines.get());
+        let left = self.viewport_anchor_x.get() - self.region_anchor_x.get() * width / 100.;
+        let (top, anchor) = (self.viewport_anchor_y.get(), self.region_anchor_y.get() / 100.);
+        format!(
+            "left: {left}%; width: {width}%; height: calc({lines} * var(--line)); \
+             top: calc({top}% - {anchor} * {lines} * var(--line));"
+        )
     }
 
     fn new(cx: &mut JSContext, window: &Window, proto: Option<HandleObject>) -> DomRoot<Self> {

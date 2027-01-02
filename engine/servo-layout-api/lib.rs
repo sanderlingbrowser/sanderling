@@ -20,6 +20,7 @@ mod pseudo_element_chain;
 mod writing_mode_ext;
 
 use std::any::Any;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -103,6 +104,10 @@ pub trait GenericLayoutDataTrait: Any + MallocSizeOfTrait + Send + Sync + 'stati
         new_range: Option<RangeAny<Utf32CodeUnits>>,
         new_paints_caret: bool,
     ) -> bool;
+
+    /// Added for Sanderling: says which parts of the text are misspelled, in characters. Returns
+    /// false if there is no text run.
+    fn set_misspellings(&self, misspellings: Option<Arc<[Range<u32>]>>) -> bool;
 
     /// Set whether or not this node is selected when it is an element. Returns `true`
     /// if anything changed that requires a new display list.

@@ -139,7 +139,8 @@ pub fn is_out_of_memory(error: &vk::Result) -> bool {
 }
 
 /// Makes a texture that can be opened elsewhere. `descriptor` has to describe a plain picture in
-/// [`FORMAT`] with [`crate::chain::USAGES`].
+/// [`FORMAT`] with [`crate::chain::USAGES`]. With `Bgra8Unorm` the image still has [`FORMAT`], and only
+/// commands that copy bytes may use the texture: Vulkan lets them mix formats of the same size.
 pub fn create(
     device: &wgpu::Device,
     descriptor: &wgpu::TextureDescriptor,

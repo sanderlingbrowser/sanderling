@@ -76,7 +76,7 @@ use strum::VariantArray;
 use timers::{TimerEventRequest, TimerId};
 use uuid::Uuid;
 #[cfg(feature = "webgpu")]
-use webgpu_traits::{DeviceLostReason, WebGPUDevice};
+use webgpu_traits::{DeviceLostReason, WebGPUDevice, WebGPUMsg};
 
 use crate::DomTypeHolder;
 use crate::dom::bindings::codegen::Bindings::BroadcastChannelBinding::BroadcastChannelMethods;
@@ -2366,6 +2366,9 @@ impl GlobalScope {
         if let Some(worker) = self.downcast::<WorkerGlobalScope>() {
             return worker.policy_container().clone();
         }
+        if let Some(worklet) = self.downcast::<WorkletGlobalScope>() {
+            return worklet.policy_container();
+        }
         unreachable!();
     }
 
@@ -2567,7 +2570,8 @@ impl GlobalScope {
         let mut not_handled = true;
 
         // Step 6. If global is not in error reporting mode:
-        if !self.in_error_reporting_mode.get() {
+        // Sanderling: worklets have no error events.
+        if !self.is::<WorkletGlobalScope>() && !self.in_error_reporting_mode.get() {
             // Step 6.1. Set global's in error reporting mode to true.
             self.in_error_reporting_mode.set(true);
 
@@ -3023,10 +3027,12 @@ impl GlobalScope {
 
     /// <https://www.w3.org/TR/CSP/#get-csp-of-object>
     pub(crate) fn call_on_csp_list<T, F: FnOnce(&Option<CspList>) -> T>(&self, f: F) -> T {
-        if self.is::<Window>() || self.is::<WorkerGlobalScope>() {
+        if self.is::<Window>() ||
+            self.is::<WorkerGlobalScope>() ||
+            self.is::<WorkletGlobalScope>()
+        {
             return f(&self.policy_container().as_ref().csp_list);
         }
-        // TODO: Worklet global scopes.
         f(&None)
     }
 
@@ -3054,16 +3060,56 @@ impl GlobalScope {
         self.gpu_devices
             .borrow_mut()
             .insert(device.id(), WeakRef::new(device));
+        // Sanderling: messages about a worker's devices come by way of the page's thread.
+        if self.is::<WorkerGlobalScope>() {
+            let task_source = self.task_manager().webgpu_task_source().to_sendable();
+            self.gpu_id_hub.add_worker_device(
+                device.id(),
+                Box::new(move |message| {
+                    task_source.queue(task!(webgpu_message_for_worker: move |cx| {
+                        let global = GlobalScope::from_current_realm(&mut CurrentRealm::assert(cx));
+                        global.handle_webgpu_message(message);
+                    }));
+                }),
+            );
+        }
+    }
+
+    /// Sanderling: what the process with WebGPU says about this global's devices. The caller has
+    /// entered the global's realm.
+    #[cfg(feature = "webgpu")]
+    pub(crate) fn handle_webgpu_message(&self, message: WebGPUMsg) {
+        match message {
+            WebGPUMsg::FreeDevice { device_id, .. } => {
+                self.remove_gpu_device(WebGPUDevice(device_id))
+            },
+            WebGPUMsg::UncapturedError { device, error, .. } => {
+                self.handle_uncaptured_gpu_error(device, error)
+            },
+            WebGPUMsg::DeviceLost {
+                device,
+                reason,
+                msg,
+                ..
+            } => self.gpu_device_lost(device, reason, msg),
+            WebGPUMsg::Exit => self.lose_gpu_devices(),
+        }
     }
 
     #[cfg(feature = "webgpu")]
     pub(crate) fn remove_gpu_device(&self, device: WebGPUDevice) {
-        let device = self
-            .gpu_devices
-            .borrow_mut()
-            .remove(&device)
-            .expect("GPUDevice should still be in devices hashmap");
-        assert!(device.root().is_none())
+        // Sanderling: the message comes from a process that is not trusted.
+        self.gpu_devices.borrow_mut().remove(&device);
+    }
+
+    /// Sanderling: the process with WebGPU has ended.
+    #[cfg(feature = "webgpu")]
+    pub(crate) fn lose_gpu_devices(&self) {
+        let devices = self.gpu_devices.take();
+        let devices: Vec<_> = devices.iter().filter_map(|(_, device)| device.root()).collect();
+        for device in devices {
+            device.lose(GPUDeviceLostReason::Unknown, "WebGPU has crashed".to_owned());
+        }
     }
 
     #[cfg(feature = "webgpu")]
@@ -3077,13 +3123,12 @@ impl GlobalScope {
             DeviceLostReason::Unknown => GPUDeviceLostReason::Unknown,
             DeviceLostReason::Destroyed => GPUDeviceLostReason::Destroyed,
         };
-        if let Some(device) = self
+        let device = self
             .gpu_devices
-            .borrow_mut()
-            .get_mut(&device)
-            .expect("GPUDevice should still be in devices hashmap")
-            .root()
-        {
+            .borrow()
+            .get(&device)
+            .and_then(|device| device.root());
+        if let Some(device) = device {
             device.lose(reason, msg);
         }
     }

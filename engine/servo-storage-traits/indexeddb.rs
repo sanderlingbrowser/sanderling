@@ -83,7 +83,7 @@ pub enum IndexedDBKeyType {
     String(String),
     Binary(Vec<u8>),
     Date(f64),
-    Array(Vec<IndexedDBKeyType>),
+    Array(#[serde(deserialize_with = "servo_base::nesting::read")] Vec<IndexedDBKeyType>),
     // FIXME:(arihant2math) implment ArrayBuffer
 }
 

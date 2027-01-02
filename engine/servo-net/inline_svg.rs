@@ -18,6 +18,7 @@ use std::hash::{Hash, Hasher};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 use log::{debug, warn};
 use net_traits::image_cache::{
@@ -29,6 +30,7 @@ use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use resvg::tiny_skia::{IntSize, PixmapMut, Transform};
 use resvg::usvg;
 use rustc_hash::{FxHashMap, FxHasher};
+use servo_base::Epoch;
 use servo_base::generic_channel::{GenericSharedMemory, use_ipc};
 use servo_base::id::{PainterId, WebViewId};
 use smallvec::SmallVec;
@@ -47,6 +49,13 @@ const MAX_OVERFLOW: i32 = 1000;
 /// A drawing that goes beyond its box gets some more space than it needs, so that it does not
 /// need another layout for each step of an animation.
 const SPARE: i32 = 16;
+
+/// Drawings that take longer than this are made on another thread, while the page goes on. The
+/// painter waits for them before it shows the next frame.
+const LONG_TIME: Duration = Duration::from_micros(500);
+
+/// As long as it is not known how long a drawing takes, those with more bytes count as such.
+const LONG_XML: usize = 4096;
 
 /// Sanderling: bounded cross-element caches for parsed `usvg::Tree`s and rendered pixmaps.
 const MAX_CACHED_TREES: usize = 256;
@@ -346,6 +355,40 @@ struct InlineSvg {
     is_current: bool,
     /// Whether WebRender does not have the image in `drawn` yet.
     is_promised: bool,
+    /// Set while another thread is about to draw this. The painter waits for the image in `drawn`
+    /// with this epoch, so the next update of it has to say so, whoever sends it.
+    awaited: Option<Epoch>,
+    /// How long it took to draw this the last time.
+    time: Option<Duration>,
+}
+
+impl InlineSvg {
+    fn takes_long(&self) -> bool {
+        match (self.time, &self.source) {
+            (Some(time), _) => time > LONG_TIME,
+            (None, Some(source)) => source.xml.len() > LONG_XML,
+            (None, None) => false,
+        }
+    }
+
+    /// Makes sure that the painter has an image that it can wait for.
+    fn start_drawing(&mut self, epoch: Epoch, image: InlineSvgImage) -> Option<ImageUpdate> {
+        self.awaited = Some(epoch);
+        std::mem::take(&mut self.is_promised).then(|| {
+            let pixels = GenericSharedMemory::filled(4, |_| {});
+            ImageUpdate::AddImage(
+                image.key,
+                empty_image(),
+                SerializableImageData::Raw(pixels),
+                false,
+            )
+        })
+    }
+}
+
+/// One transparent pixel.
+fn empty_image() -> ImageDescriptor {
+    ImageDescriptor::new(1, 1, ImageFormat::RGBA8, ImageDescriptorFlags::empty())
 }
 
 impl InlineSvgs {
@@ -381,11 +424,15 @@ impl InlineSvgs {
         self.options.clone()
     }
 
-    pub(crate) fn update(&self, sources: Vec<InlineSvgSource>) -> Vec<InlineSvgUpdate> {
+    pub(crate) fn update(
+        this: &Arc<Self>,
+        sources: Vec<InlineSvgSource>,
+        epoch: Option<Epoch>,
+    ) -> Vec<InlineSvgUpdate> {
         // Sanderling: drain deletions queued before this update so they precede any new image
         // additions in the batched IPC transaction.
-        let mut image_updates = self.take_pending_deletes();
-        let update = |source| self.update_one(source);
+        let mut image_updates = this.take_pending_deletes();
+        let update = |source| Self::update_one(this, source, epoch);
         let results: Vec<(InlineSvgUpdate, Option<ImageUpdate>)> = if sources.len() < 2 {
             sources.into_iter().map(update).collect()
         } else {
@@ -409,18 +456,22 @@ impl InlineSvgs {
         while !image_updates.is_empty() {
             let count = image_updates.len().min(32);
             let part = image_updates.drain(..count).collect();
-            self.paint_api
+            this.paint_api
                 .lock()
-                .update_images(self.webview_id.into(), part);
+                .update_images(this.webview_id.into(), part);
         }
         updates
     }
 
-    fn update_one(&self, source: InlineSvgSource) -> (InlineSvgUpdate, Option<ImageUpdate>) {
+    fn update_one(
+        this: &Arc<Self>,
+        source: InlineSvgSource,
+        epoch: Option<Epoch>,
+    ) -> (InlineSvgUpdate, Option<ImageUpdate>) {
         let id = source.id;
         let stored = StoredSource::from(source);
         let svg = {
-            let mut svgs = self.svgs.lock();
+            let mut svgs = this.svgs.lock();
             let Some(svg) = svgs.get(&id) else {
                 svgs.insert(
                     id,
@@ -430,25 +481,76 @@ impl InlineSvgs {
                         drawn: None,
                         is_current: false,
                         is_promised: false,
+                        awaited: None,
+                        time: None,
                     })),
                 );
                 return (InlineSvgUpdate::NeedsLayout, None);
             };
             svg.clone()
         };
-        let mut svg = svg.lock();
+        let shared_svg = svg;
+        let mut svg = shared_svg.lock();
         svg.source = Some(stored);
         svg.tree = None;
         svg.is_current = false;
         let Some((svg_box, old)) = svg.drawn else {
             return (InlineSvgUpdate::NeedsLayout, None);
         };
-        let (drawn, image_update) = self.draw(&mut svg, svg_box);
+        if let Some(epoch) = epoch &&
+            svg.takes_long() &&
+            !svg_box.overflows
+        {
+            let add_image = svg.start_drawing(epoch, old);
+            drop(svg);
+            let this = this.clone();
+            rayon::spawn(move || this.finish_drawing(&mut shared_svg.lock(), svg_box, old));
+            return (InlineSvgUpdate::Drawing(old.key), add_image);
+        }
+        let (drawn, image_update) = this.draw(&mut svg, svg_box);
         let status = match drawn {
             Some(new) if new == old => InlineSvgUpdate::Redrawn,
             _ => InlineSvgUpdate::NeedsLayout,
         };
         (status, image_update)
+    }
+
+    /// See [`ImageCache::can_draw_inline_svg_later`](net_traits::image_cache::ImageCache).
+    pub(crate) fn can_draw_later(&self, id: &Uuid) -> bool {
+        let Some(svg) = self.svgs.lock().get(id).cloned() else {
+            return false;
+        };
+        let svg = svg.lock();
+        svg.is_promised && svg.drawn.is_some_and(|(svg_box, _)| !svg_box.overflows)
+    }
+
+    /// Draws what [`Self::update_one`] has left for later, unless somebody needed it before that.
+    fn finish_drawing(&self, svg: &mut InlineSvg, svg_box: InlineSvgBox, old: InlineSvgImage) {
+        let Some(epoch) = svg.awaited else {
+            return;
+        };
+        // The page may have got another image since, which is for another box. It does not go on
+        // with a new frame before this is done, so that is rare.
+        let svg_box = svg.drawn.map_or(svg_box, |(svg_box, _)| svg_box);
+        let (drawn, mut image_update) = self.draw(svg, svg_box);
+        if drawn.is_none() {
+            // The page shows this image already, and expects one of this size.
+            svg.drawn = Some((svg_box, old));
+            svg.is_current = true;
+            image_update = Some(ImageUpdate::UpdateImage(
+                old.key,
+                empty_image(),
+                SerializableImageData::Raw(GenericSharedMemory::filled(4, |_| {})),
+                Some(epoch),
+            ));
+        }
+        svg.awaited = None;
+        // Still with the lock, so that a newer drawing cannot be sent before this one.
+        if let Some(image_update) = image_update {
+            self.paint_api
+                .lock()
+                .update_images(self.webview_id.into(), [image_update].into());
+        }
     }
 
     pub(crate) fn image(&self, id: &Uuid, svg_box: InlineSvgBox) -> Option<InlineSvgImage> {
@@ -463,6 +565,8 @@ impl InlineSvgs {
                     drawn: None,
                     is_current: false,
                     is_promised: false,
+                    awaited: None,
+                    time: None,
                 }))
             })
             .clone();
@@ -557,8 +661,23 @@ impl InlineSvgs {
 
     pub(crate) fn remove(&self, id: &Uuid) {
         let svg = self.svgs.lock().remove(id);
-        let delete_update = svg.and_then(|svg| take_delete_image(&mut svg.lock()));
+        let Some(svg) = svg else {
+            return;
+        };
+        let mut svg = svg.lock();
+        let was_awaited = svg.awaited.is_some();
+        let delete_update = take_delete_image(&mut svg);
+        drop(svg);
         if let Some(update) = delete_update {
+            if was_awaited {
+                // The painter does not show anything before it hears of this.
+                let mut updates = self.take_pending_deletes();
+                updates.push(update);
+                self.paint_api
+                    .lock()
+                    .update_images(self.webview_id.into(), updates);
+                return;
+            }
             // Sanderling: queue `DeleteImage` for batched flush instead of sending one IPC per
             // removed `<svg>` element.
             self.enqueue_delete(update);
@@ -624,10 +743,12 @@ impl InlineSvgs {
 
         // As the drawing library fails on some documents that were made for that.
         SUPPRESS_ABORT_IN_PANIC_HOOK.set(true);
+        let start = Instant::now();
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
             let tree = self.resolve_tree(svg, svg_box)?;
             render(&tree, fit, svg_box, old)
         }));
+        svg.time = Some(start.elapsed());
         SUPPRESS_ABORT_IN_PANIC_HOOK.set(false);
         let Ok(result) = result else {
             warn!("Could not draw an inline SVG");
@@ -673,7 +794,7 @@ impl InlineSvgs {
         let (key, image_update) = match old {
             Some((_, image)) if !is_promised => (
                 image.key,
-                ImageUpdate::UpdateImage(image.key, descriptor, data, None),
+                ImageUpdate::UpdateImage(image.key, descriptor, data, svg.awaited.take()),
             ),
             _ => {
                 let key = match old {
@@ -741,6 +862,7 @@ impl InlineSvgs {
 }
 
 fn take_delete_image(svg: &mut InlineSvg) -> Option<ImageUpdate> {
+    svg.awaited = None;
     let is_promised = std::mem::take(&mut svg.is_promised);
     svg.drawn
         .take()

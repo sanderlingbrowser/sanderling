@@ -118,7 +118,7 @@ impl ContentKind {
             _ if subtype.ends_with("+xml") => Self::Document,
             ("image", _) => Self::Image,
             ("text" | "audio" | "video", _) => Self::Document,
-            ("application", "xml" | "json" | "javascript") => Self::Document,
+            ("application", "xml" | "json" | "javascript" | "pdf") => Self::Document,
             _ => Self::Unsupported,
         }
     }

@@ -87,6 +87,7 @@ impl WakeLockMethods<crate::DomTypeHolder> for WakeLock {
         let callback = callback_promise(&promise, self, task_source);
         global.send_to_embedder(EmbedderMsg::RequestPermission(
             webview_id,
+            global.origin().immutable().clone(),
             embedder_traits::PermissionFeature::ScreenWakeLock(self.type_.get().convert()),
             callback,
         ));

@@ -193,8 +193,8 @@ impl WebGL2RenderingContext {
         ))
     }
 
-    pub(crate) fn set_image_key(&self, image_key: ImageKey) {
-        self.base.set_image_key(image_key);
+    pub(crate) fn set_image_key(&self, image_key: ImageKey, proof: u64) {
+        self.base.set_image_key(image_key, proof);
     }
 
     #[expect(unsafe_code)]

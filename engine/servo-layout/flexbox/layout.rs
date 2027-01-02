@@ -104,6 +104,9 @@ struct FlexItem<'a> {
     /// Whether or not the size of this [`FlexItem`] depends on its block constraints.
     depends_on_block_constraints: bool,
 
+    /// Sanderling: whether the main size property is a length.
+    has_main_size: bool,
+
     /// <https://drafts.csswg.org/css-sizing-4/#preferred-aspect-ratio>
     preferred_aspect_ratio: Option<AspectRatio>,
 
@@ -143,6 +146,9 @@ struct FlexItemLayoutResult {
 
     // Whether or not this layout depended on block constraints.
     depends_on_block_constraints: bool,
+
+    /// Sanderling: how this layout depends on them, if it does.
+    block_size_dependence: BlockSizeDependence,
 
     // The specific layout info that this flex item had.
     specific_layout_info: Option<SpecificLayoutInfo>,
@@ -944,6 +950,9 @@ impl FlexContainer {
         );
 
         let line_count = initial_line_layouts.len();
+        let has_forced_cross_size = initial_line_layouts
+            .iter()
+            .any(|layout| layout.has_forced_cross_size);
         let content_cross_size = initial_line_layouts
             .iter()
             .map(|layout| layout.line_size.cross)
@@ -1287,9 +1296,9 @@ impl FlexContainer {
                     (false, BlockSizeDependence::Full)
                 } else if independent_of_block_definiteness &&
                     initial_remaining_free_cross_space == Au::zero() &&
-                    (!self.config.container_is_single_line ||
-                        containing_block.maybe_quirky_block_size() == SizeConstraint::default() ||
-                        containing_block.block_size() == Some(container_cross_size))
+                    // A line with the size of the container is the same as one that is made that large.
+                    (!has_forced_cross_size ||
+                        matches!(align_content_value, AlignFlags::NORMAL | AlignFlags::STRETCH))
                 {
                     (true, BlockSizeDependence::FixedSizeOnly)
                 } else {
@@ -1552,6 +1561,9 @@ struct InitialFlexLineLayout<'a> {
     /// Sanderling: whether flexible-length resolution entered shrinking mode (negative initial
     /// free space or overflow of hypothetical main sizes).
     did_shrink: bool,
+
+    /// Sanderling: whether the cross size of the line comes from the sizes of the container.
+    has_forced_cross_size: bool,
 }
 
 impl InitialFlexLineLayout<'_> {
@@ -1603,7 +1615,7 @@ impl InitialFlexLineLayout<'_> {
         };
 
         // https://drafts.csswg.org/css-flexbox/#algo-cross-line
-        let line_cross_size = Self::cross_size(&items, flex_context);
+        let (line_cross_size, has_forced_cross_size) = Self::cross_size(&items, flex_context);
         let line_size = FlexRelativeVec2 {
             main: container_main_size,
             cross: line_cross_size,
@@ -1614,6 +1626,7 @@ impl InitialFlexLineLayout<'_> {
             line_size,
             free_space_in_main_axis,
             did_shrink,
+            has_forced_cross_size,
         }
     }
 
@@ -1854,9 +1867,14 @@ impl InitialFlexLineLayout<'_> {
     }
 
     /// <https://drafts.csswg.org/css-flexbox/#algo-cross-line>
-    fn cross_size<'items>(items: &'items [FlexLineItem<'items>], flex_context: &FlexContext) -> Au {
+    ///
+    /// Sanderling: also says whether the items alone would have made the line another size.
+    fn cross_size<'items>(
+        items: &'items [FlexLineItem<'items>],
+        flex_context: &FlexContext,
+    ) -> (Au, bool) {
         if let Some(size) = Self::cross_size_before_layout(flex_context) {
-            return size;
+            return (size, true);
         }
 
         let mut max_ascent = Au::zero();
@@ -1885,12 +1903,13 @@ impl InitialFlexLineLayout<'_> {
 
         // https://drafts.csswg.org/css-flexbox/#baseline-participation
         let largest = max_outer_hypothetical_cross_size.max(max_ascent + max_descent);
-        match flex_context.container_inner_size_constraint.cross {
+        let size = match flex_context.container_inner_size_constraint.cross {
             SizeConstraint::MinMax(min, max) if flex_context.config.container_is_single_line => {
                 largest.clamp_between_extremums(min, max)
             },
             _ => largest,
-        }
+        };
+        (size, size != largest)
     }
 
     fn finish_with_final_cross_size(
@@ -1990,11 +2009,34 @@ impl InitialFlexLineLayout<'_> {
                     },
                 };
 
+            // Sanderling: an item whose layout only depends on its final block size gets the same one
+            // if the container does. Neither does the size of the container matter for what is in an
+            // item with a block size of its own. An item in a row can get its inline size from that
+            // of the container if it has an aspect ratio, unless it has both sizes.
+            let has_size = |sizes: &Sizes| matches!(sizes.preferred, Size::Numeric(_));
+            let has_cross_size = has_size(&item.item.content_cross_sizes);
+            let has_own_block_size = item
+                .layout_result
+                .containing_block_size
+                .block_size()
+                .is_some() &&
+                match flex_context.config.flex_axis {
+                    FlexAxis::Row => has_cross_size,
+                    FlexAxis::Column => item.item.flex_base_size_is_definite,
+                };
+            let contents_depend_on_block_definiteness =
+                item.layout_result.depends_on_block_constraints &&
+                    item.layout_result.block_size_dependence == BlockSizeDependence::Full &&
+                    !has_own_block_size;
+            let shape_depends_on_block_definiteness = flex_context.config.flex_axis ==
+                FlexAxis::Row &&
+                item.item.preferred_aspect_ratio.is_some() &&
+                !(has_cross_size && item.item.has_main_size);
             block_dependence.depends_on_block_definiteness |=
                 item.item.depends_on_block_constraints ||
-                    item.layout_result.depends_on_block_constraints ||
+                    contents_depend_on_block_definiteness ||
                     item_is_orthogonal ||
-                    item.item.preferred_aspect_ratio.is_some() ||
+                    shape_depends_on_block_definiteness ||
                     flex_basis_depends_on_block;
 
             if flex_context.config.flex_axis == FlexAxis::Column {
@@ -2379,6 +2421,9 @@ impl FlexItem<'_> {
             content_block_size,
             containing_block_size: item_as_containing_block.size,
             depends_on_block_constraints,
+            block_size_dependence: independent_formatting_context
+                .base
+                .block_size_dependence_of_cached_layout(),
             specific_layout_info,
             raw_baselines: content_box_baselines,
             old_content_size,
@@ -2979,6 +3024,7 @@ impl FlexItemBox {
             content_max_main_size,
             align_self,
             depends_on_block_constraints: *depends_on_block_constraints,
+            has_main_size: matches!(content_main_sizes.preferred, Size::Numeric(_)),
             preferred_aspect_ratio,
             automatic_cross_size,
             automatic_cross_size_for_intrinsic_sizing,

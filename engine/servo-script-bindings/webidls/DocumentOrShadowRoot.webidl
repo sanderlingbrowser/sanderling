@@ -27,3 +27,9 @@ partial interface mixin DocumentOrShadowRoot {
 partial interface mixin DocumentOrShadowRoot {
   [LegacyLenientSetter] readonly attribute Element? fullscreenElement;
 };
+
+// Added for Sanderling.
+// https://w3c.github.io/picture-in-picture/#documentorshadowroot-extension
+partial interface mixin DocumentOrShadowRoot {
+  readonly attribute Element? pictureInPictureElement;
+};

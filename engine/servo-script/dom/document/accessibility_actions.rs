@@ -24,6 +24,7 @@ use crate::dom::document::focus::FocusableAreaKind;
 use crate::dom::element::Element;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
+use crate::dom::html::form_controls::htmlselectelement::HTMLSelectElement;
 use crate::dom::html::form_controls::htmltextareaelement::HTMLTextAreaElement;
 use crate::dom::html::form_controls::input_type::InputType;
 use crate::dom::html::form_controls::text_control::TextControlElement;
@@ -46,12 +47,27 @@ impl DocumentEventHandler {
         };
         let node = element.upcast::<Node>();
         match (request.action, request.data) {
-            (Action::Click | Action::Expand | Action::Collapse, _) => {
+            (action @ (Action::Click | Action::Expand | Action::Collapse), _) => {
                 self.is_used_by_user();
                 if element.focusable_area_kind(cx).contains(FocusableAreaKind::Click) {
                     self.focus_and_scroll_to_element_for_key_event(cx, element);
                 }
-                node.click_by_key(cx);
+                // Its list opens when the mouse goes down, and not by a click.
+                let menu = node
+                    .downcast::<HTMLSelectElement>()
+                    .filter(|select| select.is_menu());
+                match menu {
+                    Some(select) if action == Action::Collapse => select.hide_menu(cx),
+                    Some(select)
+                        if !select
+                            .upcast::<HTMLElement>()
+                            .is_form_element_disabled(cx.no_gc()) =>
+                    {
+                        select.show_menu(cx);
+                    },
+                    Some(_) => {},
+                    None => node.click_by_key(cx),
+                }
             },
             (Action::Focus, _) => self.focus_and_scroll_to_element_for_key_event(cx, element),
             (Action::Blur, _) => {

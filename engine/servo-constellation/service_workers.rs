@@ -22,6 +22,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use content_security_policy::{CspList, PolicyDisposition, PolicySource};
+use embedder_traits::{
+    EmbedderMsg, MOST_NOTIFICATION_ACTIONS, NotificationEvent, NotificationId, PushAct, PushAnswer,
+};
 use http::HeaderMap;
 use log::warn;
 use net_traits::ReferrerPolicy;
@@ -30,19 +33,21 @@ use net_traits::page_policies;
 use net_traits::policy_container::{EmbedderPolicy, PolicyContainer};
 use hyper_serde::Serde;
 use net_traits::service_workers::{
-    self as tables, Active, FetchQuestion, HandledFetch, Partition, Running, ScriptFailure,
+    self as tables, Active, FetchQuestion, HandledFetch, Partition, PushMessage, Running, ScriptFailure,
     ScriptQuestion, Scripts, StorageKey, StoredScript, ToWorkers, WireResponse, next_number,
     scope_matches,
 };
 use net_traits::sites::{Sites, site_of};
 use parking_lot::Mutex;
+use pixels::SharedRasterImage;
 use script_traits::ScriptThreadMessage;
 use servo_base::generic_channel::{self, GenericCallback, GenericSender};
 use servo_base::id::{
     BrowsingContextId, PipelineId, ServiceWorkerId, ServiceWorkerRegistrationId, TEST_WEBVIEW_ID,
 };
 use servo_constellation_traits::service_workers::{
-    FetchAnswer, FetchEventInfo, FromServiceWorker, NewServiceWorker, ServiceWorkerAnswer,
+    FetchAnswer, FetchEventInfo, FromServiceWorker, NewServiceWorker, NotificationAct,
+    PersistentNotification, ServiceWorkerAnswer,
     ServiceWorkerClientInfo, ServiceWorkerClientType, ServiceWorkerError, ServiceWorkerEvent,
     ServiceWorkerFrameType, ServiceWorkerInfo, ServiceWorkerMessage, ServiceWorkerMessageSource,
     ServiceWorkerNumber, ServiceWorkerRegistrationInfo, ServiceWorkerState, ServiceWorkerType,
@@ -77,6 +82,13 @@ const UPDATE_DELAY: Duration = Duration::from_secs(1);
 /// After this long, scripts do not come from the HTTP cache, whatever `updateViaCache` says.
 const MOST_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// How long a worker can show a window after a click on a notification.
+const WINDOW_TIME: Duration = Duration::from_secs(10);
+/// For each origin. Whoever shows them has a lower limit, above which the oldest ones go.
+const MOST_NOTIFICATIONS: usize = 100;
+/// How large the data of a notification can be.
+const MOST_NOTIFICATION_DATA: usize = 1 << 20;
+
 const MOST_REGISTRATIONS: usize = 200;
 const MOST_JOBS: usize = 1_000;
 /// Messages for a page that has not asked for them yet.
@@ -105,6 +117,17 @@ pub(crate) trait World {
     /// Answers with [`ToWorkers::Script`].
     fn load_script(&self, is_private: bool, number: u64, question: ScriptQuestion);
     fn navigate(&mut self, page: PipelineId, origin: &ImmutableOrigin, url: ServoUrl);
+    /// A process for a worker of this kind, when no page could share its own. It ends when nobody has
+    /// it any longer.
+    fn start_process(
+        &mut self,
+        partition: &Partition,
+        place: &FramePlace,
+        url: &ServoUrl,
+    ) -> Option<Rc<EventLoop>>;
+    fn tell_embedder(&self, message: EmbedderMsg);
+    /// Shows the tab of this page to the user.
+    fn focus(&self, page: PipelineId);
     /// Frees what this run of a worker had.
     fn worker_has_ended(&mut self, worker: PipelineId);
     fn is_online(&self) -> bool;
@@ -246,6 +269,8 @@ enum EventKind {
     Activate,
     Message,
     Fetch,
+    Notification,
+    Push,
 }
 
 /// A worker that runs.
@@ -266,6 +291,16 @@ struct Run {
     look_at: Option<Instant>,
     /// When it was told to end.
     stopped: Option<Instant>,
+    /// Until when it can show the user a window, once. Only after a click on a notification.
+    may_show_window: Option<Instant>,
+}
+
+/// A notification that the user can see, or is about to.
+struct Notice {
+    registration: ServiceWorkerRegistrationId,
+    notification: PersistentNotification,
+    /// Who waits until it is there.
+    asker: Option<Asker>,
 }
 
 /// A request that a worker has.
@@ -295,13 +330,28 @@ pub(crate) struct ServiceWorkers {
     /// Also the origin, as a page that is sent on to another one has to look like a new one there.
     client_ids: HashMap<PipelineId, (String, Option<ImmutableOrigin>)>,
     /// The workers that have sent a page to another address, with the frame and the page.
-    navigations: Vec<(Asker, BrowsingContextId, PipelineId)>,
+    navigations: Vec<(Asker, BrowsingContextId, Option<PipelineId>)>,
+    /// The workers that wait for a new tab.
+    openings: HashMap<u64, Asker>,
+    /// The scripts that wait for the browser's answer about push messages.
+    push_askers: HashMap<u64, Asker>,
+    /// Push messages that workers are busy with, by the number of the event.
+    pushes: HashMap<u64, Box<dyn FnOnce(bool) + Send>>,
+    /// Those that came before the registrations.
+    early_pushes: Vec<PushMessage>,
+    /// The oldest first.
+    notices: Vec<Notice>,
     /// Who waits for `navigator.serviceWorker.ready`.
     ready: Vec<Asker>,
     idle: Option<Duration>,
 }
 
 type Answer = Result<ServiceWorkerAnswer, ServiceWorkerError>;
+
+/// Only sites in tabs of their own, as it is the site in the address bar that the user trusts.
+fn can_have_push((key, is_private): &Partition) -> bool {
+    key.tab_site.is_none() && !is_private
+}
 
 fn type_error(text: &str) -> ServiceWorkerError {
     ServiceWorkerError::Type(text.to_owned())
@@ -730,6 +780,7 @@ impl ServiceWorkers {
             ping: None,
             look_at: None,
             stopped: None,
+            may_show_window: None,
         };
         self.runs.insert(pipeline, run);
         Some(pipeline)
@@ -803,7 +854,8 @@ impl ServiceWorkers {
         if !has_started {
             self.has_started(world, worker, false, false);
         }
-        for (kind, _) in events.into_values() {
+        for (number, (kind, _)) in events {
+            self.push_is_done(number);
             self.event_is_done(world, worker, kind, false);
         }
     }
@@ -1282,7 +1334,10 @@ impl ServiceWorkers {
         match kind {
             EventKind::Install => self.is_installed(world, worker, is_fine),
             EventKind::Activate => self.is_activated(world, worker),
-            EventKind::Message | EventKind::Fetch => {},
+            EventKind::Message |
+            EventKind::Fetch |
+            EventKind::Notification |
+            EventKind::Push => {},
         }
         // A new version may only have waited for this.
         if let Some(registration) = registration {
@@ -1428,17 +1483,22 @@ impl ServiceWorkers {
             return ServiceWorkerAnswer::Done(false);
         };
         let id = registration.id;
-        self.forget_registration(id);
+        self.forget_registration(world, id);
         self.clear_if_unused(world, id);
         ServiceWorkerAnswer::Done(true)
     }
 
     /// No page gets this registration from now on.
-    fn forget_registration(&mut self, id: ServiceWorkerRegistrationId) {
+    fn forget_registration(&mut self, world: &impl World, id: ServiceWorkerRegistrationId) {
         let Some(registration) = self.registrations.get_mut(&id) else {
             return;
         };
-        registration.is_unregistered = true;
+        if !std::mem::replace(&mut registration.is_unregistered, true) &&
+            can_have_push(&registration.partition)
+        {
+            let scope = registration.scope.clone();
+            world.tell_embedder(EmbedderMsg::Push(scope, PushAct::Unsubscribe, None));
+        }
         if std::mem::take(&mut registration.is_saved) {
             self.disk.remove(registration.key);
         }
@@ -1461,7 +1521,7 @@ impl ServiceWorkers {
 
     /// <https://w3c.github.io/ServiceWorker/#clear-registration-algorithm>
     fn clear(&mut self, world: &mut impl World, id: ServiceWorkerRegistrationId) {
-        self.forget_registration(id);
+        self.forget_registration(world, id);
         let Some(registration) = self.registrations.get_mut(&id) else {
             return;
         };
@@ -1478,6 +1538,270 @@ impl ServiceWorkers {
             self.make_redundant(world, worker);
         }
         self.registrations.remove(&id);
+        self.notices.retain(|notice| {
+            let stays = notice.registration != id;
+            if !stays {
+                world.tell_embedder(EmbedderMsg::CloseNotification(None, notice.notification.info.id));
+            }
+            stays
+        });
+    }
+
+    // Notifications.
+
+    /// <https://notifications.spec.whatwg.org/#dom-serviceworkerregistration-shownotification>
+    fn show_notification(
+        &mut self,
+        world: &impl World,
+        asker: Asker,
+        partition: &Partition,
+        registration: ServiceWorkerRegistrationId,
+        notification: PersistentNotification,
+        pictures: [Option<Arc<SharedRasterImage>>; 2],
+    ) -> Result<(), ServiceWorkerError> {
+        let of = self.own(partition, registration);
+        if of.is_none_or(|of| of.active.is_none() || of.is_unregistered) {
+            return Err(type_error("The registration has no active worker"));
+        }
+        let info = &notification.info;
+        if notification.data.serialized.len() > MOST_NOTIFICATION_DATA ||
+            info.actions.len() > MOST_NOTIFICATION_ACTIONS
+        {
+            return Err(type_error("The notification is too large"));
+        }
+        let own = self.notices.iter().filter(|notice| {
+            (self.registrations.get(&notice.registration)).is_some_and(|of| of.partition == *partition)
+        });
+        if own.count() >= MOST_NOTIFICATIONS ||
+            self.notices.iter().any(|notice| notice.notification.info.id == info.id)
+        {
+            return Err(type_error("There are too many notifications"));
+        }
+        let id = info.id;
+        let events = GenericCallback::new(move |event| {
+            if let Ok(event) = event {
+                tables::tell(ToWorkers::Notification(id, event));
+            }
+        });
+        let Ok(events) = events else {
+            return Err(type_error("The notification could not be shown"));
+        };
+        let [icon, image] = pictures;
+        let shown = embedder_traits::Notification {
+            info: info.clone(),
+            origin: partition.0.origin.clone(),
+            icon,
+            image,
+            events,
+        };
+        self.notices.push(Notice {
+            registration,
+            notification,
+            asker: Some(asker),
+        });
+        world.tell_embedder(EmbedderMsg::ShowNotification(None, Box::new(shown)));
+        Ok(())
+    }
+
+    fn notification_event(
+        &mut self,
+        world: &mut impl World,
+        id: NotificationId,
+        event: NotificationEvent,
+    ) {
+        let mut notices = self.notices.iter();
+        let Some(place) = notices.position(|notice| notice.notification.info.id == id) else {
+            return;
+        };
+        let notice = &mut self.notices[place];
+        let registration = notice.registration;
+        match event {
+            NotificationEvent::Shown => {
+                let asker = notice.asker.take();
+                let tag = notice.notification.info.tag.clone();
+                // It has taken the place of this one, whose end may not be known here yet.
+                if !tag.is_empty() {
+                    self.notices.retain(|other| {
+                        other.registration != registration ||
+                            other.asker.is_some() ||
+                            other.notification.info.id == id ||
+                            other.notification.info.tag != tag
+                    });
+                }
+                if let Some(asker) = asker {
+                    self.answer(asker, Ok(ServiceWorkerAnswer::Done(true)));
+                }
+            },
+            NotificationEvent::Refused => {
+                if let Some(asker) = self.notices.remove(place).asker {
+                    let error = type_error("The user has not allowed notifications");
+                    self.answer(asker, Err(error));
+                }
+            },
+            NotificationEvent::Clicked(action) => {
+                let notification = notice.notification.clone();
+                let action = action.and_then(|action| notification.info.actions.get(action));
+                let name = action.map(|action| action.name.clone()).unwrap_or_default();
+                let act = NotificationAct::Click(name);
+                self.fire_notification_event(world, registration, notification, act);
+            },
+            NotificationEvent::Closed { by_user } => {
+                let notice = self.notices.remove(place);
+                if let Some(asker) = notice.asker {
+                    self.answer(asker, Ok(ServiceWorkerAnswer::Done(true)));
+                }
+                if by_user {
+                    let act = NotificationAct::Close;
+                    self.fire_notification_event(world, registration, notice.notification, act);
+                }
+            },
+        }
+    }
+
+    /// <https://notifications.spec.whatwg.org/#fire-a-service-worker-notification-event>
+    fn fire_notification_event(
+        &mut self,
+        world: &mut impl World,
+        registration: ServiceWorkerRegistrationId,
+        notification: PersistentNotification,
+        act: NotificationAct,
+    ) {
+        let Some(run) = self.start_alone(world, registration) else {
+            return warn!("There is no service worker for the event of a notification");
+        };
+        if let NotificationAct::Click(_) = act &&
+            let Some(run) = self.runs.get_mut(&run)
+        {
+            run.may_show_window = Some(Instant::now() + WINDOW_TIME);
+        }
+        let number = next_number();
+        let message = ToServiceWorker::Notification {
+            number,
+            notification: Box::new(notification),
+            act,
+        };
+        self.begin(run, number, EventKind::Notification, message);
+    }
+
+    /// Starts the active worker for something that no page has asked for.
+    fn start_alone(
+        &mut self,
+        world: &mut impl World,
+        registration: ServiceWorkerRegistrationId,
+    ) -> Option<PipelineId> {
+        let registration = self.registrations.get(&registration)?;
+        let worker = registration.active?;
+        // All pages of the site can be closed by now.
+        let mut alone = None;
+        if self.run_of(worker).is_none() {
+            let partition = &registration.partition;
+            let has_page = world.pages().iter().any(|page| {
+                page.partition.as_ref() == Some(partition) &&
+                    page.event_loop.can_have(&partition.0.origin)
+            });
+            if !has_page {
+                alone = world.start_process(partition, &registration.place, &registration.scope);
+            }
+        }
+        self.start(world, worker, alone.as_ref())
+    }
+
+    /// Whether this worker can show a window now. It can do so only once.
+    fn take_window(&mut self, run: PipelineId) -> bool {
+        let until = self.runs.get_mut(&run).and_then(|run| run.may_show_window.take());
+        until.is_some_and(|until| until > Instant::now())
+    }
+
+    // Push messages.
+
+    /// The browser has the subscriptions. A scope is enough to name one, as sites in frames of other
+    /// sites and private windows cannot have any.
+    fn ask_for_push(
+        &mut self,
+        world: &impl World,
+        asker: Asker,
+        partition: &Partition,
+        registration: ServiceWorkerRegistrationId,
+        act: PushAct,
+    ) {
+        let own = self.own(partition, registration);
+        let Some(own) = own.filter(|own| !own.is_unregistered) else {
+            return self.answer(asker, Err(invalid_state("The registration is gone")));
+        };
+        let is_new = matches!(act, PushAct::Subscribe(_));
+        if is_new && own.active.is_none() {
+            return self.answer(asker, Err(invalid_state("The registration has no active worker")));
+        }
+        let scope = own.scope.clone();
+        let number = next_number();
+        self.push_askers.insert(number, asker);
+        if !can_have_push(partition) {
+            let answer = match act {
+                PushAct::Find => PushAnswer::Subscription(None),
+                PushAct::Subscribe(_) => PushAnswer::NotAllowed,
+                PushAct::Unsubscribe => PushAnswer::Ended(false),
+            };
+            return self.push_answer(number, answer);
+        }
+        let callback = GenericCallback::new(move |answer: Result<PushAnswer, _>| {
+            tables::tell(ToWorkers::PushAnswer(number, answer.unwrap_or(PushAnswer::Failed)));
+        });
+        match callback {
+            Ok(callback) => world.tell_embedder(EmbedderMsg::Push(scope, act, Some(callback))),
+            Err(_) => self.push_answer(number, PushAnswer::Failed),
+        }
+    }
+
+    fn push_answer(&mut self, number: u64, answer: PushAnswer) {
+        let Some(asker) = self.push_askers.remove(&number) else {
+            return;
+        };
+        let answer = match answer {
+            PushAnswer::Subscription(subscription) => Ok(ServiceWorkerAnswer::Push(subscription)),
+            PushAnswer::Ended(was_there) => Ok(ServiceWorkerAnswer::Done(was_there)),
+            PushAnswer::NotAllowed => Err(ServiceWorkerError::NotAllowed(
+                "The user has not allowed notifications".to_owned(),
+            )),
+            PushAnswer::HasOtherKey => {
+                Err(invalid_state("There is a subscription with another key already"))
+            },
+            PushAnswer::Failed => Err(ServiceWorkerError::Abort(
+                "The push service cannot be reached".to_owned(),
+            )),
+        };
+        self.answer(asker, answer);
+    }
+
+    /// <https://w3c.github.io/push-api/#receiving-push-messages>
+    fn push(&mut self, world: &mut impl World, message: PushMessage) {
+        if tables::is_loading() {
+            return self.early_pushes.push(message);
+        }
+        let PushMessage { scope, data, done } = message;
+        let key = StorageKey {
+            origin: scope.origin(),
+            tab_site: None,
+        };
+        let registration = self.find_scope(&(key, false), &scope);
+        let Some(registration) = registration.map(|registration| registration.id) else {
+            return done(false);
+        };
+        let Some(run) = self.start_alone(world, registration) else {
+            warn!("The service worker for a push message does not start");
+            return done(true);
+        };
+        let number = next_number();
+        self.pushes.insert(number, done);
+        let message = ToServiceWorker::Push(number, data);
+        if !self.begin(run, number, EventKind::Push, message) {
+            self.push_is_done(number);
+        }
+    }
+
+    fn push_is_done(&mut self, number: u64) {
+        if let Some(done) = self.pushes.remove(&number) {
+            done(true);
+        }
     }
 
     // Requests.
@@ -1638,8 +1962,28 @@ impl ServiceWorkers {
                     registration.update_at.get_or_insert(at);
                 }
             },
+            ToWorkers::Notification(id, event) => self.notification_event(world, id, event),
+            ToWorkers::PushAnswer(number, answer) => self.push_answer(number, answer),
+            ToWorkers::Push(message) => self.push(world, message),
+            ToWorkers::WindowOpened(number, webview) => {
+                let Some(asker) = self.openings.remove(&number) else {
+                    return;
+                };
+                match webview {
+                    Some(webview) => {
+                        self.navigations.push((asker, BrowsingContextId::from(webview), None));
+                        self.pages_have_changed(world);
+                    },
+                    None => self.answer(asker, Err(type_error("The window could not be opened"))),
+                }
+            },
             ToWorkers::Script(number, result) => self.script_has_come(world, number, result),
-            ToWorkers::Loaded => self.load(),
+            ToWorkers::Loaded => {
+                self.load();
+                for message in std::mem::take(&mut self.early_pushes) {
+                    self.push(world, message);
+                }
+            },
             ToWorkers::Forget(sites, is_private, done) => {
                 self.forget(world, &sites, is_private);
                 if !is_private {
@@ -1766,7 +2110,7 @@ impl ServiceWorkers {
             let pages = world.pages();
             for (asker, frame, before) in std::mem::take(&mut self.navigations) {
                 let mut in_frame = pages.iter().filter(|page| page.frame == frame);
-                let Some(page) = in_frame.find(|page| page.id != before && !page.is_left) else {
+                let Some(page) = in_frame.find(|page| Some(page.id) != before && !page.is_left) else {
                     self.navigations.push((asker, frame, before));
                     continue;
                 };
@@ -2019,6 +2363,49 @@ impl ServiceWorkers {
                 self.save(registration);
                 self.answer((from, number), Ok(ServiceWorkerAnswer::Done(true)));
             },
+            Message::ShowNotification {
+                number,
+                registration,
+                notification,
+                icon,
+                image,
+            } => {
+                let asker = (from, number);
+                let pictures = [icon, image];
+                if let Err(error) = self.show_notification(
+                    world,
+                    asker,
+                    partition,
+                    registration,
+                    *notification,
+                    pictures,
+                ) {
+                    self.answer(asker, Err(error));
+                }
+            },
+            // <https://notifications.spec.whatwg.org/#dom-serviceworkerregistration-getnotifications>
+            Message::GetNotifications(number, registration, tag) => {
+                let is_own = self.own(partition, registration).is_some();
+                let own = self.notices.iter().filter(|notice| {
+                    is_own &&
+                        notice.registration == registration &&
+                        notice.asker.is_none() &&
+                        (tag.is_empty() || notice.notification.info.tag == tag)
+                });
+                let own = own.map(|notice| notice.notification.clone()).collect();
+                self.answer((from, number), Ok(ServiceWorkerAnswer::Notifications(own)));
+            },
+            Message::CloseNotification(id) => {
+                let of = self.notices.iter().find(|notice| notice.notification.info.id == id);
+                let of = of.map(|notice| notice.registration);
+                if of.is_some_and(|of| self.own(partition, of).is_some()) {
+                    self.notices.retain(|notice| notice.notification.info.id != id);
+                    world.tell_embedder(EmbedderMsg::CloseNotification(None, id));
+                }
+            },
+            Message::Push(number, registration, act) => {
+                self.ask_for_push(world, (from, number), partition, registration, act);
+            },
             Message::GetPreload(number, registration) => {
                 let answer = match self.own(partition, registration) {
                     Some(own) => Ok(ServiceWorkerAnswer::Preload {
@@ -2067,6 +2454,10 @@ impl ServiceWorkers {
                     return;
                 }
                 run.worked = Instant::now();
+                // What it was started for begins only now.
+                if run.may_show_window.is_some() {
+                    run.may_show_window = Some(Instant::now() + WINDOW_TIME);
+                }
                 self.has_started(world, worker, is_fine, handles_fetch);
                 if !is_fine {
                     self.end(world, from);
@@ -2085,6 +2476,7 @@ impl ServiceWorkers {
                 if kind == EventKind::Fetch {
                     self.questions.remove(&number);
                 }
+                self.push_is_done(number);
                 self.event_is_done(world, worker, kind, is_fine);
                 if let Some(registration) = self.workers.get(&worker).map(|own| own.registration) {
                     self.clear_if_unused(world, registration);
@@ -2167,10 +2559,45 @@ impl ServiceWorkers {
                     }
                 }
             },
-            FromServiceWorker::Focus(number, _) => {
-                // A site must not get in front of what the user does.
-                let error = ServiceWorkerError::NotAllowed("Only the user can do this".to_owned());
-                self.answer((from, number), Err(error));
+            FromServiceWorker::Focus(number, id) => {
+                let answer = match self.client(world, partition, &id) {
+                    // A site must not get in front of what the user does.
+                    Some(_) if !self.take_window(from) => {
+                        let reason = "The user has not clicked on a notification".to_owned();
+                        Err(ServiceWorkerError::InvalidAccess(reason))
+                    },
+                    Some(page) => {
+                        world.focus(page.id);
+                        let info = self.client_info(&page);
+                        Ok(ServiceWorkerAnswer::Client(ServiceWorkerClientInfo {
+                            is_visible: true,
+                            is_focused: true,
+                            ..info
+                        }))
+                    },
+                    None => Err(type_error("The page is gone")),
+                };
+                self.answer((from, number), answer);
+            },
+            FromServiceWorker::OpenWindow(number, url) => {
+                let asker = (from, number);
+                if !self.take_window(from) {
+                    let reason = "The user has not clicked on a notification".to_owned();
+                    return self.answer(asker, Err(ServiceWorkerError::InvalidAccess(reason)));
+                }
+                let own = next_number();
+                let answer = GenericCallback::new(move |webview| {
+                    tables::tell(ToWorkers::WindowOpened(own, webview.ok().flatten()));
+                });
+                let Ok(answer) = answer.map_err(drop) else {
+                    return;
+                };
+                if !matches!(url.scheme(), "http" | "https") {
+                    return self.answer(asker, Err(type_error("This address cannot be opened")));
+                }
+                self.openings.insert(own, asker);
+                let origin = partition.0.origin.clone();
+                world.tell_embedder(EmbedderMsg::OpenWindowForWorker(url, origin, answer));
             },
             FromServiceWorker::Navigate(number, id, url) => {
                 let page = self.client(world, partition, &id).filter(|page| {
@@ -2184,7 +2611,7 @@ impl ServiceWorkers {
                         world.navigate(page.id, &partition.0.origin, url);
                         if !stays {
                             // The next page of the frame answers it.
-                            return self.navigations.push(((from, number), page.frame, page.id));
+                            return self.navigations.push(((from, number), page.frame, Some(page.id)));
                         }
                         Ok(ServiceWorkerAnswer::Client(self.client_info(&page)))
                     },

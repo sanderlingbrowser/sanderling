@@ -345,6 +345,8 @@ pub(crate) use self::navigation::{
     navigateevent, navigationactivation, navigationcurrententrychangeevent, navigationdestination,
     navigationhistoryentry, navigationprecommitcontroller, navigationtransition,
 };
+pub(crate) mod pdf;
+pub(crate) use self::pdf::*;
 pub(crate) mod viewtransitions;
 pub(crate) use self::viewtransitions::*;
 pub(crate) mod weblocks;

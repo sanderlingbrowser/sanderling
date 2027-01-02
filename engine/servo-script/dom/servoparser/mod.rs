@@ -80,6 +80,7 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::document_metadata::processingoptions::{
     LinkHeader, LinkProcessingPhase, extract_links_from_headers, process_link_headers,
 };
+use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
 use crate::dom::html::htmlformelement::{FormControlElementHelpers, HTMLFormElement};
 use crate::dom::html::htmlimageelement::HTMLImageElement;
 use crate::dom::html::htmlscriptelement::{HTMLScriptElement, ScriptResult};
@@ -87,6 +88,7 @@ use crate::dom::html::htmltemplateelement::HTMLTemplateElement;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::Node;
 use crate::dom::node::virtualmethods::vtable_for;
+use crate::dom::pdf::pdffile::{self, FileDetails, PdfFile};
 use crate::dom::performance::performanceentry::PerformanceEntry;
 use crate::dom::performance::performancenavigationtiming::PerformanceNavigationTiming;
 use crate::dom::processinginstruction::ProcessingInstruction;
@@ -114,6 +116,7 @@ mod xml;
 
 use encoding::{NetworkDecoderState, NetworkSink};
 pub(crate) use html::serialize_html_fragment;
+pub(crate) use simple_html::KnownClasses;
 
 #[dom_struct]
 /// The parser maintains two input streams: one for input from script through
@@ -441,6 +444,8 @@ impl ServoParser {
             !target.is_in_a_shadow_tree();
         if fast_detached {
             document.add_script_and_layout_blocker();
+            let mut attribute_names = simple_html::AttributeNames::default();
+            let mut known_classes = KnownClasses::default();
             for step in html.steps {
                 match step {
                     simple_html::Step::Open {
@@ -459,18 +464,26 @@ impl ServoParser {
                             None,
                         );
                         element.set_initial_custom_element_state_to_uncustomized();
+                        let input = element.downcast::<HTMLInputElement>();
+                        if let Some(input) = input {
+                            input.set_being_made(cx.no_gc(), true);
+                        }
                         if !range.is_empty() {
                             element.attrs().reserve_exact(range.len());
                             for (attr_name, value) in attributes.by_ref().take(range.len()) {
                                 element.set_attribute_from_simple_parser(
                                     cx,
-                                    LocalName::from(attr_name),
-                                    DOMString::from(value),
+                                    attribute_names.get(attr_name),
+                                    value,
+                                    &mut known_classes,
                                 );
                             }
                         }
                         if element.is_resettable() {
                             element.reset(cx);
+                        }
+                        if let Some(input) = input {
+                            input.set_being_made(cx.no_gc(), false);
                         }
                         let node = DomRoot::upcast::<Node>(element);
                         parent.append_detached_parser_child(cx, &node);
@@ -478,7 +491,8 @@ impl ServoParser {
                         parent = node;
                     },
                     simple_html::Step::Text(text) => {
-                        let text = Text::new(cx, DOMString::from(text), document);
+                        // As a `String`, which is what it is kept as.
+                        let text = Text::new(cx, DOMString::from(text.into_owned()), document);
                         parent.append_detached_parser_child(cx, text.upcast());
                     },
                     simple_html::Step::Close => {
@@ -1287,6 +1301,10 @@ pub(crate) struct ParserContext {
     document: Option<Trusted<Document>>,
     /// Added for Sanderling: the policies of the page that opened this one.
     initiator_policy_container: Option<Arc<PolicyContainer>>,
+    /// Added for Sanderling: gets what arrives, if it is a PDF file.
+    pdf: Option<Trusted<PdfFile>>,
+    /// Added for Sanderling.
+    file_details: FileDetails,
 }
 
 impl ParserContext {
@@ -1321,6 +1339,8 @@ impl ParserContext {
             source_origin,
             document: None,
             initiator_policy_container: None,
+            pdf: None,
+            file_details: Default::default(),
         }
     }
 
@@ -1457,6 +1477,12 @@ impl ParserContext {
         } else {
             MimeClassifier::get_media_type(&mime_type)
         };
+        if mime_type.essence_str() == "application/pdf" &&
+            let Some(parser) = parser
+        {
+            self.load_pdf_document(cx, parser);
+            return;
+        }
         let Some(media_type) = media_type else {
             let page = format!(
                 "<html><body><p>Unknown content type ({}).</p></body></html>",
@@ -1649,6 +1675,39 @@ impl ParserContext {
         self.process_link_headers_in_media_phase_with_task(&parser.document);
     }
 
+    /// Added for Sanderling: a page that shows a PDF file. The page is ours, so what the site says
+    /// about its own pages does not hold for it, and its origin is no other page's, so that the site
+    /// cannot reach into it.
+    fn load_pdf_document(&mut self, cx: &mut JSContext, parser: &ServoParser) {
+        let document = &parser.document;
+        document.mark_as_internal();
+        let mut policies = (*self.navigation_params.policy_container).clone();
+        policies.csp_list = None;
+        self.navigation_params.policy_container = Arc::new(policies);
+        self.navigation_params.link_headers.clear();
+        self.initialize_document_object(cx, document);
+        document.set_quirks_mode(ServoQuirksMode::NoQuirks);
+
+        self.is_synthesized_document = true;
+        let can_run_scripts = document.scripting_enabled();
+        let page = if can_run_scripts {
+            pdffile::VIEWER_PAGE
+        } else {
+            pdffile::PAGE_WITHOUT_SCRIPTS
+        };
+        parser.push_string_input_chunk(page.into());
+        parser.last_chunk_received.set(true);
+        parser.parse_sync(cx);
+        if !can_run_scripts {
+            return;
+        }
+        let details = std::mem::take(&mut self.file_details);
+        let file = PdfFile::new(cx, document.window().upcast());
+        file.add(std::mem::take(&mut self.navigation_params.resource_header).into());
+        file.show(cx, document, details);
+        self.pdf = Some(Trusted::new(&file));
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#navigate-ua-inline>
     fn load_inline_unknown_content(
         &mut self,
@@ -1733,6 +1792,17 @@ impl ParserContext {
             .and_then(|meta| meta.content_type)
             .map(Serde::into_inner)
             .map(Into::into);
+
+        // Sanderling: for a file that is shown by a page of ours.
+        if let Some(headers) = metadata.as_ref().and_then(|metadata| metadata.headers.as_ref()) {
+            let text = |name| Some(headers.get(name)?.to_str().ok()?.to_owned());
+            self.file_details = FileDetails {
+                disposition: text(http::header::CONTENT_DISPOSITION),
+                length: text(http::header::CONTENT_LENGTH)
+                    .filter(|_| !headers.contains_key(http::header::CONTENT_ENCODING))
+                    .and_then(|length| length.parse().ok()),
+            };
+        }
 
         // <https://html.spec.whatwg.org/multipage/#create-navigation-params-by-fetching>
         // Step 21.9. Set responsePolicyContainer to the result of creating a
@@ -1943,6 +2013,10 @@ impl ParserContext {
     }
 
     pub(crate) fn process_response_chunk(&mut self, cx: &mut JSContext, payload: Bytes) {
+        if let Some(pdf) = &self.pdf {
+            pdf.root().add(payload);
+            return;
+        }
         if self.is_synthesized_document {
             return;
         }
@@ -1978,6 +2052,11 @@ impl ParserContext {
         status: Result<(), NetworkError>,
         timing: ResourceFetchTiming,
     ) {
+        // Sanderling: what there is of a file can be enough to show it.
+        if let Some(pdf) = self.pdf.take() {
+            pdf.root().end();
+            return;
+        }
         let parser = self.parser.as_ref().map(|parser| parser.root());
         if parser.as_ref().is_some_and(|parser| parser.aborted.get()) ||
             self.is_synthesized_document
@@ -1999,6 +2078,10 @@ impl ParserContext {
         // the end of the resource is reached.
         if !self.has_loaded_document {
             self.load_document(cx, parser.as_deref(), &document);
+            if let Some(pdf) = self.pdf.take() {
+                pdf.root().end();
+                return;
+            }
         }
 
         let mut realm = enter_auto_realm(cx, &*document);

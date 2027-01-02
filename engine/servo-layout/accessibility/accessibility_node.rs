@@ -17,6 +17,7 @@ use servo_base::text::RangeAny;
 use servo_config::pref;
 use style::computed_values::visibility::T as Visibility;
 use style::dom::{NodeInfo, OpaqueNode};
+use style::values::specified::box_::DisplayOutside;
 use style_traits::CSSPixel;
 use webrender_api::units::LayoutVector2D;
 
@@ -380,6 +381,9 @@ impl AccessibilityNode {
         if old.clips_children() {
             node.set_clips_children();
         }
+        if old.is_line_breaking_object() {
+            node.set_is_line_breaking_object();
+        }
         macro_rules! keep {
             ($($get:ident $set:ident)*) => {
                 $(if node.$get().is_none() && let Some(value) = old.$get() {
@@ -452,6 +456,16 @@ impl AccessibilityNode {
             if is_block != self.names.is_block {
                 self.names.is_block = is_block;
                 local_damage.insert(LocalAccessibilityDamage::TextChanged);
+            }
+            // Text before and after it is on other lines.
+            let breaks_lines = is_block && display.outside() != DisplayOutside::Inline;
+            if breaks_lines != self.accesskit_node.is_line_breaking_object() {
+                if breaks_lines {
+                    self.accesskit_node.set_is_line_breaking_object();
+                } else {
+                    self.accesskit_node.clear_is_line_breaking_object();
+                }
+                self.dirty_state |= DirtyState::Updated;
             }
         } else if dom_node.is_text_node() {
             if let Some(layout_data) = dom_node.layout_data() &&

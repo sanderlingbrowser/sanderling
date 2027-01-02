@@ -6,6 +6,8 @@ use std::cell::Cell;
 use std::ops::Deref;
 
 use winit::dpi::LogicalSize;
+#[cfg(windows)]
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window as SystemWindow;
 
 use crate::frame::Frame;
@@ -45,6 +47,9 @@ pub struct Window {
     interface_size: Cell<f64>,
     chosen_size: Cell<Option<(f64, f64)>>,
     was_maximized: Cell<bool>,
+    /// Whether the taskbar has been told what starts the browser again.
+    #[cfg(windows)]
+    has_restart: bool,
 }
 
 impl Window {
@@ -55,6 +60,8 @@ impl Window {
             interface_size: Cell::new(1.0),
             chosen_size: Cell::new(None),
             was_maximized: Cell::new(false),
+            #[cfg(windows)]
+            has_restart: number(&window).is_some_and(crate::updates::set_restart),
             window,
             frame,
         };
@@ -127,6 +134,26 @@ impl Window {
     /// Pixels of the screen for each pixel that the browser's own interface counts in. It hides the method of the system's window, which does not know about the text size.
     pub fn scale_factor(&self) -> f64 {
         self.page_scale() * self.interface_size.get()
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Window {
+    fn drop(&mut self) {
+        if self.has_restart
+            && let Some(number) = number(&self.window)
+        {
+            let _ = sanderling_updater::windows::forget_restart(number);
+        }
+    }
+}
+
+/// The number that Windows has for it.
+#[cfg(windows)]
+fn number(window: &SystemWindow) -> Option<isize> {
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
     }
 }
 

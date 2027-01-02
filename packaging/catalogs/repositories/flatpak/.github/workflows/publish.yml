@@ -4,13 +4,16 @@ name: Publish
 on:
   workflow_dispatch:
   schedule:
-    - cron: "41 * * * *"
+    - cron: "47 * * * *"
 
 permissions:
   contents: read
 
 env:
   ADDRESS: https://flatpak.sanderlingbrowser.com
+
+# One after the other, so that a later run sees what the one before has published.
+concurrency: publish
 
 jobs:
   look:
@@ -36,7 +39,6 @@ jobs:
     if: needs.look.outputs.is_new == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    concurrency: publish
     # It holds the key. Its settings let only the branch main use it, and only after a person agreed.
     environment: github-pages
     permissions:
@@ -74,4 +76,11 @@ jobs:
           name: github-pages
           path: artifact.tar
           retention-days: 1
-      - uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
+      # GitHub sometimes does not find what was just handed over. Then once more, as the approval is used up.
+      - id: first
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
+        continue-on-error: true
+      - if: steps.first.outcome == 'failure'
+        run: sleep 60
+      - if: steps.first.outcome == 'failure'
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4

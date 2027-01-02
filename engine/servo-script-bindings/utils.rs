@@ -27,10 +27,11 @@ use js::jsval::{JSVal, UndefinedValue};
 use js::rust::wrappers2::{
     AppendToIdVector, CallJitGetterOp, CallJitSetterOp, CallOriginalPromiseReject,
     JS_AtomizeStringN, JS_ClearPendingException, JS_ForwardGetPropertyTo, JS_FreezeObject,
-    JS_GetPendingException, JS_HasOwnProperty, JS_HasProperty, JS_HasPropertyById, JS_SetProperty,
+    JS_GetPendingException, JS_HasOwnProperty, JS_HasPropertyById, JS_SetProperty,
 };
 use js::rust::{
-    HandleId, HandleObject, HandleValue, MutableHandleValue, Runtime, get_object_class,
+    HandleId, HandleObject, HandleValue, MutableHandleValue, Runtime,
+    forward_get_property_if_there, get_object_class, get_property_if_there,
 };
 use js::{JS_CALLEE, rooted};
 use malloc_size_of::MallocSizeOfOps;
@@ -44,7 +45,7 @@ use crate::error::throw_invalid_this;
 use crate::interfaces::DomHelpers;
 use crate::isolated_world::call_method;
 use crate::js::{
-    JS_DefineProperty, JS_GetProperty, JS_GetPrototype, JS_IsExceptionPending,
+    JS_DefineProperty, JS_GetPrototype, JS_IsExceptionPending,
     JS_SetPendingException, PropertyFlags,
 };
 use crate::proxyhandler::{
@@ -141,16 +142,13 @@ pub(crate) fn get_property_on_prototype(
         *found = false;
         return true;
     }
-    let mut has_property = false;
-    if unsafe { !JS_HasPropertyById(cx, proto.handle(), id, &mut has_property) } {
-        return false;
+    match forward_get_property_if_there(cx, proto.handle(), id, receiver, vp) {
+        Ok(is_there) => {
+            *found = is_there;
+            true
+        },
+        Err(()) => false,
     }
-    *found = has_property;
-    if !has_property {
-        return true;
-    }
-
-    unsafe { JS_ForwardGetPropertyTo(cx, proto.handle(), id, receiver, vp) }
 }
 
 /// Get an array index from the given `jsid`. Returns `None` if the given
@@ -247,20 +245,7 @@ pub(crate) fn get_dictionary_property(
         return Ok(false);
     }
 
-    let mut found = false;
-    if unsafe { !JS_HasProperty(cx, object, property.as_ptr(), &mut found) } {
-        return Err(());
-    }
-
-    if !found {
-        return Ok(false);
-    }
-
-    if !JS_GetProperty(cx, object, property, rval) {
-        return Err(());
-    }
-
-    Ok(true)
+    get_property_if_there(cx, object, property, rval)
 }
 
 /// Set the property with name `property` from `object`.
@@ -894,6 +879,18 @@ unsafe fn latin1_bytes_from_id(cx: *mut RawJSContext, id: jsid) -> Result<&'stat
     let ptr = unsafe { JS_GetLatin1StringCharsAndLength(cx, ptr::null(), string, &mut length) };
     assert!(!ptr.is_null());
     Ok(unsafe { slice::from_raw_parts(ptr, length) })
+}
+
+/// Sanderling: the same for a single object, such as a dictionary.
+pub fn to_frozen_object<T: ToJSValConvertible>(
+    cx: &mut JSContext,
+    convertible: &T,
+    mut rval: MutableHandleValue,
+) {
+    convertible.to_jsval(cx, rval.reborrow());
+
+    rooted!(&in(cx) let obj = rval.to_object());
+    unsafe { JS_FreezeObject(cx, obj.handle()) };
 }
 
 /// Returns a JSVal representing the frozen JavaScript array

@@ -58,6 +58,7 @@ impl Relay {
         Some(Sent {
             picture: picture.id,
             size: picture.size,
+            look: picture.look,
             memory,
             alive: self.front.alive(),
         })

@@ -166,6 +166,8 @@ pub enum InputEventType {
     InsertText,
     InsertLineBreak,
     InsertFromPaste,
+    /// Sanderling: for corrected spelling.
+    InsertReplacementText,
     InsertCompositionText,
     DeleteByCut,
     DeleteContentBackward,
@@ -178,6 +180,7 @@ impl InputEventType {
             Self::InsertText => "insertText",
             Self::InsertLineBreak => "insertLineBreak",
             Self::InsertFromPaste => "insertFromPaste",
+            Self::InsertReplacementText => "insertReplacementText",
             Self::InsertCompositionText => "insertCompositionText",
             Self::DeleteByCut => "deleteByCut",
             Self::DeleteContentBackward => "deleteContentBackward",
@@ -769,8 +772,19 @@ impl<T: ClipboardProvider> TextInput<T> {
     /// Newline stripping only happens for incremental updates to the [`Rope`] as `<input>`
     /// elements currently need to store unsanitized values while being created.
     pub fn set_content(&mut self, content: DOMString) {
-        self.rope = Rope::new(content.str().replace("\r\n", "\n").replace("\r", "\n"));
         self.was_last_change_by_set_content = true;
+        {
+            let content = content.str();
+            // Sanderling: most fields of a page are empty, and stay so while they are made.
+            if content.is_empty() && self.rope.is_empty() {
+                return;
+            }
+            self.rope = if content.contains('\r') {
+                Rope::new(content.replace("\r\n", "\n").replace('\r', "\n"))
+            } else {
+                Rope::new(&*content)
+            };
+        }
 
         self.edit_point = self.rope.normalize_index(self.edit_point());
         self.selection_origin = self

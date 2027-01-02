@@ -949,6 +949,28 @@ pub static SIMPLE_GLOBAL_CLASS: JSClass = JSClass {
     oOps: ptr::null(),
 };
 
+/// Gives `rval` what `obj` has under `name`, and returns whether it has such a property: as [`wrappers2::JS_HasProperty`]
+/// and then [`wrappers2::JS_GetProperty`], with less work for an ordinary object. After an error there is a pending exception.
+pub fn get_property_if_there(
+    cx: &mut crate::context::JSContext,
+    obj: HandleObject,
+    name: &CStr,
+    rval: MutableHandleValue,
+) -> Result<bool, ()> {
+    unsafe { crate::engine::get_if_there(cx.raw_cx(), obj.into(), name, rval.into()) }
+}
+
+/// As [`get_property_if_there`], for the name `id` and with `receiver` as `this` of a getter.
+pub fn forward_get_property_if_there(
+    cx: &mut crate::context::JSContext,
+    obj: HandleObject,
+    id: HandleId,
+    receiver: HandleValue,
+    rval: MutableHandleValue,
+) -> Result<bool, ()> {
+    unsafe { crate::engine::forward_get_if_there(cx.raw_cx(), obj.into(), id.into(), receiver.into(), rval.into()) }
+}
+
 /// Whether scripts have made half of what makes a garbage collection due.
 ///
 /// # Safety
@@ -994,6 +1016,18 @@ pub unsafe fn set_shared_objects(
 #[inline]
 pub unsafe fn get_object_class(obj: *mut JSObject) -> *const JSClass {
     crate::engine::object_class(obj)
+}
+
+/// Makes the object of the class `class` for `native`, whose address its first reserved slot gets, in the realm of
+/// `global`. Null, and nothing has happened, if another realm is running or the class is out of the ordinary.
+pub unsafe fn new_object_for_page(
+    cx: &mut crate::context::JSContext,
+    class: &'static JSClass,
+    global: *mut JSObject,
+    proto: *mut JSObject,
+    native: *const c_void,
+) -> *mut JSObject {
+    crate::engine::new_for_page(cx.raw_cx(), class, global, proto, native)
 }
 
 #[inline]
@@ -1201,6 +1235,14 @@ pub fn error_info_from_exception_stack(
         line,
         col,
     })
+}
+
+/// Scripts can no longer detach or transfer this buffer, whose bytes belong to something else.
+/// `DetachArrayBuffer` still can.
+pub fn pin_array_buffer(cx: &mut crate::context::JSContext, buffer: HandleObject) {
+    unsafe {
+        crate::engine::pin(crate::engine::Cx::from_raw(cx.raw_cx()), buffer.get(), true);
+    }
 }
 
 pub struct CapturedJSStack<'a> {

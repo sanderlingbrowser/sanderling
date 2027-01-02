@@ -55,6 +55,8 @@ pub enum PseudoElement {
     // elements within an UA shadow DOM, and matching the elements with
     // their appropriate styles.
     ColorSwatch,
+    /// Sanderling: the text of a subtitle, `::cue`.
+    Cue,
     FileSelectorButton,
     Placeholder,
     SliderFill,
@@ -223,6 +225,7 @@ impl ToCss for PseudoElement {
             DetailsContent => "::details-content",
             Marker => "::marker",
             ColorSwatch => "::color-swatch",
+            Cue => "::cue",
             FileSelectorButton => "::file-selector-button",
             Placeholder => "::placeholder",
             SliderFill => "::slider-fill",
@@ -507,6 +510,7 @@ impl PseudoElement {
             | PseudoElement::Selection => PseudoElementCascadeType::Eager,
             PseudoElement::Backdrop
             | PseudoElement::ColorSwatch
+            | PseudoElement::Cue
             | PseudoElement::FileSelectorButton
             | PseudoElement::Marker
             | PseudoElement::Placeholder
@@ -559,6 +563,8 @@ impl PseudoElement {
                 PropertyFlags::APPLIES_TO_MARKER
             },
             PseudoElement::Placeholder => PropertyFlags::APPLIES_TO_PLACEHOLDER,
+            // Sanderling: about the same properties, and no page can move subtitles with them.
+            PseudoElement::Cue => PropertyFlags::APPLIES_TO_PLACEHOLDER,
             PseudoElement::Selection => PropertyFlags::APPLIES_TO_HIGHLIGHT,
             _ => PropertyFlags::empty(),
         }
@@ -614,6 +620,7 @@ impl PseudoElement {
                 self,
                 Self::Placeholder
                     | Self::ColorSwatch
+                    | Self::Cue
                     | Self::FileSelectorButton
                     | Self::SliderFill
                     | Self::SliderThumb
@@ -1036,6 +1043,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
             "marker" => Marker,
             "details-content" => DetailsContent,
             "color-swatch" => ColorSwatch,
+            "cue" => Cue,
             "placeholder" => Placeholder,
             "-servo-text-control-inner-container" => {
                 if !self.in_user_agent_stylesheet() {

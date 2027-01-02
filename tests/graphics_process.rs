@@ -27,7 +27,8 @@ const draws = Number(location.hash.slice(1)) || 1;
 let gl, blue, lost = 0, frames = 0;
 function start() {
     const canvas = document.querySelector("canvas");
-    gl = canvas.getContext("webgl");
+    const isOffscreen = location.search === "?offscreen";
+    gl = (isOffscreen ? canvas.transferControlToOffscreen() : canvas).getContext("webgl");
     canvas.addEventListener("webglcontextlost", () => lost += 1);
     const program = gl.createProgram();
     const add = (type, source) => {
@@ -195,18 +196,38 @@ fn webgl_is_drawn_in_its_own_process() {
     assert!(has_driver(process));
     assert!(!has_driver("self"));
 
-    // After a crash the page hears that its drawings are gone, and can start again.
-    let killed = std::process::Command::new("kill")
-        .args(["-9", process])
-        .status();
-    assert!(killed.unwrap().success());
-    wait_until(&servo, "the news", || ask(&servo, &first, "lost") == Some(1.0));
-    let again = "document.querySelector('canvas').replaceWith(\
-        Object.assign(document.createElement('canvas'), { width: 300, height: 200 })); start(); 1";
-    assert_eq!(ask(&servo, &first, again), Some(1.0));
-    wait_until(&servo, "a picture after the crash", || is_red(&first));
-    let now = graphics();
-    assert!(now.len() == 1 && now != processes, "{now:?}");
+    // After a crash the page hears that its drawings are gone, and can start again. More than once,
+    // as it matters what was on its way just then.
+    let mut processes = processes;
+    for crash in 1..=12 {
+        let killed = std::process::Command::new("kill")
+            .args(["-9", &processes[0]])
+            .status();
+        assert!(killed.unwrap().success());
+        let what = format!("the news of crash {crash}");
+        wait_until(&servo, &what, || {
+            ask(&servo, &first, "lost") == Some(crash.into())
+        });
+        let again = "document.querySelector('canvas').replaceWith(\
+            Object.assign(document.createElement('canvas'), { width: 300, height: 200 })); start(); 1";
+        assert_eq!(ask(&servo, &first, again), Some(1.0));
+        // Every other time it ends before there is a picture.
+        if crash % 2 == 0 {
+            wait_until(&servo, "a picture after the crash", || is_red(&first));
+        }
+        let now = graphics();
+        assert!(now.len() == 1 && now != processes, "{now:?}");
+        processes = now;
+    }
+    wait_until(&servo, "a picture after all crashes", || is_red(&first));
+    let now = processes;
+
+    // So does a canvas that is drawn through an `OffscreenCanvas`.
+    let offscreen = open("127.0.0.1", "?offscreen");
+    wait_until(&servo, "a picture from an OffscreenCanvas", || {
+        is_red(&offscreen)
+    });
+    drop(offscreen);
 
     // Another site has the same process. It ends some time after the last canvas.
     let second = open("localhost", "");
@@ -248,4 +269,14 @@ fn webgl_is_drawn_in_its_own_process() {
     println!("{before} MB after 20 frames, {after} MB after 120");
     // Half a million draws.
     assert!(after - before < 40, "{before} MB, then {after} MB");
+
+    // The browser also ends if that process does nothing any more.
+    let processes = graphics();
+    let stopped = std::process::Command::new("kill")
+        .args(["-STOP", &processes[0]])
+        .status();
+    assert!(stopped.unwrap().success());
+    drop(view);
+    drop(servo);
+    assert!(graphics().is_empty());
 }

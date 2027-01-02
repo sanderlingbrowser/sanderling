@@ -63,12 +63,22 @@ pub fn runs(text: &str) -> Vec<Run<'_>> {
 
 pub fn node(run: &Run<'_>) -> Node {
     let mut node = Node::new(Role::TextRun);
-    let lengths: Vec<u8> = letters(run.text).map(|letter| letter.len() as u8).collect();
-    node.set_word_starts(word_starts(run.text));
-    node.set_character_lengths(lengths);
     node.set_text_direction(TextDirection::LeftToRight);
-    node.set_value(run.text);
+    set_text(&mut node, run.text);
     node
+}
+
+fn set_text(node: &mut Node, text: &str) {
+    let lengths: Vec<u8> = letters(text).map(|letter| letter.len() as u8).collect();
+    node.set_word_starts(word_starts(text));
+    node.set_character_lengths(lengths);
+    node.set_value(text);
+}
+
+/// Nothing else comes on the line of this piece.
+pub fn end_line(node: &mut Node) {
+    let text = format!("{}\n", node.value().unwrap_or_default());
+    set_text(node, &text);
 }
 
 fn word_starts(text: &str) -> Vec<u8> {

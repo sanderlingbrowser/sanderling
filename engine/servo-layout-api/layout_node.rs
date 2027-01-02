@@ -6,6 +6,7 @@
 #![deny(missing_docs)]
 
 use std::fmt::Debug;
+use std::ops::Range;
 
 use atomic_refcell::AtomicRef;
 use net_traits::image_cache::Image;
@@ -189,6 +190,9 @@ pub trait LayoutNode<'dom>: Copy + Debug + NodeInfo + Send + Sync {
     /// For a text node, whether a caret should be painted when the selection is an empty range
     /// (start == end)
     fn text_node_paints_caret(&self) -> bool;
+
+    /// Added for Sanderling: for a text node, which parts are misspelled, in characters.
+    fn misspellings(&self) -> Option<std::sync::Arc<[Range<u32>]>>;
 
     /// For a text node, whether a caret placeholder should be inserted in the box tree.
     /// Caret placeholders are used as a place to draw text carets in otherwise empty

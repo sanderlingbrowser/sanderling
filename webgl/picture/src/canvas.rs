@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use glow::HasContext;
 
-use crate::chain::{Chain, Copied, Exporter, Front, new_id};
+use crate::chain::{Chain, Copied, Exporter, Front, Look, new_id};
 use crate::elsewhere::{Memory, Sent};
 use crate::importer::RECTANGLES;
 use crate::system::{Imported, Sharing};
@@ -205,7 +205,7 @@ impl Canvas {
         }
         let bytes = Box::new(bytes);
         let memory = Memory::Copied(Copied { bytes, pitch });
-        Sent { picture: id, size, memory, alive: vec![id] }
+        Sent { picture: id, size, look: Look::default(), memory, alive: vec![id] }
     }
 }
 

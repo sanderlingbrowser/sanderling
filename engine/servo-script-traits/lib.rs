@@ -358,6 +358,8 @@ pub enum ScriptThreadMessage {
     /// the processing of this message will observe the new `UserContents` of the specified
     /// `UserContentManagerId`.
     SetUserContents(UserContentManagerId, UserContents),
+    /// Added for Sanderling: what the browser has said about the spelling of words counts no more.
+    SpellingChanged,
     /// Release all data for the given `UserContentManagerId` from the `ScriptThread`'s
     /// `user_contents_for_manager_id` map.
     DestroyUserContentManager(UserContentManagerId),

@@ -462,6 +462,16 @@ impl Document {
     /// Sanderling: What `beforeinput` and `input` tell about a paste. For elements with
     /// `contenteditable`, the text is in `dataTransfer`.
     fn input_for_paste(&self, cx: &mut JSContext, text: &str) -> Input {
+        self.input_with_text(cx, "insertFromPaste", text)
+    }
+
+    /// What events tell about an edit whose text is in their `dataTransfer`.
+    pub(crate) fn input_with_text(
+        &self,
+        cx: &mut JSContext,
+        input_type: &'static str,
+        text: &str,
+    ) -> Input {
         let mut store = DragDataStore::new();
         store.set_mode(Mode::ReadWrite);
         let _ = store.add(Kind::Text {
@@ -472,7 +482,7 @@ impl Document {
         let store = Rc::new(RefCell::new(Some(store)));
         Input {
             data_transfer: Some(DataTransfer::new(cx, self.window(), store)),
-            ..Input::new("insertFromPaste", None)
+            ..Input::new(input_type, None)
         }
     }
 
@@ -675,7 +685,7 @@ pub(crate) enum TextControlElementEditingContext {
 }
 
 impl TextControlElementEditingContext {
-    fn text_control_element(&self) -> &dyn TextControlElement {
+    pub(crate) fn text_control_element(&self) -> &dyn TextControlElement {
         match self {
             TextControlElementEditingContext::TextArea(text_area) => &**text_area,
             TextControlElementEditingContext::Input(input) => &**input,

@@ -45,11 +45,14 @@ mod overlay;
 mod page_control;
 mod page_note;
 mod parts;
+mod permissions;
+mod passkey_window;
 mod picture;
 mod popup;
 mod print_window;
 mod printing;
 mod private;
+mod push;
 mod question;
 mod report_page;
 mod running;
@@ -61,6 +64,7 @@ mod settings;
 mod settings_page;
 mod side;
 mod side_panel;
+mod small_window;
 mod sign_in;
 #[cfg(unix)]
 mod signals;
@@ -76,6 +80,7 @@ mod text_size;
 mod updates;
 mod usage;
 mod whats_new;
+mod web_notifications;
 mod window;
 
 // Asks laptops with two GPUs for the fast one. Without it surfman prints a warning to

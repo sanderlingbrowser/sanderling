@@ -237,6 +237,15 @@ impl Cx {
         self.realms.borrow().len() >= 2
     }
 
+    /// Whether the current realm is the one the embedder entered last, and `global` its global object.
+    pub fn runs_in_realm_of(&self, global: *mut root::JSObject) -> bool {
+        let realm = self.entered();
+        unsafe {
+            is_global_of(realm, global)
+                && RealmData::from_raw(realm).owner == self.scope().mc.owner()
+        }
+    }
+
     /// The current realm, if the embedder made it.
     fn entered(&self) -> *mut root::JS::Realm {
         let realms = self.realms.borrow();

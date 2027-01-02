@@ -146,6 +146,17 @@ pub fn launcher() -> Option<PathBuf> {
     Some(installation.launcher())
 }
 
+/// Has the taskbar pin the launcher, and not the program of this version. Returns whether it did,
+/// and then `forget_restart` has to come before the window closes.
+#[cfg(windows)]
+pub fn set_restart(window: isize) -> bool {
+    let program = std::env::current_exe().ok();
+    let installed = program.as_deref().and_then(Installation::of);
+    installed.is_some_and(|(installation, _)| {
+        sanderling_updater::windows::set_restart(window, &installation).is_ok()
+    })
+}
+
 /// The version that people download, such as "0.1.0-preview.10", which the workflows set. None in
 /// other builds.
 pub fn release() -> Option<&'static str> {

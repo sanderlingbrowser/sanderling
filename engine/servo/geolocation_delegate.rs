@@ -8,6 +8,7 @@ use embedder_traits::{
 };
 use servo_base::generic_channel::GenericCallback;
 use servo_config::pref;
+use servo_url::ImmutableOrigin;
 
 use crate::WebView;
 #[cfg(all(feature = "geolocation", target_os = "linux", not(target_env = "ohos")))]
@@ -16,6 +17,7 @@ use crate::geoclue::Geoclue;
 /// A request for a single geolocation fix, corresponding to one call to
 /// navigator.geolocation.getCurrentPosition()
 pub struct PositionRequest {
+    origin: ImmutableOrigin,
     result_sender: GenericCallback<GeolocationResult>,
     options: GeolocationRequestOptions,
     response_sent: bool,
@@ -23,14 +25,21 @@ pub struct PositionRequest {
 
 impl PositionRequest {
     pub(crate) fn new(
+        origin: ImmutableOrigin,
         result_sender: GenericCallback<GeolocationResult>,
         options: GeolocationRequestOptions,
     ) -> Self {
         Self {
+            origin,
             result_sender,
             options,
             response_sent: false,
         }
+    }
+
+    /// Sanderling: of the page or frame that asks.
+    pub fn origin(&self) -> &ImmutableOrigin {
+        &self.origin
     }
 
     /// Hints about how the position should be acquired.
@@ -67,6 +76,7 @@ impl Drop for PositionRequest {
 /// navigator.geolocation.watchPosition()
 pub struct PositionWatch {
     id: GeolocationWatchId,
+    origin: ImmutableOrigin,
     result_sender: GenericCallback<GeolocationResult>,
     options: GeolocationRequestOptions,
 }
@@ -74,14 +84,21 @@ pub struct PositionWatch {
 impl PositionWatch {
     pub(crate) fn new(
         id: GeolocationWatchId,
+        origin: ImmutableOrigin,
         result_sender: GenericCallback<GeolocationResult>,
         options: GeolocationRequestOptions,
     ) -> Self {
         Self {
             id,
+            origin,
             result_sender,
             options,
         }
+    }
+
+    /// Sanderling: of the page or frame that asks.
+    pub fn origin(&self) -> &ImmutableOrigin {
+        &self.origin
     }
 
     /// The identifier used to stop this watch.

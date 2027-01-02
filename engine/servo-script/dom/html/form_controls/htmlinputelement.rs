@@ -53,6 +53,7 @@ use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom};
 use crate::dom::bindings::str::{DOMString, USVString};
+use crate::dom::characterdata::CharacterData;
 use crate::dom::bindings::utils::to_frozen_array;
 use crate::dom::document::Document;
 use crate::dom::document_embedder_controls::ControlElement;
@@ -120,6 +121,9 @@ pub(crate) struct HTMLInputElement {
     /// textual input. This is cached so that it can be read during layout.
     is_textual_or_password: Cell<bool>,
 
+    /// Sanderling: whether this was a field for a password, which a button may have made readable.
+    was_password: Cell<bool>,
+
     placeholder: DomRefCell<TracedDOMString>,
     size: Cell<u32>,
     maxlength: Cell<i32>,
@@ -145,6 +149,9 @@ pub(crate) struct HTMLInputElement {
     pending_webdriver_response: RefCell<Option<Box<PendingWebDriverResponse>>>,
     /// <https://html.spec.whatwg.org/multipage/#concept-input-value-dirty-flag>
     value_dirty: Cell<bool>,
+    /// Sanderling: set while the parser gives this new element its attributes. Nothing can look
+    /// at it before it has them all, so its validity waits for the last of them.
+    being_made: Cell<bool>,
     /// <https://html.spec.whatwg.org/multipage/#concept-fe-value>
     internal_value: DomRefCell<TracedDOMString>,
     /// <https://html.spec.whatwg.org/multipage/#user-validity>
@@ -190,6 +197,7 @@ impl HTMLInputElement {
             ),
             input_type: DomRefCell::new(InputType::new_text()),
             is_textual_or_password: Cell::new(true),
+            was_password: Cell::new(false),
             placeholder: DomRefCell::new(DOMString::new().traced()),
             checkedness: Cell::new(false),
             checked_changed: Cell::new(false),
@@ -206,6 +214,7 @@ impl HTMLInputElement {
                 },
             )),
             value_dirty: Cell::new(false),
+            being_made: Cell::new(false),
             internal_value: Default::default(),
             user_validity: Cell::new(false),
             changed_by_user_while_focused: Cell::new(false),
@@ -797,6 +806,14 @@ impl HTMLInputElement {
     }
 
     /// Sanderling: whether no value can be wrong for this element, which is so for most.
+    fn is_valid_without_constraints(&self) -> bool {
+        self.validity_state.get().is_none() &&
+            self.upcast::<Element>()
+                .state()
+                .contains(ElementState::VALID) &&
+            self.has_no_constraints()
+    }
+
     fn has_no_constraints(&self) -> bool {
         matches!(
             *self.input_type(),
@@ -823,6 +840,73 @@ impl HTMLInputElement {
                         local_name!("required")
                 )
             })
+    }
+
+    /// Sanderling: whether `bind_to_tree` outside of a `datalist` and `unbind_from_tree` leave the
+    /// validity of this as it is, or as it will be once it has been looked at for the first time.
+    /// Not if it is disabled.
+    fn has_settled_validity(&self) -> bool {
+        self.validity_state.get().is_none() &&
+            !self.being_made.get() &&
+            !self.user_validity.get() &&
+            !self.is_telephone_field() &&
+            self.has_no_constraints() &&
+            !self.upcast::<Element>().state().intersects(
+                ElementState::INVALID |
+                    ElementState::INRANGE |
+                    ElementState::OUTOFRANGE |
+                    ElementState::USER_VALID |
+                    ElementState::USER_INVALID |
+                    ElementState::DIR_STATES,
+            )
+    }
+
+    /// Whether this is valid with [settled validity](Self::has_settled_validity), and not barred
+    /// from being asked. See `is_instance_validatable`.
+    fn is_settled_as_valid(&self) -> bool {
+        !matches!(
+            *self.input_type(),
+            InputType::Hidden(_) | InputType::Button(_) | InputType::Reset(_)
+        ) && !self.ReadOnly()
+    }
+
+    /// Sanderling: does what is left of `bind_to_tree` and returns true, for an element in no form,
+    /// `fieldset` or `datalist`. See [`Element::bind_quickly`].
+    pub(crate) fn bind_quickly(&self, no_gc: &NoGC) -> bool {
+        if !self.has_settled_validity() {
+            return false;
+        }
+        let element = self.upcast::<Element>();
+        let is_valid = self.is_settled_as_valid();
+        if element.state().contains(ElementState::VALID) != is_valid {
+            element.set_state(no_gc, ElementState::VALID, is_valid);
+        }
+        self.changed_by_user_while_focused.set(false);
+        let node = self.upcast::<Node>();
+        node.note_for_accessibility(AccessibilityDamage::Node);
+        self.maybe_update_shared_selection();
+        if node.is_connected() {
+            self.make_shadow_tree_later(no_gc);
+        }
+        true
+    }
+
+    /// The same for `unbind_from_tree`.
+    pub(crate) fn unbind_quickly(&self, no_gc: &NoGC) -> bool {
+        if !self.has_settled_validity() ||
+            self.upcast::<Element>()
+                .state()
+                .contains(ElementState::VALID) !=
+                self.is_settled_as_valid()
+        {
+            return false;
+        }
+        let document = self.owner_document_unrooted(no_gc);
+        document.forget_late_shadow_tree(self);
+        document
+            .embedder_controls()
+            .hide_embedder_control_for_element(self.upcast());
+        true
     }
 
     /// <https://html.spec.whatwg.org/multipage/#suffering-from-a-type-mismatch>
@@ -957,6 +1041,10 @@ impl HTMLInputElement {
     }
 
     /// Whether this input type renders as a basic text input widget.
+    pub(crate) fn was_password(&self) -> bool {
+        self.was_password.get()
+    }
+
     pub(crate) fn is_textual_or_password(&self) -> bool {
         self.is_textual_or_password.get()
     }
@@ -1224,6 +1312,12 @@ impl TextControlElement for HTMLInputElement {
     fn select_all(&self) {
         self.text_input.borrow_mut().select_all();
         self.maybe_update_shared_selection();
+    }
+
+    fn value_character_data(&self) -> Option<DomRoot<CharacterData>> {
+        let input_type = self.input_type.borrow();
+        let widget = input_type.as_specific().text_input_widget()?;
+        widget.borrow().value_character_data()
     }
 
     fn maybe_update_shared_selection(&self) {
@@ -2368,14 +2462,30 @@ impl HTMLInputElement {
         self.update_user_valid_state(cx.no_gc());
     }
 
+    /// Sanderling: see [`Self::being_made`]. Whoever starts this has to add the element to a
+    /// parent after ending it, which does all that was put off.
+    pub(crate) fn set_being_made(&self, no_gc: &NoGC, being_made: bool) {
+        self.being_made.set(being_made);
+        if !being_made {
+            self.update_placeholder_shown_state(no_gc);
+        }
+    }
+
     fn value_changed(&self, cx: &mut JSContext, changed_by_user: bool) {
+        if self.being_made.get() {
+            return;
+        }
+        self.value_changed_and_still_valid(cx, changed_by_user);
+        self.update_related_validity_states(cx);
+    }
+
+    fn value_changed_and_still_valid(&self, cx: &mut JSContext, changed_by_user: bool) {
         self.changed_by_user_while_focused
             .set(changed_by_user && self.upcast::<Element>().focus_state());
         self.upcast::<Node>()
             .note_for_accessibility(AccessibilityDamage::Node);
         self.maybe_update_shared_selection();
         self.update_direction_after_change(cx.no_gc());
-        self.update_related_validity_states(cx);
         if self.upcast::<Node>().is_connected() {
             if self.upcast::<Element>().is_shadow_host() {
                 self.input_type().as_specific().update_shadow_tree(cx, self);
@@ -2579,6 +2689,16 @@ impl HTMLInputElement {
     }
 }
 
+/// Sanderling: whether an attribute has no part in an input element's value, its validity, or
+/// what is shown inside it. Scripts set most of these far more often than any other.
+fn says_nothing_about_value(name: &LocalName) -> bool {
+    matches!(
+        *name,
+        local_name!("class") | local_name!("id") | local_name!("style") | local_name!("tabindex")
+    ) || name.starts_with("data-") ||
+        name.starts_with("aria-")
+}
+
 impl VirtualMethods for HTMLInputElement {
     fn super_type(&self) -> Option<&dyn VirtualMethods> {
         Some(self.upcast::<HTMLElement>() as &dyn VirtualMethods)
@@ -2595,6 +2715,10 @@ impl VirtualMethods for HTMLInputElement {
         self.super_type()
             .unwrap()
             .attribute_mutated(cx, attr, mutation);
+
+        if says_nothing_about_value(attr.local_name()) {
+            return;
+        }
 
         match *attr.local_name() {
             local_name!("checked") => {
@@ -2637,6 +2761,9 @@ impl VirtualMethods for HTMLInputElement {
                         let (old_value_mode, old_idl_value) = (self.value_mode(), self.Value());
                         let previously_selectable = self.selection_api_applies();
 
+                        if matches!(*self.input_type(), InputType::Password(_)) {
+                            self.was_password.set(true);
+                        }
                         *self.input_type.safe_borrow_mut(cx.no_gc()) =
                             InputType::new_from_atom(attr.value().as_atom());
                         self.is_textual_or_password
@@ -2688,9 +2815,12 @@ impl VirtualMethods for HTMLInputElement {
 
                         // Step 6
                         let mut text_input = self.text_input.safe_borrow_mut(cx.no_gc());
-                        let mut value = text_input.get_content();
-                        self.sanitize_value(&mut value);
-                        text_input.set_content(value);
+                        // The parser resets it when all attributes are there, which does this.
+                        if !self.being_made.get() {
+                            let mut value = text_input.get_content();
+                            self.sanitize_value(&mut value);
+                            text_input.set_content(value);
+                        }
                         self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
 
                         // Set or remove the length restrictions depending on whether they apply
@@ -2732,6 +2862,9 @@ impl VirtualMethods for HTMLInputElement {
                 self.update_required_and_optional_state(cx.no_gc());
             },
             local_name!("value") if !self.value_dirty.get() => {
+                if self.being_made.get() {
+                    return;
+                }
                 // This is only run when the `value` or `defaultValue` attribute is set. It
                 // has a different behavior than `SetValue` which is triggered by setting the
                 // value property in script.
@@ -2844,7 +2977,15 @@ impl VirtualMethods for HTMLInputElement {
         self.input_type()
             .as_specific()
             .run_shared_bind_to_tree_or_moving_steps(cx, self);
-        self.value_changed(cx, false);
+        // A valid element without constraints stays valid in any place but a `datalist`. Being
+        // disabled by a `fieldset` has been looked at before.
+        if self.is_valid_without_constraints() &&
+            !is_barred_by_datalist_ancestor(cx.no_gc(), self.upcast())
+        {
+            self.value_changed_and_still_valid(cx, false);
+        } else {
+            self.value_changed(cx, false);
+        }
     }
 
     fn moving_steps(&self, cx: &mut JSContext, context: &MoveContext) {
@@ -2872,7 +3013,11 @@ impl VirtualMethods for HTMLInputElement {
             .as_specific()
             .unbind_from_tree(cx, self, form_owner, context);
 
-        self.validate(cx, ValidationFlags::all());
+        // A valid element without constraints stays valid: leaving a tree can take away what bars
+        // it from validation, but adds nothing of the kind.
+        if !self.is_valid_without_constraints() {
+            self.validate(cx, ValidationFlags::all());
+        }
     }
 
     // This represents behavior for which the UIEvents spec and the
@@ -2975,6 +3120,9 @@ impl Validatable for HTMLInputElement {
     }
 
     fn validate(&self, cx: &mut JSContext, flags: ValidationFlags) {
+        if self.being_made.get() {
+            return;
+        }
         // Most elements never fail, and then nobody needs the object.
         if self.validity_state.get().is_none() && self.perform_validation(cx, flags).is_empty() {
             ValidityState::update_pseudo_classes_of(cx, self.upcast(), ValidationFlags::empty());

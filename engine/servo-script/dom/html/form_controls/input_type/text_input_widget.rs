@@ -53,6 +53,11 @@ impl TextInputWidget {
             .update_placeholder(cx, element);
     }
 
+    /// Sanderling: the text that shows the value.
+    pub(crate) fn value_character_data(&self) -> Option<DomRoot<CharacterData>> {
+        self.shadow_tree.borrow().as_ref()?.value_character_data()
+    }
+
     /// Returns whether `new_range` was successfully set on an existing text run.
     pub(crate) fn set_text_run_selection(
         &self,

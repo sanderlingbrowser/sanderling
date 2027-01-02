@@ -99,6 +99,11 @@ pub trait Exotic: Sync {
         None
     }
 
+    /// As [`Self::has`] for the number `i`, if that is quicker.
+    fn has_index<'scope>(&self, _: &mut Scope<'scope, '_>, _: JsObject<'scope>, _i: u32) -> Option<Result<bool, Error>> {
+        None
+    }
+
     /// Never changes, nor differs between objects with this behaviour.
     fn calls(&self) -> Calls {
         Calls::No

@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use glow::HasContext;
 
 use crate::chain::Picture;
-use crate::importer::{check, forget_errors, with_texture};
+use crate::importer::{check, forget_errors, show_as, with_texture};
 use crate::vulkan::{Export, Identity};
 
 // From GL_EXT_memory_object and its companions.
@@ -149,6 +149,8 @@ impl Sharing {
             }
             let texture = with_texture(gl, None, || {
                 (functions.storage)(glow::TEXTURE_2D, 1, glow::RGBA8, width, height, memory, 0);
+                // Pictures with blue first are in memory for red first too.
+                show_as(gl, picture.look.blue_first, picture.look.opaque);
             })
             .inspect_err(|_| (functions.delete_memory)(1, &memory))?;
             crate::IMPORTED.fetch_add(1, Ordering::Relaxed);

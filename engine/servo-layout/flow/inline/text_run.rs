@@ -469,6 +469,11 @@ pub(crate) struct SharedTextRunData {
     /// Sanderling: lock-free fast-path flag indicating whether `selection` is `Some(_)`,
     /// avoiding an `AtomicRefCell::borrow()` on every unselected `TextFragment` during paint.
     pub has_selection: AtomicBool,
+    /// Added for Sanderling: the parts that are misspelled, in characters of the DOM node.
+    #[ignore_malloc_size_of = "The document has them too"]
+    pub misspellings: AtomicRefCell<Option<Arc<[Range<u32>]>>>,
+    /// Whether there are any, as for the selection.
+    pub has_misspellings: AtomicBool,
     /// Whether a caret should be painted when the selection is an empty range (start == end)
     pub paints_caret: AtomicBool,
     /// Whether a caret placeholder should be added for empty text runs or for empty
@@ -495,6 +500,23 @@ impl SharedTextRunData {
         let is_some = new_range.is_some();
         *self.selection.borrow_mut() = new_range;
         self.has_selection
+            .store(is_some, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Added for Sanderling.
+    #[inline]
+    pub(crate) fn misspellings(&self) -> Option<Arc<[Range<u32>]>> {
+        if !self.has_misspellings.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        self.misspellings.borrow().clone()
+    }
+
+    /// Added for Sanderling.
+    pub(crate) fn set_misspellings(&self, misspellings: Option<Arc<[Range<u32>]>>) {
+        let is_some = misspellings.is_some();
+        *self.misspellings.borrow_mut() = misspellings;
+        self.has_misspellings
             .store(is_some, std::sync::atomic::Ordering::Release);
     }
 

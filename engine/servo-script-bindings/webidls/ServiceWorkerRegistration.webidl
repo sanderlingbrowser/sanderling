@@ -31,3 +31,11 @@ partial interface ServiceWorkerRegistration {
   [SameObject, Exposed=(ServiceWorker,Window), Pref="dom_cookiestore_enabled"]
   readonly attribute CookieStoreManager cookies;
 };
+
+// https://notifications.spec.whatwg.org/#service-worker-api
+partial interface ServiceWorkerRegistration {
+  [NewObject, Pref="dom_notification_enabled"]
+  Promise<undefined> showNotification(DOMString title, optional NotificationOptions options = {});
+  [NewObject, Pref="dom_notification_enabled"]
+  Promise<sequence<Notification>> getNotifications(optional GetNotificationOptions filter = {});
+};

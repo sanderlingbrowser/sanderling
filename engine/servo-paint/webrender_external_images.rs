@@ -18,6 +18,7 @@ struct Locked {
     front: Front,
     texture: u32,
     size: Size2D<i32>,
+    upright: bool,
     /// How often, as a page may show the same canvas in more than one place.
     times: usize,
 }
@@ -63,9 +64,10 @@ impl WebRenderExternalImageApi for WebGLExternalImages {
         let importer = importer.get_or_insert_with(&self.make_importer);
         // Texture 0 is black, as a canvas without transparency has to be until something is drawn.
         let has_alpha = front.as_ref().is_none_or(|front| front.alpha);
-        let Some((front, (texture, size))) = front.and_then(|front| {
+        let Some((front, (texture, size), upright)) = front.and_then(|front| {
             let picture = importer.lock(&front.pictures)?;
-            Some((front.pictures, picture))
+            let upright = importer.is_upright(&front.pictures);
+            Some((front.pictures, picture, upright))
         }) else {
             let nothing = importer.nothing().filter(|_| has_alpha);
             let nothing = nothing.map_or(0, |texture| texture.0.get());
@@ -81,10 +83,15 @@ impl WebRenderExternalImageApi for WebGLExternalImages {
                 front,
                 texture,
                 size,
+                upright,
                 times: 1,
             },
         );
         (ExternalImageSource::NativeTexture(texture), size)
+    }
+
+    fn is_upright(&self, id: u64) -> bool {
+        self.locked.get(&id).is_some_and(|locked| locked.upright)
     }
 
     fn unlock(&mut self, id: u64) {

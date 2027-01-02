@@ -570,15 +570,14 @@ pub(super) fn properties(element: &ServoLayoutElement<'_>) -> Properties {
         node.set_language(language);
     }
 
-    // Numbers
+    // Numbers. They count from one, and AccessKit from nought.
     let level = attributes.count("aria-level").filter(|level| *level > 0);
     if let Some(level) = level {
-        node.set_level(level);
+        node.set_level(level - 1);
     } else if role == Role::Heading {
-        let own = name.strip_prefix('h').and_then(|level| level.parse().ok());
-        node.set_level(own.unwrap_or(2));
+        let own = name.strip_prefix('h').and_then(|level| level.parse::<usize>().ok());
+        node.set_level(own.unwrap_or(2).saturating_sub(1));
     }
-    // It counts from one, and AccessKit from nought.
     if let Some(position) = attributes.count("aria-posinset").filter(|count| *count > 0) {
         node.set_position_in_set(position - 1);
     }

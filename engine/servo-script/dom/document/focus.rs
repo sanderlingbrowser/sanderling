@@ -34,6 +34,7 @@ use crate::dom::focusevent::FocusEventType;
 use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
 use crate::dom::html::htmltextareaelement::HTMLTextAreaElement;
 use crate::dom::input_type::ValueChangeEvents;
+use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::focus::{FocusNavigationScopeOwner, FocusTrigger};
 use crate::dom::types::{Element, EventTarget, FocusEvent, HTMLElement, HTMLIFrameElement, Window};
 use crate::dom::{Document, Event, EventBubbles, EventCancelable, Node, NodeTraits};
@@ -1021,14 +1022,21 @@ impl DocumentFocusHandler {
 
     /// Sanderling: if `node`, which goes from the page now, has the focus or what has it, Tab goes on
     /// from its place.
-    pub(crate) fn node_will_be_removed(&self, node: &Node) {
-        let is_focus_inside = self.focused_area.borrow().element().is_some_and(|focused| {
-            node.is_shadow_including_inclusive_ancestor_of(focused.upcast())
-        });
+    pub(crate) fn node_will_be_removed(&self, no_gc: &NoGC, node: &Node) {
+        let is_inside = |inner: &Node| {
+            inner
+                .inclusive_ancestors_unrooted(no_gc, ShadowIncluding::Yes)
+                .any(|ancestor| std::ptr::eq::<Node>(&**ancestor, node))
+        };
+        let is_focus_inside = self
+            .focused_area
+            .borrow()
+            .element()
+            .is_some_and(|focused| is_inside(focused.upcast()));
         let is_start_inside = || {
             self.sequential_focus_navigation_starting_point
                 .get()
-                .is_some_and(|start| node.is_shadow_including_inclusive_ancestor_of(&start))
+                .is_some_and(|start| is_inside(&start))
         };
         if !is_focus_inside && !is_start_inside() {
             return;

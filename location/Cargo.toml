@@ -1,0 +1,35 @@
+[package]
+name = "sanderling-location"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Where this computer is, from the system, for Sanderling"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# What screen readers are connected with too. The system's location service has no other way in.
+zbus = "5"
+
+[target.'cfg(windows)'.dependencies]
+# Servo's own version.
+windows = { version = "0.62", features = ["Devices_Geolocation", "Foundation", "Win32_System_Com"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", default-features = false, features = ["std"] }
+objc2-core-location = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CLError",
+    "CLLocation",
+    "CLLocationManager",
+    "CLLocationManagerDelegate",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSError",
+    "NSObject",
+    "NSString",
+] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSDate", "NSRunLoop"] }

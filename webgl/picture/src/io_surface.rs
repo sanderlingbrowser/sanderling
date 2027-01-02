@@ -21,10 +21,10 @@ use wgpu::hal;
 use wgpu::hal::api::Metal;
 
 use crate::chain::Picture;
-use crate::importer::{check, forget_errors, with_texture};
+use crate::importer::{check, forget_errors, show_as, with_texture};
 
 /// `BGRA`, the one format of four bytes that OpenGL is sure to open. Metal writes red first all
-/// the same, and the texture of OpenGL swaps the two back.
+/// the same if the picture is like that, and the texture of OpenGL swaps the two back.
 const FORMAT: i32 = i32::from_be_bytes(*b"BGRA");
 
 const UNSIGNED_INT_8_8_8_8_REV: u32 = 0x8367;
@@ -80,7 +80,7 @@ pub fn is_out_of_memory(_: &String) -> bool {
 }
 
 /// Makes a texture that can be opened elsewhere. `descriptor` has to describe a plain picture in
-/// `Rgba8Unorm` with [`crate::chain::USAGES`].
+/// `Rgba8Unorm` or `Bgra8Unorm` with [`crate::chain::USAGES`].
 pub fn create(
     device: &wgpu::Device,
     descriptor: &wgpu::TextureDescriptor,
@@ -94,7 +94,10 @@ pub fn create(
         let raw = unsafe {
             let wanted = MTLTextureDescriptor::new();
             wanted.setTextureType(MTLTextureType::Type2D);
-            wanted.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+            wanted.setPixelFormat(match descriptor.format {
+                wgpu::TextureFormat::Bgra8Unorm => MTLPixelFormat::BGRA8Unorm,
+                _ => MTLPixelFormat::RGBA8Unorm,
+            });
             wanted.setWidth(width as usize);
             wanted.setHeight(height as usize);
             wanted.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
@@ -216,12 +219,7 @@ impl Sharing {
                 NonNull::from(&*export.0).as_ptr().cast(),
                 0,
             );
-            for (parameter, value) in [
-                (glow::TEXTURE_SWIZZLE_R, glow::BLUE),
-                (glow::TEXTURE_SWIZZLE_B, glow::RED),
-            ] {
-                gl.tex_parameter_i32(glow::TEXTURE_RECTANGLE, parameter, value as i32);
-            }
+            show_as(gl, !picture.look.blue_first, picture.look.opaque);
         })?;
         let result = if error == kCGLNoError {
             check(gl, "opening a surface")

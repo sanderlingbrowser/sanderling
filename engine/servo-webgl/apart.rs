@@ -20,7 +20,7 @@ use std::thread::{self, JoinHandle};
 use log::{error, warn};
 use paint_api::{CrossProcessPaintApi, WebRenderExternalImageIdManager, WebRenderImageHandlerType};
 use rustc_hash::FxHashMap;
-use sanderling_picture::{Copied, Finishing, Front, Memory, Reply, Sent};
+use sanderling_picture::{Copied, Finishing, Front, Look, Memory, Reply, Sent};
 use serde::{Deserialize, Serialize};
 use servo_base::Epoch;
 use servo_base::generic_channel::{
@@ -36,6 +36,10 @@ use crate::webgl_thread::{WebGLFront, WebGLFronts, WebGLThread, external_image_d
 const MOST_CRASHES: u32 = 20;
 /// More contexts than all pages together have.
 const MOST_CONTEXTS: usize = 4096;
+
+/// How much can be on its way to the process. One that works takes everything at once, or at least
+/// while it draws nothing.
+const MOST_WAITING: usize = 4096;
 
 /// Starts the process. It ends when this is dropped.
 pub type Start = fn(Content) -> Option<Box<dyn Send>>;
@@ -60,7 +64,8 @@ pub(crate) enum News {
     Picture(WebGLContextId, Parcel),
     /// The chain has let go of all pictures but these.
     Alive(WebGLContextId, Vec<u64>),
-    AddImage(WebGLContextId, ImageKey, [i32; 2]),
+    /// With the proof that the page got with the name.
+    AddImage(WebGLContextId, ImageKey, u64, [i32; 2]),
     UpdateImage(WebGLContextId, [i32; 2], Option<Epoch>),
     /// The painter should look at the last picture again.
     Again(WebGLContextId),
@@ -83,6 +88,8 @@ enum Answer {
 pub struct Parcel {
     picture: u64,
     size: [u32; 2],
+    /// The parts of its [`Look`], in their order.
+    look: [bool; 3],
     memory: ParcelMemory,
     alive: Vec<u64>,
 }
@@ -117,7 +124,17 @@ impl Parcel {
                 ParcelMemory::Shared(handle, opening)
             },
         };
-        Some(Self { picture: sent.picture, size: sent.size, memory, alive: sent.alive })
+        let Look { blue_first, opaque, upright } = sent.look;
+        let look = [blue_first, opaque, upright];
+        Some(Self { picture: sent.picture, size: sent.size, look, memory, alive: sent.alive })
+    }
+
+    pub fn size(&self) -> [u32; 2] {
+        self.size
+    }
+
+    pub fn is_opaque(&self) -> bool {
+        self.look[1]
     }
 
     pub fn unpack(self) -> Option<Sent> {
@@ -136,7 +153,9 @@ impl Parcel {
             },
             ParcelMemory::Shared(handle, opening) => Memory::Shared(opening.join(handle)?),
         };
-        Some(Sent { picture: self.picture, size: self.size, memory, alive: self.alive })
+        let [blue_first, opaque, upright] = self.look;
+        let look = Look { blue_first, opaque, upright };
+        Some(Sent { picture: self.picture, size: self.size, look, memory, alive: self.alive })
     }
 }
 
@@ -265,12 +284,13 @@ impl Painter {
         &self,
         context: WebGLContextId,
         key: ImageKey,
+        proof: u64,
         before: Option<ImageKey>,
         size: [i32; 2],
         alpha: bool,
     ) {
         let Self::Here(paint_api) = self else {
-            return self.send(News::AddImage(context, key, size));
+            return self.send(News::AddImage(context, key, proof, size));
         };
         if let Some(before) = before {
             paint_api.delete_image(before);
@@ -364,12 +384,47 @@ pub(crate) struct State {
 
 struct Helper {
     number: u64,
-    messages: GenericSender<WebGLMsg>,
-    replies: GenericSender<Answer>,
+    messages: Post<WebGLMsg>,
+    replies: Post<Answer>,
     /// How many contexts it was asked for.
     asked: u64,
-    _process: Box<dyn Send>,
+    process: Box<dyn Send>,
     follower: Option<JoinHandle<()>>,
+}
+
+/// Sends to the process, on a thread of its own, so that the painter never waits for it.
+struct Post<T>(mpsc::SyncSender<T>);
+
+impl<T> Clone for Post<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T: Serialize + Send + 'static> Post<T> {
+    fn new(name: &str, process: GenericSender<T>) -> Option<Self> {
+        let (sender, letters) = mpsc::sync_channel(MOST_WAITING);
+        thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || {
+                // Until the process or everyone here is gone.
+                for letter in letters {
+                    if process.send(letter).is_err() {
+                        break;
+                    }
+                }
+            })
+            .inspect_err(|error| error!("WebGL: no thread to send from: {error}"))
+            .ok()?;
+        Some(Self(sender))
+    }
+
+    /// Never waits. What does not fit is dropped, as nobody reads it.
+    fn send(&self, letter: T) {
+        if let Err(mpsc::TrySendError::Full(_)) = self.0.try_send(letter) {
+            warn!("The process with WebGL does not listen");
+        }
+    }
 }
 
 fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
@@ -387,7 +442,7 @@ impl Desk {
                 // another page.
                 Ok(message @ WebGLMsg::RemoveContextsOf(_)) => {
                     if let Some(helper) = &lock(&self.state).helper {
-                        let _ = helper.messages.send(message);
+                        helper.messages.send(message);
                     }
                 },
                 Ok(WebGLMsg::Exit) if may_exit() => break,
@@ -413,7 +468,7 @@ impl Desk {
         }
         if let Some(helper) = &mut state.helper {
             helper.asked += 1;
-            let _ = helper.messages.send(message);
+            helper.messages.send(message);
         }
     }
 
@@ -429,13 +484,15 @@ impl Desk {
             news: news_there,
             replies: replies_there,
         })?;
+        let messages = Post::new("WebGLMessages", messages)?;
+        let replies = Post::new("WebGLAnswers", replies)?;
         let follower = Follower {
             number,
             paint_api: self.paint_api.clone(),
             ids: self.ids.clone(),
             fronts: self.fronts.clone(),
             state: self.state.clone(),
-            replies: Arc::new(Mutex::new(replies.clone())),
+            replies: replies.clone(),
             contexts: FxHashMap::default(),
             shaders,
         };
@@ -449,7 +506,7 @@ impl Desk {
             messages,
             replies,
             asked: 0,
-            _process: process,
+            process,
             follower: Some(follower),
         })
     }
@@ -457,9 +514,11 @@ impl Desk {
 
 impl Helper {
     /// Waits until the process and its pictures are gone.
-    fn end(mut self) {
-        let _ = self.replies.send(Answer::End);
-        if let Some(follower) = self.follower.take() {
+    fn end(self) {
+        self.replies.send(Answer::End);
+        // This ends it, if it wants to or not. Only then the follower hears no more news.
+        drop(self.process);
+        if let Some(follower) = self.follower {
             let _ = follower.join();
         }
     }
@@ -517,7 +576,7 @@ struct Follower {
     ids: WebRenderExternalImageIdManager,
     fronts: WebGLFronts,
     state: Arc<Mutex<State>>,
-    replies: Arc<Mutex<GenericSender<Answer>>>,
+    replies: Post<Answer>,
     contexts: FxHashMap<WebGLContextId, Followed>,
     shaders: Shaders,
 }
@@ -542,6 +601,13 @@ impl Follower {
         let mut state = lock(&self.state);
         let is_current =
             matches!(&state.helper, Some(helper) if helper.number == self.number);
+        // Until now, whoever asked for a context asked the process that has ended. Names that it
+        // has not used are for its contexts, and pages may wait for their first pictures.
+        if is_current && !has_ended {
+            for key in self.ids.take_unused_webgl_keys() {
+                self.delete_image(key);
+            }
+        }
         // When the browser ends, its channels close first, and `Desk::run` ends the process.
         if is_current && !has_ended && !generic_channel::is_ending() {
             error!("The process with WebGL has ended on its own");
@@ -564,7 +630,7 @@ impl Follower {
             return false;
         };
         drop(state);
-        let _ = helper.replies.send(Answer::End);
+        helper.replies.send(Answer::End);
         true
     }
 
@@ -580,8 +646,7 @@ impl Follower {
                         Reply::LetGo(picture) => Answer::LetGo(context, picture),
                         Reply::UseCopies => Answer::UseCopies(context),
                     };
-                    let replies = replies.lock().unwrap_or_else(PoisonError::into_inner);
-                    let _ = replies.send(answer);
+                    replies.send(answer);
                 });
                 let image = WebGLContextId(self.ids.next_id(WebRenderImageHandlerType::WebGl).0);
                 let pictures = front.clone();
@@ -602,18 +667,17 @@ impl Follower {
                     followed.front.keep_only(&alive);
                 }
             },
-            News::AddImage(context, key, size) => {
-                // It is one that a page has got for WebGL, and nobody uses it yet.
-                let is_free = self.ids.take_webgl_key(&key);
+            News::AddImage(context, key, proof, size) => {
+                // It is one that a page has got for WebGL and given to this process, and nobody
+                // uses it yet.
+                let is_free = self.ids.take_webgl_key(&key, proof);
                 let Some(followed) = self.contexts.get_mut(&context) else {
                     return;
                 };
                 if !is_free || !is_possible(size) {
                     return;
                 }
-                if let Some(before) = followed.key.replace(key) {
-                    self.paint_api.delete_image(before);
-                }
+                let before = followed.key.replace(key);
                 followed.size = size;
                 self.paint_api.add_image(
                     key,
@@ -621,6 +685,9 @@ impl Follower {
                     external_image_data(followed.image),
                     false,
                 );
+                if let Some(before) = before {
+                    self.delete_image(before);
+                }
             },
             News::UpdateImage(context, size, epoch) => {
                 if let Some(followed) = self.contexts.get_mut(&context)
@@ -645,8 +712,14 @@ impl Follower {
         };
         self.fronts.write().remove(&followed.image);
         if let Some(key) = followed.key {
-            self.paint_api.delete_image(key);
+            self.delete_image(key);
         }
+    }
+
+    /// The painter must not wait for a picture of it, as it would show nothing new of any page.
+    fn delete_image(&self, key: ImageKey) {
+        self.ids.webgl_key_is_gone(key);
+        self.paint_api.delete_image(key);
     }
 }
 
@@ -661,4 +734,27 @@ impl Followed {
 
 fn is_possible(size: [i32; 2]) -> bool {
     size.iter().all(|side| (1..=32768).contains(side))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nobody_waits_for_a_process_that_does_not_listen() {
+        servo_config::opts::initialize_options(servo_config::opts::Opts {
+            multiprocess: true,
+            ..Default::default()
+        });
+        let (sender, _unread) = generic_channel::channel().unwrap();
+        let post = Post::new("Test", sender).unwrap();
+        let (done, is_done) = mpsc::channel();
+        thread::spawn(move || {
+            for picture in 0..100_000 {
+                post.send(Answer::LetGo(WebGLContextId(1), picture));
+            }
+            done.send(()).unwrap();
+        });
+        is_done.recv_timeout(std::time::Duration::from_secs(20)).expect("it waited");
+    }
 }

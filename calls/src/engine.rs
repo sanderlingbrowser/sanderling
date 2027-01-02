@@ -456,17 +456,23 @@ impl Engine {
         api.set_ice_controlling(agreed.controlling);
         for section in &agreed.sections {
             let mid = their_mid(&section.mid);
-            // `str0m` makes up its own sources, but ours are in the description already. With
-            // simulcast they are not.
-            if !section.rids.is_empty() {
-                continue;
-            }
-            let made = api.stream_tx_by_mid(mid, None).map(|stream| stream.ssrc());
-            // `reset_stream_tx` would leave what the other side reports about it without effect.
-            if let Some(made) = made.filter(|made| *made != section.ssrc.into()) {
-                api.remove_stream_tx(made);
-                let again = section.again.map(Into::into);
-                api.declare_stream_tx(section.ssrc.into(), again, mid, None);
+            // `str0m` makes up its own sources, but ours are in the description already.
+            let sources: Vec<_> = match section.rids.is_empty() {
+                true => vec![(None, section.ssrc, section.again)],
+                false => section
+                    .rids
+                    .iter()
+                    .map(|(rid, ssrc, again)| (Some(Rid::from(&**rid)), *ssrc, *again))
+                    .collect(),
+            };
+            for (rid, ssrc, again) in sources {
+                let made = api.stream_tx_by_mid(mid, rid).map(|stream| stream.ssrc());
+                // `reset_stream_tx` would leave what the other side reports about it without
+                // effect.
+                if let Some(made) = made.filter(|made| *made != ssrc.into()) {
+                    api.remove_stream_tx(made);
+                    api.declare_stream_tx(ssrc.into(), again.map(Into::into), mid, rid);
+                }
             }
         }
 

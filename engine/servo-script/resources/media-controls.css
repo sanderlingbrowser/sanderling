@@ -2,12 +2,29 @@
   display: flex;
   flex-direction: column;
   height: 100%;
+  position: relative;
+  container-type: inline-size;
+}
+
+/* The buttons matter more than these. */
+@container (max-width: 430px) {
+  .volumeLevel {
+    display: none;
+  }
+}
+@container (max-width: 290px) {
+  .positionDurationBox {
+    display: none;
+  }
 }
 
 .cue-container {
   flex: 1;
   align-self: stretch;
   position: relative;
+  /* Keeps styles of subtitles inside, and is what their sizes are measured by. */
+  container-type: size;
+  contain: layout paint;
 }
 
 .controls-container {
@@ -34,6 +51,9 @@
 }
 
 /* ── Buttons ── */
+.button[hidden] {
+  display: none;
+}
 .button {
   flex: none; /* Prevents flexbox from shrinking these. */
   height: 100%;
@@ -64,6 +84,26 @@
 }
 .fullscreenSwitch[fullscreen-active] {
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='18' height='18' viewBox='0 0 18 18' fill='%23fff'%3E%3Cpath fill='%23fff' d='M2.047,11.135l-0.011,1.537l2.281,0.022L1.22,15.851l1.083,1.086l3.235-3.094l-0.017,2.268l1.513,0.016 l0-5L2.047,11.135z M13.781,12.587l2.267,0.017l0.016-1.514l-5,0l0.008,4.988l1.537,0.011l0.022-2.281l3.158,3.097l1.086-1.083 L13.781,12.587z M16.058,5.578l-2.281-0.021l3.097-3.158l-1.083-1.086l-3.235,3.094l0.017-2.267L11.06,2.123v5l4.988-0.008 L16.058,5.578z M5.516,2.098L5.494,4.379L2.336,1.283L1.25,2.365L4.344,5.6L2.077,5.583L2.06,7.097l5,0L7.053,2.109L5.516,2.098z'/%3E%3C/svg%3E");
+}
+
+/* Sanderling: subtitles and the small window. Blue while they are on. */
+.subtitlesButton {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16' fill='%23fff'%3E%3Cpath fill-rule='evenodd' d='M3.5 2A2.5 2.5 0 0 0 1 4.5v7A2.5 2.5 0 0 0 3.5 14h9a2.5 2.5 0 0 0 2.5-2.5v-7A2.5 2.5 0 0 0 12.5 2h-9zm0 1.3h9a1.2 1.2 0 0 1 1.2 1.2v7a1.2 1.2 0 0 1-1.2 1.2h-9a1.2 1.2 0 0 1-1.2-1.2v-7a1.2 1.2 0 0 1 1.2-1.2zM4 7h3v1.3H4zm4.2 0H12v1.3H8.2zM4 9.6h5v1.3H4zm6.2 0H12v1.3h-1.8z'/%3E%3C/svg%3E");
+}
+.subtitlesButton[active] {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16' fill='%2300b6f0'%3E%3Cpath fill-rule='evenodd' d='M3.5 2A2.5 2.5 0 0 0 1 4.5v7A2.5 2.5 0 0 0 3.5 14h9a2.5 2.5 0 0 0 2.5-2.5v-7A2.5 2.5 0 0 0 12.5 2h-9zm0 1.3h9a1.2 1.2 0 0 1 1.2 1.2v7a1.2 1.2 0 0 1-1.2 1.2h-9a1.2 1.2 0 0 1-1.2-1.2v-7a1.2 1.2 0 0 1 1.2-1.2zM4 7h3v1.3H4zm4.2 0H12v1.3H8.2zM4 9.6h5v1.3H4zm6.2 0H12v1.3h-1.8z'/%3E%3C/svg%3E");
+}
+.subtitlesButton:hover {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16' fill='%2348a0f7'%3E%3Cpath fill-rule='evenodd' d='M3.5 2A2.5 2.5 0 0 0 1 4.5v7A2.5 2.5 0 0 0 3.5 14h9a2.5 2.5 0 0 0 2.5-2.5v-7A2.5 2.5 0 0 0 12.5 2h-9zm0 1.3h9a1.2 1.2 0 0 1 1.2 1.2v7a1.2 1.2 0 0 1-1.2 1.2h-9a1.2 1.2 0 0 1-1.2-1.2v-7a1.2 1.2 0 0 1 1.2-1.2zM4 7h3v1.3H4zm4.2 0H12v1.3H8.2zM4 9.6h5v1.3H4zm6.2 0H12v1.3h-1.8z'/%3E%3C/svg%3E");
+}
+.smallWindowButton {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16' fill='%23fff'%3E%3Cpath fill-rule='evenodd' d='M3.5 2A2.5 2.5 0 0 0 1 4.5v7A2.5 2.5 0 0 0 3.5 14h9a2.5 2.5 0 0 0 2.5-2.5v-7A2.5 2.5 0 0 0 12.5 2h-9zm0 1.3h9a1.2 1.2 0 0 1 1.2 1.2v7a1.2 1.2 0 0 1-1.2 1.2h-9a1.2 1.2 0 0 1-1.2-1.2v-7a1.2 1.2 0 0 1 1.2-1.2zM8 7.5h4.5v3.8H8z'/%3E%3C/svg%3E");
+}
+.smallWindowButton[active] {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16' fill='%2300b6f0'%3E%3Cpath fill-rule='evenodd' d='M3.5 2A2.5 2.5 0 0 0 1 4.5v7A2.5 2.5 0 0 0 3.5 14h9a2.5 2.5 0 0 0 2.5-2.5v-7A2.5 2.5 0 0 0 12.5 2h-9zm0 1.3h9a1.2 1.2 0 0 1 1.2 1.2v7a1.2 1.2 0 0 1-1.2 1.2h-9a1.2 1.2 0 0 1-1.2-1.2v-7a1.2 1.2 0 0 1 1.2-1.2zM8 7.5h4.5v3.8H8z'/%3E%3C/svg%3E");
+}
+.smallWindowButton:hover {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16' fill='%2348a0f7'%3E%3Cpath fill-rule='evenodd' d='M3.5 2A2.5 2.5 0 0 0 1 4.5v7A2.5 2.5 0 0 0 3.5 14h9a2.5 2.5 0 0 0 2.5-2.5v-7A2.5 2.5 0 0 0 12.5 2h-9zm0 1.3h9a1.2 1.2 0 0 1 1.2 1.2v7a1.2 1.2 0 0 1-1.2 1.2h-9a1.2 1.2 0 0 1-1.2-1.2v-7a1.2 1.2 0 0 1 1.2-1.2zM8 7.5h4.5v3.8H8z'/%3E%3C/svg%3E");
 }
 
 .playPauseButton:hover {
@@ -231,19 +271,88 @@
   color: #929292;
 }
 
-/* https://w3c.github.io/webvtt/#applying-css-properties */
-.cue-container > span {
+/* ── Menu of subtitles ── */
+.subtitlesMenu {
   position: absolute;
+  right: 9px;
+  bottom: 46px;
+  max-width: 80%;
+  max-height: calc(100% - 52px);
+  overflow-y: auto;
+  padding: 4px;
+  border-radius: 6px;
+  background-color: rgba(26, 26, 26, 0.95);
+  font: 13px sans-serif;
+}
+
+.subtitlesMenu > button {
+  display: block;
+  width: 100%;
+  padding: 6px 12px;
+  border: 0;
+  border-radius: 4px;
+  text-align: start;
+  font: inherit;
+  color: #fff;
+  background-color: transparent;
+}
+
+.subtitlesMenu > button[aria-checked="true"] {
+  color: #00b6f0;
+}
+
+.subtitlesMenu > button:hover {
+  background-color: rgba(255, 255, 255, 0.15);
+}
+
+/* ── Subtitles ──
+ * cue_boxes.rs makes the elements. --line is LINE there.
+ * https://w3c.github.io/webvtt/#applying-css-properties */
+.cue {
+  position: absolute;
+  inset-block: 0;
+  inset-inline: 0;
+  display: flex;
+  flex-direction: column;
+  --line: 6.25cqmin;
+  --offset: 0px;
+}
+
+/* Gives way if the cue does not fit under it. */
+.cue::before {
+  content: "";
+  flex: 0 1 var(--offset);
+  min-block-size: 0;
+}
+
+.cue-box {
+  flex: none;
+  position: relative;
+  box-sizing: border-box;
+  inset-block-start: calc(var(--moved, 0) * var(--line));
   unicode-bidi: plaintext;
   overflow-wrap: break-word;
   text-wrap: balance;
-  font: 5vh sans-serif;
-  color: rgba(255, 255, 255, 1);
-  background: rgba(0, 0, 0, 0.8);
   white-space: pre-line;
+  font: 5cqmin sans-serif;
+  line-height: var(--line);
+  color: #fff;
 }
 
-.cue-container > span > * {
-  position: relative;
-  width: auto;
+.cue-text {
+  background-color: rgba(0, 0, 0, 0.8);
+}
+
+.cue-region {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  overflow: hidden;
+  background-color: rgba(0, 0, 0, 0.8);
+  --line: 6.25cqmin;
+}
+
+.cue-region .cue-text {
+  background-color: transparent;
 }

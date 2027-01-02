@@ -396,8 +396,14 @@ impl Node {
                 &*focus_handler.focused_area(),
                 FocusableArea::Node { node, .. } if **node == *self
             ) &&
-            focus_handler.definitely_has_top_level_focus()
+            focus_handler.has_focus()
         {
+            // Added for Sanderling: the other `Document`s may not know of it yet, or their focus went elsewhere.
+            // They are told, but nothing changes here, so this needs no layout either.
+            if !focus_handler.definitely_has_top_level_focus() {
+                rooted!(&in(cx) let focused_area = focus_handler.focused_area().clone());
+                focus_handler.focus(cx, &focused_area, focus_trigger);
+            }
             return false;
         }
 

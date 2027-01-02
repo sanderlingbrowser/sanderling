@@ -1,5 +1,6 @@
 //! Passkeys and security keys (WebAuthn). Windows shows its own window for them: for Windows Hello,
-//! for keys that are plugged in, and for phones. The secret never reaches the browser.
+//! for keys that are plugged in, and for phones. The secret never reaches the browser. On other
+//! systems, `authenticator/` does all of that.
 //!
 //! Pages ask with a [`Request`], which goes from the page's process to the browser's.
 
@@ -220,32 +221,25 @@ pub fn from_base64url(text: &str) -> Option<Vec<u8>> {
     (text.len() % 4 != 1).then_some(bytes)
 }
 
-/// Other systems need something else, so sites are not told about passkeys there.
+/// Elsewhere the browser asks by itself, with `authenticator/`.
 #[cfg(not(windows))]
 pub fn is_available() -> bool {
-    false
+    true
 }
 
+#[cfg(not(windows))]
+static HAS_OWN_DEVICE: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
+
+/// Says how to find out whether this computer can keep passkeys.
+#[cfg(not(windows))]
+pub fn set_own_device(has_own_device: fn() -> bool) {
+    let _ = HAS_OWN_DEVICE.set(has_own_device);
+}
+
+/// Whether this computer can keep passkeys, and can find out who uses them.
 #[cfg(not(windows))]
 pub fn has_own_device() -> bool {
-    false
-}
-
-/// A question to the person.
-#[cfg(not(windows))]
-pub struct Asking;
-
-#[cfg(not(windows))]
-impl Asking {
-    pub fn new() -> Option<Self> {
-        None
-    }
-
-    pub fn ask(&self, _: isize, _: &Request, _: &str, _: bool) -> Result<Answer, Refusal> {
-        Err(Refusal::NotSupported)
-    }
-
-    pub fn cancel(&self) {}
+    HAS_OWN_DEVICE.get().is_some_and(|has_own_device| has_own_device())
 }
 
 #[cfg(test)]

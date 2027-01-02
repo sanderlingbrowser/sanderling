@@ -6,26 +6,25 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use arrayvec::ArrayVec;
 use dom_struct::dom_struct;
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use pixels::Snapshot;
 use script_bindings::cformat;
 use script_bindings::codegen::GenericBindings::WebGPUBinding::{
-    GPUDeviceMethods, GPUTextureFormat, GPUTextureUsageConstants,
+    GPUTextureFormat, GPUTextureUsageConstants,
 };
 use script_bindings::reflector::{Reflector, reflect_weak_referenceable_dom_object};
 use script_bindings::trace::RootedTraceableBox;
 use script_webgpu::gpuconvert::convert_texture_descriptor;
 use servo_base::{Epoch, generic_channel};
+use servo_constellation_traits::ScriptToConstellationMessage;
 use webgpu_traits::{
-    ContextConfiguration, PRESENTATION_BUFFER_COUNT, PendingTexture, WebGPU, WebGPUContextId,
-    WebGPURequest, id,
+    ContextConfiguration, PendingTexture, WebGPU, WebGPUContextId, WebGPURequest,
 };
 use webrender_api::{ImageFormat, ImageKey};
 
 use super::gputexture::GPUTexture;
-use crate::canvas_context::{CanvasContext, CanvasHelpers, HTMLCanvasElementOrOffscreenCanvas};
+use crate::canvas_context::{CanvasContext, HTMLCanvasElementOrOffscreenCanvas};
 use crate::dom::bindings::codegen::Bindings::WebGPUBinding::GPUTexture_Binding::GPUTextureMethods;
 use crate::dom::bindings::codegen::Bindings::WebGPUBinding::{
     GPUCanvasAlphaMode, GPUCanvasConfiguration, GPUCanvasContextMethods, GPUExtent3D,
@@ -34,10 +33,9 @@ use crate::dom::bindings::codegen::Bindings::WebGPUBinding::{
 use crate::dom::bindings::codegen::UnionTypes::HTMLCanvasElementOrOffscreenCanvas as RootedHTMLCanvasElementOrOffscreenCanvas;
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::reflector::DomGlobal;
-use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
+use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::USVString;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::htmlcanvaselement::HTMLCanvasElement;
 
 /// <https://gpuweb.github.io/gpuweb/#supported-context-formats>
 fn supported_context_format(format: GPUTextureFormat) -> bool {
@@ -51,20 +49,22 @@ fn supported_context_format(format: GPUTextureFormat) -> bool {
 #[derive(JSTraceable, MallocSizeOf)]
 struct DroppableGPUCanvasContext {
     #[no_trace]
-    context_id: WebGPUContextId,
+    context_id: Cell<WebGPUContextId>,
     #[no_trace]
-    channel: WebGPU,
+    channel: RefCell<WebGPU>,
+    /// Sanderling: see [`GPUCanvasContext::present_in_image`]. The image is the canvas element's.
+    is_elsewhere: Cell<bool>,
 }
 
 impl Drop for DroppableGPUCanvasContext {
     fn drop(&mut self) {
-        if let Err(error) = self.channel.0.send(WebGPURequest::DestroyContext {
-            context_id: self.context_id,
-        }) {
-            warn!(
-                "Failed to send DestroyContext({:?}): {error}",
-                self.context_id,
-            );
+        let context_id = self.context_id.get();
+        let request = WebGPURequest::DestroyContext {
+            context_id,
+            keeps_picture: self.is_elsewhere.get(),
+        };
+        if let Err(error) = self.channel.borrow().0.send(request) {
+            debug!("Failed to send DestroyContext({context_id:?}): {error}");
         }
     }
 }
@@ -83,6 +83,9 @@ pub(crate) struct GPUCanvasContext {
     /// Set if image is cleared
     /// (usually done by [`GPUCanvasContext::replace_drawing_buffer`])
     cleared: Cell<bool>,
+    /// Sanderling: see [`GPUCanvasContext::present_in_image`].
+    #[no_trace]
+    image_key_sent: Cell<Option<ImageKey>>,
     droppable: DroppableGPUCanvasContext,
 }
 
@@ -93,20 +96,10 @@ impl GPUCanvasContext {
         canvas: HTMLCanvasElementOrOffscreenCanvas,
         channel: WebGPU,
     ) -> Self {
-        let (sender, receiver) = generic_channel::channel().unwrap();
-        let size = canvas.size().cast().cast_unit();
-        let mut buffer_ids = ArrayVec::<id::BufferId, PRESENTATION_BUFFER_COUNT>::new();
-        for _ in 0..PRESENTATION_BUFFER_COUNT {
-            buffer_ids.push(global.wgpu_id_hub().create_buffer_id());
-        }
-        if let Err(error) = channel.0.send(WebGPURequest::CreateContext {
-            buffer_ids,
-            size,
-            sender,
-        }) {
+        let context_id = WebGPUContextId(global.wgpu_id_hub().create_context_id());
+        if let Err(error) = channel.0.send(WebGPURequest::CreateContext { context_id }) {
             warn!("Failed to send CreateContext ({error:?})");
         }
-        let context_id = receiver.recv().unwrap();
 
         Self {
             reflector_: Reflector::new(),
@@ -115,9 +108,11 @@ impl GPUCanvasContext {
             texture_descriptor: RefCell::new(None),
             current_texture: MutNullableDom::default(),
             cleared: Cell::new(true),
+            image_key_sent: Cell::new(None),
             droppable: DroppableGPUCanvasContext {
-                context_id,
-                channel,
+                context_id: Cell::new(context_id),
+                channel: RefCell::new(channel),
+                is_elsewhere: Cell::new(false),
             },
         }
     }
@@ -125,14 +120,14 @@ impl GPUCanvasContext {
     pub(crate) fn new(
         cx: &mut JSContext,
         global: &GlobalScope,
-        canvas: &HTMLCanvasElement,
+        canvas: &RootedHTMLCanvasElementOrOffscreenCanvas,
         channel: WebGPU,
     ) -> DomRoot<Self> {
         reflect_weak_referenceable_dom_object(
             cx,
             Rc::new(GPUCanvasContext::new_inherited(
                 global,
-                HTMLCanvasElementOrOffscreenCanvas::HTMLCanvasElement(Dom::from_ref(canvas)),
+                HTMLCanvasElementOrOffscreenCanvas::from(canvas),
                 channel,
             )),
             global,
@@ -142,28 +137,29 @@ impl GPUCanvasContext {
 
 // Abstract ops from spec
 impl GPUCanvasContext {
-    pub(crate) fn set_image_key(&self, image_key: ImageKey) {
-        if let Err(error) = self.droppable.channel.0.send(WebGPURequest::SetImageKey {
+    pub(crate) fn set_image_key(&self, image_key: ImageKey, proof: u64) {
+        if let Err(error) = self.droppable.channel.borrow().0.send(WebGPURequest::SetImageKey {
             context_id: self.context_id(),
             image_key,
+            proof,
         }) {
             warn!(
-                "Failed to send WebGPURequest::Present({:?}) ({error})",
+                "Failed to send WebGPURequest::SetImageKey({:?}) ({error})",
                 self.context_id()
             );
         }
     }
 
     /// <https://gpuweb.github.io/gpuweb/#abstract-opdef-updating-the-rendering-of-a-webgpu-canvas>
-    pub(crate) fn update_rendering(&self, canvas_epoch: Epoch) -> bool {
+    pub(crate) fn update_rendering(&self, canvas_epoch: Option<Epoch>) -> bool {
         // Present by updating the image in WebRender. This will copy the texture into
         // the presentation buffer and use it for presenting or send a cleared image to WebRender.
-        if let Err(error) = self.droppable.channel.0.send(WebGPURequest::Present {
+        let sent = self.droppable.channel.borrow().0.send(WebGPURequest::Present {
             context_id: self.context_id(),
             pending_texture: self.pending_texture(),
-            size: self.size(),
             canvas_epoch,
-        }) {
+        });
+        if let Err(error) = &sent {
             warn!(
                 "Failed to send WebGPURequest::Present({:?}) ({error})",
                 self.context_id()
@@ -173,7 +169,51 @@ impl GPUCanvasContext {
         // 1. Expire the current texture of context.
         self.expire_current_texture(true);
 
-        true
+        // Sanderling: nobody waits for a picture that will not come.
+        sent.is_ok()
+    }
+
+    /// Sanderling: shows what was drawn in the image of a canvas element in another thread.
+    pub(crate) fn present_in_image(&self, image_key: ImageKey, proof: u64) {
+        if self.image_key_sent.replace(Some(image_key)) != Some(image_key) {
+            self.droppable.is_elsewhere.set(true);
+            self.set_image_key(image_key, proof);
+        }
+        self.update_rendering(None);
+    }
+
+    /// Sanderling: the process with WebGPU has crashed, and the page goes on with a device of the
+    /// next one. That one does not know this canvas yet, and its image went with the old one.
+    fn move_to(&self, no_gc: &NoGC, channel: WebGPU) {
+        let context_id = WebGPUContextId(self.global().wgpu_id_hub().create_context_id());
+        if let Err(error) = channel.0.send(WebGPURequest::CreateContext { context_id }) {
+            warn!("Failed to send CreateContext ({error:?})");
+        }
+        self.droppable.context_id.set(context_id);
+        self.droppable.channel.replace(channel);
+        self.image_key_sent.set(None);
+        let element = match self.canvas() {
+            Some(RootedHTMLCanvasElementOrOffscreenCanvas::HTMLCanvasElement(canvas)) => {
+                Some(canvas)
+            },
+            Some(RootedHTMLCanvasElementOrOffscreenCanvas::OffscreenCanvas(canvas)) => {
+                canvas.placeholder()
+            },
+            None => None,
+        };
+        if let Some(element) = element {
+            element.show_offscreen_context(no_gc);
+        }
+    }
+
+    /// The way from this context to WebGPU. `None` if there is no WebGPU.
+    pub(crate) fn request_channel(global: &GlobalScope) -> Option<WebGPU> {
+        let (sender, receiver) = generic_channel::channel()?;
+        global
+            .script_to_constellation_chan()
+            .send(ScriptToConstellationMessage::GetWebGPUChan(sender))
+            .ok()?;
+        receiver.recv().ok().flatten()
     }
 
     /// <https://gpuweb.github.io/gpuweb/#abstract-opdef-gputexturedescriptor-for-the-canvas-and-configuration>
@@ -189,9 +229,7 @@ impl GPUCanvasContext {
                 depthOrArrayLayers: 1,
             }),
             format: configuration.format,
-            // We need to add `COPY_SRC` so we can copy texture to presentation buffer
-            // causes FAIL on webgpu:web_platform,canvas,configure:usage:*
-            usage: configuration.usage | GPUTextureUsageConstants::COPY_SRC,
+            usage: configuration.usage,
             viewFormats: configuration.viewFormats.clone(),
             // All other members set to their defaults.
             mipLevelCount: 1,
@@ -258,8 +296,6 @@ impl GPUCanvasContext {
     fn pending_texture(&self) -> Option<PendingTexture> {
         self.current_texture.get().map(|texture| PendingTexture {
             texture_id: texture.id().0,
-            encoder_id: self.global().wgpu_id_hub().create_command_encoder_id(),
-            command_buffer_id: self.global().wgpu_id_hub().create_command_buffer_id(),
             configuration: self
                 .context_configuration()
                 .expect("Context should be configured if there is a texture."),
@@ -271,7 +307,7 @@ impl CanvasContext for GPUCanvasContext {
     type ID = WebGPUContextId;
 
     fn context_id(&self) -> WebGPUContextId {
-        self.droppable.context_id
+        self.droppable.context_id.get()
     }
 
     /// <https://gpuweb.github.io/gpuweb/#abstract-opdef-update-the-canvas-size>
@@ -291,7 +327,7 @@ impl CanvasContext for GPUCanvasContext {
     }
 
     fn reset_bitmap(&self) {
-        warn!("The GPUCanvasContext 'reset_bitmap' is not implemented yet");
+        self.replace_drawing_buffer();
     }
 
     /// <https://gpuweb.github.io/gpuweb/#ref-for-abstract-opdef-get-a-copy-of-the-image-contents-of-a-context%E2%91%A5>
@@ -303,6 +339,7 @@ impl CanvasContext for GPUCanvasContext {
             let (sender, receiver) = generic_channel::channel().unwrap();
             self.droppable
                 .channel
+                .borrow()
                 .0
                 .send(WebGPURequest::GetImage {
                     context_id: self.context_id(),
@@ -331,7 +368,11 @@ impl GPUCanvasContextMethods<crate::DomTypeHolder> for GPUCanvasContext {
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpucanvascontext-configure>
-    fn Configure(&self, configuration: &GPUCanvasConfiguration) -> Fallible<()> {
+    fn Configure(
+        &self,
+        cx: &mut JSContext,
+        configuration: &GPUCanvasConfiguration,
+    ) -> Fallible<()> {
         // 1. Let device be configuration.device
         let device = &configuration.device;
 
@@ -361,6 +402,10 @@ impl GPUCanvasContextMethods<crate::DomTypeHolder> for GPUCanvasContext {
             ));
         }
 
+        if !device.channel().0.is_same(&self.droppable.channel.borrow().0) {
+            self.move_to(cx.no_gc(), device.channel());
+        }
+
         // 7. Let this.[[configuration]] to configuration.
         self.configuration.replace(Some(configuration.clone()));
 
@@ -373,15 +418,16 @@ impl GPUCanvasContextMethods<crate::DomTypeHolder> for GPUCanvasContext {
         // 10. Issue the subsequent steps on the Device timeline of device.
         // 10.1. Validate texture descriptor
         let texture_id = self.global().wgpu_id_hub().create_texture_id();
-        self.droppable
+        let _ = self
+            .droppable
             .channel
+            .borrow()
             .0
             .send(WebGPURequest::ValidateTextureDescriptor {
                 device_id: device.id().0,
                 texture_id,
                 descriptor: wgpu_descriptor,
-            })
-            .expect("Failed to create WebGPU SwapChain");
+            });
 
         Ok(())
     }
@@ -426,7 +472,7 @@ impl GPUCanvasContextMethods<crate::DomTypeHolder> for GPUCanvasContext {
             self.replace_drawing_buffer();
             // 4.2. Set this.[[currentTexture]] to the result of calling device.createTexture() with this.[[textureDescriptor]],
             // except with the GPUTexture’s underlying storage pointing to this.[[drawingBuffer]].
-            let current_texture = device.CreateTexture(cx, texture_descriptor)?;
+            let current_texture = GPUTexture::create(cx, device, texture_descriptor, true)?;
             self.current_texture.set(Some(&current_texture));
 
             // The content of the texture is the content of the canvas.

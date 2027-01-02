@@ -13,12 +13,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use crossbeam_channel::Sender;
+use embedder_traits::{NotificationEvent, NotificationId, PushAnswer};
 use http::{HeaderMap, HeaderName, HeaderValue};
 use malloc_size_of_derive::MallocSizeOf;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::GenericSharedMemory;
-use servo_base::id::{PipelineId, ServiceWorkerId, ServiceWorkerRegistrationId};
+use servo_base::id::{PipelineId, ServiceWorkerId, ServiceWorkerRegistrationId, WebViewId};
 use servo_url::{ImmutableOrigin, ServoUrl};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use uuid::Uuid;
@@ -578,6 +579,22 @@ pub enum ToWorkers {
     /// The user or a site wants these sites forgotten, in private windows or in the others. Closes
     /// the channel when nothing is left.
     Forget(Sites, bool, crossbeam_channel::Sender<()>),
+    /// Something has happened to a notification of a worker.
+    Notification(NotificationId, NotificationEvent),
+    /// The tab that was opened for the worker that asked with this number.
+    WindowOpened(u64, Option<WebViewId>),
+    /// What the browser says to a question about push messages with this number.
+    PushAnswer(u64, PushAnswer),
+    Push(PushMessage),
+}
+
+/// A message of a site's server for the worker of this scope.
+pub struct PushMessage {
+    pub scope: ServoUrl,
+    pub data: Option<Vec<u8>>,
+    /// Is called when the worker is done with it, also if it has failed. False if there is no such
+    /// worker any longer.
+    pub done: Box<dyn FnOnce(bool) + Send>,
 }
 
 impl std::fmt::Debug for ToWorkers {
@@ -607,6 +624,11 @@ pub fn next_number() -> u64 {
 
 /// Whether the registrations are being read from the disk.
 static IS_LOADING: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::channel(false).0);
+
+/// Whether the registrations are not here yet.
+pub fn is_loading() -> bool {
+    *IS_LOADING.borrow()
+}
 
 /// Until the second call with `false`, no page loads, as nobody knows whether it has a worker.
 pub fn set_loading(is_loading: bool) {

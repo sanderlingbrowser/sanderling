@@ -4,6 +4,8 @@
 
 use std::cell::OnceCell;
 use std::marker::PhantomData;
+use std::ops::Range;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
@@ -450,6 +452,16 @@ impl GenericLayoutDataTrait for DOMLayoutData {
         } else {
             false
         }
+    }
+
+    fn set_misspellings(&self, misspellings: Option<Arc<[Range<u32>]>>) -> bool {
+        let inner = self.0.borrow();
+        let self_box = inner.self_box.borrow();
+        let Some(LayoutBox::Text(text_run)) = &*self_box else {
+            return false;
+        };
+        text_run.borrow().run_data.set_misspellings(misspellings);
+        true
     }
 
     fn set_element_selection(&self, selected: bool) -> bool {

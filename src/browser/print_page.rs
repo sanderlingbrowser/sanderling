@@ -8,11 +8,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use image::RgbaImage;
 use image::imageops::thumbnail;
-use servo::{EventLoopWaker, JSValue, WebViewId};
+use servo::{EventLoopWaker, JSValue, WebView, WebViewId};
 use url::Url;
 use vello_cpu::Pixmap;
 use vello_cpu::color::PremulRgba8;
@@ -27,6 +27,7 @@ use crate::menu::Row;
 use crate::print_window::{Content, Part, PrintWindow};
 use crate::printing::printers::{self, Order, Printer, Step, Trouble};
 use crate::printing::{self, Form, Paged, Paper, chosen_sheets};
+use crate::window::Window;
 
 /// How many copies the list offers.
 const MOST_COPIES: u16 = 20;
@@ -52,13 +53,42 @@ fn put<T>(shared: &Shared<T>, value: T) {
     *shared.lock().unwrap_or_else(PoisonError::into_inner) = Some(value);
 }
 
+/// What a page says when it is to write itself down.
+enum PageCopy {
+    Html(String),
+    /// It is a PDF file, with so many pages done of so many.
+    Waiting(f64, f64),
+    Failed,
+}
+
+/// How long a PDF file has until it is asked again whether it is ready.
+const COPY_WAIT: Duration = Duration::from_millis(60);
+
+/// Has the page write itself down.
+fn ask_for_copy(page: &WebView, copy: &Rc<RefCell<Option<PageCopy>>>, window: &Rc<Window>) {
+    let (answer, window) = (copy.clone(), window.clone());
+    page.evaluate_javascript(format!("({})()", printing::COPY), move |html| {
+        *answer.borrow_mut() = Some(match html {
+            Ok(JSValue::String(html)) => PageCopy::Html(html),
+            Ok(JSValue::Array(parts)) => match parts[..] {
+                [JSValue::Number(done), JSValue::Number(count)] => PageCopy::Waiting(done, count),
+                _ => PageCopy::Failed,
+            },
+            _ => PageCopy::Failed,
+        });
+        window.request_redraw();
+    });
+}
+
 pub struct Printing {
     pub window: PrintWindow,
     page: WebViewId,
     url: Url,
     title: String,
-    /// The page as HTML, once it has written that down. None in it if it could not.
-    copy: Rc<RefCell<Option<Option<String>>>>,
+    /// What the page has answered.
+    copy: Rc<RefCell<Option<PageCopy>>>,
+    /// When to ask it again.
+    ask_again: Option<Instant>,
     html: Option<String>,
     paged: Option<Paged>,
     is_painting: bool,
@@ -164,15 +194,7 @@ impl Browser {
         }
         self.focus = None;
         let copy = Rc::new(RefCell::new(None));
-        let answer = copy.clone();
-        let window = self.window.clone();
-        page.evaluate_javascript(format!("({})()", printing::COPY), move |html| {
-            *answer.borrow_mut() = Some(match html {
-                Ok(JSValue::String(html)) => Some(html),
-                _ => None,
-            });
-            window.request_redraw();
-        });
+        ask_for_copy(&page, &copy, &self.window);
 
         let found_printers = Shared::default();
         if save_to.is_none() {
@@ -204,6 +226,7 @@ impl Browser {
             url,
             title: self.tabs.title().chars().take(LONGEST_TITLE).collect(),
             copy,
+            ask_again: None,
             html: None,
             paged: None,
             is_painting: false,
@@ -244,8 +267,21 @@ impl Browser {
         printing.follow_printers(&self.settings.printer);
         if let Some(copy) = printing.copy.take() {
             match copy {
-                Some(html) => printing.html = Some(html),
-                None => printing.say("This page cannot be printed.", true),
+                PageCopy::Html(html) => printing.html = Some(html),
+                PageCopy::Waiting(done, count) => {
+                    printing.say(&format!("Preparing page {} of {count}…", done + 1.0), false);
+                    printing.ask_again = Some(Instant::now() + COPY_WAIT);
+                }
+                PageCopy::Failed => printing.say("This page cannot be printed.", true),
+            }
+        }
+        if let Some(time) = printing.ask_again {
+            if Instant::now() < time {
+                return Some(time);
+            }
+            printing.ask_again = None;
+            if let Some(page) = self.tabs.page() {
+                ask_for_copy(&page, &printing.copy, &self.window);
             }
         }
         if printing.paged.is_none()

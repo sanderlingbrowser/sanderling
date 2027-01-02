@@ -251,21 +251,22 @@ pub(crate) enum RenderingContext {
 }
 
 impl RenderingContext {
-    pub(crate) fn set_image_key(&self, image_key: ImageKey) {
+    /// Sanderling: only WebGL needs the proof, which comes with names for WebGL.
+    pub(crate) fn set_image_key(&self, image_key: ImageKey, proof: u64) {
         match self {
             RenderingContext::Placeholder(offscreen_canvas) => {
                 if let Some(context) = offscreen_canvas.context() {
-                    context.set_image_key(image_key);
+                    context.set_image_key(image_key, proof);
                 }
             },
             RenderingContext::Context2d(context) => context.set_image_key(image_key),
             RenderingContext::BitmapRenderer(context) => context.set_image_key(image_key),
             #[cfg(feature = "webgl")]
-            RenderingContext::WebGL(context) => context.set_image_key(image_key),
+            RenderingContext::WebGL(context) => context.set_image_key(image_key, proof),
             #[cfg(feature = "webgl")]
-            RenderingContext::WebGL2(context) => context.set_image_key(image_key),
+            RenderingContext::WebGL2(context) => context.set_image_key(image_key, proof),
             #[cfg(feature = "webgpu")]
-            RenderingContext::WebGPU(context) => context.set_image_key(image_key),
+            RenderingContext::WebGPU(context) => context.set_image_key(image_key, proof),
         }
     }
 }
@@ -419,21 +420,31 @@ pub(crate) enum OffscreenRenderingContext {
     WebGL(Dom<WebGLRenderingContext>),
     #[cfg(feature = "webgl")]
     WebGL2(Dom<WebGL2RenderingContext>),
-    // #[cfg(feature = "webgpu")]
-    // WebGPU(Dom<GPUCanvasContext>),
+    #[cfg(feature = "webgpu")]
+    WebGPU(Dom<GPUCanvasContext>),
     Detached,
 }
 
 /// Added for Sanderling, as Servo showed nothing of an `OffscreenCanvas` in its placeholder.
 impl OffscreenRenderingContext {
-    fn set_image_key(&self, image_key: ImageKey) {
+    pub(crate) fn is_webgl(&self) -> bool {
+        match self {
+            #[cfg(feature = "webgl")]
+            OffscreenRenderingContext::WebGL(_) | OffscreenRenderingContext::WebGL2(_) => true,
+            _ => false,
+        }
+    }
+
+    fn set_image_key(&self, image_key: ImageKey, proof: u64) {
         match self {
             OffscreenRenderingContext::Context2d(context) => context.set_image_key(image_key),
             OffscreenRenderingContext::BitmapRenderer(context) => context.set_image_key(image_key),
             #[cfg(feature = "webgl")]
-            OffscreenRenderingContext::WebGL(context) => context.set_image_key(image_key),
+            OffscreenRenderingContext::WebGL(context) => context.set_image_key(image_key, proof),
             #[cfg(feature = "webgl")]
-            OffscreenRenderingContext::WebGL2(context) => context.set_image_key(image_key),
+            OffscreenRenderingContext::WebGL2(context) => context.set_image_key(image_key, proof),
+            #[cfg(feature = "webgpu")]
+            OffscreenRenderingContext::WebGPU(context) => context.set_image_key(image_key, proof),
             OffscreenRenderingContext::Detached => {},
         }
     }
@@ -448,6 +459,8 @@ impl OffscreenRenderingContext {
             OffscreenRenderingContext::WebGL2(context) => {
                 context.base_context().update_rendering(epoch)
             },
+            #[cfg(feature = "webgpu")]
+            OffscreenRenderingContext::WebGPU(context) => context.update_rendering(Some(epoch)),
             OffscreenRenderingContext::Detached => false,
         }
     }
@@ -466,6 +479,8 @@ impl CanvasContext for OffscreenRenderingContext {
             OffscreenRenderingContext::WebGL(context) => context.canvas(),
             #[cfg(feature = "webgl")]
             OffscreenRenderingContext::WebGL2(context) => context.canvas(),
+            #[cfg(feature = "webgpu")]
+            OffscreenRenderingContext::WebGPU(context) => context.canvas(),
             OffscreenRenderingContext::Detached => None,
         }
     }
@@ -478,6 +493,8 @@ impl CanvasContext for OffscreenRenderingContext {
             OffscreenRenderingContext::WebGL(context) => context.resize(),
             #[cfg(feature = "webgl")]
             OffscreenRenderingContext::WebGL2(context) => context.resize(),
+            #[cfg(feature = "webgpu")]
+            OffscreenRenderingContext::WebGPU(context) => context.resize(),
             OffscreenRenderingContext::Detached => {},
         }
     }
@@ -490,6 +507,8 @@ impl CanvasContext for OffscreenRenderingContext {
             OffscreenRenderingContext::WebGL(context) => context.reset_bitmap(),
             #[cfg(feature = "webgl")]
             OffscreenRenderingContext::WebGL2(context) => context.reset_bitmap(),
+            #[cfg(feature = "webgpu")]
+            OffscreenRenderingContext::WebGPU(context) => context.reset_bitmap(),
             OffscreenRenderingContext::Detached => {},
         }
     }
@@ -502,6 +521,8 @@ impl CanvasContext for OffscreenRenderingContext {
             OffscreenRenderingContext::WebGL(context) => context.get_image_data(),
             #[cfg(feature = "webgl")]
             OffscreenRenderingContext::WebGL2(context) => context.get_image_data(),
+            #[cfg(feature = "webgpu")]
+            OffscreenRenderingContext::WebGPU(context) => context.get_image_data(),
             OffscreenRenderingContext::Detached => None,
         }
     }
@@ -514,6 +535,8 @@ impl CanvasContext for OffscreenRenderingContext {
             OffscreenRenderingContext::WebGL(context) => context.origin_is_clean(),
             #[cfg(feature = "webgl")]
             OffscreenRenderingContext::WebGL2(context) => context.origin_is_clean(),
+            #[cfg(feature = "webgpu")]
+            OffscreenRenderingContext::WebGPU(context) => context.origin_is_clean(),
             OffscreenRenderingContext::Detached => true,
         }
     }
@@ -526,6 +549,8 @@ impl CanvasContext for OffscreenRenderingContext {
             OffscreenRenderingContext::WebGL(context) => context.size(),
             #[cfg(feature = "webgl")]
             OffscreenRenderingContext::WebGL2(context) => context.size(),
+            #[cfg(feature = "webgpu")]
+            OffscreenRenderingContext::WebGPU(context) => context.size(),
             OffscreenRenderingContext::Detached => Size2D::default(),
         }
     }
@@ -538,6 +563,8 @@ impl CanvasContext for OffscreenRenderingContext {
             OffscreenRenderingContext::WebGL(context) => context.mark_as_dirty(),
             #[cfg(feature = "webgl")]
             OffscreenRenderingContext::WebGL2(context) => context.mark_as_dirty(),
+            #[cfg(feature = "webgpu")]
+            OffscreenRenderingContext::WebGPU(context) => context.mark_as_dirty(),
             OffscreenRenderingContext::Detached => {},
         }
     }
@@ -550,6 +577,8 @@ impl CanvasContext for OffscreenRenderingContext {
             OffscreenRenderingContext::WebGL(context) => context.onscreen(),
             #[cfg(feature = "webgl")]
             OffscreenRenderingContext::WebGL2(context) => context.onscreen(),
+            #[cfg(feature = "webgpu")]
+            OffscreenRenderingContext::WebGPU(context) => context.onscreen(),
             OffscreenRenderingContext::Detached => false,
         }
     }

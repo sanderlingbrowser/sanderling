@@ -452,6 +452,7 @@ impl Browser {
             && self.editor.is_none()
             && self.menus.is_empty()
             && self.shown_password_window().is_none()
+            && self.shown_passkey_window().is_none()
             && overlay(&mut self.overlays, &self.tabs).is_none()
     }
 

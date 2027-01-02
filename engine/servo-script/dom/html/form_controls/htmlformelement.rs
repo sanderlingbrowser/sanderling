@@ -2077,6 +2077,16 @@ pub(crate) trait FormControl: DomObject<ReflectorType = ()> + NodeTraits {
         let must_skip_reset = node.get_flag(NodeFlags::PARSER_ASSOCIATED_FORM_OWNER);
         node.set_flag(NodeFlags::PARSER_ASSOCIATED_FORM_OWNER, false);
 
+        // Sanderling: nothing to do for a control that belongs to no form, before and after.
+        if self.form_owner().is_none() &&
+            !elem.has_attribute(&local_name!("form")) &&
+            !node
+                .ancestors_unrooted(cx.no_gc())
+                .any(|ancestor| ancestor.is::<HTMLFormElement>())
+        {
+            return;
+        }
+
         if !must_skip_reset {
             self.form_attribute_mutated(cx, AttributeMutation::Set(None));
         }
@@ -2086,9 +2096,12 @@ pub(crate) trait FormControl: DomObject<ReflectorType = ()> + NodeTraits {
     fn unbind_form_control_from_tree(&self, cx: &mut JSContext) {
         let element = self.to_element();
         let has_form_attr = element.has_attribute(&local_name!("form"));
-        let same_subtree = self
-            .form_owner()
-            .is_none_or(|form| element.is_in_same_home_subtree(&*form));
+        let form_owner = self.form_owner();
+        if form_owner.is_none() && !has_form_attr {
+            return;
+        }
+        let same_subtree =
+            form_owner.is_none_or(|form| element.is_in_same_home_subtree(&*form));
 
         self.unregister_if_necessary();
 

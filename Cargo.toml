@@ -7,9 +7,11 @@ publish = false
 default-run = "sanderling"
 
 [features]
-default = ["webgl"]
+default = ["webgl", "webgpu"]
 # Maps, games and 3D pages. Costs nothing before a page asks for it.
 webgl = ["servo/webgl"]
+# Off unless the settings switch it on. See engine/README.md.
+webgpu = ["servo/webgpu"]
 # For trying updates with throwaway keys. See updater/README.md.
 test-updates = ["sanderling-updater/test-updates"]
 
@@ -58,6 +60,8 @@ memchr = "2"
 memmap2 = "0.9"
 mime_guess = "2"
 percent-encoding = "2"
+# Locks. The version that Servo uses.
+parking_lot = "0.12"
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 regex = "1"
 # The system's own windows for choosing files.
@@ -65,12 +69,16 @@ rfd = "0.18"
 pollster = "1"
 rustc-hash = "2"
 # Cameras, microphones and screens.
+servo-pixels = "=0.9.0"
+sanderling-notifications = { path = "notifications" }
 sanderling-capture = { path = "capture" }
+# Where the computer is, from the system.
+sanderling-location = { path = "location" }
 sanderling-media = { path = "media" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
-# Only what a page needs. Developer tools, WebGPU and WebXR are left out until they are wanted, to
-# keep memory down. For WebGL see the features.
+# Only what a page needs. Developer tools and WebXR are left out until they are wanted, to
+# keep memory down. For WebGL and WebGPU see the features.
 servo = { version = "=0.9.0", default-features = false, features = [
     "baked-in-resources",
     "clipboard",
@@ -92,6 +100,11 @@ servo-embedder-traits = "=0.9.0"
 servo-url = "=0.9.0"
 sanderling-crypto = { path = "crypto" }
 sanderling-passkeys = { path = "passkeys" }
+# Their window, where the system has none.
+sanderling-authenticator = { path = "authenticator" }
+# The codes in it for phones. MIT, without other crates.
+qrcodegen = "1.8"
+sanderling-push = { path = "push" }
 # Files that keep records. Also reads the SQLite files of other browsers.
 sanderling-store = { path = "store" }
 # Their newer versions pack values with Zstandard.
@@ -103,6 +116,8 @@ roxmltree = "0.21"
 sha2 = "0.10"
 # Servo's own version, for what pages draw on and for `declare_surfman!` in main.rs.
 stylo_static_prefs = "0.25"
+# Checks the spelling of what the user writes, with the rules of Hunspell.
+spellbook = "0.4.2"
 surfman = "0.14"
 sys-locale = "0.3"
 tokio = { version = "1", default-features = false, features = ["sync", "time", "net", "rt", "macros"] }
@@ -207,25 +222,31 @@ tokio-util = { version = "0.7", features = ["io"] }
 log = "0.4"
 # For tests/known_code.rs.
 rustls = { version = "0.23", default-features = false, features = ["std"] }
-# For tests/images.rs.
-servo-pixels = "=0.9.0"
 # For tests/crash.rs.
 servo-script-bindings = "=0.9.0"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # For tests/capture.rs, which uses the browser as a person does.
 x11rb = { version = "0.13", features = ["xtest"] }
+# For tests/notifications.rs, which is the desktop that shows them.
+zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
 
 [workspace]
 members = [
+    "authenticator",
     "capture",
     "calls",
     "crypto",
     "engine/font-glyphs",
+    "engine/servo-webvtt",
     "installed-fonts",
+    "location",
     "media",
     "memory",
+    "notifications",
     "passkeys",
+    "pdf",
+    "push",
     "store",
     "tools/wpt",
     "updater",
@@ -243,6 +264,9 @@ members = [
 # works on Windows, so that it does not write into what macOS keeps about the program, and so that
 # Windows drivers are not asked to switch to the context that is current already.
 surfman = { path = "vendor/surfman" }
+# accesskit_windows 0.35.3, changed so that screen readers on Windows find headings, landmarks and
+# the rows and columns of tables.
+accesskit_windows = { path = "vendor/accesskit_windows" }
 # 0.3.17 without its C code: a function for messages of the Wayland library, now in Rust.
 wayland-backend = { path = "vendor/wayland-backend" }
 # str0m 0.26.0 without its tests, changed so that empty messages of data channels arrive.
@@ -280,12 +304,16 @@ servo-storage-traits = { path = "engine/servo-storage-traits" }
 # 0.7.0, written again in Rust, with CVE-2026-5732 and CVE-2026-109781 closed.
 fontsan = { path = "engine/fontsan" }
 servo-url = { path = "engine/servo-url" }
+servo-webvtt = { path = "engine/servo-webvtt" }
 # Our own JavaScript engine in place of SpiderMonkey, behind the same programming interface.
 mozjs = { path = "js/servo/mozjs" }
 # The channels between processes, changed so that pages can run in a sandbox on Windows.
 ipc-channel = { path = "engine/ipc-channel" }
 servo-webdriver-server = { path = "engine/servo-webdriver-server" }
 servo-webgl = { path = "engine/servo-webgl" }
+servo-webgpu = { path = "engine/servo-webgpu" }
+servo-webgpu-traits = { path = "engine/servo-webgpu-traits" }
+servo-script-webgpu = { path = "engine/servo-script-webgpu" }
 # The clipboard, changed so that other programs on Windows find the end of copied HTML.
 arboard = { path = "engine/arboard" }
 # The WebP decoder, changed for speed.
@@ -335,6 +363,13 @@ ghash = { opt-level = 3 }
 graviola = { opt-level = 3 }
 harfrust = { opt-level = 3 }
 hashbrown = { opt-level = 3 }
+hayro = { opt-level = 3 }
+hayro-ccitt = { opt-level = 3 }
+hayro-font = { opt-level = 3 }
+hayro-interpret = { opt-level = 3 }
+hayro-jbig2 = { opt-level = 3 }
+hayro-jpeg2000 = { opt-level = 3 }
+hayro-syntax = { opt-level = 3 }
 html5ever = { opt-level = 3 }
 image = { opt-level = 3 }
 image-webp = { opt-level = 3 }
@@ -363,6 +398,7 @@ oxc_allocator = { opt-level = 3 }
 oxc_parser = { opt-level = 3 }
 p256 = { opt-level = 3 }
 paragc = { opt-level = 3 }
+pic-scale = { opt-level = 3 }
 png = { opt-level = 3 }
 poly1305 = { opt-level = 3 }
 polyval = { opt-level = 3 }
@@ -379,6 +415,7 @@ ruzstd = { opt-level = 3 }
 sanderling-calls = { opt-level = 3 }
 sanderling-media = { opt-level = 3 }
 sanderling-memory = { opt-level = 3 }
+sanderling-pdf = { opt-level = 3 }
 sanderling-picture = { opt-level = 3 }
 sanderling-vault = { opt-level = 3 }
 sanderling-webgl = { opt-level = 3 }
@@ -431,6 +468,7 @@ arboard = { opt-level = "s" }
 gleam = { opt-level = "s" }
 regex-syntax = { opt-level = "s" }
 rfd = { opt-level = "s" }
+sanderling-authenticator = { opt-level = "s" }
 sanderling-passkeys = { opt-level = "s" }
 sanderling-updater = { opt-level = "s" }
 servo-config = { opt-level = "s" }

@@ -1,0 +1,13 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+// https://w3c.github.io/push-api/#pushmessagedata-interface
+[Func="PushManager::is_enabled", SecureContext, Exposed=ServiceWorker]
+interface PushMessageData {
+  [Throws] ArrayBuffer arrayBuffer();
+  Blob blob();
+  [Throws] Uint8Array bytes();
+  [Throws] any json();
+  USVString text();
+};

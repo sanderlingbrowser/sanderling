@@ -13,7 +13,7 @@ use html5ever::{LocalName, Prefix, local_name, ns};
 use js::context::NoGC;
 use js::rust::{HandleObject, HandleValue};
 use layout_api::HTMLCanvasData;
-use paint_api::{CrossProcessPaintApi, SerializableImageData};
+use paint_api::{CrossProcessPaintApi, Drawer, SerializableImageData};
 use pixels::{EncodedImageType, Snapshot, SnapshotAlphaMode, SnapshotPixelFormat};
 use rustc_hash::FxHashMap;
 use sanderling_media::{CanvasFeed, Drawing};
@@ -27,7 +27,6 @@ use servo_base::generic_channel::GenericSharedMemory;
 use servo_canvas_traits::webgl::{GLContextAttributes, WebGLVersion};
 use servo_constellation_traits::BlobImpl;
 #[cfg(feature = "webgpu")]
-use servo_constellation_traits::ScriptToConstellationMessage;
 use style::attr::AttrValue;
 use webrender_api::units::DeviceIntSize;
 use webrender_api::{ImageDescriptor, ImageDescriptorFlags, ImageFormat, ImageKey};
@@ -286,10 +285,11 @@ impl HTMLCanvasElement {
 
     /// Added for Sanderling: the `OffscreenCanvas` of this placeholder goes to someone else, who
     /// draws into the image that this returns.
-    pub(crate) fn image_for_transferred_canvas(&self, no_gc: &NoGC) -> Option<ImageKey> {
+    pub(crate) fn image_for_transferred_canvas(&self, no_gc: &NoGC) -> Option<(ImageKey, u64)> {
         let window = self.owner_window();
-        let key = window.image_cache().get_image_key()?;
         let paint_api = window.paint_api().clone();
+        let (key, proof) = 
+            paint_api.generate_webgl_image_key_blocking(window.webview_id(), Drawer::WebGpu)?;
         // The display list can only name images that are there.
         paint_api.add_image(
             key,
@@ -308,7 +308,7 @@ impl HTMLCanvasElement {
         self.image_key.set(Some(key));
         self.upcast::<Node>()
             .dirty(no_gc, NodeDamage::ContentOrHeritage);
-        Some(key)
+        Some((key, proof))
     }
 
     fn give_image_key_to_context(&self) {
@@ -316,31 +316,35 @@ impl HTMLCanvasElement {
             return;
         };
 
-        let get_image_key = || self.owner_window().image_cache().get_image_key();
-        #[cfg(feature = "webgl")]
-        let get_webgl_image_key = || {
+        let get_image_key = || Some((self.owner_window().image_cache().get_image_key()?, 0));
+        #[cfg(any(feature = "webgl", feature = "webgpu"))]
+        let get_proven_image_key = |drawer| {
             let window = self.owner_window();
-            window.paint_api().generate_webgl_image_key_blocking(window.webview_id())
+            window.paint_api().generate_webgl_image_key_blocking(window.webview_id(), drawer)
         };
         let image_key = match rendering_context {
             RenderingContext::Placeholder(offscreen_canvas) => {
                 match offscreen_canvas.context().as_deref() {
                     None | Some(OffscreenRenderingContext::Detached) => None,
+                    #[cfg(feature = "webgl")]
+                    Some(context) if context.is_webgl() => get_proven_image_key(Drawer::WebGl),
+                    #[cfg(feature = "webgpu")]
+                    Some(OffscreenRenderingContext::WebGPU(..)) => get_proven_image_key(Drawer::WebGpu),
                     Some(_) => get_image_key(),
                 }
             },
             RenderingContext::Context2d(..) => get_image_key(),
             RenderingContext::BitmapRenderer(..) => get_image_key(),
             #[cfg(feature = "webgl")]
-            RenderingContext::WebGL(..) => get_webgl_image_key(),
+            RenderingContext::WebGL(..) => get_proven_image_key(Drawer::WebGl),
             #[cfg(feature = "webgl")]
-            RenderingContext::WebGL2(..) => get_webgl_image_key(),
+            RenderingContext::WebGL2(..) => get_proven_image_key(Drawer::WebGl),
             #[cfg(feature = "webgpu")]
-            RenderingContext::WebGPU(..) => get_image_key(),
+            RenderingContext::WebGPU(..) => get_proven_image_key(Drawer::WebGpu),
         };
-        self.image_key.set(image_key);
-        if let Some(image_key) = image_key {
-            rendering_context.set_image_key(image_key);
+        self.image_key.set(image_key.map(|(image_key, _)| image_key));
+        if let Some((image_key, proof)) = image_key {
+            rendering_context.set_image_key(image_key, proof);
         }
     }
 
@@ -454,29 +458,21 @@ impl HTMLCanvasElement {
         &self,
         cx: &mut js::context::JSContext,
     ) -> Option<DomRoot<GPUCanvasContext>> {
-        use servo_base::generic_channel;
-
         if let Some(ctx) = self.context() {
             return match *ctx {
                 RenderingContext::WebGPU(ref ctx) => Some(DomRoot::from_ref(ctx)),
                 _ => None,
             };
         }
-        let (sender, receiver) = generic_channel::channel().unwrap();
         let global_scope = self.owner_global();
-        let _ = global_scope
-            .script_to_constellation_chan()
-            .send(ScriptToConstellationMessage::GetWebGPUChan(sender));
-        receiver
-            .recv()
-            .expect("Failed to get WebGPU channel")
-            .map(|channel| {
-                let context = GPUCanvasContext::new(cx, &global_scope, self, channel);
-                self.set_rendering_context(cx.no_gc(), || {
-                    RenderingContext::WebGPU(Dom::from_ref(&*context))
-                });
-                context
-            })
+        let channel = GPUCanvasContext::request_channel(&global_scope)?;
+        let canvas =
+            RootedHTMLCanvasElementOrOffscreenCanvas::HTMLCanvasElement(DomRoot::from_ref(self));
+        let context = GPUCanvasContext::new(cx, &global_scope, &canvas, channel);
+        self.set_rendering_context(cx.no_gc(), || {
+            RenderingContext::WebGPU(Dom::from_ref(&*context))
+        });
+        Some(context)
     }
 
     pub(crate) fn is_valid(&self) -> bool {
@@ -640,7 +636,7 @@ impl HTMLCanvasElement {
             #[cfg(feature = "webgl")]
             RenderingContext::WebGL2(context) => context.base_context().update_rendering(epoch),
             #[cfg(feature = "webgpu")]
-            RenderingContext::WebGPU(context) => context.update_rendering(epoch),
+            RenderingContext::WebGPU(context) => context.update_rendering(Some(epoch)),
         };
 
         if pending {

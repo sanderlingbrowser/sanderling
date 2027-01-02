@@ -832,6 +832,14 @@ impl TracedDOMString {
     pub fn strip_newlines(&mut self) {
         // > To strip newlines from a string, remove any U+000A LF and U+000D CR code
         // > points from the string.
+        // Sanderling: most values of fields have none.
+        let has_newline = self.str().as_bytes().chunks(32).any(|part| {
+            part.iter()
+                .fold(false, |found, byte| found | matches!(byte, b'\r' | b'\n'))
+        });
+        if !has_newline {
+            return;
+        }
         self.0
             .borrow_mut()
             .ensure_rust_string()

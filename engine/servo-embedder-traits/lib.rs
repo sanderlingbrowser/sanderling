@@ -18,12 +18,16 @@ pub mod page_errors;
 pub mod page_filter;
 pub mod painter_notes;
 pub mod remote_page_filter;
+pub mod small_window;
 pub mod transforms;
 pub mod embedder_controls;
 pub mod geolocation;
 pub mod input_events;
 pub mod resources;
+pub mod spelling;
 pub mod match_pattern;
+pub mod notifications;
+pub mod push;
 pub mod user_contents;
 pub mod webdriver;
 
@@ -43,7 +47,6 @@ use http::{HeaderMap, Method, StatusCode};
 use log::warn;
 use malloc_size_of::malloc_size_of_is_0;
 use malloc_size_of_derive::MallocSizeOf;
-use pixels::SharedRasterImage;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use servo_base::Epoch;
 use servo_base::generic_channel::{
@@ -66,6 +69,9 @@ use webrender_api::units::{
 pub use crate::embedder_controls::*;
 pub use crate::geolocation::*;
 pub use crate::input_events::*;
+pub use crate::notifications::*;
+pub use crate::push::*;
+use crate::spelling::SpellingAnswer;
 use crate::user_contents::UserContentManagerId;
 pub use crate::webdriver::*;
 
@@ -508,6 +514,9 @@ pub static REDUCES_MOTION: std::sync::atomic::AtomicBool = std::sync::atomic::At
 pub static SKIPS_ANIMATIONS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Added for Sanderling: whether there is a service for push messages. Set it before the first page.
+pub static HAS_PUSH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Added for Sanderling: why the process of a page could not be locked into the sandbox, if the last
 /// one that was started could not. It got no page then.
 pub static NO_SANDBOX: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -627,6 +636,8 @@ pub enum EmbedderMsg {
     /// Sanderling: The picture or the files in the system clipboard, for a page that the user
     /// pastes into.
     GetClipboardFiles(WebViewId, GenericCallback<ClipboardFiles>),
+    /// Sanderling: Which of these words, which are in a text field, are misspelled.
+    CheckSpelling(WebViewId, Vec<String>, GenericCallback<SpellingAnswer>),
     /// Sets system clipboard contents
     SetClipboardText(WebViewId, String),
     /// Sanderling: A page begins to write to the clipboard, but what it writes may still take a
@@ -680,6 +691,14 @@ pub enum EmbedderMsg {
         capture::CaptureKind,
         GenericSender<Option<bool>>,
     ),
+    /// Sanderling: the same for what else the browser keeps for each site, see
+    /// [`PermissionFeature::is_kept_by_browser`]. Without a webview it is a service worker that asks.
+    SitePermission(
+        Option<WebViewId>,
+        ImmutableOrigin,
+        PermissionFeature,
+        GenericSender<Option<bool>>,
+    ),
     /// Sanderling: a page asked for a key system and was refused, or, with `true`, it has a film that
     /// cannot be played without one. Each comes once for a page.
     ProtectedMedia(WebViewId, bool),
@@ -691,6 +710,8 @@ pub enum EmbedderMsg {
         GenericReceiver<sanderling_calls::relay::ToRelay>,
         GenericCallback<sanderling_calls::relay::FromRelay>,
     ),
+    /// Sanderling: about a small window with a film of a page, by the number that the page gave it.
+    SmallWindow(WebViewId, u64, crate::small_window::SmallWindowMessage),
     /// Sanderling: a page has called `window.print()`.
     Print(WebViewId),
     /// Changes the cursor.
@@ -715,17 +736,19 @@ pub enum EmbedderMsg {
     /// Open interface to request permission specified by prompt.
     PromptPermission(WebViewId, PermissionFeature, GenericSender<AllowOrDeny>),
     /// Request permission without blocking the script thread. The callback is invoked with the user's
-    /// decision once it is known.
-    RequestPermission(WebViewId, PermissionFeature, GenericCallback<AllowOrDeny>),
+    /// decision once it is known. Sanderling: with the origin of the page or frame that asks.
+    RequestPermission(WebViewId, ImmutableOrigin, PermissionFeature, GenericCallback<AllowOrDeny>),
     /// Request a single geographic position fix. The callback is invoked exactly once.
     RequestGeolocationPosition(
         WebViewId,
+        ImmutableOrigin,
         GeolocationRequestOptions,
         GenericCallback<GeolocationResult>,
     ),
     /// Begin delivering continuous position updates for the given watch.
     StartGeolocationWatch(
         GeolocationWatchId,
+        ImmutableOrigin,
         GeolocationRequestOptions,
         GenericCallback<GeolocationResult>,
     ),
@@ -746,8 +769,22 @@ pub enum EmbedderMsg {
     /// Request to stop a haptic effect on a connected gamepad.
     #[cfg(feature = "gamepad")]
     StopGamepadHapticEffect(WebViewId, usize, GenericCallback<bool>),
-    /// Request to display a notification.
-    ShowNotification(Option<WebViewId>, Notification),
+    /// Request to display a notification. Sanderling: there is no webview if a service worker
+    /// wants it. Pages cannot send that.
+    ShowNotification(Option<WebViewId>, Box<Notification>),
+    /// Sanderling: this notification is not needed any longer. Nobody hears of the end of it.
+    CloseNotification(Option<WebViewId>, NotificationId),
+    /// Sanderling: a page or, if that is true, the service worker of its site wants the user to see
+    /// this tab. The browser decides. For service workers the constellation has made sure that the
+    /// user has clicked on a notification. Pages cannot claim that.
+    FocusWebView(WebViewId, bool),
+    /// Sanderling: a service worker wants to open this address, as the user has clicked on its
+    /// notification. Pages cannot send this. The answer is the new tab.
+    OpenWindowForWorker(ServoUrl, ImmutableOrigin, GenericCallback<Option<WebViewId>>),
+    /// Sanderling: the site of this service worker registration, which the scope names, wants
+    /// something about push messages. Pages cannot send this. Nobody waits for an answer if there is
+    /// no callback.
+    Push(ServoUrl, PushAct, Option<GenericCallback<PushAnswer>>),
     /// Let the embedder process a DOM Console API message.
     /// <https://developer.mozilla.org/en-US/docs/Web/API/Console_API>
     ShowConsoleApiMessage(Option<WebViewId>, ConsoleLogLevel, String),
@@ -847,6 +884,14 @@ pub enum PermissionFeature {
     PersistentStorage,
     ScreenWakeLock(WakeLockType),
     Gamepad,
+}
+
+impl PermissionFeature {
+    /// Sanderling: whether the browser is asked each time what the user has said about it. Pages
+    /// keep nothing of that themselves, as the user can change it at any time.
+    pub fn is_kept_by_browser(self) -> bool {
+        matches!(self, Self::Geolocation | Self::Notifications)
+    }
 }
 
 /// Used to specify the kind of input method editor appropriate to edit a field.
@@ -1026,55 +1071,6 @@ pub enum LoadStatus {
     /// The current load was stopped, either by the embedder or by script on the page
     /// (for instance, by calling `window.stop()`).
     Stopped,
-}
-
-/// Data that could be used to display a desktop notification to the end user
-/// when the [Notification API](<https://notifications.spec.whatwg.org/#notifications>) is called.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Notification {
-    /// Title of the notification.
-    pub title: String,
-    /// Body string of the notification.
-    pub body: String,
-    /// An identifier tag for the notification. Notification with the same tag
-    /// can be replaced by another to avoid users' screen being filled up with similar notifications.
-    pub tag: String,
-    /// The tag for the language used in the notification's title, body, and the title of each its actions. [RFC 5646](https://datatracker.ietf.org/doc/html/rfc5646)
-    pub language: String,
-    /// A boolean value indicates the notification should remain readily available
-    /// until the end user activates or dismisses the notification.
-    pub require_interaction: bool,
-    /// When `true`, indicates no sounds or vibrations should be made. When `None`,
-    /// the device's default settings should be respected.
-    pub silent: Option<bool>,
-    /// The URL of an icon. The icon will be displayed as part of the notification.
-    pub icon_url: Option<ServoUrl>,
-    /// Icon's raw image data and metadata.
-    pub icon_resource: Option<Arc<SharedRasterImage>>,
-    /// The URL of a badge. The badge is used when there is no enough space to display the notification,
-    /// such as on a mobile device's notification bar.
-    pub badge_url: Option<ServoUrl>,
-    /// Badge's raw image data and metadata.
-    pub badge_resource: Option<Arc<SharedRasterImage>>,
-    /// The URL of an image. The image will be displayed as part of the notification.
-    pub image_url: Option<ServoUrl>,
-    /// Image's raw image data and metadata.
-    pub image_resource: Option<Arc<SharedRasterImage>>,
-    /// Actions available for users to choose from for interacting with the notification.
-    pub actions: Vec<NotificationAction>,
-}
-
-/// Actions available for users to choose from for interacting with the notification.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct NotificationAction {
-    /// A string that identifies the action.
-    pub name: String,
-    /// The title string of the action to be shown to the user.
-    pub title: String,
-    /// The URL of an icon. The icon will be displayed with the action.
-    pub icon_url: Option<ServoUrl>,
-    /// Icon's raw image data and metadata.
-    pub icon_resource: Option<Arc<SharedRasterImage>>,
 }
 
 /// Information about a `WebView`'s screen geometry and offset. This is used
@@ -1263,8 +1259,11 @@ pub enum JSValue {
     ShadowRoot(String),
     Frame(String),
     Window(String),
-    Array(Vec<JSValue>),
-    Object(HashMap<String, JSValue>),
+    Array(#[serde(deserialize_with = "servo_base::nesting::read")] Vec<JSValue>),
+    Object(
+        #[serde(deserialize_with = "servo_base::nesting::read")]
+        HashMap<String, JSValue>,
+    ),
 }
 
 /// Information about a JavaScript error that occured during the evaluation of a script.

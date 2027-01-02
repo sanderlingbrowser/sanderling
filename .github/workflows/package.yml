@@ -1,6 +1,12 @@
 # Builds the Windows zip that people download. It publishes nothing: the zip is
 # attached to the run, and a person puts it in a release. That for ARM is built on an x64 machine
 # too, as GitHub's ARM machines are small, and then tried on one of those.
+#
+# Three steps, because only the middle one may sign as us:
+# - `compile` makes the browser itself, and has no rights.
+# - `package` may sign. So it takes nothing from a cache, which any job could have written, and never
+#   starts the browser. It checks that it got the very file that `compile` made.
+# - `try` and `try-arm` open and install what people get, without any rights.
 name: Package
 
 on:
@@ -18,49 +24,35 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  package:
-    name: package ${{ matrix.system }}
-    strategy: &systems
+  compile:
+    name: compile ${{ matrix.systems }}
+    strategy:
       fail-fast: false
       matrix:
-        include:
-          - system: x64
-            artifact: package
-            cache: package
-          - system: arm64
-            artifact: package-arm64
-            cache: package-arm64
-            target: aarch64-pc-windows-msvc
-    permissions:
-      contents: read
-      # For signing: lets Microsoft know which repository and branch asks.
-      id-token: write
+        systems: [x64, arm64]
     runs-on: windows-2022
     timeout-minutes: 240
+    outputs:
+      x64: ${{ steps.made.outputs.x64 }}
+      arm64: ${{ steps.made.outputs.arm64 }}
+      commit: ${{ steps.made.outputs.commit }}
     env:
-      TARGET: ${{ matrix.target }}
+      SYSTEMS: ${{ matrix.systems }}
       CARGO_INCREMENTAL: 0
       LIBCLANG_PATH: C:\Program Files\LLVM\bin
     steps:
-      - uses: actions/checkout@v4
+      - &code
+        uses: actions/checkout@v4
       - uses: actions/cache/restore@v4
         with:
           path: &cached |
             ~/.cargo/registry
             target
-          key: ${{ matrix.cache }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ github.run_id }}
+          key: ${{ matrix.systems == 'arm64' && 'package-arm64' || 'package' }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ github.run_id }}
           restore-keys: |
-            ${{ matrix.cache }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
-      - uses: actions/cache@v4
-        id: about
-        with:
-          path: about
-          key: cargo-about-0.9.3
-      - if: steps.about.outputs.cache-hit != 'true'
-        run: cargo install cargo-about --version 0.9.3 --locked --features cli --root about
-      - run: echo "$PWD/about/bin" >> $env:GITHUB_PATH
-      - if: matrix.target
-        run: rustup target add ${{ matrix.target }}
+            ${{ matrix.systems == 'arm64' && 'package-arm64' || 'package' }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
+      - if: contains(matrix.systems, 'arm64')
+        run: rustup target add aarch64-pc-windows-msvc
       - name: Build
         shell: bash
         env:
@@ -68,12 +60,109 @@ jobs:
         run: |
           # Only a version for people to download counts its users, see src/usage.rs.
           [ "$GITHUB_REF_TYPE" != tag ] || VERSION="${VERSION:-${GITHUB_REF_NAME#v}}"
-          SANDERLING_RELEASE="$VERSION" python packaging/profile/build.py --profile preview --locked ${TARGET:+--target "$TARGET"} --bin sanderling
+          export SANDERLING_RELEASE="$VERSION"
+          mkdir compiled
+          compile() {
+            target=; [ "$1" != arm64 ] || target=aarch64-pc-windows-msvc
+            # Cargo lets only one build at a time use a folder.
+            [ "$SYSTEMS" = "$1" ] && folder=target || folder="target-$1"
+            CARGO_TARGET_DIR="$folder" python packaging/profile/build.py --profile preview --locked ${target:+--target "$target"} --bin sanderling
+            mkdir "compiled/$1"
+            cp "$folder/${target:+$target/}preview/sanderling.exe" "compiled/$1/"
+          }
+          for system in $SYSTEMS; do
+            (set -eo pipefail; compile "$system" 2>&1 | sed -u "s/^/$system: /") &
+          done
+          code=0
+          for system in $SYSTEMS; do wait -n || code=1; done
+          exit $code
       # Kept even if a later step fails, so that the next run does not have to build Servo again.
       - uses: actions/cache/save@v4
         with:
           path: *cached
-          key: ${{ matrix.cache }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ github.run_id }}
+          key: ${{ matrix.systems == 'arm64' && 'package-arm64' || 'package' }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ github.run_id }}
+      - name: Note which file it is
+        id: made
+        shell: bash
+        run: |
+          {
+            for system in $SYSTEMS; do echo "$system=$(sha256sum < "compiled/$system/sanderling.exe" | cut -d' ' -f1)"; done
+            echo "commit=$(git rev-parse HEAD)"
+          } | tee -a "$GITHUB_OUTPUT"
+      # Without a signature. The test round can begin with it.
+      - uses: actions/upload-artifact@v4
+        if: contains(matrix.systems, 'x64')
+        with:
+          name: compiled-x64
+          path: compiled/x64/sanderling.exe
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: contains(matrix.systems, 'arm64')
+        with:
+          name: compiled-arm64
+          path: compiled/arm64/sanderling.exe
+          retention-days: 7
+
+  package:
+    name: package ${{ matrix.system }}
+    needs: compile
+    if: ${{ !cancelled() && needs.compile.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: x64
+            artifact: package
+          - system: arm64
+            artifact: package-arm64
+            target: aarch64-pc-windows-msvc
+    permissions:
+      contents: read
+      # For signing: lets Microsoft know which repository and branch asks.
+      id-token: write
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      TARGET: ${{ matrix.target }}
+      MADE: ${{ matrix.system == 'x64' && needs.compile.outputs.x64 || needs.compile.outputs.arm64 }}
+      COMMIT: ${{ needs.compile.outputs.commit }}
+      CARGO_INCREMENTAL: 0
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+    steps:
+      - *code
+      - name: Find out whether the programs can be signed
+        if: inputs.version && github.event.repository.private
+        run: python packaging/signing.py --try
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiled-${{ matrix.system }}
+          path: compiled
+      - name: Check that it is the program that this run compiled from this commit
+        shell: bash
+        run: |
+          # Each on its own: in `a && b` a failing `a` does not end this.
+          [ "${#MADE}" = 64 ]
+          [ "$COMMIT" = "$(git rev-parse HEAD)" ]
+          [ "$COMMIT" = "$GITHUB_SHA" ]
+          echo "$MADE *compiled/sanderling.exe" | sha256sum --check
+          folder="target/${TARGET:+$TARGET/}preview"
+          mkdir -p "$folder"
+          mv compiled/sanderling.exe "$folder/"
+      # From its makers. It collects the licenses.
+      - name: Get cargo-about
+        shell: bash
+        env:
+          VERSION: 0.9.3
+          SHA256: 9e2942533ef1c592c4a70bdb384cae1550a3f5fc9ae40379b6662e3d2f16fe02
+        run: |
+          name="cargo-about-$VERSION-x86_64-pc-windows-msvc"
+          curl -sSfLo "$RUNNER_TEMP/about.tar.gz" "https://github.com/EmbarkStudios/cargo-about/releases/download/$VERSION/$name.tar.gz"
+          echo "$SHA256 *$RUNNER_TEMP/about.tar.gz" | sha256sum --check
+          mkdir about
+          tar xzf "$(cygpath "$RUNNER_TEMP/about.tar.gz")" -C about --strip-components 1
+          cygpath -w "$PWD/about" >> "$GITHUB_PATH"
+      - if: matrix.target
+        run: rustup target add ${{ matrix.target }}
       # Only what people download. A copy of this repository elsewhere may not sign as us.
       - name: Get ready to sign the programs
         if: inputs.version && github.event.repository.private
@@ -87,7 +176,6 @@ jobs:
           [ "$GITHUB_REF_TYPE" = tag ] || version="0.0.0-test.g$(git rev-parse --short HEAD)"
           [ -z "$VERSION" ] || version="$VERSION"
           python packaging/package.py "$version" $TARGET
-      # Before the test, so that a package that fails it can be looked at.
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
@@ -97,9 +185,23 @@ jobs:
             target/package/*.tar.zst
             target/package/SHA256SUMS.txt
           retention-days: 7
+
+  # What people with Intel's or AMD's processors get, without the build tools and without rights.
+  try:
+    needs: package
+    if: ${{ !cancelled() && needs.package.result != 'skipped' }}
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      SANDERLING_USAGE: 0
+    steps:
+      - *code
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+          path: target/package
       # These machines have no graphics card. Mesa draws without one. It is not in the zip.
       - name: Get Mesa, for drawing without a graphics card
-        if: matrix.system == 'x64'
         shell: bash
         env:
           VERSION: 25.3.1
@@ -109,7 +211,6 @@ jobs:
           echo "$SHA256 *$RUNNER_TEMP/mesa.7z" | sha256sum --check
           7z x -y "-o$RUNNER_TEMP/mesa" "$RUNNER_TEMP/mesa.7z" 'x64/*' > /dev/null
       - name: Try the zip without the build tools
-        if: matrix.system == 'x64'
         shell: pwsh
         env:
           GALLIUM_DRIVER: llvmpipe
@@ -133,7 +234,6 @@ jobs:
             if ($title -ne "$name ready") { throw "the page has the title '$title'" }
           }
       - name: Try the setup program
-        if: matrix.system == 'x64'
         shell: pwsh
         env:
           GALLIUM_DRIVER: llvmpipe
@@ -161,6 +261,87 @@ jobs:
           $browser = Get-Process sanderling | Where-Object Path -eq "$files\sanderling.exe"
           if (-not $browser) { throw 'the browser does not run' }
           # It must not be removed while it runs. The work is done by a copy, whose end we await.
+          Run "$folder\uninstall.exe" '/S'
+          Start-Sleep 5
+          if (-not (Test-Path "$files\sanderling.exe")) { throw 'it was removed while it was running' }
+          $browser | Stop-Process
+          $browser | Wait-Process
+          Run "$folder\uninstall.exe" '/S'
+          Start-Sleep 10
+          foreach ($path in $folder, $entry, $link) {
+            if (Test-Path $path) { throw "$path is still there" }
+          }
+
+  # Builds nothing, so that a fault there says something about the files that people get.
+  try-arm:
+    needs: package
+    # Also if only the one for x64 failed. Without files the first step after the code fails.
+    if: ${{ !cancelled() && needs.package.result != 'skipped' }}
+    env:
+      SANDERLING_USAGE: 0
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    steps:
+      - *code
+      - name: Put it where the next steps look
+        shell: pwsh
+        run: Copy-Item -Recurse $PWD C:\sanderling
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANGARM64
+          update: false
+          install: mingw-w64-clang-aarch64-mesa
+      - name: Get Mesa, for drawing without a graphics card
+        shell: pwsh
+        run: C:\sanderling\.github\arm\mesa.ps1
+      - uses: actions/download-artifact@v4
+        with:
+          name: package-arm64
+          path: C:\package
+      - name: Try the zip
+        shell: pwsh
+        working-directory: C:\sanderling
+        run: |
+          Get-ChildItem C:\package | Format-Table Name, Length
+          Get-ChildItem C:\package\*-windows-arm64.zip | Expand-Archive -DestinationPath 'C:\unpacked here'
+          $program = Get-ChildItem 'C:\unpacked here' -Recurse -Filter sanderling.exe
+          Copy-Item C:\mesa\*.dll $program.DirectoryName
+          $output = Join-Path $env:RUNNER_TEMP 'output.txt'
+          $errors = Join-Path $env:RUNNER_TEMP 'errors.txt'
+          foreach ($name in 'article', 'canvases', 'article', 'canvases') {
+            $page = ([uri](Resolve-Path "pages/$name.html").Path).AbsoluteUri
+            $run = Start-Process $program.FullName '--measure', $page -PassThru -RedirectStandardOutput $output -RedirectStandardError $errors
+            $handle = $run.Handle
+            if (-not $run.WaitForExit(120000)) { $run.Kill(); Get-Content $errors, $output; throw 'it did not finish in two minutes' }
+            Get-Content $errors, $output
+            if ($run.ExitCode -ne 0) { throw "it stopped with code $($run.ExitCode)" }
+            $title = (Get-Content -Raw $output | ConvertFrom-Json).title
+            if ($title -ne "$name ready") { throw "the page has the title '$title'" }
+          }
+      - name: Try the setup program
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem C:\package\*-setup.exe).FullName
+          $folder = "$env:LOCALAPPDATA\Programs\Sanderling"
+          $entry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Sanderling'
+          $link = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Sanderling.lnk"
+          function Run($program, $arguments) {
+            $run = Start-Process $program $arguments -PassThru
+            $handle = $run.Handle
+            if (-not $run.WaitForExit(120000)) { $run.Kill(); throw "$program did not finish" }
+            if ($run.ExitCode -ne 0) { throw "$program stopped with code $($run.ExitCode)" }
+          }
+          Run $setup '/S'
+          foreach ($path in "$folder\sanderling.exe", $entry, $link) {
+            if (-not (Test-Path $path)) { throw "$path is missing" }
+          }
+          $version = (Get-Content -Raw "$folder\state.json" | ConvertFrom-Json).current
+          $files = "$folder\versions\$version"
+          Copy-Item C:\mesa\*.dll $files
+          Run "$folder\sanderling.exe" 'about:blank'
+          Start-Sleep 20
+          $browser = Get-Process sanderling | Where-Object Path -eq "$files\sanderling.exe"
+          if (-not $browser) { throw 'the browser does not run' }
           Run "$folder\uninstall.exe" '/S'
           Start-Sleep 5
           if (-not (Test-Path "$files\sanderling.exe")) { throw 'it was removed while it was running' }

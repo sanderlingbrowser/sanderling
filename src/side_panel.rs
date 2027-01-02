@@ -7,8 +7,11 @@ use std::sync::Arc;
 
 use euclid::{Point2D, Rect as Area, Scale, Size2D};
 use sanderling::extensions::{self, Extensions, PanelId, SCHEME};
+use sanderling::spelling;
 use servo::accesskit::TreeUpdate;
+use servo::spelling::SpellingAnswer;
 use servo::{
+    GenericCallback,
     ConsoleLogLevel, CreateNewWebViewRequest, Cursor, DevicePoint, EmbedderControl,
     EmbedderControlId, InputEvent, LoadStatus, MouseLeftViewportEvent, NavigationRequest, OutsideLink,
     OffscreenRenderingContext, RenderingContext, ScreenGeometry, Servo, StringRequest, Theme,
@@ -178,6 +181,15 @@ struct State {
 }
 
 impl WebViewDelegate for State {
+    fn check_spelling(
+        &self,
+        _: WebView,
+        words: Vec<String>,
+        answer: GenericCallback<SpellingAnswer>,
+    ) {
+        spelling::check(words, answer);
+    }
+
     fn notify_accessibility_tree_update(&self, webview: WebView, update: TreeUpdate) {
         accessible::pages::note(&webview, update);
     }

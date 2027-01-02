@@ -377,6 +377,45 @@ impl<'a> TextTransformationIterator<'a> {
     }
 }
 
+/// Added for Sanderling: whether [`TextTransformationIterator`] would give back `text` as it is,
+/// which consists of ASCII characters then. Otherwise the answer may be wrong.
+pub(crate) fn stays_the_same(
+    text: &str,
+    style: &ComputedValues,
+    trim_leading_white_space: bool,
+) -> bool {
+    let text_transform = style.get_text_transform();
+    if *style.get__webkit_text_security() != WebKitTextSecurity::None ||
+        text_transform.case() != TextTransformCase::None ||
+        text_transform.intersects(
+            TextTransform::MATH_AUTO | TextTransform::FULL_WIDTH | TextTransform::FULL_SIZE_KANA,
+        )
+    {
+        return false;
+    }
+    // Written like this, the loops look at many bytes at once.
+    let bytes = text.as_bytes();
+    match style.slow_clone_white_space_collapse() {
+        WhiteSpaceCollapse::Preserve | WhiteSpaceCollapse::BreakSpaces => bytes
+            .iter()
+            .fold(true, |all, byte| all & (*byte != b'\r') & byte.is_ascii()),
+        _ => {
+            let has_only_spaces = bytes
+                .iter()
+                .fold(true, |all, byte| all & (*byte >= b' ') & byte.is_ascii());
+            let has_double_spaces = || {
+                bytes
+                    .iter()
+                    .zip(bytes.iter().skip(1))
+                    .fold(false, |any, (one, next)| any | ((*one == b' ') & (*next == b' ')))
+            };
+            has_only_spaces &&
+                !(trim_leading_white_space && bytes.first() == Some(&b' ')) &&
+                !has_double_spaces()
+        },
+    }
+}
+
 impl Iterator for TextTransformationIterator<'_> {
     type Item = CharacterTransformIteration;
 
@@ -798,4 +837,49 @@ fn test_offsetmap_basic_collapse() {
     assert_eq!(map_substring(0, 7), "aaa ");
     assert_eq!(map_substring(0, 8), "aaa b");
     assert_eq!(map_substring(0, 11), "aaa b\nc");
+}
+
+#[test]
+fn text_that_stays_the_same_is_recognized() {
+    use style::properties::style_structs::Font;
+
+    const PIECES: [&str; 12] = [
+        "a", "word", "Z", " ", " ", "  ", "\n", "\r", "\t", "é", ",", "\u{5d0}",
+    ];
+    let mut state = 1u32;
+    let mut random = |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state as usize % below
+    };
+    let initial = ComputedValues::initial_values_with_font_override(Font::initial_values());
+    let mut found = 0;
+    for collapse in [
+        WhiteSpaceCollapse::Collapse,
+        WhiteSpaceCollapse::Preserve,
+        WhiteSpaceCollapse::PreserveBreaks,
+        WhiteSpaceCollapse::BreakSpaces,
+    ] {
+        let mut style = (*initial).clone();
+        style.mutate_inherited_text().white_space_collapse = collapse;
+        for _ in 0..20_000 {
+            let text: String = (0..random(7)).map(|_| PIECES[random(PIECES.len())]).collect();
+            let trims = random(2) == 0;
+            if !stays_the_same(&text, &style, trims) {
+                continue;
+            }
+            found += 1;
+            let mut map = OffsetMap::default();
+            let mut result = String::new();
+            for iteration in TextTransformationIterator::new(&text, &style, trims, false) {
+                map.push_iteration(&iteration);
+                result.extend(iteration.characters());
+            }
+            assert_eq!(result, text, "{collapse:?}");
+            assert_eq!(map.total_original_size().0 as usize, text.len());
+            assert!(map.known_positions.len() <= 1, "{text:?}");
+        }
+    }
+    assert!(found > 10_000, "{found}");
 }

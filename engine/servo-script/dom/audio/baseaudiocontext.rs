@@ -43,6 +43,7 @@ use servo_media::ServoMedia;
 use uuid::Uuid;
 
 use crate::conversions::Convert;
+use crate::dom::audio::audioworklet::AudioWorklet;
 use crate::dom::audio::analysernode::AnalyserNode;
 use crate::dom::audio::audiobuffer::{AudioBuffer, MAX_LENGTH};
 use crate::dom::audio::audiobuffersourcenode::AudioBufferSourceNode;
@@ -125,6 +126,8 @@ pub(crate) struct BaseAudioContext {
     /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-destination>
     destination: MutNullableDom<AudioDestinationNode>,
     listener: MutNullableDom<AudioListener>,
+    /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-audioworklet>
+    audio_worklet: MutNullableDom<AudioWorklet>,
     /// Resume promises which are soon to be fulfilled by a queued task.
     in_flight_resume_promises_queue: DomRefCell<VecDeque<(BoxedSliceOfPromises, ErrorResult)>>,
     /// <https://webaudio.github.io/web-audio-api/#pendingresumepromises>
@@ -166,6 +169,7 @@ impl BaseAudioContext {
             audio_context_impl,
             destination: Default::default(),
             listener: Default::default(),
+            audio_worklet: Default::default(),
             in_flight_resume_promises_queue: Default::default(),
             pending_resume_promises: Default::default(),
             decode_resolvers: Default::default(),
@@ -342,6 +346,13 @@ impl BaseAudioContext {
 }
 
 impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
+    /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-audioworklet>
+    fn AudioWorklet(&self, cx: &mut JSContext) -> DomRoot<AudioWorklet> {
+        let global = self.global();
+        self.audio_worklet
+            .or_init(|| AudioWorklet::new(cx, global.as_window(), self.sample_rate))
+    }
+
     /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-samplerate>
     fn SampleRate(&self) -> Finite<f32> {
         Finite::wrap(self.sample_rate)

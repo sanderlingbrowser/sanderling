@@ -111,6 +111,10 @@ fn can_show(headers: &HeaderMap) -> bool {
         &supplied,
         &[],
     );
+    // See servo-script/dom/pdf.
+    if mime_type.essence_str() == "application/pdf" {
+        return true;
+    }
     !matches!(
         MimeClassifier::get_media_type(&mime_type),
         None | Some(MediaType::Font)

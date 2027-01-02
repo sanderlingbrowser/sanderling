@@ -280,6 +280,11 @@ impl<'dom> LayoutDom<'dom, Node> {
         Some(RangeAny::new(start, end))
     }
 
+    /// Added for Sanderling: the misspelled parts of this text, in characters.
+    pub(crate) fn misspellings(&self) -> Option<std::sync::Arc<[std::ops::Range<u32>]>> {
+        self.owner_doc_for_layout().misspellings_for_layout(*self)
+    }
+
     pub(crate) fn text_node_paints_caret(&self) -> bool {
         self.parent_node_ref()
             .is_some_and(|parent| parent.is_text_container_of_single_line_input()) ||

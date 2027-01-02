@@ -54,6 +54,7 @@ use webrender_api::{
 use crate::font_context::SkrifaFontCache;
 use crate::font_feature_values::ResolvedFontVariantAlternates;
 use crate::fonts_on_demand::FontOnDemand;
+use crate::shaped_words::ShapedWords;
 use crate::platform::font::{FontTable, PlatformFont};
 use crate::platform::font_list::fallback_font_families;
 use crate::{
@@ -407,6 +408,8 @@ pub struct Font {
     /// Sanderling: Dedicated shaped-text LRU cache using `FxBuildHasher` so read-locked
     /// cache hits do not contend with glyph metric writes or other Rayon readers.
     shaped_text_cache: RwLock<LruCache<ShapeCacheEntry, Arc<ShapedText>, FxBuildHasher>>,
+    /// Sanderling: the words that were shaped with this font.
+    shaped_words: ShapedWords,
     /// Sanderling: Lock-free cache for ASCII `glyph_index` lookups (`codepoint < 128`).
     ascii_glyphs: [AtomicU32; 128],
     /// Sanderling: Lock-free cache for low glyph ID `glyph_h_advance` lookups (`glyph_id < 256`),
@@ -464,6 +467,7 @@ impl malloc_size_of::MallocSizeOf for Font {
             self.descriptor.size_of(ops) +
             self.cached_shape_data.read().size_of(ops) +
             shaped_text_size +
+            self.shaped_words.size_of(ops) +
             self.font_instance_key
                 .read()
                 .values()
@@ -573,6 +577,7 @@ impl Font {
                 MAXIMUM_SHAPE_CACHE_ENTRIES,
                 FxBuildHasher,
             )),
+            shaped_words: Default::default(),
             ascii_glyphs: [const { AtomicU32::new(ASCII_GLYPH_UNCACHED) }; 128],
             low_glyph_advances: [const { AtomicU64::new(LOW_GLYPH_ADVANCE_UNCACHED) }; 256],
             font_instance_key: Default::default(),
@@ -833,12 +838,13 @@ impl Font {
             }
         }
 
-        let shaped_text = Arc::new(self.shaper.get_or_init(|| Shaper::new(self)).shape_text(
-            self,
-            text,
-            options,
-            &font_features,
-        ));
+        let shaper = self.shaper.get_or_init(|| Shaper::new(self));
+        let shape = |text: &str| shaper.shape_text(self, text, options, &font_features);
+        let shaped_text = Arc::new(
+            self.shaped_words
+                .shape(self, text, options, &font_features, shape)
+                .unwrap_or_else(|| shape(text)),
+        );
 
         if cacheable {
             let entry = ShapeCacheEntry {

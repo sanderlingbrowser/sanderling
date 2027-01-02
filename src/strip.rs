@@ -141,6 +141,8 @@ pub enum Target {
     /// Stops while the page loads.
     Reload,
     Address,
+    /// The button for what the page's site may do, in the address bar.
+    Site,
     /// The button of the ad blocker.
     Shield,
     /// Shows when there is something to do about updates.
@@ -150,6 +152,8 @@ pub enum Target {
     /// The button at the right end, for everything else.
     Menu,
     Star,
+    /// Puts the film of the page into the small window, or back.
+    Film,
     /// By its place on the bar.
     Bookmark(usize),
     /// The button for those that do not fit.
@@ -230,6 +234,13 @@ pub struct ButtonView {
     pub is_enabled: bool,
 }
 
+/// The button for what the page's site may do.
+#[derive(Clone, Copy)]
+pub struct SiteView {
+    /// Whether it is being told where the user is.
+    pub is_located: bool,
+}
+
 /// The button of the ad blocker.
 #[derive(Clone, Copy)]
 pub struct ShieldView {
@@ -287,6 +298,8 @@ pub struct View<'a> {
     pub can_go_forward: bool,
     pub address: &'a TextField,
     pub is_address_focused: bool,
+    /// None for pages without a site.
+    pub site: Option<SiteView>,
     pub shield: ShieldView,
     pub update: Option<UpdateView>,
     /// None until something has been downloaded.
@@ -298,6 +311,8 @@ pub struct View<'a> {
     pub capture: Option<&'a CaptureSign>,
     /// Whether the page is a bookmark. None if it cannot be one.
     pub is_bookmarked: Option<bool>,
+    /// Whether the page's film is in the small window. None if it has no film.
+    pub film: Option<bool>,
     /// Where a bookmark goes if the mouse lets go of it now.
     pub drop: Option<DropPlace>,
     pub hovered: Option<Target>,
@@ -369,7 +384,9 @@ struct Parts<'a> {
     update: Option<UpdateView>,
     has_downloads: bool,
     extensions: usize,
+    has_site: bool,
     has_star: bool,
+    has_film: bool,
     bookmarks: Option<&'a BookmarksView>,
     /// How wide the button is that stops cameras and such.
     capture: Option<f64>,
@@ -390,7 +407,10 @@ struct Layout {
     forward: Rect,
     reload: Rect,
     address: Rect,
+    /// The button at the left end of the address bar.
+    site: Option<Rect>,
     star: Option<Rect>,
+    film: Option<Rect>,
     update: Option<Rect>,
     shield: Rect,
     downloads: Option<Rect>,
@@ -490,7 +510,11 @@ impl Layout {
         let address_right = (address_end - MARGIN / 2.0).max(address_left + 1.0);
         let address = Rect::new(address_left, middle - 15.0, address_right, middle + 15.0);
         let has_star = parts.has_star && address.width() > 120.0;
+        let has_site = parts.has_site && address.width() > 120.0;
+        let site = Point::new(address.x0 + 5.0 + STAR / 2.0, middle);
         let star = Point::new(address.x1 - 5.0 - STAR / 2.0, middle);
+        let has_film = parts.has_film && address.width() > 160.0;
+        let film = Point::new(star.x - if has_star { STAR + 2.0 } else { 0.0 }, middle);
 
         let bar = Rect::new(0.0, height, width, height + BOOKMARKS_HEIGHT);
         let bookmark = |left: f64, width: f64| {
@@ -541,7 +565,9 @@ impl Layout {
             forward: button(bar_left + BUTTON, middle),
             reload: button(bar_left + 2.0 * BUTTON, middle),
             address,
+            site: has_site.then(|| Rect::from_center_size(site, (STAR, STAR))),
             star: has_star.then(|| Rect::from_center_size(star, (STAR, STAR))),
+            film: has_film.then(|| Rect::from_center_size(film, (STAR, STAR))),
             update,
             shield: button(shield_left, middle),
             downloads: has_downloads.then(|| button(downloads_left, middle)),
@@ -579,7 +605,9 @@ impl Layout {
         ]
         .into_iter()
         .chain(one(self.new_tab, Target::NewTab))
+        .chain(one(self.site, Target::Site))
         .chain(one(self.star, Target::Star))
+        .chain(one(self.film, Target::Film))
         .chain([
             (self.address, Target::Address),
             (self.shield, Target::Shield),
@@ -626,7 +654,9 @@ impl Layout {
             Target::Menu => Some(self.menu),
             Target::Capture => self.capture.map(|(sign, _)| sign),
             Target::StopCapture => self.capture.map(|(_, stop)| stop),
+            Target::Site => self.site,
             Target::Star => self.star,
+            Target::Film => self.film,
             Target::Bookmark(index) => self.bookmarks.get(index).copied(),
             Target::MoreBookmarks => self.more,
             Target::OtherBookmarks => self.other,
@@ -640,10 +670,12 @@ impl Layout {
 
     fn text_area(&self) -> Rect {
         let right = self
-            .star
+            .film
+            .or(self.star)
             .map_or(self.address.x1 - 12.0, |star| star.x0 - 4.0);
+        let left = self.site.map_or(self.address.x0 + 12.0, |site| site.x1 + 4.0);
         Rect::new(
-            self.address.x0 + 12.0,
+            left,
             self.address.y0,
             right,
             self.address.y1,
@@ -911,6 +943,14 @@ impl Strip {
             canvas.stroke(&path, 2.0 * scale, colors.accent);
         }
 
+        if let (Some(place), Some(site)) = (layout.site, view.site) {
+            if view.hovered == Some(Target::Site) {
+                canvas.fill(&rounded(place, STAR / 2.0, scale), colors.hover);
+            }
+            let color = if site.is_located { colors.accent } else { colors.faint };
+            draw_sliders(canvas, place.center(), scale, color);
+        }
+
         if let (Some(place), Some(is_bookmarked)) = (layout.star, view.is_bookmarked) {
             if view.hovered == Some(Target::Star) {
                 canvas.fill(&rounded(place, STAR / 2.0, scale), colors.hover);
@@ -922,6 +962,19 @@ impl Strip {
             } else {
                 canvas.stroke(&star, 1.3 * scale, colors.faint);
             }
+        }
+
+        if let (Some(place), Some(is_outside)) = (layout.film, view.film) {
+            if view.hovered == Some(Target::Film) {
+                canvas.fill(&rounded(place, STAR / 2.0, scale), colors.hover);
+            }
+            let color = if is_outside { colors.accent } else { colors.faint };
+            let center = place.center();
+            let screen = Rect::from_center_size(center, (15.0, 11.0));
+            let border = RoundedRect::from_rect(scaled(screen, scale), 2.0 * scale);
+            canvas.stroke(&vello_cpu::kurbo::Shape::to_path(&border, 0.1), 1.3 * scale, color);
+            let film = Rect::new(center.x + 0.5, center.y, center.x + 5.5, center.y + 3.5);
+            canvas.fill(&rounded(film, 0.5, scale), color);
         }
 
         let field = view.address;
@@ -996,7 +1049,9 @@ impl View<'_> {
             update: self.update,
             has_downloads: self.downloads.is_some(),
             extensions: self.extensions.len(),
+            has_site: self.site.is_some(),
             has_star: self.is_bookmarked.is_some(),
+            has_film: self.film.is_some(),
             bookmarks: self.bookmarks,
             capture: self.capture.map(|sign| sign.button),
         })
@@ -1019,7 +1074,9 @@ impl View<'_> {
     /// The buttons of the bar with the address, from the left, without those that do nothing now.
     pub fn toolbar(&self) -> Vec<Target> {
         let layout = self.layout();
-        let mut targets = vec![Target::Reload, Target::Address];
+        let mut targets = vec![Target::Reload];
+        targets.extend(self.site.and(layout.site).map(|_| Target::Site));
+        targets.push(Target::Address);
         let others = [
             (self.can_go_forward, Target::Forward),
             (self.can_go_back, Target::Back),
@@ -1028,7 +1085,7 @@ impl View<'_> {
             targets.insert(0, target);
         }
         let shown = |target| layout.area(target).map(|_| target);
-        targets.extend([Target::Star, Target::Update, Target::Shield, Target::Downloads].into_iter().filter_map(shown));
+        targets.extend([Target::Film, Target::Star, Target::Update, Target::Shield, Target::Downloads].into_iter().filter_map(shown));
         targets.extend((0..self.extensions.len()).map(Target::Extension));
         targets.push(Target::Menu);
         targets.extend([Target::Capture, Target::StopCapture].into_iter().filter_map(shown));
@@ -1484,6 +1541,19 @@ fn draw_window_buttons(canvas: &mut Canvas, view: &View, colors: &Colors, places
     }
 }
 
+/// Two sliders, one pushed to the left and one to the right.
+fn draw_sliders(canvas: &mut Canvas, center: Point, scale: f64, color: Color) {
+    let knob = 2.1;
+    for (y, x) in [(-3.2, -2.6), (3.2, 2.6)] {
+        let ends: [&[(f64, f64)]; 2] = [&[(-6.0, y), (x - knob, y)], &[(x + knob, y), (6.0, y)]];
+        draw_lines(canvas, center, &ends, scale, color);
+        let middle = Point::new((center.x + x) * scale, (center.y + y) * scale);
+        let circle = vello_cpu::kurbo::Circle::new(middle, knob * scale);
+        let path = vello_cpu::kurbo::Shape::to_path(&circle, 0.1);
+        canvas.stroke(&path, 1.4 * scale, color);
+    }
+}
+
 /// A shield, with a line through it while the ad blocker is off.
 fn draw_shield(
     canvas: &mut Canvas,
@@ -1802,7 +1872,9 @@ mod tests {
                 update: Some(UpdateView::Urgent),
                 has_downloads: true,
                 extensions: 2,
+                has_site: true,
                 has_star: true,
+                has_film: true,
                 bookmarks: Some(&bookmarks),
                 ..Parts::default()
             });
@@ -1826,7 +1898,9 @@ mod tests {
                 Target::Downloads,
                 Target::Extension(1),
                 Target::Menu,
+                Target::Site,
                 Target::Star,
+                Target::Film,
                 Target::Bookmark(1),
                 Target::MoreBookmarks,
                 Target::OtherBookmarks,

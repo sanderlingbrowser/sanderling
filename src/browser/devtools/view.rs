@@ -546,6 +546,7 @@ impl Browser {
             || self.printing.is_some()
             || self.import.is_some()
             || self.shown_password_window().is_some()
+            || self.shown_passkey_window().is_some()
             || overlay(&mut self.overlays, &self.tabs).is_some()
         {
             return false;

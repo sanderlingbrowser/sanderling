@@ -18,11 +18,13 @@ pub(crate) mod devtools;
 mod dropping;
 mod finding;
 mod importing;
+pub mod locating;
 mod interface_tree;
 mod keyboard;
 mod main_menu;
 mod moving_tabs;
 mod passkeys;
+pub mod permissions;
 mod pop_ups;
 mod print_page;
 mod protected_video;
@@ -62,7 +64,8 @@ use sanderling::measure::Measurement;
 use sanderling::memory;
 use sanderling::pop_ups::is_press;
 use sanderling::proxy::{Proxies, Runner};
-use sanderling::{NAME, crashes};
+use sanderling::{NAME, crashes, spelling};
+use servo::small_window::{SmallWindowEvent, SmallWindowMessage};
 use servo::{
     DevicePoint, EmbedderControl, EmbedderControlId, EventLoopWaker, InputEvent, JSValue,
     MouseButtonAction, MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, Opts, Preferences,
@@ -120,6 +123,9 @@ use crate::no_sandbox;
 use crate::sealing;
 use crate::notice::Notice;
 use crate::notices::Notices;
+use crate::permissions::Kind;
+use crate::push::{self, Push};
+use crate::web_notifications::{ForWorkers, Opening, WebNotifications};
 use crate::on_screen;
 use crate::capture_sign::CaptureSign;
 use crate::page_control::Control;
@@ -134,10 +140,11 @@ use crate::settings::{OnDisk, Settings};
 use crate::settings_page::{self as page, SettingsPage};
 use crate::side::Side;
 use crate::side_panel::{Part, SidePanel};
+use crate::small_window::{self, SmallWindow};
 use crate::sign_in::SignIn;
 use crate::start_page::StartPage;
 use crate::strip::{
-    self, BookmarksView, ButtonView, DownloadsView, DropPlace, ShieldView, Strip, Target,
+    self, BookmarksView, ButtonView, DownloadsView, DropPlace, ShieldView, SiteView, Strip, Target,
     UpdateView, View,
 };
 use crate::suggestions::Suggestions;
@@ -196,7 +203,7 @@ const ZOOM_STEPS: [f32; 17] = [
 
 /// The name of `packaging/linux/sanderling.desktop`.
 #[cfg(all(unix, not(target_os = "macos")))]
-const APP_ID: &str = "sanderling";
+pub const APP_ID: &str = "sanderling";
 
 pub struct Options {
     /// None opens an empty tab.
@@ -300,6 +307,8 @@ pub fn run(options: Options) -> Result<(), Box<dyn Error>> {
         options,
         shared: None,
         windows: Vec::new(),
+        small_window: None,
+        small_window_place: None,
         front: None,
         is_front_due: false,
         failure: None,
@@ -733,10 +742,11 @@ impl Browser {
             content.clone(),
             extensions.clone(),
             shared.ad_blocker.clone(),
+            shared.notifications.clone(),
             servo_theme(theme),
         );
         pop_ups::choose(&tabs, &settings);
-        capture::choose(&tabs, &settings);
+        permissions::choose(&tabs, &settings);
         tabs.devtools_wanted.set(settings.devtools_width);
         let id = shared.windows.add(tabs.clone());
         tabs.zoom.set(settings.zoom.unwrap_or(1.0));
@@ -975,6 +985,7 @@ impl Browser {
         self.update_controls();
         self.update_app_links();
         self.update_captures();
+        self.update_permissions();
         self.update_password_windows();
         self.update_passkeys();
         self.open_chosen_files();
@@ -1224,6 +1235,7 @@ impl Browser {
                     &tabs,
                     &self.address,
                     self.is_address_focused,
+                    self.site_view(),
                     self.shield_view(),
                     self.update_view(),
                     self.downloads_view,
@@ -1256,6 +1268,7 @@ impl Browser {
         if let Some(window) = self.shown_password_window() {
             self.password_windows[window].draw(&mut self.fonts, self.theme);
         }
+        self.draw_passkey_window();
         if let Some(bar) = &mut self.find_bar {
             bar.draw(&mut self.fonts, self.theme);
         }
@@ -1384,6 +1397,7 @@ impl Browser {
             &tabs,
             &self.address,
             self.is_address_focused,
+            self.site_view(),
             self.shield_view(),
             self.update_view(),
             self.downloads_view,
@@ -1529,6 +1543,12 @@ impl Browser {
             Outcome::Open(url) => {
                 self.tabs.open(Some(url), false);
             }
+            Outcome::AddWord(word) => {
+                if spelling::add(&word) {
+                    self.servo.spelling_changed();
+                    self.shared.are_settings_stale.set(true);
+                }
+            }
             Outcome::Search(url) => {
                 self.tabs.open_new(Some(url), true);
             }
@@ -1548,6 +1568,7 @@ impl Browser {
             Outcome::Consent(page, consent, chosen) => {
                 self.capture_answered(page, consent, &chosen);
             }
+            Outcome::Permit(page, kind, consent) => self.permission_answered(page, kind, consent),
             Outcome::Share(page, chosen) => self.screen_chosen(page, chosen),
             Outcome::Stays | Outcome::Closed => {}
         }
@@ -1589,6 +1610,9 @@ impl Browser {
         self.password_windows
             .iter_mut()
             .for_each(SignIn::theme_changed);
+        if let Some(window) = self.passkey_window() {
+            window.theme_changed();
+        }
         self.menus.iter_mut().for_each(Menu::theme_changed);
         if let Some(bar) = &mut self.find_bar {
             bar.theme_changed();
@@ -1642,6 +1666,7 @@ impl Browser {
         for window in &mut self.password_windows {
             window.center(room);
         }
+        self.arrange_passkey_window();
         if let Some(bar) = &mut self.find_bar {
             bar.arrange(room);
         }
@@ -1695,7 +1720,8 @@ impl Browser {
             || self.editor.is_some()
             || self.devtools_focused()
             || self.is_finding()
-            || self.shown_password_window().is_some();
+            || self.shown_password_window().is_some()
+            || self.shown_passkey_window().is_some_and(|window| window.has_field());
         if self.is_ime_on != is_wanted {
             self.is_ime_on = is_wanted;
             self.window.set_ime_allowed(is_wanted);
@@ -1985,7 +2011,12 @@ impl Browser {
         }
         let is_on_panel = !is_on_list && self.panel_part().is_some();
         is_on_list |= is_on_panel;
-        let has_password_window = self.shown_password_window().is_some();
+        let cursor = self.cursor;
+        let has_password_window =
+            self.shown_password_window().is_some() || self.shown_passkey_window().is_some();
+        if self.passkey_window().is_some_and(|window| window.mouse_moved(cursor)) {
+            self.window.request_redraw();
+        }
         let overlay = overlay(&mut self.overlays, &self.tabs);
         // Nothing else on the page works while a list or a message is open.
         let is_covered = overlay.is_some()
@@ -2068,7 +2099,8 @@ impl Browser {
             (self.find_bar.as_ref()).is_some_and(|bar| bar.is_on_text(self.cursor));
         let is_on_password_window = self
             .shown_password_window()
-            .is_some_and(|index| self.password_windows[index].is_on_text(self.cursor));
+            .is_some_and(|index| self.password_windows[index].is_on_text(self.cursor))
+            || (self.shown_passkey_window()).is_some_and(|window| window.is_on_text(self.cursor));
         self.menus.is_empty() && (is_on_editor || is_on_find_bar || is_on_password_window)
     }
 
@@ -2247,6 +2279,16 @@ impl Browser {
             self.pressed = Some(Pressed::List);
             if button == MouseButton::Left {
                 self.press_on_password_window();
+            }
+            return;
+        }
+        if self.shown_passkey_window().is_some() && on_popup.is_none() && self.is_on_page_area() {
+            if !is_down {
+                return self.release();
+            }
+            self.pressed = Some(Pressed::List);
+            if button == MouseButton::Left {
+                self.press_on_passkey_window();
             }
             return;
         }
@@ -2473,6 +2515,8 @@ impl Browser {
             (Target::Reload, _) => self.reload_or_stop(),
             (Target::Address, _) => self.click_address(),
             (Target::Shield, _) => self.open_shield_menu(),
+            (Target::Site, _) => self.open_site_menu(),
+            (Target::Film, _) => self.tabs.toggle_small_window(),
             (Target::Menu, _) => self.open_main_menu(),
             (Target::Update, _) => self.open_update_menu(),
             (Target::Downloads, _) => self.show_downloads(),
@@ -2641,6 +2685,10 @@ impl Browser {
         } else if self.shown_password_window().is_some() {
             if is_down {
                 self.password_key(event);
+            }
+        } else if self.shown_passkey_window().is_some() {
+            if is_down {
+                self.passkey_key(event);
             }
         } else if self.focus.is_some() {
             // It has used the key already if it could.
@@ -2845,6 +2893,13 @@ impl Browser {
         {
             if let Ime::Commit(text) = event {
                 self.password_windows[window].field().insert(&text);
+                self.window.request_redraw();
+            }
+        } else if self.shown_passkey_window().is_some() && !self.is_address_focused {
+            if let Ime::Commit(text) = event
+                && let Some(field) = self.passkey_window().and_then(|window| window.field())
+            {
+                field.insert(&text);
                 self.window.request_redraw();
             }
         } else if self.is_address_focused {
@@ -3077,6 +3132,9 @@ struct App {
     /// None before the first window.
     shared: Option<Rc<Shared>>,
     windows: Vec<Browser>,
+    /// The one with a film, if there is one, and where the last one was.
+    small_window: Option<SmallWindow>,
+    small_window_place: Option<small_window::Place>,
     /// The window that is to be in front although the mouse was pressed in another. macOS brings
     /// that one to the front once more when the button is let go.
     front: Option<u64>,
@@ -3128,6 +3186,106 @@ impl App {
         self.last_turn = Instant::now();
     }
 
+    /// Opens, draws and closes the small window for films, as pages say.
+    fn update_small_window(&mut self, event_loop: &ActiveEventLoop) {
+        for index in 0..self.windows.len() {
+            let messages = std::mem::take(&mut *self.windows[index].tabs.small_windows.borrow_mut());
+            for (page, id, message) in messages {
+                if let SmallWindowMessage::Open { size, is_paused, events } = message {
+                    let opening = small_window::Opening { page, id, film: size, is_paused, events };
+                    self.open_small_window(event_loop, index, opening);
+                } else if let Some(small) = &mut self.small_window
+                    && small.is_of(page, id)
+                    && small.take(message)
+                {
+                    self.close_small_window(None);
+                }
+            }
+        }
+        // The page is gone or has crashed.
+        if let Some(small) = &self.small_window
+            && !self.windows.iter().any(|window| window.tabs.has_film_outside(small.page()))
+        {
+            self.close_small_window(None);
+        }
+    }
+
+    fn open_small_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        index: usize,
+        opening: small_window::Opening,
+    ) {
+        // The one before it, whose film stops.
+        self.close_small_window(Some(false));
+        let browser = &self.windows[index];
+        let (page, events) = (opening.page, opening.events.clone());
+        let is_allowed = !self.options.is_hidden() && browser.tabs.may_open_small_window(page);
+        let title = browser.tabs.title_of(page);
+        let window = is_allowed.then(|| {
+            let last = self.small_window_place;
+            SmallWindow::open(event_loop, opening, &title, &browser.window, last)
+        });
+        match window {
+            Some(Ok(window)) => {
+                browser.tabs.set_film_outside(page, true);
+                self.small_window = Some(window);
+                return;
+            }
+            Some(Err(error)) => eprintln!("sanderling: could not open a small window: {error}"),
+            None => {}
+        }
+        // The film goes on in the page.
+        let _ = events.send(SmallWindowEvent::Closed(true));
+    }
+
+    /// With None, the page knows already. Otherwise this says whether the film goes on there.
+    fn close_small_window(&mut self, goes_on: Option<bool>) {
+        let Some(small) = self.small_window.take() else {
+            return;
+        };
+        self.small_window_place = Some(small.place());
+        if let Some(goes_on) = goes_on {
+            small.tell_closed(goes_on);
+        }
+        for window in &self.windows {
+            window.tabs.set_film_outside(small.page(), false);
+        }
+    }
+
+    fn small_window_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
+        let Some(small) = &mut self.small_window else {
+            return;
+        };
+        let page = small.page();
+        match small.event(event) {
+            small_window::Outcome::Nothing => {}
+            small_window::Outcome::Close => self.close_small_window(Some(false)),
+            small_window::Outcome::BackToTab => {
+                self.close_small_window(Some(true));
+                let found = (self.windows.iter())
+                    .find_map(|window| Some((window, window.tabs.index(page)?)));
+                if let Some((window, index)) = found {
+                    window.tabs.activate(index);
+                    window.window.set_minimized(false);
+                    window.window.focus_window();
+                }
+            }
+        }
+        // For when the buttons hide. There may be nothing else to wake up for.
+        let Some(time) = self.small_window.as_mut().and_then(SmallWindow::tick) else {
+            return;
+        };
+        let is_soonest = match event_loop.control_flow() {
+            ControlFlow::Poll => false,
+            ControlFlow::Wait => true,
+            ControlFlow::WaitUntil(other) => time < other,
+        };
+        if is_soonest {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(time));
+        }
+    }
+
     fn take_turn(&mut self, event_loop: &ActiveEventLoop) {
         if !self.take_requests(event_loop) {
             return;
@@ -3142,6 +3300,7 @@ impl App {
             None => None,
         };
         let extensions_need = extensions_need.into_iter().chain(script_needs).min();
+        let notices_need = self.update_notifications(event_loop, &shared);
         let changes = shared.take_changes();
         for window in &mut self.windows {
             window.update(&changes);
@@ -3149,10 +3308,12 @@ impl App {
                 window.update_notices();
             }
         }
+        self.update_locations();
         self.answer_settings_pages(&shared, changes.has_update_news);
         self.share_changes(&shared);
         self.fulfil_wishes(event_loop, &shared);
         let travel_needs = self.travel(event_loop, &shared);
+        self.update_small_window(event_loop);
         if !self.close_finished(&shared) || shared.restart.borrow().is_some() {
             event_loop.exit();
             return;
@@ -3172,10 +3333,12 @@ impl App {
             if self.options.pdf.is_some() {
                 self.save_pdf(event_loop);
             }
-            let mut next = extensions_need.into_iter().chain(travel_needs).min();
+            let mut next = extensions_need.into_iter().chain(travel_needs).chain(notices_need).min();
             for window in &mut self.windows {
                 next = next.into_iter().chain(window.tick()).min();
             }
+            let small_needs = self.small_window.as_mut().and_then(SmallWindow::tick);
+            next = next.into_iter().chain(small_needs).min();
             event_loop.set_control_flow(match next {
                 Some(time) => ControlFlow::WaitUntil(time),
                 None => ControlFlow::Wait,
@@ -3343,6 +3506,46 @@ impl App {
         }
     }
 
+    /// What the user has done with the notifications of sites. Returns when to come again.
+    fn update_notifications(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        shared: &Shared,
+    ) -> Option<Instant> {
+        let notifications = &shared.notifications;
+        let next = notifications.tick(|page| shared.windows.with_tab(page).is_some());
+        if !crate::permissions::taken_back(Kind::Notifications).is_empty() {
+            notifications.permissions_changed();
+            shared.push.permissions_changed(shared);
+        }
+        for page in notifications.take_clicked() {
+            if let Some((_, tabs)) = shared.windows.with_tab(page) {
+                tabs.note_action_on(page);
+            }
+        }
+        for page in notifications.take_wanted() {
+            let Some((id, _)) = shared.windows.with_tab(page) else {
+                continue;
+            };
+            let _ = sanderling::extensions::Tabs::activate(&*shared.windows, page);
+            if let Some(window) = self.windows.iter().find(|window| window.id == id) {
+                window.come_to_front(event_loop);
+            }
+        }
+        for Opening { url, origin, answer } in notifications.take_openings() {
+            let page = self.current().map(|window| {
+                window.tabs.note_use();
+                let page = window.tabs.open_for_worker(url, origin);
+                window.come_to_front(event_loop);
+                page.id()
+            });
+            if let Some(answer) = answer {
+                let _ = answer.send(page);
+            }
+        }
+        next.into_iter().chain(shared.push.tick(shared)).min()
+    }
+
     fn open_window(&mut self, event_loop: &ActiveEventLoop, start: Start) {
         let shared = self.shared.clone();
         match Browser::open(event_loop, &self.waker, &self.options, shared, start) {
@@ -3390,6 +3593,7 @@ impl App {
         let Some(shared) = self.shared.take() else {
             return;
         };
+        self.small_window = None;
         let current = shared.windows.current();
         if let Some(window) = self.windows.iter().find(|window| window.id == current) {
             window.save_window();
@@ -3486,6 +3690,9 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if (self.small_window.as_ref()).is_some_and(|small| small.is(id)) {
+            return self.small_window_event(event_loop, event);
+        }
         let Some(index) = (self.windows.iter()).position(|browser| browser.window.id() == id)
         else {
             return;
@@ -3622,6 +3829,7 @@ fn view<'a>(
     views: &'a [strip::TabView],
     address: &'a TextField,
     is_address_focused: bool,
+    site: Option<SiteView>,
     shield: ShieldView,
     update: Option<UpdateView>,
     downloads: Option<DownloadsView>,
@@ -3648,6 +3856,7 @@ fn view<'a>(
         can_go_forward: page.is_some() && tabs.steps(true).is_some(),
         address,
         is_address_focused,
+        site,
         shield,
         update,
         downloads,
@@ -3655,6 +3864,7 @@ fn view<'a>(
         bookmarks: bookmarks.filter(|_| tabs.shows_bookmarks.get()),
         capture,
         is_bookmarked,
+        film: tabs.film(),
         drop,
         hovered,
     }
@@ -3675,6 +3885,7 @@ fn start_engine(
     if let Some(data) = &data {
         crashes::note_in(data.join(crashes::FILE), &updates::name_of_this_version());
     }
+    spelling::start(files.clone(), data.is_some(), settings.spelling_language());
     let list_folders = Folders::new(files.as_deref());
     address::set_search(settings.search.clone());
     let ad_blocker = Arc::new(AdBlocker::default());
@@ -3725,6 +3936,8 @@ fn start_engine(
     if private::is_private() || !settings.guess_links.unwrap_or(true) {
         net::link_guesses::turn_off();
     }
+    #[cfg(not(windows))]
+    passkeys::start();
     sanderling_media::set_hardware_decoding(settings.hardware_decoding.unwrap_or(true));
     if private::is_private() || !settings.machine_code.unwrap_or(true) {
         servo::turn_off_stored_machine_code();
@@ -3745,6 +3958,7 @@ fn start_engine(
         dom_credential_management_enabled: !options.measure && sanderling_passkeys::is_available(),
         // Nothing comes of it before a screen reader asks.
         accessibility_enabled: true,
+        dom_webgpu_enabled: sanderling::engine::has_webgpu(settings.webgpu),
         ..sanderling::engine::preferences(has_webgl)
     };
     let engine_options = Opts {
@@ -3783,6 +3997,8 @@ fn start_engine(
     servo::page_filter::set(Some(ad_blocker.clone()));
     // A site that is opened next need not wait until a process has started.
     servo::KEEPS_SPARE_PROCESS.store(true, Ordering::Relaxed);
+    let push_relay = push::relay(private::is_private());
+    servo::HAS_PUSH.store(push_relay.is_some(), Ordering::Relaxed);
     let mut protocols = extensions.protocols();
     let (settings_page, questions) = SettingsPage::new(waker.clone_box());
     if protocols.register(page::SCHEME, settings_page).is_err() {
@@ -3795,6 +4011,22 @@ fn start_engine(
         .protocol_registry(protocols)
         .build();
     servo.setup_logging();
+    locating::prepare(waker.clone());
+    let notifications = Rc::new(WebNotifications::new(
+        std::env::temp_dir().join("sanderling-notifications"),
+        waker.clone_box(),
+        |origin| {
+            let stored = crate::permissions::stored();
+            stored.of_origin(origin, Kind::Notifications) == Some(true)
+        },
+    ));
+    let push = Rc::new(Push::new(
+        push_relay,
+        data.as_ref().map(|data| data.join("push.json")),
+        servo.network_manager().downloader(),
+        waker.clone_box(),
+    ));
+    servo.set_delegate(Rc::new(ForWorkers(notifications.clone(), push.clone())));
     servo.keep_left_pages_for(KEEP_LEFT_PAGES_FOR);
     servo.turn_privacy_control(settings.privacy_control.unwrap_or(true));
     proxies.set_downloader(servo.network_manager().downloader());
@@ -3831,6 +4063,8 @@ fn start_engine(
         content,
         ad_blocker,
         list_folders,
+        notifications,
+        push,
         downloads,
         history,
         _in_use: match private::is_private() {

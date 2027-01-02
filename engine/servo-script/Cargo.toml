@@ -87,6 +87,10 @@ optional = true
 [dependencies.sanderling-calls]
 path = "../../calls"
 
+# Added for Sanderling: reads and draws PDF files.
+[dependencies.sanderling-pdf]
+path = "../../pdf"
+
 [dependencies.sanderling-passkeys]
 path = "../../passkeys"
 

@@ -188,6 +188,7 @@ use crate::dom::documenttype::DocumentType;
 use crate::dom::domimplementation::DOMImplementation;
 use crate::dom::domstringlist::DOMStringList;
 use crate::dom::edit_history::EditHistory;
+use crate::dom::spelling::Spelling;
 use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::directionality::Directions;
 use crate::dom::element::{CustomElementCreationMode, Element, ElementCreator};
@@ -522,6 +523,8 @@ pub(crate) struct Document {
     focus_handler: DocumentFocusHandler,
     /// A helper used to process and store data related to overlays.
     overlay_handler: OnceCell<DocumentOverlayHandler>,
+    /// Sanderling: <https://w3c.github.io/picture-in-picture/#dom-documentorshadowroot-pictureinpictureelement>
+    small_window_video: MutNullableDom<HTMLVideoElement>,
     /// A helper to handle showing and hiding user interface controls in the embedding layer.
     embedder_controls: DocumentEmbedderControls,
     id_map: TreeOrderedIndexMap,
@@ -697,6 +700,9 @@ pub(crate) struct Document {
     dirty_canvases: DomRefCell<Vec<Dom<HTMLCanvasElement>>>,
     /// Whether an inline `<svg>` was drawn again since the last frame.
     has_redrawn_inline_svg: Cell<bool>,
+    /// Added for Sanderling: images of `<svg>` elements that are being drawn for the next frame.
+    #[no_trace]
+    inline_svgs_being_drawn: RefCell<Vec<ImageKey>>,
     /// Sanderling: inline `<svg>` elements that changed, to be drawn when the rendering is updated.
     undrawn_inline_svgs: DomRefCell<Vec<Dom<SVGSVGElement>>>,
     /// Sanderling: inline `<svg>` elements that look different if their box has another size, more
@@ -889,6 +895,9 @@ pub(crate) struct Document {
 
     /// Sanderling: What can be undone in elements with `contenteditable`.
     edit_history: DomRefCell<EditHistory>,
+
+    /// Sanderling: The misspelled words in what the user writes.
+    spelling: Spelling,
 
     /// Sanderling: The text that an input method is working on in such an element.
     composition: DomRefCell<Option<Composition>>,
@@ -1134,7 +1143,19 @@ impl Document {
         }
     }
 
+    /// Sanderling: the one that plays in a small window.
+    pub(crate) fn small_window_video(&self) -> Option<DomRoot<HTMLVideoElement>> {
+        self.small_window_video.get()
+    }
+
+    pub(crate) fn set_small_window_video(&self, video: Option<&HTMLVideoElement>) {
+        self.small_window_video.set(video);
+    }
+
     fn clean_up_media_elements(&self, no_gc: &NoGC) {
+        if let Some(video) = self.small_window_video() {
+            video.close_small_window();
+        }
         self.waiting_media_elements.borrow_mut().clear();
         let media_elements: Vec<DomRoot<HTMLMediaElement>> = self
             .active_media_elements
@@ -1506,6 +1527,17 @@ impl Document {
 
         // Set the document's activity level, reflow if necessary, and suspend or resume timers.
         self.activity.set(activity);
+        // Also one that stands still in the small window.
+        let videos: Vec<DomRoot<HTMLVideoElement>> = self
+            .active_media_elements
+            .borrow()
+            .iter()
+            .filter_map(|media| media.downcast().map(DomRoot::from_ref))
+            .chain(self.small_window_video())
+            .collect();
+        for video in videos {
+            video.document_activity_changed();
+        }
         let media = ServoMedia::get();
         let pipeline_id = self.window().pipeline_id();
         let client_context_id =
@@ -4000,6 +4032,11 @@ impl Document {
         );
     }
 
+    /// Sanderling: the next frame has to wait for the new contents of this image.
+    pub(crate) fn add_inline_svg_being_drawn(&self, image: ImageKey) {
+        self.inline_svgs_being_drawn.borrow_mut().push(image);
+    }
+
     /// Sanderling: an inline `<svg>` has a new image, and nothing else may have changed.
     pub(crate) fn set_has_redrawn_inline_svg(&self, value: bool) {
         self.has_redrawn_inline_svg.set(value);
@@ -4220,6 +4257,17 @@ impl Document {
 
         if self.has_redrawn_inline_svg.take() {
             phases.insert(ReflowPhasesRun::UpdatedImageData);
+        }
+        let drawings = self.inline_svgs_being_drawn.take();
+        if !drawings.is_empty() {
+            phases.insert(ReflowPhasesRun::UpdatedImageData);
+            self.waiting_on_canvas_image_updates.set(true);
+            self.window().paint_api().delay_new_frame_for_canvas(
+                self.webview_id(),
+                pipeline_id,
+                current_rendering_epoch,
+                drawings,
+            );
         }
 
         self.window().paint_api().update_epoch(
@@ -4479,6 +4527,7 @@ impl Document {
         match feature {
             PermissionName::Camera => self.allows(FrameFeature::Camera),
             PermissionName::Microphone => self.allows(FrameFeature::Microphone),
+            PermissionName::Geolocation => self.allows(FrameFeature::Geolocation),
             _ => true,
         }
     }
@@ -5203,6 +5252,7 @@ impl Document {
             event_handler: DocumentEventHandler::new(window),
             focus_handler: DocumentFocusHandler::new(window, has_focus),
             overlay_handler: Default::default(),
+            small_window_video: Default::default(),
             embedder_controls: DocumentEmbedderControls::new(window),
             id_map: TreeOrderedIndexMap::id(),
             name_map: TreeOrderedIndexMap::name(),
@@ -5290,6 +5340,7 @@ impl Document {
             media_controls: DomRefCell::new(HashMap::new()),
             dirty_canvases: DomRefCell::new(Default::default()),
             has_redrawn_inline_svg: Cell::new(false),
+            inline_svgs_being_drawn: Default::default(),
             undrawn_inline_svgs: Default::default(),
             sized_inline_svgs: Default::default(),
             finished_svg_scripts: Default::default(),
@@ -5350,6 +5401,7 @@ impl Document {
             default_single_line_container_name: Default::default(),
             css_styling_flag: Default::default(),
             edit_history: Default::default(),
+            spelling: Default::default(),
             composition: Default::default(),
             caret_column: Default::default(),
             accessibility_data: Default::default(),
@@ -6734,6 +6786,10 @@ impl Document {
 
     pub(crate) fn set_ever_had_favicon_link(&self, value: bool) {
         self.ever_had_favicon_link.set(value);
+    }
+
+    pub(crate) fn spelling(&self) -> &Spelling {
+        &self.spelling
     }
 
     pub(crate) fn edit_history(&self) -> &DomRefCell<EditHistory> {
@@ -8874,6 +8930,33 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     /// <https://w3c.github.io/editing/docs/execCommand/#querycommandvalue()>
     fn QueryCommandValue(&self, cx: &mut JSContext, command_id: DOMString) -> DOMString {
         self.command_value_for_command(cx, command_id)
+    }
+
+    /// <https://w3c.github.io/picture-in-picture/#dom-document-pictureinpictureenabled>
+    fn PictureInPictureEnabled(&self) -> bool {
+        true
+    }
+
+    /// <https://w3c.github.io/picture-in-picture/#dom-documentorshadowroot-pictureinpictureelement>
+    fn GetPictureInPictureElement(&self) -> Option<DomRoot<Element>> {
+        // The element is found in the same way as that which fills the screen.
+        DocumentOrShadowRoot::get_fullscreen_element(
+            &self.node,
+            self.small_window_video().map(DomRoot::upcast),
+        )
+    }
+
+    /// <https://w3c.github.io/picture-in-picture/#dom-document-exitpictureinpicture>
+    fn ExitPictureInPicture(&self, cx: &mut CurrentRealm) -> RootedPromise {
+        let promise = Promise::new_in_realm(cx);
+        match self.small_window_video() {
+            Some(video) => video.leave_small_window(Some(&promise)),
+            None => promise.reject_error(
+                cx,
+                Error::InvalidState(Some("No video is in a small window".into())),
+            ),
+        }
+        promise
     }
 
     /// <https://fullscreen.spec.whatwg.org/#dom-document-fullscreenenabled>

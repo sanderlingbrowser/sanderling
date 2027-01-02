@@ -141,7 +141,9 @@ use net_traits::page_policies::{self, AppLinks};
 use net_traits::page_redirects::{self, PageRedirect};
 use net_traits::pub_domains::Site;
 use net_traits::request::{Referrer, UpgradeInsecureNavigations};
+use net_traits::cookie_context::FramePlace;
 use net_traits::service_workers::{
+    Partition,
     self, ScriptFailure, ScriptQuestion, StorageKey, ToWorkers, let_go_all_of,
 };
 use net_traits::{self, AsyncRuntime, CoreResourceMsg, ReferrerPolicy, FetchThread, ResourceThreads};
@@ -201,8 +203,6 @@ use storage_traits::cache_storage::CacheStorageThreadMessage;
 use storage_traits::client_storage::ClientStorageThreadMessage;
 use storage_traits::indexeddb::{IndexedDBThreadMsg, SyncOperation};
 use storage_traits::webstorage_thread::{WebStorageThreadMsg, WebStorageType};
-#[cfg(feature = "webgpu")]
-use webgpu::canvas_context::WebGpuExternalImageMap;
 #[cfg(feature = "webgpu")]
 use webgpu_traits::{WebGPU, WebGPURequest};
 
@@ -271,16 +271,6 @@ struct MessagePortInfo {
     entangled_with: Option<MessagePortId>,
 }
 
-#[cfg(feature = "webgpu")]
-/// WebRender related objects required by WebGPU threads
-struct WebRenderWGPU {
-    /// List of Webrender external images
-    webrender_external_image_id_manager: WebRenderExternalImageIdManager,
-
-    /// WebGPU data that supplied to Webrender for rendering
-    wgpu_image_map: WebGpuExternalImageMap,
-}
-
 /// Added for Sanderling. Each page keeps its group.
 pub(crate) type BrowsingContextGroupRef = Rc<RefCell<BrowsingContextGroup>>;
 
@@ -313,27 +303,6 @@ pub(crate) struct BrowsingContextGroup {
     /// Sanderling: for the page of a tab that is debugged. All of the group's processes can stand
     /// still then, and no process is in two groups.
     debugger: Option<debugging::Session>,
-
-    /// The set of all WebGPU channels in this BrowsingContextGroup.
-    #[cfg(feature = "webgpu")]
-    webgpus: HashMap<Host, WebGPU>,
-}
-
-impl Drop for BrowsingContextGroup {
-    fn drop(&mut self) {
-        #[cfg(feature = "webgpu")]
-        for webgpu in self.webgpus.values() {
-            // Request that the WebGPU exit, but do not wait for it to do so. We are explicitly
-            // avoiding a synchronous wait here in the middle of Constellation operation. If
-            // it becomes necessary in the future these receivers could be waited on asynchronously
-            // via polling.
-            if let Some((sender, _)) = generic_channel::oneshot() &&
-                let Err(error) = webgpu.exit(sender)
-            {
-                warn!("Failed to request WebGPU exit: {error}.");
-            }
-        }
-    }
 }
 
 struct WorkerAnimationFrameProvider {
@@ -500,9 +469,13 @@ pub struct Constellation<STF> {
     /// memory profiler thread.
     pub(crate) mem_profiler_chan: mem::ProfilerChan,
 
-    /// WebRender related objects required by WebGPU threads
+    /// Names of images that processes with WebGPU may use.
     #[cfg(feature = "webgpu")]
-    webrender_wgpu: WebRenderWGPU,
+    webrender_external_image_id_manager: WebRenderExternalImageIdManager,
+
+    /// Sanderling: where the painters find what canvases show.
+    #[cfg(feature = "webgpu")]
+    canvas_fronts: webgpu::apart::WebGLFronts,
 
     /// A map of message-port Id to info.
     message_ports: FxHashMap<MessagePortId, MessagePortInfo>,
@@ -710,15 +683,16 @@ pub struct InitialConstellationState {
     /// A [`WebRenderExternalImageIdManager`] used to lazily start up the WebGPU threads.
     pub webrender_external_image_id_manager: WebRenderExternalImageIdManager,
 
+    /// Sanderling: where the painters find what canvases show.
+    #[cfg(feature = "webgpu")]
+    pub canvas_fronts: webgpu::apart::WebGLFronts,
+
     /// Entry point to create and get channels to a WebGLThread.
     #[cfg(feature = "webgl")]
     pub webgl_threads: Option<servo_canvas_traits::webgl::WebGLThreads>,
 
     /// The XR device registry
     pub webxr_registry: Option<webxr_api::Registry>,
-
-    #[cfg(feature = "webgpu")]
-    pub wgpu_image_map: WebGpuExternalImageMap,
 
     /// A list of URLs that can access privileged internal APIs.
     pub privileged_urls: Vec<ServoUrl>,
@@ -810,12 +784,6 @@ where
 
                 PipelineNamespace::install(CONSTELLATION_PIPELINE_NAMESPACE_ID);
 
-                #[cfg(feature = "webgpu")]
-                let webrender_wgpu = WebRenderWGPU {
-                    webrender_external_image_id_manager: state.webrender_external_image_id_manager,
-                    wgpu_image_map: state.wgpu_image_map,
-                };
-
                 let broken_image_icon_data = resources::read_bytes(Resource::BrokenImageIcon);
 
                 let mut constellation: Constellation<STF> = Constellation {
@@ -868,7 +836,9 @@ where
                     webdriver_load_status_senders: Default::default(),
                     webdriver_navigating_webviews: Default::default(),
                     #[cfg(feature = "webgpu")]
-                    webrender_wgpu,
+                    webrender_external_image_id_manager: state.webrender_external_image_id_manager,
+                    #[cfg(feature = "webgpu")]
+                    canvas_fronts: state.canvas_fronts,
                     shutting_down: false,
                     handled_warnings: VecDeque::new(),
                     random_pipeline_closure: random_pipeline_closure_probability.map(|probability| {
@@ -1821,6 +1791,21 @@ where
             EmbedderToConstellationMessage::Exit => {
                 self.handle_exit();
             },
+            EmbedderToConstellationMessage::SitePermission(webview_id, origin, feature, sender) => {
+                // The first scripts of a page can run before it has taken the place of the last one
+                // here.
+                let is_next = self.webviews.get(&webview_id).is_some_and(|webview| {
+                    webview.pending_changes.iter().any(|change| {
+                        change.browsing_context_id == webview_id &&
+                            (self.pipelines.get(&change.new_pipeline_id))
+                                .is_some_and(|pipeline| pipeline.url.origin() == origin)
+                    })
+                });
+                let question = ConstellationToEmbedderMsg::SitePermission(
+                    webview_id, origin, feature, sender, is_next,
+                );
+                self.constellation_to_embedder_proxy.send(question);
+            },
             EmbedderToConstellationMessage::AllowNavigationResponse(
                 pipeline_id,
                 request_id,
@@ -1859,8 +1844,8 @@ where
             },
             // Create a new top level browsing context. Will use response_chan to return
             // the browsing context id.
-            EmbedderToConstellationMessage::NewWebView(url, new_webview_details) => {
-                self.handle_new_top_level_browsing_context(url, new_webview_details);
+            EmbedderToConstellationMessage::NewWebView(url, opener, new_webview_details) => {
+                self.handle_new_top_level_browsing_context(url, opener, new_webview_details);
             },
             // Close a top level browsing context.
             EmbedderToConstellationMessage::CloseWebView(webview_id) => {
@@ -1991,6 +1976,11 @@ where
                             .map(|(name, value)| (String::from(*name), value.clone()))
                             .collect(),
                     ));
+                }
+            },
+            EmbedderToConstellationMessage::SpellingChanged => {
+                for event_loop in self.event_loops() {
+                    let _ = event_loop.send(ScriptThreadMessage::SpellingChanged);
                 }
             },
             EmbedderToConstellationMessage::PrivacyControlTurned => {
@@ -3047,38 +3037,21 @@ where
         &self,
         source_pipeline_id: PipelineId,
     ) -> Option<WebGPU> {
-        use webgpu::start_webgpu_thread;
-
         let Some(source_pipeline) = self.pipelines.get(&source_pipeline_id) else {
             warn!("{source_pipeline_id}: ScriptMsg from closed pipeline");
             return None;
         };
-        let Some(host) = event_loop_host(&source_pipeline.url.origin()) else {
-            warn!("Invalid host url");
+        // Only if it is switched on.
+        if !servo_config::pref!(dom_webgpu_enabled) {
             return None;
-        };
-
-        let mut browsing_context_group = source_pipeline.group.borrow_mut();
-        match browsing_context_group.webgpus.entry(host) {
-            Entry::Vacant(v) => start_webgpu_thread(
-                self.paint_proxy.cross_process_paint_api.clone(),
-                self.webrender_wgpu
-                    .webrender_external_image_id_manager
-                    .clone(),
-                self.webrender_wgpu.wgpu_image_map.clone(),
-            )
-            .map(|webgpu| {
-                let msg = ScriptThreadMessage::SetWebGPUPort(webgpu.1);
-                if let Err(e) = source_pipeline.event_loop.send(msg) {
-                    warn!(
-                        "{}: Failed to send SetWebGPUPort to pipeline ({:?})",
-                        source_pipeline_id, e
-                    );
-                }
-                v.insert(webgpu.0).clone()
-            }),
-            Entry::Occupied(o) => Some(o.get().clone()),
         }
+        // Sanderling: pages that share a script thread share a process with WebGPU, see
+        // `webgpu::apart`.
+        source_pipeline.event_loop.webgpu(
+            &self.paint_proxy.cross_process_paint_api,
+            &self.webrender_external_image_id_manager,
+            &self.canvas_fronts,
+        )
     }
 
     #[servo_tracing::instrument(skip_all)]
@@ -3092,22 +3065,16 @@ where
         let webgpu_chan = self.webgpu_chan_for_pipeline(source_pipeline_id);
         match request {
             ScriptToConstellationMessage::RequestAdapter(response_sender, options, adapter_id) => {
-                match webgpu_chan {
-                    None => {
-                        if let Err(e) = response_sender.send(None) {
-                            warn!("Failed to send request adapter message: {}", e)
-                        }
-                    },
-                    Some(webgpu_chan) => {
-                        let adapter_request = WebGPURequest::RequestAdapter {
-                            sender: response_sender,
-                            options,
-                            adapter_id,
-                        };
-                        if webgpu_chan.0.send(adapter_request).is_err() {
-                            warn!("Failed to send request adapter message on WebGPU channel");
-                        }
-                    },
+                if webgpu_chan.is_none() {
+                    if let Err(e) = response_sender.send(None) {
+                        warn!("Failed to send request adapter message: {}", e)
+                    }
+                } else if let Some(pipeline) = self.pipelines.get(&source_pipeline_id) {
+                    pipeline.event_loop.send_to_webgpu(WebGPURequest::RequestAdapter {
+                        sender: response_sender,
+                        options,
+                        adapter_id,
+                    });
                 }
             },
             ScriptToConstellationMessage::GetWebGPUChan(response_sender) => {
@@ -3749,34 +3716,6 @@ where
             None
         };
 
-        debug!("Exiting WebGPU threads.");
-        #[cfg(feature = "webgpu")]
-        {
-            let receivers: Vec<_> = self
-                .webviews
-                .values()
-                .map(ConstellationWebView::browsing_context_group)
-                .chain(self.pipelines.values().map(|pipeline| pipeline.group.clone()))
-                .flat_map(|group| {
-                    // This `take` is necessary as it ensures that WebViews that
-                    // share a BrowsingContextGroup don't have their WebGPU
-                    // entries processed more than once.
-                    std::mem::take(&mut group.borrow_mut().webgpus)
-                })
-                .filter_map(|(_, webgpu)| {
-                    let (sender, receiver) =
-                        generic_channel::oneshot().expect("Failed to create IPC channel!");
-                    webgpu.exit(sender).is_ok().then_some(receiver)
-                })
-                .collect();
-
-            for receiver in receivers {
-                if let Err(error) = receiver.recv() {
-                    warn!("Failed to receive exit response from WebGPU: {error:?}.");
-                }
-            }
-        }
-
         debug!("Exiting GLPlayer thread.");
         WindowGLContext::get().exit();
 
@@ -4331,6 +4270,7 @@ where
     fn handle_new_top_level_browsing_context(
         &mut self,
         url: ServoUrl,
+        opener: Option<ImmutableOrigin>,
         NewWebViewDetails {
             webview_id,
             viewport_details,
@@ -4339,7 +4279,10 @@ where
     ) {
         let pipeline_id = PipelineId::new();
         let browsing_context_id = BrowsingContextId::from(webview_id);
-        let load_data = LoadData::new_for_new_unrelated_webview(url);
+        let mut load_data = LoadData::new_for_new_unrelated_webview(url);
+        if let Some(opener) = opener {
+            load_data.load_origin = LoadOrigin::Script(MutableOrigin::new(opener).snapshot());
+        }
         let is_private = false;
 
         // Register this new top-level browsing context id as a webview and set
@@ -8337,6 +8280,36 @@ impl<STF: ScriptThreadFactory> World for Constellation<STF> {
             NavigationHistoryBehavior::Auto,
             params,
         );
+    }
+
+    fn start_process(
+        &mut self,
+        partition: &Partition,
+        place: &FramePlace,
+        url: &ServoUrl,
+    ) -> Option<Rc<EventLoop>> {
+        if self.shutting_down {
+            return None;
+        }
+        let (key, is_private) = partition;
+        let event_loop = match self.take_spare_event_loop(*is_private, url) {
+            Some(spare) => spare,
+            None => EventLoop::spawn(self, *is_private, url, None)
+                .inspect_err(|error| warn!("Could not start a process for a worker: {error}"))
+                .ok()?,
+        };
+        event_loop.add_site_of_worker(&key.origin, place);
+        Some(event_loop)
+    }
+
+    fn tell_embedder(&self, message: EmbedderMsg) {
+        self.embedder_proxy.send(message);
+    }
+
+    fn focus(&self, page: PipelineId) {
+        if let Some(pipeline) = self.pipelines.get(&page) {
+            self.tell_embedder(EmbedderMsg::FocusWebView(pipeline.webview_id, true));
+        }
     }
 
     fn worker_has_ended(&mut self, worker: PipelineId) {

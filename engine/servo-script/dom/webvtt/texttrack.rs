@@ -50,6 +50,8 @@ pub(crate) struct TextTrack {
     /// <https://html.spec.whatwg.org/multipage/#rules-for-updating-the-text-track-rendering>
     rules_for_updating_the_text_track_rendering:
         Cell<Option<RulesForUpdatingTheTextTrackRendering>>,
+    /// Sanderling: the style sheets of its file, made by `cue_styles::rewrite`.
+    style_sheet: DomRefCell<String>,
 }
 
 impl TextTrack {
@@ -73,6 +75,7 @@ impl TextTrack {
             track_list: MutNullableDom::new(track_list),
             associated_track: Default::default(),
             rules_for_updating_the_text_track_rendering: Default::default(),
+            style_sheet: Default::default(),
         }
     }
 
@@ -178,7 +181,29 @@ impl TextTrack {
             .traced();
     }
 
-    pub(crate) fn empty_cue_list(&self) {
+    pub(crate) fn style_sheet(&self) -> Ref<'_, String> {
+        self.style_sheet.borrow()
+    }
+
+    pub(crate) fn set_style_sheet(&self, style_sheet: String) {
+        *self.style_sheet.borrow_mut() = style_sheet;
+    }
+
+    /// Sanderling: takes its cues off the video.
+    pub(crate) fn hide_cues(&self, cx: &mut JSContext) {
+        let shown: Vec<DomRoot<TextTrackCue>> = self
+            .cues(cx.no_gc())
+            .iter()
+            .filter(|cue| cue.display_state().is_some())
+            .map(|cue| cue.as_rooted())
+            .collect();
+        for cue in shown {
+            cue.hide(cx);
+        }
+    }
+
+    pub(crate) fn empty_cue_list(&self, cx: &mut JSContext) {
+        self.hide_cues(cx);
         if let Some(cue_list) = self.cue_list.get() {
             cue_list.empty();
         }
@@ -199,6 +224,9 @@ impl TextTrack {
         // > The text track has its text track mode changed.
         if let Some(track_element) = self.associated_track.get() {
             track_element.start_the_track_processing_model(cx);
+        }
+        if let Some(track_list) = self.track_list.get() {
+            track_list.track_mode_changed(cx);
         }
     }
 
@@ -327,6 +355,8 @@ impl TextTrackMethods<crate::DomTypeHolder> for TextTrack {
             None => Err(Error::NotFound(None)),
         }?;
         // Step 2
+        cue.hide(cx);
+        cue.set_active(false);
         cue.set_text_track(None);
         cues.remove(index);
         Ok(())

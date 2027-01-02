@@ -48,7 +48,7 @@ pre {
 
 #parts .row { align-items: flex-start; min-height: 0; }
 #parts input[type="checkbox"] { margin-top: .125rem; }
-#parts input[type="text"] { width: 100%; margin-top: .375rem; }
+#parts input[type="text"] { display: block; width: 100%; margin: .375rem 0; }
 
 .buttons { display: flex; flex-wrap: wrap; gap: .625rem; margin: 1.25rem 0 .5rem; }
 #said { min-height: 1.25rem; }

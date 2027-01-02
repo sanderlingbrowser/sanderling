@@ -1,5 +1,7 @@
-# Builds and tries Sanderling on Macs with Apple silicon and with Intel processors, each on one of its
-# own kind. It publishes nothing.
+# Builds and tries Sanderling on Macs with Apple silicon and with Intel processors. It publishes nothing.
+#
+# Everything that does not need the other runs at the same time: what people download, two halves of
+# the tests, and the tests for Intel. GitHub gives us five Macs at once, and that makes five.
 name: Mac
 
 on:
@@ -17,6 +19,10 @@ on:
         type: choice
         options: [both, arm64, x64]
         default: both
+      tests:
+        description: Run the tests too. Without them it only makes and tries what people download
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -25,56 +31,172 @@ concurrency:
   group: mac-${{ github.ref }}-${{ inputs.version }}-${{ inputs.processor }}
 
 jobs:
-  # Macs with Intel processors are slow, so one tests while another makes what people download.
+  # Those with Intel processors need four times as long to build, so a Mac with Apple silicon makes what
+  # people with Intel processors download, and `try-x64` tries it on a real one. What is released comes first.
   plan:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      jobs: ${{ steps.jobs.outputs.jobs }}
+      packages: ${{ steps.jobs.outputs.packages }}
+      tests: ${{ steps.jobs.outputs.tests }}
     steps:
       - id: jobs
         env:
           PROCESSOR: ${{ inputs.processor || 'both' }}
           IS_PACKAGE: ${{ github.ref_type == 'tag' || inputs.version != '' || contains(github.event.head_commit.message, '[mac package]') }}
         run: |
-          jobs=()
-          [ "$PROCESSOR" = x64 ] || jobs+=('{"processor":"arm64","part":"all"}')
-          if [ "$PROCESSOR" != arm64 ]; then
-            jobs+=('{"processor":"x64","part":"tests"}')
-            [ "$IS_PACKAGE" != true ] || jobs+=('{"processor":"x64","part":"package"}')
+          packages=() tests=()
+          if [ "$PROCESSOR" != x64 ]; then
+            packages+=('{"processor":"arm64"}')
+            tests+=('{"processor":"arm64","part":"tests","half":1}' '{"processor":"arm64","part":"tests","half":2}')
           fi
-          echo "jobs=[$(IFS=,; echo "${jobs[*]}")]" | tee -a "$GITHUB_OUTPUT"
+          if [ "$PROCESSOR" != arm64 ]; then
+            packages+=('{"processor":"x64"}')
+            tests+=('{"processor":"x64","part":"tests"}')
+          fi
+          [ "$IS_PACKAGE" = true ] || packages=()
+          {
+            echo "packages=[$(IFS=,; echo "${packages[*]}")]"
+            echo "tests=[$(IFS=,; echo "${tests[*]}")]"
+          } | tee -a "$GITHUB_OUTPUT"
 
-  mac:
+  # What people download, in two steps. This one runs the code of many others, as each build does, so it
+  # gets no secret. Its time counts: nobody can test or publish anything before. In a trial, what does not
+  # change comes from a cache. Any job could have written that, so a version for people never uses it.
+  compile:
+    name: compile ${{ matrix.processor }}
     needs: plan
-    if: github.event_name != 'push' || github.ref_type == 'tag' || contains(github.event.head_commit.message, '[mac]') || contains(github.event.head_commit.message, '[mac package]')
+    if: needs.plan.outputs.packages != '[]' && (github.event_name != 'push' || github.ref_type == 'tag' || contains(github.event.head_commit.message, '[mac]') || contains(github.event.head_commit.message, '[mac package]'))
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.plan.outputs.jobs) }}
-    # GitHub has Macs with Intel processors until the fall of 2027.
-    runs-on: ${{ matrix.processor == 'x64' && 'macos-15-intel' || 'macos-15' }}
-    timeout-minutes: ${{ matrix.processor == 'x64' && 355 || 150 }}
+        include: ${{ fromJSON(needs.plan.outputs.packages) }}
+    runs-on: macos-15
+    timeout-minutes: 90
+    outputs:
+      arm64: ${{ steps.made.outputs.arm64 }}
+      x64: ${{ steps.made.outputs.x64 }}
     env:
       CARGO_INCREMENTAL: 0
-      SANDERLING_DRAW_APART: ${{ inputs.drawing_process && '1' || '' }}
+      KEEP: ${{ github.ref_type != 'tag' && (inputs.version == '' || startsWith(inputs.version, '0.0.0-')) }}
       # The oldest version of macOS it is for.
       MACOSX_DEPLOYMENT_TARGET: "12.0"
-      # For the names of functions in reports of crashes.
-      CARGO_PROFILE_RELEASE_STRIP: none
-      IS_PACKAGE: ${{ matrix.part != 'tests' && (github.ref_type == 'tag' || inputs.version != '' || contains(github.event.head_commit.message, '[mac package]')) }}
-      WITH_TESTS: ${{ matrix.part != 'package' }}
-      # What is only tried out is also packed when a test fails, so that one run says all there is to say.
-      IS_TRIAL: ${{ github.ref_type != 'tag' }}
       # At the end of the names of what this keeps. Those for Apple silicon came first and have none.
       KIND: ${{ matrix.processor == 'x64' && '-x64' || '' }}
     steps:
       - &code
         uses: actions/checkout@v4
       - run: mkdir report
-      # First, as nothing else is worth its time without it.
+      - uses: actions/cache/restore@v4
+        id: kept
+        if: env.KEEP == 'true'
+        with:
+          path: &kept |
+            ~/.cargo/registry
+            target
+          key: mac-package-${{ matrix.processor }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml', 'packaging/profile/*') }}
+          restore-keys: mac-package-${{ matrix.processor }}-
+      # About 40 GB that nothing here uses. It need not be done before the rest starts.
+      - run: sudo rm -rf /Library/Developer/CoreSimulator "$HOME/Library/Developer/CoreSimulator" "$HOME/Library/Android" > /dev/null 2>&1 &
+      - run: python3 packaging/macos/unchanged.py before
+      - name: Compile what people download
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          [ "$GITHUB_REF_TYPE" = tag ] || version="0.0.0-test.g$(git rev-parse --short HEAD)"
+          [ -z "$VERSION" ] || version="$VERSION"
+          [ "$KIND" != -x64 ] || { export CARGO_BUILD_TARGET=x86_64-apple-darwin; rustup target add $CARGO_BUILD_TARGET; }
+          # Only a version for people to download counts its users, see src/usage.rs.
+          release="$version"; case "$version" in 0.0.0-*) release= ;; esac
+          SANDERLING_RELEASE="$release" python3 packaging/profile/build.py --profile preview --locked --bin sanderling
+          # Runs here, whatever the package is for.
+          env -u CARGO_BUILD_TARGET cargo build --profile preview --locked -p sanderling-release
+          python3 packaging/macos/unchanged.py after
+          mkdir compiled
+          cp "target/${CARGO_BUILD_TARGET:-}/preview/sanderling" target/preview/sanderling-release compiled/
+      - name: Note which files they are
+        id: made
+        run: |
+          tar cf compiled.tar compiled
+          echo "${{ matrix.processor }}=$(shasum -a 256 compiled.tar | cut -d' ' -f1)" | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: compiled-macos${{ env.KIND }}
+          path: compiled.tar
+          retention-days: 7
+      - uses: actions/cache/save@v4
+        if: env.KEEP == 'true' && steps.kept.outputs.cache-hit != 'true'
+        with:
+          path: *kept
+          key: ${{ steps.kept.outputs.cache-primary-key }}
+
+  # Signs and packs, on a Mac where nothing of a build ever ran. It compiles nothing and takes nothing
+  # from a cache.
+  package:
+    name: package ${{ matrix.processor }}
+    needs: [plan, compile]
+    # Also when only the other one failed. Without this one the download fails.
+    if: ${{ !cancelled() && needs.compile.result != 'skipped' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.packages) }}
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: 0
+      # The oldest version of macOS it is for.
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+      KIND: ${{ matrix.processor == 'x64' && '-x64' || '' }}
+    steps:
+      - *code
+      - run: mkdir report
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiled-macos${{ env.KIND }}
+      - name: Check that it is what this run compiled
+        env:
+          MADE: ${{ matrix.processor == 'x64' && needs.compile.outputs.x64 || needs.compile.outputs.arm64 }}
+        run: |
+          [ "${#MADE}" = 64 ]
+          echo "$MADE  compiled.tar" | shasum -a 256 -c
+          # Apart from the code, which must stay as it is, and nothing but these two.
+          mkdir unpacked
+          tar xf compiled.tar -C unpacked compiled/sanderling compiled/sanderling-release
+          for file in sanderling sanderling-release; do
+            [ ! -L unpacked/compiled ]
+            [ ! -L "unpacked/compiled/$file" ]
+            [ -f "unpacked/compiled/$file" ]
+          done
+          folder=target/preview
+          [ "$KIND" != -x64 ] || folder=target/x86_64-apple-darwin/preview
+          mkdir -p target/preview $folder
+          mv unpacked/compiled/sanderling $folder/
+          mv unpacked/compiled/sanderling-release target/preview/
+      # From its makers. It collects the licenses. Not from a cache, which any job could have written.
+      - name: Get cargo-about
+        env:
+          VERSION: 0.9.3
+          SHA256: 45520df8680978a6e7c4023ace0e3f311c73efc208cd68e5a7f4ed4822fa0349
+        run: |
+          curl -sSfLo about.tar.gz "https://github.com/EmbarkStudios/cargo-about/releases/download/$VERSION/cargo-about-$VERSION-aarch64-apple-darwin.tar.gz"
+          echo "$SHA256  about.tar.gz" | shasum -a 256 -c
+          mkdir about
+          tar xzf about.tar.gz -C about --strip-components 1
+      - name: Work out the version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          [ "$GITHUB_REF_TYPE" = tag ] || version="0.0.0-test.g$(git rev-parse --short HEAD)"
+          [ -z "$VERSION" ] || version="$VERSION"
+          echo "PACKAGE_VERSION=$version" >> "$GITHUB_ENV"
+          [ "$KIND" != -x64 ] || echo CARGO_BUILD_TARGET=x86_64-apple-darwin >> "$GITHUB_ENV"
+      - name: Collect the licenses
+        run: PATH="$PWD/about:$PATH" python3 packaging/macos/package.py licenses "$PACKAGE_VERSION"
+      # While it is there, only the system's own tools and packaging/macos/package.py run.
       - name: Take the certificate
-        if: env.IS_PACKAGE == 'true'
         env:
           SIGNING: ${{ secrets.MAC_SIGNING }}
         run: |
@@ -99,6 +221,110 @@ jobs:
           name=$(security find-identity -v -p codesigning "$keychain" | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -1)
           [ -n "$name" ] || { echo "The secret holds no Developer ID Application certificate with its key."; exit 1; }
           echo "SANDERLING_SIGN_AS=$name" >> "$GITHUB_ENV"
+      - name: Sign, and let Apple check it
+        env:
+          SIGNING: ${{ secrets.MAC_SIGNING }}
+        run: |
+          part() { printf %s "$SIGNING" | base64 -D | python3 -c 'import json, sys; print(json.load(sys.stdin)[sys.argv[1]], end="")' "$1"; }
+          if [ -n "$SIGNING" ]; then KEY_ID=$(part key_id); ISSUER=$(part issuer); fi
+          version="$PACKAGE_VERSION"
+          python3 packaging/macos/package.py app "$version"
+          folder=target/package/macos
+          # These machines lose their connection now and then, so an answer that does not come is asked for again.
+          check() {
+            for round in 1 2 3; do
+              xcrun notarytool submit "$1" --key "$RUNNER_TEMP/key.p8" --key-id "$KEY_ID" --issuer "$ISSUER" --wait --timeout 30m --output-format json | tee answer.json || true
+              state=$(plutil -extract status raw answer.json 2>/dev/null) || state=
+              [ "$state" != Accepted ] || return 0
+              [ -z "$state" ] || break
+              sleep 60
+            done
+            [ -z "$state" ] || xcrun notarytool log "$(plutil -extract id raw answer.json)" --key "$RUNNER_TEMP/key.p8" --key-id "$KEY_ID" --issuer "$ISSUER"
+            return 1
+          }
+          # Apple's answer goes into the app, so that it also opens without a network.
+          if [ -n "$SIGNING" ] && [ -n "$SANDERLING_SIGN_AS" ]; then
+            part key > "$RUNNER_TEMP/key.p8"
+            ditto -c -k --keepParent $folder/Sanderling.app app.zip
+            check app.zip
+            xcrun stapler staple $folder/Sanderling.app
+            python3 packaging/macos/package.py image "$version"
+            check $folder/*.dmg
+            xcrun stapler staple $folder/*.dmg
+            rm "$RUNNER_TEMP/key.p8"
+            spctl --assess --type execute --verbose $folder/Sanderling.app
+          else
+            python3 packaging/macos/package.py image "$version"
+          fi
+      # Before the browser opens any page here.
+      - name: Put the certificate away
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/key.p8"
+          ! [ -e "$RUNNER_TEMP/signing.keychain-db" ] || security delete-keychain "$RUNNER_TEMP/signing.keychain-db"
+      # With a program that `compile` made, so only now. It needs no secret.
+      - name: Make the package for updates
+        run: |
+          python3 packaging/macos/package.py update "$PACKAGE_VERSION"
+          cd target/package/macos
+          shasum -a 256 *.dmg *.tar.zst | tee SHA256SUMS-macos$KIND.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-macos${{ env.KIND }}
+          path: |
+            target/package/macos/*.dmg
+            target/package/macos/*.tar.zst
+            target/package/macos/SHA256SUMS-macos${{ env.KIND }}.txt
+          retention-days: 7
+      # The app as people get it: signed by us and checked by Apple, with its pages in the sandbox. Nobody
+      # has to wait for this to download the package. `try-x64` does it for the other one.
+      - name: Open pages in the signed app
+        if: matrix.processor == 'arm64'
+        run: packaging/macos/try-signed.sh
+        timeout-minutes: 16
+      - &failures
+        name: Keep what is known about failures
+        if: always()
+        # The start of each report is in the log too, in case the upload fails.
+        run: |
+          cp -R "$HOME/Library/Logs/DiagnosticReports" report/crashes 2>/dev/null || true
+          find report/crashes -name '*.ips' 2>/dev/null | head -5 | while read -r file; do
+            echo "::group::$file"
+            head -c 12000 "$file"
+            echo
+            echo '::endgroup::'
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report${{ env.KIND }}-package
+          path: report
+          retention-days: 7
+
+  mac:
+    needs: plan
+    if: (github.event_name != 'workflow_dispatch' || inputs.tests) && (github.event_name != 'push' || github.ref_type == 'tag' || contains(github.event.head_commit.message, '[mac]') || contains(github.event.head_commit.message, '[mac package]'))
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.tests) }}
+    # GitHub has Macs with Intel processors until the fall of 2027.
+    runs-on: ${{ matrix.processor == 'x64' && 'macos-15-intel' || 'macos-15' }}
+    timeout-minutes: ${{ matrix.processor == 'x64' && 355 || 150 }}
+    env:
+      CARGO_INCREMENTAL: 0
+      SANDERLING_DRAW_APART: ${{ inputs.drawing_process && '1' || '' }}
+      # The oldest version of macOS it is for.
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+      # For the names of functions in reports of crashes.
+      CARGO_PROFILE_RELEASE_STRIP: none
+      # Which half of the tests: 1, 2, or empty for all. The first one also has what is not a test of the browser.
+      HALF: ${{ matrix.half }}
+      # At the end of the names of what this keeps. Those for Apple silicon came first and have none.
+      KIND: ${{ matrix.processor == 'x64' && '-x64' || '' }}
+    steps:
+      - *code
+      - run: mkdir report
       - name: About this machine, and room on its disk
         run: |
           {
@@ -124,7 +350,7 @@ jobs:
       # Small, and without the browser: what fails here would be hard to find in it.
       - name: Test video, sound, WebGL and the sandbox by themselves
         id: parts
-        if: env.WITH_TESTS == 'true'
+        if: env.HALF != '2'
         run: |
           code=0
           # How late waits end, as usual and with the strictest timers for the whole program.
@@ -139,17 +365,19 @@ jobs:
           cargo test --release --locked -p sanderling-shader -p sanderling-webgl --no-fail-fast 2>&1 | tee report/webgl.txt || code=1
           cargo test --release --locked -p sanderling-sandbox -p ipc-channel --no-fail-fast 2>&1 | tee report/sandbox.txt || code=1
           cargo test --release --locked -p sanderling-vault -p sanderling-store --no-fail-fast 2>&1 | tee report/vault.txt || code=1
+          # The system's own location service, which most likely says no here.
+          cargo test --release --locked -p sanderling-location 2>&1 | tee report/location.txt || code=1
+          cargo run --release --locked -p sanderling-location --example ask 2>&1 | tee -a report/location.txt || code=1
           exit $code
         shell: bash -o pipefail {0}
         continue-on-error: true
         timeout-minutes: ${{ matrix.processor == 'x64' && 60 || 40 }}
       - name: Build the browser
         id: build
-        if: env.WITH_TESTS == 'true'
         run: cargo build --release --locked --bin sanderling
       - name: Open pages in a window
         id: pages
-        if: env.WITH_TESTS == 'true'
+        if: env.HALF != '2'
         run: |
           python3 packaging/macos/package.py app 0.0.0-test release
           ditto -c -k --keepParent target/package/macos/Sanderling.app report/Sanderling.app.zip
@@ -158,7 +386,7 @@ jobs:
         timeout-minutes: ${{ matrix.processor == 'x64' && 45 || 16 }}
       # Now, because the tests take longer and may be cancelled.
       - uses: actions/upload-artifact@v4
-        if: always() && env.WITH_TESTS == 'true'
+        if: always() && env.HALF != '2'
         with:
           name: pages${{ env.KIND }}
           path: report
@@ -167,14 +395,19 @@ jobs:
         id: tests-build
         if: always() && steps.build.outcome == 'success'
         run: |
-          cargo test --release --locked --no-run
+          python3 packaging/macos/half.py "$HALF" > half.txt
+          cat half.txt
+          # The second half builds all of them, for the cache.
+          if [ "$HALF" = 1 ]; then cargo test --release --locked --no-run $(cat half.txt); else cargo test --release --locked --no-run; fi
+          [ "$HALF" != 2 ] || exit 0
           cargo test --release --locked --no-run -p sanderling-media
           cargo test --release --locked --no-run -p sanderling-picture
           cargo test --release --locked --no-run -p sanderling-shader -p sanderling-webgl
-          python3 packaging/macos/unchanged.py after
       # Kept even if something fails, so that the next run does not have to build Servo again.
+      - run: python3 packaging/macos/unchanged.py after
+        if: always() && steps.tests-build.outcome == 'success' && env.HALF != '1'
       - uses: actions/cache/save@v4
-        if: always() && env.WITH_TESTS == 'true'
+        if: always() && env.HALF != '1'
         with:
           path: *cached
           key: mac-${{ runner.arch }}-${{ github.run_id }}
@@ -189,15 +422,15 @@ jobs:
           export SANDERLING_CONTENT_PROGRAM="$PWD/target/release/sanderling"
           export SANDERLING_PAGE_ERRORS="$PWD/report/page-errors.txt"
           code=0
-          TZ=Asia/Kolkata cargo test --release --locked --test place 2>&1 | tee report/place.txt || code=1
-          cargo test --release --locked --no-fail-fast 2>&1 | tee report/tests.txt || {
+          [ "$HALF" = 2 ] || TZ=Asia/Kolkata cargo test --release --locked --test place 2>&1 | tee report/place.txt || code=1
+          cargo test --release --locked --no-fail-fast $(cat half.txt) 2>&1 | tee report/tests.txt || {
             [ "$KIND" = -x64 ] && packaging/macos/again.sh report/tests.txt || code=1
           }
           exit $code
         shell: bash -o pipefail {0}
         timeout-minutes: ${{ matrix.processor == 'x64' && 180 || 40 }}
       - name: Test video more often
-        if: always() && steps.tests-build.outcome == 'success'
+        if: always() && steps.tests-build.outcome == 'success' && env.HALF != '2'
         run: |
           for round in 1 2 3 4; do
             SANDERLING_CONTENT_PROGRAM="$PWD/target/release/sanderling" cargo test --release --locked --test media 2>&1 | grep -A60 '^running'
@@ -207,133 +440,17 @@ jobs:
         timeout-minutes: 10
       # Its collector looks for objects on the stacks of threads, which each system has elsewhere.
       - name: Test the JavaScript engine's memory
-        if: always() && steps.tests-build.outcome == 'success'
+        if: always() && steps.tests-build.outcome == 'success' && env.HALF != '2'
         run: cargo test --release --manifest-path js/servo/mozjs/Cargo.toml --test reflectors --test handle_gc 2>&1 | tee report/engine.txt
         shell: bash -o pipefail {0}
         timeout-minutes: 15
         continue-on-error: true
 
-      # As below for the whole app, and sooner. Without the right to do so the same test has to fail,
-      # or these checks would say nothing.
-      - name: Test machine code with the checks that other Macs have
-        if: matrix.processor == 'x64' && env.IS_PACKAGE == 'true'
-        run: |
-          program=$(cargo test --release --locked --no-run -p j8cranelift --lib 2>&1 | sed -n 's/.*Executable .*(\(.*\))$/\1/p')
-          sign() { codesign --force --sign - --options 0x11300 "$@" "$program"; }
-          sign --entitlements packaging/macos/entitlements.plist
-          "$program" executable
-          sign
-          if "$program" executable; then echo "the checks are not on"; exit 1; fi
-
-      # What people download. Without the secrets the app gets a signature that is only good here.
-      - uses: actions/cache@v4
-        if: (success() || env.IS_TRIAL == 'true' && !cancelled()) && steps.build.outcome != 'failure' && env.IS_PACKAGE == 'true'
-        id: about
-        with:
-          path: about
-          key: cargo-about-0.9.3-mac-${{ runner.arch }}
-      - if: (success() || env.IS_TRIAL == 'true' && !cancelled()) && env.IS_PACKAGE == 'true' && steps.about.outputs.cache-hit != 'true'
-        run: cargo install cargo-about --version 0.9.3 --locked --features cli --root about
-      - name: Make the packages
-        id: packages
-        if: (success() || env.IS_TRIAL == 'true' && !cancelled()) && steps.build.outcome != 'failure' && env.IS_PACKAGE == 'true'
-        env:
-          SIGNING: ${{ secrets.MAC_SIGNING }}
-          VERSION: ${{ inputs.version }}
-        run: |
-          part() { printf %s "$SIGNING" | base64 -D | python3 -c 'import json, sys; print(json.load(sys.stdin)[sys.argv[1]], end="")' "$1"; }
-          if [ -n "$SIGNING" ]; then KEY_ID=$(part key_id); ISSUER=$(part issuer); fi
-          export PATH="$PWD/about/bin:$PATH"
-          version="${GITHUB_REF_NAME#v}"
-          [ "$GITHUB_REF_TYPE" = tag ] || version="0.0.0-test.g$(git rev-parse --short HEAD)"
-          [ -z "$VERSION" ] || version="$VERSION"
-          # Only a version for people to download counts its users, see src/usage.rs.
-          release="$version"; case "$version" in 0.0.0-*) release= ;; esac
-          SANDERLING_RELEASE="$release" python3 packaging/profile/build.py --profile preview --locked --bin sanderling
-          python3 packaging/profile/build.py --profile preview --locked -p sanderling-release
-          python3 packaging/macos/package.py app "$version"
-          folder=target/package/macos
-          # These machines lose their connection now and then, so an answer that does not come is asked for again.
-          check() {
-            for round in 1 2 3; do
-              xcrun notarytool submit "$1" --key "$RUNNER_TEMP/key.p8" --key-id "$KEY_ID" --issuer "$ISSUER" --wait --timeout 30m --output-format json | tee answer.json || true
-              state=$(plutil -extract status raw answer.json 2>/dev/null) || state=
-              [ "$state" != Accepted ] || return 0
-              [ -z "$state" ] || break
-              sleep 60
-            done
-            [ -z "$state" ] || xcrun notarytool log "$(plutil -extract id raw answer.json)" --key "$RUNNER_TEMP/key.p8" --key-id "$KEY_ID" --issuer "$ISSUER"
-            return 1
-          }
-          # Apple's answer goes into the app, so that it also opens without a network.
-          if [ -n "$SIGNING" ] && [ -n "$SANDERLING_SIGN_AS" ]; then
-            part key > "$RUNNER_TEMP/key.p8"
-            ditto -c -k --keepParent $folder/Sanderling.app app.zip
-            check app.zip
-            xcrun stapler staple $folder/Sanderling.app
-            python3 packaging/macos/package.py pack "$version"
-            check $folder/*.dmg
-            xcrun stapler staple $folder/*.dmg
-            rm "$RUNNER_TEMP/key.p8"
-            spctl --assess --type execute --verbose $folder/Sanderling.app
-            # The image has changed since.
-            (cd $folder && shasum -a 256 *.dmg *.tar.zst > SHA256SUMS-macos$KIND.txt)
-          else
-            python3 packaging/macos/package.py pack "$version"
-          fi
-          cat $folder/SHA256SUMS-macos$KIND.txt
-      - uses: actions/upload-artifact@v4
-        if: (success() || env.IS_TRIAL == 'true' && !cancelled()) && steps.build.outcome != 'failure' && env.IS_PACKAGE == 'true'
-        with:
-          name: package-macos${{ env.KIND }}
-          path: |
-            target/package/macos/*.dmg
-            target/package/macos/*.tar.zst
-            target/package/macos/SHA256SUMS-macos${{ env.KIND }}.txt
-          retention-days: 7
-      # The app as people get it: signed by us and checked by Apple, with its pages in the sandbox.
-      - name: Open pages in the signed app
-        id: signed
-        if: (success() || env.IS_TRIAL == 'true' && !cancelled()) && steps.packages.outcome == 'success'
-        run: |
-          code=0 start=$(date '+%Y-%m-%d %H:%M:%S')
-          codesign --display --verbose=2 target/package/macos/Sanderling.app 2>&1 | grep -E '^Authority|flags'
-          CI=true packaging/macos/try.sh report/signed-pages || code=1
-          # Only a page in the sandbox is refused anything.
-          log show --start "$start" --style compact --predicate 'sender == "Sandbox"' > denied.txt
-          sed -nE 's/.*Sandbox: (sanderling)\([0-9]+\) (deny.*)/\1 \2/p' denied.txt | sort | uniq -c | sort -rn | head -20
-          grep -q 'Sandbox: sanderling([0-9]*) deny' denied.txt || { echo "the pages do NOT run in the sandbox"; code=1; }
-          exit $code
-        timeout-minutes: ${{ matrix.processor == 'x64' && 45 || 16 }}
-      # GitHub's Macs with Intel processors let every program run any memory, because System Integrity
-      # Protection is off. Everybody else's end a signed program that does so without having asked in
-      # the right way. 0x10000 is the usual hardened runtime, 0x1300 turns those checks on here.
-      - name: Open pages with the checks of machine code that other Macs have
-        id: checked
-        if: (success() || env.IS_TRIAL == 'true' && !cancelled()) && matrix.processor == 'x64' && steps.packages.outcome == 'success'
-        run: |
-          mkdir -p checked/package/macos
-          app=checked/package/macos/Sanderling.app
-          ditto target/package/macos/Sanderling.app $app
-          codesign --force --sign - --options 0x11300 --entitlements packaging/macos/entitlements.plist $app
-          codesign --display --verbose=2 $app 2>&1 | grep flags
-          CARGO_TARGET_DIR="$PWD/checked" CI=true packaging/macos/try.sh report/checked-pages
-        timeout-minutes: ${{ matrix.processor == 'x64' && 45 || 16 }}
-      - name: Keep what is known about failures
-        if: always()
-        # The start of each report is in the log too, in case the upload fails.
-        run: |
-          cp -R "$HOME/Library/Logs/DiagnosticReports" report/crashes 2>/dev/null || true
-          find report/crashes -name '*.ips' 2>/dev/null | head -5 | while read -r file; do
-            echo "::group::$file"
-            head -c 12000 "$file"
-            echo
-            echo '::endgroup::'
-          done
+      - *failures
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: report${{ env.KIND }}${{ matrix.part == 'package' && '-package' || '' }}
+          name: report${{ env.KIND }}${{ matrix.half == 2 && '-2' || '' }}
           path: |
             report
             !report/Sanderling.app.zip
@@ -342,9 +459,67 @@ jobs:
         if: always()
         run: |
           grep -hE '^test .*FAILED|^test result: FAILED|panicked at|^error' report/*.txt | sort -u | head -150 || true
-          [ "${{ steps.parts.outcome }} ${{ steps.pages.outcome }}" = "success success" ] || [ "$WITH_TESTS" != true ]
-          [ "${{ steps.signed.outcome }}" != failure ]
-          [ "${{ steps.checked.outcome }}" != failure ]
+          [ "${{ steps.parts.outcome }} ${{ steps.pages.outcome }}" = "success success" ] || [ "$HALF" = 2 ]
+
+  # What people with Intel processors download, on such a Mac. It builds nothing.
+  try-x64:
+    needs: [plan, package]
+    # Also when only the other package failed. Without this one the download fails.
+    if: ${{ !cancelled() && needs.package.result != 'skipped' && contains(needs.plan.outputs.packages, 'x64') }}
+    runs-on: macos-15-intel
+    timeout-minutes: 100
+    env:
+      KIND: -x64
+    steps:
+      - *code
+      - run: mkdir report
+      - uses: actions/download-artifact@v4
+        with:
+          name: package-macos-x64
+          path: made
+      - name: Take the app out of the disk image
+        run: |
+          (cd made && shasum -a 256 -c SHA256SUMS-macos-x64.txt)
+          mkdir -p target/package/macos place
+          hdiutil attach -quiet -nobrowse -readonly -mountpoint place made/*.dmg
+          ditto place/Sanderling.app target/package/macos/Sanderling.app
+          hdiutil detach -quiet place
+          [ "$(lipo -archs target/package/macos/Sanderling.app/Contents/MacOS/sanderling)" = x86_64 ]
+          spctl --assess --type execute --verbose target/package/macos/Sanderling.app || [ "${{ inputs.version }}" = "" ]
+      # GitHub's Macs with Intel processors let every program run any memory, because System Integrity
+      # Protection is off. Everybody else's end a signed program that does so without having asked in
+      # the right way. 0x10000 is the usual hardened runtime, 0x1300 turns those checks on here.
+      # Without the right to do so the same test has to fail, or these checks would say nothing.
+      - name: Test machine code with the checks that other Macs have
+        run: |
+          program=$(cargo test --release --locked --no-run -p j8cranelift --lib 2>&1 | sed -n 's/.*Executable .*(\(.*\))$/\1/p')
+          [ -n "$program" ]
+          sign() { codesign --force --sign - --options 0x11300 "$@" "$program"; }
+          sign --entitlements packaging/macos/entitlements.plist
+          "$program" executable
+          sign
+          if "$program" executable; then echo "the checks are not on"; exit 1; fi
+      - name: Open pages in the signed app
+        if: ${{ !cancelled() }}
+        run: packaging/macos/try-signed.sh
+        timeout-minutes: 45
+      - name: Open pages with the checks of machine code that other Macs have
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p checked/package/macos
+          app=checked/package/macos/Sanderling.app
+          ditto target/package/macos/Sanderling.app $app
+          codesign --force --sign - --options 0x11300 --entitlements packaging/macos/entitlements.plist $app
+          codesign --display --verbose=2 $app 2>&1 | grep flags
+          CARGO_TARGET_DIR="$PWD/checked" CI=true packaging/macos/try.sh report/checked-pages
+        timeout-minutes: 45
+      - *failures
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report-x64-try
+          path: report
+          retention-days: 7
 
   video:
     if: github.event_name == 'push' && contains(github.event.head_commit.message, '[mac video]')
@@ -356,6 +531,7 @@ jobs:
       CARGO_PROFILE_RELEASE_STRIP: none
     steps:
       - *code
+      - run: mkdir report
       - *restore
       - run: python3 packaging/macos/unchanged.py before
       - run: cargo test --release --locked --test media --no-run
@@ -380,6 +556,7 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "12.0"
     steps:
       - *code
+      - run: mkdir report
       - run: cargo test --release --locked -p sanderling-media --no-run
       - name: The small tests 5 times, whole films 3 times
         run: |
@@ -414,6 +591,7 @@ jobs:
       TOGETHER: ${{ matrix.together }}
     steps:
       - *code
+      - run: mkdir report
       - *restore
       - run: python3 packaging/macos/unchanged.py before
       - name: Build
@@ -478,6 +656,7 @@ jobs:
         machine: [1, 2, 3]
     steps:
       - *code
+      - run: mkdir report
       - id: which
         env:
           MESSAGE: ${{ github.event.head_commit.message }}

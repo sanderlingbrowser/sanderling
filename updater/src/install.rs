@@ -246,6 +246,9 @@ impl Installation {
             self.clean_up_whole(whole);
         } else if is_current {
             self.place_programs(version)?;
+            // Before the folder that they lead to is gone. A browser without its pins still works.
+            #[cfg(windows)]
+            let _ = crate::windows::repair_pins(self);
             self.clean_up();
         }
         Ok(())
@@ -350,6 +353,16 @@ impl Installation {
             let _ = fs::remove_file(old);
         }
         Ok(())
+    }
+
+    /// Whether a path leads to the browser of one version, there or not, instead of to the launcher.
+    #[cfg(any(windows, test))]
+    pub(crate) fn is_of_one_version(&self, program: &Path) -> bool {
+        let lower = |path: &Path| PathBuf::from(path.as_os_str().to_ascii_lowercase());
+        let program = lower(program);
+        let rest = program.strip_prefix(lower(&self.versions()));
+        let name = rest.ok().and_then(|rest| rest.file_name());
+        name.is_some_and(|name| name == PROGRAM) && program != lower(&self.launcher())
     }
 
     /// Removes what is not needed any more. What still runs goes another time.

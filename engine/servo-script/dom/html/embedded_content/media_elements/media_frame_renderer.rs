@@ -18,6 +18,7 @@ use webrender_api::{
     ImageDescriptor, ImageDescriptorFlags, ImageFormat, ImageKey, YuvColorSpace,
 };
 
+use crate::dom::media::smallwindow::SmallWindow;
 use crate::tasks::task_source::SendableTaskSource;
 
 #[derive(MallocSizeOf, PartialEq)]
@@ -94,6 +95,9 @@ pub(crate) struct MediaFrameRenderer {
     /// Added for Sanderling: tells the image cache that the picture of `poster_frame` is in use.
     #[conditional_malloc_size_of]
     poster_image: Option<Arc<RasterImage>>,
+    /// Added for Sanderling: gets every picture, too.
+    #[ignore_malloc_size_of = "Small"]
+    small_window: Option<Arc<SmallWindow>>,
 }
 
 impl MediaFrameRenderer {
@@ -113,7 +117,12 @@ impl MediaFrameRenderer {
             current_frame_holder: None,
             poster_frame: None,
             poster_image: None,
+            small_window: None,
         }
+    }
+
+    pub(crate) fn set_small_window(&mut self, small_window: Option<Arc<SmallWindow>>) {
+        self.small_window = small_window;
     }
 
     pub(crate) fn current_frame(&self) -> Option<MediaFrame> {
@@ -288,6 +297,10 @@ impl Drop for MediaFrameRenderer {
 
 impl VideoFrameRenderer for MediaFrameRenderer {
     fn render(&mut self, frame: VideoFrame) {
+        if let Some(small_window) = &self.small_window {
+            small_window.show(&frame, false);
+        }
+
         if self.player_id.is_none() ||
             (frame.is_gl_texture() && self.glplayer_id.read().unwrap().is_none())
         {

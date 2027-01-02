@@ -260,7 +260,7 @@ impl VTTCue {
                     // > must have a class attribute set to the string obtained by concatenating all those classes,
                     // > each separated from the next by a single U+0020 SPACE character.
                     if !new_child.applicable_classes.is_empty() {
-                        new_child_element.set_attribute(
+                        new_child_element.set_tokenlist_attribute(
                             cx,
                             &local_name!("class"),
                             new_child.applicable_classes.join("\u{0020}").into(),
@@ -342,6 +342,7 @@ impl VTTCueMethods<crate::DomTypeHolder> for VTTCue {
     /// <https://w3c.github.io/webvtt/#dom-vttcue-region>
     fn SetRegion(&self, value: Option<&VTTRegion>) {
         self.region.set(value);
+        self.texttrackcue.changed();
     }
 
     /// <https://w3c.github.io/webvtt/#dom-vttcue-vertical>
@@ -352,6 +353,7 @@ impl VTTCueMethods<crate::DomTypeHolder> for VTTCue {
     /// <https://w3c.github.io/webvtt/#dom-vttcue-vertical>
     fn SetVertical(&self, value: DirectionSetting) {
         self.vertical.set(value);
+        self.texttrackcue.changed();
     }
 
     /// <https://w3c.github.io/webvtt/#dom-vttcue-snaptolines>
@@ -361,7 +363,8 @@ impl VTTCueMethods<crate::DomTypeHolder> for VTTCue {
 
     /// <https://w3c.github.io/webvtt/#dom-vttcue-snaptolines>
     fn SetSnapToLines(&self, value: bool) {
-        self.snap_to_lines.set(value)
+        self.snap_to_lines.set(value);
+        self.texttrackcue.changed();
     }
 
     /// <https://w3c.github.io/webvtt/#dom-vttcue-line>
@@ -372,6 +375,7 @@ impl VTTCueMethods<crate::DomTypeHolder> for VTTCue {
     /// <https://w3c.github.io/webvtt/#dom-vttcue-line>
     fn SetLine(&self, value: VTTCueBinding::LineAndPositionSetting) {
         *self.line.borrow_mut() = value.into();
+        self.texttrackcue.changed();
     }
 
     /// <https://w3c.github.io/webvtt/#dom-vttcue-linealign>
@@ -382,6 +386,7 @@ impl VTTCueMethods<crate::DomTypeHolder> for VTTCue {
     /// <https://w3c.github.io/webvtt/#dom-vttcue-linealign>
     fn SetLineAlign(&self, value: LineAlignSetting) {
         self.line_align.set(value);
+        self.texttrackcue.changed();
     }
 
     /// <https://w3c.github.io/webvtt/#dom-vttcue-position>
@@ -398,6 +403,7 @@ impl VTTCueMethods<crate::DomTypeHolder> for VTTCue {
         }
 
         *self.position.borrow_mut() = value.into();
+        self.texttrackcue.changed();
         Ok(())
     }
 
@@ -409,6 +415,7 @@ impl VTTCueMethods<crate::DomTypeHolder> for VTTCue {
     /// <https://w3c.github.io/webvtt/#dom-vttcue-positionalign>
     fn SetPositionAlign(&self, value: PositionAlignSetting) {
         self.position_align.set(value);
+        self.texttrackcue.changed();
     }
 
     /// <https://w3c.github.io/webvtt/#dom-vttcue-size>
@@ -423,6 +430,7 @@ impl VTTCueMethods<crate::DomTypeHolder> for VTTCue {
         }
 
         self.size.set(*value);
+        self.texttrackcue.changed();
         Ok(())
     }
 
@@ -434,6 +442,7 @@ impl VTTCueMethods<crate::DomTypeHolder> for VTTCue {
     /// <https://w3c.github.io/webvtt/#dom-vttcue-align>
     fn SetAlign(&self, value: AlignSetting) {
         self.align.set(value);
+        self.texttrackcue.changed();
     }
 
     /// <https://w3c.github.io/webvtt/#dom-vttcue-text>
@@ -444,6 +453,7 @@ impl VTTCueMethods<crate::DomTypeHolder> for VTTCue {
     /// <https://w3c.github.io/webvtt/#dom-vttcue-text>
     fn SetText(&self, value: DOMString) {
         *self.text.borrow_mut() = value.traced();
+        self.texttrackcue.changed();
     }
 
     /// <https://w3c.github.io/webvtt/#dom-vttcue-getcueashtml>

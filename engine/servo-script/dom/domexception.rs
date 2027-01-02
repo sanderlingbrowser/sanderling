@@ -4,11 +4,17 @@
 
 use dom_struct::dom_struct;
 use js::context::{JSContext, NoGC};
+use js::conversions::ToJSValConvertible;
+use js::jsapi::StackFormat;
+use js::jsval::UndefinedValue;
 use js::rust::HandleObject;
+use js::rust::wrappers2::JS_ClearPendingException;
+use js::{capture_stack, rooted};
 use rustc_hash::FxHashMap;
 use script_bindings::domstring::TracedDOMString;
+use script_bindings::js::{JS_DefineProperty, PropertyFlags};
 use script_bindings::match_domstring_ascii;
-use script_bindings::reflector::{Reflector, reflect_dom_object, reflect_dom_object_with_proto};
+use script_bindings::reflector::{DomObject, Reflector, reflect_dom_object, reflect_dom_object_with_proto};
 use script_bindings::serializable::Serializable;
 use script_bindings::structuredclone::StructuredData;
 use script_bindings::traits::DomExceptionTrait;
@@ -19,9 +25,11 @@ use crate::dom::bindings::codegen::Bindings::DOMExceptionBinding::{
     DOMExceptionConstants, DOMExceptionMethods,
 };
 use crate::dom::bindings::error::Error;
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::globalscope::GlobalScope;
+use crate::realms::enter_auto_realm;
 
 #[repr(u16)]
 #[expect(clippy::enum_variant_names)]
@@ -184,11 +192,13 @@ impl DOMException {
     ) -> DomRoot<DOMException> {
         let (message, name) = DOMException::get_error_data_by_code(code);
 
-        reflect_dom_object(
+        let exception = reflect_dom_object(
             cx,
             Box::new(DOMException::new_inherited(message, name)),
             global,
-        )
+        );
+        exception.note_stack(cx, global);
+        exception
     }
 
     pub(crate) fn new_with_custom_message(
@@ -199,11 +209,35 @@ impl DOMException {
     ) -> DomRoot<DOMException> {
         let (_, name) = DOMException::get_error_data_by_code(code);
 
-        reflect_dom_object(
+        let exception = reflect_dom_object(
             cx,
             Box::new(DOMException::new_inherited(DOMString::from(message), name)),
             global,
-        )
+        );
+        exception.note_stack(cx, global);
+        exception
+    }
+
+    /// Sanderling: gives the exception the `stack` that the engine's own errors have, as the
+    /// standard wants it (<https://webidl.spec.whatwg.org/#js-DOMException-specialness>).
+    #[expect(unsafe_code)]
+    fn note_stack(&self, cx: &mut JSContext, global: &GlobalScope) {
+        let mut realm = enter_auto_realm(cx, global);
+        let cx = &mut realm;
+        let frames = unsafe {
+            capture_stack!(&in(cx) let stack = with max depth(50));
+            stack.and_then(|mut stack| stack.as_string(None, StackFormat::V8))
+        };
+        let text = format!("{}\n{}", self.stringifier(), frames.unwrap_or_default());
+        rooted!(&in(cx) let mut value = UndefinedValue());
+        text.trim_end().to_jsval(cx, value.handle_mut());
+        rooted!(&in(cx) let object = self.reflector().get_jsobject().get());
+        // Writable and configurable, and not enumerable.
+        let flags = PropertyFlags::WRITABLE | PropertyFlags::CONFIGURABLE;
+        let defined = JS_DefineProperty(cx, object.handle(), c"stack", value.handle(), flags);
+        if !defined {
+            unsafe { JS_ClearPendingException(cx) };
+        }
     }
 
     // not an IDL stringifier, used internally
@@ -221,12 +255,14 @@ impl DOMExceptionMethods<crate::DomTypeHolder> for DOMException {
         message: DOMString,
         name: DOMString,
     ) -> Result<DomRoot<DOMException>, Error> {
-        Ok(reflect_dom_object_with_proto(
+        let exception = reflect_dom_object_with_proto(
             cx,
             Box::new(DOMException::new_inherited(message, name)),
             global,
             proto,
-        ))
+        );
+        exception.note_stack(cx, global);
+        Ok(exception)
     }
 
     /// <https://webidl.spec.whatwg.org/#dom-domexception-code>
@@ -294,5 +330,10 @@ impl DomExceptionTrait for DOMException {
         name: script_bindings::str::DOMString,
     ) -> Self {
         DOMException::new_inherited(message, name)
+    }
+
+    fn note_stack(&self, cx: &mut JSContext) {
+        let global = self.global();
+        DOMException::note_stack(self, cx, &global);
     }
 }

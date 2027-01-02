@@ -34,7 +34,7 @@ mod system {
 }
 
 pub use canvas::Canvas;
-pub use chain::{Chain, Exporter, Finishing, Front};
+pub use chain::{Chain, Exporter, Finishing, Front, Look};
 pub use elsewhere::{Copied, Memory, Passport, Reply, Sent};
 pub use relay::Relay;
 pub use importer::{Importer, RECTANGLES};

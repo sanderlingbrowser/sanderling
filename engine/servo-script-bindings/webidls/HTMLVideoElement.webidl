@@ -46,3 +46,14 @@ partial interface HTMLVideoElement {
   unsigned long requestVideoFrameCallback(VideoFrameRequestCallback callback);
   undefined cancelVideoFrameCallback(unsigned long handle);
 };
+
+// Added for Sanderling.
+// https://w3c.github.io/picture-in-picture/#htmlvideoelement-extensions
+partial interface HTMLVideoElement {
+  Promise<PictureInPictureWindow> requestPictureInPicture();
+
+  attribute EventHandler onenterpictureinpicture;
+  attribute EventHandler onleavepictureinpicture;
+
+  [CEReactions] attribute boolean disablePictureInPicture;
+};

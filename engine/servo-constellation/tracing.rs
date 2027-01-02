@@ -68,6 +68,7 @@ mod from_embedder {
                 Self::ForwardInputEvent(_webview_id, event, ..) => event.log_target(),
                 Self::SetHeldModifiers(..) => target!("SetHeldModifiers"),
                 Self::RefreshCursor(..) => target!("RefreshCursor"),
+                Self::SitePermission(..) => target!("SitePermission"),
                 Self::ExitFullScreen(_) => target!("ExitFullScreen"),
                 Self::MediaSessionAction(_) => target!("MediaSessionAction"),
                 Self::SetWebViewHidden(_, _) => target!("SetWebViewHidden"),
@@ -77,6 +78,7 @@ mod from_embedder {
                 Self::CreateMemoryReport(..) => target!("CreateMemoryReport"),
                 Self::SendImageKeysForPipeline(..) => target!("SendImageKeysForPipeline"),
                 Self::PreferencesUpdated(..) => target!("PreferencesUpdated"),
+                Self::SpellingChanged => target!("SpellingChanged"),
                 Self::PrivacyControlTurned => target!("PrivacyControlTurned"),
                 Self::NoLongerWaitingOnAsynchronousImageUpdates(..) => {
                     target!("NoLongerWaitingOnCanvas")

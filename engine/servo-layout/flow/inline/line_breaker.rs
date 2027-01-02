@@ -5,7 +5,7 @@
 use std::ops::Range;
 
 use icu_segmenter::LineSegmenter;
-use icu_segmenter::options::LineBreakOptions;
+use icu_segmenter::options::{LineBreakOptions, LineBreakStrictness, LineBreakWordOption};
 use servo_base::text::Utf8CodeUnits;
 
 pub(crate) struct LineBreaker {
@@ -17,19 +17,8 @@ pub(crate) struct LineBreaker {
 
 impl LineBreaker {
     pub(crate) fn new(string: &str, options: LineBreakOptions<'_>) -> Self {
-        let line_segmenter = LineSegmenter::new_auto(options);
         Self {
-            // From https://docs.rs/icu_segmenter/1.5.0/icu_segmenter/struct.LineSegmenter.html
-            // > For consistency with the grapheme, word, and sentence segmenters, there is always a
-            // > breakpoint returned at index 0, but this breakpoint is not a meaningful line break
-            // > opportunity.
-            //
-            // Skip this first line break opportunity, as it isn't interesting to us.
-            linebreaks: line_segmenter
-                .segment_str(string)
-                .skip(1)
-                .map(|offset| Utf8CodeUnits(offset as u32))
-                .collect(),
+            linebreaks: find_breaks(string, options),
             current_linebreak_offset: 0,
             additional_break_at_start: None,
         }
@@ -103,9 +92,134 @@ impl LineBreaker {
     }
 }
 
+/// All the places where a line may end, with the end of the text.
+///
+/// Sanderling: most text consists of words of plain letters, and there is always a break between two
+/// of them. So only what is between such breaks is looked at with all the rules of Unicode, and only
+/// if there is something else in it than letters, and a comma or full stop at the end of a word.
+fn find_breaks(string: &str, options: LineBreakOptions<'_>) -> Vec<Utf8CodeUnits> {
+    let has_usual_rules = options.strictness != Some(LineBreakStrictness::Anywhere) &&
+        matches!(
+            options.word_option,
+            None | Some(LineBreakWordOption::Normal)
+        );
+    let segmenter = LineSegmenter::new_auto(options);
+    let mut breaks = Vec::new();
+    let add_all_breaks = |breaks: &mut Vec<Utf8CodeUnits>, range: Range<usize>| {
+        // From https://docs.rs/icu_segmenter/1.5.0/icu_segmenter/struct.LineSegmenter.html
+        // > For consistency with the grapheme, word, and sentence segmenters, there is always a
+        // > breakpoint returned at index 0, but this breakpoint is not a meaningful line break
+        // > opportunity.
+        //
+        // Skip this first line break opportunity, as it isn't interesting to us.
+        let start = range.start;
+        breaks.extend(
+            segmenter
+                .segment_str(&string[range])
+                .skip(1)
+                .map(|offset| Utf8CodeUnits((start + offset) as u32)),
+        );
+    };
+    if !has_usual_rules {
+        add_all_breaks(&mut breaks, 0..string.len());
+        return breaks;
+    }
+
+    let bytes = string.as_bytes();
+    let letter_at = |index: usize| bytes.get(index).is_some_and(u8::is_ascii_alphabetic);
+    let is_sign = |byte: u8| matches!(byte, b',' | b'.');
+    // The part since the last break that is sure, and whether there are only plain words in it.
+    let mut start = 0;
+    let mut is_plain = true;
+    // Parts that have to be looked at.
+    let mut waiting = 0..0;
+    let mut index = 0;
+    while index < bytes.len() {
+        let word = index;
+        while letter_at(index) {
+            index += 1;
+        }
+        let mut ends_plainly = index > word;
+        if ends_plainly && index < bytes.len() && is_sign(bytes[index]) {
+            index += 1;
+        }
+        if bytes.get(index).is_some_and(|byte| *byte != b' ') || index == word {
+            is_plain = false;
+            while bytes.get(index).is_some_and(|byte| *byte != b' ') {
+                index += 1;
+            }
+            ends_plainly = index > word &&
+                (letter_at(index - 1) ||
+                    is_sign(bytes[index - 1]) && index - 1 > word && letter_at(index - 2));
+        }
+        while bytes.get(index) == Some(&b' ') {
+            index += 1;
+        }
+        let is_end = index == bytes.len();
+        if !is_end && !(ends_plainly && letter_at(index)) {
+            is_plain = false;
+            continue;
+        }
+        if is_plain {
+            add_all_breaks_if_any(&mut waiting, |range| add_all_breaks(&mut breaks, range));
+            breaks.push(Utf8CodeUnits(index as u32));
+        } else if waiting.is_empty() {
+            waiting = start..index;
+        } else {
+            waiting.end = index;
+        }
+        start = index;
+        is_plain = true;
+    }
+    add_all_breaks_if_any(&mut waiting, |range| add_all_breaks(&mut breaks, range));
+    breaks
+}
+
+fn add_all_breaks_if_any(waiting: &mut Range<usize>, add: impl FnOnce(Range<usize>)) {
+    if !waiting.is_empty() {
+        add(std::mem::take(waiting));
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn plain_words_break_as_the_rules_say() {
+        const PIECES: [&str; 31] = [
+            "a", "b", "Zed", "word", " ", " ", " ", "  ", ",", ".", "!", "?", "(", ")", "\"", "'",
+            "-", "/", "%", "1", "23", "\n", "\t", "é", "“", "”", "中", "。", "\u{301}", "\u{200B}",
+            "\u{A0}",
+        ];
+        let mut state = 1u32;
+        let mut random = |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as usize % below
+        };
+        for round in 0..200_000 {
+            // Some have mostly plain words.
+            let kinds = if round % 2 == 0 { PIECES.len() } else { 12 };
+            let text: String = (0..random(14)).map(|_| PIECES[random(kinds)]).collect();
+            for strictness in [
+                LineBreakStrictness::Loose,
+                LineBreakStrictness::Normal,
+                LineBreakStrictness::Strict,
+                LineBreakStrictness::Anywhere,
+            ] {
+                let mut options = LineBreakOptions::default();
+                options.strictness = Some(strictness);
+                let expected: Vec<_> = LineSegmenter::new_auto(options)
+                    .segment_str(&text)
+                    .skip(1)
+                    .map(|offset| Utf8CodeUnits(offset as u32))
+                    .collect();
+                assert_eq!(find_breaks(&text, options), expected, "{text:?}");
+            }
+        }
+    }
 
     fn linebreaks_in_range_after_current_offset(
         linebreaker: &LineBreaker,

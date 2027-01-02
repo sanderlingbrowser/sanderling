@@ -13,12 +13,14 @@ use crossbeam_channel::{Receiver, Sender};
 use servo::{
     ClipboardDelegate, CreateNewWebViewRequest, DeviceIndependentIntRect, DeviceIntPoint,
     DeviceIntRect, DeviceIntSize, EmbedderControl, EventLoopWaker, GenericSender, InputEventId,
-    InputEventResult, JSValue, NavigationRequest, NewWindowTypeHint, Opts, PermissionRequest,
-    PrefValue, Preferences, RenderingContext, ScreenGeometry, Servo, ServoBuilder, SimpleDialog,
-    SoftwareRenderingContext, StringRequest, UrlRequest, WebDriverCommandMsg, WebDriverJSResult,
-    WebDriverScriptCommand, WebDriverUserPrompt, WebDriverUserPromptAction, WebView,
-    WebViewBuilder, WebViewDelegate, WebViewId,
+    InputEventResult, JSValue, NavigationRequest, NewWindowTypeHint, Notification,
+    NotificationEvent, NotificationId, Opts, PermissionFeature, PermissionRequest, PrefValue,
+    Preferences, RenderingContext, ScreenGeometry, Servo, ServoBuilder, ServoDelegate,
+    SimpleDialog, SoftwareRenderingContext, StringRequest, UrlRequest, WebDriverCommandMsg,
+    WebDriverJSResult, WebDriverScriptCommand, WebDriverUserPrompt, WebDriverUserPromptAction,
+    WebView, WebViewBuilder, WebViewDelegate, WebViewId,
 };
+use servo_url::ImmutableOrigin;
 
 const USAGE: &str = "usage: sanderling-wpt --webdriver=PORT [--certificate-path FILE] \
                      [--host-file FILE] [--processes] [--pref NAME]...";
@@ -100,6 +102,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     if std::env::var_os("RUST_LOG").is_some() {
         servo.setup_logging();
     }
+    let notifications = Rc::new(Notifications::default());
+    servo.set_delegate(Rc::new(ForWorkers(notifications.clone())));
     let (sender, commands) = crossbeam_channel::unbounded();
     webdriver_server::start_server(port, sender, signal.clone_box(), preferences);
     let browser = Rc::new(Browser {
@@ -109,6 +113,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         pages: RefCell::default(),
         selected: Cell::default(),
         dialogs: RefCell::default(),
+        notifications,
         inputs: RefCell::default(),
         interrupt: RefCell::default(),
         is_frame_ready: Cell::default(),
@@ -170,6 +175,7 @@ struct Browser {
     selected: Cell<Option<WebViewId>>,
     /// What pages have asked and nobody has answered.
     dialogs: RefCell<HashMap<WebViewId, Vec<SimpleDialog>>>,
+    notifications: Rc<Notifications>,
     /// Who waits until a page has handled an input.
     inputs: RefCell<HashMap<InputEventId, Sender<()>>>,
     /// Who waits for the result of a script. A dialog stops the script, so it answers.
@@ -458,7 +464,28 @@ impl WebViewDelegate for Delegate {
     }
 
     fn request_permission(&self, _: WebView, request: PermissionRequest) {
-        request.deny();
+        if matches!(request.feature(), PermissionFeature::Notifications) && allows_notifications() {
+            request.allow();
+        } else {
+            request.deny();
+        }
+    }
+
+    fn site_permission(
+        &self,
+        _: WebView,
+        _: ImmutableOrigin,
+        feature: PermissionFeature,
+    ) -> Option<bool> {
+        Some(matches!(feature, PermissionFeature::Notifications) && allows_notifications())
+    }
+
+    fn show_notification(&self, _: WebView, notification: Notification) {
+        self.0.notifications.show(notification);
+    }
+
+    fn close_notification(&self, _: WebView, notification: NotificationId) {
+        self.0.notifications.close(notification);
     }
 
     fn request_resize_to(&self, page: WebView, size: DeviceIntSize) {
@@ -478,6 +505,63 @@ impl WebViewDelegate for Delegate {
             EmbedderControl::FilePicker(picker) => picker.dismiss(),
             _ => {}
         }
+    }
+}
+
+/// Nobody sees them. Tests ask for the permission through WebDriver, which has no such command here,
+/// so this is for the whole run: `SANDERLING_WPT_NOTIFICATIONS=1`.
+fn allows_notifications() -> bool {
+    std::env::var_os("SANDERLING_WPT_NOTIFICATIONS").is_some()
+}
+
+#[derive(Default)]
+struct Notifications(RefCell<HashMap<NotificationId, Notification>>);
+
+impl Notifications {
+    fn show(&self, notification: Notification) {
+        if !allows_notifications() {
+            let _ = notification.events.send(NotificationEvent::Refused);
+            return;
+        }
+        let same = (self.0.borrow().values())
+            .find(|old| {
+                !old.info.tag.is_empty()
+                    && old.info.tag == notification.info.tag
+                    && old.origin == notification.origin
+            })
+            .map(|old| old.info.id);
+        if let Some(same) = same {
+            self.close(same);
+        }
+        let _ = notification.events.send(NotificationEvent::Shown);
+        self.0
+            .borrow_mut()
+            .insert(notification.info.id, notification);
+    }
+
+    fn close(&self, id: NotificationId) {
+        if let Some(notification) = self.0.borrow_mut().remove(&id) {
+            let _ = notification
+                .events
+                .send(NotificationEvent::Closed { by_user: false });
+        }
+    }
+}
+
+/// For service workers.
+struct ForWorkers(Rc<Notifications>);
+
+impl ServoDelegate for ForWorkers {
+    fn show_notification(&self, notification: Notification) {
+        self.0.show(notification);
+    }
+
+    fn close_notification(&self, notification: NotificationId) {
+        self.0.close(notification);
+    }
+
+    fn site_permission(&self, _: ImmutableOrigin, feature: PermissionFeature) -> Option<bool> {
+        Some(matches!(feature, PermissionFeature::Notifications) && allows_notifications())
     }
 }
 

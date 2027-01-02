@@ -11,7 +11,6 @@ pub mod crashes;
 pub mod downloads;
 pub mod engine;
 pub mod extensions;
-#[cfg(all(unix, not(target_os = "macos")))]
 pub mod flatpak;
 pub mod identity;
 pub mod local_network;
@@ -22,6 +21,7 @@ pub mod pop_ups;
 #[cfg(windows)]
 pub mod processes;
 pub mod proxy;
+pub mod spelling;
 pub mod whole_file;
 
 static IS_PRIVATE: AtomicBool = AtomicBool::new(false);

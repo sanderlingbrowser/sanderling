@@ -13,6 +13,7 @@ use sanderling::bench;
 const PAGE: &str = r#"<!DOCTYPE html><title>loading</title><body><img src="/held"><script>
 const failures = [];
 const SETTINGS = "sanderling://settings/";
+const REPORT = "sanderling://report/";
 const refused = async (what, attempt) => {
     try {
         failures.push(`${what}: ${await attempt()}`);
@@ -44,6 +45,7 @@ const element = (name, set) => new Promise((done, fail) => {
     await refused("report", async () => (await fetch("sanderling://report/_ask?%7B%22get%22%3A0%7D")).text());
     await refused("what is new", async () => (await fetch("sanderling://whats-new/notes.json")).text());
     try { if (open(SETTINGS)) failures.push("window"); } catch {}
+    try { if (open(REPORT)) failures.push("window for reports"); } catch {}
     const worker = new Worker(URL.createObjectURL(new Blob([
         `fetch(${JSON.stringify(question)}).then(() => postMessage("read"), () => postMessage(""))`
     ])));
@@ -61,6 +63,8 @@ addEventListener("load", async () => {
     let isOpen = Boolean(window[0]?.refresh);
     try { isOpen ||= Boolean(frame.contentDocument?.getElementById("parts")); } catch {}
     if (isOpen) document.title = "frame";
+    location.href = REPORT;
+    await new Promise(done => setTimeout(done, 300));
     location.href = SETTINGS;
 });
 </script>"#;

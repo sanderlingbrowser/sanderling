@@ -193,6 +193,10 @@ version = "=0.9.0"
 [dependencies.servo-background-hang-monitor-api]
 version = "=0.9.0"
 
+[dependencies.pixels]
+version = "=0.9.0"
+package = "servo-pixels"
+
 [dependencies.servo-base]
 version = "=0.9.0"
 
