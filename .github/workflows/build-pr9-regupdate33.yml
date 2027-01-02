@@ -10,5 +10,5 @@ jobs:
     uses: ./.github/workflows/build-final27-candidate.yml
     with:
       release: '33'
-      revision: 7349e5eca3e490e0616e2be5e71dd8c0f09515b3
+      revision: 3334d2d841590006072028e72b0426dfcb011815
       artifact: linux-pr9-regupdate33
