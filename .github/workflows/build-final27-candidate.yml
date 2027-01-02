@@ -205,6 +205,12 @@ jobs:
           retention-days: 14
       - name: Run the compiler and executor unit suites
         run: cargo test --manifest-path js/crates/j8framework/Cargo.toml --release -p j8builtins -p j8framework -p j8compiler -p j8executor --features j8framework/whole,hashbrown/default-hasher --lib
+      - name: Verify complete bundled filter matching and fallback
+        if: inputs.bundle_filter_image
+        run: |
+          set -euo pipefail
+          cargo test --profile preview --locked --lib ad_block:: | tee output/filter-unit.log
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed;' output/filter-unit.log
       - name: Load preview resources and run the repository browser integration tests
         env:
           WHOLE_PROGRAM_LINK: ${{ inputs.whole_program_link }}
@@ -216,6 +222,7 @@ jobs:
           export PROFILE_USE="$PWD/target/profile/often.profdata"
           suites=(agent line_clamp root_container debugger recording selectors stylesheets moves)
           if [[ "$RELEASE" == 28 || "$RELEASE" == 33 ]]; then suites+=(fixed_tables resting_tabs); fi
+          if [[ -f output/filter-image.sha256 ]]; then suites+=(ad_blocking); fi
           test_args=()
           for suite in "${suites[@]}"; do test_args+=(--test "$suite"); done
           export TEST_SUITES="${suites[*]}"

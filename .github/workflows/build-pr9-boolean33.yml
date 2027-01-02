@@ -1,0 +1,14 @@
+name: Build PR 9 ordinary primitive numeric conversion
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/build-pr9-boolean33.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '33'
+      revision: 3d096012ea23faaaaaa32c64081aa1577f1cc3d9
+      artifact: linux-pr9-boolean33

@@ -1,0 +1,15 @@
+name: Build PR 9 packaged precompiled filter lists
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/build-pr9-compiled33.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '33'
+      revision: 8a033138b36d2ee5b47fc072811acfac1cb93b2f
+      artifact: linux-pr9-compiled33
+      bundle_filter_image: true
