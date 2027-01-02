@@ -1,0 +1,50 @@
+name: Compare repeated and distinct telemetry inputs on the two reference browsers
+on:
+  push:
+    branches: [bench/pr9-native-training33]
+    paths: [.github/workflows/pr9-report-batches33.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  stages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [0, 1, 2]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: base
+          ref: a97d18ddbafd65204e884d0914865c4850803d6a
+          sparse-checkout: |
+            tools
+            pages
+            tests
+            metrics
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: tools
+          persist-credentials: false
+      - name: Compare the original report and the isolated operations in paired order
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPORT_STUDY: batches
+          WORKER: ${{ matrix.host }}
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+          cp harness/tools/pr9_report_{stages,batches}33.py base/tools/
+          xvfb-run -a -s '-screen 0 1440x1000x24' python3 -uB base/tools/pr9_report_stages33.py "$WORKER"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr9-reports-batches-${{ matrix.host }}
+          path: results/
+          if-no-files-found: error
+          retention-days: 30

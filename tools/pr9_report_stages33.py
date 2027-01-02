@@ -118,7 +118,11 @@ def main(host):
     apps = {key:Path('engines')/key/'sanderling' for key in spec['builds']}
     stage_binaries(spec, apps)
     study = os.environ.get('REPORT_STUDY', 'predicates' if os.environ.get('PREDICATE_STUDY') else 'stages')
-    fixtures, expected = {'stages': pages, 'predicates': predicate_pages, 'flags': flag_pages}[study]()
+    if study == 'batches':
+        from pr9_report_batches33 import batch_pages
+        fixtures, expected = batch_pages()
+    else:
+        fixtures, expected = {'stages': pages, 'predicates': predicate_pages, 'flags': flag_pages}[study]()
     (out/'fixtures.json').write_text(json.dumps({k:hashlib.sha256(v).hexdigest() for k,v in fixtures.items()}))
     names = list(fixtures)
     ratios = {name:[] for name in names}

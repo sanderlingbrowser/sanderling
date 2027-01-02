@@ -11,6 +11,7 @@ def review(folder, name='stages'):
     stages = {
         'predicates': ('original','validate','skip_keys','skip_flags','skip_platform','skip_version'),
         'flags': ('original','inline','captured','loop','unrolled','named'),
+        'batches': ('original','repeated','distinct-spelling','varied-versions'),
         'stages': ('original','parse','read','validate','add','consume'),
     }[name]
     hosts = []
@@ -25,9 +26,10 @@ def review(folder, name='stages'):
             assert json.loads(z.read('builds.json'))['hashes'] == {
                 'W':'3950059e83441a9f2bad4223b75efb2b973ddc3117cc8ac8a24eca77f0b045c6',
                 '3':'15c88771a7751cea666f944a4a5e81a75e6630afba2b104617c286f77e4de0d9'}
-        assert len(rows) == 72 and all(r['host']==host and r['results']==[[6000,1000,2000,600]] for r in rows)
+        required = 6 * 2 * len(stages)
+        assert len(rows) == required and all(r['host']==host and r['results']==[[6000,1000,2000,600]] for r in rows)
         table = {(r['stage'],r['block'],r['build']):r['ms']['script'] for r in rows}
-        assert len(table)==72
+        assert len(table)==required
         hosts.append(table)
     for stage in stages:
         estimates = []
