@@ -2,7 +2,7 @@
 //! caller's (or the completion register), never a variable's own register.
 
 use j8bytecode::{Amid, ArrayBoilerplate, Constant, LiteralValue, ObjectBoilerplate, Op, Runtime};
-use j8framework::Error;
+use j8framework::{BinaryOp, Error, Numbers};
 use oxc_ast::ast::{
     ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentOperator, AssignmentTarget, BinaryExpression, BinaryOperator, ChainElement,
     ComputedMemberExpression, Expression, LogicalOperator, MemberExpression, MethodDefinitionKind, ObjectExpression, ObjectPropertyKind, PropertyKind, SimpleAssignmentTarget, StaticMemberExpression, TemplateElement, TemplateLiteral,
@@ -624,7 +624,41 @@ impl<'a> Compiler<'a, '_> {
         Some((&u.argument, u16::try_from(kind).ok()?, negate))
     }
 
+    /// Numeric literal operands have no conversions or user code. Keep their original steps in debug code.
+    fn arithmetic_literal(b: &BinaryExpression<'_>) -> Option<f64> {
+        fn number(e: &Expression<'_>) -> Option<f64> {
+            match e.without_parentheses() {
+                Expression::NumericLiteral(n) => Some(n.value),
+                Expression::UnaryExpression(u) => {
+                    let Expression::NumericLiteral(n) = u.argument.without_parentheses() else { return None };
+                    match u.operator {
+                        UnaryOperator::UnaryNegation => Some(-n.value),
+                        UnaryOperator::UnaryPlus => Some(n.value),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+        let left = number(&b.left)?;
+        let right = number(&b.right)?;
+        let op = match b.operator {
+            BinaryOperator::Addition => BinaryOp::Add,
+            BinaryOperator::Subtraction => BinaryOp::Sub,
+            BinaryOperator::Multiplication => BinaryOp::Mul,
+            BinaryOperator::Division => BinaryOp::Div,
+            BinaryOperator::Remainder => BinaryOp::Rem,
+            _ => return None,
+        };
+        Some(op.numbers(left, right))
+    }
+
     fn binary(&mut self, b: &'a BinaryExpression<'a>, d: Reg) -> Result<(), Error> {
+        if self.debug == super::DebugInfo::Omit && let Some(value) = Self::arithmetic_literal(b) {
+            self.at(b.span.start);
+            self.number(d, value);
+            return Ok(());
+        }
         if let Some((argument, kind, negate)) = self.scalar_type_test(b) {
             let value = self.typeof_operand(argument, d)?;
             self.at(b.span.start);

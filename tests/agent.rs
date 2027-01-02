@@ -324,6 +324,9 @@ fn javascript_property_and_call_feedback() {
     let types = include_str!("j8-type-tests.js");
     let answer = agent.call("evaluate", json!({ "script": types })).unwrap();
     has(&answer, &["type comparisons ok"]);
+    let literals = include_str!("j8-literal-arithmetic.js");
+    let answer = agent.call("evaluate", json!({ "script": literals })).unwrap();
+    has(&answer, &["literal arithmetic ok"]);
 }
 
 #[test]
