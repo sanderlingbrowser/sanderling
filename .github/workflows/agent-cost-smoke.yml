@@ -4,8 +4,7 @@ on:
     branches: [codex/agent-cost-baseline]
     paths:
       - .github/workflows/agent-cost-smoke.yml
-      - tools/agent_maps.py
-      - tools/agent_cost.py
+      - tools/agent_*.py
       - tools/test_agent_cost.py
 
 permissions:
@@ -20,7 +19,7 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: tools
-      - run: python3 tools/test_agent_cost.py -v
+      - run: python3 -m unittest discover -s tools -p 'test_agent*.py' -v
       - name: Verify the official Linux archive
         env:
           GH_TOKEN: ${{ github.token }}
@@ -43,19 +42,7 @@ jobs:
           binary=$(find release -type f -name sanderling -print -quit)
           test -x "$binary"
           lscpu | grep 'Model name'
-          du -h "$binary" "$(dirname "$binary")/lists"
-          failures=0
-          for variant in default without-filter-work; do
-            if [[ "$variant" == without-filter-work ]]; then
-              printf '#!/bin/bash\nexec "%s" --allow-ads "$@"\n' "$PWD/$binary" > ./local-control
-              chmod +x ./local-control
-              binary=./local-control
-            fi
-            echo "$variant"
-            xvfb-run -a python3 tools/agent_maps.py "$binary" | tee -a cold.jsonl
-            xvfb-run -a python3 tools/agent_cost.py "$binary" --build "$variant" --runs 5 | tee -a cold.jsonl || failures=1
-          done
-          exit "$failures"
+          xvfb-run -a python3 tools/agent_reuse.py "$binary" | tee cold.jsonl
       - uses: actions/upload-artifact@v4
         if: always() && hashFiles('cold.jsonl') != ''
         with:
