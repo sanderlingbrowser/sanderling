@@ -396,6 +396,10 @@ struct Kinds {
 
 /// None if the line is not about hiding, and nothing inside if it needs more than a stylesheet.
 fn hiding_filter(line: &str) -> Option<Option<HidingFilter<'_>>> {
+    // Every hiding marker contains '#'. Most network rules have none.
+    if !line.contains('#') {
+        return None;
+    }
     // `#` also occurs in addresses.
     let start = [line.find("##"), line.find("#@#")]
         .into_iter()
