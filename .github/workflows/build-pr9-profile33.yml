@@ -1,0 +1,15 @@
+name: Build PR 9 new Linux native profile
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/build-pr9-profile33.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '33'
+      revision: ad24ad878011f889d6093a37dfe022f51ead55a3
+      artifact: linux-pr9-profile33
+      linux_profile: 1ca3828cacafa4365d47deb77a48aa49149576f414e1c57154c32ccfa284128d
