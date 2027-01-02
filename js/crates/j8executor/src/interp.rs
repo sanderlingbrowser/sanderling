@@ -1688,18 +1688,28 @@ pub(crate) type Handler =
 #[cfg(tail_calls)]
 macro_rules! next_in {
     ($core:ident, $st:ident, $prepared:ident, $f:ident, $window:ident, $insns:ident) => {
+        next_in!($core, $st, $prepared, $f, $window, $insns; false);
+    };
+    ($core:ident, $st:ident, $prepared:ident, $f:ident, $window:ident, $insns:ident; $copies:expr) => {
         // SAFETY: it is the running frame, which nobody else looks at now.
         let frame = unsafe { &mut *$f.as_ptr() };
-        let at = frame.pc;
         // With a debugger there are none: see `Executor::run`.
-        if let Some(&w) = $insns.get(at) {
+        while let Some(&w) = $insns.get(frame.pc) {
+            let at = frame.pc;
             debug_assert!(at < $prepared.handlers.len(), "one handler per instruction");
             debug_assert!($st.place() == ($f, $window), "the running frame");
             // SAFETY: `ExecutionData::new` makes one handler for each instruction of the code, and neither list ever changes its length.
-            let h = unsafe { $prepared.handlers.get_unchecked(at) }.get().handler();
+            let entry = unsafe { $prepared.handlers.get_unchecked(at) }.get();
             frame.insn = at;
             frame.pc = at + 1;
             $core.budget.tick -= 1;
+            // A returned value or property read often needs moving into an argument register.
+            // A recorded move, a first visit or a machine entry must still call its handler.
+            if $copies && entry == HandlerIndex::MOV {
+                $window.set(w.d(), $window.get(w.a()));
+                continue;
+            }
+            let h = entry.handler();
             tail!(h($core, $st, $prepared, w, $f, $window, $insns));
         }
     };
@@ -1830,7 +1840,7 @@ fn short['c, 'p, 'scope, 'x, 'b, const OP: u16](
                     if let Some(prepared) = loaded.prepared.get() {
                         debug_assert!(core::ptr::eq(&raw const *prepared.code, loaded.bytecode()), "it is made for that code");
                         let insns = &prepared.code.insns[..];
-                        next_in!(core, st, prepared, f, window, insns);
+                        next_in!(core, st, prepared, f, window, insns; const { OP == Op::Return.code() });
                     }
                     return Ok(Flow::Turn);
                 }
@@ -1866,7 +1876,7 @@ fn short['c, 'p, 'scope, 'x, 'b, const OP: u16](
         }
     // SAFETY: as above.
     } else if Executor::step_short::<OP>(core.a, unsafe { f.as_mut() }, &window, prepared, w) {
-        next_in!(core, st, prepared, f, window, insns);
+        next_in!(core, st, prepared, f, window, insns; const { matches!(Executor::op_of(OP), Op::GetNamed | Op::GetKeyed | Op::LoadContext) });
         return Ok(Flow::Next);
     }
     if const { Executor::is_light(Executor::op_of(OP)) } {
@@ -2086,6 +2096,9 @@ pub(crate) const fn steps() -> [machine::Step; CODES] {
 pub(crate) struct HandlerIndex(u16);
 
 impl HandlerIndex {
+    #[cfg(tail_calls)]
+    const MOV: Self = Self(Op::Mov.code());
+
     /// The unrecorded closure environment load at function entry.
     pub const CONTEXT_OF: Self = Self(Op::ContextOf.code());
 
