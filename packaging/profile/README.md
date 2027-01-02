@@ -61,14 +61,16 @@ The browser does not need these archives at runtime.
 
 ## Refreshing the Linux record
 
-The [recording job](https://github.com/sanderlingbrowser/sanderling/actions/runs/52969167892) used
-`x86_64-unknown-linux-gnu` on [45c4b10](https://github.com/sanderlingbrowser/sanderling/tree/45c4b10be6f8ce4ddcad5684e91c78c9f7a8ad81).
-The [driver](https://github.com/sanderlingbrowser/sanderling/blob/ea1d4bd45d43ca9ca4e999a83fff40384b1c48fe/tools/record_profile.py)
-opened a local article, mailbox and grid, then checked rail connections and journal searches in a separate run.
-Training excluded Speedometer, pricing and report aggregation.
+The Preview 33 record combines the shared compiler profile with two x86-64 GNU/Linux runs of the
+merged source at `1ad955ce`. One run opened an article, mailbox and grid. The other checked rail
+connections and journal searches. Pricing, report aggregation and Speedometer were held out.
+[Training run](https://github.com/sanderlingbrowser/sanderling/actions/runs/53248136165) ·
+[Page driver](https://github.com/sanderlingbrowser/sanderling/blob/eb4ed836/tools/record_profile.py)
 
-The [merge step](https://github.com/sanderlingbrowser/sanderling/blob/ea1d4bd45d43ca9ca4e999a83fff40384b1c48fe/.github/workflows/linux-native-training.yml#L74-L88)
-combines the shared record and both runs with weight one each. Copy `evidence/blended.profdata.xz` from the
-`linux-native-training` artifact to `packaging/profile/linux.profdata.xz`. Build as usual and look for
+Each input has weight one. Copy `evidence/blended.profdata.xz` from the `linux-native-training-33`
+artifact to `packaging/profile/linux.profdata.xz`.
+[Profile generation](https://github.com/sanderlingbrowser/sanderling/blob/eb4ed836/.github/workflows/linux-native-training-33.yml)
+
+Build as usual and look for
 `Using linux.profdata.xz`. Without an explicit `--target`, the selector asks the pinned nightly Cargo
 for its configured target. Cross builds, multiple targets and failed lookups use the shared record.
