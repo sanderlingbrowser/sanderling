@@ -19,6 +19,7 @@ PREVIEW33_INPUTS = {
     "resources": PREVIEW28_INPUTS["resources"],
 }
 REVISIONS33 = {
+    "=": "d28cb123b664d03b5e10cfb15fb4de383571714f",
     "_": "4718ab0cd35b6c95b354b792460b8c771018e6a8",
     "+": "3d5e7fad2d2bdf5f08c33cf9f4983fd103e47190",
     "r": "14d5b19abee33c7924433beac6fa9a733471020a",
@@ -57,7 +58,7 @@ LINUX_PROFILES = {
 }
 
 # Independent final confirmation uses this unmodified main as its source control.
-CURRENT_MAIN_LABELS = frozenset({"n","i","p","r","_","+"})
+CURRENT_MAIN_LABELS = frozenset({"n","i","p","r","_","+","="})
 
 
 def verify_metadata(metadata):

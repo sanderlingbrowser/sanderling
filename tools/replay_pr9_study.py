@@ -96,6 +96,8 @@ def main():
     with ZipFile(artifact) as z:
         builds = json.loads(z.read("builds.json"))
     for label in ("speed","pricing","reports"):
+        if label == "speed" and builds["spec"].get("pages_only"):
+            continue
         blocks = len(builds["hashes"]) if label=="speed" else 3
         for i in range(blocks * builds["spec"].get("cycles",1)):
             archive(folder, artifacts, f"{args.study}-{label}-{i}")

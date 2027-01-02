@@ -43,7 +43,8 @@ def review(folder, name, workflow):
     n = len(labels)
     cycles = spec.get("cycles", 1)
     check(cycles in (1, 2), "Unknown replication count")
-    for group, count in (("speed", n * cycles), ("pricing", 3 * cycles), ("reports", 3 * cycles)):
+    score_hosts = 0 if spec.get("pages_only") else n * cycles
+    for group, count in (("speed", score_hosts), ("pricing", 3 * cycles), ("reports", 3 * cycles)):
         for host in range(count):
             block = f"{group}-{host}"
             files = read_zip(folder / f"{name}-{block}.zip")
@@ -88,8 +89,9 @@ def review(folder, name, workflow):
                         samples[group, metric][host][key] = v[metric]
     check(len(hosts) == len(assigned), "Incomplete runner assignment")
     check(len(runs) == 1, "Archives from different measurement runs")
-    check(all(Counter(col) == Counter(labels*(2*cycles)) for col in zip(*positions, strict=True)), "Position imbalance")
-    check(edges == Counter({(a,b): 2*cycles for a in labels for b in labels if a != b}), "Carryover imbalance")
+    if score_hosts:
+        check(all(Counter(col) == Counter(labels*(2*cycles)) for col in zip(*positions, strict=True)), "Position imbalance")
+        check(edges == Counter({(a,b): 2*cycles for a in labels for b in labels if a != b}), "Carryover imbalance")
     effects = []
     for key in labels:
         references = ["R", "W", *spec.get("extra_references", {}).get(key, [])]

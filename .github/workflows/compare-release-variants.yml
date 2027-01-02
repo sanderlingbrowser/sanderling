@@ -43,7 +43,7 @@ jobs:
           assert 3 <= count <= 6 and "W" in builds
           cycles = spec.get("cycles", 1)
           assert cycles in (1, 2)
-          blocks = [f"speed-{i}" for i in range(count * cycles)]
+          blocks = [] if spec.get("pages_only") else [f"speed-{i}" for i in range(count * cycles)]
           blocks += [f"{page}-{i}" for page in ("pricing", "reports") for i in range(3 * cycles)]
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               print("blocks=" + json.dumps(blocks), file=out)
