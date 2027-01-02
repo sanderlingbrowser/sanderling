@@ -152,6 +152,15 @@ A decision is only written down once something depends on it. "Chosen" means tha
 ### 46. PDF files are read where pages are
 **Instead of** a viewer in the browser's process, or the system's program. **Because** a file from a stranger deserves no more trust than a page. **Cost:** the viewer can use nothing that a page couldn't. [PDF files in a tab](Browser-Shell.md#pdf-files-in-a-tab)
 
+### 47. Models run on the computer and are fetched when they are used
+**Instead of** a server with a larger model, or a larger installer. **Because** it would know what people read and work on, and most people won't use each of them. **Cost:** small models know less, and the first use waits for a download. [Models](Reading-and-Focus.md#models-that-are-fetched-when-they-are-used)
+
+### 48. A profile is a folder and a process
+**Instead of** several people in one browser process. **Because** what isn't in the process can't be mixed up. **Cost:** two open profiles take about the memory of two browsers. [Profiles](Browser-Shell.md#profiles)
+
+### 49. The homework mode asks and doesn't block
+**Instead of** a list of forbidden sites. **Because** the same site has both work and play, and a model is sometimes wrong. **Cost:** it stops nobody who doesn't want to be stopped. [When in doubt, say nothing](Reading-and-Focus.md#when-in-doubt-say-nothing)
+
 ## Open
 
 Not decided yet, with the arguments so far:

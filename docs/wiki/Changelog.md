@@ -3,6 +3,7 @@
 Newest first.
 
 ## 2 January 2027
+- **preview.33**: a new page about [reading, listening and focus](Reading-and-Focus.md). New parts: [profiles](Browser-Shell.md#profiles), [filling in forms](Browser-Shell.md#filling-in-forms), [memory used by sites](Browser-Shell.md#memory-used-by-sites), [before you leave](Browser-Shell.md#before-you-leave), [letters that take more than one key](Web-Compatibility.md#letters-that-take-more-than-one-key), [pasting with formats](Web-Compatibility.md#pasting-with-formats), and what a scan taught us about [the guard at the door](Processes-and-Sandbox.md#reviews-that-we-do-ourselves). Decisions 47 to 49.
 - **preview.32**: [PDF files in a tab](Browser-Shell.md#pdf-files-in-a-tab), [spelling](Browser-Shell.md#spelling), [subtitles](Media.md#subtitles), [a film in a small window](Media.md#a-film-in-a-small-window), [messages from sites](Networking-Cookies-and-Storage.md#messages-from-sites), [passkeys](Networking-Cookies-and-Storage.md#passkeys), [what a site may do](Networking-Cookies-and-Storage.md#what-a-site-may-do), [WebGPU, which is off](WebGL-on-wgpu.md#webgpu-which-is-off), and [pins on the taskbar](Build-and-Releases.md#a-pin-that-outlives-its-version). Decisions 44 to 46.
 - The [roadmap](Roadmap.md) and the lists of what is missing lost what is done.
 

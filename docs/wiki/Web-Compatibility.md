@@ -89,6 +89,14 @@ A related story, since it shows how three faults hide each other. In a web based
 
 One key at a time never showed the fault in full. You have to type at the speed of a person.
 
+### Letters that take more than one key
+
+Japanese, Chinese and accents on a Mac have something in common. The letter isn't there when the key is pressed. An input method shows something for the time being, and the finished word comes later, as a message of its own. Up to preview.32, text fields of pages lost that last message, so the word vanished. It was repaired in preview.33, as were characters that need the Option key on a Mac, which [@fgvilches](https://github.com/sanderlingbrowser/sanderling/pull/31) found and mended. Who tests only with an English keyboard doesn't notice either.
+
+### Pasting with formats
+
+Since preview.33, headings, lists, links and tables keep their look when they are pasted into an editor that leaves pasting to the browser. What comes from the clipboard was written by another site. So [only known elements, attributes and styles](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-script/dom/clipboard/clean_html.rs) get through, and scripts, hidden text and tracking pictures don't.
+
 ## Acid tests
 
 Acid2 passes, and Acid3 gives 100 of 100. The other large browsers give 96, because the web's rules have changed in four places since 2008 and they follow the new ones. We follow the old ones there, on all sites. That was a choice for the sake of a nice number, made knowingly, with no site known to be affected. We say so wherever the number appears. The four rules are in the [list of limits](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/README.md).
@@ -115,7 +123,6 @@ In the order of how often sites stumble over it, by our estimate:
 1. **Animations in SVG files** that are used as pictures.
 2. **Dragging out of a page**, into another frame, window or program, and dragging selected text.
 3. **`::first-line`**, parts of ruby and of masks, and a number of smaller selectors and properties.
-4. **Pasting formatted text** into editors that don't handle it themselves.
-5. **Sync in the background**, the part of service workers that is missing.
+4. **Sync in the background**, the part of service workers that is missing.
 
 Beyond features there are single sites. If you want a task with a clear end, open one that you use, compare it with Chrome, and [report or fix](https://github.com/sanderlingbrowser/sanderling/blob/main/CONTRIBUTING.md) the first difference.
