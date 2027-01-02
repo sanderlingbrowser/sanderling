@@ -42,7 +42,18 @@ jobs:
           binary=$(find release -type f -name sanderling -print -quit)
           test -x "$binary"
           lscpu | grep 'Model name'
-          xvfb-run -a python3 tools/agent_cost.py "$binary" --build 0.2.0-linux-x64 --runs 5 | tee cold.jsonl
+          nproc
+          # Alternate order to spread first-run costs between conditions.
+          for pair in {1..6}; do
+            order="default one"
+            if (( pair % 2 == 0 )); then order="one default"; fi
+            for variant in $order; do
+              (
+                if [[ "$variant" == one ]]; then export LP_NUM_THREADS=1; fi
+                xvfb-run -a python3 tools/agent_cost.py "$binary" --build "0.2.0-linux-x64-$variant-$pair" --runs 1
+              ) | tee -a cold.jsonl
+            done
+          done
       - uses: actions/upload-artifact@v4
         if: always() && hashFiles('cold.jsonl') != ''
         with:
