@@ -1,0 +1,90 @@
+name: Compare one sealed browser with its own filter index installed or absent
+on:
+  push:
+    branches: [bench/pr9-package-proof33]
+    paths: [.github/workflows/measure-pr9-installed-lists33.yml, tools/measure_pr9_installed_lists33.py]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        worker: [1, 2, 3]
+    env:
+      SANDERLING_USAGE: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: |
+            tools
+            tests
+            metrics
+            pages
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ab78daef3f912a43a65c4b240ba32f567aae01fc
+          path: source
+          sparse-checkout: |
+            lists
+            packaging
+          persist-credentials: false
+      - name: Install the pinned ELF, both original lists and sealed image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir package results
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18452189888/zip" > package.zip
+          echo '4423ea386c7845330d6fe3f77f7704c76b5a920f1cfaa829f99bcc6d2cc5ddc8  package.zip' | sha256sum -c -
+          unzip -qo package.zip -d package
+          test "$(cat package/revision.txt)" = "$(git -C source rev-parse HEAD)"
+          (cd package && sha256sum -c builds.sha256 && sha256sum -c filter-image.sha256)
+          (cd source && sha256sum -c ../package/inputs.sha256)
+          cmp package/lists/easylist.txt source/lists/easylist.txt
+          cmp package/lists/easyprivacy.txt source/lists/easyprivacy.txt
+          cp -r source/lists/. package/lists/
+          chmod +x package/sanderling
+          mkdir package/extensions
+          cp source/packaging/extensions.txt package/extensions/README.txt
+          cp package/{revision.txt,builds.sha256,filter-image.sha256,inputs.sha256} results/
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends strace libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+      - name: Run 12 balanced pairs per original page and observe actual ad blocking
+        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -uB harness/tools/measure_pr9_installed_lists33.py ${{ matrix.worker }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr9-installed-list-worker-${{ matrix.worker }}
+          path: results/
+          if-no-files-found: error
+          retention-days: 14
+  summarize:
+    needs: measure
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            tools
+            pages
+            tests
+            metrics
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: receipts
+          pattern: pr9-installed-list-worker-*
+      - run: python3 -B tools/measure_pr9_installed_lists33.py review receipts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pr9-installed-list-comparison
+          path: receipts/paired-index-summary.json
+          if-no-files-found: error
+          retention-days: 14
