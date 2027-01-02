@@ -2,7 +2,7 @@ name: Validate sealed filter indexes and fallback in the actual Linux package
 on:
   push:
     branches: [bench/pr9-sealed-proof33]
-    paths: [.github/workflows/verify-pr9-sealed-image33.yml]
+    paths: [.github/workflows/verify-pr9-sealed-image33.yml, tools/verify_pr9_filter_image33.py]
 permissions:
   actions: read
   contents: read

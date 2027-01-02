@@ -21,6 +21,8 @@ OUT = Path("results").resolve()
 ROOT = Path("cases").resolve()
 NAMES = ("easylist.txt", "easyprivacy.txt")
 FILE = "compiled-v1.bin"
+# EasyList intentionally exempts generic cosmetic rules on 127.0.0.1 and localhost.
+HOST = "127.0.0.2"
 ADDED = b"\n/sanderling-proof-original.js$script\n##.sanderling-proof-box\n"
 PAGE = b"""<!doctype html><meta charset="utf-8"><style>
 body{margin:0;background:#234}div{width:45px;height:21px;background:#ed3}
@@ -145,7 +147,7 @@ def app(root):
 
 def observe(root, server, *, traced=False):
     case = root.name
-    url = f"http://127.0.0.1:{server.server_port}/fixture"
+    url = f"http://{HOST}:{server.server_port}/fixture"
     command = [app(root),"--measure",url]
     if traced:
         trace_folder = OUT/("trace-"+case)
@@ -212,7 +214,7 @@ def frame(root, url):
 
 def main():
     prepare()
-    with HTTPServer(("127.0.0.1",0),Page) as server:
+    with HTTPServer((HOST,0),Page) as server:
         server.hits=[]
         threading.Thread(target=server.serve_forever,daemon=True).start()
         try:
@@ -221,7 +223,7 @@ def main():
             for mode in CASES:
                 paths.append(observe(ROOT/mode,server,traced=True))
                 save("reader-paths.json", paths)
-                frames[mode]=frame(ROOT/mode, f"http://127.0.0.1:{server.server_port}/fixture")
+                frames[mode]=frame(ROOT/mode, f"http://{HOST}:{server.server_port}/fixture")
                 save("frames.json",frames)
             for answer in ANSWERS:
                 require(len({frames[m] for m in CASES if CASES[m]==answer})==1,f"{answer} frame mismatch")

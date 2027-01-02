@@ -2,7 +2,7 @@ name: Verify installed filter rules and fallback in the same native executable
 on:
   push:
     branches: [bench/pr9-bundled-proof33]
-    paths: [.github/workflows/verify-pr9-filter-image33.yml]
+    paths: [.github/workflows/verify-pr9-filter-image33.yml, tools/verify_pr9_filter_image33.py]
 permissions:
   actions: read
   contents: read
