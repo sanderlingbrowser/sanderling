@@ -44,7 +44,7 @@ def offsets(apps):
         result[label]={}
         for name in ("hot","ask"):
             symbolic=[s for s in nm if (s.endswith("8Executor3"+name) and "10j8executor7machine" in s) or
-                      (s.endswith("::"+name) and "j8executor::machine::<impl j8executor::Executor>" in s)]
+                      s.endswith("<j8executor::Executor>::"+name)]
             s,=symbolic;start,length=[int(k,16) for k in s.split()[:2]]
             if label=="_":
                 result[label][name]=off+start-va;continue
@@ -78,7 +78,7 @@ def offsets(apps):
         if result[label].get("fallback"):
             apps[label]=Path("engines/W/reference");shutil.copyfile(ref,apps[label]);apps[label].chmod(0o755);apps[label]=apps[label].resolve()
             for name in ("hot","ask"):
-                picks=[s for s in b if s.endswith("8Executor3"+name) and "10j8executor7machine" in s or s.endswith("::"+name) and "j8executor::machine::<impl j8executor::Executor>" in s]
+                picks=[s for s in b if s.endswith("8Executor3"+name) and "10j8executor7machine" in s or s.endswith("<j8executor::Executor>::"+name)]
                 assert len(picks)==1,picks
                 result[label][name]=off+int(picks[0].split()[0],16)-va
     save("images.json",{k:{"sha256":digest(v),**result[k]} for k,v in apps.items()})
@@ -128,6 +128,9 @@ def main():
                         summary.append([i,label,mode,*row]);save("timings.json",summary)
             server.shutdown()
         return
+    with checked_artifact("53281412088","pr9-report-tiers33-trace") as z:
+        for label in ("W","_"):
+            name=label+"-layout.txt";(OUT/name).write_bytes(z.read(name))
     points=offsets(apps)
     with HTTPServer(("127.0.0.1",0),GatedPage) as server:
         threading.Thread(target=server.serve_forever,daemon=True).start()

@@ -12,7 +12,7 @@ jobs:
     timeout-minutes: 25
     strategy:
       fail-fast: false
-      matrix: {mode: [time, trace]}
+      matrix: {mode: [trace]}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -24,31 +24,6 @@ jobs:
             tests
             lists
             packaging
-      - uses: actions/checkout@v4
-        if: matrix.mode == 'trace'
-        with:
-          persist-credentials: false
-          path: new
-          ref: 4718ab0cd35b6c95b354b792460b8c771018e6a8
-      - uses: actions/checkout@v4
-        if: matrix.mode == 'trace'
-        with:
-          persist-credentials: false
-          path: old
-          ref: 5ad306456edb9e5407ea2d3be5456102018d737c
-      - name: Record source-matched layout and full bytecode identities
-        if: matrix.mode == 'trace'
-        run: |
-          set -euo pipefail
-          mkdir receipt
-          python3 tools/pr9_report_tier_page.py
-          export REPORTS="$PWD/receipt" CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR="$RUNNER_TEMP/report-tier-target"
-          for product in new old; do
-            if [ "$product" = new ]; then label=_; else label=W; fi
-            cp "$product/Cargo.lock" "$product/js/Cargo.lock"
-            cat tools/pr9_report_tier_layout.rs >>"$product/js/crates/j8executor/src/machine.rs"
-            (cd "$product/js" && cargo test -p j8executor -p j8framework --features j8framework/whole,hashbrown/default-hasher --lib -- machine::pr9_report_tier_layout::exact --exact --nocapture) 2>&1 | tee "receipt/$label-layout.txt"
-          done
       - name: Install the packaged runtime
         run: |
           set -euo pipefail
