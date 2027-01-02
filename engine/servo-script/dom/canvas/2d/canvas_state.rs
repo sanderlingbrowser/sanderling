@@ -447,8 +447,12 @@ impl CanvasState {
     }
 
     pub(super) fn set_image_key(&self, image_key: ImageKey) {
+        // Sanderling: also while the canvas is empty. It can be given a size later, and the page then
+        // waits for a picture that never comes if its key was not told.
         // Flushing is not required for correctness, but optimization heuristics for heavy command.
-        self.send_canvas_command_immediate(CanvasCommand::SetImageKey(image_key));
+        self.buffered_sender
+            .send_immediate(CanvasCommand::SetImageKey(image_key))
+            .unwrap();
     }
 
     pub(super) fn get_missing_image_urls(&self) -> &DomRefCell<Vec<ServoUrl>> {
