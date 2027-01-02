@@ -569,6 +569,17 @@ impl<'scope> Scope<'scope, '_> {
         Ok(false)
     }
 
+    /// The length the original Object.keys would return if its private cache already has the names.
+    pub fn cached_object_keys_length(&self, callee: Value<'scope>, value: Value<'scope>) -> Option<u32> {
+        let original = (*self.context.object_keys.get())?;
+        let object = value.as_object()?;
+        if Value::from(original).bits() != callee.bits() || !object.has_ordinary_properties() || object.get().owner() != self.mc.owner() {
+            return None;
+        }
+        let names = self.context.known_shapes.names(self.mc, object.props().shape_id()?)?;
+        names.get().length_near()
+    }
+
     /// The array of the names of an object's own enumerable properties, if it is one that [`Scope::own_enumerable_names`] knows them of. Others with
     /// the same names may get the same array: no script may.
     pub fn own_enumerable_array(&self, o: JsObject<'scope>) -> Option<JsObject<'scope>> {

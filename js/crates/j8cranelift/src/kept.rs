@@ -778,7 +778,8 @@ fn mark(bytes: &[u8]) -> Option<Digest> {
     let program = PROGRAM.get_or_init(|| {
         let file = fs::metadata(std::env::current_exe().ok()?).ok()?;
         let written = file.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
-        let text = std::format!("{} {} {} {}", env!("CARGO_PKG_VERSION"), file.len(), written.as_nanos(), target()?);
+        // Raw per-script files can outlive the executable. Distinguish the helper-table ABI even when an update preserves file metadata.
+        let text = std::format!("{} {} {} {} {}", env!("CARGO_PKG_VERSION"), file.len(), written.as_nanos(), target()?, size_of::<Helpers>());
         Some(Sha256::digest(text).into())
     });
     Some(Sha256::new().chain_update((*program)?).chain_update(bytes).finalize().into())
