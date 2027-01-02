@@ -1,0 +1,14 @@
+name: Build PR 9 direct local accumulator register update
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/build-pr9-regupdate33.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '33'
+      revision: 7349e5eca3e490e0616e2be5e71dd8c0f09515b3
+      artifact: linux-pr9-regupdate33
