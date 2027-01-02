@@ -93,6 +93,18 @@ One key at a time never showed the fault in full. You have to type at the speed 
 
 Japanese, Chinese and accents on a Mac have something in common. The letter isn't there when the key is pressed. An input method shows something for the time being, and the finished word comes later, as a message of its own. Up to preview.32, text fields of pages lost that last message, so the word vanished. It was repaired in preview.33, as were characters that need the Option key on a Mac, which [@fgvilches](https://github.com/sanderlingbrowser/sanderling/pull/31) found and mended. Who tests only with an English keyboard doesn't notice either.
 
+### A mask for a number
+
+Many forms put a phone or card number in order while you type: the script hears of a letter, and writes the whole text anew. Up to preview.33 some sites then missed the change and didn't save it. The same happened in some large text boxes. It is repaired in 0.2.
+
+### Animations that stood still
+
+The painter asked for the next frame only if the last one looked different. That saves work, and it is wrong: an animation can have two equal frames in a row, at its turning point or before it begins. If nothing else moved on the page, it stopped for good there. Something else nearly always moves on large sites, so few noticed. Since 0.2, a page says [whether it needs another frame](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/README.md), whatever the last one looked like.
+
+### New in the standards
+
+0.2 brought several parts of the platform that are young or that Servo didn't have: menus and dialogs that [come and go with an animation](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/stylo/servo/animation.rs) (`@starting-style`), styles as [objects with units](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-script/dom/css/cssnumericvalue.rs) (CSS Typed OM), the layout of formulas (MathML Core), [observables](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-script/dom/observables/mod.rs), registries of custom elements for a part of a page, and ways to put HTML into a page that [clean it first](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-script/dom/security/html_insertion.rs), also as a stream. [engine/README.md](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/README.md) says for each what differs from the standard.
+
 ### Pasting with formats
 
 Since preview.33, headings, lists, links and tables keep their look when they are pasted into an editor that leaves pasting to the browser. What comes from the clipboard was written by another site. So [only known elements, attributes and styles](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-script/dom/clipboard/clean_html.rs) get through, and scripts, hidden text and tracking pictures don't.

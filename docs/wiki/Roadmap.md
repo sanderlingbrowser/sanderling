@@ -8,7 +8,7 @@ This page describes plans. Where work has begun but isn't in a public version, i
 
 | Version | Means | Done when |
 |---|---|---|
-| **0.2** | A second browser for anyone, that needs neither a folder nor a settings file | The broken sites that we can fix are fixed, and it holds up in daily use on Windows, the Mac and Linux |
+| **0.2**, out since 2 January 2027 | A second browser for anyone, that needs neither a folder nor a settings file | It is out. What people report from daily use on Windows, the Mac and Linux comes next |
 | **1.0 RC1** | Everything that 1.0 will have. After that, only repairs | The list below is done |
 | **1.0** | The warning "not for banking" goes away | A candidate has held up for two weeks |
 

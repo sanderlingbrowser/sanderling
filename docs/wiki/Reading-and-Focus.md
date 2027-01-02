@@ -1,6 +1,6 @@
 # Reading, listening and focus
 
-Three things came with preview.33 that belong together: a mode that shows a story as a book, a voice that reads aloud, and a mode that asks whether a page still belongs to your homework. Two of them rest on trained models. Those run on your own computer.
+Three things came with preview.33 that belong together. Read Mode shows a story as a book, Listen Mode reads aloud, and Focus Mode asks whether a page still belongs to your work. Two of them rest on trained models. Those run on your own computer. In preview.33 the last two were called "Read aloud" and "Homework mode".
 
 ## Models that are fetched when they are used
 
@@ -8,18 +8,42 @@ A browser sees what people read, what they have read to them and what they work 
 
 The models aren't in the installer either, as most people will never use all of them:
 
-| For | Model | Made by | Licence | Download |
+| For | Model | Made by | Licence of the weights | Download |
 |---|---|---|---|---|
-| Reading aloud | [Phonon 31M, English](https://huggingface.co/gradium/phonon-31m-en) | Gradium | Apache 2.0 | 66 MB |
-| Homework mode | [bge-small-en-v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5) | BAAI | MIT | 34 MB |
-| [Avatars](Browser-Shell.md#profiles) | Five, which the [release notes](https://github.com/sanderlingbrowser/sanderling/releases/tag/v0.1.0-preview.33) name | | | 491 MB |
+| Listen Mode | [Phonon 31M, English](https://huggingface.co/gradium/phonon-31m-en) | Gradium | Apache 2.0 | 66 MB |
+| Focus Mode | [bge-small-en-v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5) | BAAI | MIT | 34 MB |
+| Focus Mode, if you say what you work on | [Moonshine Base, English](https://huggingface.co/UsefulSensors/moonshine-base) | Moonshine AI | MIT | 63 MB |
+| [Avatars](Browser-Shell.md#profiles), six files | [MiniT2I](https://huggingface.co/lox9973/MiniT2I-B-16-MF-compact) draws a picture | its authors, made compact by lox9973 | MIT, says its page | 500 MB together |
+| | [FLAN-T5 small](https://huggingface.co/google/flan-t5-small) reads the words | Google | Apache 2.0 | |
+| | [TripoSR](https://huggingface.co/stabilityai/TripoSR) makes it solid | Stability AI and Tripo AI | MIT | |
+| | [DINO](https://huggingface.co/facebook/dino-vitb16) looks at the picture | Meta | Apache 2.0 | |
+| | [A check for adult pictures](https://huggingface.co/Marqo/nsfw-image-detection-384) | Marqo | Apache 2.0 | |
+| | [TinyCLIP](https://huggingface.co/wkcn/TinyCLIP-ViT-8M-16-Text-3M-YFCC15M), a check for people | Microsoft | MIT | |
+
+All are openly published. What they learned from often isn't: for the voice, the hearing and the check for adult pictures, nobody outside can say what the model has seen, and we can't either.
+
+Two more are our own and small enough to be in the program: one for the [new tab](Scenes-from-Text.md#understanding-the-answer), and one for the welcome page, below.
 
 Each is fetched once, after you have started the feature and been asked ([model_files.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/src/model_files.rs)).
 
 - **They come from our own releases** on GitHub and not from the site of the makers, which then doesn't learn who uses what. GitHub sees the network address, as with every download, and which file it is.
 - **The program knows the size and the SHA-256 of each file.** Other bytes are thrown away. A file gets its name only when it is whole and right.
 
-What runs them is Rust. The network behind the homework mode needs few kinds of sums, so [one file of ours](https://github.com/sanderlingbrowser/sanderling/blob/main/focus/src/model.rs) has them all, with about 450 lines. It keeps its numbers with 8 bits, each row with a scale of its own, in a quarter of the published size. For the voice we took two crates of others, and cut away what we don't use.
+What runs them is Rust. The network behind Focus Mode needs few kinds of sums, so [one file of ours](https://github.com/sanderlingbrowser/sanderling/blob/main/focus/src/model.rs) has them all, with about 450 lines. It keeps its numbers with 8 bits, each row with a scale of its own, in a quarter of the published size. For the voice we took two crates of others, and cut away what we don't use.
+
+### We recorded what leaves the computer
+
+Its AI runs on your computer. No account and no key. What you tell its AI stays there.
+
+To check that sentence, we let a late build of 0.2 run on Linux in a container without any network. A small program there played the whole internet. It answered every name, accepted every connection, opened the encryption with a test certificate, and wrote everything down. Then we used the welcome page, the question on the new tab, Focus Mode with and without the microphone, Listen Mode and the avatars, always with unusual words such as "zebrafinch". Afterwards we searched the record for these words. They were in no name, no address and no request. The AI functions had contacted one place, our release files, and only after a click.
+
+This is about the AI functions and not about the whole browser. The address bar, searches and forms send what you type, as they have to. And once a day the browser says [that it is in use](Browser-Shell.md#counting-users-without-knowing-them).
+
+### Fewer bits
+
+Models are published with more precision than they need for running. We keep the large tables with 8 bits for a number. Each row has a scale of its own, because one row with a single large number would otherwise take the precision from all the others.
+
+The models for avatars go further. Groups of 64 numbers share a smallest value and a step. Most of the numbers then take 4 bits, and the set shrinks to a third. Before writing a group, the packing tries several ranges, because cutting off one far number often makes the other 63 better. The model that draws pictures didn't stand 4 bits. It drew specks. With 6 bits they were gone, and so it has 6.
 
 ## Read Mode
 
@@ -61,9 +85,9 @@ The voice gets its text from the checked story, not from the page with the book.
 - **What isn't read aloud:** code, tables, captions and the numbers of footnotes.
 - **What is kept:** the last 500 places, encrypted like the history. Private windows keep none, and clearing the history clears them.
 
-## The voice
+## Listen Mode
 
-A right click on selected text offers Read aloud, and [Read Mode](#read-mode) has a loudspeaker. The voice is called Juniper, and four others are in the settings.
+A right click on selected text offers Listen Mode, and [Read Mode](#read-mode) has a loudspeaker. The voice is called Juniper, and four others are in the settings.
 
 **Choosing it.** We compared open voices by how people had rated them without knowing which was which, and by size. The one we took was both good and small. Its English version has the Apache 2.0 licence. Its other languages have a licence that forbids commercial use, so Sanderling speaks only English for now, and the button is missing on stories in other languages.
 
@@ -84,9 +108,9 @@ flowchart LR
 
 **A rule from before the first line of code:** nothing starts to speak by itself.
 
-## The homework mode
+## Focus Mode
 
-Somebody says what they work on, in their own words. When a page looks like something else, the browser asks. There are three answers: back to work, take five minutes, and yes, it's for my work. Nothing is blocked.
+Somebody says what they work on, in their own words, typed or spoken. When a page looks like something else, the browser asks. There are three answers: back to work, take five minutes, and yes, it's for my work. Nothing is blocked.
 
 ### Not a list of bad sites
 
@@ -116,8 +140,20 @@ A page can say anything about itself, and a page that claims to be about rocket 
 
 Judging takes 20 to 70 milliseconds on a busy cloud machine, on a thread of its own, 0.7 seconds after the title has settled. Pages never wait for it. The model is loaded when the mode starts, and let go when it ends.
 
+### When you say it instead
+
+Since 0.2 there is a button with a microphone ([listening.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/src/listening.rs)). It opens the microphone only when you press it, and closes it after a pause of 1.8 seconds, when the page is out of sight, or after half a minute. The sound stays in memory and is gone once it is text.
+
+One fault looked like a bad model. With a second of silence before the words, it often heard nothing at all: in 16 of 30 recordings. Without the silence, in none. So we now cut the sound to 0.3 seconds around what was said.
+
+## The welcome page
+
+A new installation asks one question: what would make the web better for you? The answer becomes settings, each with a switch that can be turned back.
+
+The model for that is 164 KB of JavaScript in the page. We trained it on sentences that a script puts together, which takes half a minute. On 30 fresh sentences it understood 21 exactly. That is why it never acts alone: it proposes, and the switches show what it understood. The browser looks at the words once more, to see whether somebody needs help, and forgets them.
+
 ## What is left
 
-- **Other languages.** The voice and the homework mode understand English. The voice's makers offer others, under a licence that we can't use.
+- **Other languages.** All of these understand English only. The voice's makers offer others, under a licence that we can't use.
 - **Times on ordinary computers.** Ours are from cloud machines with four cores.
-- **Wrong questions.** The homework mode was tuned on English titles for a few kinds of work. [Reports](https://github.com/sanderlingbrowser/sanderling/issues/new/choose) help most.
+- **Wrong questions.** Focus Mode was tuned on English titles for a few kinds of work. [Reports](https://github.com/sanderlingbrowser/sanderling/issues/new/choose) help most.

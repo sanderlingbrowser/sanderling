@@ -61,7 +61,7 @@ If the version for Intel runs translated on Apple silicon, its next update is th
 
 ## Updates
 
-The copy from the Windows setup program updates itself, and since preview.27 the Mac app and the AppImage do too ([updater/](https://github.com/sanderlingbrowser/sanderling/blob/main/updater/README.md)). Every four hours it asks for one small file, the same for everybody, with no information about who asks. This file is signed with a key that isn't on any server. It names a version, its size and its hash. Only then is the package fetched and compared, unpacked next to the running version, and used at the next start.
+The copy from the Windows setup program updates itself, and since preview.27 the Mac app and the AppImage do too ([updater/](https://github.com/sanderlingbrowser/sanderling/blob/main/updater/README.md)). Every hour it asks for one small file, the same for everybody, with no information about who asks. This file is signed with a key that isn't on any server. It names a version, its size and its hash. Only then is the package fetched and compared, unpacked next to the running version, and used at the next start.
 
 Some decisions in there:
 

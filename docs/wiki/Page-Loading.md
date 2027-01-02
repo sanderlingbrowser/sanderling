@@ -82,6 +82,23 @@ People stay over a link for some tenths of a second before they click. Fetching 
 
 It only works within one site, never for links with parameters, and never in private windows. What is kept on disk is ten numbers that say nothing about where you were. With a server that takes 0.2 s to answer, the time from pressing the button to the new page fell from 0.77 to 0.62 s.
 
+### On preparing the whole page, which is off
+
+Fetching a page early saves the way to the server. Most of the wait after a click is the work that comes then. So there is an experiment that loads the whole page out of sight, in a tab that nobody sees, and the click only has to show it ([next_page](https://github.com/sanderlingbrowser/sanderling/blob/main/src/next_page/mod.rs)). The idea isn't new, and other browsers prepare pages too. Ours is off. Who wants to try it writes `"prepare_pages": true` into `settings.json`.
+
+Here a small model guesses whether a click comes, from the movement of the mouse. It has 142 numbers, and was trained on public recordings of 120 people. Where the link is on the page and how large it is added nothing, and so we left that out.
+
+| On those recordings | Clicks that found their page ready | Pages prepared for nothing, per click |
+| --- | --- | --- |
+| The rule above, by time over the link | 69 % | 0.25 |
+| The model | 98 % | 0.28 |
+
+From the press of the button until text shows, with a server that answers after 0.2 seconds, medians of three: a long encyclopedia article fell from 975 to 550 ms, and a page of documentation from 308 to 193. Preparing the article cost 1.2 seconds of processor time and 104 MB.
+
+**A page that nobody has opened must not do anything.** This was most of the work ([prepared.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-net/prepared.rs)). Only plain links within the same site count. The cookies that the page gets are its own, nothing it loads goes into the cache, and whatever could change something on a server waits for the click. Without one, all of it is thrown away. Requests say what they are, with `Sec-Purpose: prefetch;prerender`. There is one such page at a time, for at most 30 seconds, and none on battery, where data costs money, or with less than 2 GB of free memory.
+
+To turn it on, it has to prove itself outside of recordings. The gain is real and so is the cost: a page for nothing with every fourth click.
+
 ### On finishing the last page
 
 One process without any rights waits for the next site ([a spare process](Processes-and-Sandbox.md)), which saves about 30 ms on Linux for 7 to 15 MB. And WebRender compiles its most used shaders while there is no page yet ([warm_up.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/webrender/src/renderer/warm_up.rs)). Without that the first page waits for them, for 0.1 s with a warm driver cache and up to seconds without.

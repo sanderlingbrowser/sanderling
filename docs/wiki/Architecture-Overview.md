@@ -74,8 +74,9 @@ Then everything repeats, for each change, at best within a few milliseconds.
 | `passkeys/` | 1,000 | Windows' passkeys |
 | `authenticator/` | 5,000 | Passkeys on Linux and macOS |
 | `pdf/` | 2,400 | Reads PDF files for the viewer, and fills in forms |
-| `voice/` | 2,000 | Reads aloud |
-| `focus/` | 1,000 | Judges pages for the homework mode |
+| `voice/` | 2,000 | Listen Mode |
+| `film/` | 3,800 | Traces the light for the scene of the new tab |
+| `focus/` | 1,000 | Judges pages for Focus Mode |
 | `imagine/`, `policy/` | 3,300 | Avatars from words, and what they don't show |
 | `notifications/` | 1,200 | Notifications through each system |
 | `push/`, `push-relay/` | 1,000 | Messages from sites, and the server for them |

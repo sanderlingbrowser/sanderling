@@ -158,8 +158,17 @@ A decision is only written down once something depends on it. "Chosen" means tha
 ### 48. A profile is a folder and a process
 **Instead of** several people in one browser process. **Because** what isn't in the process can't be mixed up. **Cost:** two open profiles take about the memory of two browsers. [Profiles](Browser-Shell.md#profiles)
 
-### 49. The homework mode asks and doesn't block
+### 49. Focus Mode asks and doesn't block
 **Instead of** a list of forbidden sites. **Because** the same site has both work and play, and a model is sometimes wrong. **Cost:** it stops nobody who doesn't want to be stopped. [When in doubt, say nothing](Reading-and-Focus.md#when-in-doubt-say-nothing)
+
+### 50. How somebody feels is never written down
+**Instead of** keeping it, to know people better over time. **Because** how somebody feels is nobody's business, and what isn't stored can't leak. **Cost:** the new tab begins anew each day. [Understanding the answer](Scenes-from-Text.md#understanding-the-answer)
+
+### 51. Scenes are descriptions and not pictures
+**Instead of** a collection of photographs or films. **Because** a description is small, sharp on every screen and new each time, and it can't do anything. **Cost:** seconds of work for the graphics card, and a poorer picture without one. [Scenes from text](Scenes-from-Text.md)
+
+### 52. Memory is shown by site and not by tab
+**Instead of** a number for each tab. **Because** tabs of a site can share a process, and the number would be invented. **Cost:** with five tabs of one site, it doesn't say which one is heavy. [Memory used by sites](Browser-Shell.md#memory-used-by-sites)
 
 ## Open
 

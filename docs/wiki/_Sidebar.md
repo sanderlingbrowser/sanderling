@@ -5,6 +5,7 @@
 - [100% Rust](One-Hundred-Percent-Rust.md)
 - [Decision log](Decision-Log.md)
 - [What did not work](What-Did-Not-Work.md)
+- [Staying small](Staying-Small.md)
 - [Release history](Release-History.md)
 
 **Overview**
@@ -35,6 +36,7 @@
 - [AI agents](AI-Agents.md)
 - [The browser's parts](Browser-Shell.md)
 - [Reading and focus](Reading-and-Focus.md)
+- [Scenes from text](Scenes-from-Text.md)
 
 **Making it**
 - [Build and releases](Build-and-Releases.md)

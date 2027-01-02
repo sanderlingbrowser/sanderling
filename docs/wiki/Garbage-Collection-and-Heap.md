@@ -1,6 +1,6 @@
 # Garbage collection and the JavaScript heap
 
-The collector is our copy of paragc, the one j8 uses, in [js/vendor/paragc](https://github.com/sanderlingbrowser/sanderling/tree/main/js/vendor/paragc/src). It follows the Immix design: memory is divided into blocks of 32 KiB and lines of 256 bytes, new objects are placed one after the other into free lines, and objects in thinly used blocks are moved together, so that whole blocks can go back to the system.
+The collector is our copy of paragc, the one j8 uses, in [js/vendor/paragc](https://github.com/sanderlingbrowser/sanderling/tree/main/js/vendor/paragc/src). It follows the Immix design: memory is divided into blocks of 32 KiB and lines of 256 bytes, new objects are placed one after the other into free lines, and objects in thinly used blocks are moved together, so that whole blocks can go back to the system. For a shorter telling, there is [a post on the blog](https://github.com/sanderlingbrowser/sanderling/blob/main/docs/blog/04-moving-objects.md).
 
 ## Why objects move
 

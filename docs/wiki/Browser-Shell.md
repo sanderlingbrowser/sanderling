@@ -168,6 +168,16 @@ It isn't anonymous in every sense. The company that runs our server sees network
 
 If a page's process dies, the tab says so and offers to load it again. If the browser dies, the next start offers the tabs. A note about the crash stays on the computer. Nothing is sent by itself, which is good for privacy and bad for finding faults. We depend on people telling us.
 
+## Memory used by sites
+
+"Memory used by sites" in the menu opens a list of the open sites with the memory of their processes, since 0.2. The idea and the page are [by @Jahroots](https://github.com/sanderlingbrowser/sanderling/pull/30). It goes by site and not by tab, because that is the truth: tabs of a site can share a process, and any number for a single tab would be invented. It measures [only while the page is in view](https://github.com/sanderlingbrowser/sanderling/blob/main/src/memory_page/mod.rs). From there you can go to a tab, put it to sleep or close it, and a tab with something unsaved asks first. Which process belongs to which site comes from the engine, never from a page. Private windows are a browser process of their own, so this one knows nothing of them.
+
+## The new tab
+
+An empty tab asks how you are, and [makes a scene of the answer](Scenes-from-Text.md). Nobody has to answer. Typing goes to the address bar as ever, "Not now" is quiet until the next day, and a setting turns the question off.
+
+One word there opens a small to-do list ([todo.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/src/todo.rs)). It is a file next to the settings and nothing else: no page, extension or agent gets it. What is done stays until the end of the day, so that it can be taken back.
+
 ## Before you leave
 
 Pages can say that something on them isn't saved. Since preview.33 the browser asks before such a page goes ([leaving.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/src/browser/leaving.rs)). A page that may hold on to people will, so there are limits. It is heard only if you have clicked or typed in it, and one that doesn't answer within a second isn't waited for. Whoever closes the tab again means it.

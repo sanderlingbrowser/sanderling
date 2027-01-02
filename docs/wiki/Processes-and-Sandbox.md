@@ -131,6 +131,12 @@ None of this replaces a review by somebody else.
 
 The most useful lesson is about [the guard](#the-guard-at-the-door). All five findings of the scan of preview.30 that are rated High, and 25 of the 37 altogether, are about one case: an attacker has already taken over the process of a page. The browser then believed too much of what it said. We had checked who may send *which kind* of message, and too seldom whether the thing it was about belonged to the sender. All five are repaired in preview.33. Four of the 37 are open, none of them High.
 
+Two more scans followed, of preview.33 and of 0.2 before its release, with two and three findings. The [notes of 0.2](https://github.com/sanderlingbrowser/sanderling/releases/tag/v0.2.0) have them, and also what we found ourselves. Seven are open now, five Medium and two Low. Three lessons from them, all repaired in 0.2:
+
+- **A question must not be answerable by accident.** When a site wanted to open another app, we asked first. But an Enter that was meant for the page counted as "Open". The question was right, and the key was already on its way. Now Enter alone opens nothing.
+- **A click has to belong to somebody.** A page may save several files after you have used it. We had counted any click or key, even on the browser's own buttons. Now only what happens in the page itself counts.
+- **A name in a question is a promise.** A box that asks something carried the name of the page, also when a frame of another site had opened it. Such frames can't open these boxes any more, as the standard says.
+
 A scan by a machine is no replacement for people who look at it.
 
 ## What is left

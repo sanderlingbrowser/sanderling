@@ -29,6 +29,9 @@ Twenty-six crates, with changes in the most active files. The project hasn't don
 ### Drawing in a process of its own
 [It is written](Processes-and-Sandbox.md#helpers-that-know-one-thing) and off. Try it with `SANDERLING_DRAW_APART=1`. What it costs per frame on real graphics cards is the question to begin with.
 
+### The first scene without a graphics card
+The shader of the [new tab](Scenes-from-Text.md#what-is-left) is prepared on the window's thread. On a computer without a graphics card that takes 6 to 7 seconds, and the window stands still. A second context on another thread, which shares its programs with the first, is where we would begin.
+
 ## Medium
 
 ### Hit testing and painting without the whole page
@@ -63,8 +66,6 @@ Pages are printed [as pictures](Browser-Shell.md#printing-and-pdf). Layout in Se
 - Fonts that were removed from `document.fonts` are still used.
 - `AudioWorklet`. The older `ScriptProcessorNode` is there.
 - An analyser that gets the sound of a media element. Visualizers show a flat line.
-- Pasting with formatting into rich text boxes.
-- Undo in plain text fields.
 - `chrome.windows.create` should open a window.
 
 [engine/README.md](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/README.md) lists the known limits of each part, and is always more complete than this list.
