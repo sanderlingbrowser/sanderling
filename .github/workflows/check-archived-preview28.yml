@@ -87,6 +87,10 @@ jobs:
           cargo test --profile preview --locked "${test_args[@]}" --no-run --message-format=json > "$RUNNER_TEMP/test-builds.jsonl"
           install -m 755 output/sanderling target/preview/sanderling
           cp -a lists target/preview/
+          if [[ -f output/filter-image.sha256 ]]; then
+            install -m 644 output/lists/compiled-v1.bin target/preview/lists/
+            (cd target/preview && sha256sum -c "$GITHUB_WORKSPACE/output/filter-image.sha256")
+          fi
           mkdir -p target/preview/extensions
           cp packaging/extensions.txt target/preview/extensions/README.txt
           xvfb-run -a -s '-screen 0 1440x1000x24' python3 - <<'PY'
@@ -115,5 +119,6 @@ jobs:
             output/builds.sha256
             output/inputs.sha256
             output/revision.txt
+            output/filter-image.sha256
           retention-days: 14
           if-no-files-found: error

@@ -18,6 +18,22 @@ PREVIEW33_INPUTS = {
     "profile": "570aac9e89838b72dc7472216a6597bfc586f5b1d7b31a3e8d74afe0653b0d51",
     "resources": PREVIEW28_INPUTS["resources"],
 }
+FILTER_IMAGE_PATH = "lists/compiled-v1.bin"
+FILTER_TEXT_PATHS = ("lists/easylist.txt", "lists/easyprivacy.txt")
+
+
+def verify_filter_image(source, binary, manifest, observed):
+    image = source["filter_image"]
+    check(source["sha256"] == binary and len(image["sha256"]) == 64 and image["bytes"] > 0,
+          "Invalid compiled-filter package pin")
+    files = {path: PREVIEW33_INPUTS["resources"][path] for path in FILTER_TEXT_PATHS}
+    files.update({"sanderling": binary, FILTER_IMAGE_PATH: image["sha256"]})
+    rows = [line.split() for line in manifest.decode("ascii").splitlines()]
+    check(sorted(rows) == sorted([value, path] for path, value in files.items()) and
+          observed == {"bytes": image["bytes"], "files": files},
+          "Compiled filter image or its source inputs differ")
+
+
 REVISIONS33 = {
     "=": "d28cb123b664d03b5e10cfb15fb4de383571714f",
     "_": "4718ab0cd35b6c95b354b792460b8c771018e6a8",
@@ -83,6 +99,16 @@ def verify_receipts(receipts, builds):
     check(builds["spec"]["builds"]["3"] == PUBLISHED33 and builds["hashes"]["3"] == PUBLISHED33["sha256"]
           and parse(receipts["3-release.json"]) == dict(source=PUBLISHED33, resources=PREVIEW33_INPUTS["resources"]),
           "Preview 33 shipped browser and data")
+    images = {k: v for k, v in builds["spec"]["builds"].items() if "filter_image" in v}
+    if images:
+        staged = parse(receipts["filter-images.json"])
+        check(set(staged) == set(builds["hashes"]), "Missing staged filter checks")
+        for label, image in staged.items():
+            if label in images:
+                verify_filter_image(images[label], builds["hashes"][label],
+                                    receipts[label+"-filter-image.sha256"], image)
+            else:
+                check(image is None, "Unexpected compiled filters in a control")
     for label in set(builds["hashes"]) & (REVISIONS33.keys() - {"3"}):
         inputs = [line.split() for line in receipts[label+"-inputs.sha256"].decode().splitlines()]
         check([PREVIEW33_INPUTS["lock"], "Cargo.lock"] in inputs and

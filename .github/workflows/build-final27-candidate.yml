@@ -26,6 +26,9 @@ on:
       whole_program_link:
         type: boolean
         default: false
+      bundle_filter_image:
+        type: boolean
+        default: false
       linux_profile:
         type: string
         default: ''
@@ -139,6 +142,20 @@ jobs:
           set -euo pipefail
           cmp target/profile/often.profdata <(xz -dc packaging/profile/linux.profdata.xz)
           sha256sum packaging/profile/linux.profdata.xz target/profile/often.profdata > output/selected-profile.sha256
+      - name: Package the compiled filters with the browser that generated them
+        if: inputs.bundle_filter_image
+        run: |
+          set -euo pipefail
+          test "$RELEASE" = 33
+          test "$(uname -m)" = x86_64
+          install -d output/lists
+          install -m 644 lists/{easylist,easyprivacy}.txt output/lists/
+          cd output
+          echo '5e7ce5b85bbead7c716f55c8ee1f56df58ad1c09c936efbd9ebc399dfa216552  lists/easylist.txt' | sha256sum -c -
+          echo '32dcf24e22c96b641ce7a18702334dd826151389bdc9f473cadc6e123985db58  lists/easyprivacy.txt' | sha256sum -c -
+          ./sanderling --compile-filter-lists "$PWD/lists"
+          test -s lists/compiled-v1.bin
+          sha256sum sanderling lists/{easylist.txt,easyprivacy.txt,compiled-v1.bin} > filter-image.sha256
       - name: Verify selected records and preserve them for the integration build
         if: inputs.check_executor_profile
         run: |
@@ -154,6 +171,7 @@ jobs:
             output/sanderling
             output/*.txt
             output/*.sha256
+            output/lists/
           if-no-files-found: error
           retention-days: 14
       - name: Preserve the native symbols for the exact measured text section
@@ -205,6 +223,10 @@ jobs:
           cargo test --profile preview --locked "${test_args[@]}" --no-run --message-format=json > "$RUNNER_TEMP/test-builds.jsonl"
           install -m 755 output/sanderling target/preview/sanderling
           cp -a lists target/preview/
+          if [[ -f output/filter-image.sha256 ]]; then
+            install -m 644 output/lists/compiled-v1.bin target/preview/lists/
+            (cd target/preview && sha256sum -c "$GITHUB_WORKSPACE/output/filter-image.sha256")
+          fi
           mkdir -p target/preview/extensions
           cp packaging/extensions.txt target/preview/extensions/README.txt
           xvfb-run -a -s '-screen 0 1440x1000x24' python3 - <<'PY'
@@ -234,5 +256,7 @@ jobs:
         if: always()
         with:
           name: ${{ inputs.artifact }}-test-logs
-          path: output/*.log
+          path: |
+            output/*.log
+            output/filter-image.sha256
           retention-days: 7

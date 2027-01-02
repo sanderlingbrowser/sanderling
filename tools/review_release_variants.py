@@ -48,6 +48,9 @@ def review(folder, name, workflow):
         for host in range(count):
             block = f"{group}-{host}"
             files = read_zip(folder / f"{name}-{block}.zip")
+            if "filter-images.json" in checked:
+                check(parse(files["filter-images.json"]) == parse(checked["filter-images.json"]),
+                      f"Transferred filter package differs on {block}")
             job = parse(files["job.json"])
             check(job["block"] == block and job["hashes"] == hashes and job["spec"] == spec,
                   f"Input mismatch {block}")

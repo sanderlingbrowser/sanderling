@@ -46,7 +46,7 @@ def checked_suites(path):
     return counts
 
 
-def evidence(builds, recoveries, folder):
+def evidence(builds, recoveries, folder, verified):
     result = {}
     for label, source in builds["spec"]["builds"].items():
         if label in ("W", "3"):
@@ -74,6 +74,12 @@ def evidence(builds, recoveries, folder):
                 check(z.read("revision.txt").decode().strip() == revision and
                       z.read("builds.sha256").decode().split() == [digest, "sanderling"], "Recovery binary " + label)
             outcome = {"build_run": run["id"], "recovery_run": rerun["id"], **receipt}
+        if "filter_image" in source:
+            from preview33_release import verify_filter_image
+            with ZipFile(path) as z, ZipFile(verified) as checks:
+                observed = json.loads(checks.read("filter-images.json"))[label]
+                verify_filter_image(source, digest, z.read("filter-image.sha256"), observed)
+            outcome["filter_image"] = source["filter_image"]
         outcome.update(revision=revision, sha256=digest, suites=checked_suites(path))
         result[label] = outcome
     return result
@@ -102,7 +108,7 @@ def main():
         for i in range(blocks * builds["spec"].get("cycles",1)):
             archive(folder, artifacts, f"{args.study}-{label}-{i}")
     result = review(folder, args.study, Path("."))
-    result["tests"] = evidence(builds,json.loads(args.manifest.read_bytes()),folder)
+    result["tests"] = evidence(builds,json.loads(args.manifest.read_bytes()),folder,artifact)
     Path("summary.json").write_text(json.dumps(result,indent=2)+"\n")
     Path("receipts.sha256").write_text("".join(sha256(p.read_bytes()).hexdigest()+"  "+p.name+"\n"
                                                for p in sorted(folder.glob("*.zip"))))

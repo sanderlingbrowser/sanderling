@@ -12,6 +12,7 @@ import sys
 from preview27_cohorts import PREVIEW27_INPUTS, PUBLISHED27
 from preview28_release import PREVIEW28_INPUTS, PUBLISHED28, REVISIONS28, verify_metadata
 from preview33_release import PREVIEW33_INPUTS, PUBLISHED33, REVISIONS33, verify_metadata as verify_metadata33
+from preview33_release import FILTER_IMAGE_PATH, FILTER_TEXT_PATHS, verify_filter_image
 
 import bench_engine
 import bench_images
@@ -109,6 +110,7 @@ def stage_binaries(spec, apps):
     stock, = [p for p in release.rglob("sanderling") if p.is_file()]
     check(digest(stock) == STOCK, "Unexpected released executable")
     hashes = {}
+    filter_images = {}
     for label, exe in apps.items():
         exe.parent.mkdir(parents=True)
         release_inputs = {}
@@ -159,6 +161,24 @@ def stage_binaries(spec, apps):
         for relative, expected in release_inputs.get("resources", {}).items():
             check(digest(exe.parent / relative) == expected, f"Resource mismatch for {label}: {relative}")
         hashes[label] = digest(exe)
+        data = spec["builds"].get(label, {})
+        image_path = exe.parent / FILTER_IMAGE_PATH
+        check(not image_path.exists(), f"Unexpected compiled filter image in base resources for {label}")
+        filter_images[label] = None
+        if "filter_image" in data:
+            check(label in REVISIONS33 and data["revision"] == REVISIONS33[label], "Unpinned filter build")
+            for name in FILTER_TEXT_PATHS:
+                check(digest(src / name) == digest(exe.parent / name), f"Packaged filter input differs: {name}")
+            shutil.copyfile(src / FILTER_IMAGE_PATH, image_path)
+            receipt = src / "filter-image.sha256"
+            observed = {name: digest(exe.parent / name) for name in (*FILTER_TEXT_PATHS, FILTER_IMAGE_PATH)}
+            observed["sanderling"] = hashes[label]
+            record = {"bytes": image_path.stat().st_size, "files": observed}
+            verify_filter_image(data, hashes[label], receipt.read_bytes(), record)
+            shutil.copyfile(receipt, OUT / f"{label}-filter-image.sha256")
+            filter_images[label] = record
+    if any(filter_images.values()):
+        save(OUT / "filter-images.json", filter_images)
     check(len(set(hashes.values())) == len(hashes), "Duplicate executable in cohort")
     save(Path("engines") / "hashes.json", hashes)
     save(OUT / "builds.json", dict(spec=spec, hashes=hashes, release_sha256=RELEASE_SHA))
@@ -205,6 +225,19 @@ def measure(spec, apps, block):
     hashes = json.loads(Path("engines/hashes.json").read_text())
     check(hashes == {k: digest(v) for k, v in apps.items()}, "Transferred executables differ")
     check(hashes["R"] == STOCK and hashes["W"] == PR_CONTROLS.get(spec["builds"]["W"]["revision"]), "Control executables differ")
+    if any("filter_image" in source for source in spec["builds"].values()):
+        images = {}
+        for label, exe in apps.items():
+            source = spec["builds"].get(label, {})
+            image = exe.parent / FILTER_IMAGE_PATH
+            texts = {name: digest(exe.parent / name) for name in FILTER_TEXT_PATHS}
+            if "filter_image" in source:
+                texts.update({"sanderling": hashes[label], FILTER_IMAGE_PATH: digest(image)})
+                images[label] = {"bytes": image.stat().st_size, "files": texts}
+            else:
+                check(not image.exists(), f"Compiled filters in control {label}")
+                images[label] = None
+        save(OUT / "filter-images.json", images)
     keys = list(apps)
     save(OUT / "job.json", dict(block=block, sha=os.environ["GITHUB_SHA"], host=socket.gethostname(),
          image=os.environ["ImageVersion"], run=os.environ["GITHUB_RUN_ID"], hashes=hashes, spec=spec))
