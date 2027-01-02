@@ -1,6 +1,6 @@
 """Measure locked Linux binaries on independent hosted VMs using the standard browser drivers."""
 import argparse
-from hashlib import file_digest
+from hashlib import file_digest, sha256
 import json
 import os
 from pathlib import Path
@@ -65,6 +65,18 @@ def digest(path):
         return file_digest(stream, "sha256").hexdigest()
 
 
+def filter_record(exe, files, source):
+    path = exe.parent / FILTER_IMAGE_PATH
+    with path.open("rb") as image, exe.open("rb") as elf:
+        header = image.read(72)
+        elf.seek(-48, 2)
+        seal = sha256(header).digest()
+        check(header[:8] == b"SLRULE1\0" and header[40:] == file_digest(image, "sha256").digest()
+              and elf.read(48) == b"SanderlingRules1"+seal and seal.hex() == source["filter_image"]["seal"],
+              "Staged browser and filter image seal differ")
+    return {"bytes": path.stat().st_size, "seal": seal.hex(), "files": files}
+
+
 def save(path, obj):
     path.write_text(json.dumps(obj, indent=2) + "\n", encoding="utf8")
 
@@ -123,6 +135,13 @@ def stage_binaries(spec, apps):
         elif label != "R":
             data = spec["builds"][label]
             src = Path("inputs") / label
+            if "filter_image" in data:
+                metadata = json.loads(subprocess.check_output(
+                    ["gh","api",f"repos/sanderlingbrowser/sanderling/actions/artifacts/{data['archive_id']}"]))
+                check(not metadata["expired"] and metadata["name"] == data["artifact"] and
+                      metadata["workflow_run"]["id"] == data["run"] and
+                      metadata["digest"] == "sha256:"+data["archive_sha256"], "Filter package archive identity")
+                save(OUT / (label+"-archive.json"), metadata)
             subprocess.run(["gh", "run", "download", str(data["run"]), "-R",
                             "sanderlingbrowser/sanderling", "-n", data["artifact"], "-D", src], check=True)
             binary = src / "sanderling"
@@ -173,7 +192,7 @@ def stage_binaries(spec, apps):
             receipt = src / "filter-image.sha256"
             observed = {name: digest(exe.parent / name) for name in (*FILTER_TEXT_PATHS, FILTER_IMAGE_PATH)}
             observed["sanderling"] = hashes[label]
-            record = {"bytes": image_path.stat().st_size, "files": observed}
+            record = filter_record(exe, observed, data)
             verify_filter_image(data, hashes[label], receipt.read_bytes(), record)
             shutil.copyfile(receipt, OUT / f"{label}-filter-image.sha256")
             filter_images[label] = record
@@ -233,7 +252,7 @@ def measure(spec, apps, block):
             texts = {name: digest(exe.parent / name) for name in FILTER_TEXT_PATHS}
             if "filter_image" in source:
                 texts.update({"sanderling": hashes[label], FILTER_IMAGE_PATH: digest(image)})
-                images[label] = {"bytes": image.stat().st_size, "files": texts}
+                images[label] = filter_record(exe, texts, source)
             else:
                 check(not image.exists(), f"Compiled filters in control {label}")
                 images[label] = None

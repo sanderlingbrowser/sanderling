@@ -30,11 +30,12 @@ def verify_filter_image(source, binary, manifest, observed):
     files.update({"sanderling": binary, FILTER_IMAGE_PATH: image["sha256"]})
     rows = [line.split() for line in manifest.decode("ascii").splitlines()]
     check(sorted(rows) == sorted([value, path] for path, value in files.items()) and
-          observed == {"bytes": image["bytes"], "files": files},
+          observed == {"bytes": image["bytes"], "seal": image["seal"], "files": files},
           "Compiled filter image or its source inputs differ")
 
 
 REVISIONS33 = {
+    "@": "ab78daef3f912a43a65c4b240ba32f567aae01fc",
     "#": "a56fca46e6f798392681f037c9d592db17905225",
     "&": "81c223fbeaa55adc6fbc4f1a35da9b2accf82df6",
     "%": "d4270d57c0a9f8d58529a6982aceaf3c03a9c487",
@@ -80,7 +81,7 @@ LINUX_PROFILES = {
 }
 
 # Independent final confirmation uses this unmodified main as its source control.
-CURRENT_MAIN_LABELS = frozenset({"n","i","p","r","_","+","=","~","!","^","%","&","#"})
+CURRENT_MAIN_LABELS = frozenset({"n","i","p","r","_","+","=","~","!","^","%","&","#","@"})
 
 
 def verify_metadata(metadata):
@@ -111,6 +112,12 @@ def verify_receipts(receipts, builds):
         check(set(staged) == set(builds["hashes"]), "Missing staged filter checks")
         for label, image in staged.items():
             if label in images:
+                archive = parse(receipts[label+"-archive.json"])
+                source = images[label]
+                check(archive["id"] == source["archive_id"] and archive["name"] == source["artifact"] and
+                      archive["digest"] == "sha256:"+source["archive_sha256"] and
+                      archive["workflow_run"]["id"] == source["run"] and not archive["expired"],
+                      "Filter package build archive differs")
                 verify_filter_image(images[label], builds["hashes"][label],
                                     receipts[label+"-filter-image.sha256"], image)
             else:
