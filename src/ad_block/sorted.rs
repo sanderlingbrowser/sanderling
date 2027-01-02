@@ -1,6 +1,6 @@
 //! A set of hashes that is quick to ask and small: 8 bytes for each, and hardly more.
 
-/// How many bits of a hash lead to its place.
+/// Maximum number of high bits used to find a bucket.
 const BITS: u32 = 15;
 
 /// Hashes in order, and where those begin that start with the same bits. To look for one takes two
@@ -58,15 +58,22 @@ impl<T> Table<T> {
     }
 }
 
-fn start_of(hash: u64) -> usize {
-    (hash >> (64 - BITS)) as usize
+fn start_of(hash: u64, buckets: usize) -> usize {
+    // Nonempty indices always have at least two buckets, both here and in range().
+    (hash >> (64 - buckets.trailing_zeros())) as usize
 }
 
 /// For each start of a hash, how many hashes come before.
-fn starts(sorted: impl Iterator<Item = u64>) -> Box<[u32]> {
-    let mut starts = vec![0; (1 << BITS) + 1];
+fn starts(sorted: impl ExactSizeIterator<Item = u64>) -> Box<[u32]> {
+    if sorted.len() == 0 {
+        return Box::default();
+    }
+    // Some lists have only a handful of entries. Keep the original upper bound
+    // for large lists and use at most one entry per bucket on average below it.
+    let buckets = sorted.len().clamp(2, 1 << BITS).next_power_of_two();
+    let mut starts = vec![0; buckets + 1];
     for hash in sorted {
-        starts[start_of(hash) + 1] += 1;
+        starts[start_of(hash, buckets) + 1] += 1;
     }
     let mut sum = 0;
     for count in &mut starts {
@@ -77,17 +84,47 @@ fn starts(sorted: impl Iterator<Item = u64>) -> Box<[u32]> {
 }
 
 fn range(starts: &[u32], hash: u64) -> std::ops::Range<usize> {
-    // Empty for a set that was never filled.
-    let start = start_of(hash);
-    match starts.get(start..start + 2) {
-        Some(ends) => ends[0] as usize..ends[1] as usize,
-        None => 0..0,
+    if starts.is_empty() {
+        return 0..0;
     }
+    let start = start_of(hash, starts.len() - 1);
+    starts[start] as usize..starts[start + 1] as usize
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scales_with_the_number_of_entries() {
+        for n in [0usize, 1, 2, 3, 31, 32, 33, 5000, 32767, 32768, 32769, 65536] {
+            let mut hashes: Vec<_> = (0..n as u64)
+                .map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                .collect();
+            let set = Hashes::new(hashes.clone());
+            hashes.sort_unstable();
+            assert!(set.starts.len() <= (1 << BITS) + 1);
+            if n == 0 {
+                assert!(set.starts.is_empty());
+            } else if n <= 32 {
+                assert!(set.starts.len() <= 33);
+            }
+            for hash in hashes.iter().copied().chain([0, u64::MAX, 1 << 63]) {
+                for probe in [hash, hash ^ 1] {
+                    assert_eq!(set.contains(probe), hashes.binary_search(&probe).is_ok());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn preserves_collisions_and_duplicates() {
+        let table = Table::new(vec![(0, 1), (1, 2), (0, 3), (u64::MAX, 4)]);
+        assert_eq!(table.get(0).copied().collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(table.get(1).copied().collect::<Vec<_>>(), [2]);
+        assert_eq!(table.get(u64::MAX).copied().collect::<Vec<_>>(), [4]);
+        assert_eq!(Table::<u8>::new(Vec::new()).get(0).count(), 0);
+    }
 
     #[test]
     fn finds_all() {
