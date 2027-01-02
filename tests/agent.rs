@@ -208,8 +208,15 @@ struct Agent {
 
 impl Agent {
     fn start() -> Self {
-        let mut browser = Command::new(env!("CARGO_BIN_EXE_sanderling"))
-            .arg("--mcp")
+        Self::with_deferred_start(false)
+    }
+
+    fn with_deferred_start(defer: bool) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_sanderling"));
+        if defer {
+            command.env("SANDERLING_DEFER_MCP_START", "1");
+        }
+        let mut browser = command.arg("--mcp")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -273,6 +280,40 @@ impl Drop for Agent {
     fn drop(&mut self) {
         let _ = self.browser.kill();
     }
+}
+
+fn finish(agent: &mut Agent) {
+    drop(agent.input.take());
+    let end = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = agent.browser.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < end, "it did not end");
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success(), "{status}");
+}
+
+#[test]
+fn discovery_can_end_without_a_page() {
+    let mut agent = Agent::with_deferred_start(true);
+    assert!(agent.ask("tools/list", json!({}))["result"]["tools"].is_array());
+    assert!(agent.ask("ping", json!({}))["result"].is_object());
+    finish(&mut agent);
+}
+
+#[test]
+fn first_call_after_discovery_is_kept() {
+    let site = serve(None);
+    let mut agent = Agent::with_deferred_start(true);
+    agent.ask("tools/list", json!({}));
+    let address = format!("{}/frame", site.address);
+    let page = agent.call("open", json!({ "url": address })).unwrap();
+    has(&page, &["Inside the frame"]);
+    let answer = agent.call("click", json!({ "element": "In the frame" })).unwrap();
+    has(&answer, &["Clicked in the frame true"]);
+    finish(&mut agent);
 }
 
 /// The number of an element, from a page's text.
@@ -624,16 +665,7 @@ fn an_agent_uses_pages() {
     assert!(started.elapsed() < Duration::from_secs(10));
 
     // The end.
-    drop(agent.input.take());
-    let end = Instant::now() + Duration::from_secs(10);
-    let status = loop {
-        if let Some(status) = agent.browser.try_wait().unwrap() {
-            break status;
-        }
-        assert!(Instant::now() < end, "it did not end");
-        thread::sleep(Duration::from_millis(20));
-    };
-    assert!(status.success(), "{status}");
+    finish(&mut agent);
     assert!(site.asked.lock().unwrap().iter().any(|path| path == "/slow"));
 }
 
