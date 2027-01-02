@@ -1300,6 +1300,10 @@ impl Executor<'_> {
                 // Of arrays there is nothing to keep, and compiled code knows this by itself.
                 if let Some(n) = ob.array_length().filter(|_| name == "length") {
                     ic.meets_list();
+                    #[cfg(tail_calls)]
+                    if prepared.handlers[pc].get() == HandlerIndex(Op::GetNamed.code()) {
+                        prepared.handlers[pc].set(HandlerIndex::ARRAY_LENGTH);
+                    }
                     return Ok(f64::from(n).into());
                 }
                 // Above all what a page gives of itself comes here, by getters that lie some prototypes above objects of many shapes.
@@ -1876,6 +1880,31 @@ fn short['c, 'p, 'scope, 'x, 'b, const OP: u16](
 }
 }
 
+#[cfg(tail_calls)]
+threaded! {
+/// An ordinary GetNamed that last read the own length of an array. Recheck the receiver on
+/// each visit and take its current length, including sparse elements.
+fn array_length['c, 'p, 'scope, 'x, 'b](
+    core: &mut Core<'c, 'p, 'scope, 'x, 'b>,
+    st: &mut State<'scope>,
+    prepared: &ExecutionData,
+    w: Insn,
+    f: core::ptr::NonNull<Frame>,
+    window: Window<'scope>,
+    insns: &[Insn],
+) -> Result<Flow<'scope>, Error> {
+    if let Some(length) = window.get(w.a()).as_object().and_then(|o| o.array_length()) {
+        window.set(w.d(), Value::Number(length.into()));
+        next_in!(core, st, prepared, f, window, insns);
+        return Ok(Flow::Next);
+    }
+    // SAFETY: the caller passed the running frame and no code has run since.
+    let pc = unsafe { f.as_ref() }.insn;
+    prepared.handlers[pc].set(HandlerIndex(Op::GetNamed.code()));
+    tail!(short::<{ Op::GetNamed.code() }>(core, st, prepared, w, f, window, insns))
+}
+}
+
 /// What comes after [`short`] for some operations: see [`Executor::step_light`].
 #[cfg(tail_calls)]
 threaded! {
@@ -2054,13 +2083,17 @@ macro_rules! operations {
 
 macro_rules! handling {
     ($($op:ident)*) => {{
-        let mut all = [unsupported as Handler; 2 * CODES + 2];
+        let mut all = [unsupported as Handler; 2 * CODES + 3];
         $(
             all[Op::$op.code() as usize] = unrecorded::<{ Op::$op.code() }>();
             all[CODES + Op::$op.code() as usize] = handler::<{ Op::$op.code() }, true>;
         )*
         all[2 * CODES] = into_machine;
         all[2 * CODES + 1] = first_run;
+        #[cfg(tail_calls)]
+        {
+            all[HandlerIndex::ARRAY_LENGTH.0 as usize] = array_length;
+        }
         all
     }};
 }
@@ -2074,7 +2107,7 @@ macro_rules! stepping {
 }
 
 /// All handlers: of raw instructions, by operation code, of those that record their type history, [`into_machine`] and [`first_run`].
-static HANDLERS: [Handler; 2 * CODES + 2] = operations!(handling);
+static HANDLERS: [Handler; 2 * CODES + 3] = operations!(handling);
 
 /// What machine code calls, by operation code.
 pub(crate) const fn steps() -> [machine::Step; CODES] {
@@ -2094,6 +2127,9 @@ impl HandlerIndex {
 
     /// Of [`first_run`].
     pub const UNRUN: Self = Self(2 * CODES as u16 + 1);
+
+    #[cfg(tail_calls)]
+    const ARRAY_LENGTH: Self = Self(2 * CODES as u16 + 2);
 
     /// Of instruction `w`; `record`: a tier reads the type histories.
     pub fn of(w: Insn, record: bool) -> Self {
