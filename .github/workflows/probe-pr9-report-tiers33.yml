@@ -1,0 +1,68 @@
+name: Trace actual report read and add entry and measure phases separately
+on:
+  push:
+    branches: [bench/pr9-report-tiers33]
+    paths: [.github/workflows/probe-pr9-report-tiers33.yml, tools/probe_pr9_report_tiers.py, tools/pr9_report_tier_page.py, tools/pr9_report_tier_layout.rs, tools/pr9_report_tier_gdb.py]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  observe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix: {mode: [time, trace]}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            tools
+            pages
+            metrics
+            tests
+            lists
+            packaging
+      - uses: actions/checkout@v4
+        if: matrix.mode == 'trace'
+        with:
+          persist-credentials: false
+          path: new
+          ref: 4718ab0cd35b6c95b354b792460b8c771018e6a8
+      - uses: actions/checkout@v4
+        if: matrix.mode == 'trace'
+        with:
+          persist-credentials: false
+          path: old
+          ref: 5ad306456edb9e5407ea2d3be5456102018d737c
+      - name: Record source-matched layout and full bytecode identities
+        if: matrix.mode == 'trace'
+        run: |
+          set -euo pipefail
+          mkdir receipt
+          python3 tools/pr9_report_tier_page.py
+          export REPORTS="$PWD/receipt" CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR="$RUNNER_TEMP/report-tier-target"
+          for product in new old; do
+            if [ "$product" = new ]; then label=_; else label=W; fi
+            cp "$product/Cargo.lock" "$product/js/Cargo.lock"
+            cat tools/pr9_report_tier_layout.rs >>"$product/js/crates/j8executor/src/machine.rs"
+            (cd "$product/js" && cargo test -p j8executor -p j8framework --features j8framework/whole,hashbrown/default-hasher --lib -- machine::pr9_report_tier_layout::exact --exact --nocapture) 2>&1 | tee "receipt/$label-layout.txt"
+          done
+      - name: Install the packaged runtime
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y gdb libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+      - name: Compare original baselines
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ matrix.mode }}
+        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -Bu tools/probe_pr9_report_tiers.py "$MODE"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr9-report-tiers33-${{ matrix.mode }}
+          path: receipt
+          retention-days: 14
