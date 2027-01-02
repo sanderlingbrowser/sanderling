@@ -13,18 +13,23 @@ from inspect_pr9_keys_returns import checked_artifact, stage
 from probe_pr9_every_routes import DIGESTS, digest
 
 out=Path("receipt");out.mkdir(exist_ok=True)
-if sys.argv[1]=="original":
-    with checked_artifact("53268010027","linux-pr9-weak33-verified") as z:
+if sys.argv[1] in ("original","ensemble"):
+    hashes=DIGESTS if sys.argv[1]=="original" else {"n":"43315a37c2eb496c79a898351f3719379123e28805cec3001aa82d46f6d6b43c","@":"44f7b9f54f038fdd0998c0cccb664a4c1ac49f3bb114f5e5938d813193539cf6","-":"ebe7056df842d78835d8c8e7a65b52343d598279a963e8d0a01317900ad48a57"}
+    bundle=("53268010027","linux-pr9-weak33-verified") if sys.argv[1]=="original" else ("53272558964","linux-pr9-ensemble33-verified")
+    with checked_artifact(*bundle) as z:
         with z.open("engines.tar") as file,tarfile.open(fileobj=file,mode="r|") as t:
             for m in t:
                 p=Path(m.name)
-                if len(p.parts)>2 and p.parts[:2] in [("engines",k) for k in DIGESTS] and m.isfile():
+                if len(p.parts)>2 and p.parts[:2] in [("engines",k) for k in hashes] and m.isfile():
                     assert not p.is_absolute() and ".." not in p.parts
                     p.parent.mkdir(parents=True,exist_ok=True)
                     with p.open("wb") as f:shutil.copyfileobj(t.extractfile(m),f)
                     if p.name=="sanderling":p.chmod(0o755)
-    apps={k:Path("engines",k,"sanderling").resolve() for k in DIGESTS}
-    assert all(digest(exe)==DIGESTS[k] for k,exe in apps.items())
+    apps={k:Path("engines",k,"sanderling").resolve() for k in hashes}
+    assert all(digest(exe)==hashes[k] for k,exe in apps.items())
+    if sys.argv[1]=="ensemble":
+        # Repeat fresh navigations; warming can occur at different points within training.
+        apps={k+"-"+str(i):exe for i in range(3) for k,exe in apps.items()}
 else:
     apps={"candidate":stage("candidate","53272750872","linux-pr9-every33","dc2930fe09e2e50e0d48304d973e8e6dfdf3e859")}
 src=Path("tools/pr9-external-method-reflection.js").read_bytes()
