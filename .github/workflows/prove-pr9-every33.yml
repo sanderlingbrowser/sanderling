@@ -1,0 +1,57 @@
+name: Verify one-argument twin bytecode and the original callback contract
+on:
+  push:
+    branches: [bench/pr9-keys-sites33]
+    paths: [.github/workflows/prove-pr9-every33.yml, tools/prove_pr9_every_ops.rs, tools/prove_pr9_every_stock.py]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  prove:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            tools
+            pages
+            tests
+            metrics
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: dc2930fe09e2e50e0d48304d973e8e6dfdf3e859
+          path: product
+      - name: Inspect both private loops and the callback in the original report
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir -p receipt product/js/crates/j8compiler/examples
+          cp tools/prove_pr9_every_ops.rs product/js/crates/j8compiler/examples/prove_every.rs
+          PYTHONPATH=tools python3 - <<'PY'
+          from pathlib import Path
+          from hashlib import sha256
+          from bench_engine import workload
+          html = workload("reports")[0]
+          assert sha256(html).hexdigest()=="f1020c58a62618bd8376b1fd2d49837d79e8695e112fbe429f18302e550e0edb"
+          Path("receipt/report.js").write_bytes(html.partition(b"<script>")[2].partition(b"</script>")[0])
+          PY
+          cp product/Cargo.lock product/js/Cargo.lock
+          (cd product/js && cargo run -p j8compiler --features j8framework/whole,hashbrown/default-hasher --example prove_every -- ../../receipt/report.js) | tee receipt/bytecode.txt
+      - name: Check exact original releases on the candidate edge fixture
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+          xvfb-run -a -s '-screen 0 1440x1000x24' python3 -Bu tools/prove_pr9_every_stock.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr9-every-value-contract33
+          path: receipt
+          retention-days: 14
