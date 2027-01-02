@@ -18,6 +18,10 @@ use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
 use style::logical_geometry::WritingMode;
 
+use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
+use crate::dom::svg::geometry;
+use crate::dom::svg::svgforeignobjectelement::SVGForeignObjectElement;
+use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
 use crate::dom::bindings::callback::ExceptionHandling;
 use crate::dom::bindings::codegen::Bindings::ResizeObserverBinding::{
     ResizeObserverBoxOptions, ResizeObserverCallback, ResizeObserverMethods, ResizeObserverOptions,
@@ -97,7 +101,7 @@ impl ResizeObserver {
     /// <https://drafts.csswg.org/resize-observer/#has-active-resize-observations>
     pub(crate) fn gather_active_resize_observations_at_depth(
         &self,
-        no_gc: &NoGC,
+        cx: &mut JSContext,
         depth: &ResizeObservationDepth,
         has_active: &mut bool,
     ) {
@@ -109,9 +113,9 @@ impl ResizeObserver {
             observation.state.set(Default::default());
 
             // Step 2.2.1 If observation.isActive() is true
-            if observation.is_active(target) {
+            if observation.is_active(cx, target) {
                 // Step 2.2.1.1 Let targetDepth be result of calculate depth for node for observation.target.
-                let target_depth = calculate_depth_for_node(no_gc, target);
+                let target_depth = calculate_depth_for_node(cx.no_gc(), target);
 
                 // Step 2.2.1.2 If targetDepth is greater than depth then add observation to [[activeTargets]].
                 if target_depth > *depth {
@@ -194,13 +198,13 @@ fn create_and_populate_a_resizeobserverentry(
     observation: &ResizeObservation,
 ) -> DomRoot<ResizeObserverEntry> {
     // Step 3. Set this.borderBoxSize slot to result of calculating box size given target and observedBox of "border-box".
-    let border_box_size = calculate_box_size(target, &ResizeObserverBoxOptions::Border_box);
+    let border_box_size = calculate_box_size(cx, target, &ResizeObserverBoxOptions::Border_box);
     // Step 4. Set this.contentBoxSize slot to result of calculating box size given target and observedBox of "content-box".
-    let content_box_size = calculate_box_size(target, &ResizeObserverBoxOptions::Content_box);
+    let content_box_size = calculate_box_size(cx, target, &ResizeObserverBoxOptions::Content_box);
 
     // Step 5. Set this.devicePixelContentBoxSize slot to result of calculating box size given target and observedBox of "device-pixel-content-box".
     let device_pixel_content_box =
-        calculate_box_size(target, &ResizeObserverBoxOptions::Device_pixel_content_box);
+        calculate_box_size(cx, target, &ResizeObserverBoxOptions::Device_pixel_content_box);
 
     // Note: this is safe because an observation is
     // initialized with one reported size (zero).
@@ -228,11 +232,16 @@ fn create_and_populate_a_resizeobserverentry(
         // Step 7.1. Set this.contentRect.top to target.padding top.
         // Step 7.2. Set this.contentRect.left to target.padding left.
         let padding = target.upcast::<Node>().padding().unwrap_or_default();
-        (padding.top, padding.left)
+        // Sanderling: without CSS `zoom`, as the sizes.
+        let node = target.upcast::<Node>();
+        (
+            window.unzoomed(node, padding.top.to_f64_px()),
+            window.unzoomed(node, padding.left.to_f64_px()),
+        )
     } else {
         // Step 8. If target is an SVG element without an associated CSS layout box do these steps:
         // Step 8.1. Set this.contentRect.top and this.contentRect.left to 0.
-        (Au::zero(), Au::zero())
+        (0., 0.)
     };
 
     let writing_mode = target
@@ -249,8 +258,8 @@ fn create_and_populate_a_resizeobserverentry(
         cx,
         window.upcast(),
         None,
-        padding_left.to_f64_px(),
-        padding_top.to_f64_px(),
+        padding_left,
+        padding_top,
         width,
         height,
     );
@@ -380,11 +389,11 @@ impl ResizeObservation {
     }
 
     /// <https://drafts.csswg.org/resize-observer/#dom-resizeobservation-isactive>
-    fn is_active(&self, target: &Element) -> bool {
+    fn is_active(&self, cx: &mut JSContext, target: &Element) -> bool {
         let Some(last_reported_size) = self.last_reported_sizes.borrow().first().copied() else {
             return true;
         };
-        calculate_box_size(target, &self.observed_box) != last_reported_size
+        calculate_box_size(cx, target, &self.observed_box) != last_reported_size
     }
 }
 
@@ -404,9 +413,30 @@ fn calculate_depth_for_node(no_gc: &NoGC, target: &Element) -> ResizeObservation
 /// `ResizeObserverBoxOptions::Border_box`, the values will be in `px`. For
 /// `ResizeObserverBoxOptions::Device_pixel_content_box` they will be in integral device pixels.
 fn calculate_box_size(
+    cx: &mut JSContext,
     target: &Element,
     observed_box: &ResizeObserverBoxOptions,
 ) -> ResizeObserverSizeImpl {
+    // Sanderling: the shapes in a drawing, which Servo had no size for.
+    if target.is::<SVGGraphicsElement>() &&
+        target
+            .upcast::<Node>()
+            .GetParentElement()
+            .is_some_and(|parent| parent.is_svg_element() && !parent.is::<SVGForeignObjectElement>())
+    {
+        let bounds = geometry::bounding_box(cx, target);
+        let scale = match observed_box {
+            ResizeObserverBoxOptions::Device_pixel_content_box => {
+                target.owner_window().device_pixel_ratio().get() as f64
+            },
+            _ => 1.,
+        };
+        return ResizeObserverSizeImpl {
+            inline_size: bounds.width() * scale,
+            block_size: bounds.height() * scale,
+        };
+    }
+
     let (width, height) = match observed_box {
         ResizeObserverBoxOptions::Content_box => {
             // Note: only taking first fragment,
@@ -446,6 +476,18 @@ fn calculate_box_size(
             let width = to_device_px(content_box.max_x()) - to_device_px(content_box.origin.x);
             let height = to_device_px(content_box.max_y()) - to_device_px(content_box.origin.y);
             (width, height)
+        },
+    };
+
+    // Sanderling: without CSS `zoom`, as the other sizes that scripts get.
+    let (width, height) = match observed_box {
+        ResizeObserverBoxOptions::Device_pixel_content_box => (width, height),
+        _ => {
+            let window = target.owner_window();
+            (
+                window.unzoomed(target.upcast(), width),
+                window.unzoomed(target.upcast(), height),
+            )
         },
     };
 

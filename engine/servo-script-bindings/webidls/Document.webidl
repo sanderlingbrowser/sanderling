@@ -126,7 +126,8 @@ partial /*sealed*/ interface Document {
   [SameObject]
   readonly attribute HTMLCollection scripts;
   NodeList getElementsByName(DOMString elementName);
-  readonly attribute HTMLScriptElement? currentScript;
+  // `HTMLOrSVGScriptElement` in the specification.
+  readonly attribute Element? currentScript;
 
   // dynamic markup insertion
   [CEReactions, Throws]
@@ -143,8 +144,7 @@ partial /*sealed*/ interface Document {
   // user interaction
   readonly attribute Window?/*Proxy?*/ defaultView;
   boolean hasFocus();
-  // [CEReactions]
-  // attribute DOMString designMode;
+  [CEReactions] attribute DOMString designMode;
   [CEReactions, Throws, Pref="dom_exec_command_enabled"]
   boolean execCommand(DOMString commandId, optional boolean showUI = false, optional (TrustedHTML or DOMString) value = "");
   [Pref="dom_exec_command_enabled"] boolean queryCommandEnabled(DOMString commandId);
@@ -159,6 +159,9 @@ partial /*sealed*/ interface Document {
   [LegacyLenientThis] attribute EventHandler onreadystatechange;
   // Added for Sanderling.
   attribute EventHandler onvisibilitychange;
+  // https://wicg.github.io/nav-speculation/prerendering.html
+  readonly attribute boolean prerendering;
+  attribute EventHandler onprerenderingchange;
 
   // also has obsolete members
 };
@@ -169,17 +172,11 @@ partial interface Document {
   [CEReactions]
   attribute [LegacyNullToEmptyString] DOMString fgColor;
 
-  // https://github.com/servo/servo/issues/8715
-  // [CEReactions, LegacyNullToEmptyString]
-  // attribute DOMString linkColor;
+  [CEReactions] attribute [LegacyNullToEmptyString] DOMString linkColor;
 
-  // https://github.com/servo/servo/issues/8716
-  // [CEReactions, LegacyNullToEmptyString]
-  // attribute DOMString vlinkColor;
+  [CEReactions] attribute [LegacyNullToEmptyString] DOMString vlinkColor;
 
-  // https://github.com/servo/servo/issues/8717
-  // [CEReactions, LegacyNullToEmptyString]
-  // attribute DOMString alinkColor;
+  [CEReactions] attribute [LegacyNullToEmptyString] DOMString alinkColor;
 
   [CEReactions]
   attribute [LegacyNullToEmptyString] DOMString bgColor;
@@ -210,19 +207,27 @@ partial interface Document {
   attribute EventHandler onfullscreenerror;
 };
 
+// Added for Sanderling.
+// https://w3c.github.io/picture-in-picture/#document-extensions
+partial interface Document {
+  readonly attribute boolean pictureInPictureEnabled;
+
+  Promise<undefined> exitPictureInPicture();
+};
+
 Document includes DocumentOrShadowRoot;
 
 // https://drafts.csswg.org/cssom-view/#extensions-to-the-document-interface
 partial interface Document {
   // Sanderling: not in any standard, but in all other browsers.
   Range? caretRangeFromPoint(double x, double y);
-  // CaretPosition? caretPositionFromPoint(double x, double y, optional CaretPositionFromPointOptions options = {});
+  CaretPosition? caretPositionFromPoint(double x, double y, optional CaretPositionFromPointOptions options = {});
   readonly attribute Element? scrollingElement;
 };
 
-// dictionary CaretPositionFromPointOptions {
-//   sequence<ShadowRoot> shadowRoots = [];
-// };
+dictionary CaretPositionFromPointOptions {
+  sequence<ShadowRoot> shadowRoots = [];
+};
 
 // https://w3c.github.io/selection-api/#dom-document
 partial interface Document {

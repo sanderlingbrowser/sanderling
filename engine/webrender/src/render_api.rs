@@ -1012,6 +1012,217 @@ pub struct ExportRequest {
     pub(crate) tx: Sender<ExportedPipelines>,
 }
 
+/// Sanderling: bytes that are written in one piece.
+#[cfg(feature = "serde")]
+struct Bytes(Vec<u8>);
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for Bytes {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&self.0)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for Bytes {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = Bytes;
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("bytes")
+            }
+            fn visit_bytes<E>(self, bytes: &[u8]) -> Result<Bytes, E> {
+                Ok(Bytes(bytes.to_vec()))
+            }
+            fn visit_byte_buf<E>(self, bytes: Vec<u8>) -> Result<Bytes, E> {
+                Ok(Bytes(bytes))
+            }
+        }
+        deserializer.deserialize_byte_buf(Visitor)
+    }
+}
+
+/// Sanderling: a display list on its way to another process.
+#[cfg(feature = "serde")]
+#[derive(Deserialize, Serialize)]
+pub struct PackedDisplayList {
+    items: Bytes,
+    spatial_tree: Bytes,
+    descriptor: crate::api::BuiltDisplayListDescriptor,
+}
+
+#[cfg(feature = "serde")]
+impl PackedDisplayList {
+    ///
+    pub fn new(list: BuiltDisplayList) -> Self {
+        let (payload, descriptor) = list.into_data();
+        Self {
+            items: Bytes(payload.items_data),
+            spatial_tree: Bytes(payload.spatial_tree),
+            descriptor,
+        }
+    }
+
+    ///
+    pub fn unpack(self) -> BuiltDisplayList {
+        let payload = crate::api::DisplayListPayload {
+            items_data: self.items.0,
+            spatial_tree: self.spatial_tree.0,
+        };
+        BuiltDisplayList::from_data(payload, self.descriptor)
+    }
+}
+
+#[cfg(feature = "serde")]
+#[derive(Deserialize, Serialize)]
+enum PackedSceneOp {
+    UpdateEpoch(PipelineId, Epoch),
+    SetRootPipeline(PipelineId),
+    RemovePipeline(PipelineId),
+    SetDisplayList(PackedDisplayList, Epoch, PipelineId),
+    RenderOffscreen(PipelineId),
+    SetDocumentView(DeviceIntRect),
+    SetQualitySettings(QualitySettings),
+}
+
+#[cfg(feature = "serde")]
+#[derive(Deserialize, Serialize)]
+enum PackedFrameOp {
+    UpdateEpoch(PipelineId, Epoch),
+    SetScrollOffsets(ExternalScrollId, Vec<SampledScrollOffset>),
+    ResetDynamicProperties,
+    AppendDynamicProperties(DynamicProperties),
+    AppendDynamicTransformProperties(Vec<PropertyValue<LayoutTransform>>),
+    SetIsTransformAsyncZooming(bool, PropertyBindingId),
+}
+
+/// Sanderling: a [`Transaction`] on its way to an instance in another process.
+#[cfg(feature = "serde")]
+#[derive(Deserialize, Serialize)]
+pub struct PackedTransaction {
+    scene_ops: Vec<PackedSceneOp>,
+    frame_ops: Vec<PackedFrameOp>,
+    /// When to tell, and the number of whom.
+    notifications: Vec<(u8, u64)>,
+    resource_updates: Vec<ResourceUpdate>,
+    use_scene_builder_thread: bool,
+    generate_frame: Option<(u64, bool, bool)>,
+    invalidate_rendered_frame: bool,
+    low_priority: bool,
+    render_reasons: RenderReasons,
+}
+
+#[cfg(feature = "serde")]
+const CHECKPOINTS: [crate::api::Checkpoint; 4] = [
+    crate::api::Checkpoint::SceneBuilt,
+    crate::api::Checkpoint::FrameBuilt,
+    crate::api::Checkpoint::FrameTexturesUpdated,
+    crate::api::Checkpoint::FrameRendered,
+];
+
+#[cfg(feature = "serde")]
+impl Transaction {
+    /// Sanderling: `keep` gets those that want to be told of something, and gives them numbers.
+    pub fn pack(self, mut keep: impl FnMut(NotificationRequest) -> u64) -> PackedTransaction {
+        PackedTransaction {
+            scene_ops: self.scene_ops.into_iter().map(|op| match op {
+                SceneMsg::UpdateEpoch(pipeline, epoch) => PackedSceneOp::UpdateEpoch(pipeline, epoch),
+                SceneMsg::SetRootPipeline(pipeline) => PackedSceneOp::SetRootPipeline(pipeline),
+                SceneMsg::RemovePipeline(pipeline) => PackedSceneOp::RemovePipeline(pipeline),
+                SceneMsg::SetDisplayList { display_list, epoch, pipeline_id } => {
+                    PackedSceneOp::SetDisplayList(PackedDisplayList::new(display_list), epoch, pipeline_id)
+                }
+                SceneMsg::RenderOffscreen(pipeline) => PackedSceneOp::RenderOffscreen(pipeline),
+                SceneMsg::SetDocumentView { device_rect } => PackedSceneOp::SetDocumentView(device_rect),
+                SceneMsg::SetQualitySettings { settings } => PackedSceneOp::SetQualitySettings(settings),
+            }).collect(),
+            frame_ops: self.frame_ops.into_iter().filter_map(|op| Some(match op {
+                FrameMsg::UpdateEpoch(pipeline, epoch) => PackedFrameOp::UpdateEpoch(pipeline, epoch),
+                FrameMsg::SetScrollOffsets(id, offsets) => PackedFrameOp::SetScrollOffsets(id, offsets),
+                FrameMsg::ResetDynamicProperties => PackedFrameOp::ResetDynamicProperties,
+                FrameMsg::AppendDynamicProperties(properties) => {
+                    PackedFrameOp::AppendDynamicProperties(properties)
+                }
+                FrameMsg::AppendDynamicTransformProperties(values) => {
+                    PackedFrameOp::AppendDynamicTransformProperties(values)
+                }
+                FrameMsg::SetIsTransformAsyncZooming(is_zooming, id) => {
+                    PackedFrameOp::SetIsTransformAsyncZooming(is_zooming, id)
+                }
+                // Transactions have none of these.
+                FrameMsg::HitTest(..) | FrameMsg::RequestHitTester(..) | FrameMsg::SetMinimapData(..) => {
+                    return None
+                }
+            })).collect(),
+            notifications: self.notifications.into_iter().map(|request| {
+                let when = CHECKPOINTS.iter().position(|when| *when == request.when()).unwrap_or(0);
+                (when as u8, keep(request))
+            }).collect(),
+            resource_updates: self.resource_updates,
+            use_scene_builder_thread: self.use_scene_builder_thread,
+            generate_frame: match self.generate_frame {
+                GenerateFrame::Yes { id, present, tracked } => Some((id, present, tracked)),
+                GenerateFrame::No => None,
+            },
+            invalidate_rendered_frame: self.invalidate_rendered_frame,
+            low_priority: self.low_priority,
+            render_reasons: self.render_reasons,
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl PackedTransaction {
+    /// `tell` makes who is told in place of the one with this number.
+    pub fn unpack(
+        self,
+        tell: impl Fn(u64) -> Box<dyn crate::api::NotificationHandler>,
+    ) -> Transaction {
+        Transaction {
+            scene_ops: self.scene_ops.into_iter().map(|op| match op {
+                PackedSceneOp::UpdateEpoch(pipeline, epoch) => SceneMsg::UpdateEpoch(pipeline, epoch),
+                PackedSceneOp::SetRootPipeline(pipeline) => SceneMsg::SetRootPipeline(pipeline),
+                PackedSceneOp::RemovePipeline(pipeline) => SceneMsg::RemovePipeline(pipeline),
+                PackedSceneOp::SetDisplayList(display_list, epoch, pipeline_id) => {
+                    SceneMsg::SetDisplayList { display_list: display_list.unpack(), epoch, pipeline_id }
+                }
+                PackedSceneOp::RenderOffscreen(pipeline) => SceneMsg::RenderOffscreen(pipeline),
+                PackedSceneOp::SetDocumentView(device_rect) => SceneMsg::SetDocumentView { device_rect },
+                PackedSceneOp::SetQualitySettings(settings) => SceneMsg::SetQualitySettings { settings },
+            }).collect(),
+            frame_ops: self.frame_ops.into_iter().map(|op| match op {
+                PackedFrameOp::UpdateEpoch(pipeline, epoch) => FrameMsg::UpdateEpoch(pipeline, epoch),
+                PackedFrameOp::SetScrollOffsets(id, offsets) => FrameMsg::SetScrollOffsets(id, offsets),
+                PackedFrameOp::ResetDynamicProperties => FrameMsg::ResetDynamicProperties,
+                PackedFrameOp::AppendDynamicProperties(properties) => {
+                    FrameMsg::AppendDynamicProperties(properties)
+                }
+                PackedFrameOp::AppendDynamicTransformProperties(values) => {
+                    FrameMsg::AppendDynamicTransformProperties(values)
+                }
+                PackedFrameOp::SetIsTransformAsyncZooming(is_zooming, id) => {
+                    FrameMsg::SetIsTransformAsyncZooming(is_zooming, id)
+                }
+            }).collect(),
+            notifications: self.notifications.into_iter().map(|(when, number)| {
+                let when = CHECKPOINTS[usize::from(when) % CHECKPOINTS.len()];
+                NotificationRequest::new(when, tell(number))
+            }).collect(),
+            resource_updates: self.resource_updates,
+            use_scene_builder_thread: self.use_scene_builder_thread,
+            generate_frame: match self.generate_frame {
+                Some((id, present, tracked)) => GenerateFrame::Yes { id, present, tracked },
+                None => GenerateFrame::No,
+            },
+            creation_time: zeitstempel::now(),
+            invalidate_rendered_frame: self.invalidate_rendered_frame,
+            low_priority: self.low_priority,
+            render_reasons: self.render_reasons,
+        }
+    }
+}
+
 /// Message sent by the `RenderApi` to the render backend thread.
 pub enum ApiMsg {
     /// Adds a new document namespace.
@@ -1571,6 +1782,7 @@ fn window_size_sanity_check(size: DeviceIntSize) {
 #[repr(C)]
 #[allow(missing_docs)]
 #[derive(AddAssign, Clone, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(Deserialize, Serialize))]
 pub struct MemoryReport {
     //
     // CPU Memory.

@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 // https://svgwg.org/svg2-draft/coords.html#InterfaceSVGTransform
-// TODO: The methods that change it.
+// TODO: Changing the numbers of `matrix` does not change this.
 [Exposed=Window]
 interface SVGTransform {
   const unsigned short SVG_TRANSFORM_UNKNOWN = 0;
@@ -15,6 +15,13 @@ interface SVGTransform {
   const unsigned short SVG_TRANSFORM_SKEWY = 6;
 
   readonly attribute unsigned short type;
-  [SameObject] readonly attribute DOMMatrix matrix;
+  readonly attribute DOMMatrix matrix;
   readonly attribute float angle;
+
+  [Throws] undefined setMatrix(optional DOMMatrix2DInit matrix = {});
+  [Throws] undefined setTranslate(float tx, float ty);
+  [Throws] undefined setScale(float sx, float sy);
+  [Throws] undefined setRotate(float angle, float cx, float cy);
+  [Throws] undefined setSkewX(float angle);
+  [Throws] undefined setSkewY(float angle);
 };

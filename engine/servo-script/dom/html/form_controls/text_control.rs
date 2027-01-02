@@ -10,7 +10,7 @@
 use std::cell::Ref;
 
 use atomic_refcell::{AtomicRef, AtomicRefMut};
-use embedder_traits::EditingAction;
+use embedder_traits::{EditingAction, EditingDirection, EditingMotion, ModifySelection};
 use js::context::JSContext;
 use layout_api::QueryMsg;
 use script_bindings::domstring::TracedDOMString;
@@ -20,15 +20,22 @@ use servo_base::text::Utf16CodeUnits;
 use crate::dom::bindings::codegen::Bindings::HTMLFormElementBinding::SelectionMode;
 use crate::dom::bindings::error::{Error, ErrorResult};
 use crate::dom::bindings::reflector::DomGlobal;
-use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::codegen::Bindings::ElementBinding::ElementMethods;
+use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
+use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::characterdata::CharacterData;
 use crate::dom::event::inputevent::{InputEvent, InputEventFlags};
 use crate::dom::event::{EventBubbles, EventCancelable, EventFlags};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::html::form_controls::text_input::{
     Lines, SelectionDirection, SelectionState, TextInput,
 };
+use crate::dom::document::rich_text::Column;
+use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::focus::FocusTrigger;
+use crate::dom::selection_range::RootedSelectionBoundary;
+use crate::dom::text::Text;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::text_input::{EmbedderClipboardProvider, InputEventType, KeyReaction};
 use crate::dom::{Element, Event};
@@ -43,6 +50,8 @@ pub(crate) trait TextControlElement {
     fn set_dirty_value_flag(&self, value: bool);
     fn select_all(&self);
     fn maybe_update_shared_selection(&self);
+    /// Sanderling: the text on the page that shows the value.
+    fn value_character_data(&self) -> Option<DomRoot<CharacterData>>;
     fn is_password_field(&self) -> bool {
         false
     }
@@ -63,9 +72,37 @@ pub(crate) trait TextControlElement {
     }
 
     fn perform_editing_action(&self, cx: &mut JSContext, action: EditingAction) -> bool {
+        // Added for Sanderling: one could type into fields that are only for reading.
+        if self.is_read_only_or_disabled() {
+            let changes_text = match action {
+                EditingAction::InsertText(_) |
+                EditingAction::InsertCompositionText(_) |
+                EditingAction::Backspace(_) |
+                EditingAction::Delete |
+                EditingAction::DeleteWordForward |
+                EditingAction::Undo |
+                EditingAction::Redo => true,
+                // In a field with one line it submits the form.
+                EditingAction::InsertNewline | EditingAction::InsertParagraph => {
+                    self.text_input().mode() == Lines::Multiple
+                },
+                _ => false,
+            };
+            if changes_text {
+                return false;
+            }
+        }
+
         let canceled = self.maybe_fire_beforeinput_event_for_editing_action(cx, &action);
         if canceled {
             return false;
+        }
+
+        if let EditingAction::MoveCursor(direction, motion, modify_selection) = action &&
+            self.move_in_shown_lines(cx, direction, motion, modify_selection)
+        {
+            self.handle_key_reaction(cx, KeyReaction::RedrawSelection);
+            return true;
         }
 
         let key_reaction = self.text_input_mut().perform_editing_action(action);
@@ -75,6 +112,97 @@ pub(crate) trait TextControlElement {
 
         self.handle_key_reaction(cx, key_reaction);
         true // TODO: Return true if the action can have any effect.
+    }
+
+    /// Added for Sanderling: long lines are broken where the box ends, and the keys go through the
+    /// lines as they are shown. They went from one line break of the text to the next, so that Down
+    /// left out most of a paragraph. Returns false if this is not such a move.
+    fn move_in_shown_lines(
+        &self,
+        cx: &mut JSContext,
+        direction: EditingDirection,
+        motion: EditingMotion,
+        modify_selection: ModifySelection,
+    ) -> bool {
+        if !matches!(
+            motion,
+            EditingMotion::Line | EditingMotion::LineStartOrEnd | EditingMotion::Page
+        ) {
+            return false;
+        }
+        let (length, offset) = {
+            let text_input = self.text_input();
+            if text_input.mode() != Lines::Multiple {
+                return false;
+            }
+            (text_input.len_utf16().0, text_input.edit_point_utf16_offset().0)
+        };
+        // The text on the page may have one line break more, for the last line.
+        let text = self
+            .as_element()
+            .upcast::<Node>()
+            .traverse_preorder(ShadowIncluding::Yes)
+            .find(|node| node.is::<Text>() && (length..=length + 1).contains(&node.len()));
+        let Some((text, area)) =
+            text.and_then(|text| text.GetParentNode().map(|parent| (text, parent)))
+        else {
+            return false;
+        };
+        if length == 0 {
+            return false;
+        }
+
+        let document = self.as_element().owner_document();
+        let place = RootedSelectionBoundary::new_with_utf16_offset(text.clone(), offset);
+        let mut column = None;
+        let new_place = if motion == EditingMotion::LineStartOrEnd {
+            document.place_at_end_of_line(cx, &area, &place, direction)
+        } else {
+            let count = if motion == EditingMotion::Page {
+                let height = f64::from(self.as_element().ClientHeight(cx));
+                document.area_of_caret(cx, &place).map_or(1, |caret| {
+                    (height / caret.height().to_f64_px().max(1.0)).max(1.0) as usize
+                })
+            } else {
+                1
+            };
+            let mut new_place = None;
+            let mut is_at_end = false;
+            for _ in 0..count {
+                let from = new_place.as_ref().unwrap_or(&place);
+                match document.place_in_other_line(cx, &area, from, direction, &mut column) {
+                    Some(next) => new_place = Some(next),
+                    None => {
+                        is_at_end = true;
+                        break;
+                    },
+                }
+            }
+            if is_at_end && motion == EditingMotion::Page {
+                column = None;
+                let end = match direction {
+                    EditingDirection::Forward => length,
+                    EditingDirection::Backward => 0,
+                };
+                new_place = Some(RootedSelectionBoundary::new_with_utf16_offset(
+                    text.clone(),
+                    end,
+                ));
+            }
+            new_place
+        };
+        let Some(new_place) = new_place.filter(|place| place.container == text) else {
+            // In the first line, Up goes to its start, and Down in the last one to its end.
+            return false;
+        };
+        document.set_caret_column(column.map(|x| Column {
+            node: Dom::from_ref(&*text),
+            offset: new_place.offset,
+            x,
+        }));
+        self.text_input_mut()
+            .move_edit_point_to(Utf16CodeUnits(new_place.offset.min(length)), modify_selection);
+        true
     }
 
     /// Returns true if and only if the editing action should be canceled.
@@ -90,6 +218,12 @@ pub(crate) trait TextControlElement {
             },
             EditingAction::Backspace(_) => (None, InputEventType::DeleteContentBackward),
             EditingAction::Delete | EditingAction::DeleteWordForward => (None, InputEventType::DeleteContentForward),
+            EditingAction::Undo if self.text_input().can_undo(false) => {
+                (None, InputEventType::HistoryUndo)
+            },
+            EditingAction::Redo if self.text_input().can_undo(true) => {
+                (None, InputEventType::HistoryRedo)
+            },
             EditingAction::InsertNewline | EditingAction::InsertParagraph
                 if self.text_input().mode() == Lines::Multiple =>
             {
@@ -146,7 +280,8 @@ pub(crate) trait TextControlElement {
         let flags = event.flags();
         // We need to check if the event listener hid the text control during execution, so we
         // do a layout reflow.
-        window.layout_reflow(cx, QueryMsg::StyleQuery);
+        // Sanderling: `is_being_rendered_or_delegates_rendering` inspects layout boxes.
+        window.layout_reflow(cx, QueryMsg::BoxTreeQuery);
         let node = self.as_element().upcast::<Node>();
         flags.intersects(EventFlags::Canceled) ||
             !node.is_being_rendered_or_delegates_rendering(None)

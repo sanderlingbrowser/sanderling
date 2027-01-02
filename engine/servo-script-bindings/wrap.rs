@@ -13,14 +13,16 @@ use js::jsval::{PrivateValue, UndefinedValue};
 use js::rust::wrappers2::{
     JS_InitializePropertiesFromCompatibleNativeObject, JS_WrapObject, NewProxyObject,
 };
-use js::rust::{Handle, get_context_realm, get_object_class, get_object_realm};
+use js::rust::{
+    Handle, get_context_realm, get_object_class, get_object_realm, new_object_for_page,
+};
 
 use crate::conversions::DOM_OBJECT_SLOT;
 use crate::import::module::JS_GetReservedSlot;
 use crate::js::JS_NewObjectWithGivenProto;
 use crate::proxyhandler::ensure_expando_object;
 use crate::root::{DomRoot, MaybeUnreflectedDom, Root};
-use crate::utils::DOM_PROTO_UNFORGEABLE_HOLDER_SLOT;
+use crate::utils::{DOM_PROTO_UNFORGEABLE_HOLDER_SLOT, get_proto_or_iface_array};
 use crate::{DomObject, DomTypes, MutDomObject};
 
 type ProtoObjectFn = fn(&mut js::context::JSContext, HandleObject, MutableHandleObject);
@@ -33,6 +35,8 @@ pub(crate) struct WrapConfig {
     pub(crate) class: Option<&'static JSClass>,
     // this function has to be more general because we do not have the correct type for globalscope.
     pub(crate) proto_object_fn: ProtoObjectFn,
+    /// Where the prototype is among those of the global object, once `proto_object_fn` has made it.
+    pub(crate) proto_index: usize,
     pub(crate) has_legacy_unforgeable_members: bool,
 }
 
@@ -70,6 +74,24 @@ unsafe fn wrap_object(
     unsafe {
         assert!(!scope.get().is_null());
         assert!(((*get_object_class(scope.get())).flags & JSCLASS_IS_GLOBAL) != 0);
+
+        // Added for Sanderling: nearly all elements, texts and events of a page come this way.
+        if let Some(class) = config.class {
+            let proto = (*get_proto_or_iface_array(scope.get()))[config.proto_index];
+            // `new Event()` gives the prototype that it would have anyway.
+            let is_usual = given_proto.is_none_or(|given| given.is_null() || *given == proto);
+            if is_usual && !proto.is_null() {
+                let made = new_object_for_page(cx, class, scope.get(), proto, raw);
+                if !made.is_null() {
+                    rval.set(made);
+                    if config.has_legacy_unforgeable_members {
+                        copy_unforgeable_members(cx, proto, rval.handle());
+                    }
+                    return;
+                }
+            }
+        }
+
         let _ac = JSAutoRealm::new(cx.raw_cx(), scope.get());
 
         rooted!(&in(cx) let mut canonical_proto = ptr::null_mut::<JSObject>());
@@ -129,21 +151,27 @@ unsafe fn wrap_object(
                 ensure_expando_object(cx, rval.handle(), expando.handle_mut());
             }
 
-            let copy_fn = JS_InitializePropertiesFromCompatibleNativeObject;
-
-            let mut slot = UndefinedValue();
-            JS_GetReservedSlot(
-                canonical_proto.get(),
-                DOM_PROTO_UNFORGEABLE_HOLDER_SLOT,
-                &mut slot,
-            );
-            rooted!(&in(cx) let mut unforgeable_holder = ptr::null_mut::<JSObject>());
-            unforgeable_holder.handle_mut().set(slot.to_object());
-            if config.is_proxy {
-                assert!(copy_fn(cx, expando.handle(), unforgeable_holder.handle()));
+            let to = if config.is_proxy {
+                expando.handle()
             } else {
-                assert!(copy_fn(cx, rval.handle(), unforgeable_holder.handle()));
-            }
+                rval.handle()
+            };
+            copy_unforgeable_members(cx, canonical_proto.get(), to);
         }
+    }
+}
+
+/// Gives an object of the page the properties that scripts can't take from it, which an object in a slot of its
+/// prototype has.
+unsafe fn copy_unforgeable_members(cx: &mut JSContext, proto: *mut JSObject, to: HandleObject) {
+    unsafe {
+        let mut slot = UndefinedValue();
+        JS_GetReservedSlot(proto, DOM_PROTO_UNFORGEABLE_HOLDER_SLOT, &mut slot);
+        rooted!(&in(cx) let unforgeable_holder = slot.to_object());
+        assert!(JS_InitializePropertiesFromCompatibleNativeObject(
+            cx,
+            to,
+            unforgeable_holder.handle()
+        ));
     }
 }

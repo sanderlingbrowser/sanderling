@@ -21,8 +21,9 @@ fn new_storage_thread_group(
     mem_profiler_chan: MemProfilerChan,
     config_dir: Option<PathBuf>,
     temporary_storage: bool,
-    label: &str,
+    is_private: bool,
 ) -> StorageThreads {
+    let label = if is_private { "private" } else { "public" };
     let client_storage: ClientStorageThreadHandle =
         ClientStorageThreadFactory::new(config_dir.clone(), temporary_storage);
     let idb: GenericSender<IndexedDBThreadMsg> = IndexedDBThreadFactory::new(
@@ -31,12 +32,17 @@ fn new_storage_thread_group(
         client_storage.clone(),
     );
     let web_storage: GenericSender<WebStorageThreadMsg> = WebStorageThreadFactory::new(
-        config_dir.clone(),
+        config_dir,
         mem_profiler_chan,
         format!("storage-reporter-{label}"),
     );
-    let cache_storage: CacheStorageThreadHandle =
-        CacheStorageThreadFactory::new(config_dir, temporary_storage, client_storage.clone());
+    // Sanderling: caches of private pages never go to the disk.
+    let storage_of_caches = if is_private {
+        ClientStorageThreadFactory::new(None, temporary_storage)
+    } else {
+        client_storage.clone()
+    };
+    let cache_storage: CacheStorageThreadHandle = CacheStorageThreadFactory::new(storage_of_caches);
 
     StorageThreads::new(
         client_storage.into(),
@@ -55,10 +61,10 @@ pub fn new_storage_threads(
         mem_profiler_chan.clone(),
         config_dir.clone(),
         temporary_storage,
-        "private",
+        true,
     );
     let public_storage_threads =
-        new_storage_thread_group(mem_profiler_chan, config_dir, temporary_storage, "public");
+        new_storage_thread_group(mem_profiler_chan, config_dir, temporary_storage, false);
 
     (private_storage_threads, public_storage_threads)
 }

@@ -313,13 +313,13 @@ pub(crate) trait ShrinkIfNeeded {
     fn shrink_if_needed(&mut self);
 }
 
-/// We shrink the capacity of a collection if we're wasting more than a 25% of
-/// its capacity, and if the collection is arbitrarily big enough
-/// (>= CAPACITY_THRESHOLD entries).
+/// Sanderling: shrink the capacity of a collection only when more than 50% of its capacity is
+/// wasted (and `>= CAPACITY_THRESHOLD`), avoiding immediate shrink/rehash thrashing right after
+/// hashbrown doubles table capacity on incremental stylesheet insertions.
 #[inline]
 fn should_shrink(len: usize, capacity: usize) -> bool {
     const CAPACITY_THRESHOLD: usize = 64;
-    capacity >= CAPACITY_THRESHOLD && len + capacity / 4 < capacity
+    capacity >= CAPACITY_THRESHOLD && len < capacity / 2
 }
 
 impl<K, V, H> ShrinkIfNeeded for hashbrown::HashMap<K, V, H>

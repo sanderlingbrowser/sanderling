@@ -171,6 +171,11 @@ where
     #[allow(clippy::type_complexity)]
     pub pseudo_element_matching_fn: Option<&'a dyn Fn(&Impl::PseudoElement) -> bool>,
 
+    /// Sanderling: whether the pseudo-element is in a state, for those that have states of their
+    /// own without being elements. Without this, selectors with states match no pseudo-element.
+    #[allow(clippy::type_complexity)]
+    pub pseudo_element_state_fn: Option<&'a dyn Fn(&Impl::NonTSPseudoClass) -> bool>,
+
     /// Extra implementation-dependent matching data.
     pub extra_data: Impl::ExtraMatchingData<'a>,
 
@@ -287,6 +292,7 @@ where
             nesting_level: 0,
             in_negation: false,
             pseudo_element_matching_fn: None,
+            pseudo_element_state_fn: None,
             extra_data: Default::default(),
             current_relative_selector_anchor: None,
             selector_caches,

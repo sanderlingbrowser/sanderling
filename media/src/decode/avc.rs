@@ -1,4 +1,4 @@
-//! What has to be known about H.264 to use a decoder that gives pictures in the order in which
+//! What has to be known about H.264 and HEVC to use a decoder that gives pictures in the order in which
 //! they are decoded, which is not the one in which they are shown.
 
 use crate::format::Micros;
@@ -92,9 +92,87 @@ pub fn id(unit: &[u8]) -> u32 {
     bits.number()
 }
 
-/// How many pictures can come before one that is shown earlier.
-pub fn reordered(sequence: &[u8]) -> usize {
-    let mut bits = Bits::new(sequence);
+/// The kind of a unit in HEVC.
+pub fn hevc_kind(unit: &[u8]) -> u8 {
+    unit.first().map_or(0, |byte| byte >> 1 & 0x3f)
+}
+
+/// What a picture in HEVC means for those around it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum HevcPicture {
+    /// Everything starts anew, and nothing that follows is shown earlier.
+    First,
+    /// Decoding can start here, but some that follow are shown earlier and need what was before.
+    Start,
+    /// One of those. After a jump to its start, it cannot be decoded.
+    Early,
+    Other,
+}
+
+/// Of a sample whose units have their length before them in so many bytes.
+pub fn hevc_picture(data: &[u8], length: usize) -> HevcPicture {
+    match units(data, length).map(hevc_kind).find(|kind| *kind < 32) {
+        Some(20) => HevcPicture::First,
+        Some(16..=18 | 21) => HevcPicture::Start,
+        Some(8 | 9) => HevcPicture::Early,
+        _ => HevcPicture::Other,
+    }
+}
+
+/// How many pictures can come before one that is shown earlier, by the parameters of a sequence in
+/// HEVC.
+pub fn hevc_reordered(sequence: &[u8]) -> usize {
+    // These units start with two bytes.
+    let mut bits = Bits::new(sequence.get(1..).unwrap_or_default());
+    bits.bits(4);
+    let layers = bits.bits(3);
+    bits.bit();
+    bits.bits(96);
+    let known: Vec<(bool, bool)> = (0..layers).map(|_| (bits.bit(), bits.bit())).collect();
+    if layers > 0 {
+        bits.bits(2 * (8 - layers));
+    }
+    for (has_profile, has_level) in known {
+        bits.bits(if has_profile { 88 } else { 0 } + if has_level { 8 } else { 0 });
+    }
+    bits.number();
+    if bits.number() == 3 {
+        bits.bit();
+    }
+    bits.number();
+    bits.number();
+    if bits.bit() {
+        (0..4).for_each(|_| _ = bits.number());
+    }
+    (0..3).for_each(|_| _ = bits.number());
+    let count = if bits.bit() { layers + 1 } else { 1 };
+    let mut reordered = 0;
+    for _ in 0..count {
+        bits.number();
+        reordered = bits.number();
+        bits.number();
+    }
+    if bits.failed { 16 } else { reordered.min(16) as usize }
+}
+
+/// The first part of a sequence's parameters.
+struct Sequence {
+    profile: u32,
+    constraints: u32,
+    level: u32,
+    order: u32,
+    /// In blocks of 16 pixels.
+    width: u64,
+    height: u64,
+    frames_only: bool,
+    /// What is not shown on the left and right, and at the top and bottom, in steps of two
+    /// pixels, for the usual kind of colours.
+    cropped: (u64, u64),
+}
+
+/// None if it ends too early. Also returns what follows.
+fn sequence(unit: &[u8]) -> Option<(Sequence, Bits)> {
+    let mut bits = Bits::new(unit);
     let profile = bits.bits(8);
     let constraints = bits.bits(8);
     let level = bits.bits(8);
@@ -144,12 +222,31 @@ pub fn reordered(sequence: &[u8]) -> usize {
         bits.bit();
     }
     bits.bit();
+    let mut cropped = (0, 0);
     if bits.bit() {
-        (0..4).for_each(|_| _ = bits.number());
+        cropped.0 = u64::from(bits.number()) + u64::from(bits.number());
+        cropped.1 = u64::from(bits.number()) + u64::from(bits.number());
     }
-    if bits.failed {
+    let first = Sequence { profile, constraints, level, order, width, height, frames_only, cropped };
+    (!bits.failed).then_some((first, bits))
+}
+
+/// The size of the pictures, if there are such.
+pub fn size(unit: &[u8]) -> Option<(u32, u32)> {
+    let (first, _) = sequence(unit)?;
+    let fields = if first.frames_only { 1 } else { 2 };
+    let width = first.width.checked_mul(16)?.checked_sub(first.cropped.0 * 2)?;
+    let height = (first.height * fields).checked_mul(16)?.checked_sub(first.cropped.1 * 2 * fields)?;
+    let side = |length: u64| u32::try_from(length).ok().filter(|length| *length > 0);
+    Some((side(width)?, side(height)?))
+}
+
+/// How many pictures can come before one that is shown earlier.
+pub fn reordered(unit: &[u8]) -> usize {
+    let Some((first, mut bits)) = sequence(unit) else {
         return 16;
-    }
+    };
+    let Sequence { profile, constraints, level, order, width, height, frames_only, .. } = first;
     if order == 2 || profile == 66 {
         return 0;
     }
@@ -266,8 +363,10 @@ mod tests {
     use bytes::Bytes;
 
     use super::*;
-    use crate::decode::avc_sets;
+    use crate::decode::tests::parts;
+    use crate::decode::{avc_sets, hevc_sets};
     use crate::demux::{Piece, StreamParser};
+    use crate::format::Sample;
 
     #[test]
     fn order() {
@@ -316,6 +415,38 @@ mod tests {
         assert!(!times.is_sorted(), "the file has pictures in another order");
         times.sort();
         assert_eq!(shown, times);
+    }
+
+    #[test]
+    fn order_in_hevc() {
+        let (track, samples) = parts(include_bytes!("../../tests/files/hevc.frag.mp4"));
+        let (sets, length) = hevc_sets(&track.config).unwrap();
+        assert_eq!(length, 4);
+        let kinds: Vec<u8> = sets.iter().map(|set| hevc_kind(set)).collect();
+        assert_eq!(kinds[..3], [32, 33, 34]);
+        let mut order = Order::new();
+        order.depth = hevc_reordered(&sets[1]);
+        assert!((1..=4).contains(&order.depth), "{}", order.depth);
+
+        let picture = |sample: &Sample| hevc_picture(&sample.data, length);
+        assert!(samples.iter().filter(|sample| sample.key).count() > 2);
+        assert!(samples.iter().any(|sample| picture(sample) == HevcPicture::Early));
+        let mut times: Vec<Micros> = samples.iter().map(|sample| sample.pts).collect();
+        let mut shown = Vec::new();
+        for sample in &samples {
+            let first = picture(sample) == HevcPicture::First;
+            shown.extend(order.push(sample.pts, sample.pts, first));
+        }
+        shown.extend(order.finish());
+        times.sort();
+        assert_eq!(shown, times);
+
+        for end in 0..sets[1].len() {
+            assert!(hevc_reordered(&sets[1][..end]) <= 16);
+        }
+        for end in 0..track.config.len() {
+            let _ = hevc_sets(&track.config[..end]);
+        }
     }
 
     #[test]

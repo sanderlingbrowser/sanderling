@@ -871,7 +871,14 @@ impl Executor<'_> {
             }
             // ---- exceptions ----
             Op::Throw => return Err(a.throw_value(st.regs[x])),
-            Op::ReThrow => return Err(a.rethrow(st.regs[x])),
+            Op::ReThrow => {
+                let v = st.regs[x];
+                // Something else was thrown and caught in between.
+                if self.thrower_of(v).is_none() {
+                    self.note_thrower(st, v);
+                }
+                return Err(a.rethrow(v));
+            }
             Op::SwapPendingMessage => {
                 let pending = core::mem::replace(&mut st.message, st.regs[x]);
                 st.regs[d] = pending;
@@ -1368,6 +1375,14 @@ impl Executor<'_> {
         })
     }
 
+    /// What `getter` gives for `o`, if it is one of a page that only reads and needs no call.
+    #[inline]
+    pub(crate) fn quietly<'scope>(a: &Scope<'scope, '_>, getter: JsObject<'scope>, o: JsObject<'scope>) -> Option<Value<'scope>> {
+        let quiet = getter.quiet()?;
+        // One of another realm is called there.
+        if getter.get().owner() == a.mc.owner() { quiet(getter, o) } else { None }
+    }
+
     /// What `getter` gives for `o`, noted in the cache that led to it, if one did.
     fn get_by<'scope>(&self, a: &mut Scope<'scope, '_>, ic: Option<&ic::Ic>, getter: JsObject<'scope>, o: JsObject<'scope>) -> Result<Value<'scope>, Error> {
         if let Some(n) = getter.native().filter(|n| n.forward == j8framework::Forward::No) {
@@ -1380,6 +1395,9 @@ impl Executor<'_> {
             return Ok(v);
         }
         if let Some(native) = getter.native_closure() {
+            if let Some(v) = Self::quietly(a, getter, o) {
+                return Ok(v);
+            }
             return self.closure_at_getter(a, native, getter, o);
         }
         if let (Some(ic), Some(closure)) = (ic, getter.closure().filter(|_| !a.is_elsewhere(getter))) {
@@ -1563,14 +1581,14 @@ macro_rules! tail {
 }
 
 /// Declares a function that is called as handlers are. With tail calls all arguments of these are in registers, and none
-/// saves registers for its caller: each would pay for what only its slow paths need.
-#[cfg(tail_calls)]
+/// saves registers for its caller: each would pay for what only its slow paths need. For Windows on ARM see `build.rs`.
+#[cfg(preserve_none)]
 macro_rules! threaded {
     ($(#[$meta:meta])* $vis:vis fn $name:ident [$($generics:tt)*] ($($args:tt)*) -> $ret:ty $body:block) => {
         $(#[$meta])* $vis extern "rust-preserve-none" fn $name<$($generics)*>($($args)*) -> $ret $body
     };
 }
-#[cfg(not(tail_calls))]
+#[cfg(not(preserve_none))]
 macro_rules! threaded {
     ($(#[$meta:meta])* $vis:vis fn $name:ident [$($generics:tt)*] ($($args:tt)*) -> $ret:ty $body:block) => {
         $(#[$meta])* $vis fn $name<$($generics)*>($($args)*) -> $ret $body
@@ -1652,7 +1670,7 @@ impl<'scope> State<'scope> {
 
 /// One instruction's handler, chosen when the function is prepared (direct threading): `step_op` for its operation and
 /// tier, or [`unsupported`]. It gets the running frame and its registers, see [`State::place`], and the code.
-#[cfg(tail_calls)]
+#[cfg(preserve_none)]
 pub(crate) type Handler = for<'c, 'p, 'scope, 'x, 'b> extern "rust-preserve-none" fn(
     &mut Core<'c, 'p, 'scope, 'x, 'b>,
     &mut State<'scope>,
@@ -1662,7 +1680,7 @@ pub(crate) type Handler = for<'c, 'p, 'scope, 'x, 'b> extern "rust-preserve-none
     Window<'scope>,
     &[Insn],
 ) -> Result<Flow<'scope>, Error>;
-#[cfg(not(tail_calls))]
+#[cfg(not(preserve_none))]
 pub(crate) type Handler =
     for<'c, 'p, 'scope, 'x, 'b> fn(&mut Core<'c, 'p, 'scope, 'x, 'b>, &mut State<'scope>, &ExecutionData, Insn, core::ptr::NonNull<Frame>, Window<'scope>, &[Insn]) -> Result<Flow<'scope>, Error>;
 

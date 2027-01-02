@@ -21,6 +21,9 @@ use malloc_size_of_derive::MallocSizeOf;
 use serde::de::VariantAccess;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+/// Sanderling: see there.
+pub use ipc_channel::ipc::SystemHandle;
+
 mod callback;
 pub use callback::GenericCallback;
 mod lazy_callback;
@@ -432,6 +435,12 @@ where
     Crossbeam(RoutedReceiver<T>),
 }
 
+/// Sanderling: whether the browser ends, which closes all routed channels. Then a closed one says
+/// nothing about the process on the other side.
+pub fn is_ending() -> bool {
+    ROUTER.is_shut_down()
+}
+
 impl<T> GenericReceiver<T>
 where
     T: for<'de> Deserialize<'de> + Serialize,
@@ -492,6 +501,21 @@ where
             unreachable!("Page processes only have IPC channels");
         };
         PAGES.add_typed_route(
+            receiver,
+            Box::new(move |message| callback(message.map_err(SendError::from))),
+        );
+    }
+
+    /// Sanderling: like [`Self::route_to`], but on the thread of [`ROUTER`]. So `callback` must never
+    /// wait for anything.
+    pub fn route_at_once_to(self, mut callback: impl FnMut(Result<T, SendError>) + Send + 'static)
+    where
+        T: Send + 'static,
+    {
+        let GenericReceiverVariants::Ipc(receiver) = self.0 else {
+            unreachable!("Page processes only have IPC channels");
+        };
+        ROUTER.add_typed_route(
             receiver,
             Box::new(move |message| callback(message.map_err(SendError::from))),
         );

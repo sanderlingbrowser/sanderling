@@ -1,9 +1,11 @@
 //! Files that keep records, on top of redb, which is written in Rust. Sanderling's first versions
 //! used SQLite. `sqlite` reads what they have left, and `earlier` keeps account of it. With
-//! `leveldb` and `snappy` it also reads what other browsers have stored.
+//! `leveldb` and `snappy` it also reads what other browsers have stored. `sealed` encrypts the files if
+//! the system keeps a key.
 
 pub mod earlier;
 pub mod leveldb;
+mod sealed;
 pub mod snappy;
 pub mod sqlite;
 
@@ -30,6 +32,9 @@ const LONGEST_WAIT: Duration = Duration::from_secs(2);
 /// How much larger a file has to be than it was for `compact` to do something. It waits for the disk
 /// ten times and more, which on Windows made closing the browser take a second longer.
 const LARGER: u64 = 64 << 20;
+
+use sanderling_vault::is_sealed_file;
+use sealed::Sealed;
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -80,8 +85,7 @@ fn is_damaged(error: &DatabaseError) -> bool {
 fn open_file(path: &Path, cache_size: usize) -> std::result::Result<Database, DatabaseError> {
     let started = Instant::now();
     loop {
-        let result = Database::builder().set_cache_size(cache_size).create(path);
-        match result {
+        match try_open(path, cache_size) {
             Err(DatabaseError::DatabaseAlreadyOpen) if started.elapsed() < LONGEST_WAIT => {
                 thread::sleep(Duration::from_millis(10));
             }
@@ -90,10 +94,110 @@ fn open_file(path: &Path, cache_size: usize) -> std::result::Result<Database, Da
     }
 }
 
+/// Windows does not let anybody else read a file that redb has open. redb says so itself, but only for
+/// what it reads itself.
+fn failed(error: io::Error) -> DatabaseError {
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    if cfg!(windows) && error.raw_os_error() == Some(ERROR_LOCK_VIOLATION) {
+        return DatabaseError::DatabaseAlreadyOpen;
+    }
+    DatabaseError::Storage(StorageError::Io(error))
+}
+
+fn try_open(path: &Path, cache_size: usize) -> std::result::Result<Database, DatabaseError> {
+    let mut builder = Database::builder();
+    builder.set_cache_size(cache_size);
+    if let Some(sealed) = Sealed::open(path).map_err(failed)? {
+        return builder.create_with_backend(sealed);
+    }
+    if !sanderling_vault::seals() {
+        return builder.create(path);
+    }
+    if size_of(path) > 0 {
+        // This finds out whether somebody else has it open, and repairs it after a crash.
+        drop(builder.create(path)?);
+        if let Err(error) = sealed::convert(path).map_err(failed) {
+            if matches!(error, DatabaseError::DatabaseAlreadyOpen) {
+                return Err(error);
+            }
+            log::error!("{} stays as it is: {error}", path.display());
+            return builder.create(path);
+        }
+        if let Some(sealed) = Sealed::open(path).map_err(failed)? {
+            return builder.create_with_backend(sealed);
+        }
+    }
+    builder.create_with_backend(Sealed::new(path).map_err(failed)?)
+}
+
+/// What takes the place of files whose key is not to be had now, until the browser closes. The files
+/// stay as they are.
+static LOCKED: LazyLock<Mutex<HashMap<PathBuf, Arc<Store>>>> = LazyLock::new(Mutex::default);
+
+/// To be called when the folder of files has been deleted, which can have been locked.
+pub fn were_deleted(folder: &Path) {
+    lock(&LOCKED).retain(|path, _| !path.starts_with(folder));
+}
+
+/// Seals the files in a folder and those below it that nobody has opened since there is a key.
+pub fn seal_all(folder: &Path) {
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let path = entry.path();
+        // Not through links, which could lead anywhere.
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            seal_all(&path);
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        // Those that are damaged stay as they are.
+        let is_ours = name.ends_with(".redb") && !name.ends_with(".damaged.redb");
+        if kind.is_file() && is_ours && sanderling_vault::seals() && !is_sealed_file(&path) {
+            // This does it. Whoever wants the file meanwhile gets the same one.
+            if let Err(error) = Store::open(&path, 1 << 20) {
+                log::warn!("could not seal {}: {error}", path.display());
+            }
+        }
+    }
+}
+
+fn instead_of_locked(path: &Path) -> Result<Option<Arc<Store>>> {
+    let mut locked = lock(&LOCKED);
+    if !sanderling_vault::is_locked(path) {
+        return Ok(None);
+    }
+    if let Some(store) = locked.get(path) {
+        return Ok(Some(store.clone()));
+    }
+    log::error!("{} is locked, so it stays as it is", path.display());
+    let store = Store::in_memory()?;
+    locked.insert(path.to_owned(), store.clone());
+    Ok(Some(store))
+}
+
 impl Store {
+    /// Opens a file whose content can be had again, such as a cache. It starts empty rather than being
+    /// encrypted first, which can take long.
+    pub fn open_cache(path: &Path, cache_size: usize) -> Result<Arc<Self>> {
+        // Not if it cannot be read because the browser before this one is still closing it.
+        if sanderling_vault::seals() && matches!(Sealed::is_at(path), Ok(false)) {
+            let _ = std::fs::remove_file(path);
+        }
+        Self::open(path, cache_size)
+    }
+
     /// Opens a file, or makes it. A damaged one is put aside, and not deleted, because it may
     /// still be of use to someone. `cache_size` is the most memory that it takes, in bytes.
+    ///
+    /// If the system keeps a key, the file is sealed, also one that was not. If it does not give the
+    /// key out now, the result is only in memory.
     pub fn open(path: &Path, cache_size: usize) -> Result<Arc<Self>> {
+        if let Some(store) = instead_of_locked(path)? {
+            return Ok(store);
+        }
         let mut all = lock(&OPEN);
         all.retain(|_, store| store.strong_count() > 0);
         while let Some(store) = all.get(path).and_then(Weak::upgrade) {

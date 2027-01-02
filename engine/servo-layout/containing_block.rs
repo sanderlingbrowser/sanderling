@@ -19,6 +19,24 @@ use crate::style_ext::AspectRatio;
 #[derive(Clone, Copy, Debug, Default, MallocSizeOf, PartialEq)]
 pub(crate) struct HasQuirkyBlockSize(pub bool);
 
+/// Sanderling: how much of the block size of a container is left for the contents of a box in it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum AvailableBlockSize {
+    Definite(Au),
+    /// The container grows with its contents, up to a `max-height`.
+    AtMost(Au),
+    /// The container is as high as its contents.
+    Indefinite,
+    #[default]
+    Unknown,
+}
+
+impl From<Option<Au>> for AvailableBlockSize {
+    fn from(size: Option<Au>) -> Self {
+        size.map_or(Self::Unknown, Self::Definite)
+    }
+}
+
 /// Represents the set of constraints that we use when computing the min-content
 /// and max-content inline sizes of an element.
 pub(crate) struct ConstraintSpace<'a> {
@@ -26,6 +44,11 @@ pub(crate) struct ConstraintSpace<'a> {
     pub has_quirky_block_size: HasQuirkyBlockSize,
     pub style: &'a ComputedValues,
     pub preferred_aspect_ratio: Option<AspectRatio>,
+    /// Sanderling: how much of the block size of the containing block is left for the contents.
+    /// The lines of a box that is perpendicular to its container are as long as that.
+    pub available_block_size: AvailableBlockSize,
+    /// Sanderling: see [`LayoutBoxBase::is_container_turned`](crate::layout_box_base::LayoutBoxBase).
+    pub is_container_turned: bool,
 }
 
 impl<'a> ConstraintSpace<'a> {
@@ -40,7 +63,26 @@ impl<'a> ConstraintSpace<'a> {
             has_quirky_block_size: HasQuirkyBlockSize(false),
             style,
             preferred_aspect_ratio,
+            available_block_size: AvailableBlockSize::Unknown,
+            is_container_turned: false,
         }
+    }
+
+    pub fn for_turned_container(&self) -> Self {
+        Self {
+            maybe_quirky_block_size: self.maybe_quirky_block_size,
+            has_quirky_block_size: self.has_quirky_block_size,
+            style: self.style,
+            preferred_aspect_ratio: self.preferred_aspect_ratio,
+            available_block_size: self.available_block_size,
+            is_container_turned: true,
+        }
+    }
+
+    #[inline]
+    pub fn with_available_block_size(mut self, available_block_size: AvailableBlockSize) -> Self {
+        self.available_block_size = available_block_size;
+        self
     }
 
     #[inline]
@@ -54,6 +96,8 @@ impl<'a> ConstraintSpace<'a> {
             has_quirky_block_size: HasQuirkyBlockSize(true),
             style,
             preferred_aspect_ratio,
+            available_block_size: AvailableBlockSize::Unknown,
+            is_container_turned: false,
         }
     }
 }
@@ -261,6 +305,22 @@ impl ContainingBlock<'_> {
             self.size.has_quirky_block_size,
             block_pbm_sum,
         )
+    }
+
+    /// Sanderling: how long the lines of a box can be that is perpendicular to this container.
+    pub fn available_block_size(&self, block_pbm_sum: Au) -> AvailableBlockSize {
+        if self.size.has_quirky_block_size.0 {
+            return AvailableBlockSize::Indefinite;
+        }
+        match self.size.maybe_quirky_block_size {
+            SizeConstraint::Definite(size) => {
+                AvailableBlockSize::Definite(Au::zero().max(size - block_pbm_sum))
+            },
+            SizeConstraint::MinMax(min, Some(max)) => {
+                AvailableBlockSize::AtMost(Au::zero().max(max.max(min) - block_pbm_sum))
+            },
+            SizeConstraint::MinMax(_, None) => AvailableBlockSize::Indefinite,
+        }
     }
 
     #[inline]

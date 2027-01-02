@@ -4,6 +4,8 @@
 //! code from then on. That code never has to be given up: the types of WebAssembly are known, and that of JavaScript tests
 //! them where it goes.
 
+use core::sync::atomic::{AtomicU64, Ordering};
+use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -22,6 +24,7 @@ mod kept;
 mod objects;
 mod script;
 mod simd;
+mod stats;
 mod sink;
 mod tidy;
 mod translate;
@@ -29,7 +32,8 @@ mod whole;
 mod window;
 
 use executable::Executable;
-pub use kept::{give, keep, save, take_later};
+pub use kept::{Gift, Lasting, from_a_file, give, keep, never_keep, save, take_later, target};
+pub use stats::report;
 use kept::Kept;
 use translate::{Kind, Translator};
 
@@ -45,13 +49,18 @@ pub struct Cranelift {
 
 impl Default for Cranelift {
     fn default() -> Self {
+        stats::begin();
         // A page whose scripts run for a moment only is done before the compiler helps, and while it works the scripts are slower. With 30, pages that make
-        // thousands of elements in one go took a tenth longer.
-        Self { threshold: 400, patience: 1000, waits: false, behind: false }
+        // thousands of elements in one go took a tenth longer. A page as large as YouTube's has some thousand functions that are hot once and never again: with a
+        // patience of 1000, its threads made machine code for as long as its scripts ran, and it took longer to show its videos than without any.
+        Self { threshold: 400, patience: 4000, waits: false, behind: false }
     }
 }
 
 impl Cranelift {
+    /// Compiling takes memory for each instruction. What is longer is mostly the outermost code of a whole library.
+    const LONGEST: usize = 8000;
+
     /// For a thread that nobody waits for at once, as a page's workers: the functions of others are compiled before its own.
     #[must_use]
     pub fn behind(self) -> Self {
@@ -94,7 +103,7 @@ impl Tier for Cranelift {
         let Some(isa) = isa(false) else { return Compiled::Never };
         if !self.waits {
             let f = f.owned();
-            let job = Box::new(move |c: &mut Compiler, batch: &mut Batch| match c.compile(isa, &f) {
+            let job = Box::new(move |c: &mut Compiler, batch: &mut Batch| match timed(&stats::WASM_CPU_NS, || c.compile(isa, &f)).0 {
                 Some(codes) => batch.add(codes, move |at, memory| f.install(Some(wasm_machine(at, memory)))),
                 None => f.install(None),
             });
@@ -116,10 +125,12 @@ impl Tier for Cranelift {
         kept::shelf(address, text).map(|s| s as Arc<dyn Shelf>)
     }
 
+    fn own_shelf(&self) -> Option<Arc<dyn Shelf>> {
+        Some(kept::own_shelf())
+    }
+
     fn script(&self, job: MachineJob) -> bool {
-        // Compiling takes memory for each instruction. What is longer is mostly the outermost code of a whole library.
-        const LONGEST: usize = 8000;
-        if job.source.code.insns.len() > LONGEST {
+        if job.source.code.insns.len() > Self::LONGEST {
             return false;
         }
         let Some(isa) = isa(true) else { return false };
@@ -128,24 +139,47 @@ impl Tier for Cranelift {
         let key = job.key();
         let insns = job.source.code.insns.len() + job.callees.iter().map(|c| c.source.code.insns.len()).sum::<usize>();
         let work = insns * if self.behind { LATER } else { 1 } * if job.again { LATER } else { 1 };
-        let job: Job = Box::new(move |c: &mut Compiler, batch: &mut Batch| match job.is_wanted().then(|| c.script(isa, &job)).flatten() {
+        let better = job.again;
+        let job: Job = Box::new(move |c: &mut Compiler, batch: &mut Batch| {
+            let wanted = job.is_wanted();
+            let started = Instant::now();
+            let (made, time) = if wanted { timed(&stats::COMPILE_CPU_NS, || c.script(isa, &job)) } else { (None, Duration::ZERO) };
+            if wanted {
+                ASKED_NS.fetch_add(stats::nanos(time), Ordering::Relaxed);
+                stats::time(&stats::COMPILE_WALL_NS, started);
+                stats::add(if made.is_some() { &stats::COMPILED } else { &stats::COMPILE_FAILED }, 1);
+                if job.shelf.is_some() {
+                    stats::add(&stats::COMPILED_TO_KEEP, 1);
+                    stats::add(&stats::COMPILE_KEEP_CPU_NS, stats::nanos(time));
+                }
+            }
+            let cost = u32::try_from(time.as_micros()).unwrap_or(u32::MAX);
+            match made {
             Some((code, entries)) => {
                 let size = code.len();
+                stats::add(&stats::COMPILED_BYTES, size as u64);
                 batch.add([code, Vec::new()], move |at, memory| {
-                    if let Some(shelf) = job.shelf.clone().and_then(|s| s.as_any().downcast::<Kept>().ok()) {
-                        shelf.keep(&job.source, &entries, job.sites, &script::merged(&job), &memory, at[0] - memory.base(), size);
-                    }
+                    to_shelf(&job, &entries, (at[0], size), &memory, cost);
                     let sites = script::merged(&job).iter().map(|m| Site::new(m.called.pc, Arc::clone(&m.called.source.code), m.up)).collect();
                     // SAFETY: the code is a function of that kind, and `Script` keeps to the rules.
-                    job.install(launcher().and_then(|launcher| unsafe { Machine::new(launcher, at[0], &entries, sites, Box::new(memory)) }));
+                    job.install(launcher().and_then(|launcher| unsafe { Machine::new(launcher, at[0], &entries, sites, Box::new(memory)) }).map(|machine| machine.into_better(better).into_local(job.source.guesses())));
+                    stats::first(&stats::FIRST_MADE_NS);
+                    job.for_later().into_iter().for_each(Workers::take_later);
                 });
             }
+            // The page was left, but others may come.
+            None if !wanted => job.for_later().into_iter().for_each(Workers::take_later),
             None => job.install(None),
+            }
         });
         if self.waits {
             let mut batch = Batch::default();
             job(&mut Compiler::default(), &mut batch);
             batch.publish();
+            while let Some(job) = { Workers::get().first_later() } {
+                job(&mut Compiler::default(), &mut batch);
+                batch.publish();
+            }
             return true;
         }
         let accepted = Workers::take(Waiting::new(key, work, job));
@@ -164,10 +198,24 @@ impl Tier for Cranelift {
         accepted
     }
 
+    fn script_later(&self, job: MachineJob) {
+        if !self.waits {
+            Workers::get().asked = Some(Instant::now());
+            Workers::take_later(job);
+        }
+    }
+
     fn hurry(&self, key: usize) {
         if let Some(job) = Workers::get().jobs.iter_mut().find(|job| job.key == key) {
             job.work /= 4;
         }
+    }
+}
+
+/// Puts the machine code of `job`, so many bytes from an address in `memory`, where that of its script is kept, if that is so. It took `cost` microseconds.
+fn to_shelf(job: &MachineJob, entries: &[u32], (at, size): (usize, usize), memory: &Arc<Executable>, cost: u32) {
+    if let Some(shelf) = job.shelf.clone().and_then(|s| s.as_any().downcast::<Kept>().ok()) {
+        shelf.keep(&job.source, entries, job.sites, &script::merged(job), memory, at - memory.base(), size, cost, job.again);
     }
 }
 
@@ -179,6 +227,15 @@ fn wasm_machine(at: [usize; 2], memory: Arc<Executable>) -> (WasmMachine, WasmMe
 /// Where two pieces of code of one function are, when the first is at `base`; that of an empty second one is the first's.
 fn places(base: usize, sizes: [usize; 2]) -> [usize; 2] {
     [base, if sizes[1] == 0 { base } else { base + sizes[0].next_multiple_of(Executable::ALIGN) }]
+}
+
+/// Also gives the processor time that it took, and adds that to `to`.
+fn timed<R>(to: &core::sync::atomic::AtomicU64, make: impl FnOnce() -> R) -> (R, Duration) {
+    let started = stats::thread_time();
+    let made = make();
+    let time = stats::thread_time().saturating_sub(started);
+    stats::add(to, stats::nanos(time));
+    (made, time)
 }
 
 type Job = Box<dyn FnOnce(&mut Compiler, &mut Batch) + Send>;
@@ -251,21 +308,41 @@ impl Waiting {
 #[derive(Default)]
 struct Workers {
     jobs: Vec<Waiting>,
+    /// What no page waits for: see [`MachineJob::for_later`]. One thread does all of it.
+    later: VecDeque<MachineJob>,
+    is_later: bool,
+    /// When a page last wanted something.
+    asked: Option<Instant>,
     threads: usize,
     /// Those without a job.
     idle: usize,
 }
 
-static WORKERS: Mutex<Workers> = Mutex::new(Workers { jobs: Vec::new(), threads: 0, idle: 0 });
+static WORKERS: Mutex<Workers> = Mutex::new(Workers { jobs: Vec::new(), later: VecDeque::new(), is_later: false, asked: None, threads: 0, idle: 0 });
 
 /// There are more jobs.
 static MORE: Condvar = Condvar::new();
+
+/// The processor time that compiling scripts took, in nanoseconds: what pages asked for, and what was for later.
+static ASKED_NS: AtomicU64 = AtomicU64::new(0);
+static LATER_NS: AtomicU64 = AtomicU64::new(0);
 
 impl Workers {
     const MOST: usize = 8;
 
     /// How long a thread waits for a job.
     const STAY: Duration = Duration::from_millis(500);
+
+    /// So long no page wanted anything when what is for later is made. It would hold up the page otherwise, as two processors are often one that does two
+    /// things. With many of them some are free.
+    fn quiet() -> Duration {
+        Duration::from_millis(if Self::limit() < 4 { 150 } else { 20 })
+    }
+
+    /// How much of that is left.
+    fn rest(&self) -> Duration {
+        self.asked.map_or(Duration::ZERO, |asked| Self::quiet().saturating_sub(asked.elapsed()))
+    }
 
     fn get() -> MutexGuard<'static, Self> {
         WORKERS.lock().unwrap_or_else(PoisonError::into_inner)
@@ -281,13 +358,15 @@ impl Workers {
     /// Takes a job on, unless there are no threads.
     fn take(job: Waiting) -> bool {
         let mut workers = Self::get();
+        workers.asked = Some(Instant::now());
         workers.jobs.push(job);
+        stats::most(&stats::QUEUE_MOST, workers.jobs.len() as u64);
         if workers.jobs.len() <= workers.idle {
             MORE.notify_one();
             return true;
         }
-        if workers.threads < Self::limit() && std::thread::Builder::new().name(String::from("Machine code")).spawn(Self::serve).is_ok() {
-            workers.threads += 1;
+        if workers.threads < Self::limit() {
+            workers.hire();
         }
         if workers.threads == 0 {
             workers.jobs.clear();
@@ -295,37 +374,98 @@ impl Workers {
         workers.threads > 0
     }
 
+    /// One more thread.
+    fn hire(&mut self) {
+        self.threads += usize::from(std::thread::Builder::new().name(String::from("Machine code")).spawn(Self::serve).is_ok());
+    }
+
     /// The job to do first. Of those that are as good it is the oldest.
     fn first(&mut self) -> Option<Job> {
         let now = Instant::now();
         let (i, _) = self.jobs.iter().enumerate().min_by_key(|(_, job)| job.rank(now))?;
-        Some(self.jobs.remove(i).job)
+        let job = self.jobs.remove(i);
+        stats::time(&stats::QUEUE_WAIT_NS, job.since);
+        Some(job.job)
     }
 
-    /// The next job, if one comes soon. Without, the thread is no longer counted.
-    fn next() -> Option<Job> {
+    /// The next job, if one comes soon, and whether it is for later. Without, the thread is no longer counted. `is_later` says whether the thread's last one was.
+    fn next(is_later: bool) -> Option<(Job, bool)> {
         let mut workers = Self::get();
+        workers.is_later &= !is_later;
+        let waits = !workers.later.is_empty() && !workers.is_later;
+        let mut stay = if waits { workers.rest() } else { Self::STAY };
         workers.idle += 1;
-        let (mut workers, _) = MORE.wait_timeout_while(workers, Self::STAY, |w| w.jobs.is_empty()).unwrap_or_else(PoisonError::into_inner);
-        workers.idle -= 1;
-        let job = workers.first();
-        if job.is_none() {
-            workers.threads -= 1;
+        loop {
+            (workers, _) = MORE.wait_timeout_while(workers, stay, |w| w.jobs.is_empty()).unwrap_or_else(PoisonError::into_inner);
+            if !workers.jobs.is_empty() || workers.is_later || workers.later.is_empty() {
+                break;
+            }
+            // Nothing else came, but it may have been noted that something is for later.
+            stay = workers.rest();
+            if stay.is_zero() {
+                break;
+            }
         }
-        job
+        workers.idle -= 1;
+        if let Some(job) = workers.first() {
+            return Some((job, false));
+        }
+        if !workers.is_later && let Some(job) = workers.first_later() {
+            workers.is_later = true;
+            return Some((job, true));
+        }
+        workers.threads -= 1;
+        None
+    }
+
+    /// Takes on what can wait for all others.
+    fn take_later(job: MachineJob) {
+        /// A page that left so many behind is not one that most come back to.
+        const MOST: usize = 1024;
+        // With more instructions it takes so long that a page might have to wait for it after all, most of all for the only thread.
+        let longest = if Self::limit() == 1 { 500 } else { 2000 };
+        let mut workers = Self::get();
+        if workers.later.len() < MOST && job.source.code.insns.len() <= longest && !Self::is_spent() {
+            workers.later.push_back(job);
+            if workers.threads == 0 {
+                workers.hire();
+            }
+        }
+    }
+
+    /// Whether what was made for later took its share of the processor: pages that are not loaded again have nothing of it.
+    fn is_spent() -> bool {
+        /// So many times what pages asked for themselves.
+        const SHARE: u64 = 2;
+        LATER_NS.load(Ordering::Relaxed) > SHARE * ASKED_NS.load(Ordering::Relaxed)
+    }
+
+    /// The next that is for later, if there is nothing else to do.
+    fn first_later(&mut self) -> Option<Job> {
+        if Self::is_spent() {
+            self.later.clear();
+        }
+        let job = if self.jobs.is_empty() && self.rest().is_zero() { self.later.pop_front() } else { None }?;
+        Some(Box::new(move |c: &mut Compiler, batch: &mut Batch| c.later(job, batch)))
     }
 
     fn serve() {
         let mut compiler = Compiler::default();
         let mut batch = Batch::default();
         let mut began = Instant::now();
+        // What is for later shares no memory with what goes with its page.
+        let mut is_later = false;
         loop {
             let job = if batch.waiting.is_empty() {
-                let Some(job) = Self::next() else { return kept::save() };
-                began = Instant::now();
+                let Some((job, later)) = Self::next(is_later) else { return kept::save() };
+                (began, is_later) = (Instant::now(), later);
                 job
             } else {
-                let next = if batch.size < Batch::FULL && began.elapsed() < Batch::SOON { Self::get().first() } else { None };
+                let next = match batch.size < Batch::FULL {
+                    true if is_later => Self::get().first_later(),
+                    true if began.elapsed() < Batch::SOON => Self::get().first(),
+                    _ => None,
+                };
                 let Some(job) = next else {
                     batch.publish();
                     continue;
@@ -398,7 +538,8 @@ fn launcher_code() -> Option<&'static (Launcher, Executable)> {
 
 /// The calling convention of the executor's callbacks and entries.
 fn convention(isa: &OwnedTargetIsa) -> CallConv {
-    if cfg!(target_arch = "x86_64") { CallConv::SystemV } else { isa.default_call_conv() }
+    // On Windows for ARM that of the system is the usual one of the processor, but Cranelift would take the name of the one for x64.
+    if cfg!(any(target_arch = "x86_64", windows)) { CallConv::SystemV } else { isa.default_call_conv() }
 }
 
 #[derive(Default)]
@@ -445,6 +586,29 @@ impl Compiler {
         Some((Self::finish(isa, &mut context)?, entries))
     }
 
+    /// As that, only to be kept: see [`MachineJob::for_later`].
+    fn later(&mut self, job: MachineJob, batch: &mut Batch) {
+        let Some(isa) = isa(true) else { return };
+        // The script may have been loaded again meanwhile, or so many others that there is no room for it.
+        if !job.shelf.clone().and_then(|shelf| shelf.as_any().downcast::<Kept>().ok()).is_some_and(|shelf| shelf.wants(&job.source)) {
+            return;
+        }
+        let started = Instant::now();
+        let (made, time) = timed(&stats::COMPILE_CPU_NS, || self.script(isa, &job));
+        LATER_NS.fetch_add(stats::nanos(time), Ordering::Relaxed);
+        stats::time(&stats::COMPILE_WALL_NS, started);
+        stats::add(&stats::COMPILE_KEEP_CPU_NS, stats::nanos(time));
+        stats::add(&stats::COMPILED_TO_KEEP, 1);
+        let Some((code, entries)) = made else { return stats::add(&stats::COMPILE_FAILED, 1) };
+        stats::add(&stats::COMPILED, 1);
+        let cost = u32::try_from(time.as_micros()).unwrap_or(u32::MAX);
+        let size = code.len();
+        batch.add([code, Vec::new()], move |at, memory| {
+            to_shelf(&job, &entries, (at[0], size), &memory, cost);
+            kept::forget_first();
+        });
+    }
+
     fn finish(isa: &OwnedTargetIsa, context: &mut Context) -> Option<Vec<u8>> {
         #[cfg(debug_assertions)]
         if let Err(errors) = cranelift_codegen::verify_function(&context.func, &**isa) {
@@ -455,4 +619,3 @@ impl Compiler {
         code.buffer.relocs().is_empty().then(|| code.code_buffer().to_vec())
     }
 }
-

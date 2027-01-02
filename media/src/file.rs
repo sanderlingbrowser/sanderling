@@ -629,6 +629,7 @@ impl Feeder<'_> {
             sample_rate: parameters.sample_rate.unwrap_or(48_000),
             channels: parameters.channels.as_ref().map_or(2, |channels| channels.count() as u32),
             alpha: false,
+            live: false,
         };
         // Symphonia knows Opus only by name. The system's decoder takes it.
         let head = parameters.extra_data.as_deref().filter(|data| data.starts_with(b"OpusHead"));

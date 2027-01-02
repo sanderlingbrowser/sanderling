@@ -354,6 +354,7 @@ impl HTMLSlotElement {
 
         // Step 3. Set slot’s assigned nodes to slottables.
         *self.assigned_nodes.borrow_mut() = slottables.iter().cloned().collect();
+        self.upcast::<Element>().note_direction_is_stale(cx.no_gc());
 
         // Step 4. For each slottable in slottables, set slottable’s assigned slot to slot.
         for slottable in slottables.iter() {

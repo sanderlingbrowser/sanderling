@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
+use net::own_client::Problem;
 use net::proxy::{self, Choice, Chooser, Routes, Rules, Server};
 use serde_json::Value;
 use servo::{Downloader, EventLoopWaker};
@@ -324,6 +325,32 @@ impl Chooser for Proxies {
 }
 
 impl Proxies {
+    /// The way for a request with a secret of the user: only what the system says. If an extension
+    /// has chosen a proxy, there is none, as going around that could give away where the user is.
+    pub async fn own_routes(self, url: Url) -> Result<Routes, Problem> {
+        loop {
+            let active = {
+                let state = self.state();
+                if state.chosen.is_some() {
+                    return Err(Problem::Unsafe);
+                }
+                state.active.clone()
+            };
+            let choice = match active {
+                Active::Rules(rules) => Choice::Now(rules.routes(&url)),
+                Active::Script(script) => script.choose(&url),
+                Active::Unknown(since) => {
+                    self.wait_until_known(since + LONGEST_WAIT).await;
+                    continue;
+                }
+            };
+            return match choice {
+                Choice::Now(routes) => Ok(routes),
+                Choice::Later(answer) => answer.await.map_err(|_| Problem::Unreachable),
+            };
+        }
+    }
+
     async fn wait_until_known(&self, limit: Instant) {
         let known = self.0.known.notified();
         if !matches!(self.state().active, Active::Unknown(_)) {
@@ -352,4 +379,29 @@ fn direct() -> Routes {
 
 fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secrets_never_go_where_an_extension_says() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let system = Rules::from_variables("", "http://10.0.0.1:3128", "", "");
+        let proxies = Proxies::new(system, false, |_| {});
+        let routes = || {
+            let url = Url::parse("https://a.example/").unwrap();
+            runtime.block_on(proxies.clone().own_routes(url))
+        };
+        let found = routes();
+        let Ok([proxy::Route::Through(server)]) = found.as_deref().map(|routes| &routes[..]) else {
+            panic!("the system's proxy is taken");
+        };
+        assert_eq!(server.to_string(), "http://10.0.0.1:3128");
+        proxies.set_chosen(Some(Settings::default()));
+        assert_eq!(routes().unwrap_err(), Problem::Unsafe);
+        proxies.set_chosen(None);
+        assert!(routes().is_ok());
+    }
 }

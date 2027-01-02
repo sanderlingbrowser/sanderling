@@ -308,10 +308,12 @@ impl<'dom, 'style> BlockContainerBuilder<'dom, 'style> {
             .context
             .should_parallelize(self.block_level_boxes.len())
         {
-            self.block_level_boxes
-                .into_par_iter()
-                .map(|block_level_job| block_level_job.finish(context))
-                .collect()
+            context.in_rayon_pool(|| {
+                self.block_level_boxes
+                    .into_par_iter()
+                    .map(|block_level_job| block_level_job.finish(context))
+                    .collect()
+            })
         } else {
             self.block_level_boxes
                 .into_iter()

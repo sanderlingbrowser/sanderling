@@ -12,12 +12,14 @@ use super::bookmark_bar::Choice;
 use super::windows::{Shared, Wish};
 use super::{App, Browser};
 use crate::menu::Row;
-use crate::private;
+use crate::{private, profiles};
 use crate::session::SavedTab;
+use crate::settings_page::is_own;
 use crate::strip::{self, UpdateView};
 use crate::tab_color::TabColor;
 use crate::tabs::Tabs;
 use crate::updates::{Status, Updates};
+use crate::whats_new;
 
 /// The tabs of a window, from one version of the browser to the next.
 #[derive(Deserialize, Serialize)]
@@ -87,17 +89,16 @@ impl OpenTabs {
 
 /// What to do once this process has ended all else.
 pub struct Restart {
-    launcher: PathBuf,
+    command: Command,
     tabs: Option<PathBuf>,
 }
 
 impl Restart {
-    pub fn start(self) -> Result<(), Box<dyn Error>> {
-        let mut command = Command::new(self.launcher);
+    pub fn start(mut self) -> Result<(), Box<dyn Error>> {
         if let Some(tabs) = self.tabs {
-            command.arg("--reopen").arg(tabs);
+            self.command.arg("--reopen").arg(tabs);
         }
-        command
+        profiles::on_current(&mut self.command)
             .spawn()
             .map_err(|error| format!("{NAME} could not start again: {error}"))?;
         Ok(())
@@ -105,6 +106,19 @@ impl Restart {
 }
 
 impl Browser {
+    /// Shows what the newest version has brought.
+    pub(super) fn show_news(&mut self) {
+        let is_it = |index: &usize| {
+            let url = self.tabs.url_at(*index);
+            url.is_some_and(|url| is_own(&url) && url.host_str() == Some(whats_new::HOST))
+        };
+        if let Some(index) = (0..self.tabs.count()).find(is_it) {
+            return self.tabs.activate(index);
+        }
+        let is_free = self.tabs.url().is_none();
+        self.go(whats_new::address(1), !is_free, true);
+    }
+
     pub(super) fn update_view(&self) -> Option<UpdateView> {
         let updates = self.shared.updates.as_ref()?;
         match updates.status() {
@@ -134,7 +148,13 @@ impl Browser {
             .as_ref()
             .filter(|updates| updates.is_possible())
         else {
-            return vec![Row::new("This copy does not update itself", None)];
+            let mut rows = vec![Row::new("This copy does not update itself", None)];
+            if self.is_out_of_reach() {
+                rows.push(Row::new(MOVE_IT, None));
+            }
+            rows.push(Row::separator());
+            rows.push(Row::new("What's new", Choice::WhatsNew));
+            return rows;
         };
         let mut rows = vec![Row::new(&status_line(updates), None)];
         if updates.is_blocked() {
@@ -160,7 +180,12 @@ impl Browser {
             "Turn on automatic updates"
         };
         rows.push(Row::new(toggle, Choice::ToggleUpdates));
+        rows.push(Row::new("What's new", Choice::WhatsNew));
         rows
+    }
+
+    pub(super) fn is_out_of_reach(&self) -> bool {
+        (self.shared.updates.as_ref()).is_some_and(Updates::is_out_of_reach)
     }
 
     pub(super) fn check_for_updates(&self) {
@@ -185,6 +210,13 @@ impl Browser {
         self.window.request_redraw();
     }
 }
+
+/// What helps a copy that is where it cannot be changed.
+pub(super) const MOVE_IT: &str = if cfg!(target_os = "macos") {
+    "Move it to the Applications folder first"
+} else {
+    "Move it to a folder of yours first"
+};
 
 /// What the updates are doing.
 pub(super) fn status_line(updates: &Updates) -> String {
@@ -225,7 +257,7 @@ impl App {
             return;
         }
         *shared.restart.borrow_mut() = Some(Restart {
-            launcher: updates.installation().launcher(),
+            command: updates.installation().restart(),
             tabs: Some(file),
         });
     }

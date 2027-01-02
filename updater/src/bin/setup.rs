@@ -44,6 +44,13 @@ fn run(is_silent: bool) -> Result<(), String> {
     };
     #[cfg(windows)]
     if !is_silent {
+        if sanderling_updater::announcement::is_translated() {
+            return Err(
+                "This Sanderling is for Intel and AMD processors, and would show no pages on \
+                 this computer. See sanderlingbrowser.com for one for Windows on ARM."
+                    .into(),
+            );
+        }
         use sanderling_updater::windows::{Question, ask, wait_for};
         let answer = ask(&Question {
             heading: "Install Sanderling?",

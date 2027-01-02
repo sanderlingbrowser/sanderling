@@ -145,6 +145,7 @@ void brush_shader_main_vs(
         ph.local_clip_rect.p1 = vec2(1.0e16);
     } else {
         // The common case for most CSS content.
+        ph.local_clip_rect = clip_to_task(ph.local_clip_rect, transform, pic_task);
 
         // TODO(gw): transform bounds may be referenced by
         //           the fragment shader when running in

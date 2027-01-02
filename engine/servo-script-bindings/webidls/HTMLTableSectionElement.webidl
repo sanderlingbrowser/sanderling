@@ -27,3 +27,11 @@ partial interface HTMLTableSectionElement {
   // [CEReactions]
   //          attribute DOMString vAlign;
 };
+
+// Added for Sanderling: attributes that had been left out.
+partial interface HTMLTableSectionElement {
+  [CEReactions] attribute DOMString align;
+  [CEReactions] attribute DOMString ch;
+  [CEReactions] attribute DOMString chOff;
+  [CEReactions] attribute DOMString vAlign;
+};

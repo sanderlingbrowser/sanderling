@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::{Bytes, BytesMut};
 use cssparser::SourceLocation;
-use encoding_rs::UTF_8;
+use encoding_rs::Encoding;
+use html5ever::local_name;
 use js::context::JSContext;
 use net_traits::mime_classifier::MimeClassifier;
 use net_traits::request::{CorsSettings, Destination, RequestId};
@@ -170,6 +171,7 @@ impl StylesheetContext {
         quirks_mode: QuirksMode,
         shared_lock: SharedRwLock,
         css_error_reporter: &CSSErrorReporter,
+        environment_encoding: &'static Encoding,
         loader: ElementStylesheetLoader<'_>,
     ) -> Arc<Stylesheet> {
         let metadata = self
@@ -185,9 +187,7 @@ impl StylesheetContext {
             // The CSS environment encoding is the result of running the following steps: [CSSSYNTAX]
             // If el has a charset attribute, get an encoding from that attribute's value. If that succeeds, return the resulting encoding. [ENCODING]
             // Otherwise, return the document's character encoding. [DOM]
-            //
-            // TODO: Need to implement encoding http://dev.w3.org/csswg/css-syntax/#environment-encoding
-            Some(UTF_8),
+            Some(environment_encoding),
             Origin::Author,
             self.media.clone(),
             shared_lock,
@@ -302,18 +302,25 @@ impl StylesheetContext {
             },
             StylesheetContextSource::Import(import_rule) => {
                 let mut guard = document.style_shared_author_lock().write();
-                import_rule.write_with(&mut guard).stylesheet = ImportSheet::Sheet(stylesheet);
+                let import_rule = import_rule.write_with(&mut guard);
+                import_rule.stylesheet = ImportSheet::Sheet(stylesheet);
+                import_rule.origin_clean = self.origin_clean;
             },
         }
 
+        let is_link = matches!(self.source, StylesheetContextSource::LinkElement);
         if let Some(ref shadow_root) = self.shadow_root {
             shadow_root.root().invalidate_stylesheets(cx.no_gc());
-        } else if matches!(self.source, StylesheetContextSource::LinkElement) {
+        } else if is_link {
             document.note_stylesheet_change(cx.no_gc());
         } else {
             document.invalidate_stylesheets(cx.no_gc());
         }
-        owner.set_origin_clean(cx, self.origin_clean);
+        // Changed for Sanderling: an import does not change whether scripts may read the sheet that
+        // it is in. It made foreign sheets readable that import one of the page's own.
+        if is_link {
+            owner.set_origin_clean(cx, self.origin_clean);
+        }
 
         // Remaining steps are a combination of
         // https://html.spec.whatwg.org/multipage/#link-type-stylesheet%3Aprocess-the-linked-resource
@@ -565,11 +572,24 @@ impl ElementStylesheetLoader<'_> {
         let shared_lock = document.style_shared_author_lock().clone();
         let quirks_mode = document.quirks_mode();
         let window = element.owner_window();
+        // Sanderling: old pages are often not in UTF-8, and say nothing about their stylesheets.
+        let environment_encoding = Encoding::for_label(
+            element
+                .get_string_attribute(&local_name!("charset"))
+                .str()
+                .as_bytes(),
+        )
+        .unwrap_or_else(|| document.encoding());
 
         match self {
             ElementStylesheetLoader::Synchronous { .. } => {
-                let stylesheet =
-                    listener.parse(quirks_mode, shared_lock, window.css_error_reporter(), self);
+                let stylesheet = listener.parse(
+                    quirks_mode,
+                    shared_lock,
+                    window.css_error_reporter(),
+                    environment_encoding,
+                    self,
+                );
                 listener.do_post_parse_tasks(true, stylesheet, cx);
             },
             ElementStylesheetLoader::Asynchronous(asynchronous_loader) => {
@@ -582,8 +602,13 @@ impl ElementStylesheetLoader<'_> {
 
                 let parse_stylesheet = move || {
                     let loader = ElementStylesheetLoader::Asynchronous(asynchronous_loader);
-                    let stylesheet =
-                        listener.parse(quirks_mode, shared_lock, &css_error_reporter, loader);
+                    let stylesheet = listener.parse(
+                        quirks_mode,
+                        shared_lock,
+                        &css_error_reporter,
+                        environment_encoding,
+                        loader,
+                    );
 
                     task_source.queue(
                         task!(finish_parsing_of_stylesheet_on_main_thread: move |cx| {
@@ -615,9 +640,18 @@ impl StyleStylesheetLoader for ElementStylesheetLoader<'_> {
         supports: Option<ImportSupportsCondition>,
         layer: ImportLayer,
     ) -> Arc<Locked<ImportRule>> {
+        // Sanderling: Documents that are never shown, such as those of a `DOMParser`, load nothing.
+        let is_shown = match self {
+            ElementStylesheetLoader::Synchronous { element } => {
+                element.owner_document().has_browsing_context()
+            },
+            // The sheet itself was loaded for a page.
+            ElementStylesheetLoader::Asynchronous(_) => true,
+        };
         // Ensure the supports conditions for this @import are true, if not, refuse to load
-        if supports.as_ref().is_some_and(|s| !s.enabled) {
+        if !is_shown || supports.as_ref().is_some_and(|s| !s.enabled) {
             return Arc::new(lock.wrap(ImportRule {
+                origin_clean: true,
                 url,
                 stylesheet: ImportSheet::new_refused(),
                 supports,
@@ -630,6 +664,7 @@ impl StyleStylesheetLoader for ElementStylesheetLoader<'_> {
             Some(url) => url,
             None => {
                 return Arc::new(lock.wrap(ImportRule {
+                    origin_clean: true,
                     url,
                     stylesheet: ImportSheet::new_refused(),
                     supports,
@@ -640,6 +675,7 @@ impl StyleStylesheetLoader for ElementStylesheetLoader<'_> {
         };
 
         let import_rule = Arc::new(lock.wrap(ImportRule {
+            origin_clean: true,
             url,
             stylesheet: ImportSheet::new_pending(),
             supports,

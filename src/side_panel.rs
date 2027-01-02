@@ -7,7 +7,11 @@ use std::sync::Arc;
 
 use euclid::{Point2D, Rect as Area, Scale, Size2D};
 use sanderling::extensions::{self, Extensions, PanelId, SCHEME};
+use sanderling::spelling;
+use servo::accesskit::TreeUpdate;
+use servo::spelling::SpellingAnswer;
 use servo::{
+    GenericCallback,
     ConsoleLogLevel, CreateNewWebViewRequest, Cursor, DevicePoint, EmbedderControl,
     EmbedderControlId, InputEvent, LoadStatus, MouseLeftViewportEvent, NavigationRequest, OutsideLink,
     OffscreenRenderingContext, RenderingContext, ScreenGeometry, Servo, StringRequest, Theme,
@@ -19,6 +23,7 @@ use vello_cpu::Pixmap;
 use vello_cpu::kurbo::{Point, Rect};
 use winit::dpi::PhysicalSize;
 
+use crate::browser::accessible;
 use crate::canvas::Canvas;
 use crate::on_screen;
 use crate::strip::{CROSS, colors, draw_icon, draw_lines, mix, rounded, scaled};
@@ -176,6 +181,19 @@ struct State {
 }
 
 impl WebViewDelegate for State {
+    fn check_spelling(
+        &self,
+        _: WebView,
+        words: Vec<String>,
+        answer: GenericCallback<SpellingAnswer>,
+    ) {
+        spelling::check(words, answer);
+    }
+
+    fn notify_accessibility_tree_update(&self, webview: WebView, update: TreeUpdate) {
+        accessible::pages::note(&webview, update);
+    }
+
     fn screen_geometry(&self, _: WebView) -> Option<ScreenGeometry> {
         on_screen::geometry(&self.window)
     }
@@ -213,7 +231,7 @@ impl WebViewDelegate for State {
         if matches!(url.scheme(), "http" | "https")
             && let Some(tabs) = self.tabs.upgrade()
         {
-            tabs.open(Some(url.clone()), true);
+            tabs.open_new(Some(url.clone()), true);
         }
         request.deny();
     }
@@ -362,6 +380,10 @@ impl SidePanel {
 
     pub fn page_id(&self) -> Option<WebViewId> {
         Some(self.page()?.webview.id())
+    }
+
+    pub fn webview(&self) -> Option<WebView> {
+        Some(self.page()?.webview.clone())
     }
 
     pub fn is_focused(&self) -> bool {

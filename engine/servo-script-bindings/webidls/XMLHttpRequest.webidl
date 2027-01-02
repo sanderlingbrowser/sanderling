@@ -27,7 +27,7 @@ enum XMLHttpRequestResponseType {
   "text",
 };
 
-[Exposed=(Window,Worker)]
+[Exposed=(Window,DedicatedWorker,SharedWorker)]
 interface XMLHttpRequest : XMLHttpRequestEventTarget {
   [Throws] constructor();
   // event handler

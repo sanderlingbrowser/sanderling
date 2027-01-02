@@ -8,13 +8,13 @@ use cookie::Cookie;
 use crossbeam_channel::Sender;
 use euclid::default::Rect as UntypedRect;
 use euclid::{Rect, Size2D};
-use hyper_serde::Serde;
 use image::RgbaImage;
 use malloc_size_of_derive::MallocSizeOf;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{GenericOneshotSender, GenericSender};
-use servo_base::id::{BrowsingContextId, WebViewId};
+use servo_base::Epoch;
+use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
 use servo_geometry::{DeviceIndependentIntRect, DeviceIndependentPixel};
 use style_traits::CSSPixel;
 use url::Url;
@@ -156,20 +156,19 @@ pub enum WebDriverCommandMsg {
     FocusBrowsingContext(BrowsingContextId),
     Shutdown,
     ResetAllCookies(Sender<()>),
+    // Changed for Sanderling: the browser does what has to do with cookies. Pages may neither read
+    // those that are only for the network nor delete any.
+    /// Whether the epoch of a page or frame has been drawn. Input goes to what has been drawn.
+    IsDrawn(WebViewId, PipelineId, Epoch, Sender<bool>),
+    /// All cookies that would go to the address.
+    GetCookies(Url, Sender<Vec<Cookie<'static>>>),
+    SetCookie(Url, Cookie<'static>, Sender<()>),
+    /// The ones of the site, or of those the ones with the name.
+    DeleteCookies(Url, Option<String>, Sender<()>),
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 pub enum WebDriverScriptCommand {
-    AddCookie(
-        #[serde(
-            deserialize_with = "::hyper_serde::deserialize",
-            serialize_with = "::hyper_serde::serialize"
-        )]
-        Cookie<'static>,
-        GenericSender<Result<(), ErrorStatus>>,
-    ),
-    DeleteCookies(GenericSender<Result<(), ErrorStatus>>),
-    DeleteCookie(String, GenericSender<Result<(), ErrorStatus>>),
     ElementClear(String, GenericSender<Result<(), ErrorStatus>>),
     ExecuteScriptWithCallback(String, GenericSender<WebDriverJSResult>),
     FindElementsCSSSelector(String, GenericSender<Result<Vec<String>, ErrorStatus>>),
@@ -229,11 +228,6 @@ pub enum WebDriverScriptCommand {
     GetKnownWindow(String, GenericSender<Result<(), ErrorStatus>>),
     GetActiveElement(GenericSender<Option<String>>),
     GetComputedRole(String, GenericSender<Result<Option<String>, ErrorStatus>>),
-    GetCookie(
-        String,
-        GenericSender<Result<Vec<Serde<Cookie<'static>>>, ErrorStatus>>,
-    ),
-    GetCookies(GenericSender<Result<Vec<Serde<Cookie<'static>>>, ErrorStatus>>),
     GetElementAttribute(
         String,
         String,
@@ -254,6 +248,16 @@ pub enum WebDriverScriptCommand {
         GenericSender<Result<BrowsingContextId, ErrorStatus>>,
     ),
     GetParentFrameId(GenericSender<Result<BrowsingContextId, ErrorStatus>>),
+    /// Added for Sanderling: whether all changes have been laid out for drawing, and in which epoch.
+    GetDrawing(GenericSender<(bool, PipelineId, Epoch)>),
+    /// Added for Sanderling: where a place inside of a frame is in the page around it, and whether
+    /// that is to scroll there.
+    GetPlaceInFrame(
+        BrowsingContextId,
+        (f64, f64),
+        bool,
+        GenericSender<Result<(f64, f64), ErrorStatus>>,
+    ),
     GetUrl(GenericSender<String>),
     GetPageSource(GenericSender<Result<String, ErrorStatus>>),
     IsEnabled(String, GenericSender<Result<bool, ErrorStatus>>),

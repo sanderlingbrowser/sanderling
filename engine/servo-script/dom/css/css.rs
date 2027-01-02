@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use cssparser::{Parser, serialize_identifier};
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use script_bindings::codegen::GenericBindings::CSSBinding::PropertyDefinition;
 use style::stylesheets::supports_rule::{Declaration, parse_condition_or_declaration};
 use style::stylesheets::{CssRuleType, UrlExtraData};
@@ -14,8 +14,10 @@ use crate::css::css::parser_context_for_anonymous_content;
 use crate::dom::bindings::codegen::Bindings::CSSBinding::CSSMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::Window_Binding::WindowMethods;
 use crate::dom::bindings::error::{Error, Fallible};
+use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
+use crate::dom::cssunitvalue::CSSUnitValue;
 use crate::dom::window::Window;
 use crate::dom::worklet::Worklet;
 
@@ -69,8 +71,18 @@ impl CSSMethods<crate::DomTypeHolder> for CSS {
         win.paint_worklet(cx)
     }
 
+    /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-css-percent>
+    fn Percent(cx: &mut JSContext, window: &Window, value: Finite<f64>) -> DomRoot<CSSUnitValue> {
+        CSSUnitValue::new(cx, window, None, *value, "percent")
+    }
+
+    /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-css-px>
+    fn Px(cx: &mut JSContext, window: &Window, value: Finite<f64>) -> DomRoot<CSSUnitValue> {
+        CSSUnitValue::new(cx, window, None, *value, "px")
+    }
+
     /// <https://drafts.css-houdini.org/css-properties-values-api/#the-registerproperty-function>
-    fn RegisterProperty(window: &Window, property_definition: &PropertyDefinition) -> Fallible<()> {
+    fn RegisterProperty(no_gc: &NoGC, window: &Window, property_definition: &PropertyDefinition) -> Fallible<()> {
         use RegisterCustomPropertyResult::*;
         let result = window.layout_mut().stylist_mut().register_custom_property(
             &UrlExtraData(window.get_url().get_arc()),
@@ -84,7 +96,11 @@ impl CSSMethods<crate::DomTypeHolder> for CSS {
                 .as_deref(),
         );
         Err(match result {
-            SuccessfullyRegistered => return Ok(()),
+            SuccessfullyRegistered => {
+                // Sanderling: styles that are known already have to know the property too.
+                window.Document().dirty_all_nodes(no_gc);
+                return Ok(());
+            },
             InvalidName |
             InvalidSyntax |
             InvalidInitialValue |

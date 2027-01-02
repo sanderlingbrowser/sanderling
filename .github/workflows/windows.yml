@@ -4,6 +4,11 @@ name: Windows
 
 on:
   workflow_dispatch:
+    inputs:
+      drawing_process:
+        description: Draw pages in a process of their own, which is off otherwise
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths-ignore: [.github/workflows/draft.yml]
@@ -21,6 +26,7 @@ jobs:
     timeout-minutes: 300
     env:
       CARGO_INCREMENTAL: 0
+      SANDERLING_DRAW_APART: ${{ inputs.drawing_process && '1' || '' }}
       LIBCLANG_PATH: C:\Program Files\LLVM\bin
     steps:
       - uses: actions/checkout@v4
@@ -31,6 +37,16 @@ jobs:
             target
           key: windows-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ github.run_id }}
           restore-keys: windows-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
+      # The cache brings the tests of earlier builds along, which would fill the disk.
+      - name: Leave out old programs
+        shell: bash
+        run: |
+          df -h . | tail -1
+          if [ -d target/release ]; then
+            find target/release -type f \( -name '*.exe' -o -name '*.pdb' \) -size +20M -delete
+            find target/release -mindepth 2 \( -name opengl32.dll -o -name libgallium_wgl.dll -o -name vulkan-1.dll \) -delete
+          fi
+          df -h . | tail -1
       - run: cargo build --release --locked
       - run: cargo test --release --locked --no-run
       - uses: actions/upload-artifact@v4
@@ -72,12 +88,45 @@ jobs:
         run: |
           # Newer versions of Cargo give each test a folder of its own.
           find target/release -mindepth 2 -name '*.exe' -printf '%h\n' | sort -u | while read -r folder; do
-            cp "$RUNNER_TEMP"/mesa/x64/{opengl32,libgallium_wgl}.dll target/release/vulkan-1.dll "$folder"
+            # Links, because a copy for each of the many tests fills the disk.
+            ln -f target/release/{opengl32,libgallium_wgl,vulkan-1}.dll "$folder"
           done
+      # A locked-in process prefers the opengl32.dll of Windows, which finds drivers in the registry.
+      - name: Install Mesa as the driver for OpenGL
+        shell: pwsh
+        run: |
+          Copy-Item "$env:RUNNER_TEMP\mesa\x64\libgallium_wgl.dll" "$env:SystemRoot\System32\mesadrv.dll"
+          $driver = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\OpenGLDrivers\MSOGL"
+          New-Item $driver -Force | Out-Null
+          New-ItemProperty $driver -Name DLL -Value mesadrv.dll -PropertyType String -Force | Out-Null
+          foreach ($name in @{ DriverVersion = 1; Flags = 1; Version = 2 }.GetEnumerator()) {
+            New-ItemProperty $driver -Name $name.Key -Value $name.Value -PropertyType DWord -Force | Out-Null
+          }
+          icacls "$env:SystemRoot\System32\mesadrv.dll"
+      # A locked-in process may read the folders of real drivers, but not this one.
+      - name: Let app containers read the driver
+        shell: bash
+        run: |
+          MSYS_NO_PATHCONV=1 icacls "$(cygpath -w "$RUNNER_TEMP/mesa")" /grant '*S-1-15-2-1:(OI)(CI)RX' /T /Q
+          MSYS_NO_PATHCONV=1 icacls "$(cygpath -w target/release)" /grant '*S-1-15-2-1:(OI)(CI)RX' /T /Q
       # Before the long ones: installing, updating and going back.
       - run: cargo test --release --locked -p sanderling-updater -p sanderling-release
       # Writes to the registry of the user, so it only runs here.
       - run: cargo test --release --locked -p sanderling-updater comes_and_goes -- --ignored
+      # Uses the key of a real Windows account.
+      - run: cargo test --release --locked -p sanderling-vault -p sanderling-store
+      # The system's own location service, which most likely says no here.
+      - run: cargo test --release --locked -p sanderling-location
+      - run: cargo run --release --locked -p sanderling-location --example ask
+      - name: Check that what the browser keeps is encrypted
+        if: ${{ !cancelled() }}
+        timeout-minutes: 8
+        shell: bash
+        env:
+          GALLIUM_DRIVER: llvmpipe
+        run: |
+          mkdir -p "$RUNNER_TEMP/vault"
+          LOCALAPPDATA="$(cygpath -w "$RUNNER_TEMP/vault")" python vault/tests/browser.py target/release/sanderling.exe
       # All tests in `tests`, with pages in the sandbox, as in the browser that people get. The most
       # important ones come first. One that hangs does not stop the others.
       - name: Test with pages in the sandbox

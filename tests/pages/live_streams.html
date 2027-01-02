@@ -1,0 +1,462 @@
+<!DOCTYPE html><title>loading</title>
+<style>body { margin: 0 } video { display: block; width: 320px; height: 180px }</style>
+<body><script>
+let seen = [], timers = [], context;
+const sleep = time => new Promise(done => setTimeout(done, time));
+
+function check(what, condition) {
+    if (!condition) throw new Error(what);
+}
+
+function near(what, value, expected, margin) {
+    check(`${what}: ${value} instead of ${expected}`, Math.abs(value - expected) <= margin);
+}
+
+function throws(what, name, call) {
+    let thrown = 'nothing';
+    try { call() } catch (error) { thrown = error.name }
+    check(`${what} throws ${thrown}`, thrown === name);
+}
+
+function next(target, name) {
+    return new Promise((done, fail) => {
+        const timer = setTimeout(() => fail(new Error(`no ${name}, seen: ${seen}`)), 8000);
+        target.addEventListener(name, event => { clearTimeout(timer); done(event) }, { once: true });
+    });
+}
+
+async function until(what, condition, detail = () => '') {
+    const end = performance.now() + 8000;
+    while (!await condition()) {
+        check(`${what} ${detail()}`, performance.now() < end);
+        await sleep(10);
+    }
+}
+
+function element(name, settings) {
+    const own = seen = [];
+    const media = document.createElement(name);
+    for (const name of ['loadedmetadata', 'loadeddata', 'canplay', 'play', 'playing', 'waiting', 'pause',
+        'ended', 'error', 'durationchange', 'resize'])
+        media.addEventListener(name, () => own.push(name));
+    Object.assign(media, settings);
+    document.body.prepend(media);
+    return media;
+}
+
+/// The left half has the colour of `canvas.color`, the right half is blue.
+function drawing(width = 320, height = 180) {
+    const canvas = document.createElement('canvas');
+    Object.assign(canvas, { width, height, color: '#ff0000' });
+    const pen = canvas.getContext('2d');
+    canvas.draw = () => {
+        pen.fillStyle = '#0000ff';
+        pen.fillRect(0, 0, canvas.width, canvas.height);
+        pen.fillStyle = canvas.color;
+        pen.fillRect(0, 0, canvas.width / 2, canvas.height);
+    };
+    canvas.draw();
+    timers.push(setInterval(canvas.draw, 20));
+    return canvas;
+}
+
+function colors(source, width = 32, height = 18) {
+    const canvas = document.createElement('canvas');
+    Object.assign(canvas, { width, height });
+    const pen = canvas.getContext('2d');
+    pen.drawImage(source, 0, 0, width, height);
+    return [0.25, 0.75].map(x => [...pen.getImageData(width * x, height / 2, 1, 1).data]);
+}
+
+const is = (color, expected, margin = 16) =>
+    expected.every((value, i) => Math.abs(color[i] - value) <= margin);
+const red = [255, 0, 0, 255], green = [0, 255, 0, 255], blue = [0, 0, 255, 255];
+const shows = (source, left, right = blue) => {
+    const [a, b] = colors(source);
+    return is(a, left) && is(b, right);
+};
+
+function tone(frequency, length) {
+    const own = context ??= new AudioContext();
+    const oscillator = new OscillatorNode(own, { frequency });
+    const destination = new MediaStreamAudioDestinationNode(own);
+    oscillator.connect(destination);
+    oscillator.start();
+    return destination.stream;
+}
+
+/// How often a wave goes up through nothing in a second.
+function pitch(samples, rate) {
+    let first = -1, last = 0, count = 0;
+    for (let i = 1; i < samples.length; i++) {
+        if (samples[i - 1] < 0 && samples[i] >= 0) {
+            if (first < 0) first = i; else count++;
+            last = i;
+        }
+    }
+    return count * rate / (last - first);
+}
+
+const tests = {
+    async canvasInVideo() {
+        const canvas = drawing();
+        const stream = canvas.captureStream();
+        const [track] = stream.getTracks();
+        check('its class', track instanceof CanvasCaptureMediaStreamTrack && track.canvas === canvas);
+        const video = element('video', { muted: true, srcObject: stream });
+        check('srcObject', video.srcObject === stream);
+        await next(video, 'loadedmetadata');
+        check(`${video.videoWidth}x${video.videoHeight}`,
+            video.videoWidth === 320 && video.videoHeight === 180);
+        check(`duration ${video.duration}`, video.duration === Infinity);
+        await until('ready', () => video.readyState >= 2);
+        check('paused', video.paused);
+        await video.play();
+        await until('playing', () => seen.includes('playing') && video.readyState === 4);
+        await until('red', () => shows(video, red));
+        canvas.color = '#00ff00';
+        const changed = performance.now();
+        await until('green', () => shows(video, green));
+        const took = performance.now() - changed;
+        check(`a picture took ${took} ms`, took < 400);
+
+        const bitmap = await createImageBitmap(video);
+        check('bitmap', bitmap.width === 320 && shows(bitmap, green));
+
+        const before = video.currentTime;
+        await sleep(500);
+        near('the time', video.currentTime - before, 0.5, 0.35);
+        video.pause();
+        await sleep(100);
+        const stopped = video.currentTime;
+        canvas.color = '#ff0000';
+        await sleep(300);
+        check('it stands still', video.currentTime === stopped && shows(video, green));
+        await video.play();
+        await until('red again', () => shows(video, red));
+
+        seen.length = 0;
+        canvas.width = 200;
+        await until('another size', () => video.videoWidth === 200 && seen.includes('resize'));
+
+        // Another track instead.
+        stream.removeTrack(track);
+        const [other] = drawing(64, 48).captureStream().getTracks();
+        stream.addTrack(other);
+        await until('the other track', () => video.videoWidth === 64);
+        check('it has not ended', !video.ended);
+
+        const copy = other.clone();
+        check('a copy', copy instanceof CanvasCaptureMediaStreamTrack && copy.id !== other.id);
+        copy.stop();
+        const ended = next(video, 'ended');
+        other.stop();
+        await ended;
+        check('ended', video.ended && !stream.active && isFinite(video.duration));
+        video.remove();
+    },
+
+    /// Stays, for a look at the screen.
+    async onScreen() {
+        const video = element('video', { muted: true, autoplay: true });
+        video.srcObject = drawing().captureStream(30);
+        await until('red', () => shows(video, red));
+        await sleep(200);
+    },
+
+    async emptyStream() {
+        const stream = new MediaStream();
+        const video = element('video', { muted: true, autoplay: true, srcObject: stream });
+        await sleep(200);
+        check('it waits', video.readyState === 0 && !video.error);
+        stream.addTrack(drawing().captureStream().getTracks()[0]);
+        await until('red', () => shows(video, red));
+        video.remove();
+    },
+
+    async onRequest() {
+        const canvas = drawing();
+        throws('a negative rate', 'NotSupportedError', () => canvas.captureStream(-1));
+        const stream = canvas.captureStream(0);
+        const video = element('video', { muted: true, autoplay: true, srcObject: stream });
+        await until('red', () => shows(video, red));
+        canvas.color = '#00ff00';
+        await sleep(300);
+        check('still red', shows(video, red));
+        stream.getTracks()[0].requestFrame();
+        await until('green', () => shows(video, green));
+        video.remove();
+    },
+
+    async webgl() {
+        const canvas = document.createElement('canvas');
+        canvas.width = 128;
+        canvas.height = 64;
+        const gl = canvas.getContext('webgl');
+        if (!gl) return;
+        document.body.append(canvas);
+        const draw = () => {
+            gl.enable(gl.SCISSOR_TEST);
+            gl.scissor(0, 0, 64, 64);
+            gl.clearColor(0, 1, 0, 1);
+            gl.clear(gl.COLOR_BUFFER_BIT);
+            gl.scissor(64, 0, 64, 64);
+            gl.clearColor(0, 0, 1, 1);
+            gl.clear(gl.COLOR_BUFFER_BIT);
+            canvas.frame = requestAnimationFrame(draw);
+        };
+        draw();
+        const video = element('video', { muted: true, autoplay: true, srcObject: canvas.captureStream() });
+        await until('green', () => shows(video, green));
+        for (let i = 0; i < 20; i++) {
+            await sleep(15);
+            check('no empty pictures', shows(video, green));
+        }
+        cancelAnimationFrame(canvas.frame);
+        canvas.remove();
+
+        // And as a texture.
+        const other = document.createElement('canvas').getContext('webgl');
+        other.bindTexture(other.TEXTURE_2D, other.createTexture());
+        other.texImage2D(other.TEXTURE_2D, 0, other.RGBA, other.RGBA, other.UNSIGNED_BYTE, video);
+        check('texImage2D', other.getError() === 0);
+        other.bindFramebuffer(other.FRAMEBUFFER, other.createFramebuffer());
+        other.framebufferTexture2D(other.FRAMEBUFFER, other.COLOR_ATTACHMENT0, other.TEXTURE_2D,
+            other.getParameter(other.TEXTURE_BINDING_2D), 0);
+        const pixel = new Uint8Array(4);
+        other.readPixels(32, 32, 1, 1, other.RGBA, other.UNSIGNED_BYTE, pixel);
+        check(`a pixel of the texture: ${pixel}`, is([...pixel], green));
+        video.remove();
+    },
+
+    /// A page that only wants to hear when a track has ended may forget the track itself.
+    async forgotten() {
+        const heard = [];
+        const [silent, listening, stopped] = [0, 1, 2].map(number => {
+            const track = tone(500).getTracks()[0];
+            if (number) track.onended = () => heard.push(number);
+            return new WeakRef(track);
+        });
+        const added = (() => {
+            const track = tone(500).getTracks()[0];
+            track.addEventListener('ended', () => heard.push('added'));
+            return new WeakRef(track);
+        })();
+        await sleep(50);
+        stopped.deref().stop();
+        // Nobody listens to these two, so they go with the next garbage.
+        await until('the garbage', () => {
+            Array.from({ length: 200 }, () => new Uint8Array(1 << 20).fill(1));
+            Array.from({ length: 200000 }, (_, at) => ({ at }));
+            return !silent.deref() && !stopped.deref();
+        }, () => `${silent.deref()} ${stopped.deref()}`);
+        check('a handler', listening.deref()?.readyState === 'live');
+        check('a listener', added.deref()?.readyState === 'live');
+        check(`no event: ${heard}`, heard.length === 0);
+    },
+
+    async sound() {
+        const stream = tone(1000);
+        const [track] = stream.getTracks();
+        check('a track', track.kind === 'audio' && track.readyState === 'live');
+        for (const sampleRate of [48000, 44100, 16000]) {
+            const own = new AudioContext({ sampleRate });
+            const nodes = [new MediaStreamAudioSourceNode(own, { mediaStream: stream })];
+            if (window.MediaStreamTrackAudioSourceNode)
+                nodes.push(new MediaStreamTrackAudioSourceNode(own, { mediaStreamTrack: track }));
+            for (const node of nodes) {
+                const meter = new AnalyserNode(own, { fftSize: 2048 });
+                node.connect(meter);
+                const samples = new Float32Array(2048);
+                await until(`a tone at ${sampleRate}`, () => {
+                    meter.getFloatTimeDomainData(samples);
+                    return Math.max(...samples) > 0.9 && samples.every(value => Math.abs(value) < 1.1);
+                }, () => `${node.constructor.name} ${context.state} ${context.currentTime}, ${own.state} `
+                    + `${own.currentTime}, ${Math.min(...samples)} to ${Math.max(...samples)}`);
+                // A computer that is too slow leaves holes in the sound now and then.
+                await until(`the pitch at ${sampleRate}`, async () => {
+                    await sleep(300);
+                    meter.getFloatTimeDomainData(samples);
+                    return Math.abs(pitch(samples, sampleRate) - 1000) <= 25;
+                }, () => `is ${pitch(samples, sampleRate)}`);
+                node.disconnect();
+            }
+            await own.close();
+        }
+
+        const audio = element('audio', { srcObject: stream });
+        await audio.play();
+        await until('time', () => audio.currentTime > 0.3);
+        check('no size', audio.duration === Infinity && audio.readyState === 4);
+        audio.volume = 0.2;
+        audio.muted = true;
+        const at = audio.currentTime;
+        await until('time without sound', () => audio.currentTime > at + 0.3);
+        track.stop();
+        await until('the end', () => audio.ended);
+        audio.remove();
+    },
+
+    async recorder() {
+        for (const [type, can] of [['', true], ['video/webm', true], ['audio/webm', true],
+            ['video/webm;codecs=vp8', true], ['video/webm; codecs="vp8, opus"', true],
+            ['audio/webm;codecs=opus', true], ['video/webm;codecs=vp8,opus', true],
+            ['audio/webm;codecs=vp8', false], ['video/x-matroska;codecs=other', false], ['text/plain', false]])
+            check(`isTypeSupported(${type})`, MediaRecorder.isTypeSupported(type) === can);
+        const stream = new MediaStream([...drawing().captureStream(30).getTracks(), ...tone(440).getTracks()]);
+        throws('a wrong type', 'NotSupportedError', () => new MediaRecorder(stream, { mimeType: 'video/none' }));
+        const recorder = new MediaRecorder(stream, { videoBitsPerSecond: 1000000 });
+        check('state', recorder.state === 'inactive' && recorder.stream === stream);
+        check('bitrate', recorder.videoBitsPerSecond === 1000000);
+        throws('pause', 'InvalidStateError', () => recorder.pause());
+        const events = [], parts = [];
+        for (const name of ['start', 'stop', 'pause', 'resume', 'error'])
+            recorder.addEventListener(name, () => events.push(name));
+        recorder.ondataavailable = event => {
+            check('timecode', event instanceof BlobEvent && event.timecode >= 0);
+            parts.push(event.data);
+        };
+        recorder.start(200);
+        throws('a second start', 'InvalidStateError', () => recorder.start());
+        check('recording', recorder.state === 'recording');
+        await next(recorder, 'start');
+        await sleep(1000);
+        check(`${parts.length} parts`, parts.length >= 3);
+        recorder.pause();
+        check('is paused', recorder.state === 'paused');
+        await sleep(700);
+        recorder.resume();
+        await sleep(500);
+        const stopped = next(recorder, 'stop');
+        recorder.stop();
+        check('is inactive', recorder.state === 'inactive');
+        await stopped;
+        check(`events ${events}`, `${events}` === 'start,pause,resume,stop');
+        const film = new Blob(parts, { type: recorder.mimeType });
+        check(`type ${film.type}`, film.type === 'video/webm;codecs=vp8,opus');
+        window.recorded = [...new Uint8Array(await film.arrayBuffer())]
+            .map(byte => byte.toString(16).padStart(2, '0')).join('');
+
+        const sound = await context.decodeAudioData(await film.arrayBuffer());
+        near('its length', sound.duration, 1.5, 0.35);
+        const samples = sound.getChannelData(0);
+        near('its pitch', pitch(samples.slice(9600, 38400), sound.sampleRate), 440, 5);
+
+        const video = element('video', { muted: true, src: URL.createObjectURL(film) });
+        await video.play();
+        await until('the film', () => shows(video, red));
+        check('its size', video.videoWidth === 320 && video.videoHeight === 180);
+        await until('the end of the film', () => video.ended, () => `${video.currentTime} of ${video.duration}, ${video.paused} ${video.seeking} ${video.readyState}`);
+        near('its end', video.currentTime, 1.5, 0.35);
+        video.remove();
+
+        // Only sound, all at once, and it ends with its track.
+        const alone = new MediaRecorder(tone(440));
+        const data = next(alone, 'dataavailable');
+        alone.start();
+        await sleep(300);
+        alone.stream.getTracks()[0].stop();
+        const { data: piece } = await data;
+        check(`${piece.type}, ${piece.size}`,
+            piece.type === 'audio/webm;codecs=opus' && piece.size > 1000);
+        await until('inactive', () => alone.state === 'inactive');
+
+        const broken = new MediaRecorder(stream);
+        const error = next(broken, 'error');
+        broken.start();
+        stream.addTrack(tone(300).getTracks()[0]);
+        check('the error', (await error).error.name === 'InvalidModificationError');
+    },
+
+    async imageCapture() {
+        const canvas = drawing();
+        const [track] = canvas.captureStream().getTracks();
+        const capture = new ImageCapture(track);
+        check('its track', capture.track === track);
+        const bitmap = await capture.grabFrame();
+        check('a picture', bitmap.width === 320 && bitmap.height === 180 && shows(bitmap, red));
+        const photo = await capture.takePhoto();
+        check(`a photo as ${photo.type}`, photo.type === 'image/jpeg');
+        check('its colours', shows(await createImageBitmap(photo), red));
+        const { imageWidth } = await capture.getPhotoCapabilities();
+        check('its width', imageWidth.max === 320);
+        track.stop();
+        const failed = await capture.grabFrame().catch(error => error.name);
+        check(`after the end: ${failed}`, failed === 'InvalidStateError');
+        throws('sound', 'NotSupportedError', () => new ImageCapture(tone(440).getTracks()[0]));
+    },
+
+    async ofElement() {
+        const film = element('video', { src: 'index-first.mp4' });
+        // Also before anything is known of the film.
+        const early = film.captureStream();
+        check('no tracks yet', early.getTracks().length === 0);
+        await next(early, 'addtrack');
+        await film.play();
+        const stream = film.captureStream();
+        const kinds = stream.getTracks().map(track => track.kind).sort();
+        check(`tracks ${kinds}`, kinds.includes('video'));
+        const video = element('video', { muted: true, autoplay: true, srcObject: stream });
+        await until('its size', () => video.videoWidth === film.videoWidth && video.videoWidth > 0);
+        await until('the same', () => {
+            const [a, b] = [colors(film), colors(video)];
+            return a.every((color, i) => is(b[i], color, 40));
+        });
+        if (kinds.includes('audio')) {
+            context ??= new AudioContext();
+            const meter = new AnalyserNode(context);
+            context.createMediaStreamSource(stream).connect(meter);
+            const samples = new Float32Array(2048);
+            await until('its sound', () => {
+                meter.getFloatTimeDomainData(samples);
+                return Math.max(...samples) > 0.01;
+            });
+        }
+        const [track] = stream.getVideoTracks();
+        const ended = next(track, 'ended');
+        film.removeAttribute('src');
+        film.load();
+        await ended;
+        film.remove();
+        video.remove();
+    },
+
+    async frameCallbacks() {
+        const film = element('video', { muted: true, src: 'index-first.mp4' });
+        let not = 0;
+        film.cancelVideoFrameCallback(film.requestVideoFrameCallback(() => not++));
+        const frames = [];
+        const more = (now, data) => {
+            frames.push({ now, ...data });
+            if (frames.length < 10) film.requestVideoFrameCallback(more);
+        };
+        const id = film.requestVideoFrameCallback(more);
+        check('an id', id > 0);
+        await film.play();
+        await until('ten pictures', () => frames.length === 10);
+        for (let i = 0; i < 10; i++) {
+            const { width, height, mediaTime, presentedFrames, now, presentationTime } = frames[i];
+            check('size', width === film.videoWidth && height === film.videoHeight);
+            near('now', now, presentationTime, 500);
+            if (i > 0) {
+                check('in order', mediaTime > frames[i - 1].mediaTime &&
+                    presentedFrames > frames[i - 1].presentedFrames);
+            }
+        }
+        check('one was taken back', not === 0);
+        film.remove();
+    },
+};
+
+async function run(name) {
+    try {
+        await tests[name]();
+        document.title = 'passed';
+    } catch (error) {
+        document.title = `failed: ${error}, seen: ${seen}`;
+    }
+    timers.splice(0).forEach(clearInterval);
+}
+addEventListener('click', () => document.title = 'clicked');
+document.title = 'streams';
+</script>

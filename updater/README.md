@@ -1,8 +1,9 @@
 # Installing and updating
 
 Sanderling is installed for one user, without an administrator, by one program:
-`sanderling-VERSION-windows-x64-setup.exe`. From then on it keeps itself up to date. A copy from the
-zip, or from a package manager, never updates itself.
+`sanderling-VERSION-windows-x64-setup.exe`. From then on it keeps itself up to date. So do
+`Sanderling.app` on macOS and the AppImage on Linux, which need no setup. A copy from the zip or the
+`.tar.xz`, or from a package manager, never updates itself.
 
 ## How an update reaches people
 
@@ -62,21 +63,29 @@ build, so two builds of one commit differ.
 
 ## Making a release
 
-1. The workflow Package builds the program and writes to `target/package`, among others,
-   `sanderling-VERSION-windows-x64-setup.exe` for people and `sanderling-VERSION-windows-x64.tar.zst`
-   for updates. The version has to be higher than the last one, as in `0.1.0-preview.2`.
+1. The workflow Package builds the program for both kinds of processors and writes to
+   `target/package`, among others, `sanderling-VERSION-windows-x64-setup.exe` for people and
+   `sanderling-VERSION-windows-x64.tar.zst` for updates, and the same with `windows-arm64`. A copy
+   takes updates for the processor it was built for. Only the version for x64 on an ARM computer takes
+   the package for ARM, as its pages do not start there; without one it takes its own. The version
+   has to be higher than the last one, as in `0.1.0-preview.2`.
 2. Put the packages of all systems in one folder, and describe them:
 
-       sanderling-release announce VERSION OLDEST_SAFE ADDRESS sanderling-VERSION-*.tar.zst
+       sanderling-release announce VERSION OLDEST_SAFE ADDRESS sanderling-VERSION-*.tar.zst \
+           sanderling-VERSION-x86_64.AppImage sanderling-VERSION-aarch64.AppImage
+
+   macOS has packages of its own besides the `.dmg` files, `sanderling-VERSION-macos-arm64.tar.zst` and
+   `sanderling-VERSION-macos-x64.tar.zst`, which have to be published too. The version for x64 on a Mac
+   with Apple silicon takes the one for that, as on Windows. The AppImages are the files that people download.
 
    `ADDRESS` is the folder they are downloaded from, for a release on GitHub
    `https://github.com/OWNER/REPOSITORY/releases/download/vVERSION`. Add `--urgent` in front of the
    version if it closes a hole, and set `OLDEST_SAFE` to the first version without it.
 3. Publish the packages with the release.
 4. On the computer with the key, `packaging/sign-update.cmd.template` does the rest. Copy it next to the
-   key as `sign-update.cmd`, fill in the version and the hash of the package from the build's
-   `SHA256SUMS.txt`, and double-click the copy. It fetches the package from the release, stops if that
-   is not the one that was built, and writes `preview.txt`. By hand:
+   key as `sign-update.cmd`, fill in the version and the hashes of the packages from
+   the `SHA256SUMS.txt` of the builds, and double-click the copy. It fetches them from the release,
+   stops if one is not what was built, and writes `preview.txt`. By hand:
 
        sanderling-release sign update.key announcement.json
 
@@ -94,7 +103,8 @@ so it must not be the only reminder.
 A version that does not start is given up for the one before, which then reads the profile that the
 newer one may have changed. So a version must write nothing that the last one cannot read: add
 settings, columns and tables, but do not change what those that exist mean. If that is ever needed,
-teach one version to read the new form, and let only the next one write it.
+teach one version to read the new form, and let only the next one write it. `src/sealing.rs` does so for
+encrypted files.
 
 ## Trying it
 
@@ -102,8 +112,22 @@ With the feature `test-updates`, the browser takes the address from `SANDERLING_
 public keys from `SANDERLING_TEST_UPDATE_KEYS`. `packaging/package.py` refuses to package such a
 build. `cargo test -p sanderling-updater -p sanderling-release` checks the rest.
 
-## Other systems
+## The app on macOS and the AppImage
 
-- Linux: the same folders and launcher work, in `~/.local/lib/sanderling`.
-- macOS: the bundle is signed as a whole, so it is replaced as a whole. `bundle::replace` does that
-  with a package that has `Sanderling.app` in it. The browser does not call it yet.
+They are one thing each, and no launcher stands before them, so the browser does that part itself
+when it starts (`src/whole.rs`). Its notes are in the folder `updates` among the user's own files,
+with one folder for each copy.
+
+- Before a new version takes the place of the old one it has to run once with `--version` and say
+  the right one. A version that needs a newer system stops there.
+- The AppImage is replaced right away, under the name that the user has given it. What runs goes on
+  running, because the old file is there until it is closed.
+- `Sanderling.app` is replaced when the browser ends, as it starts its pages from there, and those
+  of another version would not understand it. If that did not happen, the next start does it. Until
+  then the new one is among the notes, or in a hidden folder next to the app if that is on another
+  disk. `codesign` checks it first.
+- The version before is kept until the new one has run for ten seconds.
+- An app on the disk image, or a file in a folder that the user may not write in, cannot be
+  replaced. The menu says so.
+- Only programs built with `SANDERLING_RELEASE` do any of this, because nothing else says which
+  version they are.

@@ -9,6 +9,7 @@ use winit::window::Theme;
 use crate::bookmarks::Place;
 use crate::canvas::Canvas;
 use crate::overlay::Room;
+use crate::parts::{Kind, Part as Piece};
 use crate::strip::{self, TEXT_SIZE, draw_field, draw_lines, field_position, rounded, scaled};
 use crate::text::Fonts;
 use crate::text_field::TextField;
@@ -152,9 +153,52 @@ impl Editor {
         }
     }
 
-    pub fn next_field(&mut self) {
-        self.is_address_focused = !self.is_address_focused && self.address.is_some();
+    /// Which of the text boxes is typed in, by its number.
+    pub fn focused(&self) -> usize {
+        usize::from(self.is_address_focused && self.address.is_some())
+    }
+
+    /// Goes to one of the text boxes.
+    pub fn focus(&mut self, field: usize) {
+        self.is_address_focused = field == 1 && self.address.is_some();
         self.field().select_all();
+    }
+
+    /// The text boxes are 0 and 1.
+    pub fn pieces(&self) -> Vec<Piece> {
+        let (corner, scale) = (self.place.origin(), self.scale);
+        let mut pieces = Vec::new();
+        for (part, place) in self.parts() {
+            let button = |id, name| Piece::new(id, Kind::Button, name, place, corner, scale);
+            pieces.extend(match (part, &self.address, &self.folder) {
+                (Part::Name, ..) => {
+                    Some(Piece::field(0, "Name", &self.name, place, corner, scale))
+                }
+                (Part::Address, Some(address), _) => {
+                    Some(Piece::field(1, "Address", address, place, corner, scale))
+                }
+                (Part::Folder, _, Some((_, name))) => {
+                    let list = Piece::new(2, Kind::List, "Folder", place, corner, scale);
+                    Some(list.with_value(name))
+                }
+                (Part::Done, ..) => Some(button(3, "Done")),
+                (Part::Remove, ..) => Some(button(4, self.other_button())),
+                _ => None,
+            });
+        }
+        pieces
+    }
+
+    /// What the button on the left says.
+    fn other_button(&self) -> &'static str {
+        match self.purpose {
+            Purpose::Edit(_) => "Remove",
+            Purpose::NewFolder(..) => "Cancel",
+        }
+    }
+
+    pub fn heading(&self) -> &'static str {
+        self.heading
     }
 
     pub fn set_folder(&mut self, folder: Place, name: String) {
@@ -235,6 +279,7 @@ impl Editor {
         let scale = self.scale;
         let parts = self.parts();
         let labels: Vec<_> = self.rows().collect();
+        let other_button = self.other_button();
         let canvas = &mut self.canvas;
         canvas.begin(self.place.width() as u32, self.place.height() as u32);
         let whole = Rect::new(0.0, 0.0, self.place.width(), self.place.height());
@@ -276,10 +321,9 @@ impl Editor {
                     draw_lines(canvas, center, ARROW_DOWN, scale, colors.text);
                 }
                 (Part::Done | Part::Remove, ..) => {
-                    let (label, back, text) = match (part, &self.purpose) {
-                        (Part::Done, _) => ("Done", colors.accent, colors.front),
-                        (_, Purpose::Edit(_)) => ("Remove", colors.field, colors.text),
-                        (_, Purpose::NewFolder(..)) => ("Cancel", colors.field, colors.text),
+                    let (label, back, text) = match part {
+                        Part::Done => ("Done", colors.accent, colors.front),
+                        _ => (other_button, colors.field, colors.text),
                     };
                     canvas.fill(&rounded(place, 6.0, scale), back);
                     let line = fonts.line(label, size);

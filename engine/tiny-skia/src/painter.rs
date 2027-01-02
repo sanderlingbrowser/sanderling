@@ -14,7 +14,7 @@ use crate::pipeline::{RasterPipelineBlitter, RasterPipelineBuilder};
 use crate::pixmap::SubPixmapMut;
 use crate::scan;
 
-use crate::geom::IntSizeExt;
+use crate::geom::{IntRectExt, IntSizeExt};
 #[cfg(all(not(feature = "std"), feature = "no-std-float"))]
 use tiny_skia_path::NoStdFloat;
 
@@ -119,6 +119,19 @@ impl Pixmap {
         self.as_mut().fill_rect(rect, paint, transform, mask);
     }
 
+    /// Sanderling: draws a filled rectangle onto the pixmap, clipped to an optional integer rect.
+    pub fn fill_rect_clipped(
+        &mut self,
+        rect: Rect,
+        paint: &Paint,
+        transform: Transform,
+        mask: Option<&Mask>,
+        clip_rect: Option<IntRect>,
+    ) {
+        self.as_mut()
+            .fill_rect_clipped(rect, paint, transform, mask, clip_rect);
+    }
+
     /// Draws a filled path onto the pixmap.
     ///
     /// See [`PixmapMut::fill_path`](struct.PixmapMut.html#method.fill_path) for details.
@@ -134,6 +147,20 @@ impl Pixmap {
             .fill_path(path, paint, fill_rule, transform, mask);
     }
 
+    /// Sanderling: draws a filled path onto the pixmap, clipped to an optional integer rect.
+    pub fn fill_path_clipped(
+        &mut self,
+        path: &Path,
+        paint: &Paint,
+        fill_rule: FillRule,
+        transform: Transform,
+        mask: Option<&Mask>,
+        clip_rect: Option<IntRect>,
+    ) {
+        self.as_mut()
+            .fill_path_clipped(path, paint, fill_rule, transform, mask, clip_rect);
+    }
+
     /// Strokes a path.
     ///
     /// See [`PixmapMut::stroke_path`](struct.PixmapMut.html#method.stroke_path) for details.
@@ -147,6 +174,20 @@ impl Pixmap {
     ) {
         self.as_mut()
             .stroke_path(path, paint, stroke, transform, mask);
+    }
+
+    /// Sanderling: strokes a path onto the pixmap, clipped to an optional integer rect.
+    pub fn stroke_path_clipped(
+        &mut self,
+        path: &Path,
+        paint: &Paint,
+        stroke: &Stroke,
+        transform: Transform,
+        mask: Option<&Mask>,
+        clip_rect: Option<IntRect>,
+    ) {
+        self.as_mut()
+            .stroke_path_clipped(path, paint, stroke, transform, mask, clip_rect);
     }
 
     /// Draws a `Pixmap` on top of the current `Pixmap`.
@@ -165,6 +206,21 @@ impl Pixmap {
             .draw_pixmap(x, y, pixmap, paint, transform, mask);
     }
 
+    /// Sanderling: draws a `Pixmap` on top of the current `Pixmap`, clipped to an optional integer rect.
+    pub fn draw_pixmap_clipped(
+        &mut self,
+        x: i32,
+        y: i32,
+        pixmap: PixmapRef,
+        paint: &PixmapPaint,
+        transform: Transform,
+        mask: Option<&Mask>,
+        clip_rect: Option<IntRect>,
+    ) {
+        self.as_mut()
+            .draw_pixmap_clipped(x, y, pixmap, paint, transform, mask, clip_rect);
+    }
+
     /// Applies a masks.
     ///
     /// See [`PixmapMut::apply_mask`](struct.PixmapMut.html#method.apply_mask) for details.
@@ -174,6 +230,18 @@ impl Pixmap {
 }
 
 impl PixmapMut<'_> {
+    /// Sanderling: intersects an optional integer clip rect with the pixmap bounds.
+    fn effective_clip(&self, clip_rect: Option<IntRect>) -> Option<ScreenIntRect> {
+        match clip_rect {
+            Some(clip) => self
+                .size()
+                .to_int_rect(0, 0)
+                .intersect(&clip)?
+                .to_screen_int_rect(),
+            None => Some(self.size().to_screen_int_rect(0, 0)),
+        }
+    }
+
     // TODO: accept NonZeroRect?
     /// Draws a filled rectangle onto the pixmap.
     ///
@@ -189,11 +257,25 @@ impl PixmapMut<'_> {
         transform: Transform,
         mask: Option<&Mask>,
     ) {
+        self.fill_rect_clipped(rect, paint, transform, mask, None);
+    }
+
+    /// Sanderling: draws a filled rectangle onto the pixmap, clipped to an optional integer rect.
+    pub fn fill_rect_clipped(
+        &mut self,
+        rect: Rect,
+        paint: &Paint,
+        transform: Transform,
+        mask: Option<&Mask>,
+        clip_rect: Option<IntRect>,
+    ) {
+        let Some(clip) = self.effective_clip(clip_rect) else {
+            return;
+        };
+
         // TODO: we probably can use tiler for rect too
         if transform.is_identity() && !DrawTiler::required(self.width(), self.height()) {
             // TODO: ignore rects outside the pixmap
-
-            let clip = self.size().to_screen_int_rect(0, 0);
 
             let mask = mask.map(|mask| mask.as_submask());
             let mut subpix = self.as_subpixmap();
@@ -209,7 +291,7 @@ impl PixmapMut<'_> {
             }
         } else {
             let path = PathBuilder::from_rect(rect);
-            self.fill_path(&path, paint, FillRule::Winding, transform, mask);
+            self.fill_path_clipped(&path, paint, FillRule::Winding, transform, mask, clip_rect);
         }
     }
 
@@ -222,6 +304,30 @@ impl PixmapMut<'_> {
         transform: Transform,
         mask: Option<&Mask>,
     ) {
+        self.fill_path_clipped(path, paint, fill_rule, transform, mask, None);
+    }
+
+    /// Sanderling: draws a filled path onto the pixmap, clipped to an optional integer rect.
+    pub fn fill_path_clipped(
+        &mut self,
+        path: &Path,
+        paint: &Paint,
+        fill_rule: FillRule,
+        transform: Transform,
+        mask: Option<&Mask>,
+        clip_rect: Option<IntRect>,
+    ) {
+        let Some(effective_clip) = self.effective_clip(clip_rect) else {
+            return;
+        };
+
+        // Sanderling: pre-cull paths outside the clip rect before cloning/transforming `path`.
+        if let Some(transformed_bounds) = path.bounds().transform(transform) {
+            if !bounds_may_intersect_clip(transformed_bounds, &effective_clip, 1.0) {
+                return;
+            }
+        }
+
         if transform.is_identity() {
             // This is sort of similar to SkDraw::drawPath
 
@@ -237,13 +343,23 @@ impl PixmapMut<'_> {
                 return;
             }
 
-            // TODO: ignore paths outside the pixmap
-
             if let Some(tiler) = DrawTiler::new(self.width(), self.height()) {
                 let mut path = path.clone(); // TODO: avoid cloning
                 let mut paint = paint.clone();
+                let effective_clip_int = effective_clip.to_int_rect();
 
                 for tile in tiler {
+                    let Some(clipped_tile) = tile.to_int_rect().intersect(&effective_clip_int)
+                    else {
+                        continue;
+                    };
+                    let Some(tile_clip) = clipped_tile
+                        .translate(-(tile.x() as i32), -(tile.y() as i32))
+                        .and_then(|r| r.to_screen_int_rect())
+                    else {
+                        continue;
+                    };
+
                     let ts = Transform::from_translate(-(tile.x() as f32), -(tile.y() as f32));
                     path = match path.transform(ts) {
                         Some(v) => v,
@@ -254,7 +370,6 @@ impl PixmapMut<'_> {
                     };
                     paint.shader.transform(ts);
 
-                    let clip_rect = tile.size().to_screen_int_rect(0, 0);
                     let mut subpix = match self.subpixmap(tile.to_int_rect()) {
                         Some(v) => v,
                         None => continue, // technically unreachable
@@ -271,9 +386,9 @@ impl PixmapMut<'_> {
                     // when rendering a tile that doesn't have a path on it.
                     // Which is not an error in this case.
                     if paint.anti_alias {
-                        scan::path_aa::fill_path(&path, fill_rule, &clip_rect, &mut blitter);
+                        scan::path_aa::fill_path(&path, fill_rule, &tile_clip, &mut blitter);
                     } else {
-                        scan::path::fill_path(&path, fill_rule, &clip_rect, &mut blitter);
+                        scan::path::fill_path(&path, fill_rule, &tile_clip, &mut blitter);
                     }
 
                     let ts = Transform::from_translate(tile.x() as f32, tile.y() as f32);
@@ -284,7 +399,6 @@ impl PixmapMut<'_> {
                     paint.shader.transform(ts);
                 }
             } else {
-                let clip_rect = self.size().to_screen_int_rect(0, 0);
                 let submask = mask.map(|mask| mask.as_submask());
                 let mut subpix = self.as_subpixmap();
                 let mut blitter = match RasterPipelineBlitter::new(paint, submask, &mut subpix) {
@@ -293,9 +407,9 @@ impl PixmapMut<'_> {
                 };
 
                 if paint.anti_alias {
-                    scan::path_aa::fill_path(path, fill_rule, &clip_rect, &mut blitter);
+                    scan::path_aa::fill_path(path, fill_rule, &effective_clip, &mut blitter);
                 } else {
-                    scan::path::fill_path(path, fill_rule, &clip_rect, &mut blitter);
+                    scan::path::fill_path(path, fill_rule, &effective_clip, &mut blitter);
                 }
             }
         } else {
@@ -310,7 +424,7 @@ impl PixmapMut<'_> {
             let mut paint = paint.clone();
             paint.shader.transform(transform);
 
-            self.fill_path(&path, &paint, fill_rule, Transform::identity(), mask)
+            self.fill_path_clipped(&path, &paint, fill_rule, Transform::identity(), mask, clip_rect)
         }
     }
 
@@ -335,9 +449,37 @@ impl PixmapMut<'_> {
         transform: Transform,
         mask: Option<&Mask>,
     ) {
+        self.stroke_path_clipped(path, paint, stroke, transform, mask, None);
+    }
+
+    /// Sanderling: strokes a path onto the pixmap, clipped to an optional integer rect.
+    pub fn stroke_path_clipped(
+        &mut self,
+        path: &Path,
+        paint: &Paint,
+        stroke: &Stroke,
+        transform: Transform,
+        mask: Option<&Mask>,
+        clip_rect: Option<IntRect>,
+    ) {
         if stroke.width < 0.0 {
             log::warn!("negative stroke width isn't allowed");
             return;
+        }
+
+        let Some(effective_clip) = self.effective_clip(clip_rect) else {
+            return;
+        };
+
+        // Sanderling: conservative pre-cull before dashing, stroking, or cloning `path`.
+        if let Some(transformed_bounds) = path.bounds().transform(transform) {
+            let max_scale = (transform.sx.abs() + transform.kx.abs())
+                .max(transform.ky.abs() + transform.sy.abs());
+            let stroke_margin =
+                stroke.width.max(1.0) * max_scale * stroke.miter_limit.max(2.0) + 2.0;
+            if !bounds_may_intersect_clip(transformed_bounds, &effective_clip, stroke_margin) {
+                return;
+            }
         }
 
         let res_scale = PathStroker::compute_resolution_scale(&transform);
@@ -372,6 +514,7 @@ impl PixmapMut<'_> {
             if let Some(tiler) = DrawTiler::new(self.width(), self.height()) {
                 let mut path = path.clone(); // TODO: avoid cloning
                 let mut paint = paint.clone();
+                let effective_clip_int = effective_clip.to_int_rect();
 
                 if !transform.is_identity() {
                     paint.shader.transform(transform);
@@ -385,6 +528,17 @@ impl PixmapMut<'_> {
                 }
 
                 for tile in tiler {
+                    let Some(clipped_tile) = tile.to_int_rect().intersect(&effective_clip_int)
+                    else {
+                        continue;
+                    };
+                    let Some(tile_clip) = clipped_tile
+                        .translate(-(tile.x() as i32), -(tile.y() as i32))
+                        .and_then(|r| r.to_screen_int_rect())
+                    else {
+                        continue;
+                    };
+
                     let ts = Transform::from_translate(-(tile.x() as f32), -(tile.y() as f32));
                     path = match path.transform(ts) {
                         Some(v) => v,
@@ -404,7 +558,14 @@ impl PixmapMut<'_> {
                     // We're ignoring "errors" here, because `stroke_hairline` will return `None`
                     // when rendering a tile that doesn't have a path on it.
                     // Which is not an error in this case.
-                    Self::stroke_hairline(&path, &paint, stroke.line_cap, submask, &mut subpix);
+                    Self::stroke_hairline(
+                        &path,
+                        &paint,
+                        stroke.line_cap,
+                        submask,
+                        &mut subpix,
+                        &tile_clip,
+                    );
 
                     let ts = Transform::from_translate(tile.x() as f32, tile.y() as f32);
                     path = match path.transform(ts) {
@@ -428,9 +589,23 @@ impl PixmapMut<'_> {
                         }
                     };
 
-                    Self::stroke_hairline(&path, &paint, stroke.line_cap, submask, subpix);
+                    Self::stroke_hairline(
+                        &path,
+                        &paint,
+                        stroke.line_cap,
+                        submask,
+                        subpix,
+                        &effective_clip,
+                    );
                 } else {
-                    Self::stroke_hairline(path, &paint, stroke.line_cap, submask, subpix);
+                    Self::stroke_hairline(
+                        path,
+                        &paint,
+                        stroke.line_cap,
+                        submask,
+                        subpix,
+                        &effective_clip,
+                    );
                 }
             }
         } else {
@@ -442,7 +617,7 @@ impl PixmapMut<'_> {
                 }
             };
 
-            self.fill_path(&path, paint, FillRule::Winding, transform, mask);
+            self.fill_path_clipped(&path, paint, FillRule::Winding, transform, mask, clip_rect);
         }
     }
 
@@ -453,16 +628,16 @@ impl PixmapMut<'_> {
         line_cap: LineCap,
         mask: Option<SubMaskRef>,
         pixmap: &mut SubPixmapMut,
+        clip: &ScreenIntRect,
     ) {
-        let clip = pixmap.size.to_screen_int_rect(0, 0);
         let mut blitter = match RasterPipelineBlitter::new(paint, mask, pixmap) {
             Some(v) => v,
             None => return, // nothing to do, all good
         };
         if paint.anti_alias {
-            scan::hairline_aa::stroke_path(path, line_cap, &clip, &mut blitter);
+            scan::hairline_aa::stroke_path(path, line_cap, clip, &mut blitter);
         } else {
-            scan::hairline::stroke_path(path, line_cap, &clip, &mut blitter);
+            scan::hairline::stroke_path(path, line_cap, clip, &mut blitter);
         }
     }
 
@@ -477,6 +652,20 @@ impl PixmapMut<'_> {
         paint: &PixmapPaint,
         transform: Transform,
         mask: Option<&Mask>,
+    ) {
+        self.draw_pixmap_clipped(x, y, pixmap, paint, transform, mask, None);
+    }
+
+    /// Sanderling: draws a `Pixmap` on top of the current `Pixmap`, clipped to an optional integer rect.
+    pub fn draw_pixmap_clipped(
+        &mut self,
+        x: i32,
+        y: i32,
+        pixmap: PixmapRef,
+        paint: &PixmapPaint,
+        transform: Transform,
+        mask: Option<&Mask>,
+        clip_rect: Option<IntRect>,
     ) {
         let rect = pixmap.size().to_int_rect(x, y).to_rect();
 
@@ -501,7 +690,7 @@ impl PixmapMut<'_> {
             colorspace: ColorSpace::default(),
         };
 
-        self.fill_rect(rect, &paint, transform, mask);
+        self.fill_rect_clipped(rect, &paint, transform, mask, clip_rect);
     }
 
     /// Applies a masks.
@@ -539,6 +728,19 @@ impl PixmapMut<'_> {
             &mut self.as_subpixmap(),
         );
     }
+}
+
+/// Sanderling: conservative overlap test between transformed bounds (inflated by `margin`)
+/// and the target clip rectangle.
+fn bounds_may_intersect_clip(bounds: Rect, clip: &ScreenIntRect, margin: f32) -> bool {
+    if !margin.is_finite() || margin < 0.0 {
+        return true;
+    }
+    let clip = clip.to_rect();
+    bounds.right() + margin > clip.left()
+        && bounds.left() - margin < clip.right()
+        && bounds.bottom() + margin > clip.top()
+        && bounds.top() - margin < clip.bottom()
 }
 
 fn treat_as_hairline(paint: &Paint, stroke: &Stroke, mut ts: Transform) -> Option<f32> {

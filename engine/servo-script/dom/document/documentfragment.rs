@@ -20,7 +20,7 @@ use crate::dom::document::tree_ordered_index_map::TreeOrderedIndexMap;
 use crate::dom::element::Element;
 use crate::dom::html::htmlcollection::HTMLCollection;
 use crate::dom::node::virtualmethods::VirtualMethods;
-use crate::dom::node::{Node, NodeTraits};
+use crate::dom::node::Node;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::nodelist::NodeList;
 use crate::dom::shadowroot::ShadowRoot;
@@ -113,8 +113,7 @@ impl DocumentFragmentMethods<crate::DomTypeHolder> for DocumentFragment {
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-children>
     fn Children(&self, cx: &mut js::context::JSContext) -> DomRoot<HTMLCollection> {
-        let window = self.owner_window();
-        HTMLCollection::children(cx, &window, self.upcast())
+        self.upcast::<Node>().children_collection(cx)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-nonelementparentnode-getelementbyid>

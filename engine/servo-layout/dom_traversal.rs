@@ -21,7 +21,7 @@ use crate::container_queries::children_await_layout;
 use crate::context::LayoutContext;
 use crate::dom::{BoxSlot, LayoutBox, NodeExt};
 use crate::flow::inline::SharedInlineStyles;
-use crate::lists::counter_text;
+use crate::lists::{CounterRules, counter_text};
 use crate::numbering::quote;
 use crate::replaced::ReplacedContents;
 use crate::style_ext::{
@@ -427,7 +427,7 @@ pub(crate) fn generate_pseudo_element_content(
                         Some(PseudoElementContentItem::Text(text))
                     },
                     ContentItem::Counter(_, style) | ContentItem::Counters(_, _, style) => {
-                        let text = next_text().unwrap_or_else(|| counter_text(style, 0));
+                        let text = next_text().unwrap_or_else(|| counter_text(&CounterRules::new(context), style, 0));
                         Some(PseudoElementContentItem::Text(text))
                     },
                     ContentItem::NoOpenQuote | ContentItem::NoCloseQuote => None,

@@ -50,7 +50,7 @@ impl FontResolver for DummyFontResolver {
 fn create_test_image_cache() -> (Arc<dyn ImageCache>, Receiver<PipelineId>) {
     let (sender, receiver) = unbounded();
     let paint_api = CrossProcessPaintApi::dummy_with_callback(Some(Box::new(move |msg| {
-        if let PaintMessage::GenerateImageKeysForPipeline(_, pipeline_id) = msg {
+        if let PaintMessage::GenerateImageKeysForPipeline(_, pipeline_id, _) = msg {
             let _ = sender.send(pipeline_id);
         }
     })));
@@ -104,7 +104,7 @@ fn create_test_metadata(mime_type: Option<mime::Mime>) -> FetchMetadata {
     let mut metadata = Metadata::default(url);
     metadata.set_content_type(mime_type.as_ref());
     FetchMetadata::Filtered {
-        filtered: FilteredMetadata::Opaque,
+        filtered: FilteredMetadata::Opaque { held: None },
         unsafe_: metadata,
     }
 }

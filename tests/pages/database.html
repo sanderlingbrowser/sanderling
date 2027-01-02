@@ -68,9 +68,19 @@
     same("getKey", await result(names.getKey("Bo")), 1);
     same("count", await result(names.count("Bo")), 2);
     same("left out", await result(store.index("mail").count()), 3);
+    same("getAll backwards", (await result(names.getAll({ direction: "prev", count: 2 }))).map((person) => person.id), [4, 3]);
+    const records = await result(names.getAllRecords({ query: IDBKeyRange.lowerBound("Bo", true) }));
+    same("getAllRecords", records.map((record) => [record.primaryKey, record.value.id, record.key === record.value.name]), [[4, 4, true]]);
     same("multiEntry", await result(store.index("tags").getAllKeys()), [1, 1, 2, 3]);
     same("two keys", await result(store.index("both").getKey(["Bo", "c@example"])), 3);
     same("source", names.get("Bo").source === names, true);
+    const within = (levels) => { let key = 1; while (levels--) key = [key]; return key; };
+    same("arrays in a key", await result(store.getKey(within(60))) ?? "nothing", "nothing");
+    for (const levels of [300, 20000]) {
+      let error = "no error";
+      try { store.getKey(within(levels)); } catch ({ name }) { error = name; }
+      same(`${levels} arrays in a key`, error, "DataError");
+    }
   }
 
   async function cursors(database) {

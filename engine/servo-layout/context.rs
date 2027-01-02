@@ -2,7 +2,6 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
@@ -21,6 +20,7 @@ use net_traits::image_cache::{
 use net_traits::request::InternalRequest;
 use parking_lot::{Mutex, RwLock};
 use pixels::RasterImage;
+use rustc_hash::FxHashMap;
 use script::layout_dom::ServoLayoutNode;
 use servo_base::id::PainterId;
 use servo_url::{ImmutableOrigin, ServoUrl};
@@ -33,6 +33,7 @@ use uuid::Uuid;
 use webrender_api::ImageKey;
 use webrender_api::units::{DeviceIntSize, DeviceSize};
 
+use crate::anchor_positioning::AnchorContext;
 use crate::fades::Fades;
 use crate::numbering::CurrentNumbering;
 
@@ -73,11 +74,17 @@ const MAX_RESOLVED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 const KEEP_RESOLVED_IMAGE_FOR: Duration = Duration::from_secs(10);
 
 pub(crate) struct LayoutContext<'a> {
+    /// Sanderling: for boxes that are anchored to others.
+    pub anchoring: AnchorContext,
+
     /// Sanderling: elements of which only the opacity changed.
     pub fades: Fades,
 
     /// Sanderling: whether some style makes an element a container for size queries.
     pub has_containers: AtomicBool,
+
+    /// Sanderling: whether the size of the window has changed (or the screen).
+    pub has_device_changed: bool,
 
     /// Sanderling: the texts of counters, list items and quotes.
     pub numbering: CurrentNumbering,
@@ -101,6 +108,10 @@ pub(crate) struct LayoutContext<'a> {
     /// Whether or not parallel layout should be allowed for this layout.
     pub allow_parallel_layout: bool,
 
+    /// Sanderling: the style/layout Rayon pool, entered lazily only when a parallelizable batch
+    /// actually meets the parallelism threshold (avoiding unconditional cross-thread bounces).
+    pub rayon_pool: Option<&'a rayon::ThreadPool>,
+
     /// The minimum number of jobs that need to be larger than
     /// [`Self::parallelism_job_size_minimum`] in order to enable parallelism.
     pub parallelism_job_count_minimum: usize,
@@ -119,10 +130,37 @@ impl LayoutContext<'_> {
     }
 
     pub(crate) fn should_parallelize_layout(&self, jobs: impl Iterator<Item = usize>) -> bool {
-        self.allow_parallel_layout &&
-            jobs.filter(|job| *job >= self.parallelism_job_size_minimum)
-                .count() >=
-                self.parallelism_job_count_minimum
+        if !self.allow_parallel_layout {
+            return false;
+        }
+        // Sanderling: parallelize either when enough individual jobs meet the size minimum, or
+        // when there are many smaller siblings whose combined work meets the same total budget
+        // (such as hundreds of paragraphs or small flex/grid cards).
+        let mut qualifying_count = 0usize;
+        let mut total_jobs = 0usize;
+        let mut total_size = 0usize;
+        for job in jobs {
+            if job >= self.parallelism_job_size_minimum {
+                qualifying_count += 1;
+            }
+            total_jobs += 1;
+            total_size = total_size.saturating_add(job);
+        }
+        qualifying_count >= self.parallelism_job_count_minimum ||
+            (total_jobs >= self.parallelism_job_count_minimum.saturating_mul(2) &&
+                total_size >=
+                    self.parallelism_job_count_minimum
+                        .saturating_mul(self.parallelism_job_size_minimum))
+    }
+
+    /// Sanderling: run `f` inside the layout Rayon thread pool if we are not already on a pool
+    /// worker thread. Called only after `should_parallelize` / `should_parallelize_layout` is true.
+    #[inline]
+    pub(crate) fn in_rayon_pool<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
+        match self.rayon_pool {
+            Some(pool) if pool.current_thread_index().is_none() => pool.install(f),
+            _ => f(),
+        }
     }
 }
 
@@ -184,10 +222,13 @@ pub(crate) struct ImageResolver {
 
     // A cache that maps image resources used in CSS (e.g as the `url()` value
     // for `background-image` or `content` property) to the final resolved image data.
-    pub resolved_images_cache: Arc<RwLock<HashMap<ServoUrl, StyleImage>>>,
+    pub resolved_images_cache: Arc<RwLock<FxHashMap<ServoUrl, StyleImage>>>,
 
     /// The current animation timeline value used to properly initialize animating images.
     pub animation_timeline_value: f64,
+
+    /// Sanderling: how many device pixels a CSS pixel has.
+    pub device_pixel_ratio: f32,
 }
 
 impl Drop for ImageResolver {
@@ -342,7 +383,7 @@ impl ImageResolver {
     ) -> Option<RasterImage> {
         match self
             .image_cache
-            .rasterize_vector_image(image_id, size, svg_id)
+            .rasterize_vector_image(image_id, size, self.device_pixel_ratio, svg_id)
         {
             RasterizationResult::Image(raster_image) => Some(raster_image),
             RasterizationResult::PendingRasterization => {

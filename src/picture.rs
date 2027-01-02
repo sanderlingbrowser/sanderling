@@ -117,7 +117,15 @@ fn encode(picture: &Pixmap) -> Option<String> {
     Some(BASE64_STANDARD.encode(png))
 }
 
-fn from_bytes(bytes: &[u8], size: u32) -> Option<Pixmap> {
+/// Whether this is a PNG file of exactly this width and height, without mistakes.
+pub fn is_png(bytes: &[u8], size: u32) -> bool {
+    let reader = || ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Png);
+    // First, as a small file can say that it is huge.
+    reader().into_dimensions().is_ok_and(|dimensions| dimensions == (size, size))
+        && reader().decode().is_ok()
+}
+
+pub fn from_bytes(bytes: &[u8], size: u32) -> Option<Pixmap> {
     let image = image::load_from_memory(bytes).ok()?;
     let image = image.into_rgba8();
     let side = |length: u32| length as usize;

@@ -66,7 +66,7 @@ impl FullScreenNote {
     }
 }
 
-fn text(site: &str) -> String {
+pub fn text(site: &str) -> String {
     let length = site.chars().count();
     let site = if length > LONGEST_SITE {
         let end: String = site.chars().skip(length - LONGEST_SITE).collect();

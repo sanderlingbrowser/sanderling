@@ -10,7 +10,7 @@ use std::sync::Arc;
 use atomic_refcell::{AtomicRef, AtomicRefCell};
 use bytes::Bytes;
 use dom_struct::dom_struct;
-use euclid::default::Point2D;
+use euclid::default::{Point2D, Size2D};
 use html5ever::{LocalName, Prefix, QualName, local_name, ns};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
@@ -18,26 +18,29 @@ use layout_api::BoxAreaType;
 use mime::{self, Mime};
 use net_traits::image_cache::{
     Image, ImageCache, ImageCacheResult, ImageOrMetadataAvailable, ImageResponse, PendingImageId,
+    VectorImage, VectorImageId,
 };
 use net_traits::request::{CorsSettings, Destination, Initiator, RequestId};
 use net_traits::{
     FetchMetadata, FetchResponseMsg, NetworkError, ReferrerPolicy, ResourceFetchTiming,
 };
 use num_traits::ToPrimitive;
-use pixels::{CorsStatus, ImageMetadata, Snapshot};
+use pixels::{
+    CorsStatus, ImageMetadata, Snapshot, SnapshotAlphaMode, SnapshotPixelFormat,
+};
 use script_bindings::cell::DomRefCell;
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_url::ServoUrl;
 use servo_url::origin::MutableOrigin;
 use style::Atom;
 use style::attr::{AttrValue, LengthOrPercentageOrAuto, parse_unsigned_integer};
+use webrender_api::units::DeviceIntSize;
 
-use crate::dom::activation::Activatable;
 use crate::dom::bindings::cell::AtomicSafeBorrowMut;
 use crate::dom::bindings::codegen::Bindings::DOMRectBinding::DOMRect_Binding::DOMRectMethods;
 use crate::dom::bindings::codegen::Bindings::ElementBinding::Element_Binding::ElementMethods;
+use crate::dom::bindings::codegen::Bindings::HTMLElementBinding::HTMLElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLImageElementBinding::HTMLImageElementMethods;
-use crate::dom::bindings::codegen::Bindings::MouseEventBinding::MouseEventMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::Node_Binding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::ShadowRootMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
@@ -55,7 +58,6 @@ use crate::dom::element::{
     cors_setting_for_element, referrer_policy_for_element, reflect_cross_origin_attribute,
     reflect_referrer_policy_attribute, set_cross_origin_attribute,
 };
-use crate::dom::event::Event;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmlareaelement::HTMLAreaElement;
@@ -64,7 +66,6 @@ use crate::dom::html::htmlformelement::{FormControl, HTMLFormElement};
 use crate::dom::html::htmlmapelement::HTMLMapElement;
 use crate::dom::html::htmlpictureelement::HTMLPictureElement;
 use crate::dom::iterators::ShadowIncluding;
-use crate::dom::mouseevent::MouseEvent;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{BindContext, MoveContext, Node, NodeDamage, NodeTraits, UnbindContext};
 use crate::dom::performance::performanceresourcetiming::InitiatorType;
@@ -124,6 +125,10 @@ pub(crate) struct HTMLImageElement {
     #[custom_trace]
     current_request: AtomicRefCell<Box<ImageRequest>>,
     pending_request: DomRefCell<Option<Box<ImageRequest>>>,
+    /// Added for Sanderling: see [`Self::draw_vector_image`].
+    #[no_trace]
+    #[ignore_malloc_size_of = "Shared with canvases"]
+    drawn_vector_image: DomRefCell<Option<(VectorImageId, Size2D<f64>, Snapshot)>>,
     form_owner: MutNullableDom<HTMLFormElement>,
     source_set: DomRefCell<SourceSet>,
     /// <https://html.spec.whatwg.org/multipage/#concept-img-dimension-attribute-source>
@@ -138,6 +143,9 @@ pub(crate) struct HTMLImageElement {
     /// Added for Sanderling: whether this waits until it comes near the visible part of the page,
     /// the "lazy load resumption steps".
     is_waiting_to_be_near: Cell<bool>,
+    /// Added for Sanderling: how wide the image was on the page when a source was last picked, for
+    /// `sizes=auto`.
+    auto_width: Cell<Option<f64>>,
     /// Added for Sanderling: whether the pending request is there because the window has another size
     /// or resolution now, and not because the element has another picture.
     is_reacting_to_environment_change: Cell<bool>,
@@ -194,11 +202,69 @@ impl HTMLImageElement {
 
     /// Gets the copy of the raster image data.
     pub(crate) fn get_raster_image_data(&self) -> Option<Snapshot> {
-        let Some(raster_image) = self.image_data()?.as_raster_image() else {
-            warn!("Vector image is not supported as raster image source");
-            return None;
-        };
-        Some(raster_image.as_snapshot())
+        match self.image_data()? {
+            Image::Raster(image) => Some(image.as_snapshot()),
+            // Sanderling: drawings without a size of their own take that of replaced elements.
+            Image::Vector(image) => {
+                let size = concrete_vector_size(&image, Size2D::new(300., 150.));
+                self.draw_vector_image(&image, size, size.round().max(Size2D::new(1., 1.)).to_u32())
+            },
+        }
+    }
+
+    /// Added for Sanderling: the pixels of an SVG file that has the size `box_size` in CSS pixels.
+    /// Pages draw the same icon again and again, so the last result is kept.
+    pub(crate) fn draw_vector_image(
+        &self,
+        image: &VectorImage,
+        box_size: Size2D<f64>,
+        size: Size2D<u32>,
+    ) -> Option<Snapshot> {
+        let mut last = self.drawn_vector_image.borrow_mut();
+        if let Some((id, last_box_size, snapshot)) = &*last &&
+            (*id, *last_box_size, snapshot.size()) == (image.id, box_size, size)
+        {
+            return Some(snapshot.clone());
+        }
+        let pixels = self.owner_window().image_cache().draw_vector_image(
+            image.id,
+            (box_size.width as f32, box_size.height as f32),
+            DeviceIntSize::new(size.width as i32, size.height as i32),
+        )?;
+        let snapshot = Snapshot::from_arc_vec(
+            size,
+            SnapshotPixelFormat::RGBA,
+            SnapshotAlphaMode::Transparent {
+                premultiplied: true,
+            },
+            Arc::new(pixels),
+            ..,
+        );
+        *last = Some((image.id, box_size, snapshot.clone()));
+        Some(snapshot)
+    }
+}
+
+/// Added for Sanderling: the size that an SVG file has where `default` is there for it.
+/// <https://drafts.csswg.org/css-images-3/#default-sizing>
+pub(crate) fn concrete_vector_size(image: &VectorImage, default: Size2D<f64>) -> Size2D<f64> {
+    let own = Size2D::new(image.metadata.width as f64, image.metadata.height as f64);
+    let ratio = image.ratio.map(f64::from).filter(|ratio| ratio.is_normal());
+    match (image.has_width, image.has_height, ratio) {
+        (true, true, _) => own,
+        (true, false, ratio) => Size2D::new(
+            own.width,
+            ratio.map_or(default.height, |ratio| own.width / ratio),
+        ),
+        (false, true, ratio) => Size2D::new(
+            ratio.map_or(default.width, |ratio| own.height * ratio),
+            own.height,
+        ),
+        (false, false, None) => default,
+        (false, false, Some(ratio)) => {
+            let width = default.width.min(default.height * ratio);
+            Size2D::new(width, width / ratio)
+        },
     }
 }
 
@@ -807,7 +873,7 @@ impl HTMLImageElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#will-lazy-load-element-steps>
-    fn is_lazy(&self) -> bool {
+    pub(crate) fn is_lazy(&self) -> bool {
         self.owner_document().scripting_enabled() && self.Loading() == "lazy"
     }
 
@@ -818,6 +884,7 @@ impl HTMLImageElement {
         }
         self.owner_document()
             .stop_intersection_observing_a_lazy_loading_element(cx.no_gc(), self.upcast());
+        self.pick_source_for_width(cx);
         let url = match self.image_request.get() {
             ImageRequestPhase::Pending => self
                 .pending_request
@@ -828,6 +895,59 @@ impl HTMLImageElement {
         };
         if let Some(url) = url {
             self.fetch_image(cx, &url);
+        }
+    }
+
+    pub(crate) fn auto_width(&self) -> Option<f64> {
+        self.auto_width.get()
+    }
+
+    /// Finds out how wide the image is on the page, if that decides which source it shows. One
+    /// without a width takes the other sizes.
+    fn update_auto_width(&self, cx: &mut JSContext) -> Option<f64> {
+        if !self.source_set.borrow().is_auto_sized {
+            return None;
+        }
+        let width = self
+            .upcast::<Node>()
+            .content_box(cx)
+            .map(|place| place.size.width.to_f64_px())
+            .filter(|width| *width > 0.)?;
+        self.auto_width.set(Some(width));
+        Some(width)
+    }
+
+    /// Picks the source again for `sizes=auto`, when an image that waited knows its width.
+    fn pick_source_for_width(&self, cx: &mut JSContext) {
+        let Some(width) = self.update_auto_width(cx) else {
+            return;
+        };
+        let document = self.owner_document();
+        let selected = {
+            let mut source_set = self.source_set.safe_borrow_mut(cx.no_gc());
+            source_set.fit_to_width(width);
+            source_set.select_image_source_from_source_set(&document)
+        };
+        let Some((source, density)) = selected else {
+            return;
+        };
+        let Ok(url) = document.encoding_parse_a_url(&source) else {
+            return;
+        };
+        let update = |request: &mut ImageRequest| {
+            request.parsed_url = Some(url);
+            request.source_url = Some(source);
+            request.current_pixel_density = Some(density);
+        };
+        match self.image_request.get() {
+            ImageRequestPhase::Pending => {
+                if let Some(request) = &mut *self.pending_request.safe_borrow_mut(cx.no_gc()) {
+                    update(request);
+                }
+            },
+            ImageRequestPhase::Current => {
+                update(&mut self.current_request.safe_borrow_mut(cx.no_gc()));
+            },
         }
     }
 
@@ -875,9 +995,8 @@ impl HTMLImageElement {
                     // maybe omit events is not set or previousURL is not the empty string,
                     // then fire an event named error at the img element.
                     // TODO: Add missing `maybe omit events` flag and previousURL.
-                    let has_src_attribute = this.upcast::<Element>().has_attribute(&local_name!("src"));
-
-                    if has_src_attribute || this.uses_srcset_or_picture() {
+                    // Sanderling: other browsers and the tests only look at `src`.
+                    if this.upcast::<Element>().has_attribute(&local_name!("src")) {
                         this.upcast::<EventTarget>().fire_event(cx, atom!("error"));
                     }
                 }));
@@ -948,6 +1067,12 @@ impl HTMLImageElement {
             // this instance (even if it aborted and is no longer running), then return.
             // TODO Step 1.4. Queue a microtask to continue this algorithm.
         }
+        // Sanderling: Documents that are never shown, such as those of a `DOMParser`, would wait for ever.
+        // Pages use them to clean HTML, so nothing may be loaded there. An element that moves into the
+        // page comes here again.
+        if !self.owner_document().has_browsing_context() {
+            return;
+        }
 
         // TODO(https://github.com/whatwg/html/issues/8207): Add spec step once spec is aligned
         // with implementations
@@ -987,6 +1112,26 @@ impl HTMLImageElement {
         self.last_selected_source
             .safe_borrow_mut(cx.no_gc())
             .clone_from(&selected_source);
+
+        // Sanderling: without any source the old image goes away at once, as in other browsers, and
+        // no event is fired.
+        if !self.uses_srcset_or_picture() &&
+            !self
+                .upcast::<Element>()
+                .has_attribute(&local_name!("src"))
+        {
+            self.abort_request(cx, State::Broken, ImageRequestPhase::Current);
+            self.abort_request(cx, State::Unavailable, ImageRequestPhase::Pending);
+            self.image_request.set(ImageRequestPhase::Current);
+            {
+                let mut current_request = self.current_request.safe_borrow_mut(cx.no_gc());
+                current_request.source_url = None;
+                current_request.parsed_url = None;
+                current_request.final_url = None;
+            }
+            self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
+            return;
+        }
 
         // Step 7. If selected source is not null, then:
         if let Some(selected_source) = selected_source {
@@ -1098,6 +1243,13 @@ impl HTMLImageElement {
             return;
         }
 
+        let is_auto_sized = self.source_set.borrow().is_auto_sized;
+        if is_auto_sized && self.is_waiting_to_be_near.get() {
+            // It picks its source when it loads.
+            return;
+        }
+        self.update_auto_width(cx);
+
         // Step 3. Let selected source and selected pixel density be the URL and pixel density that
         // results from selecting an image source, respectively.
         let Some((selected_source, selected_pixel_density)) = self
@@ -1134,6 +1286,15 @@ impl HTMLImageElement {
             .is_some_and(|pixel_density| pixel_density == selected_pixel_density);
 
         if same_selected_source && same_selected_pixel_density {
+            return;
+        }
+        // Sanderling: an image with `sizes=auto` has another density at every width of the page. That
+        // is no reason to load the same picture again.
+        if same_selected_source && is_auto_sized {
+            self.current_request
+                .safe_borrow_mut(cx.no_gc())
+                .current_pixel_density = Some(selected_pixel_density);
+            self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
             return;
         }
 
@@ -1382,7 +1543,9 @@ impl HTMLImageElement {
             htmlelement: HTMLElement::new_inherited(local_name, prefix, document),
             image_request: Cell::new(ImageRequestPhase::Current),
             is_waiting_to_be_near: Default::default(),
+            auto_width: Default::default(),
             is_reacting_to_environment_change: Default::default(),
+            drawn_vector_image: Default::default(),
             current_request: AtomicRefCell::new(Box::new(ImageRequest {
                 state: State::Unavailable,
                 parsed_url: None,
@@ -1453,6 +1616,20 @@ impl HTMLImageElement {
             });
 
         useMapElements.map(|mapElem| mapElem.get_area_elements())
+    }
+
+    /// Added for Sanderling: the area of the image's map at a point of the page's visible part, which
+    /// is the target of events there instead of the image.
+    pub(crate) fn area_at(
+        &self,
+        cx: &mut JSContext,
+        x: f32,
+        y: f32,
+    ) -> Option<DomRoot<HTMLAreaElement>> {
+        let areas = self.areas()?;
+        let place = self.upcast::<Element>().GetBoundingClientRect(cx);
+        let point = Point2D::new(x - place.X() as f32, y - place.Y() as f32);
+        areas.into_iter().find(|area| area.contains(&point))
     }
 
     pub(crate) fn same_origin(&self, origin: &MutableOrigin) -> bool {
@@ -1590,6 +1767,27 @@ impl HTMLImageElement {
         // Step 6. If intrinsicHeight is not absent, then set intrinsicHeight to intrinsicHeight divided by density.
         // Step 7. Return the result of applying the default sizing algorithm with intrinsicWidth,
         // intrinsicHeight, and intrinsicRatio, using a default object size of 300 by 150.
+        // Changed for Sanderling: a drawing may only have a `viewBox`, which gives nothing but a ratio.
+        if let (Some(Image::Vector(image)), Some(metadata)) =
+            (&current_request.image, current_request.metadata) &&
+            !(image.has_width && image.has_height)
+        {
+            let (width, height) = (metadata.width as f64, metadata.height as f64);
+            let (width, height) = match (image.has_width, image.has_height) {
+                (has_width, has_height) if image.ratio.is_none() => (
+                    if has_width { width / density } else { 300. },
+                    if has_height { height / density } else { 150. },
+                ),
+                (false, false) if width > 0. && height > 0. => {
+                    // The largest of this shape inside the default size.
+                    let scale = (300. / width).min(150. / height);
+                    (width * scale, height * scale)
+                },
+                (false, false) => (300., 150.),
+                _ => (width / density, height / density),
+            };
+            return (width.round() as u32, height.round() as u32);
+        }
         let intrinsic_width = current_request
             .metadata
             .map(|metadata| (metadata.width as f64 / density) as u32)
@@ -1714,7 +1912,69 @@ impl<'dom> LayoutDom<'dom, HTMLImageElement> {
     }
 }
 
+impl HTMLImageElement {
+    /// Added for Sanderling: the left top corner, seen from that of the page. Nothing for a picture
+    /// without a box.
+    fn place_on_page(&self, cx: &mut JSContext) -> (i32, i32) {
+        // Transforms do not count, so this goes from box to box. `zoom` does, but offsets are given
+        // without the zoom of their element.
+        let mut element = DomRoot::from_ref(self.upcast::<HTMLElement>());
+        let zoom = *element.upcast::<Element>().CurrentCSSZoom(cx);
+        let mut x = element.OffsetLeft(cx) as f64 * zoom;
+        let mut y = element.OffsetTop(cx) as f64 * zoom;
+        while let Some(parent) = element
+            .GetOffsetParent(cx)
+            .and_then(DomRoot::downcast::<HTMLElement>)
+        {
+            let outer = parent.upcast::<Element>();
+            let zoom = *outer.CurrentCSSZoom(cx);
+            x += (parent.OffsetLeft(cx) + outer.ClientLeft(cx)) as f64 * zoom;
+            y += (parent.OffsetTop(cx) + outer.ClientTop(cx)) as f64 * zoom;
+            if !parent.is_body_element() {
+                x -= outer.ScrollLeft(cx) * zoom;
+                y -= outer.ScrollTop(cx) * zoom;
+            }
+            element = parent;
+        }
+        (x.round() as i32, y.round() as i32)
+    }
+}
+
 impl HTMLImageElementMethods<crate::DomTypeHolder> for HTMLImageElement {
+    /// <https://drafts.csswg.org/cssom-view/#dom-htmlimageelement-x>
+    fn X(&self, cx: &mut JSContext) -> i32 {
+        self.place_on_page(cx).0
+    }
+
+    /// <https://drafts.csswg.org/cssom-view/#dom-htmlimageelement-y>
+    fn Y(&self, cx: &mut JSContext) -> i32 {
+        self.place_on_page(cx).1
+    }
+
+    // https://html.spec.whatwg.org/multipage/#dom-image-decoding
+    make_enumerated_getter!(
+        Decoding,
+        "decoding",
+        "sync" | "async" | "auto",
+        missing => "auto",
+        invalid => "auto"
+    );
+    make_setter!(SetDecoding, "decoding");
+
+    // https://html.spec.whatwg.org/multipage/#dom-image-fetchpriority
+    make_enumerated_getter!(
+        FetchPriority,
+        "fetchpriority",
+        "high" | "low" | "auto",
+        missing => "auto",
+        invalid => "auto"
+    );
+    make_setter!(SetFetchPriority, "fetchpriority");
+
+    // https://html.spec.whatwg.org/multipage/#dom-image-lowsrc
+    make_url_getter!(Lowsrc, "lowsrc");
+    make_url_setter!(SetLowsrc, "lowsrc");
+
     // https://html.spec.whatwg.org/multipage/#dom-img-alt
     make_getter!(Alt, "alt");
 
@@ -2067,44 +2327,6 @@ impl VirtualMethods for HTMLImageElement {
                 .super_type()
                 .unwrap()
                 .parse_plain_attribute(name, value),
-        }
-    }
-
-    fn handle_event(&self, cx: &mut JSContext, event: &Event) {
-        if event.type_() != atom!("click") {
-            return;
-        }
-
-        let Some(area_elements) = self.areas() else {
-            return;
-        };
-
-        // Fetch click coordinates
-        let Some(mouse_event) = event.downcast::<MouseEvent>() else {
-            return;
-        };
-
-        let click_location = Point2D::new(
-            mouse_event.ClientX().to_f32().unwrap(),
-            mouse_event.ClientY().to_f32().unwrap(),
-        );
-        let bounding_rectangle = self.upcast::<Element>().GetBoundingClientRect(cx);
-        let image_extents =
-            Point2D::new(bounding_rectangle.X() as f32, bounding_rectangle.Y() as f32);
-
-        // Walk HTMLAreaElements
-        for area_element in area_elements {
-            if !area_element.is_instance_activatable() {
-                continue;
-            }
-            let activatable_area = match area_element.get_shape_from_coords() {
-                Some(shape) => shape.absolute_coords(image_extents),
-                None => return,
-            };
-            if activatable_area.hit_test(&click_location) {
-                area_element.activation_behavior(cx, event, self.upcast());
-                return;
-            }
         }
     }
 

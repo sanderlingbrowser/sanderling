@@ -11,7 +11,6 @@ use js::rust::HandleObject;
 
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLTemplateElementBinding::HTMLTemplateElementMethods;
-use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
@@ -19,7 +18,7 @@ use crate::dom::document::Document;
 use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::node::virtualmethods::VirtualMethods;
-use crate::dom::node::{CloneChildrenFlag, Node, NodeTraits};
+use crate::dom::node::{Node, NodeTraits};
 
 #[dom_struct]
 pub(crate) struct HTMLTemplateElement {
@@ -39,6 +38,22 @@ impl HTMLTemplateElement {
             htmlelement: HTMLElement::new_inherited(local_name, prefix, document),
             contents: MutNullableDom::new(None),
         }
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#template-adopting-steps>
+    ///
+    /// Changed for Sanderling: returns the contents and the document that they go to, as `Node::adopt`
+    /// takes care of them. They can have templates too, and so on.
+    pub(crate) fn contents_to_adopt(
+        &self,
+        cx: &mut JSContext,
+    ) -> (DomRoot<DocumentFragment>, DomRoot<Document>) {
+        // Step 1.
+        let doc = self
+            .owner_document()
+            .appropriate_template_contents_owner_document(cx);
+        // Step 2.
+        (self.Content(cx), doc)
     }
 
     pub(crate) fn new(
@@ -129,48 +144,5 @@ impl HTMLTemplateElementMethods<crate::DomTypeHolder> for HTMLTemplateElement {
 impl VirtualMethods for HTMLTemplateElement {
     fn super_type(&self) -> Option<&dyn VirtualMethods> {
         Some(self.upcast::<HTMLElement>() as &dyn VirtualMethods)
-    }
-
-    /// <https://html.spec.whatwg.org/multipage/#template-adopting-steps>
-    fn adopting_steps(&self, cx: &mut JSContext, old_doc: &Document) {
-        self.super_type().unwrap().adopting_steps(cx, old_doc);
-        // Step 1.
-        let doc = self
-            .owner_document()
-            .appropriate_template_contents_owner_document(cx);
-        // Step 2.
-        let content = self.Content(cx);
-        Node::adopt(cx, content.upcast(), &doc);
-    }
-
-    /// <https://html.spec.whatwg.org/multipage/#the-template-element:concept-node-clone-ext>
-    fn cloning_steps(
-        &self,
-        cx: &mut JSContext,
-        copy: &Node,
-        maybe_doc: Option<&Document>,
-        clone_children: CloneChildrenFlag,
-    ) {
-        self.super_type()
-            .unwrap()
-            .cloning_steps(cx, copy, maybe_doc, clone_children);
-        if clone_children == CloneChildrenFlag::DoNotCloneChildren {
-            // Step 1.
-            return;
-        }
-        let copy = copy.downcast::<HTMLTemplateElement>().unwrap();
-        // Steps 2-3.
-        let copy_contents = DomRoot::upcast::<Node>(copy.Content(cx));
-        let copy_contents_doc = copy_contents.owner_doc();
-        for child in self.Content(cx).upcast::<Node>().children() {
-            let copy_child = Node::clone(
-                cx,
-                &child,
-                Some(&copy_contents_doc),
-                CloneChildrenFlag::CloneChildren,
-                None,
-            );
-            copy_contents.AppendChild(cx, &copy_child).unwrap();
-        }
     }
 }

@@ -116,6 +116,31 @@ impl CookieStorage {
         self
     }
 
+    /// For a page that nobody has opened yet. Its changes are not told to anybody.
+    pub(crate) fn unwatched_copy(&self) -> Self {
+        Self {
+            version: self.version,
+            cookies_map: self.cookies_map.clone(),
+            max_per_host: self.max_per_host,
+            listeners: HashMap::new(),
+            is_watched: false,
+            changes: 0,
+        }
+    }
+
+    /// Every cookie of the site, to find out whether any has changed since.
+    pub(crate) fn of_site(&self, url: &ServoUrl) -> Vec<String> {
+        let site = reg_suffix(url.host_str().unwrap_or(""));
+        let cookies = self.cookies_map.get(&site.to_ascii_lowercase());
+        let mut cookies: Vec<_> = cookies
+            .into_iter()
+            .flatten()
+            .map(|cookie| cookie.cookie.to_string())
+            .collect();
+        cookies.sort_unstable();
+        cookies
+    }
+
     pub(crate) fn changes(&self) -> u64 {
         self.changes
     }
@@ -127,6 +152,31 @@ impl CookieStorage {
         let mut cookies: Vec<_> = cookies.filter(|cookie| cookie.partition.is_none()).collect();
         cookies.sort_by(|a, b| Self::cookie_comparator(a, b));
         cookies
+    }
+
+    /// The same with those that are only for frames in the tabs of some site.
+    pub(crate) fn all_with_partitions(&self) -> Vec<&ServoCookie> {
+        let mut cookies: Vec<_> = self.cookies_map.values().flatten().collect();
+        cookies.sort_by(|a, b| Self::cookie_comparator(a, b));
+        cookies
+    }
+
+    /// Returns how many there were.
+    pub(crate) fn remove_where(&mut self, is_meant: impl Fn(&ServoCookie) -> bool) -> usize {
+        let cookies = self.cookies_map.values_mut();
+        let removed = cookies.flat_map(|cookies| cookies.extract_if(.., |cookie| is_meant(cookie)));
+        let changes: Vec<_> = removed
+            .map(|mut cookie| {
+                cookie.set_expiry_time_in_past();
+                ServoCookieChange {
+                    cookie,
+                    type_: CookieChangeType::Deleted,
+                }
+            })
+            .collect();
+        self.changes += changes.len() as u64;
+        self.process_cookie_changes(&changes);
+        changes.len()
     }
 
     /// What a request to this address would have.

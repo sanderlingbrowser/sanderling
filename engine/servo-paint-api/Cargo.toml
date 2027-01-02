@@ -36,6 +36,10 @@ tracing = ["dep:tracing"]
 name = "paint_api"
 path = "lib.rs"
 
+[[test]]
+name = "compositor"
+path = "tests/compositor.rs"
+
 [dependencies.bitflags]
 version = "2.11"
 

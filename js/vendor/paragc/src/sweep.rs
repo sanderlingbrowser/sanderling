@@ -28,7 +28,7 @@ use crossbeam_utils::{Backoff, CachePadded};
 
 #[cfg(all(target_os = "linux", not(miri)))]
 use crate::layout::LARGE_MMAP;
-use crate::layout::{Block, Core, Finalize, GRANULE, Header, State};
+use crate::layout::{Block, Core, Finalize, GRANULE, Header, State, fetch_ahead};
 use crate::mark::{Tracer, TracerInternal};
 use crate::sync::Pool;
 
@@ -254,7 +254,16 @@ impl Sweeper {
         loop {
             match self.pending.steal() {
                 Steal::Success(Pending::Block(b, state, dead)) => {
-                    for addr in dead {
+                    /// So many objects ahead: time enough for the memory to answer, and not more than the processor keeps track of.
+                    const AHEAD: usize = 4;
+                    for (i, &addr) in dead.iter().enumerate() {
+                        if let Some(&next) = dead.get(i + 2 * AHEAD) {
+                            fetch_ahead(core::ptr::with_exposed_provenance(next));
+                        }
+                        if let Some(&next) = dead.get(i + AHEAD) {
+                            // SAFETY: dead as well, and its turn comes later
+                            unsafe { Header::ahead_of_drop(core::ptr::with_exposed_provenance(next)) };
+                        }
                         // SAFETY: objects judged dead while sweeping, not yet finalized; nobody touches the block before it is handed out
                         unsafe { <Header as Finalize>::finalize(core::ptr::with_exposed_provenance::<Core>(addr)) };
                     }

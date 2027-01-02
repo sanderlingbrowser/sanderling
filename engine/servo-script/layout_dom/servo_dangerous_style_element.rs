@@ -31,7 +31,7 @@ use style::data::{ElementDataMut, ElementDataRef};
 use style::dom::{LayoutIterator, TDocument, TElement, TNode, TShadowRoot};
 use style::properties::{ComputedValues, PropertyDeclarationBlock};
 use style::selector_parser::{
-    AttrValue as SelectorAttrValue, Lang, NonTSPseudoClass, PseudoElement, RestyleDamage,
+    AttrValue as SelectorAttrValue, HorizontalDirection, Lang, NonTSPseudoClass, PseudoElement, RestyleDamage,
     SelectorImpl, extended_filtering,
 };
 use style::shared_lock::Locked as StyleLocked;
@@ -99,6 +99,12 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
     fn traversal_children(&self) -> LayoutIterator<Self::TraversalChildrenIterator> {
         let iterator = if self.slotted_nodes().is_empty() {
             let children = if let Some(shadow_root) = self.shadow_root() {
+                if shadow_root.is_beside_children() {
+                    return LayoutIterator(DOMDescendantIterator::ChildrenAndShadowTree(
+                        self.as_node().dom_children(),
+                        shadow_root.as_node().dom_children(),
+                    ));
+                }
                 shadow_root.as_node().dom_children()
             } else {
                 self.as_node().dom_children()
@@ -119,6 +125,13 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
     }
 
     fn inheritance_parent(&self) -> Option<Self> {
+        if self
+            .implemented_pseudo_element()
+            .is_some_and(|pseudo| pseudo.is_transition_part() || pseudo == PseudoElement::Cue)
+        {
+            // Sanderling: each of these has the values of the one around it.
+            return self.traversal_parent();
+        }
         if self.is_pseudo_element() {
             // The inheritance parent of an implemented pseudo-element should be the
             // originating element, except if `is_element_backed()` is true, then it should
@@ -169,6 +182,12 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
                 .as_ref()
                 .map(|x| x.borrow_arc())
         }
+    }
+
+    fn smil_override(&self) -> Option<ArcBorrow<'_, StyleLocked<PropertyDeclarationBlock>>> {
+        self.element
+            .animated_declarations()
+            .map(|declarations| declarations.borrow_arc())
     }
 
     fn may_have_animations(&self) -> bool {
@@ -827,6 +846,8 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
         context: &mut MatchingContext<Self::Impl>,
     ) -> bool {
         match *pseudo_class {
+            // Sanderling: only for parts of scroll bars.
+            NonTSPseudoClass::Horizontal | NonTSPseudoClass::Vertical => false,
             NonTSPseudoClass::AnyLink => self.is_link(),
             // Sanderling: whether the link was visited must not decide here, or pages could find
             // out. A link gets a style for each case, see `is_visited_link`.
@@ -838,6 +859,19 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
             },
 
             NonTSPseudoClass::CustomState(ref state) => self.has_custom_state(&state.0),
+            NonTSPseudoClass::ActiveViewTransitionType(ref types) => {
+                self.element
+                    .get_state_for_layout()
+                    .contains(pseudo_class.state_flag()) &&
+                    self.element.has_transition_type_for_layout(types)
+            },
+            // Sanderling: Servo does not have this. See dom/element/directionality.rs.
+            NonTSPseudoClass::Dir(ref direction) => direction
+                .as_horizontal_direction()
+                .is_some_and(|direction| {
+                    (direction == HorizontalDirection::Rtl) ==
+                        self.element.is_right_to_left_for_layout()
+                }),
             NonTSPseudoClass::Lang(ref lang) => self.match_element_lang(None, lang),
 
             NonTSPseudoClass::ServoNonZeroBorder => !matches!(
@@ -851,6 +885,7 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
                 .contains(NonTSPseudoClass::ReadWrite.state_flag()),
 
             NonTSPseudoClass::Active |
+            NonTSPseudoClass::ActiveViewTransition |
             NonTSPseudoClass::Autofill |
             NonTSPseudoClass::Checked |
             NonTSPseudoClass::Default |
@@ -893,7 +928,8 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
         pseudo: &PseudoElement,
         _context: &mut MatchingContext<Self::Impl>,
     ) -> bool {
-        self.implemented_pseudo_element() == Some(*pseudo)
+        self.implemented_pseudo_element()
+            .is_some_and(|own| own.is_matched_by(pseudo))
     }
 
     #[inline]

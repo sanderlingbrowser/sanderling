@@ -22,6 +22,7 @@ use servo::ServoUrl;
 use servo::protocol_handler::{Request, Response};
 use tokio::sync::oneshot;
 
+use super::files::{self, FILES_SCHEME};
 use super::manifest::Extension;
 use super::protocol::SCHEME;
 use crate::downloads::{
@@ -60,6 +61,10 @@ pub async fn start(
         "http" | "https" | "data" => true,
         // Only the extension's own files, and what its pages have made.
         "blob" | SCHEME => matches!(&request.origin, Origin::Origin(own) if url.origin() == *own),
+        FILES_SCHEME => {
+            let is_own = |own: &str| ServoUrl::parse(own).is_ok_and(|own| files::owns(&own, &url));
+            matches!(&request.origin, Origin::Origin(own) if is_own(&own.ascii_serialization()))
+        }
         _ => false,
     };
     if !is_open {

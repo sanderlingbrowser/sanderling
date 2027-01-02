@@ -6,7 +6,7 @@ use std::sync::{Arc, Weak};
 
 use glow::HasContext;
 
-use crate::chain::{Exporter, Finished, Front, Picture, Shared};
+use crate::chain::{Exporter, Finished, Front, Look, Picture, Shared};
 use crate::system::{Imported, Sharing};
 
 /// Whether the textures of [`Importer`] are rectangles, whose places are counted in pixels. The
@@ -53,6 +53,8 @@ struct Entry {
     copy: Option<Copied>,
     /// Which picture is shown; 0 for none.
     serial: u64,
+    /// Whether its first row is the top one.
+    upright: bool,
     locks: u32,
 }
 
@@ -68,6 +70,7 @@ struct Held {
 struct Copied {
     texture: glow::NativeTexture,
     size: [i32; 2],
+    look: Look,
 }
 
 impl Importer {
@@ -88,7 +91,7 @@ impl Importer {
     /// Why this context cannot share pictures with that graphics card, if it is known already.
     pub fn obstacle(&self, exporter: &Exporter) -> Option<String> {
         match &self.sharing {
-            Ok(sharing) => sharing.check_identity(exporter).err(),
+            Ok(sharing) => sharing.check_identity(exporter.identity()).err(),
             Err(reason) => Some(reason.clone()),
         }
     }
@@ -106,25 +109,27 @@ impl Importer {
             retired: Vec::new(),
             copy: None,
             serial: 0,
+            upright: false,
             locks: 0,
         });
         if entry.locks == 0
             && let Some(newest) = chain.hold_newest(entry.serial)
         {
-            let shared = if chain.exporter.copies() {
+            let shared = if chain.origin.copies() {
                 false
             } else {
                 match entry.share(&self.gl, &self.sharing, chain, &newest) {
                     Ok(()) => true,
                     Err(reason) => {
                         log::warn!("{reason}. From now on pictures of WebGL are copied.");
-                        chain.exporter.use_copies();
+                        chain.origin.use_copies();
                         false
                     }
                 }
             };
             if shared || entry.copy(&self.gl, &self.sharing, chain, &newest.picture) {
                 entry.serial = newest.serial;
+                entry.upright = newest.picture.look.upright;
             }
         }
         let shown = match (&entry.current, &entry.copy) {
@@ -136,11 +141,39 @@ impl Importer {
         Some(shown)
     }
 
+    /// Copies the newest picture into the framebuffer that is bound for drawing, which is `height`
+    /// pixels high, with their upper left corners at the same place. Whether there was one.
+    pub fn show(&mut self, front: &Front, height: i32) -> bool {
+        let Some((texture, size)) = self.lock(front) else {
+            return false;
+        };
+        let gl = &self.gl;
+        // SAFETY: the framebuffer is from this context and is deleted once.
+        unsafe {
+            let before = gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING);
+            if let Ok(framebuffer) = gl.create_framebuffer() {
+                let source = glow::READ_FRAMEBUFFER;
+                gl.bind_framebuffer(source, Some(framebuffer));
+                let colour = glow::COLOR_ATTACHMENT0;
+                gl.framebuffer_texture_2d(source, colour, TARGET, Some(texture), 0);
+                gl.disable(glow::SCISSOR_TEST);
+                let [right, top] = size;
+                let bottom = height - top;
+                let (bits, filter) = (glow::COLOR_BUFFER_BIT, glow::NEAREST);
+                gl.blit_framebuffer(0, 0, right, top, 0, bottom, right, height, bits, filter);
+                gl.bind_framebuffer(source, before);
+                gl.delete_framebuffer(framebuffer);
+            }
+        }
+        self.unlock(front);
+        true
+    }
+
     /// A see-through texture of one pixel, for a canvas that nothing was drawn in yet. None if
     /// OpenGL has no memory for it.
     pub fn nothing(&mut self) -> Option<glow::NativeTexture> {
         if self.nothing.is_none() {
-            self.nothing = upload(&self.gl, None, [1, 1], &[0; 4], 4).ok();
+            self.nothing = upload(&self.gl, None, [1, 1], Look::default(), &[0; 4], 4).ok();
         }
         self.nothing
     }
@@ -167,6 +200,13 @@ impl Importer {
                 current.fence = fence.ok().filter(|fence| !fence.0.is_null());
             }
         }
+    }
+
+    /// Whether row 0 of the picture that [`lock`](Self::lock) returned is the top one.
+    pub fn is_upright(&self, front: &Front) -> bool {
+        self.chains
+            .get(&front.0.id)
+            .is_some_and(|entry| entry.upright)
     }
 
     /// Deletes what OpenGL has of pictures and chains that are gone. `lock` does this too, so it
@@ -233,7 +273,7 @@ impl Entry {
                 texture
             }
             None => {
-                sharing.check_identity(&chain.exporter)?;
+                sharing.check_identity(chain.origin.identity())?;
                 let export = picture.export.as_ref().ok_or("The picture is not shared")?;
                 let imported = sharing.import(gl, picture, export)?;
                 let texture = imported.texture;
@@ -269,10 +309,11 @@ impl Entry {
     ) -> bool {
         let size = picture.size.map(|side| side as i32);
         let mut result = Err("Reading the picture failed".into());
-        picture.read(&chain.exporter, |bytes, pitch| {
-            let reuse = self.copy.as_ref().filter(|copy| copy.size == size);
+        picture.read(&chain.origin, |bytes, pitch| {
+            let like = |copy: &&Copied| copy.size == size && copy.look == picture.look;
+            let reuse = self.copy.as_ref().filter(like);
             let texture = reuse.map(|copy| copy.texture);
-            result = upload(gl, texture, size, bytes, pitch);
+            result = upload(gl, texture, size, picture.look, bytes, pitch);
         });
         chain.let_go(picture.id);
         let texture = match result {
@@ -282,8 +323,11 @@ impl Entry {
                 return false;
             }
         };
-        if let Some(old) = self.copy.replace(Copied { texture, size })
-            && old.texture != texture
+        if let Some(old) = self.copy.replace(Copied {
+            texture,
+            size,
+            look: picture.look,
+        }) && old.texture != texture
         {
             unsafe { gl.delete_texture(old.texture) };
         }
@@ -379,11 +423,27 @@ pub fn with_texture(
     }
 }
 
+/// What others see when they read the texture that is bound: with red and blue exchanged, and without
+/// its transparency. Every OpenGL from 3.3 on can do it.
+pub fn show_as(gl: &glow::Context, swapped: bool, opaque: bool) {
+    let swaps = [
+        (glow::TEXTURE_SWIZZLE_R, glow::BLUE),
+        (glow::TEXTURE_SWIZZLE_B, glow::RED),
+    ];
+    let solid = [(glow::TEXTURE_SWIZZLE_A, glow::ONE)];
+    let swaps = swaps.iter().filter(|_| swapped);
+    for &(parameter, value) in swaps.chain(solid.iter().filter(|_| opaque)) {
+        // SAFETY: this only changes the texture.
+        unsafe { gl.tex_parameter_i32(TARGET, parameter, value as i32) };
+    }
+}
+
 /// Copies a picture into the texture, or into a new one. Leaves the state of OpenGL as it was.
 fn upload(
     gl: &glow::Context,
     texture: Option<glow::NativeTexture>,
     [width, height]: [i32; 2],
+    look: Look,
     bytes: &[u8],
     pitch: u32,
 ) -> Result<glow::NativeTexture, String> {
@@ -408,6 +468,7 @@ fn upload(
                 let none = glow::PixelUnpackData::Slice(None);
                 let internal = glow::RGBA8 as i32;
                 gl.tex_image_2d(target, 0, internal, width, height, 0, format, kind, none);
+                show_as(gl, look.blue_first, look.opaque);
             }
             let data = glow::PixelUnpackData::Slice(Some(bytes));
             gl.tex_sub_image_2d(target, 0, 0, 0, width, height, format, kind, data);

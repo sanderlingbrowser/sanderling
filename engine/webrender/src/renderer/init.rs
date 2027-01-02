@@ -56,6 +56,10 @@ use malloc_size_of::MallocSizeOfOps;
 /// the driver to better re-use RBOs internally.
 pub const ONE_TIME_USAGE_HINT: VertexUsageHint = VertexUsageHint::Stream;
 
+/// Sanderling: for the threads that build scenes and frames, which walk nested surfaces with
+/// recursion, see `MAX_NESTED_SURFACES` in `scene_building.rs`. Only what is used takes memory.
+const STACK_SIZE: usize = 32 * 1024 * 1024;
+
 /// Is only false if no WR instances have ever been created.
 static HAS_BEEN_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
@@ -611,7 +615,7 @@ pub fn create_webrender_instance(
 
     let sb_fonts = fonts.clone();
 
-    thread::Builder::new().name(scene_thread_name.clone()).spawn(move || {
+    thread::Builder::new().name(scene_thread_name.clone()).stack_size(STACK_SIZE).spawn(move || {
         register_thread_with_profiler(scene_thread_name.clone());
         profiler::register_thread(&scene_thread_name);
 
@@ -635,7 +639,7 @@ pub fn create_webrender_instance(
             tile_pool: api::BlobTilePool::new(),
         };
 
-        thread::Builder::new().name(lp_scene_thread_name.clone()).spawn(move || {
+        thread::Builder::new().name(lp_scene_thread_name.clone()).stack_size(STACK_SIZE).spawn(move || {
             register_thread_with_profiler(lp_scene_thread_name.clone());
             profiler::register_thread(&lp_scene_thread_name);
 
@@ -675,7 +679,7 @@ pub fn create_webrender_instance(
     let rb_scene_tx = scene_tx.clone();
     let rb_fonts = fonts.clone();
     let enable_multithreading = options.enable_multithreading;
-    thread::Builder::new().name(rb_thread_name.clone()).spawn(move || {
+    thread::Builder::new().name(rb_thread_name.clone()).stack_size(STACK_SIZE).spawn(move || {
         if let Some(hooks) = render_backend_hooks {
             hooks.init_thread();
         }

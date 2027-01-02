@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>tables running</title>
+<!-- Heights in percent in table cells. The expected ones are Chrome's: it shows "tables ready" too. -->
+<style>
+    body { margin: 0; font: 16px/20px sans-serif }
+    table { border-spacing: 0 }
+    td { padding: 0 }
+</style>
+<body>
+<script>
+// The styles of the table, the cell and the content, more content, and then where the content is and
+// how high it, the cell and the table are.
+const cases = [
+    ["", "", "height:100%", "", "35 20 90 90"],
+    ["", "height:1px", "height:100%", "", "0 90 90 90"],
+    ["", "height:100%", "height:100%", "", "35 20 90 90"],
+    ["", "min-height:50px", "height:100%", "", "35 20 90 90"],
+    ["height:200px", "", "height:100%", "", "0 200 200 200"],
+    ["height:100%", "", "height:100%", "", "0 400 400 400"],
+    ["min-height:200px", "", "height:100%", "", "90 20 200 200"],
+    ["height:200px", "padding:10px;border:5px solid", "height:100%", "", "15 170 200 200"],
+    ["height:200px", "padding:10px;box-sizing:border-box;height:1px", "height:100%", "", "10 180 200 200"],
+    ["height:200px", "", "height:50%", "", "50 100 200 200"],
+    ["height:200px", "vertical-align:bottom", "height:50%", "", "100 100 200 200"],
+    ["height:200px", "", "min-height:100%", "", "0 200 200 200"],
+    ["height:200px", "", "height:100%;display:flex", "", "0 200 200 200"],
+    ["height:200px", "", "height:100%;display:inline-block", "", "0 200 200 200"],
+    ["height:200px", "vertical-align:bottom", "height:100%", "<div>more</div>", "0 200 200 200"],
+];
+const errors = [];
+const room = document.createElement("div");
+room.style.height = "400px";
+document.body.append(room);
+const check = (name, wanted, ...parts) => {
+    const [content, ...others] = parts.map((part) => room.querySelector(part).getBoundingClientRect());
+    const found = [content.y, content.height, ...others.map(({ height }) => height)].map(Math.round).join(" ");
+    if (found != wanted) errors.push(`${name}: ${found} instead of ${wanted}`);
+};
+for (const [table, cell, content, more, wanted] of cases) {
+    room.innerHTML = `<table style="${table}"><tr><td class="cell" style="${cell}"><div class="content" style="${content}">x</div>${more}</td><td><div style="height:90px"></div></td></tr></table>`;
+    check(`${table} | ${cell} | ${content}`, wanted, ".content", ".cell", "table");
+}
+// A cell over two rows, and a table in another.
+room.innerHTML = `<table style="height:200px"><tr><td rowspan="2"><div class="content" style="height:100%">x</div></td><td>1</td></tr><tr><td>2</td></tr></table>`;
+check("two rows", "0 200", ".content");
+room.innerHTML = `<table style="height:200px"><tr><td><table style="height:100%"><tr><td>tabs</td></tr><tr><td style="height:100%"><div class="content" style="height:100%">x</div></td></tr></table></td></tr></table>`;
+check("a table in a table", "20 180", ".content");
+// As on the page of Tampermonkey that installs a script.
+room.innerHTML = `<div style="display:table;height:300px;width:100%"><table style="height:100%"><tr><td>tabs</td></tr><tr style="height:100%"><td style="height:100%"><div style="display:table;height:100%;position:relative"><div class="content" style="position:absolute;top:0;bottom:0">x</div></div></td></tr></table></div>`;
+check("Tampermonkey", "20 280", ".content");
+document.title = errors.length ? errors.join("; ") : "tables ready";
+</script>

@@ -144,7 +144,9 @@ impl DocumentLoader {
         );
 
         let Some(entry) = self.blocking_loads.get_mut(load) else {
-            warn!("unknown completed load {load:?}");
+            // Sanderling: not worth a warning, which costs a message to another thread: nobody waits
+            // for the markup that a `DOMParser` gets.
+            debug!("unknown completed load {load:?}");
             return;
         };
 

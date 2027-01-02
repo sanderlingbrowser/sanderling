@@ -76,8 +76,11 @@ impl Hasher for PrecomputedHasher {
         #[cfg(debug_assertions)]
         debug_assert!(!self.initialized);
         debug_assert_eq!(self.hash, 0);
-        let extended = i as u64;
-        self.hash = (extended << 32) | extended;
+        // Sanderling: mix 32-bit precomputed hashes (including folded string_cache inline Atoms)
+        // so both hashbrown H1 bucket indices and H2 7-bit SIMD tags have uniform entropy.
+        let mut h = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h ^= h >> 32;
+        self.hash = h;
         #[cfg(debug_assertions)]
         {
             self.initialized = true;
@@ -89,7 +92,12 @@ impl Hasher for PrecomputedHasher {
         #[cfg(debug_assertions)]
         debug_assert!(!self.initialized);
         debug_assert_eq!(self.hash, 0);
-        self.hash = i;
+        // Sanderling: string_cache inline Atoms (<= 7 bytes) return their raw packed u64 with
+        // constant low tag bits (0001) and zero high byte (0x00), collapsing hashbrown H1 buckets
+        // and H2 SIMD control bytes. Fibonacci-mix and fold so both H1 and H2 bits have full entropy.
+        let mut h = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h ^= h >> 32;
+        self.hash = h;
         #[cfg(debug_assertions)]
         {
             self.initialized = true;
@@ -1004,6 +1012,7 @@ impl<V> Default for MaybeCaseInsensitiveHashMap<Atom, V> {
 
 impl<V> MaybeCaseInsensitiveHashMap<Atom, V> {
     /// Empty map
+    #[inline]
     pub fn new() -> Self {
         Self::default()
     }
@@ -1013,15 +1022,21 @@ impl<V> MaybeCaseInsensitiveHashMap<Atom, V> {
         self.0.shrink_if_needed()
     }
 
+    /// Reserve capacity for at least `additional` more elements to be inserted in the map.
+    #[inline]
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), AllocErr> {
+        Ok(self.0.try_reserve(additional)?)
+    }
+
     /// Returns the value for `key`, inserting `default` if missing. The key is only cloned when
     /// it's actually inserted.
+    #[inline]
     pub fn try_get_or_insert_with(
         &mut self,
         key: &WeakAtom,
         quirks_mode: QuirksMode,
         default: impl FnOnce() -> V,
     ) -> Result<&mut V, AllocErr> {
-        self.0.try_reserve(1)?;
         let lower;
         let key: &WeakAtom = if quirks_mode == QuirksMode::Quirks {
             lower = key.to_ascii_lowercase();
@@ -1029,6 +1044,13 @@ impl<V> MaybeCaseInsensitiveHashMap<Atom, V> {
         } else {
             key
         };
+        // Sanderling: avoid calling `try_reserve(1)` unconditionally on every lookup; only reserve
+        // when the map is at capacity and `key` is not already present.
+        if self.0.len() == self.0.capacity()
+            && (self.0.is_empty() || !self.0.contains_key(key))
+        {
+            self.0.try_reserve(1)?;
+        }
         Ok(self.0.entry_ref(key).or_insert_with(default))
     }
 
@@ -1039,16 +1061,19 @@ impl<V> MaybeCaseInsensitiveHashMap<Atom, V> {
     }
 
     /// HashMap::iter
+    #[inline]
     pub fn iter(&self) -> hash_map::Iter<'_, Atom, V> {
         self.0.iter()
     }
 
     /// HashMap::clear
+    #[inline]
     pub fn clear(&mut self) {
         self.0.clear()
     }
 
     /// HashMap::get
+    #[inline]
     pub fn get(&self, key: &WeakAtom, quirks_mode: QuirksMode) -> Option<&V> {
         let lower;
         let key: &WeakAtom = if quirks_mode == QuirksMode::Quirks {

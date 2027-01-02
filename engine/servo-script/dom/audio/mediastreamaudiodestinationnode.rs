@@ -24,6 +24,7 @@ use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::mediastream::MediaStream;
+use crate::dom::mediastreamtrack::MediaStreamTrack;
 use crate::dom::window::Window;
 
 #[dom_struct]
@@ -65,7 +66,11 @@ impl MediaStreamAudioDestinationNodeMethods<crate::DomTypeHolder>
     ) -> Fallible<DomRoot<MediaStreamAudioDestinationNode>> {
         let media = ServoMedia::get();
         let (socket, id) = media.create_stream_and_socket(MediaStreamType::Audio);
-        let stream = MediaStream::new_single(cx, &context.global(), id, MediaStreamType::Audio);
+        let global = context.global();
+        let stream = MediaStream::new(cx, &global);
+        if let Some(track) = sanderling_media::StreamTrack::find(&id) {
+            stream.add_track(&MediaStreamTrack::new(cx, &global, track, Default::default()));
+        }
         let node_options = options.unwrap_or(
             2,
             ChannelCountMode::Explicit,

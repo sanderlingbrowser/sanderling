@@ -19,14 +19,14 @@ use atomic_refcell::{AtomicRef, AtomicRefCell};
 use cssparser::match_ignore_ascii_case;
 use dom_struct::dom_struct;
 use embedder_traits::EmbedderMsg;
-use euclid::Rect;
+use euclid::{Rect, SideOffsets2D, Vector2D};
 use hashlink::LruCache;
 use html5ever::serialize::TraversalScope;
 use html5ever::serialize::TraversalScope::{ChildrenOnly, IncludeNode};
 use html5ever::{LocalName, Namespace, Prefix, QualName, local_name, namespace_prefix, ns};
 use js::context::{JSContext, NoGC};
 use js::jsapi::{Heap, JSObject};
-use js::jsval::JSVal;
+use js::jsval::{JSVal, UndefinedValue};
 use js::realm::CurrentRealm;
 use js::rust::HandleObject;
 use layout_api::{
@@ -50,8 +50,9 @@ use selectors::sink::Push;
 use selectors::subtree_filter::hash_for_subtree_filter;
 use servo_arc::{Arc as ServoArc, ArcBorrow as ServoArcBorrow};
 use string_cache::StaticAtomSet;
+use servo_url::ServoUrl;
 use style::applicable_declarations::ApplicableDeclarationBlock;
-use style::attr::{AttrValue, LengthOrPercentageOrAuto};
+use style::attr::{AttrValue, LengthOrPercentageOrAuto, parse_integer};
 use style::computed_values::visibility::T as Visibility;
 use style::context::QuirksMode;
 use style::invalidation::element::restyle_hints::RestyleHint;
@@ -75,6 +76,7 @@ use style::values::generics::ratio::Ratio;
 use style::values::{AtomIdent, AtomString, computed, specified};
 use style::{ArcSlice, CaseSensitivityExt, dom_apis, thread_state};
 use style_traits::CSSPixel;
+use webrender_api::units::LayoutVector2D;
 use stylo_atoms::Atom;
 use stylo_dom::ElementState;
 use xml5ever::serialize::TraversalScope::{
@@ -83,6 +85,7 @@ use xml5ever::serialize::TraversalScope::{
 
 use crate::conversions::Convert;
 use crate::css::stylesheet_loader::StylesheetOwner;
+use crate::dom::svg::svgaelement::SVGAElement;
 use crate::dom::accessors::AttrStrRef;
 use crate::dom::activation::Activatable;
 use crate::dom::animation::Animation;
@@ -109,6 +112,7 @@ use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::{
 use crate::dom::bindings::codegen::Bindings::WindowBinding::{
     ScrollBehavior, ScrollToOptions, WindowMethods,
 };
+use crate::dom::bindings::codegen::PrototypeList::{ID as PrototypeID, PROTO_OR_IFACE_LENGTH};
 use crate::dom::bindings::codegen::UnionTypes::{
     BooleanOrScrollIntoViewOptions, NodeOrString, TrustedHTMLOrNullIsEmptyString,
     TrustedHTMLOrString,
@@ -120,10 +124,13 @@ use crate::dom::bindings::domname::{
     self, is_valid_attribute_local_name, namespace_from_domstring,
 };
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
-use crate::dom::bindings::inheritance::{Castable, ElementTypeId, HTMLElementTypeId, NodeTypeId};
+use crate::dom::bindings::inheritance::{
+    Castable, ElementTypeId, HTMLElementTypeId, NodeTypeId, SVGElementTypeId,
+    SVGGraphicsElementTypeId,
+};
 use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
-use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom, ToLayout};
+use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom, ToLayout, ToLayoutOptional};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::csp::{CspReporting, InlineCheckType, SourcePosition};
 use crate::dom::css::styleblock::StyleBlock;
@@ -139,6 +146,7 @@ use crate::dom::domrectlist::DOMRectList;
 use crate::dom::domtokenlist::DOMTokenList;
 use crate::dom::element::attributes::storage::{
     AttrName, AttrRef, AttrValueRef, AttributeEntry, AttributeStorage, ContentAttributeData,
+    RemovedAttribute,
 };
 use crate::dom::element::create::create_element;
 use crate::dom::eventtarget::EventTarget;
@@ -146,6 +154,7 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
 use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
 use crate::dom::html::htmlareaelement::HTMLAreaElement;
+use crate::dom::html::links::htmlhyperlinkelementutils::HyperlinkElementTraits;
 use crate::dom::html::htmlbodyelement::HTMLBodyElement;
 use crate::dom::html::htmlbuttonelement::HTMLButtonElement;
 use crate::dom::html::htmlcollection::HTMLCollection;
@@ -153,7 +162,7 @@ use crate::dom::html::htmlelement::{HTMLElement, PopoverState};
 use crate::dom::html::htmlembedelement::HTMLEmbedElement;
 use crate::dom::html::htmlfieldsetelement::HTMLFieldSetElement;
 use crate::dom::html::htmlfontelement::HTMLFontElement;
-use crate::dom::html::htmlformelement::FormControlElementHelpers;
+use crate::dom::html::htmlformelement::{FormControl, FormControlElementHelpers};
 use crate::dom::html::htmlhrelement::{HTMLHRElement, SizePresentationalHint};
 use crate::dom::html::htmliframeelement::HTMLIFrameElement;
 use crate::dom::html::htmlimageelement::HTMLImageElement;
@@ -193,10 +202,11 @@ use crate::dom::node::{
 use crate::dom::nodelist::NodeList;
 use crate::dom::raredata::ElementRareData;
 use crate::dom::sanitizer::Sanitizer;
-use crate::dom::servoparser::ServoParser;
+use crate::dom::servoparser::{KnownClasses, ServoParser};
 use crate::dom::shadowroot::shadowroot::{IsUserAgentWidget, ShadowRoot};
 use crate::dom::svg::geometry;
 use crate::dom::svg::svgelement::SVGElement;
+use crate::dom::svg::svgscriptelement::SVGScriptElement;
 use crate::dom::svg::svgstyleelement::SVGStyleElement;
 use crate::dom::text::Text;
 use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
@@ -204,7 +214,8 @@ use crate::dom::trustedtypes::trustedtypepolicyfactory::TrustedTypePolicyFactory
 use crate::dom::validation::Validatable;
 use crate::dom::validitystate::ValidationFlags;
 use crate::dom::window::Window;
-use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollingBox};
+use crate::dom::window::scrolling::ScrollIntention;
+use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollingBox, ScrollingBoxSource};
 use crate::dom::{FlatTreeParent, Promise, RootedPromise};
 use crate::event_loop::script_thread::ScriptThread;
 use crate::layout_dom::ServoDangerousStyleElement;
@@ -363,6 +374,13 @@ impl Element {
             rare_data: Default::default(),
             style_data: Default::default(),
         }
+    }
+
+    /// Sanderling: propagate a child's `subtree_filter` bits directly into `self` without walking
+    /// ancestors (used bottom-up when closing tags in `simple_html`).
+    #[inline]
+    pub(crate) fn merge_child_subtree_filter(&self, bits: u64) {
+        self.subtree_filter.set(self.subtree_filter.get() | bits);
     }
 
     pub(crate) fn subtree_filter(&self) -> u64 {
@@ -745,8 +763,15 @@ impl Element {
             .map(|shadow_root| shadow_root.as_unrooted(no_gc))
     }
 
+    /// Whether a shadow tree takes the place of the children.
     pub(crate) fn is_shadow_host(&self) -> bool {
-        self.shadow_root().is_some()
+        self.shadow_root()
+            .is_some_and(|shadow_root| !shadow_root.is_beside_children())
+    }
+
+    /// Sanderling: the types of the running view transition, for `:active-view-transition-type()`.
+    pub(crate) fn set_transition_types(&self, no_gc: &NoGC, types: Vec<Atom>) {
+        self.ensure_rare_data(no_gc).transition_types = types;
     }
 
     /// <https://dom.spec.whatwg.org/#dom-element-attachshadow>
@@ -773,7 +798,7 @@ impl Element {
         // then throw a "NotSupportedError" DOMException.
         if !is_valid_shadow_host_name(self.local_name()) {
             // UA shadow roots may be attached to anything
-            if is_ua_widget != IsUserAgentWidget::Yes {
+            if is_ua_widget == IsUserAgentWidget::No {
                 let error_message = format!(
                     "Cannot attach shadow roots to <{}> elements",
                     *self.local_name()
@@ -833,6 +858,7 @@ impl Element {
         //
         // Step 10. Set shadow’s clonable to clonable
         let document = self.node.owner_doc();
+        let is_beside_children = is_ua_widget == IsUserAgentWidget::BesideChildren;
         let shadow_root = ShadowRoot::new(
             cx,
             self,
@@ -847,10 +873,11 @@ impl Element {
         // non-shadow-tree children of `self` no longer have layout boxes as they are no
         // longer in the flat tree.
         let node = self.upcast::<Node>();
-        if node.is_connected() {
+        if node.is_connected() && !is_beside_children {
             document.remove_style_and_layout_data_from_subtree(cx.no_gc(), node);
         }
-        if let Some(selection) = self.owner_document().selection() &&
+        if !is_beside_children &&
+            let Some(selection) = self.owner_document().selection() &&
             node.get_flag(NodeFlags::OVERLAPS_DOCUMENT_SELECTION)
         {
             selection.set_visible_selection_dirty();
@@ -883,7 +910,9 @@ impl Element {
         let bind_context = BindContext::new(self.upcast(), IsShadowTree::Yes);
         shadow_root.bind_to_tree(cx, &bind_context);
 
-        node.dirty(cx.no_gc(), NodeDamage::Other);
+        if !is_beside_children {
+            node.dirty(cx.no_gc(), NodeDamage::Other);
+        }
 
         Ok(shadow_root)
     }
@@ -905,16 +934,6 @@ impl Element {
             return elem.is_translate_enabled();
         }
         true
-    }
-
-    /// <https://html.spec.whatwg.org/multipage/#the-directionality>
-    pub(crate) fn directionality(&self) -> String {
-        self.downcast::<HTMLElement>()
-            .and_then(|html_element| html_element.directionality())
-            .unwrap_or_else(|| {
-                let node = self.upcast::<Node>();
-                node.parent_directionality()
-            })
     }
 
     pub(crate) fn is_root(&self) -> bool {
@@ -1009,7 +1028,20 @@ impl Element {
         inner_target_rect: Option<Rect<Au, CSSPixel>>,
     ) {
         let get_target_rect = |cx: &mut JSContext| match inner_target_rect {
-            None => self.upcast::<Node>().border_box(cx).unwrap_or_default(),
+            // Changed for Sanderling: with `scroll-margin` around it.
+            None => {
+                let border_box = self.upcast::<Node>().border_box(cx).unwrap_or_default();
+                let Some(style) = self.style_without_reflow() else {
+                    return border_box;
+                };
+                let margin = style.get_margin();
+                border_box.outer_rect(SideOffsets2D::new(
+                    margin.scroll_margin_top.into(),
+                    margin.scroll_margin_right.into(),
+                    margin.scroll_margin_bottom.into(),
+                    margin.scroll_margin_left.into(),
+                ))
+            },
             Some(inner_target_rect) => inner_target_rect.translate(
                 self.upcast::<Node>()
                     .content_box(cx)
@@ -1022,6 +1054,21 @@ impl Element {
         // Step 1: For each ancestor element or viewport that establishes a scrolling box `scrolling
         // box`, in order of innermost to outermost scrolling box, run these substeps:
         let mut parent_scrolling_box = self.scrolling_box(cx, ScrollContainerQueryFlags::empty());
+        let scroll_margin = (self.style_without_reflow())
+            .filter(|_| inner_target_rect.is_none())
+            .map_or([0.; 4], |style| {
+                let margin = style.get_margin();
+                [
+                    margin.scroll_margin_top.px(),
+                    margin.scroll_margin_right.px(),
+                    margin.scroll_margin_bottom.px(),
+                    margin.scroll_margin_left.px(),
+                ]
+            });
+        // Added for Sanderling: how far the boxes inside will still scroll smoothly.
+        let mut still_to_come = LayoutVector2D::zero();
+        // And what they leave of the target, as only that has to come into view further out.
+        let mut boxes_inside: Vec<DomRoot<Element>> = Vec::new();
         while let Some(scrolling_box) = parent_scrolling_box {
             parent_scrolling_box = scrolling_box.parent(cx);
 
@@ -1035,15 +1082,45 @@ impl Element {
             // determine the scroll-into-view position of `target` with `behavior` as the scroll
             // behavior, `block` as the block flow position, `inline` as the inline base direction
             // position and `scrolling box` as the scrolling box.
-            let target_rect = get_target_rect(cx);
+            let mut target_rect = get_target_rect(cx).translate(Vector2D::new(
+                Au::from_f32_px(-still_to_come.x),
+                Au::from_f32_px(-still_to_come.y),
+            ));
+            if still_to_come == LayoutVector2D::zero() {
+                for inside in &boxes_inside {
+                    if let Some(clip) = inside.upcast::<Node>().padding_box(cx) &&
+                        let Some(seen) = target_rect.intersection(&clip)
+                    {
+                        target_rect = seen;
+                    }
+                }
+            }
+            if let ScrollingBoxSource::Element(element) = scrolling_box.target() {
+                boxes_inside.push(element.clone());
+            }
             let position =
-                scrolling_box.determine_scroll_into_view_position(cx, block, inline, target_rect);
+                scrolling_box.determine_scroll_into_view_position(
+                    cx,
+                    block,
+                    inline,
+                    target_rect,
+                    scroll_margin,
+                );
 
             // Step 1.3: If `position` is not the same as `scrolling box`’s current scroll position, or
             // `scrolling box` has an ongoing smooth scroll,
-            //
-            // TODO: Handle smooth scrolling.
-            if position != scrolling_box.scroll_position(cx) {
+            let is_scrolling = {
+                let document = self.owner_document();
+                match scrolling_box.target() {
+                    ScrollingBoxSource::Element(element) => {
+                        document.is_scrolling_smoothly(element.upcast())
+                    },
+                    ScrollingBoxSource::Viewport(document) => {
+                        document.is_scrolling_smoothly(document.upcast())
+                    },
+                }
+            };
+            if is_scrolling || position != scrolling_box.scroll_position(cx) {
                 //  ↪ If `scrolling box` is associated with an element
                 //    Perform a scroll of the element’s scrolling box to `position`,
                 //    with the `element` as the associated element and `behavior` as the
@@ -1055,6 +1132,9 @@ impl Element {
                 //    Step 3: Perform a scroll of the viewport to `position`, with `root element`
                 //    as the associated element and `behavior` as the scroll behavior.
                 scrolling_box.scroll_to(cx, position, behavior);
+                still_to_come += self
+                    .owner_document()
+                    .rest_of_scroll(cx, scrolling_box.event_target());
             }
 
             // Step 1.4: If `container` is not null and either `scrolling box` is a shadow-including
@@ -1101,7 +1181,7 @@ impl Element {
         // snap target in the block axis as newBlockTarget and the element’s eventual
         // snap target in the inline axis as newInlineTarget.
         //
-        // TODO(#7673): Implement scroll snapping
+        // Sanderling: this is in `Document::fire_snap_events`.
 
         // Steps 3 and 4 are shared with other scroll targets.
         document.finish_handle_scroll_event(self.upcast());
@@ -1119,6 +1199,16 @@ impl Element {
             .borrow()
             .as_ref()
             .map(|data| data.element_data.borrow().styles.primary().clone())
+    }
+
+    /// Sanderling: the same for `::before` and `::after`.
+    pub(crate) fn pseudo_style_without_reflow(
+        &self,
+        pseudo: &style::selector_parser::PseudoElement,
+    ) -> Option<ServoArc<ComputedValues>> {
+        self.style_data.borrow().as_ref().and_then(|data| {
+            data.element_data.borrow().styles.pseudos.get(pseudo).cloned()
+        })
     }
 
     pub(crate) fn is_styled(&self) -> bool {
@@ -1232,7 +1322,8 @@ pub(crate) fn is_valid_shadow_host_name(name: &LocalName) -> bool {
 pub(crate) fn subtree_filter_bits<Static: StaticAtomSet>(name: &string_cache::Atom<Static>) -> u64 {
     // This must be the hash that Stylo looks for, `AtomExt::get_hash32` in its bloom.rs.
     let hash = name.get_hash();
-    hash_for_subtree_filter((hash >> 32) as u32 ^ hash as u32)
+    let hash = ((hash >> 32) as u32 ^ hash as u32).wrapping_mul(0x9e37_79b9);
+    hash_for_subtree_filter(hash ^ (hash >> 16))
 }
 
 #[inline]
@@ -1486,37 +1577,14 @@ impl<'dom> LayoutDom<'dom, Element> {
             ));
         }
 
-        // Textual input, specifically text entry and domain specific input has
-        // a default preferred size.
-        //
-        // <https://html.spec.whatwg.org/multipage/#the-input-element-as-a-text-entry-widget>
-        // <https://html.spec.whatwg.org/multipage/#the-input-element-as-domain-specific-widgets>
-        let size = self
-            .downcast::<HTMLInputElement>()
-            .and_then(|input_element| {
-                // FIXME(pcwalton): More use of atoms, please!
-                match self.get_attr_val_for_layout(&ns!(), &local_name!("type")) {
-                    Some("hidden") | Some("range") | Some("color") | Some("checkbox") |
-                    Some("radio") | Some("file") | Some("submit") | Some("image") |
-                    Some("reset") | Some("button") => None,
-                    // Others
-                    _ => match input_element.size_for_layout() {
-                        0 => None,
-                        s => Some(s as i32),
-                    },
-                }
-            });
-
-        if let Some(size) = size {
-            let value = specified::NoCalcLength::from_servo_character_width(size);
-            push(PropertyDeclaration::Width(
-                specified::Size::LengthPercentage(NonNegative(
-                    specified::LengthPercentage::Length(value),
-                )),
+        // Sanderling: the content is in a shadow tree, and fills the box of the object.
+        if let Some(embed) = self.downcast::<HTMLEmbedElement>() &&
+            embed.shows_content()
+        {
+            push(PropertyDeclaration::Display(
+                specified::Display::InlineBlock,
             ));
         }
-
-        // Sanderling: the content is in a shadow tree, and fills the box of the object.
         let natural_size = if let Some(object) = self.downcast::<HTMLObjectElement>() {
             if object.shows_content() {
                 push(PropertyDeclaration::Display(
@@ -1768,12 +1836,35 @@ impl<'dom> LayoutDom<'dom, Element> {
             .and_then(|element| element.get_rowspan())
     }
 
+    /// Changed for Sanderling: also for `<input>`, where a `width` would keep the field from stretching
+    /// in flexboxes and grids.
     pub(crate) fn get_textarea_size(self) -> Option<TextAreaSize> {
-        self.downcast::<HTMLTextAreaElement>()
-            .map(|element| TextAreaSize {
-                rows: element.get_rows(),
+        if let Some(element) = self.downcast::<HTMLTextAreaElement>() {
+            return Some(TextAreaSize {
+                rows: Some(element.get_rows()),
                 columns: element.get_cols(),
-            })
+            });
+        }
+
+        // Textual input, specifically text entry and domain specific input has
+        // a default preferred size.
+        //
+        // <https://html.spec.whatwg.org/multipage/#the-input-element-as-a-text-entry-widget>
+        // <https://html.spec.whatwg.org/multipage/#the-input-element-as-domain-specific-widgets>
+        let element = self.downcast::<HTMLInputElement>()?;
+        // FIXME(pcwalton): More use of atoms, please!
+        match self.get_attr_val_for_layout(&ns!(), &local_name!("type")) {
+            Some("hidden") | Some("range") | Some("color") | Some("checkbox") | Some("radio") |
+            Some("file") | Some("submit") | Some("image") | Some("reset") | Some("button") => None,
+            // Others
+            _ => match element.size_for_layout() {
+                0 => None,
+                columns => Some(TextAreaSize {
+                    rows: None,
+                    columns,
+                }),
+            },
+        }
     }
 
     #[inline]
@@ -1792,6 +1883,13 @@ impl<'dom> LayoutDom<'dom, Element> {
     #[expect(unsafe_code)]
     pub(crate) unsafe fn id_attribute_unguarded(self) -> Option<&'dom Atom> {
         unsafe { (*self.unsafe_get().id_attribute.as_ptr()).as_ref() }
+    }
+
+    /// What the animations of a drawing make of the properties of this element.
+    pub(crate) fn animated_declarations(
+        self,
+    ) -> Option<&'dom ServoArc<Locked<PropertyDeclarationBlock>>> {
+        self.downcast::<SVGElement>()?.animated_declarations()
     }
 
     #[expect(unsafe_code)]
@@ -1896,6 +1994,19 @@ impl<'dom> LayoutDom<'dom, Element> {
         }
     }
 
+    /// Added for Sanderling, see [`HTMLElement::popover_trigger`].
+    #[expect(unsafe_code)]
+    pub(crate) fn popover_trigger_for_layout(self) -> Option<LayoutDom<'dom, HTMLElement>> {
+        unsafe {
+            self.unsafe_get()
+                .rare_data
+                .borrow_for_layout()
+                .as_ref()?
+                .popover_trigger
+                .to_layout()
+        }
+    }
+
     #[inline]
     pub(crate) fn get_attr_for_layout(
         self,
@@ -1925,6 +2036,13 @@ impl<'dom> LayoutDom<'dom, Element> {
             .iter()
             .filter(move |e: &&AttributeEntry| name == e.local_name_for_layout())
             .map(|e: &AttributeEntry| e.value_for_layout())
+    }
+
+    #[expect(unsafe_code)]
+    pub(crate) fn has_transition_type_for_layout(self, wanted: &[Atom]) -> bool {
+        unsafe { self.unsafe_get().rare_data.borrow_for_layout() }
+            .as_ref()
+            .is_some_and(|data| data.transition_types.iter().any(|own| wanted.contains(own)))
     }
 
     #[expect(unsafe_code)]
@@ -1988,7 +2106,185 @@ impl Element {
         registry: Option<&CustomElementRegistry>,
         no_gc: &NoGC,
     ) {
+        // Sanderling: most elements have none, and get none when they move to another document.
+        if registry.is_none() &&
+            self.rare_data()
+                .as_ref()
+                .is_none_or(|data| data.custom_element_registry.is_none())
+        {
+            return;
+        }
         self.ensure_rare_data(no_gc).custom_element_registry = registry.map(Dom::from_ref);
+    }
+
+    /// Sanderling: whether nothing but the `id` and `name` of this element has to be looked at when
+    /// it joins a tree, and [`Element`]'s own steps are all there is to do when it leaves one.
+    /// That is so for most elements of most pages, and scripts move them a lot: into a fragment,
+    /// from there into the page, and out of it again.
+    ///
+    /// The attributes are those that `HTMLElement` asks for there.
+    pub(crate) fn is_plain_in_trees(&self) -> bool {
+        self.is_of_plain_kind() &&
+            !self
+                .state
+                .get()
+                .contains(ElementState::HAS_DIR_ATTR_LIKE_AUTO) &&
+            self.rare_data().as_ref().is_none_or(|data| {
+                data.shadow_root.is_none() && data.custom_element_definition.is_none()
+            }) &&
+            !self.attrs.borrow().iter().any(|attr| {
+                matches!(
+                    *attr.local_name(),
+                    local_name!("accesskey") | local_name!("autofocus") | local_name!("popover")
+                )
+            })
+    }
+
+    /// Sanderling: whether this can neither be a custom element, nor become one, nor belong to a
+    /// registry of them. Says no for some that cannot either.
+    pub(crate) fn is_surely_built_in(&self) -> bool {
+        self.rare_data().is_none() &&
+            match self.upcast::<Node>().type_id() {
+                NodeTypeId::Element(ElementTypeId::HTMLElement(HTMLElementTypeId::HTMLElement)) => {
+                    !self.local_name().contains('-')
+                },
+                NodeTypeId::Element(ElementTypeId::HTMLElement(_)) => true,
+                _ => false,
+            }
+    }
+
+    /// Sanderling: whether nothing of this but its document changes when it goes to another one
+    /// that has no registry of custom elements either.
+    pub(crate) fn is_adopted_quickly(&self) -> bool {
+        (self.is_of_plain_kind() || self.is::<HTMLInputElement>() || self.is::<HTMLButtonElement>()) &&
+            self.rare_data().is_none() &&
+            !self.attrs.borrow().iter().any(|attr| attr.as_attr().is_some())
+    }
+
+    /// The kinds of elements here must not have `bind_to_tree`, `unbind_from_tree` or
+    /// `adopting_steps` of their own, and must not be form controls.
+    pub(crate) fn is_of_plain_kind(&self) -> bool {
+        // By the class of the object: this is asked for each element that moves, more than once.
+        static IS_PLAIN: [bool; PROTO_OR_IFACE_LENGTH] = {
+            let plain = [
+                PrototypeID::HTMLAnchorElement,
+                PrototypeID::HTMLBRElement,
+                PrototypeID::HTMLDListElement,
+                PrototypeID::HTMLDivElement,
+                PrototypeID::HTMLElement,
+                PrototypeID::HTMLHRElement,
+                PrototypeID::HTMLHeadingElement,
+                PrototypeID::HTMLLIElement,
+                PrototypeID::HTMLLabelElement,
+                PrototypeID::HTMLOListElement,
+                PrototypeID::HTMLParagraphElement,
+                PrototypeID::HTMLPreElement,
+                PrototypeID::HTMLSpanElement,
+                PrototypeID::HTMLTableCellElement,
+                PrototypeID::HTMLTableElement,
+                PrototypeID::HTMLTableRowElement,
+                PrototypeID::HTMLTableSectionElement,
+                PrototypeID::HTMLTimeElement,
+                PrototypeID::HTMLUListElement,
+            ];
+            let mut is_plain = [false; PROTO_OR_IFACE_LENGTH];
+            let mut index = 0;
+            while index < plain.len() {
+                is_plain[plain[index] as usize] = true;
+                index += 1;
+            }
+            is_plain
+        };
+        IS_PLAIN
+            .get(usize::from(self.reflector().proto_id()))
+            .is_some_and(|is_plain| *is_plain)
+    }
+
+    /// Does what `bind_to_tree` would do and returns true, if that is next to nothing. The caller
+    /// has to do the whole of it otherwise. `is_outside_of_forms` is about the new place: see
+    /// [`Node::is_outside_of_forms`].
+    pub(crate) fn bind_quickly(
+        &self,
+        no_gc: &NoGC,
+        is_in_tree: bool,
+        is_outside_of_forms: impl FnOnce() -> bool,
+    ) -> bool {
+        if self.is_plain_in_trees() {
+            return !is_in_tree || self.has_no_id_or_name();
+        }
+        if let Some(input) = self.downcast::<HTMLInputElement>() {
+            return self.is_plain_control() &&
+                input.form_owner().is_none() &&
+                is_outside_of_forms() &&
+                input.bind_quickly(no_gc);
+        }
+        if let Some(button) = self.downcast::<HTMLButtonElement>() {
+            return self.is_plain_control() &&
+                button.form_owner().is_none() &&
+                is_outside_of_forms();
+        }
+        false
+    }
+
+    /// Whether this `input` or `button` only has to know about a form, `fieldset` or `datalist`
+    /// around it when it gets into a tree, and about nothing when it leaves one.
+    fn is_plain_control(&self) -> bool {
+        self.has_no_id_or_name() &&
+            !self.state.get().intersects(
+                ElementState::HAS_DIR_ATTR_LIKE_AUTO.union(ElementState::DISABLED),
+            ) &&
+            !self
+                .upcast::<Node>()
+                .get_flag(NodeFlags::PARSER_ASSOCIATED_FORM_OWNER) &&
+            !self.attrs.borrow().iter().any(|attr| {
+                matches!(
+                    *attr.local_name(),
+                    local_name!("accesskey") |
+                        local_name!("autofocus") |
+                        local_name!("disabled") |
+                        local_name!("form") |
+                        local_name!("popover")
+                )
+            })
+    }
+
+    fn is_unbound_quickly_as_control(&self, no_gc: &NoGC) -> bool {
+        if let Some(input) = self.downcast::<HTMLInputElement>() {
+            return self.is_plain_control() &&
+                input.form_owner().is_none() &&
+                input.unbind_quickly(no_gc);
+        }
+        self.downcast::<HTMLButtonElement>().is_some_and(|button| {
+            self.is_plain_control() && button.form_owner().is_none()
+        })
+    }
+
+    /// The same for `unbind_from_tree`.
+    pub(crate) fn unbind_quickly(&self, no_gc: &NoGC, was_in_tree: bool) -> bool {
+        if !(self.is_plain_in_trees() || self.is_unbound_quickly_as_control(no_gc)) ||
+            (was_in_tree && !self.has_no_id_or_name()) ||
+            self.fullscreen_flag() ||
+            self.focus_within_state()
+        {
+            return false;
+        }
+        let document = self.owner_document_unrooted(no_gc);
+        if document
+            .focus_handler()
+            .focused_area()
+            .element()
+            .is_some_and(|focused| std::ptr::eq(focused, self))
+        {
+            return false;
+        }
+        document.forget_pending_restyle(self);
+        self.dirty_presentational_hints();
+        true
+    }
+
+    /// Whether neither can be registered. The name is in the rare data.
+    fn has_no_id_or_name(&self) -> bool {
+        self.id_attribute.borrow().is_none() && self.rare_data().is_none()
     }
 
     pub(crate) fn custom_element_registry(&self) -> Option<DomRoot<CustomElementRegistry>> {
@@ -2337,23 +2633,23 @@ impl Element {
         namespace: Namespace,
         prefix: Option<Prefix>,
     ) {
-        // Build ContentAttributeData on the stack. We keep the original on the
-        // stack for the AttrRef (used by handle_attribute_changes / attribute_mutated),
-        // and push a clone into the RefCell. This avoids holding a RefCell borrow
-        // while attribute_mutated callbacks run (they may call get_attribute() etc.).
+        // Sanderling: move `value` directly into `self.attrs` and pass `AttrRef::Stored` so
+        // callbacks borrow `self.attrs` only on demand with zero `AttrValue::clone()`.
+        let identifier = AttrName::new(local_name, name, namespace, prefix);
         let data = ContentAttributeData {
-            identifier: AttrName::new(local_name, name, namespace, prefix),
+            identifier: identifier.clone(),
             value,
         };
-        let attr_ref = AttrRef::Raw(&data);
-        self.will_mutate_attr(cx.no_gc(), attr_ref);
-        // Step 1: Append to attribute list (push clone, keep original on stack).
-        self.attrs.push_raw(ContentAttributeData {
-            identifier: data.identifier.clone(),
-            value: data.value.clone(),
-        });
-        // Step 4: Handle attribute changes using stack-local AttrRef.
-        self.handle_attribute_changes(cx, attr_ref, None, Some(&*attr_ref.value()));
+        self.will_mutate_attr(cx.no_gc(), AttrRef::Raw(&data));
+        // Step 1: Append to attribute list.
+        let index = self.attrs.push_raw(data);
+        // Step 4: Handle attribute changes.
+        let attr_ref = AttrRef::Stored {
+            storage: &self.attrs,
+            identifier: &identifier,
+            index,
+        };
+        self.handle_attribute_changes(cx, attr_ref, None, NewAttrValue::Current);
     }
 
     /// <https://dom.spec.whatwg.org/#handle-attribute-changes>
@@ -2362,9 +2658,10 @@ impl Element {
         cx: &mut JSContext,
         attr: AttrRef<'_>,
         old_value: Option<&AttrValue>,
-        new_value: Option<&AttrValue>,
+        new_value: NewAttrValue<'_>,
     ) {
-        if new_value.is_some() {
+        let has_new_value = !matches!(new_value, NewAttrValue::Removed);
+        if has_new_value {
             let mut bits = subtree_filter_bits(attr.local_name());
             // Stylo looks for the lowercase name in HTML elements, also for the sake of the SVG
             // elements below them, where the case of a name matters.
@@ -2397,19 +2694,39 @@ impl Element {
         });
         MutationObserver::queue_a_mutation_record(cx, &self.node, mutation);
 
-        // Avoid double borrow
-        let has_new_value = new_value.is_some();
-
         // Step 2. If element is custom, then enqueue a custom element callback reaction with element,
         // callback name "attributeChangedCallback", and « attribute’s local name, oldValue, newValue, attribute’s namespace ».
         if self.is_custom() {
-            let reaction = CallbackReaction::AttributeChanged(
-                attr.local_name().clone(),
-                old_value,
-                new_value,
-                attr.namespace().clone(),
-            );
-            ScriptThread::enqueue_callback_reaction(cx, self, reaction, None);
+            match new_value {
+                NewAttrValue::Removed => {
+                    let reaction = CallbackReaction::AttributeChanged(
+                        attr.local_name().clone(),
+                        old_value,
+                        None,
+                        attr.namespace().clone(),
+                    );
+                    ScriptThread::enqueue_callback_reaction(cx, self, reaction, None);
+                },
+                NewAttrValue::Current => {
+                    let current = attr.value();
+                    let reaction = CallbackReaction::AttributeChanged(
+                        attr.local_name().clone(),
+                        old_value,
+                        Some(&*current),
+                        attr.namespace().clone(),
+                    );
+                    ScriptThread::enqueue_callback_reaction(cx, self, reaction, None);
+                },
+                NewAttrValue::Explicit(value) => {
+                    let reaction = CallbackReaction::AttributeChanged(
+                        attr.local_name().clone(),
+                        old_value,
+                        Some(value),
+                        attr.namespace().clone(),
+                    );
+                    ScriptThread::enqueue_callback_reaction(cx, self, reaction, None);
+                },
+            }
         }
 
         // Step 3. Run the attribute change steps with element, attribute’s local name, oldValue, newValue, and attribute’s namespace.
@@ -2425,18 +2742,12 @@ impl Element {
 
     /// <https://dom.spec.whatwg.org/#concept-element-attributes-change>
     pub(crate) fn change_attribute(&self, cx: &mut JSContext, attr: &Attr, mut value: AttrValue) {
-        // Step 1. Let oldValue be attribute’s value.
-        //
-        // Clone to avoid double borrow
-        let old_value = &attr.value().clone();
-        // Step 2. Set attribute’s value to value.
+        // Step 1-2. Notify before mutating, then swap `value` in so `value` holds `old_value`
+        // without cloning either the old or new `AttrValue`.
         self.will_mutate_attr(cx.no_gc(), AttrRef::Dom(attr));
         attr.swap_value(&mut value);
         // Step 3. Handle attribute changes for attribute with attribute’s element, oldValue, and value.
-        //
-        // Clone: attribute change steps can mutates this attribute again in beforetoggle handler.
-        let new_value = attr.value().clone();
-        self.handle_attribute_changes(cx, AttrRef::Dom(attr), Some(old_value), Some(&new_value));
+        self.handle_attribute_changes(cx, AttrRef::Dom(attr), Some(&value), NewAttrValue::Current);
     }
 
     /// <https://dom.spec.whatwg.org/#concept-element-attributes-append>
@@ -2453,9 +2764,7 @@ impl Element {
         self.will_mutate_attr(cx.no_gc(), AttrRef::Dom(attr));
         self.attrs.push_dom(attr);
         // Step 4. Handle attribute changes for attribute with element, null, and attribute’s value.
-        //
-        // Put on a separate line to avoid double borrow
-        self.handle_attribute_changes(cx, AttrRef::Dom(attr), None, Some(&*attr.value()));
+        self.handle_attribute_changes(cx, AttrRef::Dom(attr), None, NewAttrValue::Current);
     }
 
     pub(crate) fn with_attribute<R, F>(
@@ -2539,6 +2848,61 @@ impl Element {
         attr_dom
     }
 
+    /// Sanderling: fast attribute insertion for `simple_html`, which has already verified that
+    /// attribute names are lowercase ASCII, in the null namespace, and non-duplicate.
+    pub(crate) fn set_attribute_from_simple_parser<'a>(
+        &self,
+        cx: &mut JSContext,
+        local_name: LocalName,
+        value: Cow<'a, str>,
+        known_classes: &mut KnownClasses<'a>,
+    ) {
+        let mut bits = subtree_filter_bits(&local_name);
+        let is_class = local_name == local_name!("class");
+        let is_for_scripts = local_name.starts_with("data-") || local_name.starts_with("aria-");
+        let value = if is_class {
+            let (value, bits_of_classes) = known_classes.parse(value);
+            bits |= bits_of_classes;
+            value
+        } else if is_for_scripts {
+            AttrValue::String(value.into_owned())
+        } else {
+            // These become atoms, and most others keep the text, which then has its final place.
+            let value = if matches!(
+                local_name,
+                local_name!("id") | local_name!("name") | local_name!("type")
+            ) {
+                DOMString::from(value)
+            } else {
+                DOMString::from(value.into_owned())
+            };
+            self.parse_attribute(&ns!(), &local_name, value)
+        };
+        self.subtree_filter.set(self.subtree_filter.get() | bits);
+
+        // Sanderling: push `data` directly into `self.attrs` without cloning `AttrValue` upfront;
+        // `AttrRef::Stored` borrows `self.attrs` only when callbacks inspect `.value()`.
+        // Nobody has seen this element yet, so nobody has to hear of attributes that no kind of
+        // element gives a meaning to.
+        let identifier = AttrName::Unqualified(local_name);
+        let data = ContentAttributeData {
+            identifier: identifier.clone(),
+            value,
+        };
+        let index = self.attrs.push_raw(data);
+        let attr_ref = AttrRef::Stored {
+            storage: &self.attrs,
+            identifier: &identifier,
+            index,
+        };
+        self.note_for_hiding(cx.no_gc(), attr_ref);
+        if is_class || is_for_scripts {
+            return;
+        }
+        // `simple_html` only emits attributes in the null namespace, which are always relevant.
+        vtable_for(self.upcast()).attribute_mutated(cx, attr_ref, AttributeMutation::Set(None));
+    }
+
     pub(crate) fn set_attribute_from_parser(
         &self,
         cx: &mut JSContext,
@@ -2567,10 +2931,9 @@ impl Element {
     }
 
     pub(crate) fn set_attribute(&self, cx: &mut JSContext, name: &LocalName, value: AttrValue) {
-        debug_assert_eq!(
-            *name,
-            name.to_ascii_lowercase(),
-            "All attribute accesses should use a lowercase ASCII name"
+        debug_assert!(
+            self.is_usable_name(name),
+            "All attribute accesses to HTML elements should use a lowercase ASCII name"
         );
         debug_assert!(!name.contains(':'));
 
@@ -2611,7 +2974,7 @@ impl Element {
         &self,
         cx: &mut JSContext,
         local_name: LocalName,
-        value: AttrValue,
+        mut value: AttrValue,
         name: LocalName,
         namespace: Namespace,
         prefix: Option<Prefix>,
@@ -2621,19 +2984,55 @@ impl Element {
     {
         // Step 1. Let attribute be the result of getting an attribute given namespace, localName, and element.
         // First check if a matching attribute exists (works for both Raw and Dom).
-        let found_idx = self.attrs.borrow().iter().position(find);
-        if let Some(idx) = found_idx {
-            let attr = self.attrs.ensure_dom(cx, idx, self);
-            // Step 3. Change attribute to value.
-            self.will_mutate_attr(cx.no_gc(), AttrRef::Dom(&attr));
-            self.change_attribute(cx, &attr, value);
-        } else {
-            // Step 2. If attribute is null, create an attribute whose namespace is namespace,
-            // namespace prefix is prefix, local name is localName, value is value,
-            // and node document is element’s node document,
-            // then append this attribute to element, and then return.
-            self.push_new_attribute(cx, local_name, value, name, namespace, prefix);
+        enum Match {
+            Dom(DomRoot<Attr>),
+            Raw(usize),
+            NotFound,
+        }
+        let matched = {
+            let attrs = self.attrs.borrow();
+            match attrs.iter().position(find) {
+                Some(idx) => {
+                    let attr_ref = attrs.get(idx).unwrap();
+                    match attr_ref {
+                        AttrRef::Dom(attr) => Match::Dom(DomRoot::from_ref(attr)),
+                        AttrRef::Raw(_) => {
+                            // Sanderling: notify before mutating while the old value is still in
+                            // storage (`will_mutate_attr` only borrows `self.attrs` immutably).
+                            self.will_mutate_attr(cx.no_gc(), attr_ref);
+                            Match::Raw(idx)
+                        },
+                        AttrRef::Stored { .. } => unreachable!(),
+                    }
+                },
+                None => Match::NotFound,
+            }
         };
+        match matched {
+            Match::Dom(attr) => {
+                // Step 3. Change attribute to value.
+                // Sanderling: `change_attribute` already calls `will_mutate_attr`.
+                self.change_attribute(cx, &attr, value);
+            },
+            Match::Raw(idx) => {
+                // Sanderling: update raw attribute in place without materializing a GC `Attr`
+                // node or cloning either the old or new `AttrValue`.
+                let identifier = self.attrs.swap_raw_value(idx, &mut value);
+                let attr_ref = AttrRef::Stored {
+                    storage: &self.attrs,
+                    identifier: &identifier,
+                    index: idx,
+                };
+                self.handle_attribute_changes(cx, attr_ref, Some(&value), NewAttrValue::Current);
+            },
+            Match::NotFound => {
+                // Step 2. If attribute is null, create an attribute whose namespace is namespace,
+                // namespace prefix is prefix, local name is localName, value is value,
+                // and node document is element’s node document,
+                // then append this attribute to element, and then return.
+                self.push_new_attribute(cx, local_name, value, name, namespace, prefix);
+            },
+        }
     }
 
     pub(crate) fn parse_attribute(
@@ -2660,12 +3059,27 @@ impl Element {
         })
     }
 
+    pub(crate) fn remove_attribute_no_return(
+        &self,
+        cx: &mut JSContext,
+        namespace: &Namespace,
+        local_name: &LocalName,
+    ) {
+        self.remove_first_matching_attribute_no_return(cx, |attr| {
+            attr.namespace() == namespace && attr.local_name() == local_name
+        });
+    }
+
     pub(crate) fn remove_attribute_by_name(
         &self,
         cx: &mut JSContext,
         name: &LocalName,
     ) -> Option<DomRoot<Attr>> {
         self.remove_first_matching_attribute(cx, |attr| attr.name() == name)
+    }
+
+    pub(crate) fn remove_attribute_by_name_no_return(&self, cx: &mut JSContext, name: &LocalName) {
+        self.remove_first_matching_attribute_no_return(cx, |attr| attr.name() == name);
     }
 
     /// <https://dom.spec.whatwg.org/#concept-element-attributes-remove>
@@ -2687,10 +3101,59 @@ impl Element {
             // Step 3. Set attribute’s element to null.
             attr.set_owner(cx, None);
             // Step 4. Handle attribute changes for attribute with element, attribute’s value, and null.
-            self.handle_attribute_changes(cx, AttrRef::Dom(&attr), Some(&attr.value()), None);
+            self.handle_attribute_changes(
+                cx,
+                AttrRef::Dom(&attr),
+                Some(&attr.value()),
+                NewAttrValue::Removed,
+            );
 
             attr
         })
+    }
+
+    /// Sanderling: remove the first matching attribute without materializing a GC `Attr` node
+    /// when the caller does not need the removed `Attr` returned.
+    /// <https://dom.spec.whatwg.org/#concept-element-attributes-remove>
+    fn remove_first_matching_attribute_no_return<F>(&self, cx: &mut JSContext, find: F)
+    where
+        F: Fn(AttrRef<'_>) -> bool,
+    {
+        let idx = {
+            let attrs = self.attrs.borrow();
+            let Some(idx) = attrs.iter().position(find) else {
+                return;
+            };
+            // Notify before mutating while the attribute is still in storage.
+            // `will_mutate_attr` only borrows `self.attrs` immutably (for snapshotting).
+            self.will_mutate_attr(cx.no_gc(), attrs.get(idx).unwrap());
+            idx
+        };
+
+        // Step 2. Remove attribute from element’s attribute list.
+        match self.attrs.remove_rooted(idx) {
+            RemovedAttribute::Raw(data) => {
+                // Step 4. Handle attribute changes using stack-owned raw data (zero Attr allocation).
+                let attr_ref = AttrRef::Raw(&data);
+                self.handle_attribute_changes(
+                    cx,
+                    attr_ref,
+                    Some(&data.value),
+                    NewAttrValue::Removed,
+                );
+            },
+            RemovedAttribute::Dom(attr) => {
+                // Step 3. Set attribute’s element to null.
+                attr.set_owner(cx, None);
+                // Step 4. Handle attribute changes for attribute with element, attribute’s value, and null.
+                self.handle_attribute_changes(
+                    cx,
+                    AttrRef::Dom(&attr),
+                    Some(&attr.value()),
+                    NewAttrValue::Removed,
+                );
+            },
+        }
     }
 
     pub(crate) fn has_class(&self, name: &Atom, case_sensitivity: CaseSensitivity) -> bool {
@@ -2700,10 +3163,9 @@ impl Element {
     }
 
     pub(crate) fn has_attribute(&self, local_name: &LocalName) -> bool {
-        debug_assert_eq!(
-            *local_name,
-            local_name.to_ascii_lowercase(),
-            "All attribute accesses should use a lowercase ASCII name"
+        debug_assert!(
+            self.is_usable_name(local_name),
+            "All attribute accesses to HTML elements should use a lowercase ASCII name"
         );
         debug_assert!(!local_name.contains(':'));
         self.attrs
@@ -2844,11 +3306,12 @@ impl Element {
             // Step 5. Set oldAttribute’s element to null.
             old_attr.set_owner(cx, None);
             // Step 6. Handle attribute changes for oldAttribute with element, oldAttribute’s value, and newAttribute’s value.
+            let verified_attr_value = AttrValue::String(verified_value.into());
             self.handle_attribute_changes(
                 cx,
                 AttrRef::Dom(attr),
                 Some(&old_attr.value()),
-                Some(&AttrValue::String(verified_value.into())),
+                NewAttrValue::Explicit(&verified_attr_value),
             );
 
             Some(old_attr)
@@ -2916,7 +3379,7 @@ impl Element {
             return false;
         }
         // Step 2: If element is a script element, then for each attribute of element’s attribute list:
-        if self.is::<HTMLScriptElement>() {
+        if self.is::<HTMLScriptElement>() || self.is::<SVGScriptElement>() {
             for attr in self.attrs().borrow().iter() {
                 // Step 2.1: If attribute’s name contains an ASCII case-insensitive match
                 // for "<link", "<script", or "<style", return "Not Nonceable".
@@ -2988,6 +3451,17 @@ impl Element {
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scroll>
     pub(crate) fn scroll(&self, cx: &mut JSContext, x: f64, y: f64, behavior: ScrollBehavior) {
+        self.scroll_with_intention(cx, x, y, behavior, ScrollIntention::Position);
+    }
+
+    fn scroll_with_intention(
+        &self,
+        cx: &mut JSContext,
+        x: f64,
+        y: f64,
+        behavior: ScrollBehavior,
+        intention: ScrollIntention,
+    ) {
         // Step 1.2. Normalize non-finite values for left and top dictionary members of
         // options, if present.
         // Step 1.3. Normalize non-finite values for x and y.
@@ -3002,7 +3476,6 @@ impl Element {
 
         // Step 4. If document is not the active document, return a promise resolved with
         // a non-interrupted scroll result and abort the remaining steps.
-        // TODO: Implement the promise and smooth scroll behavior.
         if !document.is_fully_active() {
             return;
         }
@@ -3011,14 +3484,12 @@ impl Element {
         let Some(window) = document.GetDefaultView() else {
             // Step 6. If window is null, return a promise resolved with a non-interrupted
             // scroll result and abort the remaining steps.
-            // TODO: Implement the promise and smooth scroll behavior.
             return;
         };
 
         // Step 7. If the element is the root element and document is in quirks mode,
         // return a promise resolved with a non-interrupted scroll result and abort the
         // remaining steps.
-        // TODO: Implement the promise and smooth scroll behavior.
         if *self.root_element() == *self {
             if document.quirks_mode() == QuirksMode::Quirks {
                 return;
@@ -3027,8 +3498,7 @@ impl Element {
             // Step 8. If the element is the root element, return the Promise returned by
             // scroll() on window after the method is invoked with scrollX on window as
             // first argument and y as second argument, and abort the remaining steps.
-            // TODO: Implement the promise and smooth scroll behavior.
-            window.scroll(cx, x, y, behavior);
+            window.scroll_with_intention(cx, x, y, behavior, intention);
             return;
         }
 
@@ -3036,12 +3506,11 @@ impl Element {
         // element is not potentially scrollable in either axis, return the Promise
         // returned by scroll() on window after the method is invoked with options as the
         // only argument, and abort the remaining steps.
-        // TODO: Implement the promise and smooth scroll behavior.
         if document.GetBody().as_deref() == self.downcast::<HTMLElement>() &&
             document.quirks_mode() == QuirksMode::Quirks &&
             !self.is_potentially_scrollable_body(cx)
         {
-            window.scroll(cx, x, y, behavior);
+            window.scroll_with_intention(cx, x, y, behavior, intention);
             return;
         }
 
@@ -3051,7 +3520,6 @@ impl Element {
         //
         // TODO: This needs to match the spec a bit more closely with regard to the
         // box and overflow checks.
-        // TODO: Implement the promise and smooth scroll behavior.
         if !self.has_scrolling_box(cx) {
             return;
         }
@@ -3059,11 +3527,10 @@ impl Element {
         // Step 11. Scroll the element to x,y, with the scroll behavior being the value of
         // the behavior dictionary member of options. Let scrollPromise be the Promise
         // returned from this step.
-        // TODO: Implement the promise and smooth scroll behavior.
-        window.scroll_an_element(cx, self, x, y, behavior);
+        let (x, y) = self.zoomed(cx, x, y);
+        window.scroll_an_element(cx, self, x, y, behavior, intention);
 
         // Step 12. Return scrollPromise.
-        // TODO: Implement the promise and smooth scroll behavior.
     }
 
     /// <https://html.spec.whatwg.org/multipage/#fragment-parsing-algorithm-steps>
@@ -3175,11 +3642,19 @@ impl Element {
     }
 
     pub(crate) fn explicitly_set_tab_index(&self) -> Option<i32> {
-        if self.has_attribute(&local_name!("tabindex")) {
-            Some(self.get_int_attribute(&local_name!("tabindex"), 0))
-        } else {
-            None
-        }
+        self.with_attribute(&ns!(), &local_name!("tabindex"), |attribute| {
+            let value = attribute.value();
+            match *value {
+                // This is also the number for a text that is not one.
+                AttrValue::Int(ref text, -1) => text
+                    .get()
+                    .is_none_or(|text| parse_integer(text.chars()).is_ok())
+                    .then_some(-1),
+                AttrValue::Int(_, number) => Some(number),
+                _ => None,
+            }
+        })
+        .flatten()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-tabindex>
@@ -3196,8 +3671,9 @@ impl Element {
         // > 3. Return 0 if this is an a, area, button, frame, iframe, input, object, select, textarea,
         // > or SVG a element, or is a summary element that is a summary for its parent details;
         // > otherwise -1.
-        //
-        // Note: We do not currently support SVG `a` elements.
+        if self.is::<SVGAElement>() {
+            return 0;
+        }
         if matches!(
             self.upcast::<Node>().type_id(),
             NodeTypeId::Element(ElementTypeId::HTMLElement(
@@ -3384,7 +3860,7 @@ impl Element {
                 .remove(attr);
 
             // Step 1.2. Run this's delete the content attribute.
-            self.remove_attribute(cx, &ns!(), attr);
+            self.remove_attribute_no_return(cx, &ns!(), attr);
 
             // Step 1.3. Return.
             return;
@@ -3584,7 +4060,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             Some(()) => match force {
                 // Step 5.
                 None | Some(false) => {
-                    self.remove_attribute_by_name(cx, &name);
+                    self.remove_attribute_by_name_no_return(cx, &name);
                     Ok(false)
                 },
                 // Step 6.
@@ -3694,7 +4170,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     /// <https://dom.spec.whatwg.org/#dom-element-removeattribute>
     fn RemoveAttribute(&self, cx: &mut JSContext, name: DOMString) {
         let name = self.parsed_name(name);
-        self.remove_attribute_by_name(cx, &name);
+        self.remove_attribute_by_name_no_return(cx, &name);
     }
 
     /// <https://dom.spec.whatwg.org/#dom-element-removeattributens>
@@ -3706,7 +4182,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     ) {
         let namespace = namespace_from_domstring(namespace);
         let local_name = LocalName::from(local_name);
-        self.remove_attribute(cx, &namespace, &local_name);
+        self.remove_attribute_no_return(cx, &namespace, &local_name);
     }
 
     /// <https://dom.spec.whatwg.org/#dom-element-removeattributenode>
@@ -3830,48 +4306,62 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scroll>
-    fn Scroll(&self, cx: &mut JSContext, options: &ScrollToOptions) {
-        // Step 1
-        let left = options.left.unwrap_or(self.ScrollLeft(cx));
-        let top = options.top.unwrap_or(self.ScrollTop(cx));
-        self.scroll(cx, left, top, options.parent.behavior);
+    fn Scroll(&self, cx: &mut JSContext, options: &ScrollToOptions) -> RootedPromise {
+        self.owner_document().promise_of_scrolls(cx, |cx| {
+            // Step 1
+            let left = options.left.unwrap_or_else(|| self.ScrollLeft(cx));
+            let top = options.top.unwrap_or_else(|| self.ScrollTop(cx));
+            self.scroll(cx, left, top, options.parent.behavior);
+        })
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scroll>
-    fn Scroll_(&self, cx: &mut JSContext, x: f64, y: f64) {
-        self.scroll(cx, x, y, ScrollBehavior::Auto);
+    fn Scroll_(&self, cx: &mut JSContext, x: f64, y: f64) -> RootedPromise {
+        self.owner_document()
+            .promise_of_scrolls(cx, |cx| self.scroll(cx, x, y, ScrollBehavior::Auto))
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollto>
-    fn ScrollTo(&self, cx: &mut JSContext, options: &ScrollToOptions) {
-        self.Scroll(cx, options);
+    fn ScrollTo(&self, cx: &mut JSContext, options: &ScrollToOptions) -> RootedPromise {
+        self.Scroll(cx, options)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollto>
-    fn ScrollTo_(&self, cx: &mut JSContext, x: f64, y: f64) {
-        self.Scroll_(cx, x, y);
+    fn ScrollTo_(&self, cx: &mut JSContext, x: f64, y: f64) -> RootedPromise {
+        self.Scroll_(cx, x, y)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollby>
-    fn ScrollBy(&self, cx: &mut JSContext, options: &ScrollToOptions) {
+    fn ScrollBy(&self, cx: &mut JSContext, options: &ScrollToOptions) -> RootedPromise {
         // Step 2
         let delta_left = options.left.unwrap_or(0.0f64);
         let delta_top = options.top.unwrap_or(0.0f64);
-        let left = self.ScrollLeft(cx);
-        let top = self.ScrollTop(cx);
-        self.scroll(
-            cx,
-            left + delta_left,
-            top + delta_top,
-            options.parent.behavior,
-        );
+        self.owner_document().promise_of_scrolls(cx, |cx| {
+            let left = self.ScrollLeft(cx);
+            let top = self.ScrollTop(cx);
+            self.scroll_with_intention(
+                cx,
+                left + delta_left,
+                top + delta_top,
+                options.parent.behavior,
+                ScrollIntention::Direction,
+            )
+        })
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollby>
-    fn ScrollBy_(&self, cx: &mut JSContext, x: f64, y: f64) {
-        let left = self.ScrollLeft(cx);
-        let top = self.ScrollTop(cx);
-        self.scroll(cx, left + x, top + y, ScrollBehavior::Auto);
+    fn ScrollBy_(&self, cx: &mut JSContext, x: f64, y: f64) -> RootedPromise {
+        self.owner_document().promise_of_scrolls(cx, |cx| {
+            let left = self.ScrollLeft(cx);
+            let top = self.ScrollTop(cx);
+            self.scroll_with_intention(
+                cx,
+                left + x,
+                top + y,
+                ScrollBehavior::Auto,
+                ScrollIntention::Direction,
+            )
+        })
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrolltop>
@@ -3902,7 +4392,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
             // Step 6. If the element is the root element return the value of scrollY on
             // window.
-            return window.ScrollY(cx) as f64;
+            return window.ScrollY(cx);
         }
 
         // Step 7. If the element is the body element, document is in quirks mode, and the
@@ -3912,7 +4402,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             document.quirks_mode() == QuirksMode::Quirks &&
             !self.is_potentially_scrollable_body(cx)
         {
-            return window.ScrollY(cx) as f64;
+            return window.ScrollY(cx);
         }
 
         // Step 8. If the element does not have any associated box, return zero and
@@ -3923,8 +4413,12 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
         // Step 9. Return the y-coordinate of the scrolling area at the alignment point
         // with the top of the padding edge of the element.
-        let point = window.scroll_offset_query(cx, node);
-        point.y as f64
+        let mut point = window.scroll_offset_query(cx, node);
+        // Sanderling: the layout may have moved what the box is aligned with.
+        if document.snap_again(cx) {
+            point = window.scroll_offset_query(cx, node);
+        }
+        window.unzoomed(node, point.y as f64)
     }
 
     // https://drafts.csswg.org/cssom-view/#dom-element-scrolltop
@@ -3989,7 +4483,15 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         // Step 11. Scroll the element to scrollLeft,y, with the scroll behavior being
         // "auto".
         let element_scroll_left = self.ScrollLeft(cx) as f32;
-        window.scroll_an_element(cx, self, element_scroll_left, y, behavior);
+        let (element_scroll_left, y) = self.zoomed(cx, element_scroll_left, y);
+        window.scroll_an_element(
+            cx,
+            self,
+            element_scroll_left,
+            y,
+            behavior,
+            ScrollIntention::Position,
+        );
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollleft>
@@ -4019,7 +4521,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             }
 
             // Step 6. If the element is the root element return the value of scrollX on window.
-            return window.ScrollX(cx) as f64;
+            return window.ScrollX(cx);
         }
 
         // Step 7. If the element is the body element, document is in quirks mode, and the
@@ -4029,7 +4531,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             document.quirks_mode() == QuirksMode::Quirks &&
             !self.is_potentially_scrollable_body(cx)
         {
-            return window.ScrollX(cx) as f64;
+            return window.ScrollX(cx);
         }
 
         // Step 8. If the element does not have any associated box, return zero and
@@ -4040,8 +4542,12 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
         // Step 9. Return the x-coordinate of the scrolling area at the alignment point
         // with the left of the padding edge of the element.
-        let point = window.scroll_offset_query(cx, node);
-        point.x as f64
+        let mut point = window.scroll_offset_query(cx, node);
+        // Sanderling: the layout may have moved what the box is aligned with.
+        if document.snap_again(cx) {
+            point = window.scroll_offset_query(cx, node);
+        }
+        window.unzoomed(node, point.x as f64)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollleft>
@@ -4105,11 +4611,23 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         // Step 11. Scroll the element to x,scrollTop, with the scroll behavior being
         // "auto".
         let element_scroll_top = self.ScrollTop(cx) as f32;
-        window.scroll_an_element(cx, self, x, element_scroll_top, behavior);
+        let (x, element_scroll_top) = self.zoomed(cx, x, element_scroll_top);
+        window.scroll_an_element(
+            cx,
+            self,
+            x,
+            element_scroll_top,
+            behavior,
+            ScrollIntention::Position,
+        );
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollintoview>
-    fn ScrollIntoView(&self, cx: &mut JSContext, arg: BooleanOrScrollIntoViewOptions) {
+    fn ScrollIntoView(
+        &self,
+        cx: &mut JSContext,
+        arg: BooleanOrScrollIntoViewOptions,
+    ) -> RootedPromise {
         let (behavior, block, inline, container) = match arg {
             // If arg is true:
             BooleanOrScrollIntoViewOptions::Boolean(true) => (
@@ -4143,19 +4661,22 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
         // Step 7: If the element does not have any associated box, or is not
         //         available to user-agent features, then return.
+        let document = self.owner_document();
         if !self.has_css_layout_box_deprecated(cx) {
-            return;
+            return document.promise_of_scrolls(cx, |_| ());
         }
 
         // Step 8: Scroll the element into view with behavior, block, inline, and container.
-        self.scroll_into_view_with_options(
-            cx,
-            behavior,
-            ScrollAxisState::new_always_scroll_position(block),
-            ScrollAxisState::new_always_scroll_position(inline),
-            container,
-            None,
-        );
+        document.promise_of_scrolls(cx, |cx| {
+            self.scroll_into_view_with_options(
+                cx,
+                behavior,
+                ScrollAxisState::new_always_scroll_position(block),
+                ScrollAxisState::new_always_scroll_position(inline),
+                container,
+                None,
+            )
+        })
 
         // Step 9: Optionally perform some other action that brings the
         // element to the user’s attention.
@@ -4163,32 +4684,38 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollwidth>
     fn ScrollWidth(&self, cx: &mut JSContext) -> i32 {
-        self.upcast::<Node>().scroll_area(cx).size.width
+        let length = self.upcast::<Node>().scroll_area(cx).size.width;
+        self.unzoomed(length)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollheight>
     fn ScrollHeight(&self, cx: &mut JSContext) -> i32 {
-        self.upcast::<Node>().scroll_area(cx).size.height
+        let length = self.upcast::<Node>().scroll_area(cx).size.height;
+        self.unzoomed(length)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-clienttop>
     fn ClientTop(&self, cx: &mut JSContext) -> i32 {
-        self.client_rect(cx).origin.y
+        let length = self.client_rect(cx).origin.y;
+        self.unzoomed(length)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-clientleft>
     fn ClientLeft(&self, cx: &mut JSContext) -> i32 {
-        self.client_rect(cx).origin.x
+        let length = self.client_rect(cx).origin.x;
+        self.unzoomed(length)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-clientwidth>
     fn ClientWidth(&self, cx: &mut JSContext) -> i32 {
-        self.client_rect(cx).size.width
+        let length = self.client_rect(cx).size.width;
+        self.unzoomed(length)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-clientheight>
     fn ClientHeight(&self, cx: &mut JSContext) -> i32 {
-        self.client_rect(cx).size.height
+        let length = self.client_rect(cx).size.height;
+        self.unzoomed(length)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-checkvisibility>
@@ -4454,8 +4981,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-children>
     fn Children(&self, cx: &mut JSContext) -> DomRoot<HTMLCollection> {
-        let window = self.owner_window();
-        HTMLCollection::children(cx, &window, self.upcast())
+        self.upcast::<Node>().children_collection(cx)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-firstelementchild>
@@ -4539,8 +5065,8 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     #[cfg_attr(crown, allow(crown::unrooted_must_root))]
     fn Matches(&self, selectors: DOMString) -> Fallible<bool> {
         let document = self.owner_document();
-        let url = document.url();
-        let Some(selectors) = parse_a_selector(&selectors.str(), &UrlExtraData(url.get_arc()))
+        let Some(selectors) =
+            parse_a_selector_with(&selectors.str(), || UrlExtraData(document.url().get_arc()))
         else {
             return Err(Error::Syntax(
                 format!("'{selectors}' is not a valid selector").into(),
@@ -4570,8 +5096,8 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     #[cfg_attr(crown, allow(crown::unrooted_must_root))]
     fn Closest(&self, selectors: DOMString) -> Fallible<Option<DomRoot<Element>>> {
         let document = self.owner_document();
-        let url = document.url();
-        let Some(selectors) = parse_a_selector(&selectors.str(), &UrlExtraData(url.get_arc()))
+        let Some(selectors) =
+            parse_a_selector_with(&selectors.str(), || UrlExtraData(document.url().get_arc()))
         else {
             return Err(Error::Syntax(Some("Invalid selector".into())));
         };
@@ -5395,13 +5921,21 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             UnrestrictedDoubleOrKeyframeAnimationOptions::KeyframeAnimationOptions(opts) => opts
                 .timeline
                 .as_ref()
-                .and_then(|inner| inner.as_ref().map(Dom::as_rooted)),
+                .map(|inner| inner.as_ref().map(Dom::as_rooted)),
             _ => None,
         };
         let timeline = timeline.unwrap_or_else(|| {
             let document = self.owner_document();
-            DomRoot::upcast(document.Timeline())
+            Some(DomRoot::upcast(document.Timeline()))
         });
+        rooted!(&in(cx) let mut range_start = UndefinedValue());
+        rooted!(&in(cx) let mut range_end = UndefinedValue());
+        if let UnrestrictedDoubleOrKeyframeAnimationOptions::KeyframeAnimationOptions(options) =
+            &options
+        {
+            range_start.set(options.rangeStart.get());
+            range_end.set(options.rangeEnd.get());
+        }
 
         let id = match &options {
             UnrestrictedDoubleOrKeyframeAnimationOptions::KeyframeAnimationOptions(options) => {
@@ -5444,12 +5978,20 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             &window,
             None,
             Some(effect.upcast()),
-            Some(Some(&timeline)),
+            Some(timeline.as_deref()),
         );
 
         // Step 5. If options is a KeyframeAnimationOptions object, assign the value of the id member of options
         // to animation’s id attribute.
         animation.SetId(id);
+
+        // <https://drafts.csswg.org/scroll-animations-1/#dom-keyframeanimationoptions-rangestart>
+        if !range_start.is_undefined() {
+            animation.SetRangeStart(cx, range_start.handle())?;
+        }
+        if !range_end.is_undefined() {
+            animation.SetRangeEnd(cx, range_end.handle())?;
+        }
 
         // Step 6. Run the procedure to play an animation for animation with the auto-rewind flag set to true.
         animation.Play(cx)?;
@@ -5459,14 +6001,15 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animatable-getanimations>
-    fn GetAnimations(&self, options: &GetAnimationsOptions) -> Vec<DomRoot<Animation>> {
+    fn GetAnimations(
+        &self,
+        cx: &mut JSContext,
+        options: &GetAnimationsOptions,
+    ) -> Vec<DomRoot<Animation>> {
         self.owner_document()
-            .animation_manager()
-            .scripted_animations(|effect| {
-                effect.target().is_some_and(|target| {
-                    *target == *self ||
-                        options.subtree && self.upcast::<Node>().is_ancestor_of(target.upcast())
-                })
+            .relevant_animations(cx, |target, pseudo_element| {
+                *target == *self && (options.subtree || pseudo_element.is_none()) ||
+                    options.subtree && self.upcast::<Node>().is_ancestor_of(target.upcast())
             })
     }
 }
@@ -5515,7 +6058,13 @@ impl VirtualMethods for Element {
             // so that other element types (such as SVG elements) activate them as well.
             ref name if name.starts_with("on") && EventTarget::is_content_event_handler(name) => {
                 let evtarget = self.upcast::<EventTarget>();
-                let event_name = &name[2..];
+                let event_name = match &name[2..] {
+                    // The events of SVG's animations have other names than their attributes.
+                    "begin" => "beginEvent",
+                    "end" => "endEvent",
+                    "repeat" => "repeatEvent",
+                    name => name,
+                };
                 match mutation {
                     // https://html.spec.whatwg.org/multipage/#activate-an-event-handler
                     AttributeMutation::Set(_) => {
@@ -5628,10 +6177,6 @@ impl VirtualMethods for Element {
                 }
                 slottable.assign_a_slot(cx);
             },
-            local_name!("role") => {
-                self.upcast::<Node>()
-                    .add_pending_accessibility_damage(cx.no_gc(), AccessibilityDamage::Node);
-            },
             _ => {
                 // FIXME(emilio): This is pretty dubious, and should be done in
                 // the relevant super-classes.
@@ -5640,6 +6185,21 @@ impl VirtualMethods for Element {
                 }
             },
         };
+
+        // Changed for Sanderling: many attributes say something to assistive technology, not only the
+        // role. These two change all the time and say nothing.
+        if !matches!(
+            *attr.local_name(),
+            local_name!("class") | local_name!("style")
+        ) {
+            // Whether something is hidden from it concerns everything in there.
+            let name = &**attr.local_name();
+            let damage = match name {
+                "aria-hidden" | "inert" | "open" => AccessibilityDamage::all(),
+                _ => AccessibilityDamage::Node,
+            };
+            node.note_for_accessibility(damage);
+        }
 
         // TODO: This should really only take into account the actual attributes that are used
         // for the content attribute property.
@@ -5776,7 +6336,9 @@ impl VirtualMethods for Element {
 
         self.fullscreen_removing_steps(cx);
 
-        self.unregister_current_id_and_name_attribute(cx);
+        if !self.has_no_id_or_name() {
+            self.unregister_current_id_and_name_attribute(cx);
+        }
 
         if element_had_focus_within &&
             let Some(parent_element) = context.parent.downcast::<Element>()
@@ -5858,6 +6420,21 @@ impl VirtualMethods for Element {
     }
 }
 impl Element {
+    /// Added for Sanderling: lengths as layout knows them, from what the page says.
+    fn zoomed(&self, cx: &mut JSContext, x: f32, y: f32) -> (f32, f32) {
+        let zoom = self
+            .owner_window()
+            .current_css_zoom_query(cx, self.upcast());
+        (x * zoom, y * zoom)
+    }
+
+    /// Added for Sanderling: the other way round.
+    fn unzoomed(&self, length: i32) -> i32 {
+        self.owner_window()
+            .unzoomed(self.upcast(), length as f64)
+            .round() as i32
+    }
+
     pub(crate) fn client_rect(&self, cx: &mut JSContext) -> Rect<i32, CSSPixel> {
         let doc = self.node.owner_doc();
 
@@ -5919,6 +6496,13 @@ impl Element {
             },
             NodeTypeId::Element(ElementTypeId::HTMLElement(HTMLElementTypeId::HTMLElement)) => {
                 let element = self.downcast::<HTMLElement>().unwrap();
+                Some(element as &dyn Activatable)
+            },
+            // Added for Sanderling: nothing happened when a link in a drawing was clicked.
+            NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGGraphicsElement(
+                SVGGraphicsElementTypeId::SVGAElement,
+            ))) => {
+                let element = self.downcast::<SVGAElement>().unwrap();
                 Some(element as &dyn Activatable)
             },
             _ => None,
@@ -6088,6 +6672,19 @@ impl Element {
         }
 
         self.state.set(state);
+
+        // Added for Sanderling.
+        let told = ElementState::CHECKED |
+            ElementState::INDETERMINATE |
+            ElementState::DISABLED |
+            ElementState::REQUIRED |
+            ElementState::USER_INVALID |
+            ElementState::OPEN |
+            ElementState::READWRITE;
+        if (previous_state ^ state).intersects(told) && self.is_connected() {
+            self.upcast::<Node>()
+                .note_for_accessibility(AccessibilityDamage::Node);
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#concept-selector-active>
@@ -6097,6 +6694,14 @@ impl Element {
         if let Some(parent) = self.upcast::<Node>().GetParentElement() {
             parent.set_active_state(no_gc, value);
         }
+    }
+
+    pub(crate) fn active_state(&self) -> bool {
+        self.state.get().contains(ElementState::ACTIVE)
+    }
+
+    pub(crate) fn hover_state(&self) -> bool {
+        self.state.get().contains(ElementState::HOVER)
     }
 
     pub(crate) fn focus_state(&self) -> bool {
@@ -6152,20 +6757,19 @@ impl Element {
 
     /// <https://fullscreen.spec.whatwg.org/#removing-steps>
     pub(crate) fn fullscreen_removing_steps(&self, cx: &mut JSContext) {
+        if !self.fullscreen_flag() {
+            return;
+        }
+
         // Step 1. Let document be removedNode’s node document.
         let document = self.owner_document();
 
         // Step 2. Let nodes be removedNode’s shadow-including inclusive descendants that have
         // their fullscreen flag set, in shadow-including tree order.
-        let nodes: Vec<DomRoot<Element>> = self
-            .upcast::<Node>()
-            .traverse_preorder(ShadowIncluding::Yes)
-            .filter_map(DomRoot::downcast::<Element>)
-            .filter(|element| element.fullscreen_flag())
-            .collect();
-
         // Step 3. For each node in nodes:
-        for node in nodes {
+        // Sanderling: these steps are run for each of the descendants too.
+        {
+            let node = DomRoot::from_ref(self);
             // Step 3.1. If node is document’s fullscreen element, exit fullscreen document.
             if document.overlay_handler().fullscreen_element().as_deref() == Some(&*node) {
                 let _ = document.overlay_handler().exit_fullscreen(cx);
@@ -6285,13 +6889,37 @@ impl Element {
         self.upcast::<Node>().is_connected()
     }
 
+    /// Added for Sanderling: the address of a link as it is written. Links in drawings can have the
+    /// older `xlink:href`.
+    pub(crate) fn link_address(&self) -> Option<String> {
+        let href = local_name!("href");
+        self.get_attribute_string_value(&href).or_else(|| {
+            self.is::<SVGAElement>()
+                .then(|| self.get_attribute_string_value_with_namespace(&ns!(xlink), &href))?
+        })
+    }
+
+    /// Added for Sanderling: the whole address, if this is a link.
+    pub(crate) fn link_url(&self) -> Option<ServoUrl> {
+        if let Some(link) = self.downcast::<HTMLAnchorElement>() {
+            link.full_href_url_for_user_interface()
+        } else if let Some(link) = self.downcast::<HTMLAreaElement>() {
+            link.full_href_url_for_user_interface()
+        } else {
+            self.downcast::<SVGAElement>()?.full_href_url_for_user_interface()
+        }
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#cannot-navigate>
     pub(crate) fn cannot_navigate(&self) -> bool {
         // > An element element cannot navigate if any of the following are true:
         // >  - element's node document is not fully active; or
         // >  - element is not an a element and is not connected.
         let document = self.owner_document();
-        !document.is_fully_active() || (!self.is::<HTMLAnchorElement>() && !self.is_connected())
+        !document.is_fully_active() || 
+            (!self.is::<HTMLAnchorElement>() &&
+                !self.is::<SVGAElement>() &&
+                !self.is_connected())
     }
 
     pub(crate) fn get_computed_role(&self, cx: &mut JSContext) -> Option<DOMString> {
@@ -6401,6 +7029,14 @@ thread_local! {
         RefCell::new(LruCache::with_hasher(TAG_NAME_CACHE_CAPACITY, FxBuildHasher));
 }
 
+/// Sanderling: describes the new value passed to `Element::handle_attribute_changes` without
+/// borrowing `Attr` or `AttributeStorage` across re-entrant `attribute_mutated` callbacks.
+enum NewAttrValue<'a> {
+    Removed,
+    Current,
+    Explicit(&'a AttrValue),
+}
+
 /// The maximum number of selector lists in [`SELECTOR_CACHE`].
 const SELECTOR_CACHE_CAPACITY: usize = 128;
 
@@ -6409,8 +7045,32 @@ thread_local! {
     ///
     /// Parsing selectors only depends on their text, so the selector lists are shared
     /// by every document of the script thread.
-    static SELECTOR_CACHE: RefCell<LruCache<String, SelectorList<SelectorImpl>, FxBuildHasher>> =
+    static SELECTOR_CACHE: RefCell<LruCache<String, Rc<SelectorList<SelectorImpl>>, FxBuildHasher>> =
         RefCell::new(LruCache::with_hasher(SELECTOR_CACHE_CAPACITY, FxBuildHasher));
+}
+
+/// Sanderling: zero-clone cached selector parser with lazy `UrlExtraData` construction so
+/// `document.url().get_arc()` is only cloned on a cache miss.
+///
+/// <https://drafts.csswg.org/selectors-4/#parse-a-selector>, for the DOM APIs that take a
+/// selectors string. Returns `None` if `selectors` is not a valid selector list.
+pub(crate) fn parse_a_selector_with(
+    selectors: &str,
+    url_data: impl FnOnce() -> UrlExtraData,
+) -> Option<Rc<SelectorList<SelectorImpl>>> {
+    SELECTOR_CACHE.with(|cache| {
+        if let Some(selector_list) = cache.borrow_mut().get(selectors) {
+            return Some(selector_list.clone());
+        }
+        let url_data = url_data();
+        let selector_list = Rc::new(
+            SelectorParser::parse_author_origin_no_namespace(selectors, &url_data).ok()?,
+        );
+        cache
+            .borrow_mut()
+            .insert(selectors.to_owned(), selector_list.clone());
+        Some(selector_list)
+    })
 }
 
 /// <https://drafts.csswg.org/selectors-4/#parse-a-selector>, for the DOM APIs that take a
@@ -6418,18 +7078,8 @@ thread_local! {
 pub(crate) fn parse_a_selector(
     selectors: &str,
     url_data: &UrlExtraData,
-) -> Option<SelectorList<SelectorImpl>> {
-    SELECTOR_CACHE.with(|cache| {
-        if let Some(selector_list) = cache.borrow_mut().get(selectors).cloned() {
-            return Some(selector_list);
-        }
-        let selector_list =
-            SelectorParser::parse_author_origin_no_namespace(selectors, url_data).ok()?;
-        cache
-            .borrow_mut()
-            .insert(selectors.to_owned(), selector_list.clone());
-        Some(selector_list)
-    })
+) -> Option<Rc<SelectorList<SelectorImpl>>> {
+    parse_a_selector_with(selectors, || url_data.clone())
 }
 
 /// <https://html.spec.whatwg.org/multipage/#cors-settings-attribute>
@@ -6454,7 +7104,7 @@ pub(crate) fn set_cross_origin_attribute(
     match value {
         Some(val) => element.set_string_attribute(cx, &local_name!("crossorigin"), val),
         None => {
-            element.remove_attribute(cx, &ns!(), &local_name!("crossorigin"));
+            element.remove_attribute_no_return(cx, &ns!(), &local_name!("crossorigin"));
         },
     }
 }

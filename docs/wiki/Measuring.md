@@ -40,7 +40,7 @@ The right column could be named "what we would have published", and the left one
 
 **Recorded pages.** Real sites change by the minute, and ads by the second. For work on the engine, forty pages are recorded with all of their files, and played back from a local server that adds the delay and bandwidth of a real connection. Recordings lie as well: ads are missing, servers answer at once, times in scripts are wrong. So before a release, there is a round over live sites.
 
-**Speedometer 3.1** measures small web apps in many frameworks. It is a good test for the engine as a whole and says little about loading. The [README](https://github.com/sanderlingbrowser/sanderling/blob/main/README.md) has our score: 7.8 with preview.11 on one Windows PC, where Brave got 26. The [goals](Roadmap.md) are 10 and then 15.
+**Speedometer 3.1** measures small web apps in many frameworks. It is a good test for the engine as a whole and says little about loading. Our latest score is 11.6 with preview.28 on one Windows PC, where an early preview got 6.3 on 28 December 2026 and Brave 26. Ours is the median of three runs, the other two are single runs, and all are without ad blocking. The [goals](Roadmap.md) are 10 and then 15.
 
 **Memory.** [Which number](Memory-Across-the-Browser.md#what-is-memory-anyway) matters, and several in a row.
 

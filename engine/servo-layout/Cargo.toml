@@ -50,7 +50,7 @@ name = "text"
 path = "tests/text.rs"
 
 [dependencies.accesskit]
-version = "0.24.0"
+version = "0.25.2"
 features = ["serde"]
 
 [dependencies.app_units]
@@ -240,6 +240,9 @@ version = "0.3.18"
 [dependencies.unicode-script]
 version = "0.5"
 
+[dependencies.unicode-segmentation]
+version = "1.13.3"
+
 [dependencies.unicode_categories]
 version = "0.1.1"
 
@@ -255,6 +258,9 @@ features = [
 
 [dependencies.web_atoms]
 version = "0.3.0"
+
+[dependencies.resvg]
+version = "0.50.0"
 
 [dependencies.webrender_api]
 version = "0.70"

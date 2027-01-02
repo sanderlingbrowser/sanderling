@@ -98,16 +98,21 @@ impl<'a> AttrStrRef<'a> {
 }
 
 impl Element {
+    /// Sanderling: whether an attribute can have this name. Names are in lowercase on HTML elements
+    /// only. Those of SVG keep their capitals, such as `viewBox`.
+    pub(crate) fn is_usable_name(&self, name: &LocalName) -> bool {
+        *self.namespace() != ns!(html) || *name == name.to_ascii_lowercase()
+    }
+
     /// Callers should convert the `LocalName` to ASCII lowercase before calling.
     /// Consider using `get_attribute_string_ref`.
     /// <https://dom.spec.whatwg.org/#concept-element-attributes-get-by-name>
     pub(crate) fn get_attribute_string_value(&self, local_name: &LocalName) -> Option<String> {
         // Step 1. If element is in the HTML namespace and its node document is an HTML document,
         // then set qualifiedName to qualifiedName in ASCII lowercase.
-        debug_assert_eq!(
-            *local_name,
-            local_name.to_ascii_lowercase(),
-            "All namespace-less attribute accesses should use a lowercase ASCII name"
+        debug_assert!(
+            self.is_usable_name(local_name),
+            "All namespace-less attribute accesses to HTML elements should use a lowercase ASCII name"
         );
 
         self.get_attribute_string_value_with_namespace(&ns!(), local_name)
@@ -119,10 +124,9 @@ impl Element {
         &'a self,
         local_name: &LocalName,
     ) -> Option<AttrStrRef<'a>> {
-        debug_assert_eq!(
-            *local_name,
-            local_name.to_ascii_lowercase(),
-            "All namespace-less attribute accesses should use a lowercase ASCII name"
+        debug_assert!(
+            self.is_usable_name(local_name),
+            "All namespace-less attribute accesses to HTML elements should use a lowercase ASCII name"
         );
         self.attribute_str_ref(&ns!(), local_name)
     }
@@ -139,10 +143,13 @@ impl Element {
 
     pub(crate) fn get_int_attribute(&self, local_name: &LocalName, default: i32) -> i32 {
         self.with_attribute(&ns!(), local_name, |attribute| {
-            if let AttrValue::Int(_, value) = *attribute.value() {
-                value
-            } else {
-                unreachable!("Expected an AttrValue::Int: implement parse_plain_attribute")
+            // Changed for Sanderling: not every element parses every number in advance.
+            match &*attribute.value() {
+                AttrValue::Int(_, value) => *value,
+                other => match AttrValue::from_i32(String::from(&**other), default) {
+                    AttrValue::Int(_, value) => value,
+                    _ => default,
+                },
             }
         })
         .unwrap_or(default)
@@ -169,7 +176,7 @@ impl Element {
         if value {
             self.set_string_attribute(cx, local_name, DOMString::new());
         } else {
-            self.remove_attribute(cx, &ns!(), local_name);
+            self.remove_attribute_no_return(cx, &ns!(), local_name);
         }
     }
 
@@ -224,7 +231,10 @@ impl Element {
         local_name: &LocalName,
         value: DOMString,
     ) {
-        self.set_attribute(cx, local_name, value.str().to_string().into());
+        // Changed for Sanderling: parsed as when a script calls setAttribute(), as others count on
+        // the kind of value that an attribute has.
+        let value = self.parse_attribute(&ns!(), local_name, value);
+        self.set_attribute(cx, local_name, value);
     }
 
     /// Used for string attribute reflections where absence of the attribute returns `null`,
@@ -253,7 +263,7 @@ impl Element {
                 self.set_string_attribute(cx, local_name, val);
             },
             None => {
-                self.remove_attribute(cx, &ns!(), local_name);
+                self.remove_attribute_no_return(cx, &ns!(), local_name);
             },
         }
     }
@@ -269,7 +279,7 @@ impl Element {
                 self.set_tokenlist_attribute(cx, local_name, string_value);
             },
             None => {
-                self.remove_attribute(cx, &ns!(), local_name);
+                self.remove_attribute_no_return(cx, &ns!(), local_name);
             },
         }
     }
@@ -319,10 +329,13 @@ impl Element {
 
     pub(crate) fn get_uint_attribute(&self, local_name: &LocalName, default: u32) -> u32 {
         self.with_attribute(&ns!(), local_name, |attribute| {
-            if let AttrValue::UInt(_, value) = *attribute.value() {
-                value
-            } else {
-                unreachable!("Expected an AttrValue::Int: implement parse_plain_attribute")
+            // Changed for Sanderling: not every element parses every number in advance.
+            match &*attribute.value() {
+                AttrValue::UInt(_, value) => *value,
+                other => match AttrValue::from_u32(String::from(&**other), default) {
+                    AttrValue::UInt(_, value) => value,
+                    _ => default,
+                },
             }
         })
         .unwrap_or(default)

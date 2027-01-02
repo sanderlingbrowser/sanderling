@@ -66,7 +66,7 @@ impl<'scope> Installer<'_, 'scope> {
     fn service(&self, intl: JsObject<'scope>, place: usize, name: &str, construct: j8framework::ClosureFn, supported: Option<j8framework::NativeFn>, tag: &str, length: u32) -> JsObject<'scope> {
         let a = self.context;
         let proto = a.intl_protos[place];
-        let closure = NativeClosure { f: construct, slots: alloc::vec![], constructor: true, constant: false };
+        let closure = NativeClosure { f: construct, slots: alloc::vec![], constructor: true, constant: false, quiet: None };
         let ctor = ObjectData { kind: ObjectKind::NativeClosure(closure), proto: Some(a.function_proto), ..ObjectData::default() }.alloc(self.mc);
         a.name_function(self.mc, ctor, name, Some(length));
         ctor.define(self.mc, "prototype", Property { slot: Slot::Data(proto.into()), enumerable: false, writable: false, configurable: false });
@@ -130,7 +130,7 @@ impl<'scope> Installer<'_, 'scope> {
         slots[SEGMENTS_PROTO_SLOT] = segments.into();
         slots[ITERATOR_PROTO_SLOT] = iterator.into();
         let segment =
-            ObjectData { kind: ObjectKind::NativeClosure(NativeClosure { f: Segmenters::segment, slots, constructor: false, constant: false }), proto: Some(r.function_proto), ..ObjectData::default() }.alloc(self.mc);
+            ObjectData { kind: ObjectKind::NativeClosure(NativeClosure { f: Segmenters::segment, slots, constructor: false, constant: false, quiet: None }), proto: Some(r.function_proto), ..ObjectData::default() }.alloc(self.mc);
         r.name_function(self.mc, segment, "segment", Some(1));
         self.set(segmenter, "segment", segment.into());
         self.method(segmenter, "resolvedOptions", Segmenters::resolved_options, 0);
@@ -156,7 +156,7 @@ impl<'scope> Installer<'_, 'scope> {
         let r = self.context;
         let locale = self.service(intl, 9, "Locale", Locales::construct, None, "Intl.Locale", 1);
         for (name, f) in [("maximize", Locales::maximize as j8framework::ClosureFn), ("minimize", Locales::minimize)] {
-            let c = ObjectData { kind: ObjectKind::NativeClosure(NativeClosure { f, slots: alloc::vec![locale.into()], constructor: false, constant: false }), proto: Some(r.function_proto), ..ObjectData::default() }
+            let c = ObjectData { kind: ObjectKind::NativeClosure(NativeClosure { f, slots: alloc::vec![locale.into()], constructor: false, constant: false, quiet: None }), proto: Some(r.function_proto), ..ObjectData::default() }
                 .alloc(self.mc);
             r.name_function(self.mc, c, name, Some(0));
             self.set(locale, name, c.into());

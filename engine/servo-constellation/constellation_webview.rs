@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use embedder_traits::user_contents::UserContentManagerId;
@@ -100,6 +100,12 @@ pub(crate) struct ConstellationWebView {
     /// tracks the frame with focus regardless of system focus state.
     has_system_focus: bool,
 
+    /// Added for Sanderling: nobody has opened the page yet.
+    pub(crate) is_prepared: bool,
+
+    /// Added for Sanderling: the page is only kept for going back to it.
+    pub(crate) is_left: bool,
+
     /// Whether accessibility is active for this webview.
     ///
     /// Set by [`crate::Constellation::set_accessibility_active()`], and forwarded to the
@@ -107,6 +113,9 @@ pub(crate) struct ConstellationWebView {
     /// via [`ScriptThreadMessage::SetAccessibilityActive`] in `set_accessibility_active()`
     /// and [`crate::Constellation::set_frame_tree_for_webview()`].
     pub accessibility_active: bool,
+
+    /// Sanderling: the pages in frames that were told to describe themselves too.
+    pub accessible_frames: HashSet<PipelineId>,
 
     /// Pending screenshot readiness requests. These are collected until the screenshot is
     /// ready to take place, at which point the Constellation informs the renderer that it
@@ -139,7 +148,10 @@ impl ConstellationWebView {
             theme: Theme::Light,
             hidden: false,
             has_system_focus: true,
+            is_prepared: false,
+            is_left: false,
             accessibility_active: false,
+            accessible_frames: Default::default(),
             screenshot_readiness_requests: Default::default(),
         }
     }
@@ -165,6 +177,11 @@ impl ConstellationWebView {
     }
 
     /// Whether or not the [`ConstellationWebView`] is hidden.
+    /// Added for Sanderling: whether the user has this webview before them.
+    pub(crate) fn is_in_front(&self) -> bool {
+        self.has_system_focus
+    }
+
     pub(crate) fn hidden(&self) -> bool {
         self.hidden
     }
@@ -176,6 +193,7 @@ impl ConstellationWebView {
             id: self.webview_id,
             theme: Cell::new(self.theme),
             has_system_focus: Cell::new(self.has_system_focus),
+            is_prepared: Cell::new(self.is_prepared),
         }
     }
 
@@ -193,7 +211,7 @@ impl ConstellationWebView {
         old_has_system_focus != self.has_system_focus
     }
 
-    fn target_pipeline_id_for_input_event(
+    pub(crate) fn target_pipeline_id_for_input_event(
         &self,
         event: &ConstellationInputEvent,
         browsing_contexts: &FxHashMap<BrowsingContextId, BrowsingContext>,
@@ -622,7 +640,7 @@ fn is_paste(event: &InputEvent) -> bool {
                 event.event.modifiers.contains(command) &&
                 matches!(&event.event.key, Key::Character(key) if key.eq_ignore_ascii_case("v"))
         },
-        InputEvent::EditingAction(ClipboardAction::Paste) => true,
+        InputEvent::EditingAction(ClipboardAction::Paste | ClipboardAction::PastePlain) => true,
         _ => false,
     }
 }

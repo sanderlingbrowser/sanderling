@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::Cell;
+
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::rust::HandleObject;
@@ -22,6 +24,34 @@ use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::node::Node;
 use crate::dom::types::Window;
+
+/// Added for Sanderling: a <https://html.spec.whatwg.org/multipage/#toggle-task-tracker>. The tasks
+/// have numbers, and only the last one counts, as a task cannot leave its queue.
+#[derive(Default, JSTraceable, MallocSizeOf)]
+pub(crate) struct ToggleTaskTracker {
+    number: Cell<u32>,
+    /// Whether the element was open before the first change that no event has told of yet.
+    was_open: Cell<Option<bool>>,
+}
+
+impl ToggleTaskTracker {
+    /// Notes a change. Gives the number of its task and the old state for its event.
+    pub(crate) fn track(&self, old_state: &'static str) -> (u32, &'static str) {
+        let was_open = self.was_open.get().unwrap_or(old_state == "open");
+        self.was_open.set(Some(was_open));
+        self.number.set(self.number.get().wrapping_add(1));
+        (self.number.get(), if was_open { "open" } else { "closed" })
+    }
+
+    /// Whether the task with this number still has to tell of the change.
+    pub(crate) fn finish(&self, number: u32) -> bool {
+        let is_last = self.number.get() == number;
+        if is_last {
+            self.was_open.set(None);
+        }
+        is_last
+    }
+}
 
 #[dom_struct]
 pub(crate) struct ToggleEvent {

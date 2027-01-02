@@ -19,19 +19,16 @@ rule_types_allowed = ["style", "keyframe", "page", "position-try"]
 kind = "two_properties"
 
 [scroll-margin]
-engine = "gecko"
 sub_properties = ["scroll-margin-top", "scroll-margin-right", "scroll-margin-bottom", "scroll-margin-left"]
 spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin"
 kind = "four_sides"
 
 [scroll-margin-block]
-engine = "gecko"
 sub_properties = ["scroll-margin-block-start", "scroll-margin-block-end"]
 spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-block"
 kind = "two_properties"
 
 [scroll-margin-inline]
-engine = "gecko"
 sub_properties = ["scroll-margin-inline-start", "scroll-margin-inline-end"]
 spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-inline"
 kind = "two_properties"
@@ -55,19 +52,16 @@ rule_types_allowed = ["style", "keyframe", "page", "position-try"]
 kind = "two_properties"
 
 [scroll-padding]
-engine = "gecko"
 sub_properties = ["scroll-padding-top", "scroll-padding-right", "scroll-padding-bottom", "scroll-padding-left"]
 spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding"
 kind = "four_sides"
 
 [scroll-padding-block]
-engine = "gecko"
 sub_properties = ["scroll-padding-block-start", "scroll-padding-block-end"]
 spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-block"
 kind = "two_properties"
 
 [scroll-padding-inline]
-engine = "gecko"
 sub_properties = ["scroll-padding-inline-start", "scroll-padding-inline-end"]
 spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-inline"
 kind = "two_properties"
@@ -233,7 +227,6 @@ sub_properties = ["break-inside"]
 spec = "https://drafts.csswg.org/css-break-3/#page-break-properties"
 
 [offset]
-engine = "gecko"
 sub_properties = ["offset-path", "offset-distance", "offset-rotate", "offset-anchor", "offset-position"]
 spec = "https://drafts.fxtf.org/motion-1/#offset-shorthand"
 
@@ -358,22 +351,22 @@ extra_prefixes = ["moz:layout.css.prefixes.animations", "webkit"]
 rule_types_allowed = ["style"]
 
 [scroll-timeline]
-engine = "gecko"
 sub_properties = ["scroll-timeline-name", "scroll-timeline-axis"]
 spec = "https://drafts.csswg.org/scroll-animations-1/#scroll-timeline-shorthand"
 gecko_pref = "layout.css.scroll-driven-animations.enabled"
+servo_pref = "layout.css.scroll-driven-animations.enabled"
 
 [view-timeline]
-engine = "gecko"
 sub_properties = ["view-timeline-name", "view-timeline-axis", "view-timeline-inset"]
 spec = "https://drafts.csswg.org/scroll-animations-1/#view-timeline-shorthand"
 gecko_pref = "layout.css.scroll-driven-animations.enabled"
+servo_pref = "layout.css.scroll-driven-animations.enabled"
 
 [animation-range]
-engine = "gecko"
 sub_properties = ["animation-range-start", "animation-range-end"]
 spec = "https://drafts.csswg.org/scroll-animations-1/#animation-range"
 gecko_pref = "layout.css.scroll-driven-animations.enabled"
+servo_pref = "layout.css.scroll-driven-animations.enabled"
 
 [list-style]
 sub_properties = ["list-style-position", "list-style-image", "list-style-type"]
@@ -385,9 +378,15 @@ sub_properties = ["background-position-x", "background-position-y"]
 spec = "https://drafts.csswg.org/css-backgrounds-4/#the-background-position"
 
 [mask]
-sub_properties = ["mask-mode", "mask-repeat", "mask-clip", "mask-origin", "mask-composite", "mask-position-x", "mask-position-y", "mask-size", "mask-image"]
+sub_properties = ["mask-mode", "mask-repeat", "mask-clip", "mask-origin", "mask-composite", "mask-position-x", "mask-position-y", "mask-size", "mask-image", "mask-border-outset", "mask-border-repeat", "mask-border-slice", "mask-border-source", "mask-border-width", "mask-border-mode"]
 spec = "https://drafts.fxtf.org/css-masking/#propdef-mask"
 extra_prefixes = ["webkit"]
+servo_pref = "layout.css.masking.enabled"
+
+# Added for Sanderling.
+[mask-border]
+sub_properties = ["mask-border-outset", "mask-border-repeat", "mask-border-slice", "mask-border-source", "mask-border-width", "mask-border-mode"]
+spec = "https://drafts.fxtf.org/css-masking/#propdef-mask-border"
 servo_pref = "layout.css.masking.enabled"
 
 [mask-position]
@@ -468,12 +467,12 @@ sub_properties = ["outline-color", "outline-style", "outline-width"]
 spec = "https://drafts.csswg.org/css-ui/#propdef-outline"
 
 [columns]
-sub_properties = ["column-width", "column-count"]
+sub_properties = ["column-width", "column-count", "column-height", "column-wrap"]
 spec = "https://drafts.csswg.org/css-multicol/#propdef-columns"
 servo_pref = "layout.css.columns.enabled"
 
 [column-rule]
-engine = "gecko"
+servo_pref = "layout.css.columns.enabled"
 sub_properties = ["column-rule-width", "column-rule-style", "column-rule-color"]
 spec = "https://drafts.csswg.org/css-multicol/#propdef-column-rule"
 derive_serialize = true
@@ -547,7 +546,6 @@ spec = "https://www.w3.org/TR/css-text-4/#white-space-property"
 derive_value_info = false
 
 [-webkit-text-stroke]
-engine = "gecko"
 sub_properties = ["-webkit-text-stroke-width", "-webkit-text-stroke-color"]
 spec = "https://compat.spec.whatwg.org/#the-webkit-text-stroke"
 derive_serialize = true

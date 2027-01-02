@@ -17,9 +17,10 @@ use objc2_video_toolbox::*;
 use servo_base::generic_channel::GenericSharedMemoryPool;
 use servo_media_player::video::{VideoColor, VideoMatrix};
 
-use super::avc::{self, Order};
+use super::avc::{self, HevcPicture, Order};
 use super::{
-    AudioDecoder, Failed, Picture, Pixels, Sound, VideoDecoder, avc_sets, picture_size,
+    Ability, AudioDecoder, Failed, Picture, Pixels, Profile, Sound, VideoDecoder, avc_sets,
+    hevc_sets, picture_size,
 };
 use crate::demux::webm::opus_duration;
 use crate::format::{Codec, Micros, SECOND, Sample, Track};
@@ -31,20 +32,57 @@ fn check(what: &str, status: i32) -> Result<(), Failed> {
 pub fn supports(codec: Codec) -> bool {
     match codec {
         // Part of every macOS.
-        Codec::H264 | Codec::Aac => true,
+        Codec::H264 | Codec::Hevc | Codec::Aac => true,
         Codec::Vp9 => {
             // Older computers may not have it, and only an attempt tells.
             let format = Format::of(kCMVideoCodecType_VP9, 640, 360, Some(("vpcC", &VP9_SMALL)));
             format.is_ok_and(|format| Session::new(&format, false).is_ok())
         },
-        // SAFETY: no preconditions. There is no decoder for the processor.
-        Codec::Av1 => unsafe { VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) },
+        Codec::Av1 => {
+            // There is no decoder for the processor. A virtual Mac says yes to this although it has
+            // none, so here too only an attempt tells.
+            // SAFETY: no preconditions.
+            let in_chip = unsafe { VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) };
+            let format = Format::of(kCMVideoCodecType_AV1, 320, 180, Some(("av1C", &AV1_SMALL)));
+            in_chip && format.is_ok_and(|format| Session::new(&format, false).is_ok())
+        },
         Codec::Opus => {
             let input = opus_format(960, 2);
             Converter::new(&input, 48_000, 2).is_ok()
         },
         Codec::Vp8 | Codec::Pcm => false,
     }
+}
+
+/// What the chip decodes. macOS does not say up to which size. These are what all chips do that have
+/// the codec at all.
+pub fn abilities() -> Vec<Ability> {
+    register_more_decoders();
+    let known = [
+        (kCMVideoCodecType_H264, Profile::H264Baseline, (4096, 2304)),
+        (kCMVideoCodecType_H264, Profile::H264Main, (4096, 2304)),
+        (kCMVideoCodecType_H264, Profile::H264High, (4096, 2304)),
+        (kCMVideoCodecType_HEVC, Profile::Hevc, (4096, 2304)),
+        (kCMVideoCodecType_VP9, Profile::Vp9, (4096, 2304)),
+        (kCMVideoCodecType_AV1, Profile::Av1, (8192, 4320)),
+    ];
+    known
+        .into_iter()
+        // SAFETY: no preconditions.
+        .filter(|(codec, ..)| unsafe { VTIsHardwareDecodeSupported(*codec) })
+        .filter(|(_, profile, _)| supports(profile.codec()))
+        .map(|(_, profile, (width, height))| Ability { profile, width, height })
+        .collect()
+}
+
+/// Some codecs have to be asked for once.
+fn register_more_decoders() {
+    static MORE_DECODERS: Once = Once::new();
+    // SAFETY: no preconditions. Does nothing if there is none.
+    MORE_DECODERS.call_once(|| unsafe {
+        VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_VP9);
+        VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_AV1);
+    });
 }
 
 pub fn video(track: &Track, by_processor: bool) -> Result<Box<dyn VideoDecoder>, Failed> {
@@ -162,12 +200,7 @@ unsafe extern "C-unwind" fn receive(
 
 impl Session {
     fn new(format: &Format, by_processor: bool) -> Result<Self, Failed> {
-        static MORE_DECODERS: Once = Once::new();
-        // SAFETY: no preconditions. Does nothing if there is none.
-        MORE_DECODERS.call_once(|| unsafe {
-            VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_VP9);
-            VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_AV1);
-        });
+        register_more_decoders();
         if by_processor {
             // Some codecs are only in the chip.
             if let Ok(session) = Self::with_chip(format, false) {
@@ -306,6 +339,11 @@ fn sample_buffer(
     }
 }
 
+/// `av1C` of a film with 320 x 180 pixels, 8 bits each, with its sequence header.
+const AV1_SMALL: [u8; 17] = [
+    0x81, 0, 0x0c, 0, 0x0a, 0x0b, 0, 0, 0, 4, 0x3c, 0xfe, 0xcc, 2, 0xf8, 0, 0x40,
+];
+
 /// Contents of `vpcC` for 8 bits and colours at half the size, of a small picture. The
 /// three numbers before the zeros say that the colours are not known.
 const VP9_SMALL: [u8; 12] = [1, 0, 0, 0, 0, 31, 0x80, 2, 2, 2, 0, 0];
@@ -373,6 +411,11 @@ struct Video {
     sets: Vec<Vec<u8>>,
     length: usize,
     vp9: Option<Vp9>,
+    /// For HEVC: whether nothing was decoded since a jump, and whether the pictures that need what
+    /// was before it are left out. The decoder would call them damaged.
+    jumped: bool,
+    leaves_out: bool,
+    live: bool,
     order: Order<Picture>,
     /// How many samples in a row gave no picture.
     empty: u32,
@@ -391,6 +434,9 @@ impl Video {
             sets: Vec::new(),
             length: 4,
             vp9: None,
+            jumped: true,
+            leaves_out: false,
+            live: track.live,
             order: Order::new(),
             empty: 0,
             memory: GenericSharedMemoryPool::default(),
@@ -405,6 +451,16 @@ impl Video {
                 }
             },
             Codec::Vp9 => {},
+            Codec::Hevc => {
+                let sets;
+                (sets, video.length) =
+                    hevc_sets(&track.config).ok_or_else(|| Failed("damaged HEVC parameters".into()))?;
+                let depth = |set: &Vec<u8>| (avc::hevc_kind(set) == 33).then(|| avc::hevc_reordered(set));
+                video.order.depth = sets.iter().filter_map(depth).max().unwrap_or(16);
+                let config = Some(("hvcC", &track.config[..]));
+                let format = Format::of(kCMVideoCodecType_HEVC, track.width, track.height, config)?;
+                video.start(format)?;
+            },
             Codec::Av1 if !track.config.is_empty() => {
                 let config = Some(("av1C", &track.config[..]));
                 let format = Format::of(kCMVideoCodecType_AV1, track.width, track.height, config)?;
@@ -425,7 +481,8 @@ impl Video {
 
     fn start_avc(&mut self) -> Result<(), Failed> {
         let depth = |set: &Vec<u8>| (avc::kind(set) == avc::SEQUENCE).then(|| avc::reordered(set));
-        self.order.depth = self.sets.iter().filter_map(depth).max().unwrap_or(16);
+        let depth = self.sets.iter().filter_map(depth).max().unwrap_or(16);
+        self.order.depth = if self.live { 0 } else { depth };
         self.start(Format::avc(&self.sets, self.length)?)
     }
 
@@ -467,6 +524,17 @@ impl Video {
     fn send(&mut self, sample: &Sample, out: &mut Vec<Picture>) -> Result<(), Failed> {
         let (data, first) = match self.codec {
             Codec::H264 => self.look_at_avc(&sample.data)?,
+            Codec::Hevc => {
+                let picture = avc::hevc_picture(&sample.data, self.length);
+                if std::mem::take(&mut self.jumped) {
+                    self.leaves_out = picture == HevcPicture::Start;
+                } else if picture == HevcPicture::Early && self.leaves_out {
+                    return Ok(());
+                } else if picture != HevcPicture::Early {
+                    self.leaves_out = false;
+                }
+                (sample.data.clone(), picture == HevcPicture::First)
+            },
             Codec::Vp9 => {
                 if let Some(new) = Vp9::new(&sample.data)
                     && self.vp9 != Some(new)
@@ -517,6 +585,7 @@ impl VideoDecoder for Video {
     fn flush(&mut self) {
         // The decoder itself holds nothing back, and starts again with the next key picture.
         self.order.clear();
+        self.jumped = true;
     }
 }
 

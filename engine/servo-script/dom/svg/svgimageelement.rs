@@ -19,6 +19,7 @@ use servo_url::ServoUrl;
 use style::attr::AttrValue;
 use stylo_atoms::Atom;
 
+use crate::dom::svg::svganimatedstring::SVGAnimatedString;
 use crate::dom::bindings::codegen::Bindings::SVGImageElementBinding::SVGImageElementMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
@@ -29,6 +30,7 @@ use crate::dom::document::Document;
 use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{
     AttributeMutation, Element, cors_setting_for_element, referrer_policy_for_element,
+    reflect_cross_origin_attribute, reflect_referrer_policy_attribute, set_cross_origin_attribute,
 };
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
@@ -64,6 +66,7 @@ enum Picture {
     Loaded(String, #[expect(unused)] Arc<Vec<u8>>),
     Failed,
 }
+use crate::dom::svg::svganimatedpreserveaspectratio::SVGAnimatedPreserveAspectRatio;
 
 #[dom_struct]
 pub(crate) struct SVGImageElement {
@@ -77,6 +80,8 @@ pub(crate) struct SVGImageElement {
     picture: DomRefCell<Picture>,
     /// Counts the changes of the address, to know the answers that are out of date.
     generation: Cell<u32>,
+    href: MutNullableDom<SVGAnimatedString>,
+    preserve_aspect_ratio: MutNullableDom<SVGAnimatedPreserveAspectRatio>,
 }
 
 impl SVGImageElement {
@@ -93,6 +98,8 @@ impl SVGImageElement {
             height: Default::default(),
             picture: Default::default(),
             generation: Default::default(),
+            href: Default::default(),
+            preserve_aspect_ratio: Default::default(),
         }
     }
 
@@ -319,6 +326,36 @@ impl ResourceTimingListener for PictureListener {
 }
 
 impl SVGImageElementMethods<crate::DomTypeHolder> for SVGImageElement {
+    /// <https://svgwg.org/svg2-draft/embedded.html#__svg__SVGImageElement__crossOrigin>
+    fn GetCrossOrigin(&self) -> Option<DOMString> {
+        reflect_cross_origin_attribute(self.upcast::<Element>())
+    }
+
+    /// <https://svgwg.org/svg2-draft/embedded.html#__svg__SVGImageElement__crossOrigin>
+    fn SetCrossOrigin(&self, cx: &mut JSContext, value: Option<DOMString>) {
+        set_cross_origin_attribute(cx, self.upcast::<Element>(), value);
+    }
+
+    /// <https://svgwg.org/svg2-draft/embedded.html#__svg__SVGImageElement__referrerPolicy>
+    fn ReferrerPolicy(&self) -> DOMString {
+        reflect_referrer_policy_attribute(self.upcast::<Element>())
+    }
+
+    // <https://svgwg.org/svg2-draft/embedded.html#__svg__SVGImageElement__referrerPolicy>
+    make_setter!(SetReferrerPolicy, "referrerpolicy");
+
+    /// <https://svgwg.org/svg2-draft/embedded.html#__svg__SVGImageElement__preserveAspectRatio>
+    fn PreserveAspectRatio(&self, cx: &mut JSContext) -> DomRoot<SVGAnimatedPreserveAspectRatio> {
+        self.preserve_aspect_ratio
+            .or_init(|| SVGAnimatedPreserveAspectRatio::new(cx, self.upcast()))
+    }
+
+    /// <https://svgwg.org/svg2-draft/linking.html#__svg__SVGURIReference__href>
+    fn Href(&self, cx: &mut JSContext) -> DomRoot<SVGAnimatedString> {
+        self.href
+            .or_init(|| SVGAnimatedString::new(cx, self.upcast(), html5ever::local_name!("href")))
+    }
+
     svg_length_attributes! {
         X => x, Horizontal, "0";
         Y => y, Vertical, "0";

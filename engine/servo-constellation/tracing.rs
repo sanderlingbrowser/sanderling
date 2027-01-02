@@ -54,6 +54,7 @@ mod from_embedder {
                 Self::LoadUrl(..) => target!("LoadUrl"),
                 Self::TraverseHistory(..) => target!("TraverseHistory"),
                 Self::ChangeViewportDetails(..) => target!("ChangeViewportDetails"),
+                Self::PaintAgain(..) => target!("PaintAgain"),
                 Self::ThemeChange(..) => target!("ThemeChange"),
                 Self::TickAnimation(..) => target!("TickAnimation"),
                 Self::WebDriverCommand(..) => target!("WebDriverCommand"),
@@ -64,9 +65,12 @@ mod from_embedder {
                 Self::CloseWebView(..) => target!("CloseWebView"),
                 Self::KeepLeftPagesFor(..) => target!("KeepLeftPagesFor"),
                 Self::SetWebViewHasSystemFocus(..) => target!("SetWebViewHasSystemFocus"),
+                Self::OpenPrepared(..) => target!("OpenPrepared"),
+                Self::SetWebViewLeft(..) => target!("SetWebViewLeft"),
                 Self::ForwardInputEvent(_webview_id, event, ..) => event.log_target(),
                 Self::SetHeldModifiers(..) => target!("SetHeldModifiers"),
                 Self::RefreshCursor(..) => target!("RefreshCursor"),
+                Self::SitePermission(..) => target!("SitePermission"),
                 Self::ExitFullScreen(_) => target!("ExitFullScreen"),
                 Self::MediaSessionAction(_) => target!("MediaSessionAction"),
                 Self::SetWebViewHidden(_, _) => target!("SetWebViewHidden"),
@@ -74,8 +78,11 @@ mod from_embedder {
                 Self::PaintMetric(..) => target!("PaintMetric"),
                 Self::EvaluateJavaScript(..) => target!("EvaluateJavaScript"),
                 Self::CreateMemoryReport(..) => target!("CreateMemoryReport"),
+                Self::ListProcesses(..) => target!("ListProcesses"),
                 Self::SendImageKeysForPipeline(..) => target!("SendImageKeysForPipeline"),
                 Self::PreferencesUpdated(..) => target!("PreferencesUpdated"),
+                Self::SpellingChanged => target!("SpellingChanged"),
+                Self::PrivacyControlTurned => target!("PrivacyControlTurned"),
                 Self::NoLongerWaitingOnAsynchronousImageUpdates(..) => {
                     target!("NoLongerWaitingOnCanvas")
                 },
@@ -128,8 +135,7 @@ mod from_script {
     impl LogTarget for servo_constellation_traits::ScriptToConstellationMessage {
         fn log_target(&self) -> &'static str {
             match self {
-                Self::ServiceWorkerStateUpdateDone(..) => target!("ServiceWorkerStateUpdateDone"),
-                Self::ServiceWorkerAlgorithm(..) => target!("ServiceWorkerAlgorithm"),
+                Self::ServiceWorker(..) => target!("ServiceWorker"),
                 Self::CompleteMessagePortTransfer(..) => target!("CompleteMessagePortTransfer"),
                 Self::MessagePortTransferResult(..) => target!("MessagePortTransferResult"),
                 Self::NewMessagePort(..) => target!("NewMessagePort"),
@@ -172,6 +178,7 @@ mod from_script {
                 Self::GetBrowsingContextInfo(..) => target!("GetBrowsingContextInfo"),
                 Self::GetDocumentOrigin(..) => target!("GetDocumentOrigin"),
                 Self::IsCurrentlyFullyActive(..) => target!("IsCurrentlyFullyActive"),
+                Self::DocumentOriginDetails(..) => target!("DocumentOriginDetails"),
                 Self::GetDocumentOriginDetails(..) => {
                     target!("GetDocumentOriginDetails")
                 },
@@ -181,12 +188,17 @@ mod from_script {
                 Self::GetChildBrowsingContextId(..) => target!("GetChildBrowsingContextId"),
                 Self::LoadFinished { .. } => target!("LoadFinished"),
                 Self::LoadUrl(..) => target!("LoadUrl"),
+                Self::NavigateWindow(..) => target!("NavigateWindow"),
+                Self::LeavesForOther(..) => target!("LeavesForOther"),
                 Self::AbortLoadUrl => target!("AbortLoadUrl"),
                 Self::PostMessage { .. } => target!("PostMessage"),
                 Self::NavigatedToFragment(..) => target!("NavigatedToFragment"),
                 Self::TraverseHistory(..) => target!("TraverseHistory"),
                 Self::PushHistoryState(..) => target!("PushHistoryState"),
                 Self::ReplaceHistoryState(..) => target!("ReplaceHistoryState"),
+                Self::GetNavigationEntries(..) => target!("GetNavigationEntries"),
+                Self::SetNavigationState(..) => target!("SetNavigationState"),
+                Self::TraverseToNavigationEntry(..) => target!("TraverseToNavigationEntry"),
                 Self::StoreMachineCode(..) => target!("StoreMachineCode"),
                 Self::GetMachineCode(..) => target!("GetMachineCode"),
                 Self::JointSessionHistoryLength(..) => target!("JointSessionHistoryLength"),
@@ -202,7 +214,6 @@ mod from_script {
                 Self::DiscardDocument => target!("DiscardDocument"),
                 Self::DiscardTopLevelBrowsingContext => target!("DiscardTopLevelBrowsingContext"),
                 Self::PipelineExited => target!("PipelineExited"),
-                Self::ForwardDOMMessage(..) => target!("ForwardDOMMessage"),
                 Self::MediaSessionEvent(..) => target!("MediaSessionEvent"),
                 #[cfg(feature = "webgpu")]
                 Self::RequestAdapter(..) => target!("RequestAdapter"),
@@ -217,8 +228,8 @@ mod from_script {
                     target!("RespondToScreenshotReadinessRequest")
                 },
                 Self::TriggerGarbageCollection => target!("TriggerGarbageCollection"),
-                Self::AcquireWakeLock(..) => target!("AcquireWakeLock"),
-                Self::ReleaseWakeLock(..) => target!("ReleaseWakeLock"),
+                Self::WebLocks(..) => target!("WebLocks"),
+                Self::KeepScreenOn(..) => target!("KeepScreenOn"),
                 Self::AddTupleToUpgradeInsecureNavigationsSet(..) => {
                     target!("AddTupleToUpgradeInsecureNavigationsSet")
                 },

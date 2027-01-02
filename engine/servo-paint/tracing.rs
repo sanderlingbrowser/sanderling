@@ -34,6 +34,7 @@ mod from_constellation {
                 Self::ChangeRunningAnimationsState(..) => target!("ChangeRunningAnimationsState"),
                 Self::SetFrameTreeForWebView(..) => target!("SetFrameTreeForWebView"),
                 Self::SetThrottled(..) => target!("SetThrottled"),
+                Self::DrawingProcessEnded(..) => target!("DrawingProcessEnded"),
                 Self::NewWebRenderFrameReady(..) => target!("NewWebRenderFrameReady"),
                 Self::PipelineExited(..) => target!("PipelineExited"),
                 Self::SendInitialTransaction(..) => target!("SendInitialTransaction"),
@@ -43,6 +44,7 @@ mod from_constellation {
                 Self::SendDisplayList { .. } => target!("SendDisplayList"),
                 Self::GenerateFrame { .. } => target!("GenerateFrame"),
                 Self::GenerateImageKey(..) => target!("GenerateImageKey"),
+                Self::GenerateWebGLImageKey(..) => target!("GenerateWebGLImageKey"),
                 Self::GenerateImageKeys(..) => target!("GenerateImageKeys"),
                 Self::UpdateImages(..) => target!("UpdateImages"),
                 Self::GenerateFontKeys(..) => target!("GenerateFontKeys"),
@@ -56,6 +58,7 @@ mod from_constellation {
                 Self::DelayNewFrameForCanvas(..) => target!("DelayFramesForCanvas"),
                 Self::ScreenshotReadinessReponse(..) => target!("ScreenshotReadinessResponse"),
                 Self::PainterNote(..) => target!("PainterNote"),
+                Self::TakeOverImage(..) => target!("TakeOverImage"),
             }
         }
     }

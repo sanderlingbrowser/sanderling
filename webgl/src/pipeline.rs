@@ -378,49 +378,49 @@ fn create(
             write_mask: color.mask,
         })
     });
-    Some(
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: None,
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &vertex,
-                entry_point: Some("main"),
-                compilation_options: options(),
-                buffers: &buffers,
+    let made = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: None,
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &vertex,
+            entry_point: Some("main"),
+            compilation_options: options(),
+            buffers: &buffers,
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: key.topology,
+            strip_index_format: key.strip,
+            front_face: key.front,
+            cull_mode: key.cull,
+            ..Default::default()
+        },
+        depth_stencil: key.depth.clone().map(|depth| wgpu::DepthStencilState {
+            format: depth.format,
+            depth_write_enabled: Some(depth.write),
+            depth_compare: Some(depth.compare),
+            stencil: depth.stencil,
+            bias: wgpu::DepthBiasState {
+                constant: depth.bias.0,
+                slope_scale: f32::from_bits(depth.bias.1),
+                clamp: 0.,
             },
-            primitive: wgpu::PrimitiveState {
-                topology: key.topology,
-                strip_index_format: key.strip,
-                front_face: key.front,
-                cull_mode: key.cull,
-                ..Default::default()
-            },
-            depth_stencil: key.depth.clone().map(|depth| wgpu::DepthStencilState {
-                format: depth.format,
-                depth_write_enabled: Some(depth.write),
-                depth_compare: Some(depth.compare),
-                stencil: depth.stencil,
-                bias: wgpu::DepthBiasState {
-                    constant: depth.bias.0,
-                    slope_scale: f32::from_bits(depth.bias.1),
-                    clamp: 0.,
-                },
-            }),
-            multisample: wgpu::MultisampleState {
-                count: key.samples,
-                alpha_to_coverage_enabled: key.alpha_to_coverage,
-                ..Default::default()
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &fragment,
-                entry_point: Some("main"),
-                compilation_options: options(),
-                targets: &targets[..key.color_count as usize],
-            }),
-            multiview_mask: None,
-            cache,
         }),
-    )
+        multisample: wgpu::MultisampleState {
+            count: key.samples,
+            alpha_to_coverage_enabled: key.alpha_to_coverage,
+            ..Default::default()
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &fragment,
+            entry_point: Some("main"),
+            compilation_options: options(),
+            targets: &targets[..key.color_count as usize],
+        }),
+        multiview_mask: None,
+        cache,
+    });
+    crate::gpu::kept::made();
+    Some(made)
 }
 
 fn options() -> wgpu::PipelineCompilationOptions<'static> {

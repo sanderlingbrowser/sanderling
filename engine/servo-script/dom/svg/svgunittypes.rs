@@ -1,0 +1,14 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+use dom_struct::dom_struct;
+use script_bindings::reflector::Reflector;
+
+/// <https://svgwg.org/svg2-draft/types.html#InterfaceSVGUnitTypes>
+///
+/// Only its constants are of use, and there are no objects of it.
+#[dom_struct]
+pub(crate) struct SVGUnitTypes {
+    reflector_: Reflector,
+}

@@ -40,6 +40,9 @@
 //! The pages of a sandboxed frame are at an address, but have no origin. Their process gets nothing
 //! of their site.
 //!
+//! A page in a frame gets no camera, microphone or screen unless the pages around it allow that
+//! ([`Rights::may_capture`]).
+//!
 //! Not checked:
 //!
 //! - The answers to requests for images, scripts, styles and so on from other sites go to the
@@ -56,15 +59,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
+use accesskit::TreeId;
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use crossbeam_channel::Sender;
+use embedder_traits::capture::CaptureWish;
 use embedder_traits::extension_clipboard::clipboard_access;
+use embedder_traits::frame_features::{FrameFeature, FrameFeatures};
 use embedder_traits::remote_page_filter::WebViews;
 use embedder_traits::user_contents::InheritedAddresses;
 use embedder_traits::{
-    ClipboardContents, EmbedderMsg, EventLoopWaker, FilePickerRequest, ScriptToEmbedderChan,
+    ClipboardContents, EmbedderControlRequest, EmbedderMsg, EventLoopWaker, FilePickerRequest, GeolocationWatchId,
+    PermissionFeature, ScriptToEmbedderChan,
 };
-use fonts_traits::{SystemFontServiceMessage, SystemFontServiceProxySender};
+use fonts_traits::{FontIdentifier, SystemFontServiceMessage, SystemFontServiceProxySender};
 use http::Method;
 use log::warn;
 use net_traits::cookie_context::FramePlace;
@@ -73,27 +80,36 @@ use net_traits::pub_domains::Site;
 use net_traits::request::{
     Destination, Origin, RedirectMode, Referrer, RequestBuilder, RequestMode,
 };
+use net_traits::service_workers;
 use net_traits::{CookieSource, CoreResourceMsg, ResourceThreads, doubted_sites};
-use paint_api::{CrossProcessPaintApi, PaintMessage, PaintProxy};
+use paint_api::{
+    CrossProcessPaintApi, ImageUpdate, OwnKeys, PaintMessage, PaintProxy, PipelineExitSource,
+    WebRenderExternalImageIdManager, WebRenderPipelineId,
+};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{
     self, GenericCallback, GenericSender, GenericSharedMemory, SendError,
 };
-use servo_base::id::{BrowsingContextId, PipelineId, ScriptEventLoopId, WebViewId};
+use servo_base::id::{
+    BrowsingContextId, HistoryStateId, PipelineId, PipelineNamespaceId, PipelineNamespaceRequest,
+    ScriptEventLoopId, TEST_WEBVIEW_ID, WebViewId,
+};
 use servo_config::pref;
 use servo_constellation_traits::{
-    IFrameLoadInfoWithData, LoadData, LoadOrigin, ScriptToConstellationMessage,
+    IFrameLoadInfoWithData, LoadData, LoadOrigin, ProcessOwner, ScriptToConstellationMessage,
+    StoredMachineCode,
 };
 use servo_url::origin::{BROWSER_SCHEME, EXTENSION_SCHEME};
 use servo_url::{Host, ImmutableOrigin, ServoUrl};
 use storage_traits::StorageThreads;
-use storage_traits::cache_storage::CacheStorageThreadMessage;
+use storage_traits::cache_storage::{CacheAnswer, CacheError, CacheStorageThreadMessage};
 use storage_traits::client_storage::ClientStorageThreadMessage;
 use storage_traits::indexeddb::{IndexedDBThreadMsg, SyncOperation};
-use storage_traits::webstorage_thread::WebStorageThreadMsg;
+use storage_traits::webstorage_thread::{WebStorageThreadMsg, WebStorageType};
 
-use crate::code_store;
+use crate::code_files::{self, Day, Owner};
+use crate::code_store::{self, Place};
 
 /// How long after a key or a click a page may read the clipboard.
 const PASTE_TIME: Duration = Duration::from_secs(2);
@@ -114,6 +130,8 @@ pub(crate) struct Rights {
     /// pages are added). A page process may only act for a webview it owns — it must not name
     /// another tab, for example to read its clipboard or raise a dialog on it.
     webviews: WebViews,
+    /// The images and fonts that it may change.
+    keys: OwnKeys,
 }
 
 /// What a process is for. This stays the same.
@@ -125,8 +143,8 @@ enum Kind {
     Files,
     /// The pages of the extension with this id.
     Extension(String),
-    /// The browser's own pages, such as the settings.
-    Browser,
+    /// The browser's own pages at this host, such as the settings.
+    Browser(String),
 }
 
 /// What the browser has given to a process.
@@ -136,8 +154,25 @@ struct Known {
     sites: HashSet<Host>,
     /// The sites of its sandboxed pages, which have an address there, but not the site's data.
     sandboxed_sites: HashSet<Host>,
+    /// The sites of the tabs that its pages are in, if these are in frames.
+    tab_sites: HashSet<Site>,
     /// Who has started the loads of its pages.
     starters: HashMap<PipelineId, Starter>,
+    /// All pages that the browser has ever put here, with their tabs, and whether they still are.
+    /// The painter hears of some only after their end.
+    pages: HashMap<PipelineId, (WebViewId, bool)>,
+    /// The pages that the process makes for frames have names of this kind. It may draw them before
+    /// the browser knows of them.
+    namespace: Option<PipelineNamespaceId>,
+    /// All kinds of names that its threads have got to make names with, which are counted up.
+    namespaces: HashSet<PipelineNamespaceId>,
+    /// What pages have left with entries of the history, of other processes, that the browser has
+    /// told this one about. A tab can come back to an entry in another process.
+    history_states: HashSet<HistoryStateId>,
+    /// Those of them that are in another process.
+    pages_elsewhere: HashSet<PipelineId>,
+    /// The service workers that run here. They have ids like pages.
+    workers: HashSet<PipelineId>,
     /// What the constellation has asked it to load in frames, the oldest first.
     frame_loads: Vec<(BrowsingContextId, LoadData)>,
     code: Code,
@@ -163,6 +198,8 @@ struct Paste {
     /// Whether it may still take the files. It opens only once the process has looked, so a process
     /// cannot skip the look and reach files left from an earlier paste.
     can_have_files: bool,
+    /// Whether it may still have the HTML.
+    can_have_html: bool,
 }
 
 /// What a process has to do with the machine code of the site ([`crate::code_store`]).
@@ -177,6 +214,15 @@ struct Code {
     is_given: bool,
     /// When it stored some last.
     stored: Option<Instant>,
+    /// Whether it had a page that must leave nothing on the disk ([`crate::code_files`]), which asks
+    /// for more than the above: one without encryption, or in a frame of another site, where it could
+    /// tell from how fast its scripts are what the user did there.
+    is_fleeting: bool,
+    /// [`code_files::epoch`] when the process began.
+    epoch: u64,
+    began: Option<Instant>,
+    /// The line that all its code belongs to: that of the code it got, or its own.
+    line: Option<Day>,
 }
 
 #[derive(Clone)]
@@ -184,6 +230,9 @@ struct Starter {
     origin: Option<ImmutableOrigin>,
     referrer: Option<ImmutableOrigin>,
     is_in_frame: bool,
+    webview: WebViewId,
+    /// What the pages around it allow, if there are any.
+    features: Option<FrameFeatures>,
 }
 
 /// A message from script, and the process that it is from.
@@ -197,6 +246,29 @@ fn site(origin: &ImmutableOrigin) -> Option<Host> {
         Site::Tuple { host, .. } => Some(host),
         Site::Opaque(_) => None,
     }
+}
+
+/// The site, if it is one of the web.
+fn web_site(origin: &ImmutableOrigin) -> Option<Host> {
+    match origin {
+        ImmutableOrigin::Tuple(scheme, ..) if matches!(&**scheme, "http" | "https") => site(origin),
+        _ => None,
+    }
+}
+
+/// The origin that a page has or would have, whether it is sandboxed, which keeps it from having
+/// one, and whether it is a page without an address of its own.
+fn place_of(load: &LoadData) -> (ImmutableOrigin, bool, bool) {
+    let is_sandboxed = load
+        .creation_sandboxing_flag_set
+        .contains(SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG);
+    // These pages get the origin of the page that loads them.
+    let is_blank = matches!(load.url.as_str(), "about:blank" | "about:srcdoc");
+    let origin = match script_origin(load) {
+        Some(origin) if is_blank => origin.clone(),
+        _ => load.url.origin(),
+    };
+    (origin, is_sandboxed, is_blank)
 }
 
 /// Whether nobody on the network can have changed a page of this origin.
@@ -255,13 +327,36 @@ impl Rights {
         let kind = match url.scheme() {
             "file" => Kind::Files,
             EXTENSION_SCHEME => Kind::Extension(url.host_str().unwrap_or_default().to_owned()),
-            BROWSER_SCHEME => Kind::Browser,
+            BROWSER_SCHEME => Kind::Browser(url.host_str().unwrap_or_default().to_owned()),
             _ => Kind::Web,
         };
         Self {
             kind,
-            known: Default::default(),
+            known: Arc::new(RwLock::new(Known {
+                code: Code {
+                    epoch: code_files::epoch(),
+                    began: Some(Instant::now()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })),
             webviews: WebViews::default(),
+            keys: OwnKeys::default(),
+        }
+    }
+
+    /// Whose pages the process has, for the user.
+    pub(crate) fn owner(&self) -> ProcessOwner {
+        match &self.kind {
+            Kind::Extension(id) => ProcessOwner::Extension(id.clone()),
+            Kind::Files => ProcessOwner::Files,
+            Kind::Browser(_) => ProcessOwner::Browser,
+            Kind::Web => {
+                let known = self.known.read();
+                // There is never more than one, see `has_room_for`.
+                let site = known.sites.iter().chain(&known.sandboxed_sites).next();
+                site.map_or(ProcessOwner::Nobody, |site| ProcessOwner::Site(site.to_string()))
+            },
         }
     }
 
@@ -287,6 +382,7 @@ impl Rights {
             // Opened only by the look below, so files left from an earlier paste cannot be taken
             // without looking at this one first.
             can_have_files: false,
+            can_have_html: true,
         };
         self.known.write().pastes.insert(webview, paste);
     }
@@ -344,7 +440,8 @@ impl Rights {
                 match &self.kind {
                     Kind::Extension(id) => clipboard_access(id).can_write,
                     Kind::Web | Kind::Files => false,
-                    Kind::Browser => true,
+                    // The reader shows pictures of strangers.
+                    Kind::Browser(page) => page != "reader",
                 })
     }
 
@@ -353,38 +450,122 @@ impl Rights {
         self.webviews.contains(webview)
     }
 
+    /// Whether this page can go into the process without giving it the data of another site than it
+    /// has. A process that has no site yet can take any page.
+    pub(crate) fn has_room_for(&self, load: &LoadData) -> bool {
+        let (origin, is_sandboxed, _) = place_of(load);
+        let Some(site) = web_site(&origin) else {
+            return true;
+        };
+        let known = self.known.read();
+        // A sandboxed page has nothing of its site, and does not get in with one that does.
+        let (same, others) = match is_sandboxed {
+            true => (&known.sandboxed_sites, &known.sites),
+            false => (&known.sites, &known.sandboxed_sites),
+        };
+        others.is_empty() && same.iter().all(|known| *known == site)
+    }
+
     /// The browser puts a page into the process. The constellation has chosen the process so that
     /// the page belongs there.
-    pub(crate) fn add_page(&self, page: PipelineId, load: &LoadData) {
-        let is_sandboxed = load
-            .creation_sandboxing_flag_set
-            .contains(SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG);
-        // These pages get the origin of the page that loads them.
-        let is_blank = matches!(load.url.as_str(), "about:blank" | "about:srcdoc");
-        let origin = match script_origin(load) {
-            Some(origin) if is_blank => origin.clone(),
-            _ => load.url.origin(),
-        };
+    pub(crate) fn add_page(&self, page: PipelineId, webview: WebViewId, load: &LoadData) {
+        let (origin, is_sandboxed, is_blank) = place_of(load);
         let mut known = self.known.write();
         // An empty page that nobody made runs no scripts.
         let is_empty = is_blank && script_origin(load).is_none();
         known.code.is_barred |= is_sandboxed || !is_empty && !is_untouched(&origin);
+        let is_encrypted = matches!(&origin, ImmutableOrigin::Tuple(scheme, ..) if matches!(&**scheme, "https" | EXTENSION_SCHEME));
+        let is_foreign = (load.parent_place.as_ref())
+            .is_some_and(|parent| FramePlace::of_page(&origin, Some(parent)).is_foreign);
+        known.code.is_fleeting |= is_sandboxed || is_foreign || !is_empty && !is_encrypted;
         // The kind of the process says all about extensions and files.
-        if matches!(&origin, ImmutableOrigin::Tuple(scheme, ..) if matches!(&**scheme, "http" | "https")) &&
-            let Some(site) = site(&origin)
-        {
+        if let Some(site) = web_site(&origin) {
             if is_sandboxed {
                 known.sandboxed_sites.insert(site);
             } else {
                 known.sites.insert(site);
             }
         }
+        if let Some(place) = &load.parent_place {
+            known.tab_sites.insert(Site::from_origin(&place.top));
+        }
         let starter = Starter {
             origin: script_origin(load).cloned(),
             referrer: referrer_url(&load.referrer).map(ServoUrl::origin),
             is_in_frame: load.parent_place.is_some(),
+            webview,
+            features: load.frame_features.clone(),
         };
         known.starters.insert(page, starter);
+        drop(known);
+        self.note_page(page, webview);
+    }
+
+    /// Also for pages that the process has made itself.
+    pub(crate) fn note_page(&self, page: PipelineId, webview: WebViewId) {
+        let mut known = self.known.write();
+        known.pages.insert(page, (webview, true));
+        known.pages_elsewhere.remove(&page);
+    }
+
+    /// Call this before the process hears anything.
+    pub(crate) fn set_namespace(&self, namespace: PipelineNamespaceId) {
+        let mut known = self.known.write();
+        known.namespace = Some(namespace);
+        known.namespaces.insert(namespace);
+    }
+
+    /// Whether a name of this kind is one that the process has made.
+    fn is_own_name(&self, namespace: PipelineNamespaceId) -> bool {
+        self.known.read().namespaces.contains(&namespace)
+    }
+
+    /// Call this before the process hears of them from the browser.
+    pub(crate) fn note_history_states<'a>(&self, states: impl IntoIterator<Item = &'a HistoryStateId>) {
+        let mut known = self.known.write();
+        for state in states {
+            if !known.namespaces.contains(&state.namespace_id) {
+                known.history_states.insert(*state);
+            }
+        }
+    }
+
+    fn has_history_state(&self, state: &HistoryStateId) -> bool {
+        let known = self.known.read();
+        known.namespaces.contains(&state.namespace_id) || known.history_states.contains(state)
+    }
+
+    /// The page of a frame in a page here goes to another process.
+    pub(crate) fn note_page_elsewhere(&self, page: PipelineId) {
+        self.known.write().pages_elsewhere.insert(page);
+    }
+
+    /// Whether the process could have made this page for a frame.
+    fn has_made(&self, page: PipelineId) -> bool {
+        self.known.read().namespace == Some(page.namespace_id)
+    }
+
+    /// Whether the painter may hear of this page from the process.
+    fn is_drawn_here(&self, page: PipelineId) -> bool {
+        let known = self.known.read();
+        known.pages.contains_key(&page) ||
+            known.namespace == Some(page.namespace_id) && !known.pages_elsewhere.contains(&page)
+    }
+
+    fn may_draw(&self, webview: WebViewId, page: PipelineId) -> bool {
+        self.has_webview(webview) && self.is_drawn_here(page)
+    }
+
+    /// The same for a page as WebRender names it.
+    fn may_draw_named(&self, webview: WebViewId, page: WebRenderPipelineId) -> bool {
+        // No page has the number 0.
+        page.1 != 0 && self.may_draw(webview, page.into())
+    }
+
+    /// Whether the process has a page in the tab now.
+    fn is_in(&self, webview: WebViewId) -> bool {
+        let known = self.known.read();
+        known.pages.values().any(|(its, is_there)| *its == webview && *is_there)
     }
 
     /// For the pages of private windows: see [`Self::code_site`].
@@ -404,24 +585,75 @@ impl Rights {
         (self.kind == Kind::Web && !is_barred).then(|| site.clone())
     }
 
-    fn store_code(&self, code: &[u8]) {
-        let Some(site) = self.code_site() else {
+    /// Where its code is in memory.
+    fn code_place(&self) -> Option<Place> {
+        let site = self.code_site()?;
+        Some(Place { site, is_fleeting: self.known.read().code.is_fleeting })
+    }
+
+    /// Whose code on the disk the process may have and leave. All its pages were from this site, and
+    /// so were the tabs they were in.
+    fn owner_of_lasting_code(&self) -> Option<Owner> {
+        if !code_files::is_on() {
+            return None;
+        }
+        let site = self.code_site()?;
+        let known = self.known.read();
+        let is_allowed = !known.code.is_fleeting &&
+            known.code.epoch == code_files::epoch() &&
+            !code_store::is_distrusted(&site);
+        is_allowed.then(|| Owner::Site(site.to_string()))
+    }
+
+    fn store_code(&self, code: &[u8], lasting: Option<&[u8]>, cost: u64) {
+        let place = self.code_place();
+        let owner = lasting.and_then(|_| self.owner_of_lasting_code());
+        if place.is_none() && owner.is_none() {
             return;
-        };
-        let stored = &mut self.known.write().code.stored;
+        }
+        let known = &mut self.known.write().code;
+        let (stored, epoch) = (&mut known.stored, known.epoch);
+        let line = *known.line.get_or_insert_with(Day::today);
+        // What a process says is believed only so far: the cost decides what stays when there is no room.
+        let most = known.began.map_or(0, |began| began.elapsed().as_micros() as u64);
+        let cost = cost.min(most);
         if stored.is_none_or(|stored| stored.elapsed() >= CODE_TIME) {
-            code_store::put(site, code);
+            if let (Some(owner), Some(lasting)) = (owner, lasting) {
+                code_files::put(&owner, lasting, line, cost, epoch);
+            }
+            if let Some(place) = place {
+                code_store::put(place, code, line, epoch);
+            }
             *stored = Some(Instant::now());
         }
     }
 
-    fn stored_code(&self) -> Option<GenericSharedMemory> {
-        if std::mem::replace(&mut self.known.write().code.has_asked, true) {
-            return None;
+    /// Whether the process asks for code for the first time. It gets none after that.
+    fn may_ask_for_code(&self) -> bool {
+        !std::mem::replace(&mut self.known.write().code.has_asked, true)
+    }
+
+    /// Reads files, so call it where nothing else waits, and once: see [`Self::may_ask_for_code`].
+    fn stored_code(&self) -> StoredMachineCode {
+        let mut answer = StoredMachineCode {
+            counts: code_files::counts(),
+            ..Default::default()
+        };
+        let owner = self.owner_of_lasting_code();
+        answer.lasts = owner.is_some();
+        answer.is_choosy = code_files::is_choosy();
+        let place = self.code_place();
+        let code = (place.as_ref().and_then(code_store::get))
+            .or_else(|| code_files::get(owner.as_ref()?));
+        // There may have been a page of another site while the file was read.
+        if self.code_place() == place && self.owner_of_lasting_code() == owner && let Some((code, line)) = code {
+            let known = &mut self.known.write().code;
+            known.is_given = true;
+            // Also if it has stored some of its own before.
+            known.line = Some(line);
+            answer.code = Some(GenericSharedMemory::from_bytes(&code));
         }
-        let code = code_store::get(&self.code_site()?)?;
-        self.known.write().code.is_given = true;
-        Some(GenericSharedMemory::from_bytes(&code))
+        answer
     }
 
     /// The process has crashed.
@@ -429,11 +661,36 @@ impl Rights {
         let known = self.known.read();
         if known.code.is_given {
             known.sites.iter().cloned().for_each(code_store::distrust);
+            if let Kind::Extension(id) = &self.kind {
+                code_files::distrust(&Owner::Extension(id.clone()));
+            }
         }
     }
 
+    pub(crate) fn add_worker(&self, worker: PipelineId) {
+        self.known.write().workers.insert(worker);
+    }
+
+    /// For a process that has no page, only a service worker of this origin in this place.
+    pub(crate) fn add_site_of_worker(&self, origin: &ImmutableOrigin, place: &FramePlace) {
+        let mut known = self.known.write();
+        known.code.is_barred = true;
+        known.sites.extend(web_site(origin));
+        if place.is_foreign {
+            known.tab_sites.insert(Site::from_origin(&place.top));
+        }
+    }
+
+    pub(crate) fn remove_worker(&self, worker: PipelineId) {
+        self.known.write().workers.remove(&worker);
+    }
+
     pub(crate) fn remove_page(&self, page: PipelineId) {
-        self.known.write().starters.remove(&page);
+        let mut known = self.known.write();
+        known.starters.remove(&page);
+        if let Some((_, is_there)) = known.pages.get_mut(&page) {
+            *is_there = false;
+        }
     }
 
     /// The constellation is about to ask the process for this load in a frame.
@@ -455,6 +712,12 @@ impl Rights {
 
     fn is_extension(&self, host: Option<&str>) -> bool {
         matches!(&self.kind, Kind::Extension(id) if Some(&**id) == host)
+    }
+
+    /// Whether this process is for the browser's own page at this host. Each of them has a process
+    /// of its own: the reader shows pictures from the web, and has no business in the settings.
+    fn is_browser_page(&self, host: Option<&str>) -> bool {
+        matches!(&self.kind, Kind::Browser(page) if Some(&**page) == host)
     }
 
     /// Whether a page of this process can have this address.
@@ -485,7 +748,7 @@ impl Rights {
         match url.scheme() {
             "file" => self.kind == Kind::Files,
             EXTENSION_SCHEME => self.is_extension(url.host_str()),
-            BROWSER_SCHEME => self.kind == Kind::Browser,
+            BROWSER_SCHEME => self.is_browser_page(url.host_str()),
             _ => true,
         }
     }
@@ -498,8 +761,8 @@ impl Rights {
                 self.is_extension(Some(&host.to_string()))
             },
             ImmutableOrigin::Tuple(scheme, ..) if scheme == "file" => self.kind == Kind::Files,
-            ImmutableOrigin::Tuple(scheme, ..) if scheme == BROWSER_SCHEME => {
-                self.kind == Kind::Browser
+            ImmutableOrigin::Tuple(scheme, host, _) if scheme == BROWSER_SCHEME => {
+                self.is_browser_page(Some(&host.to_string()))
             },
             ImmutableOrigin::Tuple(..) => {
                 site(origin).is_some_and(|site| self.known.read().sites.contains(&site))
@@ -518,7 +781,7 @@ impl Rights {
     fn may_load(&self, url: &ServoUrl) -> bool {
         match url.scheme() {
             "file" => self.kind == Kind::Files,
-            BROWSER_SCHEME => self.kind == Kind::Browser,
+            BROWSER_SCHEME => self.is_browser_page(url.host_str()),
             _ => true,
         }
     }
@@ -527,12 +790,28 @@ impl Rights {
         referrer_url(referrer).is_none_or(|url| self.can_be_at(url))
     }
 
-    /// A process only has pages in tabs of its own sites that count as part of them.
+    /// A process only has pages in tabs of its own sites that count as part of them. Those that it
+    /// has in no tab of the site at all count for nobody: the place decides which cookies a request
+    /// has, and whose files in the cache it finds.
     fn check_place(&self, place: &mut FramePlace) {
-        place.is_foreign |= !self.can_have(&place.top);
+        if self.can_have(&place.top) {
+            return;
+        }
+        place.is_foreign = true;
+        let site = Site::from_origin(&place.top);
+        if !self.known.read().tab_sites.contains(&site) {
+            place.top = ImmutableOrigin::new_opaque();
+        }
     }
 
     fn check_request(&self, request: &mut RequestBuilder) -> bool {
+        // Otherwise a page could get around extensions that block something.
+        request.is_browsers_own = false;
+        // The browser asks the user for this tab, and tells its own pages apart by it. Service
+        // workers are in none, and name one that does not exist.
+        request.target_webview_id = request
+            .target_webview_id
+            .filter(|tab| *tab == TEST_WEBVIEW_ID || self.has_webview(*tab));
         match &mut request.client {
             Some(client) => {
                 if let Some(place) = &mut client.frame_place {
@@ -547,6 +826,19 @@ impl Rights {
         }
         if request.mode == RequestMode::Navigate {
             return self.check_page_request(request);
+        }
+        // What these send while a page ends is counted for the page.
+        request.keep_alive &= request.pipeline_id.is_some();
+        if request.keep_alive && !request.pipeline_id.is_some_and(|page| self.is_from_here(page)) {
+            return false;
+        }
+        // A service worker answers requests by the page that they are from, and the stored scripts
+        // of a worker are only for itself.
+        if let Some(page) = request.pipeline_id &&
+            !self.has_page(page) &&
+            (service_workers::running(page).is_some() || service_workers::controller(page).is_some())
+        {
+            return false;
         }
         let is_origin_right = |origin: &Origin| match origin {
             Origin::Client => true,
@@ -598,6 +890,10 @@ impl Rights {
         if let Some(client) = &mut request.client {
             client.is_nested_browsing_context = starter.is_in_frame;
         }
+        // Only a whole tab may go from an encrypted page to one that is not.
+        if starter.is_in_frame && request.destination == Destination::Document {
+            request.destination = Destination::IFrame;
+        }
         let is_origin_right = |origin: &Origin| match origin {
             Origin::Client => true,
             Origin::Origin(origin) => {
@@ -625,32 +921,37 @@ impl Rights {
                     self.check_request(request) &&
                     to.is_none_or(|to| to.as_ref().map_or(true, |to| self.can_be_at(to)))
             },
-            CoreResourceMsg::GetCookieStringForUrl(url, _, source, place) |
-            CoreResourceMsg::SetCookiesForUrl(url, _, source, place) |
+            CoreResourceMsg::GetCookieStringForUrl(url, _, source, place, _) |
+            CoreResourceMsg::SetCookiesForUrl(url, _, source, place, _) |
             CoreResourceMsg::SetCookieForUrlAsync(_, url, _, source, place) => {
                 self.check_place(place);
                 // Scripts do not see or change the cookies that are only for the network.
                 *source = CookieSource::NonHTTP;
                 self.owns(url)
             },
-            CoreResourceMsg::GetCookieDataForUrlAsync(_, url, _, place) |
-            CoreResourceMsg::GetAllCookieDataForUrlAsync(_, url, _, place) |
-            CoreResourceMsg::NewCookieListener(_, _, url, place) => {
+            // The name decides who gets the answer.
+            CoreResourceMsg::GetCookieDataForUrlAsync(store, url, _, place) |
+            CoreResourceMsg::GetAllCookieDataForUrlAsync(store, url, _, place) |
+            CoreResourceMsg::NewCookieListener(store, _, url, place) => {
                 self.check_place(place);
-                self.owns(url)
+                self.is_own_name(store.namespace_id) && self.owns(url)
             },
+            CoreResourceMsg::RemoveCookieListener(store) => self.is_own_name(store.namespace_id),
             CoreResourceMsg::ToFileManager(message) => self.check_file_message(message),
-            CoreResourceMsg::NetworkMediator(_, origin) => self.can_have(origin),
-            CoreResourceMsg::LeaveLink(webview, ..) => self.has_webview(*webview),
-            CoreResourceMsg::Cancel(..) |
-            CoreResourceMsg::RemoveCookieListener(..) |
-            CoreResourceMsg::GetHistoryState(..) |
-            CoreResourceMsg::SetHistoryState(..) |
-            CoreResourceMsg::RemoveHistoryStates(..) |
-            CoreResourceMsg::TotalSizeOfInFlightKeepAliveRecords(..) |
-            CoreResourceMsg::RevokeTokenForFile(..) |
-            CoreResourceMsg::RefreshTokenForFile(..) => true,
-            // Everything else is for the browser itself, such as deleting cookies.
+            CoreResourceMsg::LeaveLink(webview, ..) | CoreResourceMsg::GiveUpPrepared(webview) => {
+                self.has_webview(*webview)
+            },
+            CoreResourceMsg::GetHistoryState(state, _) | CoreResourceMsg::SetHistoryState(state, _) => {
+                self.has_history_state(state)
+            },
+            CoreResourceMsg::RemoveHistoryStates(states) => {
+                states.retain(|state| self.has_history_state(state));
+                !states.is_empty()
+            },
+            CoreResourceMsg::TotalSizeOfInFlightKeepAliveRecords(page, _) => self.is_from_here(*page),
+            CoreResourceMsg::Cancel(..) => true,
+            // Everything else is for the browser itself, such as deleting cookies. Tokens for files
+            // have channels of their own.
             _ => false,
         }
     }
@@ -687,17 +988,25 @@ impl Rights {
 
     fn check_local_storage(&self, message: &WebStorageThreadMsg) -> bool {
         match message {
-            WebStorageThreadMsg::Length(_, _, _, origin) |
-            WebStorageThreadMsg::Key(_, _, _, origin, _) |
-            WebStorageThreadMsg::Keys(_, _, _, origin) |
-            WebStorageThreadMsg::GetItem(_, _, _, origin, _) |
-            WebStorageThreadMsg::SetItem(_, _, _, origin, _, _) |
-            WebStorageThreadMsg::RemoveItem(_, _, _, origin, _) |
-            WebStorageThreadMsg::Clear(_, _, _, origin) => self.can_have(origin),
-            WebStorageThreadMsg::Clone { .. } => true,
+            WebStorageThreadMsg::Length(_, kind, webview, origin) |
+            WebStorageThreadMsg::Key(_, kind, webview, origin, _) |
+            WebStorageThreadMsg::Keys(_, kind, webview, origin) |
+            WebStorageThreadMsg::GetItem(_, kind, webview, origin, _) |
+            WebStorageThreadMsg::SetItem(_, kind, webview, origin, _, _) |
+            WebStorageThreadMsg::RemoveItem(_, kind, webview, origin, _) |
+            WebStorageThreadMsg::Clear(_, kind, webview, origin) => {
+                // That of a session belongs to a tab.
+                self.can_have(origin) &&
+                    (*kind == WebStorageType::Local || self.has_webview(*webview))
+            },
+            // For a window that a page has opened.
+            WebStorageThreadMsg::Clone { src, dest, .. } => {
+                self.has_webview(*src) && self.has_webview(*dest)
+            },
             WebStorageThreadMsg::ListOrigins(..) |
             WebStorageThreadMsg::ClearDataForSites(..) |
             WebStorageThreadMsg::Forget(..) |
+            WebStorageThreadMsg::Prepared(..) |
             WebStorageThreadMsg::Exit(_) |
             WebStorageThreadMsg::CollectMemoryReport(_) => false,
         }
@@ -742,20 +1051,101 @@ impl Rights {
             ClientStorageThreadMessage::ObtainBottleMap { .. } |
             ClientStorageThreadMessage::CreateDatabase { .. } |
             ClientStorageThreadMessage::DeleteDatabase { .. } |
+            ClientStorageThreadMessage::FindDatabase { .. } |
+            ClientStorageThreadMessage::ForgetCaches(..) |
             ClientStorageThreadMessage::ListOrigins(_) |
             ClientStorageThreadMessage::Forget(..) |
             ClientStorageThreadMessage::Exit(_) => false,
         }
     }
 
-    fn check_caches(&self, message: &CacheStorageThreadMessage) -> bool {
+    fn check_caches(&self, message: &mut CacheStorageThreadMessage) -> bool {
         match message {
-            CacheStorageThreadMessage::HasCache { origin, .. } |
-            CacheStorageThreadMessage::OpenCache { origin, .. } |
-            CacheStorageThreadMessage::Keys { origin, .. } |
-            CacheStorageThreadMessage::DeleteCache { origin, .. } => self.can_have(origin),
-            CacheStorageThreadMessage::Forget(..) | CacheStorageThreadMessage::Exit(_) => false,
+            CacheStorageThreadMessage::Operation {
+                origin,
+                place,
+                client,
+                number,
+                callback,
+                ..
+            } => {
+                self.check_place(place);
+                let is_right = self.can_have(origin) && self.has_page(*client);
+                if !is_right {
+                    // It can also be a page that has just been closed, with a worker that waits.
+                    let _ = callback.send(CacheAnswer {
+                        number: *number,
+                        result: Err(CacheError::Failed),
+                    });
+                }
+                is_right
+            },
+            CacheStorageThreadMessage::ClientGone(_) |
+            CacheStorageThreadMessage::Forget(..) |
+            CacheStorageThreadMessage::Exit(_) => false,
         }
+    }
+
+    /// Whether the pages around its pages in this tab let one of this origin have that. Its process
+    /// asks itself first, so a page that is still itself never gets here in vain.
+    fn may_capture(
+        &self,
+        webview: WebViewId,
+        origin: &ImmutableOrigin,
+        wish: &CaptureWish,
+    ) -> bool {
+        self.may_use(
+            webview,
+            origin,
+            &match wish {
+                CaptureWish::Devices { audio, video } => [
+                    audio.as_ref().map(|_| FrameFeature::Microphone),
+                    video.as_ref().map(|_| FrameFeature::Camera),
+                ],
+                CaptureWish::Screen(_) => [Some(FrameFeature::DisplayCapture), None],
+            },
+        )
+    }
+
+    /// Whether the pages around one of this origin let it use all of these.
+    fn may_use(
+        &self,
+        webview: WebViewId,
+        origin: &ImmutableOrigin,
+        wanted: &[Option<FrameFeature>],
+    ) -> bool {
+        let known = self.known.read();
+        let mut pages = known.starters.values().filter(|page| page.webview == webview);
+        pages.any(|page| {
+            (page.features.as_ref()).is_none_or(|features| {
+                wanted.iter().flatten().all(|feature| features.allow(*feature, origin))
+            })
+        })
+    }
+
+    /// Whether the pages around one of its pages in this tab let it have the full screen.
+    fn may_fill_screen(&self, webview: WebViewId) -> bool {
+        let features: Vec<_> = (self.known.read().starters.values())
+            .filter(|page| page.webview == webview)
+            .map(|page| page.features.clone())
+            .collect();
+        features.iter().any(|features| {
+            features.as_ref().is_none_or(|features| {
+                features.may_allow(FrameFeature::Fullscreen, |origin| self.can_have(origin))
+            })
+        })
+    }
+
+    /// Whether this is one of the process's own pages or service workers. Dedicated workers have the
+    /// id of their page.
+    fn has_page(&self, page: PipelineId) -> bool {
+        let known = self.known.read();
+        known.starters.contains_key(&page) || known.workers.contains(&page)
+    }
+
+    /// The same, also for a page that the browser does not know yet, or no longer.
+    fn is_from_here(&self, page: PipelineId) -> bool {
+        self.is_drawn_here(page) || self.has_page(page)
     }
 
     fn check_embedder_message(&self, message: &EmbedderMsg) -> bool {
@@ -770,7 +1160,33 @@ impl Rights {
                         InheritedAddresses::are_for(&message.url) &&
                             self.can_come_from(&ServoUrl::from_url(message.site.clone())))
             },
+            Capture(webview, origin, wish, _) => {
+                self.has_webview(*webview) &&
+                    self.can_have(origin) &&
+                    self.may_capture(*webview, origin, wish)
+            },
+            CaptureDevices(webview, origin, _) |
+            WatchCaptureDevices(webview, origin, _) |
+            CapturePermission(webview, origin, ..) |
+            OpenCalls(webview, origin, ..) |
+            SitePermission(Some(webview), origin, ..) |
             Passkey(webview, origin, ..) => self.has_webview(*webview) && self.can_have(origin),
+            // That of a service worker, which belongs to no tab.
+            SitePermission(None, origin, ..) => self.can_have(origin),
+            RequestPermission(webview, origin, feature, _) => {
+                let feature = matches!(feature, PermissionFeature::Geolocation)
+                    .then_some(FrameFeature::Geolocation);
+                self.has_webview(*webview) &&
+                    self.can_have(origin) &&
+                    self.may_use(*webview, origin, &[feature])
+            },
+            RequestGeolocationPosition(webview, origin, ..) |
+            StartGeolocationWatch(GeolocationWatchId { webview_id: webview, .. }, origin, ..) => {
+                self.has_webview(*webview) &&
+                    self.can_have(origin) &&
+                    self.may_use(*webview, origin, &[Some(FrameFeature::Geolocation)])
+            },
+            StopGeolocationWatch(watch) => self.has_webview(watch.webview_id),
             // A page process may read the clipboard only just after input in the very webview it
             // names, and only one of its own. An extension with `clipboardRead` may read it at any
             // time.
@@ -803,15 +1219,24 @@ impl Rights {
             GetClipboardFiles(webview, ..) => {
                 self.has_webview(*webview) && self.take_look(*webview)
             },
+            // Text with formats can hold more than the user sees, such as the addresses of links. So it
+            // also is only for the page that they paste into, once.
+            GetClipboardHtml(webview, ..) => {
+                self.has_webview(*webview) &&
+                    self.take_paste(*webview, |paste| &mut paste.can_have_html)
+            },
+            CheckSpelling(webview, words, _) => {
+                self.has_webview(*webview) && embedder_traits::spelling::may_ask(words)
+            },
             // All of these name a webview and either act on that tab (clipboard, dialogs, window
-            // geometry, print, cursor, favicon, title, fullscreen), ask the user something as that
+            // geometry, print, cursor, favicon, fullscreen), ask the user something as that
             // tab (permission, geolocation, bluetooth, passkey), or report for it. A page process
             // may only send them for a tab it owns, never another tab's — the event loop records a
             // process's webview before the process is told about the pipeline, so its own always
             // pass here.
             WorldDocumentClosed(webview, ..) |
             Status(webview, ..) |
-            ChangePageTitle(webview, ..) |
+            LinkToPrepare(webview, ..) |
             MoveTo(webview, ..) |
             ResizeTo(webview, ..) |
             ShowSimpleDialog(webview, ..) |
@@ -820,24 +1245,51 @@ impl Rights {
             CancelPasskey(webview) |
             HasOwnPasskeyDevice(webview, ..) |
             Print(webview) |
+            ProtectedMedia(webview, _) |
+            SmallWindow(webview, ..) |
             SetCursor(webview, ..) |
             SetFavicon(webview, ..) |
             GetWindowRect(webview, ..) |
             GetScreenMetrics(webview, ..) |
-            NotifyFullscreenStateChanged(webview, ..) |
             NotifyLoadStatusChanged(webview, ..) |
             GetSelectedBluetoothDevice(webview, ..) |
             PromptPermission(webview, ..) |
-            RequestPermission(webview, ..) |
-            RequestGeolocationPosition(webview, ..) |
-            InputEventsHandled(webview, ..) |
-            AccessibilityTreeUpdate(webview, ..) => self.has_webview(*webview),
-            // The webview is optional here; bind it to one of the process's own when present.
-            ShowNotification(Some(webview), ..) | ShowConsoleApiMessage(Some(webview), ..) => {
+            InputEventsHandled(webview, ..) => self.has_webview(*webview),
+            #[cfg(feature = "gamepad")]
+            PlayGamepadHapticEffect(webview, ..) | StopGamepadHapticEffect(webview, ..) => {
                 self.has_webview(*webview)
             },
-            OnDevtoolsStarted(..) | RequestDevtoolsConnection(_) => false,
-            _ => true,
+            // Files are asked for where they are read, see `check_file_picker`.
+            ShowEmbedderControl(_, _, EmbedderControlRequest::FilePicker { .. }) => false,
+            ShowEmbedderControl(control, ..) | HideEmbedderControl(control) => {
+                self.has_webview(control.webview_id) && self.is_drawn_here(control.pipeline_id)
+            },
+            // Its pages can always leave the full screen. They only get it if one of them may have it.
+            NotifyFullscreenStateChanged(webview, is_full) => {
+                self.has_webview(*webview) && (!is_full || self.may_fill_screen(*webview))
+            },
+            // Each page describes only itself.
+            AccessibilityTreeUpdate(webview, update, _) => {
+                let known = self.known.read();
+                let mut pages = known.starters.keys();
+                self.has_webview(*webview) &&
+                    pages.any(|page| TreeId::from(*page) == update.tree_id)
+            },
+            // The webview is optional here; bind it to one of the process's own when present.
+            ShowConsoleApiMessage(webview, ..) => webview.is_none_or(|webview| self.has_webview(webview)),
+            // The constellation speaks for service workers.
+            ShowNotification(webview, notification) => {
+                webview.is_some_and(|webview| self.has_webview(webview)) &&
+                    matches!(notification.origin, ImmutableOrigin::Tuple(..)) &&
+                    self.can_have(&notification.origin)
+            },
+            CloseNotification(webview, _) => {
+                webview.is_some_and(|webview| self.has_webview(webview))
+            },
+            FocusWebView(webview, is_for_worker) => !is_for_worker && self.has_webview(*webview),
+            OpenWindowForWorker(..) | Push(..) => false,
+            // The constellation tells titles, as it knows which page a tab shows.
+            ChangePageTitle(..) | OnDevtoolsStarted(..) | RequestDevtoolsConnection(_) => false,
         }
     }
 
@@ -856,44 +1308,230 @@ impl Rights {
     fn check_script_message(&self, message: &ScriptToConstellationMessage) -> bool {
         use ScriptToConstellationMessage as Message;
         match message {
-            Message::LoadUrl(load, ..) => self.check_load(load),
+            Message::LoadUrl(load, ..) | Message::NavigateWindow(_, load, ..) => {
+                self.check_load(load)
+            },
             Message::CreateAuxiliaryWebView(request) => self.check_load(&request.load_data),
-            Message::ScriptNewIFrame(IFrameLoadInfoWithData { load_data, .. }) => {
-                self.check_load(load_data)
+            Message::ScriptNewIFrame(IFrameLoadInfoWithData { info, load_data, .. }) => {
+                let frame = info.browsing_context_id.namespace_id;
+                frame == info.new_pipeline_id.namespace_id &&
+                    self.has_made(info.new_pipeline_id) &&
+                    self.check_load(load_data)
             },
             Message::ScriptLoadedURLInIFrame(IFrameLoadInfoWithData {
                 info, load_data, ..
             }) => {
-                self.take_frame_load(info.browsing_context_id, load_data) ||
-                    self.check_load(load_data)
+                self.has_made(info.new_pipeline_id) &&
+                    (self.take_frame_load(info.browsing_context_id, load_data) ||
+                        self.check_load(load_data))
             },
             Message::PostMessage { source_origin, .. } => self.can_have(source_origin),
-            Message::NewBroadcastChannelRouter(_, _, origin) |
-            Message::RemoveBroadcastChannelRouter(_, origin) |
-            Message::NewBroadcastChannelNameInRouter(_, _, origin) |
-            Message::RemoveBroadcastChannelNameInRouter(_, _, origin) => self.can_have(origin),
-            Message::ScheduleBroadcast(_, message) => self.can_have(&message.origin),
-            Message::SetFinalUrl(url) |
-            Message::NavigatedToFragment(url, _) |
-            Message::PushHistoryState(_, url) |
-            Message::ReplaceHistoryState(_, url) => self.can_be_at(url),
+            // `frame-ancestors` of the pages in its frames goes by it.
+            Message::DocumentOriginDetails(origin, _) => self.can_have(origin.immutable()),
+            Message::WebLocks(origin, ..) => self.can_have(origin),
+            // Each thread has one of these for its channels. Under the name of another's, the process
+            // would get what is for that one.
+            Message::NewBroadcastChannelRouter(router, _, origin) |
+            Message::RemoveBroadcastChannelRouter(router, origin) |
+            Message::NewBroadcastChannelNameInRouter(router, _, origin) |
+            Message::RemoveBroadcastChannelNameInRouter(router, _, origin) => {
+                self.is_own_name(router.namespace_id) && self.can_have(origin)
+            },
+            Message::ScheduleBroadcast(router, message) => {
+                self.is_own_name(router.namespace_id) && self.can_have(&message.origin)
+            },
+            Message::NewMessagePortRouter(router, _) |
+            Message::RemoveMessagePortRouter(router) |
+            Message::CompleteMessagePortTransfer(router, _) |
+            Message::MessagePortTransferResult(Some(router), ..) => {
+                self.is_own_name(router.namespace_id)
+            },
+            Message::NewMessagePort(router, port) => {
+                self.is_own_name(router.namespace_id) && self.is_own_name(port.namespace_id)
+            },
+            // Only for tests of the engine and the page about memory. It reaches all processes.
+            Message::TriggerGarbageCollection => {
+                matches!(self.kind, Kind::Browser(_)) || pref!(expose_servointernals_globally)
+            },
+            Message::SetFinalUrl(url) => self.can_be_at(url),
+            Message::NavigatedToFragment(state, url, ..) |
+            Message::PushHistoryState(state, url, ..) |
+            Message::ReplaceHistoryState(state, url, ..) => {
+                // What the browser says about the entry later names this again.
+                self.has_history_state(state) && self.can_be_at(url)
+            },
             Message::BroadcastStorageEvent(_, url, ..) => self.owns(url),
             Message::ReportMemory(_) => false,
-            // The process of a service worker has no checks yet.
-            Message::ServiceWorkerAlgorithm(_) => pref!(dom_serviceworker_enabled),
+            // The constellation goes by the place of the page itself, so that of the message does
+            // not matter.
+            Message::ServiceWorker(origin, ..) => {
+                pref!(dom_serviceworker_enabled) && self.can_have(origin)
+            },
+            // What else names a page, tab, frame or port is up to the constellation: see
+            // `names_own_pages` there, which a new message of that kind needs a line in.
             _ => true,
         }
     }
 
-    fn check_paint_message(&self, message: &PaintMessage) -> bool {
-        // The fonts of the computer come from the font service, by their paths.
-        !matches!(
-            message,
-            PaintMessage::AddSystemFont(..) |
-                PaintMessage::CollectMemoryReport(_) |
-                PaintMessage::NewWebRenderFrameReady(..) |
-                PaintMessage::SetFrameTreeForWebView(..)
-        )
+    /// A process may only change what its own pages show. The painter does not know who asks. Takes
+    /// out of the message what is about others.
+    fn check_paint_message(
+        &self,
+        message: &mut PaintMessage,
+        images: &WebRenderExternalImageIdManager,
+    ) -> bool {
+        use PaintMessage::*;
+        let keys = &self.keys;
+        match message {
+            PainterNote(note) => self.is_drawn_here(note.page()),
+            PipelineExited(webview, page, source) => {
+                *source == PipelineExitSource::Script && self.may_draw(*webview, *page)
+            },
+            SendInitialTransaction(webview, page) => self.may_draw_named(*webview, *page),
+            ScrollNodeByDelta(webview, page, _, node) => {
+                node.1 == *page && self.may_draw_named(*webview, *page)
+            },
+            SendDisplayList {
+                webview_id,
+                display_list_info,
+                ..
+            } => {
+                let page = display_list_info.pipeline_id;
+                let mut nodes = display_list_info.scroll_tree.nodes.iter();
+                self.may_draw_named(*webview_id, page) &&
+                    nodes.all(|node| node.external_id().is_none_or(|id| id.1 == page))
+            },
+            UpdateEpoch {
+                webview_id: webview,
+                pipeline_id: page,
+                ..
+            } |
+            VisibleAreaReport(webview, page, _) |
+            DelayNewFrameForCanvas(webview, page, ..) => self.may_draw(*webview, *page),
+            GenerateFrame(webviews) => {
+                webviews.retain(|webview| self.has_webview(*webview));
+                !webviews.is_empty()
+            },
+            ScrollViewportByDelta(webview, _) | Viewport(webview, _) => self.is_in(*webview),
+
+            // The painter notes whose the names are before the process gets them.
+            GenerateImageKey(.., whose) |
+            GenerateWebGLImageKey(.., whose) |
+            GenerateImageKeys(.., whose) => {
+                *whose = Some(keys.clone());
+                true
+            },
+            // These go to the page. That of another process must not use names of this one.
+            GenerateImageKeysForPipeline(webview, page, whose) => {
+                *whose = Some(keys.clone());
+                self.may_draw(*webview, *page)
+            },
+            TakeOverImage(key, proof) => {
+                if images.is_proof(key, *proof) {
+                    keys.add(key.0, key.1);
+                }
+                // The painter need not know.
+                true
+            },
+            UpdateImages(_, updates) => {
+                let count = updates.len();
+                updates.retain(|update| match update {
+                    ImageUpdate::AddImage(key, ..) |
+                    ImageUpdate::AddSnapshot(key) |
+                    ImageUpdate::DeleteImage(key) |
+                    ImageUpdate::DeleteSnapshot(key) |
+                    ImageUpdate::UpdateImage(key, ..) |
+                    ImageUpdate::UpdateImageForAnimation(key, _) => keys.has_image(key),
+                    ImageUpdate::Redraw => true,
+                });
+                if updates.len() < count {
+                    refuse(self, "an image of somebody else");
+                }
+                !updates.is_empty()
+            },
+
+            AddFont(_, font, ..) => keys.has(font.0, font.1),
+            // Those of the computer need not be added. They come from the font service.
+            AddFontInstance(_, instance, font, ..) => {
+                keys.has(instance.0, instance.1) && keys.has(font.0, font.1)
+            },
+            RemoveFonts(_, fonts, instances) => {
+                fonts.retain(|font| keys.has(font.0, font.1));
+                instances.retain(|instance| keys.has(instance.0, instance.1));
+                true
+            },
+
+            // What only the browser says. The fonts of the computer come from the font service, by
+            // their paths, and so do the names for others.
+            AddSystemFont(..) |
+            ChangeRunningAnimationsState(..) |
+            CollectMemoryReport(_) |
+            DrawingProcessEnded(..) |
+            GenerateFontKeys(..) |
+            NewWebRenderFrameReady(..) |
+            ScreenshotReadinessReponse(..) |
+            SetFrameTreeForWebView(..) |
+            SetThrottled(..) => false,
+        }
+    }
+
+    fn check_font_message(&self, message: &mut SystemFontServiceMessage) -> bool {
+        use SystemFontServiceMessage::*;
+        match message {
+            Exit(_) | CollectMemoryReport(_) => false,
+            // Those that pages load are not here.
+            GetFontInstance(_, font, ..) => matches!(font, FontIdentifier::Local(_)),
+            GetFontKey(_, answer) => {
+                self.note_answer(answer, |keys, font| keys.add(font.0, font.1))
+            },
+            GetFontInstanceKey(_, answer) => {
+                self.note_answer(answer, |keys, font| keys.add(font.0, font.1))
+            },
+            GetFontKeysBatch(.., answer) => {
+                self.note_answer(answer, |keys, (fonts, instances)| {
+                    fonts.iter().for_each(|font| keys.add(font.0, font.1));
+                    instances.iter().for_each(|font| keys.add(font.0, font.1));
+                })
+            },
+            GetFontTemplates(..) |
+            GetFontTemplatesBatch(..) |
+            GetFontData(..) |
+            GetFontWithCharacter(..) |
+            PrefetchFontKeys(_) |
+            Ping => true,
+        }
+    }
+
+    /// The process gets the answer only when `note` has seen it. Pages ask for many fonts at once,
+    /// so this is rare.
+    fn note_answer<T>(
+        &self,
+        answer: &mut GenericSender<T>,
+        note: impl Fn(&OwnKeys, &T) + Send + 'static,
+    ) -> bool
+    where
+        T: for<'de> Deserialize<'de> + Serialize + Send + 'static,
+    {
+        let Some((sender, receiver)) = generic_channel::channel() else {
+            return false;
+        };
+        let to = std::mem::replace(answer, sender);
+        let keys = self.keys.clone();
+        receiver.route_to(move |message| {
+            if let Ok(message) = message {
+                note(&keys, &message);
+                _ = to.send(message);
+            }
+        });
+        true
+    }
+
+    /// The same for a kind of names, of which each worker asks for one.
+    fn note_namespace(&self, PipelineNamespaceRequest(answer): &mut PipelineNamespaceRequest) -> bool {
+        let rights = self.clone();
+        self.note_answer(answer, move |_, namespace| {
+            rights.known.write().namespaces.insert(*namespace);
+        })
     }
 }
 
@@ -913,6 +1551,22 @@ pub(crate) fn is_question(message: &ScriptToConstellationMessage) -> bool {
             Message::GetDocumentOrigin(..) |
             Message::GetDocumentOriginDetails(..) |
             Message::IsCurrentlyFullyActive(..)
+    )
+}
+
+/// Whether a message does something to the tab that it names. It must come from a page of that tab
+/// then: one that the constellation doesn't know may be a worker, or is gone.
+pub(crate) fn is_about_tab(message: &ScriptToConstellationMessage) -> bool {
+    use ScriptToConstellationMessage as Message;
+    matches!(
+        message,
+        Message::CloseWindow(..) |
+            Message::DiscardTopLevelBrowsingContext |
+            Message::IFrameSizes(..) |
+            Message::MediaSessionEvent(..) |
+            Message::RefuseFocusOfFrame(..) |
+            Message::RespondToScreenshotReadinessRequest(..) |
+            Message::TraverseHistory(..)
     )
 }
 
@@ -1024,12 +1678,16 @@ pub(crate) fn font_service(
     service: SystemFontServiceProxySender,
     rights: &Rights,
 ) -> SystemFontServiceProxySender {
-    SystemFontServiceProxySender(checked(service.0, rights, |_, message| {
-        !matches!(
-            message,
-            SystemFontServiceMessage::Exit(_) | SystemFontServiceMessage::CollectMemoryReport(_)
-        )
+    SystemFontServiceProxySender(checked(service.0, rights, |rights, message| {
+        rights.check_font_message(message)
     }))
+}
+
+pub(crate) fn namespaces(
+    to: GenericSender<PipelineNamespaceRequest>,
+    rights: &Rights,
+) -> GenericSender<PipelineNamespaceRequest> {
+    checked(to, rights, |rights, request| rights.note_namespace(request))
 }
 
 /// These messages go straight to the constellation, without passing through another channel.
@@ -1044,10 +1702,23 @@ pub(crate) fn constellation(
         move |message: Result<(_, _, ScriptToConstellationMessage), SendError>| {
             match &message {
                 Ok((_, _, ScriptToConstellationMessage::StoreMachineCode(code))) => {
-                    return rights.store_code(code);
+                    return rights.store_code(&code.all, code.lasting.as_deref(), code.cost);
                 },
                 Ok((_, _, ScriptToConstellationMessage::GetMachineCode(answer))) => {
-                    _ = answer.send(rights.stored_code());
+                    // Before there is a thread for it: a process could have us start any number.
+                    if !rights.may_ask_for_code() {
+                        _ = answer.send(Default::default());
+                        return;
+                    }
+                    let (rights, answer) = (rights.clone(), answer.clone());
+                    let give = move || _ = answer.send(rights.stored_code());
+                    // Other messages of page processes come over the same thread. Without this one
+                    // the process gets no answer, which it takes for nothing.
+                    if code_files::is_on() {
+                        _ = std::thread::Builder::new().name("Kept machine code".into()).spawn(give);
+                    } else {
+                        give();
+                    }
                     return;
                 },
                 Ok((webview, _, message @ ScriptToConstellationMessage::InputEventsHandled(_)))
@@ -1075,21 +1746,30 @@ pub(crate) fn embedder(
     ScriptToEmbedderChan::with_check(to, waker, move |message| {
         let is_allowed = rights.check_embedder_message(message);
         if !is_allowed {
+            // The page waits for it.
+            if let EmbedderMsg::GetClipboardText(_, answer) = message {
+                _ = answer.send(Err("not allowed".into()));
+            }
             refuse(&rights, message.into());
         }
         is_allowed
     })
 }
 
-pub(crate) fn painter(to: &PaintProxy, rights: &Rights) -> CrossProcessPaintApi {
+pub(crate) fn painter(
+    to: &PaintProxy,
+    images: &WebRenderExternalImageIdManager,
+    rights: &Rights,
+) -> CrossProcessPaintApi {
+    let images = images.clone();
     let sender = to.sender.clone();
     let waker = to.event_loop_waker.clone_box();
     let rights = rights.clone();
-    let callback = GenericCallback::new(move |message| {
-        if let Ok(message) = &message &&
-            !rights.check_paint_message(message)
+    let callback = GenericCallback::new(move |mut message| {
+        if let Ok(message) = &mut message &&
+            !rights.check_paint_message(message, &images)
         {
-            return refuse(&rights, message.into());
+            return refuse(&rights, (&*message).into());
         }
         _ = sender.send(message);
         waker.wake();
@@ -1148,18 +1828,25 @@ fn was_there_input(webview: WebViewId, time: Duration) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use embedder_traits::ClipboardPicture;
+    use embedder_traits::{ClipboardPicture, EmbedderControlId, PipelineRect, TooltipRequest};
     use embedder_traits::extension_clipboard::{ClipboardAccess, set_clipboard_access};
+    use embedder_traits::painter_notes::PainterNote;
+    use embedder_traits::frame_features::DeclaredFeatures;
     use net_traits::blob_url_store::UrlWithBlobClaim;
     use net_traits::request::{InsecureRequestsPolicy, RequestClient};
+    use paint_api::display_list::{AxesScrollSensitivity, PaintDisplayListInfo, ScrollType};
+    use paint_api::{Drawer, SerializableDisplayListPayload};
     use servo_base::cross_process_instant::CrossProcessInstant;
     use servo_base::id::{
-        PipelineNamespace, PipelineNamespaceId, TEST_BROWSING_CONTEXT_ID, TEST_NAMESPACE, TEST_PIPELINE_ID,
-        TEST_WEBVIEW_ID,
+        BroadcastChannelRouterId, CookieStoreId, Index, MessagePortId, MessagePortRouterId,
+        PainterId, PipelineNamespace, PipelineNamespaceId, TEST_BROWSING_CONTEXT_ID,
+        TEST_NAMESPACE, TEST_PIPELINE_ID,
     };
     use servo_url::MutableOrigin;
     // Has the list of domains.
     use servo_default_resources as _;
+    use storage_traits::cache_storage::CacheOperation;
+    use webrender_api::{ExternalScrollId, FontInstanceKey, FontKey, IdNamespace, ImageKey};
 
     use super::*;
 
@@ -1184,7 +1871,7 @@ mod tests {
     /// A process that has just got this page.
     fn process(load: &LoadData) -> Rights {
         let rights = Rights::for_url(&load.url);
-        rights.add_page(TEST_PIPELINE_ID, load);
+        rights.add_page(TEST_PIPELINE_ID, TEST_WEBVIEW_ID, load);
         rights
     }
 
@@ -1204,6 +1891,110 @@ mod tests {
     }
 
     #[test]
+    fn pages_do_not_ask_for_the_browser() {
+        let rights = process_at("https://www.a.com/");
+        let mut request = request("https://www.a.com/", "https://www.a.com/x.js");
+        request.is_browsers_own = true;
+        assert!(rights.check_request(&mut request));
+        assert!(!request.is_browsers_own);
+    }
+
+    /// Only then the network code knows that it may not go to an address without encryption.
+    #[test]
+    fn pages_in_frames_are_loaded_for_frames() {
+        let asked = |load| {
+            let mut request =
+                page_request("https://a.com/", "https://a.com/").destination(Destination::Document);
+            assert!(process(&load).check_request(&mut request));
+            request.destination
+        };
+        let mut load = load("https://a.com/");
+        assert_eq!(asked(load.clone()), Destination::Document);
+        load.parent_place = Some(FramePlace::of_page(&url("https://b.com/").origin(), None));
+        assert_eq!(asked(load), Destination::IFrame);
+    }
+
+    #[test]
+    fn requests_are_for_their_own_tab() {
+        let rights = process_at("https://www.a.com/");
+        PipelineNamespace::install(PipelineNamespaceId(80));
+        let [own, other] = [(); 2].map(|()| WebViewId::new(PainterId::next()));
+        rights.note_webview(own);
+        for (tab, expected) in [(own, Some(own)), (other, None)] {
+            let mut request = request("https://www.a.com/", "https://www.a.com/x.js");
+            request.target_webview_id = Some(tab);
+            assert!(rights.check_request(&mut request));
+            assert_eq!(request.target_webview_id, expected);
+        }
+    }
+
+    #[test]
+    fn requests_of_service_workers_are_their_own() {
+        let rights = process_at("https://www.a.com/");
+        PipelineNamespace::install(PipelineNamespaceId(79));
+        let worker = PipelineId::new();
+        let origin = url("https://www.a.com/").origin();
+        let place = FramePlace::of_page(&origin, None);
+        service_workers::set_running(
+            worker,
+            service_workers::Running {
+                origin,
+                place,
+                scripts: Default::default(),
+                may_be_cached: false,
+            },
+        );
+        let asks = || {
+            let mut request =
+                request("https://www.a.com/", "https://www.a.com/x.js").pipeline_id(Some(worker));
+            rights.check_request(&mut request)
+        };
+        // Even one of the same site cannot get at the stored scripts of another process's worker.
+        assert!(!asks());
+        rights.add_worker(worker);
+        assert!(asks() && rights.has_page(worker));
+        rights.remove_worker(worker);
+        assert!(!asks());
+        service_workers::forget(worker);
+        assert!(asks());
+    }
+
+    #[test]
+    fn caches_are_for_the_page_that_asks() {
+        let rights = process_at("https://www.a.com/");
+        let check = |from: &str, tab: &str, client: PipelineId| {
+            let origin = url(from).origin();
+            let tab = FramePlace::of_page(&url(tab).origin(), None);
+            let (sender, answers) = std::sync::mpsc::channel();
+            let mut message = CacheStorageThreadMessage::Operation {
+                place: FramePlace::of_page(&origin, Some(&tab)),
+                origin,
+                client,
+                number: 3,
+                operation: CacheOperation::CacheNames,
+                callback: GenericCallback::new_in_process(move |answer| {
+                    let _ = sender.send(answer);
+                }),
+            };
+            let is_right = rights.check_caches(&mut message);
+            // Nobody has to wait for ever.
+            assert_eq!(is_right, answers.try_recv().is_err());
+            let CacheStorageThreadMessage::Operation { place, .. } = message else {
+                unreachable!()
+            };
+            (is_right, place.top)
+        };
+        let page = TEST_PIPELINE_ID;
+        assert!(check("https://www.a.com/", "https://a.com/", page).0);
+        assert!(!check("https://b.com/", "https://b.com/", page).0);
+        PipelineNamespace::install(PipelineNamespaceId(78));
+        assert!(!check("https://www.a.com/", "https://a.com/", PipelineId::new()).0);
+        // It has no page in a tab of this one, so the place counts for nobody.
+        let (is_right, top) = check("https://www.a.com/", "https://b.com/", page);
+        assert!(is_right && matches!(top, ImmutableOrigin::Opaque(_)));
+    }
+
+    #[test]
     fn processes_are_for_the_kind_of_their_first_address() {
         assert_eq!(process_at("https://a.com/").kind, Kind::Web);
         assert_eq!(process_at("about:blank").kind, Kind::Web);
@@ -1212,6 +2003,17 @@ mod tests {
             process_at("chrome-extension://abc/a.html").kind,
             Kind::Extension("abc".into())
         );
+    }
+
+    #[test]
+    fn own_pages_are_apart() {
+        let reader = process_at("sanderling://reader/?https://a.com/");
+        assert!(reader.can_be_at(&url("sanderling://reader/page.js")));
+        assert!(reader.may_load(&url("sanderling://reader/_ask?1")));
+        assert!(reader.may_load(&url("https://a.com/bird.png")));
+        let settings = url("sanderling://settings/_ask?1");
+        assert!(!reader.can_be_at(&settings) && !reader.may_load(&settings));
+        assert!(!reader.can_have(&settings.origin()));
     }
 
     #[test]
@@ -1243,9 +2045,31 @@ mod tests {
         // Clones know of later sites.
         PipelineNamespace::install(TEST_NAMESPACE);
         let clone = rights.clone();
-        rights.add_page(PipelineId::new(), &load("http://127.0.0.1:1/"));
+        rights.add_page(PipelineId::new(), TEST_WEBVIEW_ID, &load("http://127.0.0.1:1/"));
         assert!(clone.owns(&url("http://127.0.0.1:2/")));
         assert!(!clone.owns(&url("http://localhost/")));
+    }
+
+    #[test]
+    fn two_sites_never_share_a_process() {
+        let sandboxed = |address: &str| {
+            let mut load = load(address);
+            load.creation_sandboxing_flag_set =
+                SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG;
+            load
+        };
+        let rights = process_at("https://www.a.com/");
+        for own in ["https://a.com/x", "http://b.a.com:8000/", "about:blank"] {
+            assert!(rights.has_room_for(&load(own)), "{own}");
+        }
+        assert!(rights.has_room_for(&load_from("https://a.com/", "about:srcdoc")));
+        assert!(!rights.has_room_for(&load("https://b.com/")));
+        assert!(!rights.has_room_for(&load_from("https://b.com/", "about:blank")));
+        assert!(!rights.has_room_for(&sandboxed("https://a.com/")));
+        assert!(process_at("about:blank").has_room_for(&load("https://b.com/")));
+        let rights = process(&sandboxed("https://a.com/"));
+        assert!(!rights.has_room_for(&load("https://a.com/")));
+        assert!(!rights.has_room_for(&sandboxed("https://b.com/")));
     }
 
     #[test]
@@ -1254,7 +2078,7 @@ mod tests {
         let site = |rights: &Rights| rights.code_site().map(|site| site.to_string());
         let with = |first: &str, second: LoadData| {
             let rights = process_at(first);
-            rights.add_page(PipelineId::new(), &second);
+            rights.add_page(PipelineId::new(), TEST_WEBVIEW_ID, &second);
             site(&rights)
         };
         assert_eq!(
@@ -1315,22 +2139,60 @@ mod tests {
             "https://two.test/",
         ]
         .map(process_at);
-        assert!(first.stored_code().is_none());
-        first.store_code(&[1, 2]);
+        assert!(first.stored_code().code.is_none());
+        first.store_code(&[1, 2], None, 0);
         // Too soon.
-        first.store_code(&[3]);
-        assert_eq!(*second.stored_code().unwrap(), [1, 2]);
-        assert!(second.stored_code().is_none(), "it can ask once");
-        assert!(other.stored_code().is_none());
+        first.store_code(&[3], None, 0);
+        assert_eq!(*second.stored_code().code.unwrap(), [1, 2]);
+        assert!(second.may_ask_for_code());
+        assert!(!second.may_ask_for_code(), "it can ask once");
+        assert!(other.stored_code().code.is_none());
         let third = || process_at("https://one.test/");
         // The first process got nothing from here, so that this cannot be why it crashed.
         first.note_crash();
-        assert!(third().stored_code().is_some());
+        assert!(third().stored_code().code.is_some());
         second.note_crash();
-        assert!(third().stored_code().is_none());
+        assert!(third().stored_code().code.is_none());
         first.known.write().code.stored = None;
-        first.store_code(&[1, 2]);
-        assert!(third().stored_code().is_none());
+        first.store_code(&[1, 2], None, 0);
+        assert!(third().stored_code().code.is_none());
+    }
+
+    #[test]
+    fn code_that_was_given_keeps_its_day() {
+        PipelineNamespace::install(TEST_NAMESPACE);
+        let process = || process_at("https://line.test/");
+        let place = process().code_place().unwrap();
+        let day = || code_store::get(&place).map(|(_, day)| day);
+        code_store::put(place.clone(), &[1], Day::ago(13), code_files::epoch());
+        let given = process();
+        assert!(given.stored_code().code.is_some());
+        given.store_code(&[1, 2], None, 0);
+        assert_eq!(day(), Some(Day::ago(13)));
+        // Two days later there is nothing, and what the process stores is not taken either.
+        given.known.write().code.line = Some(Day::ago(15));
+        given.known.write().code.stored = None;
+        given.store_code(&[1, 2, 3], None, 0);
+        assert_eq!(*process().stored_code().code.unwrap(), [1, 2]);
+        let new = process_at("https://new-line.test/");
+        assert!(new.stored_code().code.is_none());
+        new.store_code(&[1], None, 0);
+        let place = new.code_place().unwrap();
+        assert_eq!(code_store::get(&place).unwrap().1, Day::today());
+    }
+
+    #[test]
+    fn a_frame_elsewhere_leaves_nothing_for_the_tabs_of_its_site() {
+        PipelineNamespace::install(TEST_NAMESPACE);
+        let process = || process_at("https://framed.test/");
+        let in_frame = || {
+            let rights = process();
+            rights.known.write().code.is_fleeting = true;
+            rights
+        };
+        in_frame().store_code(&[1], None, 0);
+        assert!(process().stored_code().code.is_none());
+        assert_eq!(*in_frame().stored_code().code.unwrap(), [1]);
     }
 
     #[test]
@@ -1357,6 +2219,15 @@ mod tests {
     fn processes_say_for_their_own_tabs_that_the_mouse_has_left_a_link() {
         let rights = process_at("https://a.com/");
         let mut message = CoreResourceMsg::LeaveLink(TEST_WEBVIEW_ID, CrossProcessInstant::now());
+        assert!(!rights.check_resource_message(&mut message));
+        rights.note_webview(TEST_WEBVIEW_ID);
+        assert!(rights.check_resource_message(&mut message));
+    }
+
+    #[test]
+    fn processes_give_up_their_own_prepared_pages_only() {
+        let rights = process_at("https://a.com/");
+        let mut message = CoreResourceMsg::GiveUpPrepared(TEST_WEBVIEW_ID);
         assert!(!rights.check_resource_message(&mut message));
         rights.note_webview(TEST_WEBVIEW_ID);
         assert!(rights.check_resource_message(&mut message));
@@ -1537,18 +2408,114 @@ mod tests {
         let ask = |address| {
             let (sender, _receiver) = generic_channel::channel().unwrap();
             let place = FramePlace::of_page(&url("https://b.com/").origin(), None);
-            CoreResourceMsg::GetCookieStringForUrl(url(address), sender, CookieSource::HTTP, place)
+            CoreResourceMsg::GetCookieStringForUrl(
+                url(address),
+                sender,
+                CookieSource::HTTP,
+                place,
+                TEST_WEBVIEW_ID,
+            )
         };
         assert!(!rights.check_resource_message(&mut ask("https://b.com/")));
         let mut message = ask("https://a.com/");
         assert!(rights.check_resource_message(&mut message));
-        let CoreResourceMsg::GetCookieStringForUrl(_, _, source, place) = message else {
+        let CoreResourceMsg::GetCookieStringForUrl(_, _, source, place, _) = message else {
             unreachable!()
         };
         // Not those for the network.
         assert!(matches!(source, CookieSource::NonHTTP));
         // It has said that it is in a tab of another site as if it were part of that.
         assert!(place.is_foreign);
+    }
+
+    #[test]
+    fn processes_know_only_the_tabs_they_are_in() {
+        let top = |address: &str| url(address).origin();
+        let mut framed = load("https://a.com/");
+        framed.parent_place = Some(FramePlace::of_page(&top("https://news.b.com/"), None));
+        let rights = process(&framed);
+        let checked = |address: &str| {
+            let mut place = FramePlace::of_page(&top(address), None);
+            rights.check_place(&mut place);
+            (place.top == top(address), place.is_foreign)
+        };
+        assert_eq!(checked("https://a.com/"), (true, false));
+        assert_eq!(checked("https://b.com/"), (true, true));
+        assert_eq!(checked("https://c.com/"), (false, true));
+        assert_eq!(checked("chrome-extension://abcdefghijklmnopabcdefghijklmnop/"), (false, true));
+    }
+
+    #[test]
+    fn frames_only_capture_what_they_are_allowed() {
+        use embedder_traits::capture::{AudioWish, VideoWish};
+
+        let top = url("https://b.com/").origin();
+        let framed = |allow| {
+            let mut load = load("https://a.com/");
+            load.parent_place = Some(FramePlace::of_page(&top, None));
+            let own = load.url.origin();
+            let features = FrameFeatures::for_frame(allow, &own, &top, None, &Default::default());
+            load.frame_features = Some(features);
+            let rights = process(&load);
+            rights.note_webview(TEST_WEBVIEW_ID);
+            rights
+        };
+        let camera = CaptureWish::Devices { audio: None, video: Some(VideoWish::default()) };
+        let both = CaptureWish::Devices {
+            audio: Some(AudioWish::default()),
+            video: Some(VideoWish::default()),
+        };
+        let screen = CaptureWish::Screen(VideoWish::default());
+        let own = url("https://a.com/").origin();
+        let may = |rights: &Rights, wish: &CaptureWish| {
+            let (callback, _receiver) = GenericCallback::new_blocking().unwrap();
+            let message =
+                EmbedderMsg::Capture(TEST_WEBVIEW_ID, own.clone(), Box::new(wish.clone()), callback);
+            rights.check_embedder_message(&message)
+        };
+        assert!(!may(&framed(""), &camera));
+        assert!(may(&framed("camera"), &camera));
+        assert!(!may(&framed("camera"), &both));
+        assert!(!may(&framed("camera; microphone"), &screen));
+        assert!(may(&framed("camera; microphone; display-capture"), &both));
+        // The same site has a tab too, but another one.
+        let rights = framed("");
+        PipelineNamespace::install(TEST_NAMESPACE);
+        rights.add_page(PipelineId::new(), WebViewId::new(PainterId::next()), &load("https://a.com/"));
+        assert!(!may(&rights, &camera));
+        rights.add_page(PipelineId::new(), TEST_WEBVIEW_ID, &load("https://a.com/"));
+        assert!(may(&rights, &camera));
+    }
+
+    #[test]
+    fn frames_only_fill_the_screen_if_they_are_allowed() {
+        let top = url("https://b.com/").origin();
+        let framed = |allow, header| {
+            let mut load = load("https://a.com/");
+            load.parent_place = Some(FramePlace::of_page(&top, None));
+            let own = load.url.origin();
+            let declared = DeclaredFeatures::parse(header, &top);
+            load.frame_features =
+                Some(FrameFeatures::for_frame(allow, &own, &top, None, &declared));
+            let rights = process(&load);
+            rights.note_webview(TEST_WEBVIEW_ID);
+            rights
+        };
+        let may = |rights: &Rights, is_full| {
+            let message = EmbedderMsg::NotifyFullscreenStateChanged(TEST_WEBVIEW_ID, is_full);
+            rights.check_embedder_message(&message)
+        };
+        assert!(!may(&framed("", ""), true));
+        assert!(may(&framed("", ""), false));
+        assert!(may(&framed("fullscreen", ""), true));
+        assert!(may(&framed("fullscreen *", ""), true));
+        assert!(!may(&framed("fullscreen *", "fullscreen=()"), true));
+        assert!(!may(&framed("fullscreen 'none'", ""), true));
+        assert!(!may(&framed("fullscreen https://c.com", ""), true));
+        // The page of the tab itself.
+        let rights = process(&load("https://a.com/"));
+        rights.note_webview(TEST_WEBVIEW_ID);
+        assert!(may(&rights, true));
     }
 
     #[test]
@@ -1604,8 +2571,6 @@ mod tests {
 
     #[test]
     fn clipboard_activation_is_per_webview() {
-        use servo_base::id::TEST_WEBVIEW_ID;
-
         PipelineNamespace::install(TEST_NAMESPACE);
         let typed_in = TEST_WEBVIEW_ID;
         let other = WebViewId::mock_for_testing(BrowsingContextId::new());
@@ -1648,12 +2613,37 @@ mod tests {
         assert!(!rights.check_embedder_message(&files(other)));
         assert!(rights.take_paste(other, |paste| &mut paste.can_have_files));
         assert!(!rights.take_paste(other, |paste| &mut paste.can_have_files));
+        // The same goes for the HTML. Typing alone is not enough, as it is for the text.
+        let html = |webview| {
+            let (callback, _receiver) = GenericCallback::new_blocking().unwrap();
+            EmbedderMsg::GetClipboardHtml(webview, callback)
+        };
+        assert!(rights.check_embedder_message(&html(other)));
+        assert!(!rights.check_embedder_message(&html(other)));
         // Not in a tab where it has no page.
         rights.note_paste(typed_in);
         assert!(!rights.check_embedder_message(&files(typed_in)));
+        assert!(!rights.check_embedder_message(&html(typed_in)));
         // After the tab closes its input no longer authorizes a read.
         forget_input(other);
         assert!(!rights.check_embedder_message(&clipboard(other)));
+
+        // The page that waits gets an answer all the same.
+        struct NoWaker;
+        impl EventLoopWaker for NoWaker {
+            fn clone_box(&self) -> Box<dyn EventLoopWaker> {
+                Box::new(NoWaker)
+            }
+
+            fn wake(&self) {}
+        }
+        let (to_browser, browser) = crossbeam_channel::unbounded();
+        let page = embedder(to_browser, Box::new(NoWaker), &rights);
+        let (callback, answer) = GenericCallback::new_blocking().unwrap();
+        page.send(EmbedderMsg::GetClipboardText(other, callback))
+            .unwrap();
+        assert!(answer.recv().unwrap().is_err());
+        assert!(browser.try_recv().is_err());
     }
 
     // Neither the page nor its process decides about the permissions of an extension.
@@ -1802,5 +2792,314 @@ mod tests {
         assert!(!rights.check_file_picker(tab, &mut picker()));
         assert!(rights.check_embedder_message(&look()));
         assert!(rights.check_file_picker(tab, &mut picker()));
+    }
+
+    /// A process with [`TEST_PIPELINE_ID`], and pages with other names that it does not have.
+    fn drawing_process() -> (Rights, [PipelineId; 2], WebViewId) {
+        let rights = process_at("https://www.a.com/");
+        rights.note_webview(TEST_WEBVIEW_ID);
+        PipelineNamespace::install(PipelineNamespaceId(TEST_NAMESPACE.0 + 3));
+        let others = [PipelineId::new(), PipelineId::new()];
+        (rights, others, WebViewId::new(PainterId::next()))
+    }
+
+    fn may_say(rights: &Rights, mut message: PaintMessage) -> bool {
+        rights.check_paint_message(&mut message, &WebRenderExternalImageIdManager::default())
+    }
+
+    #[test]
+    fn processes_draw_only_their_own_pages() {
+        let (rights, [other, another], other_tab) = drawing_process();
+        let (own, tab) = (TEST_PIPELINE_ID, TEST_WEBVIEW_ID);
+        let scrolled = Default::default;
+        let list = |tab, page: PipelineId, whose_node: PipelineId| {
+            let (size, rect) = (Default::default(), Default::default());
+            let epoch = Default::default();
+            let axes = AxesScrollSensitivity { x: ScrollType::Script, y: ScrollType::Script };
+            let mut list = PaintDisplayListInfo::new(size, rect, whose_node.into(), epoch, axes, true);
+            list.pipeline_id = page.into();
+            PaintMessage::SendDisplayList {
+                webview_id: tab,
+                display_list_descriptor: Default::default(),
+                display_list_info: Box::new(list),
+                display_list_data: SerializableDisplayListPayload {
+                    items_data: Vec::new(),
+                    spatial_tree: Vec::new(),
+                },
+            }
+        };
+        let node = |page: PipelineId| ExternalScrollId(7, page.into());
+        // Each with the tab, the page, and the page that a part of it belongs to.
+        let messages: [&dyn Fn(WebViewId, PipelineId) -> PaintMessage; 8] = [
+            &|tab, page| list(tab, page, page),
+            &|tab, page| PaintMessage::SendInitialTransaction(tab, page.into()),
+            &|tab, page| PaintMessage::PipelineExited(tab, page, PipelineExitSource::Script),
+            &|tab, page| PaintMessage::ScrollNodeByDelta(tab, page.into(), scrolled(), node(page)),
+            &|tab, page| PaintMessage::UpdateEpoch {
+                webview_id: tab,
+                pipeline_id: page,
+                epoch: Default::default(),
+            },
+            &|tab, page| {
+                PaintMessage::DelayNewFrameForCanvas(tab, page, Default::default(), Vec::new())
+            },
+            &|tab, page| PaintMessage::GenerateImageKeysForPipeline(tab, page, None),
+            &|_, page| PaintMessage::PainterNote(PainterNote::RemoveOpacities(page)),
+        ];
+        for message in messages {
+            let name = format!("{:?}", message(tab, own));
+            assert!(may_say(&rights, message(tab, own)), "{name} of its own page");
+            assert!(!may_say(&rights, message(tab, other)), "{name} of another page");
+            if name != "PainterNote" {
+                assert!(!may_say(&rights, message(other_tab, own)), "{name} in another tab");
+            }
+        }
+        assert!(!may_say(&rights, list(tab, own, other)), "it would scroll another page");
+        let scroll = PaintMessage::ScrollNodeByDelta(tab, own.into(), scrolled(), node(other));
+        assert!(!may_say(&rights, scroll));
+        let nobody = WebRenderPipelineId(own.namespace_id.0, 0);
+        assert!(!may_say(&rights, PaintMessage::SendInitialTransaction(tab, nobody)));
+
+        // The painter hears of a page after its end, too. The process is no longer in the tab then.
+        let zoom = || PaintMessage::Viewport(tab, Default::default());
+        assert!(may_say(&rights, zoom()));
+        rights.remove_page(own);
+        assert!(may_say(&rights, list(tab, own, own)));
+        assert!(!may_say(&rights, zoom()));
+
+        // It makes the pages of frames itself, until they go to another process.
+        rights.set_namespace(other.namespace_id);
+        assert!(may_say(&rights, list(tab, other, other)));
+        rights.note_page_elsewhere(other);
+        assert!(!may_say(&rights, list(tab, other, other)));
+        assert!(may_say(&rights, list(tab, another, another)));
+        rights.note_page(other, tab);
+        assert!(may_say(&rights, list(tab, other, other)), "it has come back");
+    }
+
+    #[test]
+    fn processes_use_only_names_that_they_have_made() {
+        let (rights, [other_page, _], other_tab) = drawing_process();
+        rights.set_namespace(TEST_NAMESPACE);
+        let (own, other) = (TEST_NAMESPACE, other_page.namespace_id);
+        // A worker of the process has names of another kind.
+        let worker = PipelineNamespaceId(other.0 + 1);
+        rights.known.write().namespaces.insert(worker);
+        let state = |namespace_id| HistoryStateId { namespace_id, index: Index::new(1).unwrap() };
+        let store = |namespace_id| CookieStoreId { namespace_id, index: Index::new(1).unwrap() };
+        let router = |namespace_id| MessagePortRouterId { namespace_id, index: Index::new(1).unwrap() };
+        let channels = |namespace_id| BroadcastChannelRouterId { namespace_id, index: Index::new(1).unwrap() };
+        let port = |namespace_id| MessagePortId { namespace_id, index: Index::new(1).unwrap() };
+        let here = || url("https://www.a.com/");
+        let place = || FramePlace { top: here().origin(), is_foreign: false };
+
+        let may = |mut message| rights.check_resource_message(&mut message);
+        let (sender, _receiver) = generic_channel::channel().unwrap();
+        let ask = |space| CoreResourceMsg::GetHistoryState(state(space), sender.clone());
+        for (space, is_right) in [(own, true), (worker, true), (other, false)] {
+            assert_eq!(may(ask(space)), is_right);
+            assert_eq!(may(CoreResourceMsg::SetHistoryState(state(space), Vec::new())), is_right);
+            assert_eq!(may(CoreResourceMsg::RemoveHistoryStates(vec![state(space)])), is_right);
+            assert_eq!(may(CoreResourceMsg::RemoveCookieListener(store(space))), is_right);
+            let cookies =
+                CoreResourceMsg::GetAllCookieDataForUrlAsync(store(space), here(), None, place());
+            assert_eq!(may(cookies), is_right);
+            let may = |message| rights.check_script_message(&message);
+            use ScriptToConstellationMessage as Message;
+            assert_eq!(may(Message::RemoveMessagePortRouter(router(space))), is_right);
+            assert_eq!(may(Message::NewMessagePort(router(own), port(space))), is_right);
+            assert_eq!(may(Message::NewMessagePort(router(space), port(own))), is_right);
+            let complete = Message::CompleteMessagePortTransfer(router(space), vec![port(other)]);
+            assert_eq!(may(complete), is_right);
+            let leave = Message::RemoveBroadcastChannelRouter(channels(space), here().origin());
+            assert_eq!(may(leave), is_right);
+        }
+
+        // Of several, only its own are deleted.
+        let mut message = CoreResourceMsg::RemoveHistoryStates(vec![state(other), state(own)]);
+        assert!(rights.check_resource_message(&mut message));
+        assert!(matches!(&message, CoreResourceMsg::RemoveHistoryStates(left) if left[..] == [state(own)]));
+
+        // The tab has come back to what a page of another process has left.
+        rights.note_history_states(&Some(state(other)));
+        assert!(may(ask(other)));
+
+        // What the browser counts for a page.
+        let (sender, _receiver) = generic_channel::channel().unwrap();
+        let count =
+            |page| CoreResourceMsg::TotalSizeOfInFlightKeepAliveRecords(page, sender.clone());
+        assert!(may(count(TEST_PIPELINE_ID)) && !may(count(other_page)));
+
+        // Each tab has a session of its own, and all share the rest.
+        let may = |message| rights.check_local_storage(&message);
+        let (sender, _receiver) = generic_channel::channel().unwrap();
+        for (kind, tab, is_right) in [
+            (WebStorageType::Session, TEST_WEBVIEW_ID, true),
+            (WebStorageType::Session, other_tab, false),
+            (WebStorageType::Local, other_tab, true),
+        ] {
+            let origin = here().origin();
+            let length = WebStorageThreadMsg::Length(sender.clone(), kind, tab, origin);
+            assert_eq!(may(length), is_right, "{kind:?}");
+        }
+        let (sender, _receiver) = generic_channel::channel().unwrap();
+        let copy = |src, dest| WebStorageThreadMsg::Clone { sender: sender.clone(), src, dest };
+        assert!(may(copy(TEST_WEBVIEW_ID, TEST_WEBVIEW_ID)));
+        assert!(!may(copy(other_tab, TEST_WEBVIEW_ID)) && !may(copy(TEST_WEBVIEW_ID, other_tab)));
+    }
+
+    #[test]
+    fn processes_say_nothing_that_would_end_the_browser() {
+        let (rights, [other_page, _], other_tab) = drawing_process();
+        let may = |message| rights.check_embedder_message(&message);
+        let control = |webview_id, pipeline_id| EmbedderControlId {
+            webview_id,
+            pipeline_id,
+            index: Default::default(),
+        };
+        let (tab, page) = (TEST_WEBVIEW_ID, TEST_PIPELINE_ID);
+        let rect = || PipelineRect { pipeline_id: page, rect: Default::default() };
+        for (control, is_right) in [
+            (control(tab, page), true),
+            (control(tab, other_page), false),
+            (control(other_tab, page), false),
+        ] {
+            assert_eq!(may(EmbedderMsg::HideEmbedderControl(control)), is_right);
+            let tip = TooltipRequest { text: String::new() };
+            let tip = EmbedderControlRequest::Tooltip(tip);
+            let show = EmbedderMsg::ShowEmbedderControl(control, rect(), tip);
+            assert_eq!(may(show), is_right);
+        }
+        let files = EmbedderControlRequest::FilePicker(FilePickerRequest {
+            origin: url("https://www.a.com/").origin(),
+            current_paths: Vec::new(),
+            filter_patterns: Vec::new(),
+            allow_select_multiple: true,
+            accept_current_paths_for_testing: false,
+            select_directory: false,
+            is_drop: false,
+            is_paste: false,
+        });
+        let show = EmbedderMsg::ShowEmbedderControl(control(tab, page), rect(), files);
+        assert!(!may(show));
+
+        let (sender, _receiver) = generic_channel::channel().unwrap();
+        for font in [
+            FontIdentifier::Web(url("https://www.a.com/font")),
+            FontIdentifier::ArrayBuffer(Default::default()),
+        ] {
+            let painter = PainterId::from(tab);
+            let (size, flags) = (Default::default(), Default::default());
+            let options = Default::default();
+            let mut message = SystemFontServiceMessage::GetFontInstance(
+                painter, font, size, flags, options, Vec::new(), sender.clone(),
+            );
+            assert!(!rights.check_font_message(&mut message));
+        }
+
+        // A request that outlives its page is counted for that one.
+        for (page, is_sent) in [(None, true), (Some(page), true), (Some(other_page), false)] {
+            let mut request = request("https://www.a.com/", "https://www.a.com/").pipeline_id(page);
+            request.keep_alive = true;
+            assert_eq!(rights.check_request(&mut request), is_sent);
+            assert_eq!(request.keep_alive, page.is_some());
+        }
+        let collect = ScriptToConstellationMessage::TriggerGarbageCollection;
+        assert!(!rights.check_script_message(&collect));
+    }
+
+    #[test]
+    fn frames_get_new_pages_with_names_of_their_process() {
+        let (rights, [page, _], _) = drawing_process();
+        assert!(!rights.has_made(page) && !rights.has_made(TEST_PIPELINE_ID));
+        rights.set_namespace(page.namespace_id);
+        assert!(rights.has_made(page) && !rights.has_made(TEST_PIPELINE_ID));
+    }
+
+    #[test]
+    fn processes_change_only_their_own_pictures_and_fonts() {
+        let (rights, _, other_tab) = drawing_process();
+        let images = WebRenderExternalImageIdManager::default();
+        let space = IdNamespace(5);
+        let [mine, other, given] = [3, 4, 9].map(|number| ImageKey::new(space, number));
+        let painter = PainterId::from(TEST_WEBVIEW_ID);
+
+        // The painter gets to know whose the name will be.
+        let (sender, _receiver) = generic_channel::channel().unwrap();
+        let mut message = PaintMessage::GenerateImageKey(TEST_WEBVIEW_ID, sender, None);
+        assert!(rights.check_paint_message(&mut message, &images));
+        let PaintMessage::GenerateImageKey(.., Some(keys)) = message else {
+            panic!("nobody notes the name");
+        };
+        keys.add(mine.0, mine.1);
+
+        let left = |updates: Vec<ImageUpdate>| {
+            let mut message = PaintMessage::UpdateImages(painter, updates.into());
+            let is_sent = rights.check_paint_message(&mut message, &images);
+            let PaintMessage::UpdateImages(_, updates) = message else {
+                unreachable!();
+            };
+            is_sent.then_some(updates.len())
+        };
+        let delete = ImageUpdate::DeleteImage;
+        assert_eq!(left(vec![delete(mine)]), Some(1));
+        assert_eq!(left(vec![delete(mine), delete(other)]), Some(1));
+        assert_eq!(left(vec![delete(other), ImageUpdate::DeleteSnapshot(other)]), None);
+
+        // A canvas that another process has handed over.
+        let proof = images.expect_webgl_key(given, Drawer::WebGl);
+        for (proof, is_given) in [(proof ^ 1, None), (proof, Some(1))] {
+            _ = rights.check_paint_message(&mut PaintMessage::TakeOverImage(given, proof), &images);
+            assert_eq!(left(vec![delete(given)]), is_given);
+        }
+
+        let font = |number| FontKey::new(space, number);
+        let mut message =
+            PaintMessage::RemoveFonts(painter, vec![font(mine.1), font(other.1)], Vec::new());
+        assert!(rights.check_paint_message(&mut message, &images));
+        let PaintMessage::RemoveFonts(_, fonts, _) = message else {
+            unreachable!();
+        };
+        assert_eq!(fonts, [font(mine.1)]);
+
+        // Of several tabs only its own are drawn.
+        let mut message = PaintMessage::GenerateFrame(vec![other_tab, TEST_WEBVIEW_ID]);
+        assert!(rights.check_paint_message(&mut message, &images));
+        let PaintMessage::GenerateFrame(tabs) = message else {
+            unreachable!();
+        };
+        assert_eq!(tabs, [TEST_WEBVIEW_ID]);
+        assert!(!may_say(&rights, PaintMessage::GenerateFrame(vec![other_tab])));
+    }
+
+    #[cfg(feature = "multiprocess")]
+    #[test]
+    fn names_of_fonts_are_noted_before_the_process_gets_them() {
+        // Other tests may have chosen channels within a process before, and that stays.
+        if std::env::var_os("SANDERLING_TEST_ALONE").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "gateway::tests::names_of_fonts_are_noted_before_the_process_gets_them"])
+                .env("SANDERLING_TEST_ALONE", "1")
+                .status();
+            return assert!(status.unwrap().success());
+        }
+        servo_config::opts::initialize_options(servo_config::opts::Opts {
+            multiprocess: true,
+            ..Default::default()
+        });
+        let (rights, ..) = drawing_process();
+        let (sender, receiver) = generic_channel::channel().unwrap();
+        let painter = PainterId::from(TEST_WEBVIEW_ID);
+        let mut message = SystemFontServiceMessage::GetFontKeysBatch(painter, 2, 1, sender);
+        assert!(rights.check_font_message(&mut message));
+        let SystemFontServiceMessage::GetFontKeysBatch(.., answer) = message else {
+            unreachable!();
+        };
+        let space = IdNamespace(5);
+        let fonts = vec![FontKey::new(space, 1), FontKey::new(space, 2)];
+        answer.send((fonts.clone(), vec![FontInstanceKey::new(space, 7)])).unwrap();
+        assert_eq!(receiver.recv().unwrap().0, fonts);
+        let has = [1, 2, 3, 6, 7, 8].map(|number| rights.keys.has(space, number));
+        assert_eq!(has, [true, true, false, false, true, false]);
     }
 }

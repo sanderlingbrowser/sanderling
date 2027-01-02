@@ -115,6 +115,15 @@ pub struct TracedCallback<T>(#[conditional_malloc_size_of] Rc<T>);
 
 impl<T: crate::JSTraceable> js::gc::Rootable for TracedCallback<T> {}
 
+/// Sanderling: for callbacks in dictionaries.
+impl<T: js::conversions::ToJSValConvertible> js::conversions::ToJSValConvertible
+    for TracedCallback<T>
+{
+    fn to_jsval(&self, cx: &mut JSContext, rval: MutableHandleValue<'_>) {
+        self.0.to_jsval(cx, rval)
+    }
+}
+
 impl<T> Clone for TracedCallback<T> {
     fn clone(&self) -> Self {
         Self(self.0.clone())

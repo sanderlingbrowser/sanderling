@@ -1,0 +1,538 @@
+<!DOCTYPE html>
+<title>Calls</title>
+<button id="begin">Begin</button>
+<script>
+// Each check gives what is wrong, or throws. All that went well or not is sent to /result.
+const checks = {};
+const failures = [];
+const same = (what, found, wanted) => {
+    const [one, other] = [JSON.stringify(found), JSON.stringify(wanted)];
+    if (one !== other) failures.push(`${what}: ${one}, not ${other}`);
+};
+const until = (target, name, test = () => true) => new Promise(done => {
+    const listener = event => {
+        if (!test(event)) return;
+        target.removeEventListener(name, listener);
+        done(event);
+    };
+    target.addEventListener(name, listener);
+});
+const becomes = async (target, name, test) => { if (!test()) await until(target, name, test); };
+const refused = async (what, name, run) => {
+    try {
+        await run();
+        failures.push(`${what} was not refused`);
+    } catch (error) {
+        same(`${what} is refused with`, error.name, name);
+    }
+};
+
+function pair(...configuration) {
+    const [a, b] = [new RTCPeerConnection(...configuration), new RTCPeerConnection(...configuration)];
+    for (const [one, other] of [[a, b], [b, a]]) {
+        one.addEventListener("icecandidate", event =>
+            other.addIceCandidate(event.candidate).catch(error => failures.push(`candidate: ${error}`)));
+    }
+    return [a, b];
+}
+
+async function negotiate(a, b) {
+    await a.setLocalDescription();
+    await b.setRemoteDescription(a.localDescription);
+    await b.setLocalDescription();
+    await a.setRemoteDescription(b.localDescription);
+}
+
+const connected = connection => becomes(connection, "connectionstatechange",
+    () => connection.connectionState === "connected");
+
+/// The sound of a tone.
+const context = new AudioContext();
+function tone() {
+    const oscillator = context.createOscillator();
+    const destination = context.createMediaStreamDestination();
+    oscillator.connect(destination);
+    oscillator.start();
+    return destination.stream;
+}
+
+checks.shape = () => {
+    same("alias", webkitRTCPeerConnection === RTCPeerConnection, true);
+    for (const [name, members] of Object.entries({
+        RTCPeerConnection: `createOffer createAnswer setLocalDescription localDescription
+            currentLocalDescription pendingLocalDescription setRemoteDescription remoteDescription
+            currentRemoteDescription pendingRemoteDescription addIceCandidate signalingState
+            iceGatheringState iceConnectionState connectionState canTrickleIceCandidates restartIce
+            getConfiguration setConfiguration close onnegotiationneeded onicecandidate
+            onicecandidateerror onsignalingstatechange oniceconnectionstatechange
+            onicegatheringstatechange onconnectionstatechange getSenders getReceivers
+            getTransceivers addTrack removeTrack addTransceiver ontrack sctp createDataChannel
+            ondatachannel getStats addStream onaddstream`,
+        RTCRtpSender: "track transport setParameters getParameters replaceTrack setStreams getStats dtmf",
+        RTCRtpReceiver: `track transport getParameters getContributingSources
+            getSynchronizationSources getStats`,
+        RTCRtpTransceiver: `mid sender receiver direction currentDirection stop setCodecPreferences`,
+        RTCDtlsTransport: "iceTransport state onstatechange onerror",
+        RTCIceTransport: `role component state gatheringState getLocalCandidates getRemoteCandidates
+            getSelectedCandidatePair getLocalParameters getRemoteParameters onstatechange`,
+        RTCSctpTransport: "transport state maxMessageSize maxChannels onstatechange",
+        RTCDataChannel: `label ordered maxPacketLifeTime maxRetransmits protocol negotiated id
+            readyState bufferedAmount bufferedAmountLowThreshold onopen onbufferedamountlow onerror
+            onclosing onclose close onmessage binaryType send`,
+        RTCCertificate: "expires getFingerprints",
+        RTCDTMFSender: "insertDTMF ontonechange canInsertDTMF toneBuffer",
+        RTCStatsReport: "get has size forEach keys values entries",
+        RTCTrackEvent: "receiver track streams transceiver",
+        RTCPeerConnectionIceEvent: "candidate",
+        RTCPeerConnectionIceErrorEvent: "address port url errorCode errorText",
+        RTCIceCandidate: `candidate sdpMid sdpMLineIndex foundation component priority address
+            protocol port type tcpType relatedAddress relatedPort usernameFragment toJSON`,
+    })) {
+        const missing = members.trim().split(/\s+/).filter(member => !(member in window[name].prototype));
+        same(name, missing, []);
+    }
+    const names = kind => RTCRtpSender.getCapabilities(kind).codecs.map(codec => codec.mimeType);
+    same("Opus", names("audio").includes("audio/opus"), true);
+    same("VP8", names("video").includes("video/VP8"), true);
+    same("no such kind", RTCRtpReceiver.getCapabilities("smell"), null);
+    const candidate = new RTCIceCandidate({
+        candidate: "candidate:4 1 udp 41885439 203.0.113.9 6000 typ relay raddr 192.0.2.1 rport 5 ufrag xy",
+        sdpMid: "0" });
+    same("candidate", [candidate.foundation, candidate.component, candidate.priority, candidate.address,
+        candidate.protocol, candidate.port, candidate.type, candidate.relatedAddress,
+        candidate.relatedPort, candidate.usernameFragment],
+        ["4", "rtp", 41885439, "203.0.113.9", "udp", 6000, "relay", "192.0.2.1", 5, "xy"]);
+};
+
+checks.errors = async () => {
+    await refused("a wrong address", "SyntaxError",
+        () => new RTCPeerConnection({ iceServers: [{ urls: "http://example.com" }] }));
+    await refused("a relay without a password", "InvalidAccessError",
+        () => new RTCPeerConnection({ iceServers: [{ urls: "turn:example.com" }] }));
+    const a = new RTCPeerConnection();
+    await refused("a kind", "TypeError", () => a.addTransceiver("smell"));
+    await refused("a candidate without a place", "TypeError", () => a.addIceCandidate({ candidate: "x" }));
+    await refused("an early candidate", "InvalidStateError",
+        () => a.addIceCandidate({ candidate: "", sdpMid: "0" }));
+    await refused("an early answer", "InvalidStateError", () => a.createAnswer());
+    await refused("nonsense", "OperationError", () => a.setRemoteDescription({ type: "offer", sdp: "v=9" }));
+    await a.setRemoteDescription({ type: "offer", sdp: "v=9" }).catch(error => {
+        same("kind of the error", [error instanceof RTCError, error.errorDetail], [true, "sdp-syntax-error"]);
+    });
+    const configuration = a.getConfiguration();
+    same("configuration", [configuration.iceTransportPolicy, configuration.bundlePolicy], ["all", "balanced"]);
+    await refused("another bundle policy", "InvalidModificationError",
+        () => a.setConfiguration({ bundlePolicy: "max-bundle" }));
+    a.close();
+    a.close();
+    same("closed", [a.signalingState, a.connectionState, a.iceConnectionState], ["closed", "closed", "closed"]);
+    await refused("a closed one", "InvalidStateError", () => a.createOffer());
+    await refused("a closed one", "InvalidStateError", () => a.createDataChannel("x"));
+};
+
+/// The order of events is that of the specification.
+checks.order = async () => {
+    const [a, b] = [new RTCPeerConnection(), new RTCPeerConnection()];
+    const events = [];
+    for (const name of ["negotiationneeded", "signalingstatechange", "track"]) {
+        a.addEventListener(name, () => events.push(`a ${name}`));
+        b.addEventListener(name, () => events.push(`b ${name}`));
+    }
+    const { sender, receiver } = a.addTransceiver("audio", { streams: [new MediaStream()] });
+    same("not negotiated", [sender.transport, receiver.track.muted, receiver.track.readyState], [null, true, "live"]);
+    await until(a, "negotiationneeded");
+    same("one event", events, ["a negotiationneeded"]);
+    const offer = await a.createOffer();
+    same("offer", [offer.type, offer.sdp.includes("m=audio")], ["offer", true]);
+    // They wait for each other.
+    const done = [];
+    await Promise.all([
+        a.setLocalDescription(offer).then(() => done.push("local")),
+        a.createOffer().then(() => done.push("offer")),
+    ]);
+    same("chain", done, ["local", "offer"]);
+    same("the same object", a.localDescription === a.pendingLocalDescription, true);
+    same("nothing current", a.currentLocalDescription, null);
+    const track = until(b, "track");
+    await b.setRemoteDescription(offer).then(() => events.push("b done"));
+    const event = await track;
+    same("streams", [event.streams.length, event.streams[0].getTracks()[0] === event.track], [1, true]);
+    same("streams are the same", event.streams === event.streams, true);
+    same("transceiver", [event.transceiver.receiver === event.receiver, event.transceiver.direction],
+        [true, "recvonly"]);
+    await b.setLocalDescription();
+    same("answer", b.localDescription.type, "answer");
+    await a.setRemoteDescription(b.localDescription);
+    same("events", events, ["a negotiationneeded", "a signalingstatechange", "b signalingstatechange",
+        "b track", "b done", "b signalingstatechange", "a signalingstatechange"]);
+    same("directions", [a.getTransceivers()[0].currentDirection, b.getTransceivers()[0].currentDirection],
+        ["sendonly", "recvonly"]);
+    same("mid", a.getTransceivers()[0].mid, b.getTransceivers()[0].mid);
+
+    // The other side stops sending it.
+    const [removed, muted] = [until(event.streams[0], "removetrack"), until(event.track, "mute")];
+    a.getTransceivers()[0].direction = "inactive";
+    await until(a, "negotiationneeded");
+    const promises = negotiate(a, b);
+    // A track that was muted from the start cannot be muted again.
+    void muted;
+    same("removed", (await removed).track === event.track, true);
+    await promises;
+
+    // A stopped one ends the track of the other side.
+    const ended = until(b.getTransceivers()[0].receiver.track, "ended");
+    a.getTransceivers()[0].stop();
+    same("stopping", [a.getTransceivers()[0].direction, a.getTransceivers()[0].currentDirection],
+        ["stopped", "inactive"]);
+    await until(a, "negotiationneeded");
+    await negotiate(a, b);
+    await ended;
+    same("stopped", [a.getTransceivers().length, b.getTransceivers().length], [0, 0]);
+    a.close();
+    b.close();
+};
+
+checks.channels = async () => {
+    const [a, b] = pair();
+    const channel = a.createDataChannel("chat", { protocol: "talk", ordered: false, maxRetransmits: 3 });
+    same("channel", [channel.label, channel.protocol, channel.ordered, channel.maxRetransmits,
+        channel.maxPacketLifeTime, channel.readyState, channel.id, channel.negotiated, channel.binaryType],
+        ["chat", "talk", false, 3, null, "connecting", null, false, "arraybuffer"]);
+    await refused("an early message", "InvalidStateError", () => channel.send("x"));
+    const negotiated = [a, b].map(one => one.createDataChannel("both", { negotiated: true, id: 7 }));
+    const came = until(b, "datachannel");
+    const open = until(channel, "open");
+    await negotiate(a, b);
+    const { channel: other } = await came;
+    same("the other one", [other.label, other.protocol, other.ordered, other.maxRetransmits, other.readyState],
+        ["chat", "talk", false, 3, "open"]);
+    await open;
+    same("id", [typeof channel.id, channel.id === other.id], ["number", true]);
+
+    let answer = until(channel, "message");
+    other.onmessage = ({ data }) => other.send(data);
+    channel.send("Grüße 🐦");
+    same("text", (await answer).data, "Grüße 🐦");
+    answer = until(channel, "message");
+    channel.send("");
+    same("empty text", (await answer).data, "");
+    answer = until(channel, "message");
+    channel.send(new Uint8Array([1, 2, 3]).subarray(1));
+    same("bytes", [...new Uint8Array((await answer).data)], [2, 3]);
+    channel.binaryType = "blob";
+    answer = until(channel, "message");
+    channel.send(new Blob(["abc"]));
+    same("blob", await (await answer).data.text(), "abc");
+    channel.binaryType = "nonsense";
+    same("binaryType", channel.binaryType, "blob");
+    await refused("a huge message", "TypeError", () => channel.send(new Uint8Array(a.sctp.maxMessageSize + 1)));
+    same("sctp", [a.sctp.state, a.sctp.transport.state], ["connected", "connected"]);
+
+    await Promise.all(negotiated.map(one => becomes(one, "open", () => one.readyState === "open")));
+    same("negotiated id", negotiated[0].id, 7);
+    // Much at once: the page sees it go.
+    const [from, to] = negotiated;
+    let received = 0;
+    const all = until(to, "message", ({ data }) => (received += data.byteLength) === 40 * 100_000);
+    from.bufferedAmountLowThreshold = 100_000;
+    const low = until(from, "bufferedamountlow");
+    for (let count = 0; count < 40; count++) from.send(new Uint8Array(100_000));
+    same("bufferedAmount", from.bufferedAmount, 4_000_000);
+    await low;
+    same("is low", from.bufferedAmount <= 100_000, true);
+    await all;
+
+    const closing = [];
+    for (const name of ["closing", "close"]) other.addEventListener(name, () => closing.push(name));
+    const closed = [until(channel, "close"), until(other, "close")];
+    channel.close();
+    same("closing", channel.readyState, "closing");
+    await Promise.all(closed);
+    same("closed", [closing, channel.readyState, other.readyState], [["closing", "close"], "closed", "closed"]);
+
+    const gone = until(to, "close");
+    a.close();
+    same("cut", from.readyState, "closed");
+    await gone;
+    b.close();
+};
+
+checks.transports = async () => {
+    const certificate = await RTCPeerConnection.generateCertificate({ name: "ECDSA", namedCurve: "P-256" });
+    same("certificate", [certificate.expires > Date.now(), certificate.getFingerprints()[0].algorithm],
+        [true, "sha-256"]);
+    const a = new RTCPeerConnection({ certificates: [certificate] });
+    const b = new RTCPeerConnection();
+    const candidates = [];
+    a.onicecandidate = ({ candidate }) => { candidates.push(candidate); b.addIceCandidate(candidate); };
+    b.onicecandidate = ({ candidate }) => a.addIceCandidate(candidate);
+    const states = [];
+    a.oniceconnectionstatechange = () => states.push(a.iceConnectionState);
+    a.onconnectionstatechange = () => states.push(a.connectionState);
+    a.createDataChannel("x");
+    await negotiate(a, b);
+    await Promise.all([connected(a), connected(b)]);
+    await becomes(a, "icegatheringstatechange", () => a.iceGatheringState === "complete");
+    same("last candidate", candidates.at(-1), null);
+    const first = candidates[0];
+    same("candidate", [first.type, first.protocol, /^[\w-]+\.local$/.test(first.address)], ["host", "udp", true]);
+    same("the address is nowhere", a.localDescription.sdp.match(/typ host/g).length > 0
+        && !/ (?!0\.0\.0\.0)\d+\.\d+\.\d+\.\d+ \d+ typ/.test(a.localDescription.sdp), true);
+    same("states", states.filter(state => state !== "completed"), ["checking", "connecting", "connected", "connected"]);
+    const fingerprint = certificate.getFingerprints()[0].value;
+    same("fingerprint", a.localDescription.sdp.toLowerCase().includes(fingerprint), true);
+    const ice = a.sctp.transport.iceTransport;
+    same("roles", [ice.role, b.sctp.transport.iceTransport.role], ["controlling", "controlled"]);
+    same("candidates", [ice.getLocalCandidates().length > 0, ice.getRemoteCandidates().length > 0], [true, true]);
+    if (!ice.getSelectedCandidatePair()) await until(ice, "selectedcandidatepairchange");
+    same("pair", ice.getSelectedCandidatePair().local.type, "host");
+    const report = await a.getStats();
+    const transport = [...report.values()].find(({ type }) => type === "transport");
+    const used = report.get(transport.selectedCandidatePairId);
+    same("statistics", [transport.dtlsState, used.type, used.nominated, used.bytesSent > 0,
+        report.get(used.localCandidateId).candidateType, report.get(used.localCandidateId).address ?? null],
+        ["connected", "candidate-pair", true, true, "host", null]);
+
+    a.restartIce();
+    await until(a, "negotiationneeded");
+    const before = ice.getLocalParameters().usernameFragment;
+    await negotiate(a, b);
+    same("restarted", ice.getLocalParameters().usernameFragment !== before, true);
+    await becomes(a, "iceconnectionstatechange", () => ["connected", "completed"].includes(a.iceConnectionState));
+    a.close();
+    b.close();
+};
+
+checks.sound = async () => {
+    const [a, b] = pair();
+    const stream = tone();
+    const sender = a.addTrack(stream.getAudioTracks()[0], stream);
+    await refused("the same track", "InvalidAccessError", () => a.addTrack(stream.getAudioTracks()[0], stream));
+    const added = until(b, "addstream");
+    const came = until(b, "track");
+    await negotiate(a, b);
+    const { track, receiver, streams } = await came;
+    same("stream", [streams[0].id === stream.id, (await added).stream === streams[0]], [true, true]);
+    if (track.muted) await until(track, "unmute");
+    // Somebody has to listen.
+    const analyser = context.createAnalyser();
+    context.createMediaStreamSource(streams[0]).connect(analyser);
+    analyser.connect(context.createGain());
+    const samples = new Float32Array(analyser.fftSize);
+    let level = 0;
+    for (let count = 0; count < 200 && level < 0.3; count++) {
+        await new Promise(done => setTimeout(done, 50));
+        analyser.getFloatTimeDomainData(samples);
+        level = Math.max(...samples);
+    }
+    if (context.state === "running") same("the tone is heard", level >= 0.3, true);
+    const sources = receiver.getSynchronizationSources();
+    same("sources", [sources.length, sources[0]?.audioLevel > 0.01, sources[0]?.source > 0,
+        Math.abs(performance.timeOrigin + performance.now() - sources[0]?.timestamp) < 5000], [1, true, true, true]);
+    let found;
+    do {
+        await new Promise(done => setTimeout(done, 50));
+        [found] = [...(await receiver.getStats()).values()].filter(({ type }) => type === "inbound-rtp");
+    } while (!(found?.packetsReceived > 10));
+    same("inbound", [found.kind, found.packetsReceived > 10, found.trackIdentifier === track.id,
+        found.totalSamplesReceived > 4800], ["audio", true, true, true]);
+    // This side counts now and then.
+    await new Promise(done => setTimeout(done, 600));
+    const report = await sender.getStats();
+    const [sent] = [...report.values()].filter(({ type }) => type === "outbound-rtp");
+    same("outbound", [sent.packetsSent > 10, report.get(sent.codecId).mimeType, report.get(sent.mediaSourceId).type],
+        [true, "audio/opus", "media-source"]);
+
+    same("tones can be sent", sender.dtmf.canInsertDTMF, true);
+    const tones = [];
+    sender.dtmf.ontonechange = ({ tone }) => tones.push(tone);
+    sender.dtmf.insertDTMF("1b,#".replace(",", ""), 70, 50);
+    same("buffer", sender.dtmf.toneBuffer, "1B#");
+    await until(sender.dtmf, "tonechange", ({ tone }) => tone === "");
+    same("tones", tones, ["1", "B", "#", ""]);
+
+    const parameters = sender.getParameters();
+    parameters.encodings[0].maxBitrate = 20_000;
+    await sender.setParameters(parameters);
+    await refused("old parameters", "InvalidStateError", () => sender.setParameters(parameters));
+    same("new parameters", sender.getParameters().encodings[0].maxBitrate, 20_000);
+
+    await sender.replaceTrack(null);
+    same("no track", sender.track, null);
+    await sender.replaceTrack(tone().getAudioTracks()[0]);
+    a.removeTrack(sender);
+    const gone = until(streams[0], "removetrack");
+    await negotiate(a, b);
+    await gone;
+    same("muted again", track.muted, true);
+    const ended = until(track, "ended");
+    b.close();
+    await ended;
+    a.close();
+};
+
+/// Old sites use functions, and `addStream`.
+checks.old = async () => {
+    const [a, b] = pair();
+    a.addStream(tone());
+    const came = new Promise(done => { b.onaddstream = done; });
+    await new Promise((done, failed) => {
+        a.createOffer(offer => {
+            a.setLocalDescription(offer, () => {
+                b.setRemoteDescription(offer, () => {
+                    b.createAnswer(answer => {
+                        b.setLocalDescription(answer, () => {}, failed);
+                        a.setRemoteDescription(answer, done, failed);
+                    }, failed);
+                }, failed);
+            }, failed);
+        }, failed, { offerToReceiveVideo: true });
+    });
+    same("stream", (await came).stream.getAudioTracks().length, 1);
+    same("video too", a.getTransceivers().map(one => one.receiver.track.kind), ["audio", "video"]);
+    same("video is only received", a.getTransceivers()[1].direction, "recvonly");
+    await new Promise(done => a.setRemoteDescription({ type: "answer", sdp: "" }, () => {}, error => {
+        same("failure", error instanceof DOMException, true);
+        done();
+    }));
+    a.close();
+    b.close();
+};
+
+/// The example of the specification for perfect negotiation, while both sides change all the time.
+checks.perfect = async () => {
+    const [a, b] = [new RTCPeerConnection(), new RTCPeerConnection()];
+    const problems = [];
+    const drive = (connection, polite, send) => {
+        let [makingOffer, ignoreOffer, isSettingRemoteAnswerPending] = [false, false, false];
+        connection.onnegotiationneeded = async () => {
+            try {
+                makingOffer = true;
+                await connection.setLocalDescription();
+                send({ description: connection.localDescription });
+            } catch (error) { problems.push(String(error)); } finally { makingOffer = false; }
+        };
+        connection.onicecandidate = ({ candidate }) => send({ candidate });
+        return async ({ description, candidate }) => {
+            try {
+                if (description) {
+                    const ready = !makingOffer &&
+                        (connection.signalingState === "stable" || isSettingRemoteAnswerPending);
+                    ignoreOffer = !polite && description.type === "offer" && !ready;
+                    if (ignoreOffer) return;
+                    isSettingRemoteAnswerPending = description.type === "answer";
+                    await connection.setRemoteDescription(description);
+                    isSettingRemoteAnswerPending = false;
+                    if (description.type === "offer") {
+                        await connection.setLocalDescription();
+                        send({ description: connection.localDescription });
+                    }
+                } else {
+                    try { await connection.addIceCandidate(candidate); }
+                    catch (error) { if (!ignoreOffer) throw error; }
+                }
+            } catch (error) { problems.push(String(error)); }
+        };
+    };
+    const [one, other] = [new MessageChannel(), new MessageChannel()];
+    const copy = value => JSON.parse(JSON.stringify(value));
+    const toA = drive(a, true, message => one.port1.postMessage(copy(message)));
+    const toB = drive(b, false, message => other.port1.postMessage(copy(message)));
+    other.port2.onmessage = ({ data }) => toA(data);
+    one.port2.onmessage = ({ data }) => toB(data);
+    // Both at once: one of them has to give in.
+    for (const connection of [a, b]) {
+        connection.addTransceiver("audio");
+        connection.addTransceiver("video", { direction: "sendonly" });
+        connection.createDataChannel("x");
+    }
+    await Promise.all([connected(a), connected(b)]);
+    const settled = connection => connection.getTransceivers().length === 4
+        && connection.getTransceivers().every(one => one.currentDirection)
+        && connection.signalingState === "stable";
+    for (let count = 0; count < 200 && !(settled(a) && settled(b)); count++) {
+        await new Promise(done => setTimeout(done, 25));
+    }
+    same("problems", problems, []);
+    same("transceivers", [a, b].map(one => one.getTransceivers().length), [4, 4]);
+    a.close();
+    b.close();
+};
+
+/// Nothing keeps it alive, but it goes on. (Collected objects would lose the message.)
+checks.forgotten = async () => {
+    let answer;
+    const message = new Promise(done => { answer = done; });
+    await (async () => {
+        const [a, b] = pair();
+        b.ondatachannel = ({ channel }) => { channel.onmessage = ({ data }) => answer(data); };
+        const channel = a.createDataChannel("x");
+        channel.onopen = () => {
+            const waste = [];
+            for (let count = 0; count < 200_000; count++) waste.push({ count });
+            setTimeout(() => channel.send("still here"), 300);
+        };
+        await negotiate(a, b);
+    })();
+    same("message", await message, "still here");
+};
+
+/// Only when it is asked for: with a proxy, no packet may go around it.
+checks.proxied = async () => {
+    const connection = new RTCPeerConnection({ iceServers: [{ urls: "stun:203.0.113.1" }] });
+    connection.createDataChannel("x");
+    const candidates = [];
+    connection.onicecandidate = ({ candidate }) => candidates.push(candidate);
+    await connection.setLocalDescription();
+    await becomes(connection, "icegatheringstatechange", () => connection.iceGatheringState === "complete");
+    await new Promise(done => setTimeout(done, 100));
+    same("candidates", candidates, [null]);
+    connection.close();
+};
+
+/// Only with devices, which the page is allowed to use.
+checks.devices = async () => {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+    const [a, b] = pair();
+    const addresses = [];
+    a.addEventListener("icecandidate", ({ candidate }) => { if (candidate) addresses.push(candidate.address); });
+    for (const track of stream.getTracks()) a.addTrack(track, stream);
+    const came = until(b, "track");
+    await negotiate(a, b);
+    const video = document.createElement("video");
+    video.muted = true;
+    video.srcObject = (await came).streams[0];
+    document.body.append(video);
+    await video.play();
+    let report;
+    do {
+        await new Promise(done => setTimeout(done, 100));
+        report = [...(await b.getStats()).values()].filter(({ type }) => type === "inbound-rtp");
+    } while (!(report.length === 2 && report.every(one => one.kind === "audio"
+        ? one.totalSamplesReceived > 24_000 : one.framesDecoded > 15 && video.videoWidth > 0)));
+    // Whoever uses a camera may know them, as in Chrome.
+    same("addresses", [addresses.length > 0, addresses.some(address => address.endsWith(".local"))], [true, false]);
+    a.close();
+    b.close();
+    for (const track of stream.getTracks()) track.stop();
+};
+
+(async () => {
+    // Sound needs somebody who has done something here.
+    await until(begin, "click");
+    await context.resume();
+    const wanted = new URLSearchParams(location.search).get("only");
+    const results = {};
+    for (const [name, check] of Object.entries(checks)) {
+        if ((wanted ?? name) !== name || (!wanted && ["proxied", "devices"].includes(name))) continue;
+        failures.length = 0;
+        const late = new Promise((_, fail) => setTimeout(fail, 20_000, new Error("it takes too long")));
+        const since = performance.now();
+        try { await Promise.race([check(), late]); }
+        catch (error) { failures.push(`${error.name}: ${error.message} ${error.stack ?? ""}`); }
+        results[name] = [...failures];
+        console.log(name, Math.round(performance.now() - since), JSON.stringify(failures));
+    }
+    await fetch("/result", { method: "POST", body: JSON.stringify(results) });
+})();
+</script>

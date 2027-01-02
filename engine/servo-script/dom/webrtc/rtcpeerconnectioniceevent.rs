@@ -13,7 +13,6 @@ use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
 use crate::dom::bindings::codegen::Bindings::RTCPeerConnectionIceEventBinding::{
     RTCPeerConnectionIceEventInit, RTCPeerConnectionIceEventMethods,
 };
-use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
@@ -81,8 +80,8 @@ impl RTCPeerConnectionIceEventMethods<crate::DomTypeHolder> for RTCPeerConnectio
         proto: Option<HandleObject>,
         ty: DOMString,
         init: &RTCPeerConnectionIceEventInit,
-    ) -> Fallible<DomRoot<RTCPeerConnectionIceEvent>> {
-        Ok(RTCPeerConnectionIceEvent::new_with_proto(
+    ) -> DomRoot<RTCPeerConnectionIceEvent> {
+        RTCPeerConnectionIceEvent::new_with_proto(
             cx,
             window,
             proto,
@@ -93,7 +92,7 @@ impl RTCPeerConnectionIceEventMethods<crate::DomTypeHolder> for RTCPeerConnectio
                 .map(|x| &**x),
             init.url.as_ref().and_then(|x| x.clone()),
             false,
-        ))
+        )
     }
 
     /// <https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnectioniceevent-candidate>

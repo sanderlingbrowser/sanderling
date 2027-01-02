@@ -9,6 +9,7 @@ use html5ever::{LocalName, Prefix};
 use js::context::JSContext;
 use js::rust::HandleObject;
 
+use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::codegen::Bindings::HTMLLegendElementBinding::HTMLLegendElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::inheritance::Castable;
@@ -63,6 +64,10 @@ impl VirtualMethods for HTMLLegendElement {
 }
 
 impl HTMLLegendElementMethods<crate::DomTypeHolder> for HTMLLegendElement {
+    // https://html.spec.whatwg.org/multipage/#dom-legend-align
+    make_getter!(Align, "align");
+    make_setter!(SetAlign, "align");
+
     /// <https://html.spec.whatwg.org/multipage/#dom-legend-form>
     fn GetForm(&self) -> Option<DomRoot<HTMLFormElement>> {
         let parent = self.upcast::<Node>().GetParentElement()?;

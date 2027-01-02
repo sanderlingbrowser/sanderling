@@ -17,7 +17,9 @@ use crate::dom::svg::svgtransformlist::SVGTransformList;
 pub(crate) struct SVGAnimatedTransformList {
     reflector_: Reflector,
     /// Both `baseVal` and `animVal`, which are the same object since SVG 2.
-    list: Dom<SVGTransformList>,
+    base: Dom<SVGTransformList>,
+    /// The same object in SVG 2, but not in other browsers.
+    animated: Dom<SVGTransformList>,
 }
 
 impl SVGAnimatedTransformList {
@@ -25,12 +27,14 @@ impl SVGAnimatedTransformList {
         cx: &mut JSContext,
         element: &SVGElement,
     ) -> DomRoot<SVGAnimatedTransformList> {
-        let list = SVGTransformList::new(cx, element);
+        let base = SVGTransformList::new(cx, element, false);
+        let animated = SVGTransformList::new(cx, element, true);
         reflect_dom_object(
             cx,
             Box::new(SVGAnimatedTransformList {
                 reflector_: Reflector::new(),
-                list: Dom::from_ref(&list),
+                base: Dom::from_ref(&base),
+                animated: Dom::from_ref(&animated),
             }),
             &*element.owner_window(),
         )
@@ -40,11 +44,11 @@ impl SVGAnimatedTransformList {
 impl SVGAnimatedTransformListMethods<crate::DomTypeHolder> for SVGAnimatedTransformList {
     /// <https://svgwg.org/svg2-draft/coords.html#__svg__SVGAnimatedTransformList__baseVal>
     fn BaseVal(&self) -> DomRoot<SVGTransformList> {
-        DomRoot::from_ref(&self.list)
+        DomRoot::from_ref(&self.base)
     }
 
     /// <https://svgwg.org/svg2-draft/coords.html#__svg__SVGAnimatedTransformList__animVal>
     fn AnimVal(&self) -> DomRoot<SVGTransformList> {
-        DomRoot::from_ref(&self.list)
+        DomRoot::from_ref(&self.animated)
     }
 }

@@ -4,18 +4,21 @@
 
 use std::cell::RefCell;
 
+use cssparser::Parser;
 use dom_struct::dom_struct;
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use script_bindings::reflector::reflect_dom_object;
 use servo_arc::Arc;
 use style::shared_lock::{Locked, SharedRwLockReadGuard, ToCssWithGuard};
 use style::stylesheets::CssRuleType;
-use style::stylesheets::keyframes_rule::Keyframe;
+use style::stylesheets::keyframes_rule::{Keyframe, KeyframeSelectors};
+use style_traits::ToCss;
 
 use super::cssrule::{CSSRule, SpecificCSSRule};
 use super::cssstyledeclaration::{CSSModificationAccess, CSSStyleDeclaration, CSSStyleOwner};
 use super::cssstylesheet::CSSStyleSheet;
 use crate::dom::bindings::codegen::Bindings::CSSKeyframeRuleBinding::CSSKeyframeRuleMethods;
+use crate::dom::bindings::error::{Error, ErrorResult};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
@@ -76,6 +79,35 @@ impl CSSKeyframeRule {
 }
 
 impl CSSKeyframeRuleMethods<crate::DomTypeHolder> for CSSKeyframeRule {
+    /// <https://drafts.csswg.org/css-animations/#dom-csskeyframerule-keytext>
+    fn KeyText(&self) -> DOMString {
+        let guard = self.css_rule.shared_lock().read();
+        self.keyframe_rule
+            .borrow()
+            .read_with(&guard)
+            .selector
+            .to_css_string()
+            .into()
+    }
+
+    /// <https://drafts.csswg.org/css-animations/#dom-csskeyframerule-keytext>
+    fn SetKeyText(&self, no_gc: &NoGC, value: DOMString) -> ErrorResult {
+        let selector = {
+            let value = value.str();
+            Parser::new(&value)
+                .parse_entirely(KeyframeSelectors::parse)
+                .map_err(|_| Error::Syntax(None))?
+        };
+        let stylesheet = self.css_rule.parent_stylesheet();
+        stylesheet.will_modify(no_gc);
+        {
+            let mut guard = self.css_rule.shared_lock().write();
+            self.keyframe_rule.borrow().write_with(&mut guard).selector = selector;
+        }
+        stylesheet.notify_invalidations(no_gc);
+        Ok(())
+    }
+
     /// <https://drafts.csswg.org/css-animations/#dom-csskeyframerule-style>
     fn Style(&self, cx: &mut JSContext) -> DomRoot<CSSStyleDeclaration> {
         self.style_declaration.or_init(|| {

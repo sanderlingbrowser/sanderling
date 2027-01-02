@@ -5,4 +5,10 @@
 // Added for Sanderling. https://drafts.fxtf.org/css-masking/#InterfaceSVGMaskElement
 [Exposed=Window]
 interface SVGMaskElement : SVGElement {
+  [SameObject] readonly attribute SVGAnimatedEnumeration maskUnits;
+  [SameObject] readonly attribute SVGAnimatedEnumeration maskContentUnits;
+  [SameObject] readonly attribute SVGAnimatedLength x;
+  [SameObject] readonly attribute SVGAnimatedLength y;
+  [SameObject] readonly attribute SVGAnimatedLength width;
+  [SameObject] readonly attribute SVGAnimatedLength height;
 };

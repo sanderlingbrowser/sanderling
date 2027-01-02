@@ -10,6 +10,7 @@ description = "Hands pictures drawn with wgpu to OpenGL without copying them thr
 glow = "0.17"
 log = "0.4"
 parking_lot = "0.12"
+pollster = "0.4"
 wgpu = { version = "31", default-features = false, features = ["std"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
@@ -19,22 +20,14 @@ wgpu = { version = "31", default-features = false, features = ["vulkan"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 cgl = "0.3"
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFDictionary", "CFNumber", "CFString"] }
-objc2-io-surface = { version = "0.3.2", default-features = false, features = ["IOSurfaceRef", "objc2-core-foundation"] }
+objc2-io-surface = { version = "0.3.2", default-features = false, features = ["IOSurfaceRef", "libc", "objc2-core-foundation"] }
 objc2-metal = { version = "0.3.2", default-features = false, features = ["MTLDevice", "MTLPixelFormat", "MTLResource", "MTLTexture", "objc2-io-surface"] }
 wgpu = { version = "31", default-features = false, features = ["metal"] }
 
-[dev-dependencies]
-pollster = "0.4"
-wgpu = { version = "31", default-features = false, features = ["wgsl"] }
-
-# The OpenGL contexts of the test programs.
-[target.'cfg(all(unix, not(target_os = "macos")))'.dev-dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 khronos-egl = { version = "6", features = ["dynamic"] }
 
-[target.'cfg(target_os = "macos")'.dev-dependencies]
-libc = "0.2"
-
-[target.'cfg(windows)'.dev-dependencies]
+[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -42,3 +35,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_LibraryLoader",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+pollster = "0.4"
+sanderling-sandbox = { path = "../../sandbox" }
+wgpu = { version = "31", default-features = false, features = ["wgsl"] }

@@ -13,11 +13,11 @@ interface ServiceWorkerRegistration : EventTarget {
   readonly attribute USVString scope;
   readonly attribute ServiceWorkerUpdateViaCache updateViaCache;
 
-  // [NewObject] Promise<void> update();
+  [NewObject] Promise<ServiceWorkerRegistration> update();
   [NewObject] Promise<boolean> unregister();
 
   // event
-  // attribute EventHandler onupdatefound;
+  attribute EventHandler onupdatefound;
 };
 
 enum ServiceWorkerUpdateViaCache {
@@ -30,4 +30,12 @@ enum ServiceWorkerUpdateViaCache {
 partial interface ServiceWorkerRegistration {
   [SameObject, Exposed=(ServiceWorker,Window), Pref="dom_cookiestore_enabled"]
   readonly attribute CookieStoreManager cookies;
+};
+
+// https://notifications.spec.whatwg.org/#service-worker-api
+partial interface ServiceWorkerRegistration {
+  [NewObject, Pref="dom_notification_enabled"]
+  Promise<undefined> showNotification(DOMString title, optional NotificationOptions options = {});
+  [NewObject, Pref="dom_notification_enabled"]
+  Promise<sequence<Notification>> getNotifications(optional GetNotificationOptions filter = {});
 };

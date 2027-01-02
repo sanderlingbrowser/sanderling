@@ -32,7 +32,7 @@ use crate::container_queries::children_await_layout;
 use crate::context::LayoutContext;
 use crate::dom_traversal::NodeAndStyleInfo;
 use crate::has_selector::mark_way_to;
-use crate::lists::{counter_text, marker_string};
+use crate::lists::{CounterRules, counter_text, marker_string};
 use crate::quotes::quotes_for_lang;
 
 /// The texts of counters and quotes in the `content` of a pseudo-element, in their order, or the
@@ -117,15 +117,16 @@ impl CurrentNumbering {
         context: &LayoutContext,
         root: ServoLayoutNode<'_>,
     ) -> (Arc<Numbering>, bool) {
-        let mut walk = Walk {
-            context,
-            old: self.current.read().clone(),
-            new: Numbering::default(),
-            counters: Vec::new(),
-            quote_depth: 0,
-            changed: Vec::new(),
-        };
+        let old = self.current.read().clone();
+        let mut walk = Walk::new(context, old.clone(), Vec::new());
         walk.visit(root, 0);
+        if !walk.reversed.is_empty() {
+            // Counters that count down begin with what their elements add up to, which is known
+            // only now.
+            let starts = walk.reversed.iter().map(ReversedCounter::start).collect();
+            walk = Walk::new(context, old, starts);
+            walk.visit(root, 0);
+        }
         for element in &walk.changed {
             element
                 .element_data_mut()
@@ -155,6 +156,25 @@ struct Counter {
     /// How deep the element is that made the counter. It lasts as long as the parent of that one.
     depth: usize,
     step: i32,
+    /// Its place in `Walk::reversed`, if it is a reversed one without a value to begin with.
+    reversed: Option<usize>,
+}
+
+/// What finds the first value of a reversed counter.
+///
+/// <https://drafts.csswg.org/css-lists-3/#instantiating-counters>
+#[derive(Default)]
+struct ReversedCounter {
+    sum: i32,
+    last_increment_negated: i32,
+    /// Whether an element has set the counter. What comes after it does not matter.
+    is_set: bool,
+}
+
+impl ReversedCounter {
+    fn start(&self) -> i32 {
+        self.sum.saturating_add(self.last_increment_negated)
+    }
 }
 
 struct Walk<'a, 'dom> {
@@ -165,9 +185,26 @@ struct Walk<'a, 'dom> {
     counters: Vec<Counter>,
     quote_depth: usize,
     changed: Vec<ServoLayoutElement<'dom>>,
+    /// The reversed counters that say no first value, in the order in which they are made.
+    reversed: Vec<ReversedCounter>,
+    /// Their first values, once they are known.
+    reversed_starts: Vec<i32>,
 }
 
-impl<'dom> Walk<'_, 'dom> {
+impl<'a, 'dom> Walk<'a, 'dom> {
+    fn new(context: &'a LayoutContext<'a>, old: Arc<Numbering>, reversed_starts: Vec<i32>) -> Self {
+        Self {
+            context,
+            old,
+            new: Numbering::default(),
+            counters: Vec::new(),
+            quote_depth: 0,
+            changed: Vec::new(),
+            reversed: Vec::new(),
+            reversed_starts,
+        }
+    }
+
     fn visit(&mut self, node: ServoLayoutNode<'dom>, depth: usize) {
         let Some(element) = node.as_element() else {
             return;
@@ -179,17 +216,22 @@ impl<'dom> Walk<'_, 'dom> {
                 _ => return,
             }
         };
-        self.count(&style, Some(element), depth);
+        // An element without a box does not count, and its children count like its siblings.
+        let has_box = !style.get_box().display.is_contents();
+        let child_depth = depth + usize::from(has_box);
+        if has_box {
+            self.count(&style, Some(element), depth);
+        }
 
         let info = NodeAndStyleInfo::new(node, style);
         self.visit_marker(&info, element, depth);
-        self.visit_pseudo(&info, element, PseudoElement::Before, depth + 1);
+        self.visit_pseudo(&info, element, PseudoElement::Before, child_depth);
         if !children_await_layout(node) {
             for child in node.flat_tree_children() {
-                self.visit(child, depth + 1);
+                self.visit(child, child_depth);
             }
         }
-        self.visit_pseudo(&info, element, PseudoElement::After, depth + 1);
+        self.visit_pseudo(&info, element, PseudoElement::After, child_depth);
         let still_in_scope = self
             .counters
             .iter()
@@ -216,12 +258,12 @@ impl<'dom> Walk<'_, 'dom> {
         let mut has_reset_list = false;
         for pair in counters.counter_reset.iter() {
             has_reset_list |= pair.name.0 == list_item;
-            let value = if pair.is_reversed && pair.value == i32::MIN {
-                0
-            } else {
-                pair.value
-            };
-            self.reset(pair.name.0.clone(), value, 1, depth);
+            if pair.is_reversed && pair.value == i32::MIN {
+                self.reset_reversed(pair.name.0.clone(), depth);
+                continue;
+            }
+            let step = if pair.is_reversed { -1 } else { 1 };
+            self.reset(pair.name.0.clone(), pair.value, step, depth);
         }
         // Whatever a page says about other counters, lists begin anew.
         if let Some(element) = element.filter(|_| !has_reset_list) {
@@ -232,15 +274,12 @@ impl<'dom> Walk<'_, 'dom> {
                     .is_some();
                 let start = number_of(element, local_name!("start"));
                 if is_reversed {
-                    let start = start.unwrap_or_else(|| {
-                        element
-                            .as_node()
-                            .flat_tree_children()
-                            .filter_map(|child| child.as_element())
-                            .filter(|child| *child.local_name() == local_name!("li"))
-                            .count() as i32
-                    });
-                    self.reset(list_item.clone(), start.saturating_add(1), -1, depth);
+                    match start {
+                        Some(start) => {
+                            self.reset(list_item.clone(), start.saturating_add(1), -1, depth)
+                        },
+                        None => self.reset_reversed(list_item.clone(), depth),
+                    }
                 } else {
                     let before = start.unwrap_or(1).saturating_sub(1);
                     self.reset(list_item.clone(), before, 1, depth);
@@ -250,25 +289,72 @@ impl<'dom> Walk<'_, 'dom> {
             }
         }
 
+        // A page's own `counter-set` comes before the attribute.
+        let item_value = element
+            .filter(|element| *element.local_name() == local_name!("li"))
+            .and_then(|element| number_of(element, local_name!("value")))
+            .filter(|_| !counters.counter_set.iter().any(|pair| pair.name.0 == list_item));
+        let is_set = |name: &Atom| {
+            counters.counter_set.iter().any(|pair| pair.name.0 == *name) ||
+                (item_value.is_some() && *name == list_item)
+        };
+
         let mut has_counted_item = false;
         for pair in counters.counter_increment.iter() {
             has_counted_item |= pair.name.0 == list_item;
-            let counter = self.counter(&pair.name.0, depth);
-            counter.value = counter.value.saturating_add(pair.value);
+            self.increment(&pair.name.0, Some(pair.value), is_set(&pair.name.0), depth);
         }
         if is_list_item(style) && !has_counted_item {
-            let counter = self.counter(&list_item, depth);
-            counter.value = counter.value.saturating_add(counter.step);
+            self.increment(&list_item, None, is_set(&list_item), depth);
         }
 
         for pair in counters.counter_set.iter() {
-            self.counter(&pair.name.0, depth).value = pair.value;
+            self.set(&pair.name.0, pair.value, depth);
         }
-        if let Some(element) = element &&
-            *element.local_name() == local_name!("li") &&
-            let Some(value) = number_of(element, local_name!("value"))
-        {
-            self.counter(&list_item, depth).value = value;
+        if let Some(value) = item_value {
+            self.set(&list_item, value, depth);
+        }
+    }
+
+    /// Adds something to a counter, or its own step. `is_set` says whether the same element sets
+    /// the counter afterwards.
+    fn increment(&mut self, name: &Atom, increment: Option<i32>, is_set: bool, depth: usize) {
+        let counter = self.counter(name, depth);
+        let increment = increment.unwrap_or(counter.step);
+        // What would be too large leaves the counter as it is.
+        counter.value = counter.value.checked_add(increment).unwrap_or(counter.value);
+        if let Some(index) = counter.reversed {
+            let reversed = &mut self.reversed[index];
+            if !reversed.is_set && increment != 0 {
+                let negated = increment.saturating_neg();
+                reversed.last_increment_negated = negated;
+                if !is_set {
+                    reversed.sum = reversed.sum.saturating_add(negated);
+                }
+            }
+        }
+    }
+
+    fn set(&mut self, name: &Atom, value: i32, depth: usize) {
+        let counter = self.counter(name, depth);
+        counter.value = value;
+        if let Some(index) = counter.reversed {
+            let reversed = &mut self.reversed[index];
+            if !reversed.is_set {
+                reversed.sum = reversed.sum.saturating_add(value);
+                reversed.is_set = true;
+            }
+        }
+    }
+
+    /// Makes a counter that counts down, and says nothing about where it begins.
+    fn reset_reversed(&mut self, name: Atom, depth: usize) {
+        let index = self.reversed.len();
+        self.reversed.push(ReversedCounter::default());
+        let start = self.reversed_starts.get(index).copied().unwrap_or_default();
+        self.reset(name, start, -1, depth);
+        if let Some(counter) = self.counters.last_mut() {
+            counter.reversed = Some(index);
         }
     }
 
@@ -281,6 +367,7 @@ impl<'dom> Walk<'_, 'dom> {
             value,
             depth,
             step,
+            reversed: None,
         });
     }
 
@@ -296,6 +383,7 @@ impl<'dom> Walk<'_, 'dom> {
                     value: 0,
                     depth,
                     step: 1,
+                    reversed: None,
                 });
                 self.counters.len() - 1
             });
@@ -322,7 +410,7 @@ impl<'dom> Walk<'_, 'dom> {
                     return;
                 }
                 let value = self.counter(&Atom::from("list-item"), depth).value;
-                if let Some(text) = marker_string(list_style, value) {
+                if let Some(text) = marker_string(&CounterRules::new(self.context), list_style, value) {
                     self.add(&marker, element, Box::new([text.into()]));
                 }
             },
@@ -367,15 +455,17 @@ impl<'dom> Walk<'_, 'dom> {
             match item {
                 ContentItem::Counter(name, style) => {
                     let value = self.counter(&name.0, depth).value;
-                    texts.push(counter_text(style, value).into());
+                    let rules = CounterRules::new(self.context);
+                    texts.push(counter_text(&rules, style, value).into());
                 },
                 ContentItem::Counters(name, separator, style) => {
                     self.counter(&name.0, depth);
+                    let rules = CounterRules::new(self.context);
                     let values: Vec<_> = self
                         .counters
                         .iter()
                         .filter(|counter| counter.name == name.0)
-                        .map(|counter| counter_text(style, counter.value))
+                        .map(|counter| counter_text(&rules, style, counter.value))
                         .collect();
                     texts.push(values.join(separator).into());
                 },

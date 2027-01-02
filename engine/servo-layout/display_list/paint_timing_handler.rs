@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use app_units::Au;
+use bitflags::bitflags;
 use euclid::Rect;
 use layout_api::{ContainerTimingRecord, LCPCandidate};
 use malloc_size_of_derive::MallocSizeOf;
@@ -23,6 +24,20 @@ use webrender_api::units::{LayoutRect, LayoutSize};
 use super::painted_region::PaintedRegion;
 use crate::fragment_tree::{BaseFragment, FragmentFlags, Tag};
 use crate::query::transform_f32_rectangle;
+
+bitflags! {
+    /// Sanderling: tracks which per-fragment paint-timing fields actually need to be
+    /// maintained during `PaintTraversal` and `DisplayListBuilder`.
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub(crate) struct PaintTimingTracking: u8 {
+        /// Maintain `TraversalState::accumulated_opacity` and run `check_if_paintable`.
+        const TRACK_OPACITY = 1 << 0;
+        /// Maintain `TraversalState::containing_element_tag` (for LCP text & Container Timing).
+        const TRACK_CONTAINING_TAG = 1 << 1;
+        /// Maintain `TraversalState::container_timing_roots` (for Container Timing).
+        const TRACK_CONTAINER_TIMING = 1 << 2;
+    }
+}
 
 /// <https://w3c.github.io/paint-timing/#pending-image-record>
 /// Different struct from spec, but fulfulling the same purpose.
@@ -204,6 +219,39 @@ impl PaintTimingHandler {
             container_timing_pending: FxHashMap::default(),
             dirty_containers: FxHashSet::default(),
         }
+    }
+
+    /// Sanderling: compute which paint-timing tracking fields are actually needed for
+    /// the current display list build. Returns [`PaintTimingTracking::empty()`] once
+    /// First Paint, First Contentful Paint, and LCP are complete (or disabled/ineligible)
+    /// and Container Timing is disabled.
+    pub(crate) fn tracking(
+        &self,
+        paint_timing_eligible: bool,
+        halt_lcp: bool,
+        lcp_enabled: bool,
+        container_timing_enabled: bool,
+    ) -> PaintTimingTracking {
+        let mut tracking = PaintTimingTracking::empty();
+        let needs_fp_or_fcp = paint_timing_eligible &&
+            (!self
+                .previously_reported_paints
+                .contains(PaintTimingReport::FirstPaint) ||
+                !self
+                    .previously_reported_paints
+                    .contains(PaintTimingReport::FirstContentfulPaint));
+        let needs_lcp = paint_timing_eligible && !halt_lcp && lcp_enabled;
+
+        if needs_fp_or_fcp || needs_lcp || container_timing_enabled {
+            tracking.insert(PaintTimingTracking::TRACK_OPACITY);
+        }
+        if needs_lcp || container_timing_enabled {
+            tracking.insert(PaintTimingTracking::TRACK_CONTAINING_TAG);
+        }
+        if container_timing_enabled {
+            tracking.insert(PaintTimingTracking::TRACK_CONTAINER_TIMING);
+        }
+        tracking
     }
 
     /// Marks the current display list as containing a paintable item.

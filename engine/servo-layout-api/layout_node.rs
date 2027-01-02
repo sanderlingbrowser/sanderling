@@ -6,6 +6,7 @@
 #![deny(missing_docs)]
 
 use std::fmt::Debug;
+use std::ops::Range;
 
 use atomic_refcell::AtomicRef;
 use net_traits::image_cache::Image;
@@ -24,7 +25,7 @@ use crate::layout_dom::{DangerousStyleNodeOf, LayoutElementOf, LayoutNodeOf};
 use crate::pseudo_element_chain::PseudoElementChain;
 use crate::{
     GenericLayoutData, HTMLCanvasData, HTMLMediaData, LayoutDataTrait, LayoutDomTypeBundle,
-    LayoutNodeType, SVGElementData, TextAreaSize,
+    LayoutNodeType, SVGElementData, TextAreaSize, TransitionPicture,
 };
 
 /// A trait that exposes a DOM nodes to layout. Implementors of this trait must abide by certain
@@ -190,6 +191,9 @@ pub trait LayoutNode<'dom>: Copy + Debug + NodeInfo + Send + Sync {
     /// (start == end)
     fn text_node_paints_caret(&self) -> bool;
 
+    /// Added for Sanderling: for a text node, which parts are misspelled, in characters.
+    fn misspellings(&self) -> Option<std::sync::Arc<[Range<u32>]>>;
+
     /// For a text node, whether a caret placeholder should be inserted in the box tree.
     /// Caret placeholders are used as a place to draw text carets in otherwise empty
     /// elements (such as `<input>` fields). In addition, this forces the creation of an
@@ -217,6 +221,9 @@ pub trait LayoutNode<'dom>: Copy + Debug + NodeInfo + Send + Sync {
 
     /// Return the [`HTMLCanvas`] data for this node, if it is a canvas.
     fn canvas_data(&self) -> Option<HTMLCanvasData>;
+
+    /// Sanderling: what this node shows if it is an old or a new picture of a view transition.
+    fn transition_picture(&self) -> Option<TransitionPicture>;
 
     /// Return the [`SVGElementData`] for this node, if it is an SVG subtree.
     fn svg_data(&self) -> Option<SVGElementData<'dom>>;

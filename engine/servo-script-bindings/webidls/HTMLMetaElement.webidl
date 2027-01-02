@@ -22,3 +22,8 @@ partial interface HTMLMetaElement {
   [CEReactions]
              attribute DOMString scheme;
 };
+
+// Added for Sanderling: attributes that had been left out.
+partial interface HTMLMetaElement {
+  [CEReactions] attribute DOMString media;
+};

@@ -14,8 +14,49 @@ use style::font_face::{
 };
 use style::properties::style_structs::Font as FontStyleStruct;
 use style::stylesheets::FontFaceRule;
+use style::values::computed::font::FontSizeAdjust;
 use style::values::computed::{Au, FontStyle, FontSynthesis, FontWeight, FontWidth};
 use webrender_api::FontVariation;
+
+/// Added for Sanderling: what `font-size-adjust` compares between fonts.
+#[derive(Clone, Copy, Debug, Deserialize, Hash, MallocSizeOf, PartialEq, Serialize)]
+pub enum FontSizeAdjustMetric {
+    ExHeight,
+    CapHeight,
+    ChWidth,
+    IcWidth,
+    IcHeight,
+}
+
+/// Added for Sanderling: the value of `font-size-adjust`, if it is not `none`.
+#[derive(Clone, Copy, Debug, Deserialize, Hash, MallocSizeOf, PartialEq, Serialize)]
+pub struct FontSizeAdjustment {
+    pub metric: FontSizeAdjustMetric,
+    /// The bits of the number, so that this can be part of a key.
+    factor: u32,
+}
+
+impl FontSizeAdjustment {
+    fn new(value: &FontSizeAdjust) -> Option<Self> {
+        let (metric, factor) = match value {
+            FontSizeAdjust::None => return None,
+            FontSizeAdjust::ExHeight(factor) => (FontSizeAdjustMetric::ExHeight, factor),
+            FontSizeAdjust::CapHeight(factor) => (FontSizeAdjustMetric::CapHeight, factor),
+            FontSizeAdjust::ChWidth(factor) => (FontSizeAdjustMetric::ChWidth, factor),
+            FontSizeAdjust::IcWidth(factor) => (FontSizeAdjustMetric::IcWidth, factor),
+            FontSizeAdjust::IcHeight(factor) => (FontSizeAdjustMetric::IcHeight, factor),
+        };
+        Some(Self {
+            metric,
+            factor: factor.0.to_bits(),
+        })
+    }
+
+    /// The metric that the font shall have, for a size of 1.
+    pub fn factor(&self) -> f32 {
+        f32::from_bits(self.factor)
+    }
+}
 
 /// `FontDescriptor` describes the parameters of a `Font`. It represents rendering a given font
 /// template at a particular size, with a particular font-variant-caps applied, etc. This contrasts
@@ -34,6 +75,7 @@ pub struct FontDescriptor {
     pub variation_settings: Vec<FontVariation>,
     pub synthesis_weight: FontSynthesis,
     pub optical_sizing: FontOpticalSizing,
+    pub size_adjust: Option<FontSizeAdjustment>,
 }
 
 impl Eq for FontDescriptor {}
@@ -52,11 +94,17 @@ impl<'a> From<&'a FontStyleStruct> for FontDescriptor {
             weight: style.font_weight,
             width: style.font_width,
             style: style.font_style,
-            variant: style.font_variant_caps,
+            // Sanderling: small capitals are always made from the large ones. Without that, there
+            // are none.
+            variant: match style.font_synthesis_small_caps {
+                FontSynthesis::Auto => style.font_variant_caps,
+                FontSynthesis::None => FontVariantCaps::Normal,
+            },
             pt_size: Au::from_f32_px(style.font_size.computed_size().px()),
             variation_settings,
             synthesis_weight: style.font_synthesis_weight,
             optical_sizing: style.font_optical_sizing,
+            size_adjust: FontSizeAdjustment::new(&style.font_size_adjust),
         }
     }
 }

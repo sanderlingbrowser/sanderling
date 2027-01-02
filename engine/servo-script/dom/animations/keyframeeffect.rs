@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::CString;
 use std::ops::ControlFlow;
 use std::ptr::NonNull;
@@ -39,17 +39,20 @@ use script_bindings::reflector::reflect_dom_object_with_proto;
 use script_bindings::root::DomRoot;
 use script_bindings::str::DOMString;
 use servo_arc::Arc as ServoArc;
-use style::animation::AnimationSetKey;
+use style::animation::{AnimationSetKey, KeyframeForScript};
 use style::computed_values::animation_composition::single_value::T as AnimationComposition;
 use style::parser::ParserContext;
 use style::properties::generated::PropertyDeclaration;
+use style::properties::PropertyDeclarationId;
 use style::properties::{
     Importance, LonghandId, NonCustomPropertyId, PropertyDeclarationBlock, PropertyId,
     SourcePropertyDeclaration,
 };
 use style::selector_parser::PseudoElement;
+use style::servo::scripted_animation::ScriptedTiming;
 use style::stylesheets::CssRuleType;
-use style::stylesheets::keyframes_rule::KeyframesAnimation;
+use style::stylesheets::keyframes_rule::{KeyframeSelector, KeyframesAnimation};
+use style::values::specified::animation::TimelineRangeName;
 use style_traits::{CssWriter, ParsingMode, ToCss};
 
 use crate::css::css::parser_context_for_document;
@@ -58,8 +61,16 @@ use crate::dom::animationeffect::AnimationEffect;
 use crate::dom::bindings::codegen::Bindings::KeyframeEffectBinding::{
     BaseComputedKeyframe, KeyframeEffectMethods,
 };
-use crate::dom::bindings::codegen::UnionTypes::UnrestrictedDoubleOrString;
-use crate::dom::bindings::root::MutNullableDom;
+use crate::dom::bindings::codegen::UnionTypes::{
+    UnrestrictedDoubleOrCSSNumericValueOrString, UnrestrictedDoubleOrString,
+};
+use crate::dom::bindings::codegen::Bindings::AnimationBinding::TimelineRangeOffset;
+use crate::dom::bindings::codegen::Bindings::CSSStyleValueBinding::CSSStyleValueMethods;
+use crate::dom::bindings::conversions::root_from_handleobject;
+use crate::dom::bindings::root::{Dom, MutNullableDom};
+use crate::dom::bindings::trace::RootedTraceableBox;
+use crate::dom::cssstylevalue::CSSStyleValue;
+use crate::dom::cssunitvalue::CSSUnitValue;
 use crate::dom::element::Element;
 use crate::dom::node::Node;
 use crate::dom::window::Window;
@@ -85,6 +96,10 @@ pub(crate) struct KeyframeEffect {
 
     /// <https://drafts.csswg.org/web-animations-1/#keyframe>
     keyframes: DomRefCell<Vec<Keyframe>>,
+
+    /// Where the keyframes are whose offset is in a range of a timeline, such as `entry 50%`.
+    /// Empty if nobody knows, or if there are none.
+    named_offsets: RefCell<Vec<f64>>,
 }
 
 impl KeyframeEffect {
@@ -95,6 +110,7 @@ impl KeyframeEffect {
             pseudo_element: Default::default(),
             composite: Cell::new(CompositeOperation::Replace),
             keyframes: Default::default(),
+            named_offsets: Default::default(),
         }
     }
 
@@ -106,13 +122,72 @@ impl KeyframeEffect {
         reflect_dom_object_with_proto(cx, Box::new(Self::new_inherited(window)), window, proto)
     }
 
+    /// The effect of an animation or a transition in a stylesheet.
+    pub(crate) fn of_stylesheet(
+        cx: &mut JSContext,
+        window: &Window,
+        target: &Element,
+        pseudo_element: Option<PseudoElement>,
+        keyframes: Vec<KeyframeForScript>,
+        timing: &ScriptedTiming,
+    ) -> DomRoot<Self> {
+        let effect = Self::new_with_proto(cx, window, None);
+        effect.target_element.set(Some(target));
+        effect.pseudo_element.set(pseudo_element);
+        effect.upcast::<AnimationEffect>().read_timing(timing);
+        *effect.keyframes.safe_borrow_mut(cx.no_gc()) = keyframes
+            .into_iter()
+            .map(|(offset, easing, values)| Keyframe {
+                offset: Some(Finite::wrap(offset)),
+                named_offset: None,
+                easing_function: easing.to_css_string().into(),
+                composite: CompositeOperationOrAuto::Auto,
+                declarations: values
+                    .iter()
+                    .map(|value| {
+                        let declaration = value.uncompute();
+                        let property_id = match declaration.id() {
+                            PropertyDeclarationId::Longhand(id) => {
+                                PropertyId::NonCustom(id.into())
+                            },
+                            PropertyDeclarationId::Custom(name) => PropertyId::Custom(name.clone()),
+                        };
+                        let mut block = PropertyDeclarationBlock::new();
+                        block.push(declaration, Importance::Normal);
+                        KeyframePropertyDeclaration { property_id, block }
+                    })
+                    .collect(),
+            })
+            .collect();
+        effect
+    }
+
+    pub(crate) fn pseudo_element(&self) -> Option<PseudoElement> {
+        self.pseudo_element.get()
+    }
+
     pub(crate) fn target(&self) -> Option<DomRoot<Element>> {
         self.target_element.get()
     }
 
+    /// The element that gets other styles: the target, or what stands for its pseudo-element.
+    pub(crate) fn styled_element(&self) -> Option<DomRoot<Element>> {
+        let target = self.target()?;
+        match self.pseudo_element().filter(PseudoElement::is_transition_part) {
+            Some(part) => target.transition_part(part),
+            None => Some(target),
+        }
+    }
+
     /// The box that this is about, for the style threads.
     pub(crate) fn key(&self) -> Option<AnimationSetKey> {
-        let node = self.target()?.upcast::<Node>().to_opaque();
+        let target = self.target()?;
+        // Sanderling: these are elements in a tree of their own.
+        if let Some(part) = self.pseudo_element().filter(PseudoElement::is_transition_part) {
+            let element = target.transition_part(part)?;
+            return Some(AnimationSetKey::new(element.upcast::<Node>().to_opaque(), None));
+        }
+        let node = target.upcast::<Node>().to_opaque();
         Some(AnimationSetKey::new(node, self.pseudo_element.get()))
     }
 
@@ -138,23 +213,62 @@ impl KeyframeEffect {
         names
     }
 
+    /// The offsets in ranges of a timeline.
+    fn named(&self) -> Vec<KeyframeSelector> {
+        let keyframes = self.keyframes.borrow();
+        keyframes
+            .iter()
+            .filter_map(|keyframe| keyframe.named_offset)
+            .collect()
+    }
+
+    /// Works out again where the keyframes in ranges of a timeline are. Returns whether they have
+    /// moved.
+    pub(crate) fn place_named_keyframes(
+        &self,
+        offset_of: Option<&dyn Fn(&KeyframeSelector) -> f64>,
+    ) -> bool {
+        let offsets = match offset_of {
+            Some(offset_of) => self.named().iter().map(offset_of).collect(),
+            None => Vec::new(),
+        };
+        self.named_offsets.replace(offsets.clone()) != offsets
+    }
+
+    /// The offsets of the keyframes. `None` for one in a range that the timeline does not have.
+    fn offsets(&self, keyframes: &[Keyframe]) -> Vec<Option<f64>> {
+        let named = self.named_offsets.borrow();
+        let mut named = named.iter();
+        let mut others = computed_offsets(keyframes).into_iter();
+        keyframes
+            .iter()
+            .map(|keyframe| match keyframe.named_offset {
+                Some(_) => named.next().copied(),
+                None => others.next(),
+            })
+            .collect()
+    }
+
     /// The keyframes in the form that the style threads use.
     pub(crate) fn keyframes_for_style(&self, document: &Document) -> KeyframesAnimation {
         let keyframes = self.keyframes.borrow();
-        let offsets = computed_offsets(&keyframes);
+        let offsets = self.offsets(&keyframes);
         let url = document.url().into_url().into();
         let mut context =
             parser_context_for_document(document, CssRuleType::Style, ParsingMode::DEFAULT, &url);
         let lock = document.style_shared_author_lock();
-        let blocks = keyframes
+        let mut blocks: Vec<_> = keyframes
             .iter()
             .zip(offsets)
+            .filter_map(|(keyframe, offset)| Some((keyframe, offset?)))
             .map(|(keyframe, offset)| {
                 let mut block = PropertyDeclarationBlock::new();
                 let mut add = |property: LonghandId, value: &str| {
-                    if let Some(declaration) =
-                        parse_single_property_declaration(property.into(), value, &mut context)
-                    {
+                    if let Some(declaration) = parse_single_property_declaration(
+                        PropertyId::NonCustom(property.into()),
+                        value,
+                        &mut context,
+                    ) {
                         for declaration in declaration.block.declarations() {
                             block.push(declaration.clone(), Importance::Normal);
                         }
@@ -181,6 +295,7 @@ impl KeyframeEffect {
                 (offset as f32, ServoArc::new(lock.wrap(block)))
             })
             .collect();
+        blocks.sort_by(|(one, _), (other, _)| one.total_cmp(other));
         KeyframesAnimation::from_script(blocks, &lock.read())
     }
 
@@ -203,9 +318,12 @@ impl KeyframeEffect {
 }
 
 /// <https://drafts.csswg.org/web-animations-1/#compute-missing-keyframe-offsets>
+///
+/// Those in ranges of a timeline are left out.
 fn computed_offsets(keyframes: &[Keyframe]) -> Vec<f64> {
     let mut offsets: Vec<_> = keyframes
         .iter()
+        .filter(|keyframe| keyframe.named_offset.is_none())
         .map(|keyframe| keyframe.offset.map(|offset| *offset))
         .collect();
     let count = offsets.len();
@@ -236,7 +354,7 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
         proto: Option<HandleObject>,
         target: Option<&Element>,
         keyframes: *mut JSObject,
-        options: UnrestrictedDoubleOrKeyframeEffectOptions,
+        options: UnrestrictedDoubleOrKeyframeEffectOptions<crate::DomTypeHolder>,
     ) -> Fallible<DomRoot<KeyframeEffect>> {
         // Step 1. Create a new KeyframeEffect object, effect.
         let effect = KeyframeEffect::new_with_proto(cx, window, proto);
@@ -254,7 +372,10 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
                     let pseudo_element = match &*name.str() {
                         "::before" | ":before" => PseudoElement::Before,
                         "::after" | ":after" => PseudoElement::After,
-                        _ => return Err(Error::Syntax(None)),
+                        name => name
+                            .strip_prefix("::")
+                            .and_then(PseudoElement::parse_transition_part)
+                            .ok_or(Error::Syntax(None))?,
                     };
                     effect.pseudo_element.set(Some(pseudo_element));
                 }
@@ -266,10 +387,13 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
                     delay: Some(timing.delay),
                     direction: Some(timing.direction),
                     duration: Some(match &timing.duration {
-                        UnrestrictedDoubleOrString::UnrestrictedDouble(duration) => {
-                            UnrestrictedDoubleOrString::UnrestrictedDouble(*duration)
+                        UnrestrictedDoubleOrCSSNumericValueOrString::UnrestrictedDouble(time) => {
+                            UnrestrictedDoubleOrString::UnrestrictedDouble(*time)
                         },
-                        UnrestrictedDoubleOrString::String(duration) => {
+                        UnrestrictedDoubleOrCSSNumericValueOrString::CSSNumericValue(_) => {
+                            return Err(Error::Type(c"Durations have no unit here".to_owned()));
+                        },
+                        UnrestrictedDoubleOrCSSNumericValueOrString::String(duration) => {
                             UnrestrictedDoubleOrString::String(duration.clone())
                         },
                     }),
@@ -339,6 +463,11 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
         result: &mut RootedVec<'_, Box<Heap<*mut JSObject>>>,
     ) -> Fallible<()> {
         let window = self.upcast::<AnimationEffect>().window();
+        if !self.named().is_empty() &&
+            let Some(animation) = self.upcast::<AnimationEffect>().animation()
+        {
+            animation.place_named_keyframes(cx, self);
+        }
 
         // Step 1. Let result be an empty sequence of objects.
         debug_assert!(result.is_empty());
@@ -350,7 +479,7 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
         // Otherwise,
         // the result of applying the procedure compute missing keyframe offsets to the keyframes for this keyframe effect.
         let keyframes = self.keyframes.borrow();
-        let offsets = computed_offsets(&keyframes);
+        let offsets = self.offsets(&keyframes);
 
         // Step 3. For each keyframe in keyframes perform the following steps:
         for (keyframe, offset) in keyframes.iter().zip(offsets) {
@@ -361,11 +490,29 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
             let base_keyframe = BaseComputedKeyframe {
                 composite: keyframe.composite,
                 offset: keyframe.offset,
-                computedOffset: Some(Finite::wrap(offset)),
+                computedOffset: Some(offset.map(Finite::wrap)),
                 easing: keyframe.easing_function.clone(),
             };
             rooted!(&in(cx) let mut output_keyframe = JS_NewObject(cx, None));
             base_keyframe.to_jsobject(cx, output_keyframe.handle_mut());
+            if let Some(selector) = &keyframe.named_offset {
+                let number = (selector.percentage.0 * 100.).to_string();
+                let number = number.parse().unwrap_or_default();
+                let offset = CSSUnitValue::new(cx, window, None, number, "percent");
+                let range = RootedTraceableBox::new(TimelineRangeOffset {
+                    offset: Some(Dom::from_ref(offset.upcast())),
+                    rangeName: Some(Some(selector.range_name.to_css_string().into())),
+                });
+                rooted!(&in(cx) let mut value = UndefinedValue());
+                range.to_jsval(cx, value.handle_mut());
+                let flags = PropertyFlags::ENUMERABLE |
+                    PropertyFlags::WRITABLE |
+                    PropertyFlags::CONFIGURABLE;
+                if !JS_DefineProperty(cx, output_keyframe.handle(), c"offset", value.handle(), flags)
+                {
+                    return Err(Error::JSFailed);
+                }
+            }
 
             // Step 3.3 For each animation property-value pair declaration in keyframe, perform the following steps:
             for property_value_pair in &keyframe.declarations {
@@ -440,6 +587,7 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
         let document = self.upcast::<AnimationEffect>().window().Document();
         let keyframes = process_a_keyframes_argument(cx, &document, keyframes)?;
         *self.keyframes.safe_borrow_mut(cx.no_gc()) = keyframes;
+        self.named_offsets.borrow_mut().clear();
         self.changed(cx);
         Ok(())
     }
@@ -517,7 +665,7 @@ fn check_easing(document: &Document, easing: &DOMString) -> ErrorResult {
     let url = document.url().into_url().into();
     let mut context =
         parser_context_for_document(document, CssRuleType::Style, ParsingMode::DEFAULT, &url);
-    let property = LonghandId::AnimationTimingFunction.into();
+    let property = PropertyId::NonCustom(LonghandId::AnimationTimingFunction.into());
     match parse_single_property_declaration(property, &easing.str(), &mut context) {
         Some(_) => Ok(()),
         None => Err(Error::Type(c"\"easing\" is not valid".to_owned())),
@@ -534,7 +682,11 @@ fn process_property_indexed_keyframes(
     input: HandleValue,
 ) -> Fallible<Vec<Keyframe>> {
     rooted!(&in(cx) let object = input.to_object());
-    let offsets = get_list(cx, object.handle(), c"offset")?;
+    let offsets = get_list_with(cx, object.handle(), c"offset", read_offset)?;
+    // They have to be valid even if there is no keyframe for them.
+    for offset in offsets.iter().flatten() {
+        parse_offset(&offset.str())?;
+    }
     let easings = get_list(cx, object.handle(), c"easing")?;
     let composites = get_list(cx, object.handle(), c"composite")?;
 
@@ -556,6 +708,7 @@ fn process_property_indexed_keyframes(
                 Err(place) => {
                     let keyframe = Keyframe {
                         offset: None,
+                        named_offset: None,
                         easing_function: DOMString::from_static("linear"),
                         composite: CompositeOperationOrAuto::Auto,
                         declarations: Vec::new(),
@@ -565,7 +718,7 @@ fn process_property_indexed_keyframes(
                 },
             };
             let declaration = value.and_then(|value| {
-                parse_single_property_declaration(property, &value.str(), &mut context)
+                parse_single_property_declaration(property.clone(), &value.str(), &mut context)
             });
             keyframes[place].1.declarations.extend(declaration);
         }
@@ -577,7 +730,12 @@ fn process_property_indexed_keyframes(
         if !offsets.is_empty() {
             keyframe.offset = None;
             if let Some(Some(offset)) = offsets.get(index) {
-                let offset = offset.str().trim().parse::<f64>().unwrap_or(f64::NAN);
+                let (offset, named) = parse_offset(&offset.str())?;
+                keyframe.named_offset = named;
+                if named.is_some() {
+                    set_easing_and_composite(document, keyframe, &easings, &composites, index)?;
+                    continue;
+                }
                 if !(last..=1.).contains(&offset) {
                     return Err(Error::Type(
                         c"Offsets must be between 0 and 1, in ascending order".to_owned(),
@@ -587,45 +745,108 @@ fn process_property_indexed_keyframes(
                 keyframe.offset = Some(Finite::wrap(offset));
             }
         }
-        if !easings.is_empty() &&
-            let Some(easing) = &easings[index % easings.len()]
-        {
-            check_easing(document, easing)?;
-            keyframe.easing_function = easing.clone();
-        }
-        if !composites.is_empty() &&
-            let Some(composite) = &composites[index % composites.len()]
-        {
-            keyframe.composite = match &*composite.str() {
-                "replace" => CompositeOperationOrAuto::Replace,
-                "add" => CompositeOperationOrAuto::Add,
-                "accumulate" => CompositeOperationOrAuto::Accumulate,
-                "auto" => CompositeOperationOrAuto::Auto,
-                _ => return Err(Error::Type(c"\"composite\" is not valid".to_owned())),
-            };
-        }
+        set_easing_and_composite(document, keyframe, &easings, &composites, index)?;
     }
     Ok(keyframes.into_iter().map(|(_, keyframe)| keyframe).collect())
 }
 
+/// Takes what belongs to the keyframe at a place from the lists of a script.
+fn set_easing_and_composite(
+    document: &Document,
+    keyframe: &mut Keyframe,
+    easings: &[Option<DOMString>],
+    composites: &[Option<DOMString>],
+    index: usize,
+) -> ErrorResult {
+    if !easings.is_empty() &&
+        let Some(easing) = &easings[index % easings.len()]
+    {
+        check_easing(document, easing)?;
+        keyframe.easing_function = easing.clone();
+    }
+    if !composites.is_empty() &&
+        let Some(composite) = &composites[index % composites.len()]
+    {
+        keyframe.composite = match &*composite.str() {
+            "replace" => CompositeOperationOrAuto::Replace,
+            "add" => CompositeOperationOrAuto::Add,
+            "accumulate" => CompositeOperationOrAuto::Accumulate,
+            "auto" => CompositeOperationOrAuto::Auto,
+            _ => return Err(Error::Type(c"\"composite\" is not valid".to_owned())),
+        };
+    }
+    Ok(())
+}
+
+/// An offset as text, also if it is an object such as `{rangeName: "entry", offset: CSS.percent(50)}`.
+fn read_offset(cx: &mut JSContext, value: HandleValue) -> Fallible<Option<DOMString>> {
+    if !value.is_object() {
+        return read_text(cx, value);
+    }
+    let invalid = || Error::Type(c"This is not an offset".to_owned());
+    rooted!(&in(cx) let object = value.to_object());
+    if let Ok(value) = root_from_handleobject::<CSSStyleValue>(cx, object.handle()) {
+        return Ok(Some(value.Stringifier()));
+    }
+    let offset = match TimelineRangeOffset::new(cx, value) {
+        Ok(ConversionResult::Success(offset)) => offset,
+        Ok(ConversionResult::Failure(_)) => return Err(invalid()),
+        Err(()) => return Err(Error::JSFailed),
+    };
+    let (Some(Some(name)), Some(offset)) = (&offset.rangeName, &offset.offset) else {
+        return Err(invalid());
+    };
+    let offset = offset.upcast::<CSSStyleValue>().Stringifier();
+    Ok(Some(format!("{name} {offset}").into()))
+}
+
+/// An offset is a number, a percentage, or a place in a range of a timeline.
+fn parse_offset(text: &str) -> Fallible<(f64, Option<KeyframeSelector>)> {
+    if let Ok(number) = text.trim().parse::<f64>() {
+        if (0. ..=1.).contains(&number) {
+            return Ok((number, None));
+        }
+        return Err(Error::Type(
+            c"Offsets must be between 0 and 1, in ascending order".to_owned(),
+        ));
+    }
+    let selector = Parser::new(text)
+        .parse_entirely(KeyframeSelector::parse_internal)
+        .ok()
+        .filter(|_| !matches!(text.trim(), "from" | "to"))
+        .ok_or_else(|| Error::Type(c"This is not an offset".to_owned()))?;
+    Ok(match selector.range_name {
+        TimelineRangeName::None => (selector.percentage.0 as f64, None),
+        _ => (0., Some(selector)),
+    })
+}
+
+fn read_text(cx: &mut JSContext, value: HandleValue) -> Fallible<Option<DOMString>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    match DOMString::from_jsval(cx, value, StringificationBehavior::Default) {
+        Ok(ConversionResult::Success(text)) => Ok(Some(text)),
+        Ok(ConversionResult::Failure(_)) => {
+            Err(Error::Type(c"Keyframe values must be texts".to_owned()))
+        },
+        Err(_) => Err(Error::JSFailed),
+    }
+}
+
+/// How a value of a list becomes a text.
+type ReadValue = fn(&mut JSContext, HandleValue) -> Fallible<Option<DOMString>>;
+
 /// A value, or each of the values in a list, as text. `null` is `None`.
-fn read_list(cx: &mut JSContext, value: HandleValue) -> Fallible<Vec<Option<DOMString>>> {
+fn read_list(
+    cx: &mut JSContext,
+    value: HandleValue,
+    read: ReadValue,
+) -> Fallible<Vec<Option<DOMString>>> {
     let mut list = Vec::new();
     if value.is_undefined() {
         return Ok(list);
     }
-    let read = |cx: &mut JSContext, value: HandleValue| {
-        if value.is_null() {
-            return Ok(None);
-        }
-        match DOMString::from_jsval(cx, value, StringificationBehavior::Default) {
-            Ok(ConversionResult::Success(text)) => Ok(Some(text)),
-            Ok(ConversionResult::Failure(_)) => {
-                Err(Error::Type(c"Keyframe values must be texts".to_owned()))
-            },
-            Err(_) => Err(Error::JSFailed),
-        }
-    };
     if value.is_object() {
         let result = for_of(cx, value, |cx, item| {
             list.push(read(cx, item).map_err(ForOfIterationFailure::Other)?);
@@ -641,11 +862,20 @@ fn read_list(cx: &mut JSContext, value: HandleValue) -> Fallible<Vec<Option<DOMS
     Ok(vec![read(cx, value)?])
 }
 
-#[expect(unsafe_code)]
 fn get_list(
     cx: &mut JSContext,
     object: HandleObject,
     name: &std::ffi::CStr,
+) -> Fallible<Vec<Option<DOMString>>> {
+    get_list_with(cx, object, name, read_text)
+}
+
+#[expect(unsafe_code)]
+fn get_list_with(
+    cx: &mut JSContext,
+    object: HandleObject,
+    name: &std::ffi::CStr,
+    read: ReadValue,
 ) -> Fallible<Vec<Option<DOMString>>> {
     rooted!(&in(cx) let mut value = UndefinedValue());
     let is_read = unsafe {
@@ -659,13 +889,17 @@ fn get_list(
     if !is_read {
         return Err(Error::JSFailed);
     }
-    read_list(cx, value.handle())
+    read_list(cx, value.handle(), read)
 }
 
 /// <https://drafts.csswg.org/web-animations-1/#keyframe>
 #[derive(JSTraceable, MallocSizeOf)]
 struct Keyframe {
     offset: Option<Finite<f64>>,
+    /// The place in a range of a timeline, instead of `offset`.
+    #[no_trace]
+    #[ignore_malloc_size_of = "Small"]
+    named_offset: Option<KeyframeSelector>,
     easing_function: DOMString,
     composite: CompositeOperationOrAuto,
     declarations: Vec<KeyframePropertyDeclaration>,
@@ -718,7 +952,8 @@ fn process_a_keyframe_like_object(
         return Err(Error::Operation(None));
     };
     let mut keyframe_output = Keyframe {
-        offset: keyframe_output.offset,
+        offset: None,
+        named_offset: None,
         easing_function: keyframe_output.easing,
         composite: keyframe_output.composite,
         declarations: Vec::new(),
@@ -743,6 +978,13 @@ fn process_a_keyframe_like_object(
         &urlextradata,
     );
     rooted!(&in(cx) let object = keyframe_input.to_object());
+
+    let offsets = get_list_with(cx, object.handle(), c"offset", read_offset)?;
+    if let Some(Some(offset)) = offsets.first() {
+        let (offset, named) = parse_offset(&offset.str())?;
+        keyframe_output.named_offset = named;
+        keyframe_output.offset = named.is_none().then(|| Finite::wrap(offset));
+    }
 
     // Steps 2 - 6 are in get_property_declarations
     keyframe_output.declarations =
@@ -775,7 +1017,7 @@ fn get_property_declarations(
 fn get_property_values(
     cx: &mut JSContext,
     object: HandleObject,
-) -> Fallible<Vec<(NonCustomPropertyId, Vec<Option<DOMString>>)>> {
+) -> Fallible<Vec<(PropertyId, Vec<Option<DOMString>>)>> {
     // The spec tells us to iterate over all animatable properties and see if they're defined
     // on the object. Instead we can iterate over the own properties of the object and see
     // if they're animated properties, that's easier.
@@ -805,7 +1047,6 @@ fn get_property_values(
         let Some(property_id) = lookup_css_property_by_idl_attribute_name(&property_name) else {
             continue;
         };
-        debug_assert!(property_id.is_animatable());
 
         // Step 6.1 Let raw value be the result of calling the [[Get]] internal method on keyframe input,
         // with property name as the property key and keyframe input as the receiver.
@@ -823,7 +1064,7 @@ fn get_property_values(
         }
 
         // Step 6.3 Convert raw value to a DOMString or to a sequence of DOMStrings property values.
-        let values = read_list(cx, property_value.handle())?;
+        let values = read_list(cx, property_value.handle(), read_text)?;
         if !values.is_empty() {
             properties.push((property_id, values));
         }
@@ -834,7 +1075,7 @@ fn get_property_values(
 
 /// Parses `input` as a value for `property`, returning `None` on failure.
 fn parse_single_property_declaration(
-    property: NonCustomPropertyId,
+    property: PropertyId,
     input: &str,
     parser_context: &mut ParserContext<'_>,
 ) -> Option<KeyframePropertyDeclaration> {
@@ -846,7 +1087,7 @@ fn parse_single_property_declaration(
         .parse_entirely(|parser| {
             PropertyDeclaration::parse_into(
                 &mut declaration,
-                PropertyId::NonCustom(property),
+                property.clone(),
                 parser_context,
                 parser,
             )
@@ -857,22 +1098,21 @@ fn parse_single_property_declaration(
     block.extend(declaration.drain(), Importance::Normal);
 
     Some(KeyframePropertyDeclaration {
-        property_id: PropertyId::NonCustom(property),
+        property_id: property,
         block,
     })
 }
 
 /// This is the inverse of <https://drafts.csswg.org/web-animations-1/#animation-property-name-to-idl-attribute-name>.
-fn lookup_css_property_by_idl_attribute_name(attribute_name: &str) -> Option<NonCustomPropertyId> {
-    // TODO: Step 1. If property follows the <custom-property-name> production, return property.
-
-    // Step 2. If property refers to the CSS float property, return the string "cssFloat".
-    if attribute_name == "cssFloat" {
-        return Some(LonghandId::Float.into());
+fn lookup_css_property_by_idl_attribute_name(attribute_name: &str) -> Option<PropertyId> {
+    // Step 1. If property follows the <custom-property-name> production, return property.
+    if let Ok(name) = style::custom_properties::parse_name(attribute_name) {
+        return Some(PropertyId::Custom(name.into()));
     }
 
+    // Step 2. If property refers to the CSS float property, return the string "cssFloat".
     // Step 3. If property refers to the CSS offset property, return the string "cssOffset".
-    // NOTE: "offset" is not supported yet.
+    // The names in the table below know both.
 
     // Step 4. Otherwise, return the result of applying the CSS property to IDL attribute algorithm
     // [CSSOM] to property.
@@ -898,6 +1138,7 @@ fn lookup_css_property_by_idl_attribute_name(attribute_name: &str) -> Option<Non
     IDL_ATTRIBUTE_TO_ANIMATED_PROPERTY_LOOKUP_TABLE
         .get(attribute_name)
         .copied()
+        .map(PropertyId::NonCustom)
 }
 
 /// <https://drafts.csswg.org/web-animations-1/#animation-property-name-to-idl-attribute-name>
@@ -906,6 +1147,17 @@ fn lookup_css_property_by_idl_attribute_name(attribute_name: &str) -> Option<Non
 /// Panics when the property name is empty or consists only of `-` characters.
 /// In general it is assumed that `property_name` is a CSS property.
 fn animation_property_name_to_idl_attribute_name(property_name: &str) -> String {
+    if property_name.starts_with("--") {
+        return property_name.to_owned();
+    }
+
+    // Added for Sanderling: `offset` in a keyframe is its place in the animation.
+    match property_name {
+        "float" => return "cssFloat".to_owned(),
+        "offset" => return "cssOffset".to_owned(),
+        _ => {},
+    }
+
     let mut idl_attribute_name = String::with_capacity(property_name.len());
 
     let mut chunks = property_name.split('-');

@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<!-- Animations whose keyframes depend on the rest of the style, which changes while they run. The
+     title says what is wrong at the end. The expected values are Chromium's. -->
+<meta charset="utf-8">
+<title>-</title>
+<style id="rules"></style>
+<style>
+@keyframes fade { 0% { opacity: 0 } }
+@keyframes grow { from { width: 10px } }
+@keyframes both-ends { from { width: 10px } to { width: 20px } }
+@keyframes move { from { margin-left: 0 } to { margin-left: 7px } }
+@keyframes variable { from, to { width: var(--w) } }
+@keyframes relative { to { margin-left: 2em } }
+@keyframes spin { to { transform: rotate(360deg) } }
+.fade { animation: fade .25s .25s both }
+.half { opacity: .5 }
+.grow { width: 100px; animation: grow .25s .25s both }
+.sum { width: 100px; animation: both-ends .3s both; animation-composition: add }
+.moves { animation: fade .25s .25s both, move .25s both }
+.before::before { content: "x"; display: block; width: 300px; animation: grow .25s .25s both }
+</style>
+<body>
+<script>
+const checks = [];
+let events = "";
+
+// Adds an element, changes it after a time, and notes what a property has to be in the end.
+function check(name, className, css, property, expected, after, change, pseudo) {
+    const element = document.createElement("div");
+    element.className = className;
+    element.style.cssText = css;
+    document.body.append(element);
+    if (change) setTimeout(() => change(element), after);
+    checks.push(() => {
+        const value = getComputedStyle(element, pseudo)[property];
+        return value === expected ? "" : `${name}: ${value}, not ${expected}. `;
+    });
+    return element;
+}
+
+// While they run, a script adds rules with keyframes of the same names.
+check("end", "fade", "", "opacity", "1");
+check("half", "fade half", "", "opacity", "0.5");
+check("width", "grow", "", "width", "100px");
+check("sum", "sum", "", "width", "120px");
+check("pseudo", "before", "", "width", "300px", 0, null, "::before");
+setTimeout(() => {
+    for (const rule of ["fade { 0% { opacity: 0 } }", "grow { from { width: 10px } }",
+        "both-ends { from { width: 10px } to { width: 20px } }"])
+        rules.sheet.insertRule("@keyframes " + rule, 0);
+}, 150);
+
+// The element itself changes.
+check("class", "fade", "", "opacity", "0.5", 100, (e) => e.classList.add("half"));
+check("attribute", "fade", "", "opacity", "0.4", 100, (e) => e.style.opacity = ".4");
+check("sum changes", "sum", "", "width", "220px", 100, (e) => e.style.width = "200px");
+check("variable", "", "--w: 100px; animation: variable .2s both", "width", "150px", 700,
+    (e) => e.style.setProperty("--w", "150px"));
+check("font", "", "font-size: 10px; animation: relative .2s both", "marginLeft", "40px", 700,
+    (e) => e.style.fontSize = "20px");
+const over = check("over", "fade", "", "opacity", "0.4", 1000, (e) => e.style.opacity = ".4");
+over.onanimationend = () => events += "end ";
+
+// The second animation starts although the first one is known.
+check("second", "fade", "", "marginLeft", "7px", 100, (e) => e.classList.add("moves"));
+
+// A change does not start an animation again.
+const spinning = check("spinning", "", "animation: spin 60s linear infinite", "color",
+    "rgb(255, 0, 0)", 700, (e) => e.style.color = "red");
+spinning.onanimationstart = () => events += "start ";
+
+setTimeout(() => {
+    const wrong = checks.map((check) => check()).join("");
+    document.title = wrong || (events === "start end " ? "right" : events);
+}, 2000);
+</script>
+<img src="late" alt="">

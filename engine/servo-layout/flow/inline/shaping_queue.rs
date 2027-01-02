@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use fonts::{ShapedText, ShapedTextSlice, ShapedTextSlicer, ShapingOptions, TrailingWhiteSpace};
 use icu_properties::props::{EnumeratedProperty, GeneralCategory, LineBreak};
-use icu_segmenter::options::LineBreakOptions;
 use servo_base::text::{AssumeUnder4GB, Utf8CodeUnits, Utf32CodeUnits};
 use style::computed_values::text_wrap_mode::T as TextWrapMode;
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
@@ -184,14 +183,26 @@ fn line_break_ignored_for_keep_all(
         return false;
     };
 
-    if !suppresses_line_break_for_keep_all(character_before) {
+    let Some(character_after) = text[break_index..].chars().next() else {
         return false;
-    }
+    };
 
-    text[break_index..]
-        .chars()
-        .next()
-        .is_some_and(suppresses_line_break_for_keep_all)
+    // Sanderling: brackets and quotation marks stay with the word that they touch, as they do with
+    // Latin letters.
+    let category_before = GeneralCategory::for_char(character_before);
+    let category_after = GeneralCategory::for_char(character_after);
+    if matches!(
+        category_before,
+        GeneralCategory::ClosePunctuation | GeneralCategory::FinalPunctuation
+    ) {
+        return suppresses_line_break_for_keep_all(character_after);
+    }
+    suppresses_line_break_for_keep_all(character_before) &&
+        (suppresses_line_break_for_keep_all(character_after) ||
+            matches!(
+                category_after,
+                GeneralCategory::OpenPunctuation | GeneralCategory::InitialPunctuation
+            ))
 }
 
 /// From <https://drafts.csswg.org/css-text-4/#valdef-word-break-keep-all>:
@@ -326,11 +337,11 @@ pub(crate) struct ShapingQueue<'a> {
 }
 
 impl<'a> ShapingQueue<'a> {
-    pub(crate) fn new(text: &'a str, line_break_options: LineBreakOptions<'_>) -> Self {
+    pub(crate) fn new(text: &'a str, line_breaker: LineBreaker) -> Self {
         Self {
             queue: Default::default(),
             text,
-            line_breaker: LineBreaker::new(text, line_break_options),
+            line_breaker,
             byte_range: Default::default(),
             character_range: Default::default(),
             resolved_script: None,

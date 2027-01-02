@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 mod layout;
+pub(crate) mod line_relative;
 mod stylo_taffy;
 pub(crate) mod subgrid;
 use std::fmt;
@@ -26,9 +27,10 @@ use crate::dom::{LayoutBox, WeakLayoutBox};
 use crate::dom_traversal::{NodeAndStyleInfo, NonReplacedContents};
 use crate::formatting_contexts::IndependentFormattingContext;
 use crate::fragment_tree::{BoxFragment, FragmentChildren, FragmentFlags};
-use crate::geom::{PhysicalPoint, PhysicalRect, PhysicalSize};
+use crate::geom::{LogicalVec2, PhysicalPoint, PhysicalRect, PhysicalSides, PhysicalSize};
 use crate::layout_box_base::LayoutBoxBase;
 use crate::positioned::{AbsolutelyPositionedBox, PositioningContext};
+use crate::taffy::line_relative::{line_relative_sides, physical_rect};
 
 #[derive(Debug, MallocSizeOf)]
 pub(crate) struct TaffyContainer {
@@ -221,28 +223,41 @@ impl SpecificTaffyGridInfo {
         containing_block_fragment: &BoxFragment,
         item_style: &ComputedValues,
     ) -> PhysicalRect<Au> {
+        let grid_mode = containing_block_fragment.style().writing_mode;
         // Fragment flags are not used when resolving the grid area, so empty flags are
         // sufficient here.
-        let item_style = TaffyStyloStyle::new(item_style, FragmentFlags::empty());
+        let item_style = TaffyStyloStyle::new(item_style, FragmentFlags::empty(), grid_mode);
 
         // Convert direction to Taffy type
-        let direction = if containing_block_fragment.style().writing_mode.is_bidi_ltr() {
+        let direction = if grid_mode.is_bidi_ltr() {
             taffy::Direction::Ltr
         } else {
             taffy::Direction::Rtl
         };
 
         // Convert padding box to Taffy type
-        let containing_block_border = containing_block_fragment.border();
+        let to_line_relative = |sides: PhysicalSides<Au>| {
+            let sides = taffy::Rect {
+                left: sides.left,
+                right: sides.right,
+                top: sides.top,
+                bottom: sides.bottom,
+            };
+            line_relative_sides(sides, grid_mode)
+        };
+        let containing_block_border = to_line_relative(containing_block_fragment.border());
         let border_left = containing_block_border.left.to_f32_px();
         let border_top = containing_block_border.top.to_f32_px();
 
-        let containing_block_padding_rect = containing_block_fragment.padding_rect();
+        let padding_box_size = LogicalVec2::from_physical_size(
+            &containing_block_fragment.padding_rect().size,
+            grid_mode,
+        );
         let padding_box = taffy::Rect {
             left: border_left,
-            right: border_left + containing_block_padding_rect.width().to_f32_px(),
+            right: border_left + padding_box_size.inline.to_f32_px(),
             top: border_top,
-            bottom: border_top + containing_block_padding_rect.height().to_f32_px(),
+            bottom: border_top + padding_box_size.block.to_f32_px(),
         };
 
         // Call into Taffy to resolve grid area
@@ -254,8 +269,8 @@ impl SpecificTaffyGridInfo {
         );
 
         // Convert grid area into a PhysicalRect, and adjust it to be relative to the content box.
-        let containing_block_padding = containing_block_fragment.padding();
-        PhysicalRect::new(
+        let containing_block_padding = to_line_relative(containing_block_fragment.padding());
+        let area = PhysicalRect::new(
             PhysicalPoint::new(
                 Au::from_f32_px(area.left) -
                     (containing_block_border.left + containing_block_padding.left),
@@ -266,6 +281,11 @@ impl SpecificTaffyGridInfo {
                 Au::from_f32_px(area.right - area.left),
                 Au::from_f32_px(area.bottom - area.top),
             ),
-        )
+        );
+        let content_size = LogicalVec2::from_physical_size(
+            &containing_block_fragment.content_rect().size,
+            grid_mode,
+        );
+        physical_rect(area, grid_mode, content_size)
     }
 }

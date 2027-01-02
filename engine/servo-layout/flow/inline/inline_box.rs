@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::vec::IntoIter;
 
 use app_units::Au;
@@ -28,7 +28,9 @@ use crate::containing_block::ContainingBlock;
 use crate::context::LayoutContext;
 use crate::dom_traversal::NodeAndStyleInfo;
 use crate::fragment_tree::BaseFragmentInfo;
+use crate::geom::LogicalVec2;
 use crate::layout_box_base::LayoutBoxBase;
+use crate::positioned::PositioningContext;
 use crate::style_ext::{ComputedValuesExt, LayoutStyle, PaddingBorderMargin};
 
 #[derive(Debug, MallocSizeOf)]
@@ -237,6 +239,34 @@ pub(super) struct InlineBoxContainerState {
     /// True if the writing direction of this inline box is reversed from that of
     /// the containing inline formatting context.
     pub writing_direction_reversed: bool,
+
+    /// Sanderling: set if the inline box is the containing block of absolutely positioned boxes.
+    pub containing_block: Option<RefCell<InlineContainingBlock>>,
+}
+
+/// Added for Sanderling: where the fragments of an inline box are that is the containing block of
+/// absolutely positioned boxes. That is the area from the start of its first fragment to the end of
+/// its last one, so these boxes have to wait until all lines are there.
+///
+/// All places are relative to the inline formatting context, without relative positioning.
+/// <https://drafts.csswg.org/css-position-3/#def-cb>
+#[derive(Default)]
+pub(super) struct InlineContainingBlock {
+    /// The start corner of the padding box of the first fragment.
+    pub start: Option<LogicalVec2<Au>>,
+    /// The end corner of the padding box of the last fragment.
+    pub end: LogicalVec2<Au>,
+    pub waiting: Vec<WaitingAbsolutes>,
+}
+
+/// The absolutely positioned boxes that come from one of the fragments of an inline box.
+pub(super) struct WaitingAbsolutes {
+    pub positioning_context: PositioningContext,
+    /// Where the content box of the fragment is.
+    pub fragment_start: LogicalVec2<Au>,
+    pub fragment_size: LogicalVec2<Au>,
+    /// How far relative positioning moves the fragment.
+    pub relative_offset: LogicalVec2<Au>,
 }
 
 impl InlineBoxContainerState {
@@ -266,6 +296,8 @@ impl InlineBoxContainerState {
             pbm,
             leading_edge_on_current_line: Cell::new(false),
             writing_direction_reversed,
+            containing_block: PositioningContext::new_for_layout_box_base(&inline_box.base)
+                .map(|_| Default::default()),
         }
     }
 

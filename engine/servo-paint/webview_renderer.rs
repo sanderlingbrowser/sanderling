@@ -5,11 +5,12 @@
 use std::cell::Cell;
 use std::collections::hash_map::Entry;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use embedder_traits::{
-    AnimationState, InputEvent, InputEventAndId, InputEventId, InputEventResult,
+    AnimationState, IS_AUTOMATED, InputEvent, InputEventAndId, InputEventId, InputEventResult,
     PaintHitTestResult, Scroll, TouchEvent, TouchEventType, ViewportDetails, WebViewPoint,
     WheelEvent, WheelMode, blocking_wheel, opacities, transforms,
 };
@@ -29,13 +30,14 @@ use servo_constellation_traits::{
 };
 use servo_geometry::{DeviceIndependentPixel, FastLayoutTransform, au_rect_to_f32_rect};
 use style_traits::CSSPixel;
-use webrender::{RenderApi, Transaction};
+use webrender::Transaction;
 use webrender_api::units::{
     Au, DevicePixel, DevicePoint, DeviceRect, DeviceVector2D, LayoutSize, LayoutTransform,
     LayoutVector2D, RectExt,
 };
 use webrender_api::{DocumentId, ExternalScrollId, PropertyBindingKey, ScrollLocation};
 
+use crate::apart::Api;
 use crate::glide::{Glide, GlideObserver, Target};
 use crate::held_frames::{Frames, HeldFrames, find_replaced};
 use crate::paint::RepaintReason;
@@ -43,6 +45,7 @@ use crate::painter::{PaintMetricState, Painter};
 use crate::pinch_zoom::PinchZoom;
 use crate::pipeline_details::PipelineDetails;
 use crate::refresh_driver::BaseRefreshDriver;
+use crate::scroll_bars::BarMouse;
 use crate::touch::{
     PanPolicyInput, PendingTouchInputEvent, TouchHandler, TouchIdMoveTracking, TouchMoveAllowed,
     TouchSequenceState,
@@ -114,6 +117,8 @@ pub(crate) struct WebViewRenderer {
     pending_wheel_events: FxHashMap<InputEventId, WheelEvent>,
     /// Changed for Sanderling: scrolling that is going on.
     pub glide: Glide,
+    /// Changed for Sanderling: what the mouse does with scroll bars.
+    pub bar_mouse: BarMouse,
     /// Touch input state machine
     touch_handler: TouchHandler,
     /// "Desktop-style" zoom that resizes the viewport to fit the window.
@@ -161,7 +166,7 @@ pub(crate) const COMPLETION_LIMIT: Duration = Duration::from_millis(100);
 /// come. Those from the cache are there by then.
 pub(crate) const PICTURES_LIMIT: Duration = Duration::from_millis(50);
 
-struct HeldPage {
+pub(crate) struct HeldPage {
     /// `None` if there was no page before, as in a new tab.
     pipeline_id: Option<PipelineId>,
     /// Whether it has more to see than a plain colour.
@@ -169,6 +174,12 @@ struct HeldPage {
     since: Instant,
     /// Whether to let go of it in any case.
     is_over: bool,
+    /// Whether the new page says that it has finished, as a screenshot asks for it. Even if there
+    /// is nothing on it, that is what has to show then.
+    is_new_finished: bool,
+    /// Whether the new page is a kept one whose last display list is of no use. It has to send
+    /// another one first.
+    waits_for_list: bool,
 }
 
 /// The result of a hit test for the viewport of a page.
@@ -179,6 +190,7 @@ fn root_hit_test_result(pipeline_id: PipelineId) -> PaintHitTestResult {
         // all the way through script and back here.
         point_in_viewport: Default::default(),
         external_scroll_id: ExternalScrollId(0, pipeline_id.into()),
+        scroll_bar: 0,
     }
 }
 
@@ -207,6 +219,7 @@ impl WebViewRenderer {
             pending_scroll_zoom_events: Default::default(),
             pending_wheel_events: Default::default(),
             glide: Default::default(),
+            bar_mouse: Default::default(),
             page_zoom: DEFAULT_PAGE_ZOOM,
             pinch_zoom: PinchZoom::new(rect),
             hidpi_scale_factor: Scale::new(hidpi_scale_factor.0),
@@ -235,15 +248,24 @@ impl WebViewRenderer {
         // Whoever moved the page has stopped scrolling.
         self.glide.stop();
         self.glide.is_observing = false;
+        self.bar_mouse = Default::default();
         self.pending_scroll_zoom_events.clear();
     }
 
-    fn hit_test(&self, webrender_api: &RenderApi, point: DevicePoint) -> Vec<PaintHitTestResult> {
-        Painter::hit_test_at_point_with_api_and_document(
-            webrender_api,
-            self.webrender_document,
-            point,
-        )
+    fn hit_test(&self, webrender_api: &Api, point: DevicePoint) -> Vec<PaintHitTestResult> {
+        let document = self.webrender_document;
+        // The process that draws could be taken over. It must not name the pages of other tabs.
+        let retain_own = |mut hits: Vec<PaintHitTestResult>| {
+            hits.retain(|hit| self.pipelines.contains_key(&hit.pipeline_id));
+            hits
+        };
+        let hits =
+            Painter::hit_test_at_point_with_api_and_document(webrender_api, document, point);
+        let hits = retain_own(hits);
+        if !hits.is_empty() || self.pipelines.is_empty() {
+            return hits;
+        }
+        retain_own(Painter::hit_test_when_ready(webrender_api, document, point))
     }
 
     pub(crate) fn animation_callbacks_running(&self) -> bool {
@@ -347,8 +369,24 @@ impl WebViewRenderer {
     }
 
     fn hold_page_before(&mut self, new: PipelineId) {
+        let is_same = self.root_pipeline_id == Some(new);
+        if is_same && (self.held_page.as_ref()).is_some_and(|held_page| held_page.waits_for_list) {
+            return;
+        }
         let was_opened = (self.pipelines.get(&new)).is_some_and(|details| details.was_opened);
         if was_opened && self.has_content(new) {
+            let has_old_list = (self.pipelines.get(&new))
+                .is_some_and(|details| details.shows_view_transition);
+            if has_old_list && !is_same {
+                let held_page = self.held_page.take().unwrap_or_else(|| self.page_to_hold());
+                self.held_page = Some(HeldPage {
+                    since: Instant::now(),
+                    is_over: false,
+                    waits_for_list: true,
+                    ..held_page
+                });
+                return;
+            }
             // This goes back to a page that is still there. Whoever lets go of the held one does
             // it with the next update.
             if let Some(held_page) = &mut self.held_page {
@@ -356,15 +394,39 @@ impl WebViewRenderer {
             }
             return;
         }
-        if self.held_page.is_none() && self.root_pipeline_id != Some(new) {
-            self.held_page = Some(HeldPage {
-                pipeline_id: self.root_pipeline_id.filter(|old| {
-                    (self.pipelines.get(old)).is_some_and(|details| details.has_display_list)
-                }),
-                has_content: (self.root_pipeline_id).is_some_and(|old| self.has_content(old)),
-                since: Instant::now(),
-                is_over: false,
-            });
+        if self.held_page.is_none() && !is_same {
+            self.held_page = Some(self.page_to_hold());
+        }
+    }
+
+    /// Shows the page of another `WebView` until this one has something to see, as if it had been the
+    /// page before.
+    pub(crate) fn hold_page_of(&mut self, before: HeldPage) {
+        let has_content = self.root_pipeline_id.is_some_and(|new| self.has_content(new));
+        if before.pipeline_id.is_some() && !has_content {
+            self.held_page = Some(before);
+        }
+    }
+
+    /// The page that shows now.
+    pub(crate) fn page_to_hold(&self) -> HeldPage {
+        let shown = self.root_pipeline_id;
+        HeldPage {
+            pipeline_id: shown.filter(|old| {
+                (self.pipelines.get(old)).is_some_and(|details| details.has_display_list)
+            }),
+            has_content: shown.is_some_and(|old| self.has_content(old)),
+            since: Instant::now(),
+            is_over: false,
+            is_new_finished: false,
+            waits_for_list: false,
+        }
+    }
+
+    /// Call this when the page of the tab has a new display list.
+    pub(crate) fn note_new_list(&mut self) {
+        if let Some(held_page) = &mut self.held_page {
+            held_page.waits_for_list = false;
         }
     }
 
@@ -404,6 +466,19 @@ impl WebViewRenderer {
             let Some(held_page) = &mut self.held_page
         {
             held_page.is_over = true;
+        }
+    }
+
+    pub(crate) fn stop_holding_page(&mut self) {
+        if let Some(held_page) = &mut self.held_page {
+            held_page.is_over = true;
+        }
+    }
+
+    /// Call this when the new page says that it has finished.
+    pub(crate) fn note_finished_page(&mut self) {
+        if let Some(held_page) = &mut self.held_page {
+            held_page.is_new_finished = true;
         }
     }
 
@@ -495,11 +570,18 @@ impl WebViewRenderer {
             _ => PICTURES_LIMIT,
         };
         let has_content_since = new.and_then(|new| new.has_content_since);
+        let has_display_list = new.is_some_and(|new| new.has_display_list);
+        // A program goes by what the new page says, and its clicks must not reach the old one.
+        let is_automated = IS_AUTOMATED.load(Ordering::Relaxed);
         let held_page = self.held_page.take_if(|held_page| {
+            if held_page.waits_for_list {
+                return held_page.is_over || held_page.since.elapsed() >= HOLDING_LIMIT;
+            }
             // With nothing to see before, there is no reason to wait for something to see. Until the
             // page shows, the wheel and the mouse do not reach it.
             is_complete && (has_content_since.is_some() || !held_page.has_content) ||
                 held_page.is_over ||
+                (held_page.is_new_finished || is_automated) && has_display_list ||
                 match has_content_since {
                     Some(since) => since.elapsed() >= limit,
                     None => held_page.since.elapsed() >= HOLDING_LIMIT,
@@ -521,7 +603,7 @@ impl WebViewRenderer {
             return;
         };
 
-        let offsets = details.scroll_tree.scroll_offsets();
+        let offsets = details.scroll_tree.scroll_positions();
 
         // This might be true if we have not received a display list from the layout
         // associated with this pipeline yet. In that case, the layout is not ready to
@@ -659,13 +741,21 @@ impl WebViewRenderer {
 
     fn dispatch_input_event_with_hit_testing(
         &mut self,
-        render_api: &RenderApi,
+        render_api: &Api,
         event: InputEventAndId,
     ) -> bool {
         let event_point = event
             .event
             .point()
             .map(|point| point.as_device_point(self.device_pixels_per_page_pixel()));
+        // Sanderling: pages do not hear of what happens on a scroll bar.
+        if let Some(point) = event_point &&
+            self.takes_for_scroll_bar(&event.event, point, |renderer| {
+                renderer.hit_test(render_api, point).into_iter().next()
+            })
+        {
+            return false;
+        }
         let is_touch_down = matches!(
             &event.event,
             InputEvent::Touch(TouchEvent {
@@ -737,7 +827,7 @@ impl WebViewRenderer {
 
     pub(crate) fn notify_input_event(
         &mut self,
-        render_api: &RenderApi,
+        render_api: &Api,
         repaint_reason: &Cell<RepaintReason>,
         event_and_id: InputEventAndId,
     ) -> bool {
@@ -751,7 +841,7 @@ impl WebViewRenderer {
 
     fn send_touch_event(
         &mut self,
-        render_api: &RenderApi,
+        render_api: &Api,
         event: TouchEvent,
         id: InputEventId,
     ) -> bool {
@@ -779,7 +869,7 @@ impl WebViewRenderer {
 
     pub(crate) fn on_touch_event(
         &mut self,
-        render_api: &RenderApi,
+        render_api: &Api,
         repaint_reason: &Cell<RepaintReason>,
         event: TouchEvent,
         id: InputEventId,
@@ -801,7 +891,7 @@ impl WebViewRenderer {
 
     fn on_touch_down(
         &mut self,
-        render_api: &RenderApi,
+        render_api: &Api,
         event: TouchEvent,
         id: InputEventId,
     ) -> bool {
@@ -814,7 +904,7 @@ impl WebViewRenderer {
 
     fn on_touch_move(
         &mut self,
-        render_api: &RenderApi,
+        render_api: &Api,
         mut event: TouchEvent,
         id: InputEventId,
     ) -> bool {
@@ -861,7 +951,7 @@ impl WebViewRenderer {
 
     fn on_touch_up(
         &mut self,
-        render_api: &RenderApi,
+        render_api: &Api,
         mut event: TouchEvent,
         id: InputEventId,
     ) -> bool {
@@ -877,7 +967,7 @@ impl WebViewRenderer {
 
     fn on_touch_cancel(
         &mut self,
-        render_api: &RenderApi,
+        render_api: &Api,
         event: TouchEvent,
         id: InputEventId,
     ) -> bool {
@@ -1064,9 +1154,10 @@ impl WebViewRenderer {
     /// It is up to the caller to ensure that these events update the rendering appropriately.
     pub(crate) fn process_pending_scroll_and_pinch_zoom_events(
         &mut self,
-        render_api: &RenderApi,
+        render_api: &Api,
     ) -> (PinchZoomResult, Vec<ScrollResult>) {
-        let mut scroll_results = Vec::from_iter(self.continue_glide(render_api));
+        let mut scroll_results = Vec::from_iter(self.scroll_with_bar());
+        scroll_results.extend(self.continue_glide(render_api));
         if self.pending_scroll_zoom_events.is_empty() {
             return (PinchZoomResult::DidNotPinchZoom, scroll_results);
         }
@@ -1164,7 +1255,7 @@ impl WebViewRenderer {
     /// scrolled, the id, and the final scroll delta.
     fn scroll_node_at_device_point(
         &mut self,
-        render_api: &RenderApi,
+        render_api: &Api,
         cursor: DevicePoint,
         scroll: Scroll,
         scroll_type: ScrollType,
@@ -1499,7 +1590,7 @@ impl WebViewRenderer {
     }
 
     /// Scrolls by the next step of the [`Glide`].
-    fn continue_glide(&mut self, render_api: &RenderApi) -> Option<ScrollResult> {
+    fn continue_glide(&mut self, render_api: &Api) -> Option<ScrollResult> {
         let step = self.glide.step(Instant::now())?;
         let result = match self.glide.target.clone() {
             Some(target) => self.scroll_target(target, step),

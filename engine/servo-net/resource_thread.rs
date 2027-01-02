@@ -23,11 +23,13 @@ use net_traits::filemanager_thread::FileTokenCheck;
 use net_traits::opener_policy::{self, NewPlace};
 use net_traits::page_redirects;
 use net_traits::pub_domains::public_suffix_list_size_of;
-use net_traits::request::{Destination, PreloadEntry, PreloadId, RequestBuilder, RequestId, RequestMode};
+use net_traits::request::{
+    Destination, PreloadEntry, PreloadId, RequestBuilder, RequestId, RequestMode, ServiceWorkersMode,
+};
 use net_traits::response::{Response, ResponseInit};
 use net_traits::{
     AsyncRuntime, CookieData, CookieSource, CoreResourceMsg, CoreResourceThread,
-    CustomResponseMediator, DiscardFetch, FetchChannels, FetchTaskTarget, NetworkError,
+    DiscardFetch, FetchChannels, FetchTaskTarget, NetworkError,
     ResourceFetchTiming, ResourceThreads, ResourceTimingType, WebSocketDomAction,
     WebSocketNetworkEvent,
 };
@@ -45,16 +47,16 @@ use rustls_pki_types::pem::PemObject;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{
     self, CallbackSetter, GenericReceiver, GenericReceiverSet, GenericSelectionResult,
-    GenericSender,
 };
 use servo_base::id::WebViewId;
-use servo_url::{ImmutableOrigin, ServoUrl};
+use servo_url::ServoUrl;
 use tokio::sync::Mutex as TokioMutex;
 
+use crate::apart::{self, Desk};
 use crate::async_runtime::{init_async_runtime, spawn_task};
 use crate::connector::{
-    CACertificates, CertificateErrorOverrideManager, create_http_client, create_public_http_client,
-    create_tls_config,
+    CACertificates, CertificateErrorOverrideManager, CertificateVerificationOverrideVerifier,
+    Network, create_http_client, create_tls_config,
 };
 use crate::cookie::ServoCookie;
 use crate::cookie_storage::CookieStorage;
@@ -63,7 +65,7 @@ use crate::fetch::cors_cache::CorsCache;
 use crate::fetch::fetch_params::{FetchParams, SharedPreloadedResources};
 use crate::fetch::methods::{
     AutoRequestBodyStreamCloser, CancellationListener, FetchContext,
-    SharedInflightKeepAliveRecords, WebSocketChannel, fetch,
+    SharedInflightKeepAliveRecords, WebSocketChannel, fetch, note_keep_alive,
     transfers_request_body_stream_to_later_manual_redirect,
 };
 use crate::filemanager_thread::FileManager;
@@ -76,6 +78,8 @@ use crate::link_guesses::{Guess, LinkGuesses};
 use crate::page_order::ImportantFile;
 use crate::protocols::ProtocolRegistry;
 use crate::request_interceptor::RequestInterceptor;
+use crate::prepared;
+use crate::service_workers;
 use crate::websocket_loader::create_handshake_request;
 
 /// For each site, and for the frames in the tabs of each other one. The same as in Chromium.
@@ -105,9 +109,12 @@ pub fn new_resource_threads(
     certificate_path: Option<String>,
     ignore_certificate_errors: bool,
     protocols: Arc<ProtocolRegistry>,
+    start: Option<apart::Start>,
 ) -> (ResourceThreads, ResourceThreads, Box<dyn AsyncRuntime>) {
     // Initialize the async runtime, and get a handle to it for use in clean shutdown.
     let async_runtime = init_async_runtime();
+    // Sanderling: as early as possible, as the first page needs it.
+    let desk = start.map(Desk::new);
 
     let ca_certificates = certificate_path
         .and_then(|path| {
@@ -126,6 +133,7 @@ pub fn new_resource_threads(
         ca_certificates,
         ignore_certificate_errors,
         protocols,
+        desk,
     );
     (
         ResourceThreads::new(public_core),
@@ -145,6 +153,7 @@ pub fn new_core_resource_thread(
     ca_certificates: CACertificates<'static>,
     ignore_certificate_errors: bool,
     protocols: Arc<ProtocolRegistry>,
+    desk: Option<Arc<Desk>>,
 ) -> (CoreResourceThread, CoreResourceThread) {
     let (public_setup_chan, public_setup_port) = generic_channel::channel().unwrap();
     let (private_setup_chan, private_setup_port) = generic_channel::channel().unwrap();
@@ -176,6 +185,7 @@ pub fn new_core_resource_thread(
                 cancellation_listeners: Default::default(),
                 link_guesses: None,
                 early_pages: Vec::new(),
+                desk,
             };
 
             mem_profiler_chan.run_with_memory_reporting(
@@ -212,6 +222,8 @@ struct ResourceChannelManager {
     /// Added for Sanderling: the requests for pages behind links that nobody had opened yet, with the
     /// tab.
     early_pages: Vec<(WebViewId, ServoUrl, Weak<CancellationListener>)>,
+    /// Sanderling: the process that talks to servers, unless this one does.
+    desk: Option<Arc<Desk>>,
 }
 
 /// This returns a tuple HttpState and a private HttpState.
@@ -220,18 +232,41 @@ fn create_http_states(
     ca_certificates: CACertificates<'static>,
     ignore_certificate_errors: bool,
     embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
+    desk: Option<&Arc<Desk>>,
 ) -> (Arc<HttpState>, Arc<HttpState>) {
+    crate::calls::use_certificates(ca_certificates.clone(), ignore_certificate_errors);
+    let managers = [(); 2].map(|()| CertificateErrorOverrideManager::new());
+    if let Some(desk) = desk {
+        desk.use_verifiers(managers.each_ref().map(|manager| {
+            CertificateVerificationOverrideVerifier::new(
+                ca_certificates.clone(),
+                ignore_certificate_errors,
+                manager.clone(),
+            )
+        }));
+    }
+    let [public_manager, private_manager] = managers;
+    let client = |manager: &CertificateErrorOverrideManager, is_private| match desk {
+        Some(desk) => Arc::new(Network::Apart(apart::Client { desk: desk.clone(), is_private })),
+        None => create_http_client(create_tls_config(
+            ca_certificates.clone(),
+            ignore_certificate_errors,
+            manager.clone(),
+        )),
+    };
     // Changed for Sanderling: passwords for HTTP sign-in are not kept on disk, as in Chrome.
     let auth_cache = AuthCache::default();
     let hsts_list = config_dir
-        .and_then(|config_dir| servo_base::read_json_from_file(config_dir, "hsts_list.json").ok())
+        // Changed for Sanderling: it says which sites were visited, so it is encrypted.
+        .and_then(|config_dir| sanderling_vault::read_json(&config_dir.join("hsts_list.json")))
         .unwrap_or_default();
     let cookie_jar = config_dir
         .and_then(crate::saved_cookies::load)
         .unwrap_or_else(|| CookieStorage::new(MAX_COOKIES))
         .watched();
 
-    let override_manager = CertificateErrorOverrideManager::new();
+    let public_client = client(&public_manager, false);
+    crate::preconnect::make_public(&public_client);
     let http_state = HttpState {
         hsts_list: RwLock::new(hsts_list),
         cookie_jar: RwLock::new(cookie_jar),
@@ -239,17 +274,12 @@ fn create_http_states(
         cors_cache: RwLock::new(CorsCache::default()),
         history_states: RwLock::new(FxHashMap::default()),
         http_cache: HttpCache::new(HttpCacheAssignment::Public),
-        client: create_public_http_client(create_tls_config(
-            ca_certificates.clone(),
-            ignore_certificate_errors,
-            override_manager.clone(),
-        )),
-        override_manager,
+        client: public_client,
+        override_manager: public_manager,
         embedder_proxy: embedder_proxy.clone(),
         is_private: false,
     };
 
-    let override_manager = CertificateErrorOverrideManager::new();
     let private_http_state = HttpState {
         hsts_list: RwLock::new(HstsList::default()),
         cookie_jar: RwLock::new(CookieStorage::new(MAX_COOKIES)),
@@ -257,12 +287,8 @@ fn create_http_states(
         cors_cache: RwLock::new(CorsCache::default()),
         history_states: RwLock::new(FxHashMap::default()),
         http_cache: HttpCache::new(HttpCacheAssignment::Private),
-        client: create_http_client(create_tls_config(
-            ca_certificates,
-            ignore_certificate_errors,
-            override_manager.clone(),
-        )),
-        override_manager,
+        client: client(&private_manager, true),
+        override_manager: private_manager,
         embedder_proxy,
         is_private: true,
     };
@@ -289,6 +315,7 @@ impl ResourceChannelManager {
             self.ca_certificates.clone(),
             self.ignore_certificate_errors,
             embedder_proxy,
+            self.desk.as_ref(),
         );
         if let Some(folder) = &self.config_dir {
             crate::saved_cookies::keep_saved(Arc::downgrade(&public_http_state), folder.clone());
@@ -336,7 +363,9 @@ impl ResourceChannelManager {
                                 .filemanager
                                 .get_token_for_file(&refresh_request.blob_id, true)
                             else {
-                                unreachable!();
+                                // Changed for Sanderling: there is no such file, or no longer.
+                                // Whoever asks hears that the channel is closed.
+                                continue;
                             };
                             let _ = refresh_request.new_token_sender.send(refreshed_token);
                         } else if id == reporter_id {
@@ -563,6 +592,7 @@ impl ResourceChannelManager {
                     cancellation_listener.cancel();
                 }
             },
+            CoreResourceMsg::GiveUpPrepared(webview) => prepared::give_up(webview),
             CoreResourceMsg::DeleteCookiesForSites(sites, sender) => {
                 http_state
                     .cookie_jar
@@ -629,8 +659,20 @@ impl ResourceChannelManager {
                     let _ = sender.send(());
                 }
             },
-            CoreResourceMsg::SetCookiesForUrl(request, cookies, source, place) => {
+            CoreResourceMsg::SetCookiesForUrl(request, cookies, source, place, webview) => {
                 let context = CookieContext::for_place(&place, &request);
+                // Added for Sanderling.
+                if let Some(page) = prepared::of(webview) {
+                    for cookie in cookies {
+                        let cookie = cookie.into_inner();
+                        if let Some(cookie) = ServoCookie::new_wrapped(cookie, &request, source)
+                            .and_then(|cookie| cookie.allowed_in(&context))
+                        {
+                            page.set_cookie(http_state, cookie, &request, source);
+                        }
+                    }
+                    return true;
+                }
                 for cookie in cookies {
                     self.resource_manager.set_cookie_for_url(
                         &request,
@@ -655,11 +697,18 @@ impl ResourceChannelManager {
                     .read()
                     .send_response(cookie_store_id, CookieData::Set(Ok(())));
             },
-            CoreResourceMsg::GetCookieStringForUrl(url, consumer, source, place) => {
+            CoreResourceMsg::GetCookieStringForUrl(url, consumer, source, place, webview) => {
                 let context = CookieContext::for_place(&place, &url);
-                let mut cookie_jar = http_state.cookie_jar.write();
-                cookie_jar.remove_expired_cookies_for_url(&url);
-                consumer.send_or_ignore(cookie_jar.cookies_for_url(&url, source, &context));
+                // Changed for Sanderling.
+                let read = |cookie_jar: &mut CookieStorage| {
+                    cookie_jar.remove_expired_cookies_for_url(&url);
+                    cookie_jar.cookies_for_url(&url, source, &context)
+                };
+                let cookies = match prepared::of(Some(webview)) {
+                    Some(page) => page.with_cookies(http_state, read),
+                    None => read(&mut http_state.cookie_jar.write()),
+                };
+                consumer.send_or_ignore(cookies);
             },
             CoreResourceMsg::GetCookiesForUrl(url, consumer, source) => {
                 let mut cookie_jar = http_state.cookie_jar.write();
@@ -747,10 +796,16 @@ impl ResourceChannelManager {
                     .write()
                     .remove_listener(cookie_store_id);
             },
-            CoreResourceMsg::NetworkMediator(mediator_chan, origin) => {
-                self.resource_manager
-                    .sw_managers
-                    .insert(origin, mediator_chan);
+            CoreResourceMsg::LoadServiceWorkerScript(question, callback) => {
+                let context = self.resource_manager.context(
+                    http_state,
+                    Default::default(),
+                    protocols,
+                    FileTokenCheck::NotRequired,
+                );
+                spawn_task(async move {
+                    let _ = callback.send(service_workers::load_script(*question, context).await);
+                });
             },
             CoreResourceMsg::ListCookies(sender) => {
                 let mut cookie_jar = http_state.cookie_jar.write();
@@ -803,7 +858,7 @@ impl ResourceChannelManager {
                 if let Some(ref config_dir) = self.config_dir {
                     crate::saved_cookies::save(&http_state.cookie_jar, config_dir);
                     let hsts = http_state.hsts_list.read();
-                    servo_base::write_json_to_file(&*hsts, config_dir, "hsts_list.json");
+                    sanderling_vault::write_json(&config_dir.join("hsts_list.json"), &*hsts);
                 }
                 if let Some((guesses, _)) = &self.link_guesses {
                     guesses.lock().save();
@@ -865,7 +920,6 @@ type DevtoolsMessage = ();
 
 pub struct CoreResourceManager {
     devtools_sender: Option<crossbeam_channel::Sender<DevtoolsMessage>>,
-    sw_managers: HashMap<ImmutableOrigin, GenericSender<CustomResponseMediator>>,
     filemanager: FileManager,
     request_interceptor: RequestInterceptor,
     ca_certificates: CACertificates<'static>,
@@ -886,7 +940,6 @@ impl CoreResourceManager {
     ) -> CoreResourceManager {
         CoreResourceManager {
             devtools_sender,
-            sw_managers: Default::default(),
             filemanager: FileManager::new(embedder_proxy.clone(), blob_token_communicator),
             request_interceptor: RequestInterceptor::new(embedder_proxy),
             ca_certificates,
@@ -939,6 +992,33 @@ impl CoreResourceManager {
         }
     }
 
+    /// Added for Sanderling, from `fetch`.
+    fn context(
+        &self,
+        http_state: &Arc<HttpState>,
+        cancellation_listener: Arc<CancellationListener>,
+        protocols: Arc<ProtocolRegistry>,
+        file_token: FileTokenCheck,
+    ) -> FetchContext {
+        FetchContext {
+            state: http_state.clone(),
+            user_agent: servo_config::pref!(user_agent),
+            #[cfg(feature = "devtools")]
+            devtools_chan: self.devtools_sender.clone(),
+            filemanager: self.filemanager.clone(),
+            file_token,
+            request_interceptor: Arc::new(TokioMutex::new(self.request_interceptor.clone())),
+            cancellation_listener,
+            protocols,
+            websocket_chan: None,
+            ca_certificates: self.ca_certificates.clone(),
+            ignore_certificate_errors: self.ignore_certificate_errors,
+            preloaded_resources: self.preloaded_resources.clone(),
+            in_flight_keep_alive_records: self.in_flight_keep_alive_records.clone(),
+            may_follow: None,
+        }
+    }
+
     fn fetch<Target: 'static + FetchTaskTarget + Send>(
         &self,
         request_builder: RequestBuilder,
@@ -949,16 +1029,12 @@ impl CoreResourceManager {
         protocols: Arc<ProtocolRegistry>,
         guess: Option<(SharedGuesses, Guess)>,
     ) {
-        let http_state = http_state.clone();
-        #[cfg(feature = "devtools")]
-        let devtools_chan = self.devtools_sender.clone();
-        let filemanager = self.filemanager.clone();
-        let request_interceptor = self.request_interceptor.clone();
-
         let timing_type = match request_builder.destination {
             Destination::Document => ResourceTimingType::Navigation,
             _ => ResourceTimingType::Resource,
         };
+
+        let is_early = std::any::TypeId::of::<Target>() == std::any::TypeId::of::<DiscardFetch>();
 
         // Added for Sanderling.
         let important_file = ImportantFile::new(&request_builder);
@@ -966,6 +1042,10 @@ impl CoreResourceManager {
 
         let guess = guess.map(|guess| (guess, request_builder.clone()));
         let mut request = request_builder.build();
+        // These only fill the cache.
+        if is_early {
+            request.service_workers_mode = ServiceWorkersMode::None;
+        }
         // Sanderling: a page that was redirected from another process.
         if request.mode == RequestMode::Navigate &&
             let Some(page) = request.pipeline_id
@@ -997,14 +1077,16 @@ impl CoreResourceManager {
             _ => (FileTokenCheck::NotRequired, None),
         };
 
-        let ca_certificates = self.ca_certificates.clone();
-        let ignore_certificate_errors = self.ignore_certificate_errors;
-        let in_flight_keep_alive_records = self.in_flight_keep_alive_records.clone();
+        let context = self.context(http_state, cancellation_listener, protocols, file_token);
         let preloaded_resources = self.preloaded_resources.clone();
         if let Some(ref preload_id) = request.preload_id {
             let mut preloaded_resources = self.preloaded_resources.lock().unwrap();
             let entry = PreloadEntry::new(request.integrity_metadata.clone());
             preloaded_resources.insert(preload_id.clone(), entry);
+        }
+
+        if res_init_.is_none() && guess.is_none() {
+            note_keep_alive(&self.in_flight_keep_alive_records, &request);
         }
 
         spawn_task(async move {
@@ -1022,24 +1104,6 @@ impl CoreResourceManager {
             // todo load context / mimesniff in fetch
             // todo referrer policy?
             // todo service worker stuff
-            let context = FetchContext {
-                state: http_state,
-                user_agent: servo_config::pref!(user_agent),
-                #[cfg(feature = "devtools")]
-                devtools_chan,
-                filemanager,
-                file_token,
-                request_interceptor: Arc::new(TokioMutex::new(request_interceptor)),
-                cancellation_listener,
-                protocols,
-                websocket_chan: None,
-                ca_certificates,
-                ignore_certificate_errors,
-                preloaded_resources: preloaded_resources.clone(),
-                in_flight_keep_alive_records,
-                may_follow: None,
-            };
-
             match res_init_ {
                 Some(res_init) => {
                     let response = Response::from_init(res_init, timing_type);
@@ -1057,6 +1121,7 @@ impl CoreResourceManager {
                         &context,
                     )
                     .await;
+                    crate::inspector::ended(&fetch_params.request, &response);
                     if transfers_request_body_stream_to_later_manual_redirect(
                         &fetch_params.request,
                         &response,

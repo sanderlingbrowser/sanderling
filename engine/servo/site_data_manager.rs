@@ -4,11 +4,13 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use bitflags::bitflags;
 use cookie::Cookie;
 use log::warn;
 use net_traits::pub_domains::registered_domain_name;
+use net_traits::service_workers::{ToWorkers, tell};
 use net_traits::sites::{Sites, site_of};
 use net_traits::{CookieOperationId, ResourceThreads, SiteDescriptor};
 use rustc_hash::FxHashMap;
@@ -273,7 +275,25 @@ impl SiteDataManager {
                 });
             }
         }
+        for origin in net_traits::service_workers::origins() {
+            if let Some(name) = site_of(&origin) {
+                change(name, &|stored| stored.has_data = true);
+            }
+        }
         sites.into_values().collect()
+    }
+
+    /// Sanderling: ends and deletes the service workers of these sites, and nothing else.
+    pub fn forget_service_workers(&self, sites: &Sites) {
+        forget_service_workers(sites, false);
+        forget_service_workers(sites, true);
+    }
+
+    /// Sanderling: deletes what these sites keep with `caches`, and nothing else. Returns whether it
+    /// is gone.
+    pub fn forget_caches(&self, sites: &Sites) -> bool {
+        let is_forgotten = self.public_storage_threads.forget_caches(sites);
+        self.private_storage_threads.forget_caches(sites) && is_forgotten
     }
 
     /// Sanderling: deletes everything that these sites keep: cookies, storage, databases, caches and
@@ -282,7 +302,8 @@ impl SiteDataManager {
     pub fn forget(&self, sites: &Sites) -> bool {
         self.public_resource_threads.forget(sites);
         self.private_resource_threads.forget(sites);
-        self.forget_machine_code();
+        servo_constellation::forget_machine_code_of(sites);
+        self.forget_service_workers(sites);
         let is_forgotten = self.public_storage_threads.forget(sites);
         self.private_storage_threads.forget(sites) && is_forgotten
     }
@@ -293,11 +314,19 @@ impl SiteDataManager {
     /// net process. `is_private` selects which store to clear, so a private-window response never
     /// clears normal-window storage or vice versa. Returns whether all of it is gone.
     pub fn forget_storage(&self, sites: &Sites, is_private: bool) -> bool {
+        forget_service_workers(sites, is_private);
         if is_private {
             self.private_storage_threads.forget(sites)
         } else {
             self.public_storage_threads.forget(sites)
         }
+    }
+
+    /// Sanderling: deletes only the databases and caches of these sites. Returns whether all of them
+    /// are gone.
+    pub fn forget_databases(&self, sites: &Sites) -> bool {
+        let is_forgotten = self.public_storage_threads.forget_databases(sites);
+        self.private_storage_threads.forget_databases(sites) && is_forgotten
     }
 
     /// Sanderling: forgets the machine code of the scripts of all sites. It shows which ones were
@@ -360,6 +389,12 @@ impl SiteDataManager {
     pub fn cookies_for_url(&self, url: Url, source: CookieSource) -> Vec<Cookie<'static>> {
         self.public_resource_threads
             .cookies_for_url(url.into(), source)
+    }
+
+    /// Sanderling: deletes the cookies of the site of `url`, or only those with this name.
+    pub fn delete_cookies_for_url(&self, url: Url, name: Option<String>) {
+        self.public_resource_threads
+            .delete_cookies_for_url(url.into(), name);
     }
 
     /// Asynchronously returns the cookies for the domain associated with the given [`Url`].
@@ -457,5 +492,15 @@ impl SiteDataManager {
         let id = CookieOperationId(self.next_cookie_op_id.get());
         self.next_cookie_op_id.set(id.0 + 1);
         id
+    }
+}
+
+/// Sanderling: ends the service workers of these sites and forgets them. Returns once they are gone
+/// from the disk too. This has to come before the storage goes, which they could fill again.
+fn forget_service_workers(sites: &Sites, is_private: bool) {
+    let (sender, receiver) = crossbeam_channel::bounded(1);
+    if tell(ToWorkers::Forget(sites.clone(), is_private, sender)) {
+        // Nothing is ever sent, the channel just closes.
+        let _ = receiver.recv_timeout(Duration::from_secs(5));
     }
 }

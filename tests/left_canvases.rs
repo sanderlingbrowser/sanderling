@@ -130,13 +130,21 @@ fn wait_until(servo: &Servo, what: &str, is_done: impl Fn() -> bool) {
     }
 }
 
-/// Of this process, which draws for all pages. The driver has textures in memory that counts as
-/// shared.
+/// Of this process and the one that draws for all pages. The driver has textures in memory that
+/// counts as shared.
 fn memory() -> usize {
-    let status = fs::read_to_string("/proc/self/status").unwrap();
-    let resident = status.lines().find_map(|line| line.strip_prefix("VmRSS:"));
-    let kib = resident.unwrap().trim().trim_end_matches(" kB");
-    kib.parse::<usize>().unwrap() * 1024
+    let graphics = page_processes().into_iter().filter(|process| {
+        let arguments = fs::read(format!("/proc/{process}/cmdline")).unwrap_or_default();
+        String::from_utf8_lossy(&arguments).contains("--graphics-process")
+    });
+    let resident = |process: &str| {
+        let status = fs::read_to_string(format!("/proc/{process}/status")).unwrap_or_default();
+        let resident = status.lines().find_map(|line| line.strip_prefix("VmRSS:"))?;
+        let kib = resident.trim().trim_end_matches(" kB");
+        kib.parse::<usize>().ok()
+    };
+    let all = graphics.chain(["self".to_owned()]);
+    all.filter_map(|process| resident(&process)).sum::<usize>() * 1024
 }
 
 /// How many pictures of canvases, which come from Vulkan, are in this process.
@@ -145,12 +153,20 @@ fn shared_pictures() -> usize {
     maps.matches("/memfd:llvmpipe memory fd").count()
 }
 
+/// All but the one that talks to servers, which stays.
 fn page_processes() -> Vec<String> {
     let threads = fs::read_dir("/proc/self/task").unwrap();
     let children = threads
         .filter_map(|thread| fs::read_to_string(thread.ok()?.path().join("children")).ok())
         .collect::<String>();
-    children.split_whitespace().map(str::to_owned).collect()
+    children
+        .split_whitespace()
+        .filter(|process| {
+            let arguments = fs::read(format!("/proc/{process}/cmdline")).unwrap_or_default();
+            !String::from_utf8_lossy(&arguments).contains("--network-process")
+        })
+        .map(str::to_owned)
+        .collect()
 }
 
 #[test]

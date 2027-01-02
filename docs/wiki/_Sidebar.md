@@ -34,6 +34,7 @@
 - [Extensions](Extensions.md)
 - [AI agents](AI-Agents.md)
 - [The browser's parts](Browser-Shell.md)
+- [Reading and focus](Reading-and-Focus.md)
 
 **Making it**
 - [Build and releases](Build-and-Releases.md)

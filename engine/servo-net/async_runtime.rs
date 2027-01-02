@@ -92,6 +92,14 @@ where
         .block_on(task)
 }
 
+/// Sanderling: runs what waits for the system on a thread that may wait.
+pub(crate) fn spawn_blocking(work: impl FnOnce() + Send + 'static) {
+    ASYNC_RUNTIME_HANDLE
+        .get()
+        .expect("Runtime handle should be initialized on start-up")
+        .spawn_blocking(work);
+}
+
 /// Spawn a task using the handle to the runtime, and get back what can wait for its result.
 pub fn spawn_task_with_handle<F>(task: F) -> tokio::task::JoinHandle<F::Output>
 where

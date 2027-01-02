@@ -11,9 +11,15 @@ interface Animation : EventTarget {
               attribute DOMString                id;
               attribute AnimationEffect?         effect;
               attribute AnimationTimeline?       timeline;
-              attribute double?                  startTime;
-  [SetterThrows] attribute double?               currentTime;
+  [SetterThrows] attribute CSSNumberish?         startTime;
+  [SetterThrows] attribute CSSNumberish?         currentTime;
               attribute double                   playbackRate;
+  // https://drafts.csswg.org/web-animations-2/#the-animation-interface
+  readonly attribute double?                  overallProgress;
+  // https://drafts.csswg.org/scroll-animations-1/#dom-animation-rangestart
+  // (TimelineRangeOffset or CSSNumericValue or CSSKeywordValue or DOMString)
+  [SetterThrows] attribute any                rangeStart;
+  [SetterThrows] attribute any                rangeEnd;
   readonly attribute AnimationPlayState       playState;
   readonly attribute AnimationReplaceState    replaceState;
   readonly attribute boolean                  pending;
@@ -26,11 +32,17 @@ interface Animation : EventTarget {
   [Throws] undefined finish();
   [Throws] undefined play();
   undefined pause();
-  undefined updatePlaybackRate(double playbackRate);
+  [Throws] undefined updatePlaybackRate(double playbackRate);
   [Throws] undefined reverse();
   undefined persist();
   [CEReactions, Throws]
   undefined commitStyles();
+};
+
+// https://drafts.csswg.org/web-animations-2/#dictdef-timelinerangeoffset
+dictionary TimelineRangeOffset {
+  CSSOMString? rangeName;
+  CSSNumericValue offset;
 };
 
 enum AnimationPlayState { "idle", "running", "paused", "finished" };

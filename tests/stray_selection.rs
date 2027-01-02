@@ -7,10 +7,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use servo::{
-    DeviceIntPoint, DeviceIntRect, DeviceIntSize, DevicePoint, InputEvent, InputEventId,
-    InputEventResult, JSValue, LoadStatus, MouseButton, MouseButtonAction, MouseButtonEvent,
-    MouseMoveEvent, RenderingContext, Servo, ServoBuilder, SoftwareRenderingContext, WebView,
-    WebViewBuilder, WebViewDelegate,
+    DevicePoint, InputEvent, InputEventId, InputEventResult, JSValue, LoadStatus, MouseButton,
+    MouseButtonAction, MouseButtonEvent, MouseMoveEvent, Servo, ServoBuilder,
+    SoftwareRenderingContext, WebView, WebViewBuilder, WebViewDelegate,
 };
 use url::Url;
 use winit::dpi::PhysicalSize;
@@ -70,7 +69,6 @@ impl WebViewDelegate for Page {
 struct Browser {
     servo: Servo,
     webview: WebView,
-    context: Rc<SoftwareRenderingContext>,
     page: Rc<Page>,
 }
 
@@ -122,12 +120,14 @@ impl Browser {
     fn selected_rows(&self) -> Vec<u32> {
         let end = Instant::now() + Duration::from_millis(400);
         self.wait_until(|| Instant::now() >= end);
-        self.webview.paint();
-        let all = DeviceIntRect::from_origin_and_size(
-            DeviceIntPoint::zero(),
-            DeviceIntSize::new(SIZE as i32, SIZE as i32),
-        );
-        let picture = self.context.read_to_image(all).unwrap();
+        // Waits until all of it is drawn, which can take longer on a slow machine.
+        let result = Rc::new(RefCell::new(None));
+        let slot = result.clone();
+        self.webview.take_screenshot(None, move |picture| {
+            *slot.borrow_mut() = Some(picture.unwrap());
+        });
+        self.wait_until(|| result.borrow().is_some());
+        let picture = result.take().unwrap();
         (0..SIZE)
             .filter(|&y| (0..SIZE).any(|x| picture.get_pixel(x, y).0[..3] == [255, 0, 0]))
             .collect()
@@ -140,12 +140,12 @@ fn new_contents_are_not_selected() {
     let servo = ServoBuilder::default().build();
     let page = Rc::new(Page::default());
     let url = format!("data:text/html,{}", PAGE.replace('%', "%25").replace('#', "%23"));
-    let webview = WebViewBuilder::new(&servo, context.clone())
+    let webview = WebViewBuilder::new(&servo, context)
         .delegate(page.clone())
         .url(Url::parse(&url).unwrap())
         .build();
     webview.show();
-    let browser = Browser { servo, webview, context, page };
+    let browser = Browser { servo, webview, page };
     browser.wait_until(|| browser.page.is_loaded.get());
     assert_eq!(browser.selected_rows(), Vec::<u32>::new());
 

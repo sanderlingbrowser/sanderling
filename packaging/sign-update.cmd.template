@@ -1,14 +1,20 @@
 @echo off
 rem Signs the announcement of an update, on the computer that has the keys. For the person who
-rem releases: fill in the two lines below, put this next to update.key and sanderling-release.exe,
+rem releases: fill in the lines below, put this next to update.key and sanderling-release.exe,
 rem and double-click it once the release is on GitHub. It shows no key and no password.
 rem See updater/README.md.
 setlocal
 set VERSION=0.1.0-preview.1
 rem From SHA256SUMS.txt of the build, not from the release page.
-set SHA256=FILL_IN
+rem An empty one leaves its system without this update.
+set WINDOWS=FILL_IN
+set WINDOWS_ARM64=FILL_IN
+set MACOS=FILL_IN
+set MACOS_X64=FILL_IN
+set LINUX=FILL_IN
+set LINUX_ARM64=FILL_IN
 
-set NAME=sanderling-%VERSION%-windows-x64.tar.zst
+set PACKAGES=
 set PLACE=https://github.com/sanderlingbrowser/sanderling/releases/download/v%VERSION%
 set KEYS=%~dp0
 set WORK=%~dp0signed-%VERSION%
@@ -16,9 +22,13 @@ if not exist "%WORK%" mkdir "%WORK%"
 cd /d "%WORK%" || goto failed
 
 echo Getting the published update...
-"%SystemRoot%\System32\curl.exe" -fL --retry 3 -o "%NAME%" "%PLACE%/%NAME%" || goto failed
-"%SystemRoot%\System32\certutil.exe" -hashfile "%NAME%" SHA256 | "%SystemRoot%\System32\findstr.exe" /i /x "%SHA256%" >nul || goto changed
-"%KEYS%sanderling-release.exe" announce %VERSION% %VERSION% %PLACE% "%NAME%" || goto failed
+if defined WINDOWS call :get sanderling-%VERSION%-windows-x64.tar.zst %WINDOWS% || goto stopped
+if defined WINDOWS_ARM64 call :get sanderling-%VERSION%-windows-arm64.tar.zst %WINDOWS_ARM64% || goto stopped
+if defined MACOS call :get sanderling-%VERSION%-macos-arm64.tar.zst %MACOS% || goto stopped
+if defined MACOS_X64 call :get sanderling-%VERSION%-macos-x64.tar.zst %MACOS_X64% || goto stopped
+if defined LINUX call :get sanderling-%VERSION%-x86_64.AppImage %LINUX% || goto stopped
+if defined LINUX_ARM64 call :get sanderling-%VERSION%-aarch64.AppImage %LINUX_ARM64% || goto stopped
+"%KEYS%sanderling-release.exe" announce %VERSION% %VERSION% %PLACE% %PACKAGES% || goto failed
 "%KEYS%sanderling-release.exe" sign "%KEYS%update.key" announcement.json || goto failed
 
 echo.
@@ -28,9 +38,18 @@ echo It is public and holds no secret, so it can be sent to anyone.
 if not defined UNATTENDED pause
 exit /b 0
 
-:changed
+:get
+"%SystemRoot%\System32\curl.exe" -fL --retry 3 -o "%1" "%PLACE%/%1" || exit /b 1
+"%SystemRoot%\System32\certutil.exe" -hashfile "%1" SHA256 | "%SystemRoot%\System32\findstr.exe" /i /x "%2" >nul && goto same
+echo %1 is not the file that was built.
+exit /b 1
+:same
+set PACKAGES=%PACKAGES% %1
+exit /b 0
+
+:stopped
 echo.
-echo STOPPED: the published file is not the one that was built. Nothing was signed.
+echo STOPPED: the published files are not there, or not those that were built. Nothing was signed.
 if not defined UNATTENDED pause
 exit /b 1
 

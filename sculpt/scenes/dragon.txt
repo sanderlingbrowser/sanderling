@@ -1,0 +1,94 @@
+# A small dragon with scales, horns and leather wings. Nothing in it is special to dragons.
+color skin #4f7d4a gloss .45 surface scale
+color back #2f5646 gloss .45 surface scale
+color belly #d8b878 gloss .4 surface scale
+color horn #d9c6a0 gloss .5 surface horn
+color claw #3a322b gloss .6 surface horn
+color web #9c4a34 surface leather
+color iris #d99a1e gloss 1 surface eye
+color lid #43704a surface scale
+color dark #1c1512 surface skin
+color floor #8d8377 speckles #5f574d .5
+camera 2.1 1.35 3.3 to 0 .6 -.05 lens 30
+light .95 1.45 .8
+ground floor 1.3
+part body at 0 .42 -.05
+  move nap shift y -.12
+  move rest swing z 1.2 every 2.9
+  ball 0 .5 -.05 size .25 .26 .3 turn -12 0 0 color skin
+  ball 0 .44 .05 size .2 .22 .22 color skin blend .12
+  limb 0 .58 .1 to 0 .84 .2 size .13 .1 color skin blend .1
+  paint 0 .42 .2 size .15 .34 .2 color belly soft .02
+  paint 0 .72 -.28 size .12 .3 .34 color back soft .05
+  limb 0 .72 -.06 to 0 .85 -.13 size .035 .008 color horn blend .015
+  limb 0 .68 -.19 to 0 .8 -.28 size .034 .008 color horn blend .015
+  limb 0 .58 -.3 to 0 .68 -.4 size .03 .007 color horn blend .015
+part tail on body at 0 .38 -.28
+  move rest swing y 14 every 3.3
+  move run swing y 18 every .5
+  move cheer swing y 30 every .5
+  limb 0 .4 -.25 to .05 .2 -.55 size .15 .085 color skin blend .08
+part tip on tail at .05 .2 -.55
+  move rest swing y 18 every 3.3 from .2
+  move cheer swing y 26 every .5
+  limb .05 .2 -.55 to .22 .1 -.78 size .085 .05 color skin blend .05
+  limb .22 .1 -.78 to .45 .12 -.84 size .05 .02 color skin blend .03
+  web .42 .12 -.84 to .56 .15 -.76 to .62 .16 -.9 size .01 color web blend .02
+  web .42 .12 -.84 to .62 .16 -.9 to .52 .13 -.98 size .01 color web blend .02
+part head on body at 0 .84 .2
+  move follow 30
+  ball 0 .98 .24 size .19 .17 .18 color skin blend .08
+  ball 0 .92 .4 size .12 .085 .13 color skin blend .08
+  ball .05 .955 .5 size .035 color skin blend .03 mirror
+  cut .055 .965 .535 size .014 mirror color dark
+  cut 0 .872 .52 size .16 .006 .12 turn 8 0 0 color dark
+  paint 0 1.13 .15 size .12 .1 .2 color back soft .04
+  paint 0 .83 .4 size .12 .05 .18 color belly soft .02
+  limb .09 1.1 .17 to .145 1.2 .08 size .038 .032 color horn blend .012 mirror
+  limb .145 1.2 .08 to .18 1.29 -.03 size .032 .021 color horn mirror
+  limb .18 1.29 -.03 to .18 1.38 -.1 size .021 .005 color horn mirror
+  web .15 1.02 .17 to .15 .9 .15 to .3 .98 .0 size .009 color web blend .02 mirror
+  eye .11 1.03 .33 size .068 out .6 .1 .78 color iris lid lid pupil .4
+part wing on body loose mirror at .12 .68 -.12
+  move rest swing z 4 every 2.9
+  move cheer swing z 34 every .36
+  move nap hold z -34
+  limb .1 .66 -.11 to .3 1.0 -.24 size .036 .026 color skin
+  ball .3 1.0 -.24 size .034 color skin blend .02
+  limb .3 1.0 -.24 to .54 1.1 -.3 size .024 .018 color skin blend .01
+  limb .54 1.1 -.3 to .84 .98 -.42 size .018 .006 color skin blend .01
+  limb .3 1.0 -.24 to .68 .74 -.44 size .018 .006 color skin blend .008
+  limb .3 1.0 -.24 to .42 .58 -.4 size .018 .006 color skin blend .008
+  limb .3 1.0 -.24 to .31 1.09 -.2 size .014 .003 color claw
+  web .3 1.0 -.24 to .54 1.1 -.3 to .74 .86 -.42 size .008 color web blend .012
+  web .54 1.1 -.3 to .84 .98 -.42 to .74 .87 -.42 size .008 color web blend .012
+  web .3 1.0 -.24 to .74 .86 -.42 to .68 .74 -.44 size .008 color web blend .012
+  web .3 1.0 -.24 to .68 .74 -.44 to .53 .7 -.42 size .008 color web blend .012
+  web .3 1.0 -.24 to .53 .7 -.42 to .42 .58 -.4 size .008 color web blend .012
+  web .3 1.0 -.24 to .42 .58 -.4 to .25 .6 -.3 size .008 color web blend .012
+  web .3 1.0 -.24 to .25 .6 -.3 to .1 .62 -.14 size .008 color web blend .012
+part arm on body mirror at .17 .55 .12
+  move rest swing x 4 every 2.9
+  move cheer hold x -60
+  limb .16 .56 .12 to .23 .43 .2 size .05 .036 color skin blend .03
+  limb .23 .43 .2 to .19 .39 .29 size .036 .026 color skin blend .02
+  limb .19 .39 .29 to .17 .37 .335 size .012 .003 color claw mirror
+  limb .2 .385 .29 to .2 .36 .335 size .012 .003 color claw
+part leg on body loose mirror at .17 .34 -.02
+  ball .18 .33 0 size .1 .13 .13 color skin
+  limb .18 .32 .0 to .19 .2 .07 size .08 .05 color skin blend .05
+part shin on leg loose mirror at .19 .2 .07
+  limb .19 .2 .07 to .19 .07 .0 size .052 .042 color skin
+part foot on shin loose mirror at .19 .05 0
+  ball .19 .045 .05 size .065 .042 .11 color skin
+  limb .15 .035 .13 to .145 .015 .185 size .018 .004 color claw
+  limb .19 .035 .14 to .19 .015 .2 size .018 .004 color claw
+  limb .23 .035 .13 to .24 .015 .185 size .018 .004 color claw
+leg leg shin foot stride .2 high .07 every .46
+animate body
+  move rest keys wry every 7 0 0 2 0 2.3 .2 4 .2 4.3 0
+  move rest keys smile every 7 0 .2 2 .2 2.4 .8 4.5 .8 5 .2
+  move rest keys glance-x every 7 0 0 1.4 0 1.6 .8 3.4 .8 3.6 0
+animate head
+  move rest keys turn-y every 7 0 0 1.5 0 1.9 24 3.4 24 3.9 -8 5 -8 6 0
+  move rest keys turn-z every 7 0 0 1.5 0 1.9 -12 3.4 -12 3.9 6 5 6 6 0

@@ -14,6 +14,8 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{KeyEvent, MouseButton};
 use winit::keyboard::{Key, NamedKey};
 
+use super::keyboard::Spot;
+use super::leaving::Leaving;
 use super::print_page::PrintChoice;
 use super::tab_menu::TabAction;
 use super::{Browser, TextAction, edit};
@@ -23,8 +25,11 @@ use crate::editor::{Editor, Purpose, Wish};
 use crate::keys;
 use crate::menu::{Menu, Row, Sign};
 use crate::overlay::Room;
+use crate::permissions;
 use crate::picture;
 use crate::private;
+use crate::report_page::Kind;
+use super::focusing::FocusChoice;
 use crate::session::SavedTab;
 use crate::strip::{self, BookmarkView, BookmarksView, DropPlace, Target};
 use crate::tabs::TabId;
@@ -67,10 +72,16 @@ pub enum Choice {
     CheckForUpdates,
     /// Opens this part of the settings.
     OpenSettings(&'static str),
+    /// Opens the menu with the profiles next to this one.
+    Profiles,
+    /// By its ID.
+    OpenProfile(String),
     ShowDownloads,
     Find,
     SavePage,
     PrintPage,
+    /// Shows the story of the page as a book, or the page again.
+    Read,
     Watch(TabId, String),
     FullScreen,
     /// Opens or closes the side panel of an extension. By its id, like the next ones.
@@ -79,16 +90,19 @@ pub enum Choice {
     RemoveExtension(String),
     /// Takes a page out of the history.
     Forget(String),
-    /// Opens the menu for reporting a problem next to this one.
+    /// Opens the page for reporting a problem.
     Report,
-    /// Whether the mail names the page.
-    WriteReport(bool),
-    CopyReport,
+    Focus(FocusChoice),
+    /// Opens the page with the memory of each site.
+    ShowMemory,
     ToggleUpdates,
+    WhatsNew,
+    Welcome,
     /// Ends the browser and starts the new version with the same tabs.
     Restart,
     ClearHistory(Option<Duration>),
     ToggleHistory,
+    HideCompanion,
     /// Turns the ad blocker on or off.
     ToggleAdBlocking,
     /// The same for one site only.
@@ -96,6 +110,11 @@ pub enum Choice {
     TogglePopUpBlocking,
     TogglePopUpsOn(String),
     AllowPopUpsOn(String),
+    ToggleNetworkOn(String),
+    /// Opens the menu for what the page's site may do next to this one.
+    SitePermission(permissions::Kind),
+    /// None is that the site has to ask.
+    SetPermission(String, permissions::Kind, Option<bool>),
     /// A window that the page wanted to open.
     OpenBlocked(Url),
     /// None for what is not about one of the tabs.
@@ -120,7 +139,8 @@ impl Choice {
             Self::Folder(_)
                 | Self::History
                 | Self::Updates
-                | Self::Report
+                | Self::Profiles
+                | Self::SitePermission(_)
         )
     }
 }
@@ -215,7 +235,7 @@ impl Browser {
 
     /// Finds out whether the page on the screen is a bookmark, for the star.
     pub(super) fn update_star(&mut self) {
-        let url = self.tabs.url().filter(|url| url.scheme() != "about");
+        let url = self.tabs.shown_url().filter(|url| url.scheme() != "about");
         self.is_bookmarked = self
             .bookmarks
             .as_ref()
@@ -318,8 +338,7 @@ impl Browser {
         } else if in_new_tab {
             self.tabs.open(Some(url), false);
         } else {
-            self.drop_password_window();
-            self.tabs.load(url);
+            self.load(url);
             self.focus_address(false);
         }
     }
@@ -419,7 +438,7 @@ impl Browser {
     }
 
     /// Opens the folder that is chosen in a menu, if it is one and not open already.
-    fn open_chosen_folder(&mut self, level: usize) -> bool {
+    pub(super) fn open_chosen_folder(&mut self, level: usize) -> bool {
         let Some(menu) = self.menus.get_mut(level) else {
             return false;
         };
@@ -433,7 +452,8 @@ impl Browser {
             let rows = match choice {
                 Choice::Folder(folder) => self.rows(&folder, 0),
                 Choice::Updates => self.update_rows(),
-                Choice::Report => self.report_rows(),
+                Choice::Profiles => self.profile_rows(),
+                Choice::SitePermission(kind) => self.permission_rows(kind),
                 _ => self.history_rows(),
             };
             self.open_menu(rows, area, true);
@@ -443,6 +463,11 @@ impl Browser {
 
     /// Opens what the right mouse button does with a bookmark, or with an empty part of the bar.
     fn open_context_menu(&mut self, place: Option<Place>) {
+        let corner = (f64::from(self.cursor.x), f64::from(self.cursor.y));
+        self.open_context_menu_at(place, corner);
+    }
+
+    fn open_context_menu_at(&mut self, place: Option<Place>, (x, y): (f64, f64)) {
         let Some(bookmarks) = &self.bookmarks else {
             return;
         };
@@ -494,7 +519,6 @@ impl Browser {
         };
         let name = format!("{verb} bookmarks bar (Ctrl+Shift+B)");
         rows.push(Row::new(&keys::label(&name), Choice::ToggleBar));
-        let (x, y) = (f64::from(self.cursor.x), f64::from(self.cursor.y));
         self.open_menu(rows, Rect::new(x, y, x, y), false);
     }
 
@@ -541,16 +565,22 @@ impl Browser {
             Choice::PasteAndGo => self.paste_and_go(),
             Choice::ClearHistory(last) => self.clear_history(last),
             Choice::ToggleHistory => self.toggle_history(),
+            Choice::HideCompanion => self.set_companion(false),
             Choice::CheckForUpdates => self.check_for_updates(),
             Choice::ToggleUpdates => self.toggle_updates(),
-            Choice::WriteReport(names_page) => self.write_report(names_page),
-            Choice::CopyReport => self.copy_report(),
-            Choice::Restart => self.restart(),
+            Choice::WhatsNew => self.show_news(),
+            Choice::Welcome => self.show_welcome(),
+            Choice::Focus(choice) => self.choose_focus(choice),
+            Choice::Report => self.report_problem(Kind::Site),
+            Choice::ShowMemory => self.open_memory(),
+            Choice::Restart => self.leave(Leaving::Restart),
             Choice::OpenSettings(part) => self.open_settings(part),
+            Choice::OpenProfile(id) => self.open_profile(&id),
             Choice::ShowDownloads => self.show_downloads(),
             Choice::Find => self.open_find_bar(),
             Choice::SavePage => self.save_page(),
             Choice::PrintPage => self.print_page(),
+            Choice::Read => self.toggle_reader(),
             Choice::Watch(tab, url) => self.watch(tab, url),
             Choice::FullScreen => self.tabs.set_fullscreen(!self.tabs.is_fullscreen.get()),
             Choice::SidePanel(id) => self.toggle_side_panel(&id),
@@ -562,6 +592,8 @@ impl Browser {
             Choice::TogglePopUpBlocking => self.toggle_pop_up_blocking(),
             Choice::TogglePopUpsOn(site) => self.toggle_pop_ups_on(site),
             Choice::AllowPopUpsOn(site) => self.allow_pop_ups_on(site),
+            Choice::ToggleNetworkOn(site) => self.toggle_network_on(site),
+            Choice::SetPermission(site, kind, choice) => self.set_permission(&site, kind, choice),
             Choice::OpenBlocked(url) => self.tabs.open_blocked(url),
             Choice::Tab(action, tab) => self.use_tab_menu(action, tab),
             Choice::ReopenTab => self.reopen_tab(),
@@ -573,7 +605,8 @@ impl Browser {
             Choice::Folder(_)
             | Choice::History
             | Choice::Updates
-            | Choice::Report
+            | Choice::Profiles
+            | Choice::SitePermission(_)
             | Choice::MoveTo(_) => {}
         }
     }
@@ -586,19 +619,25 @@ impl Browser {
         match &event.logical_key {
             Key::Named(NamedKey::ArrowDown) => menu.step(true),
             Key::Named(NamedKey::ArrowUp) => menu.step(false),
+            Key::Named(NamedKey::Home) => menu.step_to_end(false),
+            Key::Named(NamedKey::End) => menu.step_to_end(true),
+            Key::Named(NamedKey::ContextMenu) => self.open_menu_of_row(),
+            Key::Named(NamedKey::F10) if self.modifiers.shift_key() => self.open_menu_of_row(),
+            Key::Character(letter) if keys::types_letters(self.modifiers) => menu.step_to(letter),
             Key::Named(NamedKey::ArrowLeft) if level > 0 => {
                 self.menus.pop();
                 if let Some(menu) = self.menus.last_mut() {
                     menu.opened = None;
                 }
             }
-            Key::Named(key @ (NamedKey::ArrowRight | NamedKey::Enter)) => {
+            Key::Named(key @ (NamedKey::ArrowRight | NamedKey::Enter | NamedKey::Space)) => {
                 let choice = menu.chosen().cloned();
                 if self.open_chosen_folder(level) {
                     if let Some(menu) = self.menus.last_mut() {
                         menu.step(true);
                     }
-                } else if let (NamedKey::Enter, Some(choice)) = (key, choice) {
+                } else if let (NamedKey::Enter | NamedKey::Space, Some(choice)) = (key, choice) {
+                    self.leave_button();
                     self.choose(choice, keys::has_command(self.modifiers));
                 }
             }
@@ -607,11 +646,28 @@ impl Browser {
         self.window.request_redraw();
     }
 
+    /// Gives the keys back to the page once something was chosen in the menu of a button.
+    pub(super) fn leave_button(&mut self) {
+        if matches!(self.focus, Some(Spot::Tab(_) | Spot::Bar(_))) && self.editor.is_none() {
+            self.focus_page();
+        }
+    }
+
+    /// Opens what the right mouse button opens for the chosen row, if that is a bookmark.
+    fn open_menu_of_row(&mut self) {
+        let menu = self.menus.last();
+        let row = menu.and_then(|menu| menu.chosen().cloned().zip(menu.chosen_area()));
+        if let Some((Choice::Open(place) | Choice::Folder(place), area)) = row {
+            self.open_context_menu_at(Some(place), (area.x0 + 20.0, area.y1));
+            self.choose_first();
+        }
+    }
+
     // The editor
 
     /// Makes the page a bookmark if it is not one, and shows it in the editor.
     pub(super) fn bookmark_page(&mut self) {
-        let Some(url) = self.tabs.url() else { return };
+        let Some(url) = self.tabs.shown_url() else { return };
         self.close_popup();
         self.update_star();
         let Some(is_bookmarked) = self.is_bookmarked else {
@@ -784,7 +840,6 @@ impl Browser {
         };
         match &event.logical_key {
             Key::Named(NamedKey::Enter) => self.use_editor(Wish::Done),
-            Key::Named(NamedKey::Tab) => editor.next_field(),
             _ => {
                 edit(editor.field(), event, self.modifiers);
             }
@@ -913,7 +968,7 @@ impl Browser {
         true
     }
 
-    fn has_no_bookmarks(&self) -> bool {
+    pub(super) fn has_no_bookmarks(&self) -> bool {
         self.bookmarks.as_ref().is_some_and(|bookmarks| {
             let is_empty = |root| {
                 bookmarks
@@ -979,12 +1034,35 @@ impl Browser {
             self.bookmarks_changed();
             return;
         }
+        self.press_bookmark(drag.index);
+    }
+
+    /// Opens a bookmark or a folder on the bar.
+    pub(super) fn press_bookmark(&mut self, index: usize) {
+        let place = Place::root(Root::Bar).child(index);
         let bookmarks = self.bookmarks.as_ref();
         if bookmarks.is_some_and(|all| all.items(&place).is_some()) {
-            self.open_from_bar(Target::Bookmark(drag.index));
+            self.open_from_bar(Target::Bookmark(index));
         } else {
             self.open_bookmark(&place, keys::has_command(self.modifiers));
         }
+    }
+
+    /// Gives a bookmark on the bar the place of a neighbour. Returns whether there is one.
+    pub(super) fn move_bookmark(&mut self, from: usize, to: usize) -> bool {
+        let bar = Place::root(Root::Bar);
+        let Some(bookmarks) = &mut self.bookmarks else {
+            return false;
+        };
+        let count = bookmarks.items(&bar).map_or(0, <[Item]>::len);
+        if from >= count || to >= count {
+            return false;
+        }
+        // In front of what is at an index before anything has moved.
+        let before = if to > from { to + 1 } else { to };
+        bookmarks.relocate(&bar.child(from), &bar, before);
+        self.bookmarks_changed();
+        true
     }
 
     /// The window as it is for what opens under the address bar.

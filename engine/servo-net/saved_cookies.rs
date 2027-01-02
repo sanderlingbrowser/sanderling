@@ -3,18 +3,20 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 //! Keeps cookies on disk between runs. Whoever has them is signed in, so the embedder can have
-//! them encrypted, and where it does not, only the user can read the file.
+//! them encrypted (`sanderling_vault`), and where it does not, only the user can read the file.
 
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{OnceLock, Weak};
+use std::sync::Weak;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use log::error;
 use parking_lot::{Mutex, RwLock};
+use sanderling_vault::Failure;
+use sanderling_vault::cookies::{Protected, protect, unprotect};
 
 use crate::cookie_storage::CookieStorage;
 use crate::http_loader::HttpState;
@@ -22,18 +24,10 @@ use crate::http_loader::HttpState;
 const PLAIN: &str = "cookie_jar.json";
 const PROTECTED: &str = "cookie_jar.protected";
 
-/// Encrypts and decrypts. None means that it did not work.
-pub struct Protection {
-    pub protect: fn(&[u8]) -> Option<Vec<u8>>,
-    pub unprotect: fn(&[u8]) -> Option<Vec<u8>>,
-}
-
-static PROTECTION: OnceLock<Protection> = OnceLock::new();
-
-/// Call this before the engine starts. Only the first call counts.
-pub fn set_protection(protection: Protection) {
-    let _ = PROTECTION.set(protection);
-}
+/// Whether the file is one that cannot be read now, and so must not be written over.
+static IS_LOCKED: AtomicBool = AtomicBool::new(false);
+/// Whether the cookies are from a file that is not encrypted.
+static IS_PLAIN: AtomicBool = AtomicBool::new(false);
 
 static IS_NEW_SESSION: AtomicBool = AtomicBool::new(false);
 
@@ -54,12 +48,43 @@ pub(crate) fn load(folder: &Path) -> Option<CookieStorage> {
 }
 
 fn read(folder: &Path) -> Option<CookieStorage> {
-    let protected = PROTECTION
-        .get()
-        .and_then(|protection| (protection.unprotect)(&std::fs::read(folder.join(PROTECTED)).ok()?));
-    // From before there was protection. The next `save` removes it.
-    let bytes = protected.or_else(|| std::fs::read(folder.join(PLAIN)).ok())?;
+    let bytes = match read_protected(folder) {
+        Some(bytes) => bytes,
+        None if IS_LOCKED.load(Ordering::Relaxed) => return None,
+        // From before there was protection. The next `save` removes it.
+        None => {
+            let bytes = std::fs::read(folder.join(PLAIN)).ok()?;
+            IS_PLAIN.store(true, Ordering::Relaxed);
+            bytes
+        },
+    };
     serde_json::from_slice(&bytes).ok()
+}
+
+fn read_protected(folder: &Path) -> Option<Vec<u8>> {
+    let protected = folder.join(PROTECTED);
+    let bytes = std::fs::read(&protected).ok()?;
+    match unprotect(&bytes) {
+        // Usually only one of the files is there. If the plain one is newer, an earlier version has
+        // run since, which does not know the other.
+        Ok(_) if is_newer(&folder.join(PLAIN), &protected) => None,
+        Ok(bytes) => Some(bytes),
+        Err(Failure::Locked) => {
+            error!("The key for the cookies is locked, so they are not used and none are saved");
+            IS_LOCKED.store(true, Ordering::Relaxed);
+            None
+        },
+        Err(Failure::Lost) => {
+            error!("The cookies cannot be decrypted any more");
+            let _ = std::fs::rename(&protected, protected.with_extension("lost"));
+            None
+        },
+    }
+}
+
+fn is_newer(path: &Path, other: &Path) -> bool {
+    let time = |path: &Path| path.metadata().and_then(|about| about.modified()).ok();
+    time(path).is_some_and(|this| time(other).is_some_and(|other| this > other))
 }
 
 /// How often to look whether something has changed.
@@ -74,8 +99,8 @@ pub(crate) fn keep_saved(state: Weak<HttpState>, folder: PathBuf) {
         .name("Saved cookies".into())
         .spawn(move || {
             let mut saved = 0;
-            // Those left out would come back after a crash.
-            if IS_NEW_SESSION.load(Ordering::Relaxed)
+            // Those left out would come back after a crash. And there may be a key from now on.
+            if (IS_NEW_SESSION.load(Ordering::Relaxed) || IS_PLAIN.load(Ordering::Relaxed))
                 && let Some(state) = state.upgrade()
             {
                 save(&state.cookie_jar, &folder);
@@ -110,24 +135,23 @@ fn try_to_save(cookies: &RwLock<CookieStorage>, folder: &Path) -> Result<(), Str
     // One after the other, so that the file ends up with the latest ones.
     static WRITING: Mutex<()> = Mutex::new(());
     let _writing = WRITING.lock();
+    if IS_LOCKED.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     // Requests need the cookies too, and must not wait for the disk.
     let bytes = serde_json::to_vec(&*cookies.read());
-    let mut bytes = bytes.map_err(|error| error.to_string())?;
-    let protection = PROTECTION.get();
-    if let Some(protection) = protection {
-        bytes = (protection.protect)(&bytes).ok_or("they could not be encrypted")?;
-    }
-    let name = if protection.is_some() {
-        PROTECTED
-    } else {
-        PLAIN
+    let bytes = bytes.map_err(|error| error.to_string())?;
+    let (name, bytes) = match protect(&bytes) {
+        Ok(Protected::Yes(bytes)) => (PROTECTED, bytes),
+        Ok(Protected::No) => (PLAIN, bytes),
+        Err(_) => return Err("they could not be encrypted".into()),
     };
     // First under another name, so that a crash does not lose the ones from before.
     let unfinished = folder.join(format!("{name}.new"));
     write(&unfinished, &bytes)
         .and_then(|()| std::fs::rename(&unfinished, folder.join(name)))
         .map_err(|error| error.to_string())?;
-    if protection.is_some() {
+    if name == PROTECTED {
         let _ = std::fs::remove_file(folder.join(PLAIN));
     }
     Ok(())

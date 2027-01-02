@@ -1,0 +1,28 @@
+[package]
+name = "sanderling-vault"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Encrypts what the browser keeps on disk, with a key that the system looks after"
+
+[dependencies]
+# The versions that `crypto` uses.
+aes = "0.9"
+aes-gcm = "0.11"
+getrandom = "0.3"
+hmac = "0.13"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+
+[target.'cfg(windows)'.dependencies]
+base64 = "0.22"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

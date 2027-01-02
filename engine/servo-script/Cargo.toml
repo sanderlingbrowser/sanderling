@@ -84,11 +84,18 @@ path = "lib.rs"
 path = "../../webgl/checker"
 optional = true
 
+[dependencies.sanderling-calls]
+path = "../../calls"
+
+# Added for Sanderling: reads and draws PDF files.
+[dependencies.sanderling-pdf]
+path = "../../pdf"
+
 [dependencies.sanderling-passkeys]
 path = "../../passkeys"
 
 [dependencies.accesskit]
-version = "0.24.0"
+version = "0.25.2"
 features = ["serde"]
 
 [dependencies.app_units]

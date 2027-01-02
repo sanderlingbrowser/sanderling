@@ -32,3 +32,11 @@ partial interface HTMLTableRowElement {
   [CEReactions]
            attribute [LegacyNullToEmptyString] DOMString bgColor;
 };
+
+// Added for Sanderling: attributes that had been left out.
+partial interface HTMLTableRowElement {
+  [CEReactions] attribute DOMString align;
+  [CEReactions] attribute DOMString ch;
+  [CEReactions] attribute DOMString chOff;
+  [CEReactions] attribute DOMString vAlign;
+};

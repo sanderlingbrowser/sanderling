@@ -60,7 +60,7 @@ impl Browser {
         chosen.clamp(NARROWEST, WIDEST)
     }
 
-    fn panel_place(&self) -> Place {
+    pub(super) fn panel_place(&self) -> Place {
         let window = self.window.inner_size();
         let (width, top) = (self.tabs.panel_width(), self.tabs.strip_height());
         Place {
@@ -108,12 +108,15 @@ impl Browser {
         if focus && self.is_address_focused {
             self.focus_address(false);
         }
+        if focus {
+            self.focus = None;
+        }
         if focus != self.side_panel.is_focused() {
             self.side_panel.set_focused(focus);
             self.page_input = None;
         }
         if let Some(page) = self.tabs.page() {
-            page.set_focused(!focus && !self.is_address_focused);
+            page.set_focused(!focus && !self.is_address_focused && self.focus.is_none());
         }
         self.update_ime();
     }

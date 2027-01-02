@@ -62,6 +62,14 @@ pub mod cell;
 mod consts;
 pub mod context;
 pub mod conversions;
+/// Scripts that stand still for the developer tools. See [`debug::Host`].
+pub mod debug {
+    pub use crate::engine::debug::{
+        serve, use_for_next_runtime, Action, CallFrame, Host, Location, Nudge, Order, Pause,
+        PauseOnExceptions, Primitive, Property, Reason, Remote, ScopeKind, Script, ScriptKind,
+        ScriptText,
+    };
+}
 pub mod error;
 pub mod gc;
 pub mod offthread;
@@ -72,7 +80,11 @@ pub mod typedarray;
 /// Keeps the machine code of scripts for the next run of the program.
 pub use j8::cranelift::keep as keep_machine_code;
 /// Machine code of the scripts of pages, from one process to the next: see there.
-pub use j8::cranelift::{give as give_machine_code, take_later as take_machine_code_later};
+pub use j8::cranelift::{
+    Gift as MachineCodeGift, Lasting as LastingMachineCode, give as give_machine_code,
+    never_keep as never_keep_machine_code, report as report_machine_code,
+    take_later as take_machine_code_later, target as machine_code_target,
+};
 
 pub use crate::consts::*;
 pub use crate::sys::glue;

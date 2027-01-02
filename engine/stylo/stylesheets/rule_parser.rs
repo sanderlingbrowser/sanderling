@@ -26,6 +26,7 @@ use crate::stylesheets::import_rule::{ImportLayer, ImportRule, ImportSupportsCon
 use crate::stylesheets::keyframes_rule::parse_keyframe_list;
 use crate::stylesheets::layer_rule::{LayerBlockRule, LayerName, LayerStatementRule};
 use crate::stylesheets::scope_rule::{ScopeBounds, ScopeRule};
+use crate::stylesheets::function_rule::{FunctionPrelude, FunctionRule};
 use crate::stylesheets::supports_rule::SupportsCondition;
 use crate::stylesheets::{
     AllowImportRules, AppearanceBaseRule, CorsMode, CssRule, CssRuleType, CssRuleTypes, CssRules,
@@ -154,7 +155,10 @@ impl<'a, 'i> TopLevelRuleParser<'a, 'i> {
         // Scope rules can have direct declarations, behaving as if `:where(:scope)`.
         // See https://drafts.csswg.org/css-cascade-6/#scoped-declarations
         self.in_specified_rule(
-            CssRuleType::Style.bit() | CssRuleType::Page.bit() | CssRuleType::Scope.bit(),
+            CssRuleType::Style.bit()
+                | CssRuleType::Page.bit()
+                | CssRuleType::Scope.bit()
+                | CssRuleType::Function.bit(),
         )
     }
 
@@ -178,6 +182,11 @@ impl<'a, 'i> TopLevelRuleParser<'a, 'i> {
     fn in_specified_rule(&self, bits: u32) -> bool {
         let types = CssRuleTypes::from_bits(bits);
         self.context.nesting_context.rule_types.intersects(types)
+    }
+
+    #[inline]
+    fn in_function_rule(&self) -> bool {
+        self.in_specified_rule(CssRuleType::Function.bit())
     }
 
     #[inline]
@@ -269,6 +278,8 @@ pub enum AtRuleType {
     StartingStyle,
     AppearanceBase,
     PositionTry,
+    /// Added for Sanderling.
+    Function,
     ViewTransition,
     Margin(MarginRuleType),
 }
@@ -279,14 +290,17 @@ impl AtRuleType {
             "font-face" => Self::FontFace,
             "font-feature-values" => Self::FontFeatureValues,
             "font-palette-values" if crate::pref!("layout.css.font-palette.enabled", gecko = true) => Self::FontPaletteValues,
-            "counter-style" if cfg!(feature = "gecko") => Self::CounterStyle,
+            "counter-style" => Self::CounterStyle,
             "media" => Self::Media,
             "custom-media" if crate::pref!("layout.css.custom-media.enabled") => Self::CustomMedia,
             "container" if crate::pref!("layout.css.container-queries.enabled", gecko = true) => Self::Container,
             "supports" => Self::Supports,
             "keyframes" => Self::Keyframes(None),
             "-webkit-keyframes" => Self::Keyframes(Some(VendorPrefix::WebKit)),
-            "-moz-keyframes" if cfg!(feature = "gecko") => Self::Keyframes(Some(VendorPrefix::Moz)),
+            // Sanderling: here too, because style objects have `MozTransform`. From that, JSS (which
+            // Material UI 4 uses) concludes that it has to write its animations this way, and what
+            // fades in stayed invisible.
+            "-moz-keyframes" => Self::Keyframes(Some(VendorPrefix::Moz)),
             "page" if cfg!(feature = "gecko") => Self::Page,
             "property" if crate::pref!("layout.css.properties-and-values.enabled") => Self::Property,
             "-moz-document" if cfg!(feature = "gecko") => Self::Document,
@@ -297,6 +311,7 @@ impl AtRuleType {
             "starting-style" if crate::pref!("layout.css.starting-style-at-rules.enabled") => Self::StartingStyle,
             "appearance-base" if context.chrome_rules_enabled() => Self::AppearanceBase,
             "position-try" if crate::pref!("layout.css.anchor-positioning.enabled", gecko = true) => Self::PositionTry,
+            "function" => Self::Function,
             "view-transition" if crate::pref!("dom.viewTransitions.cross-document.enabled") => Self::ViewTransition,
             _ => {
                 // The margin at-rules supported within @page.
@@ -368,6 +383,8 @@ pub enum AtRulePrelude {
     AppearanceBase,
     /// A @position-try prelude for Anchor Positioning.
     PositionTry(DashedIdent),
+    /// Added for Sanderling: a @function prelude.
+    Function(Box<FunctionPrelude>),
     /// A @custom-media prelude.
     CustomMedia(DashedIdent, CustomMediaCondition),
     /// A @view-transition prelude.
@@ -667,6 +684,9 @@ impl<'a, 'i> NestedRuleParser<'a, 'i> {
                 let name = DashedIdent::parse(&self.context, input)?;
                 AtRulePrelude::PositionTry(name)
             },
+            AtRuleType::Function => {
+                AtRulePrelude::Function(Box::new(FunctionPrelude::parse(&self.context, input)?))
+            },
             AtRuleType::CustomMedia => {
                 let name = DashedIdent::parse(&self.context, input)?;
                 let condition = input
@@ -701,6 +721,12 @@ impl<'a, 'i> NestedRuleParser<'a, 'i> {
     //     of style rules: any at-rule whose body contains style rules can be nested inside of a
     //     style rule as well.
     fn at_rule_allowed(&self, prelude: &AtRulePrelude) -> bool {
+        if self.in_function_rule() {
+            return matches!(
+                prelude,
+                AtRulePrelude::Media(..) | AtRulePrelude::Supports(..) | AtRulePrelude::Container(..)
+            );
+        }
         match prelude {
             AtRulePrelude::Media(..)
             | AtRulePrelude::Supports(..)
@@ -722,6 +748,7 @@ impl<'a, 'i> NestedRuleParser<'a, 'i> {
             | AtRulePrelude::Property(..)
             | AtRulePrelude::Import(..)
             | AtRulePrelude::PositionTry(..)
+            | AtRulePrelude::Function(..)
             | AtRulePrelude::ViewTransition => !self.in_style_or_page_rule(),
             AtRulePrelude::Margin(..) => self.in_page_rule(),
         }
@@ -1065,6 +1092,11 @@ impl<'a, 'i> AtRuleParser<'i> for NestedRuleParser<'a, 'i> {
                     source_location,
                 })))
             },
+            AtRulePrelude::Function(prelude) => CssRule::Function(Arc::new(FunctionRule {
+                prelude: *prelude,
+                rules: self.parse_nested_rules(input, CssRuleType::Function),
+                source_location,
+            })),
             AtRulePrelude::ViewTransition => self.nest_for_rule(CssRuleType::ViewTransition, |p| {
                 CssRule::ViewTransition(Arc::new(ViewTransitionRule::parse(
                     &p.context,
@@ -1083,7 +1115,7 @@ impl<'a, 'i> AtRuleParser<'i> for NestedRuleParser<'a, 'i> {
         prelude: AtRulePrelude,
         start: &ParserState,
     ) -> Result<(), ()> {
-        if self.in_style_rule() {
+        if self.in_style_rule() || self.in_function_rule() {
             return Err(());
         }
         let source_location = start.source_location();
@@ -1177,7 +1209,7 @@ impl<'a, 'i> DeclarationParser<'i> for NestedRuleParser<'a, 'i> {
 
 impl<'a, 'i> RuleBodyItemParser<'i, (), StyleParseErrorKind> for NestedRuleParser<'a, 'i> {
     fn parse_qualified(&self) -> bool {
-        true
+        !self.in_function_rule()
     }
 
     /// If nesting is disabled, we can't get there for a non-style-rule. If it's enabled, we parse

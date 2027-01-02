@@ -23,3 +23,37 @@ partial interface HTMLVideoElement {
   [Pref="media_testing_enabled"]
   attribute EventHandler onpostershown;
 };
+
+// Added for Sanderling: attributes that had been left out.
+partial interface HTMLVideoElement {
+  [CEReactions] attribute boolean playsInline;
+};
+
+// https://wicg.github.io/video-rvfc/
+dictionary VideoFrameCallbackMetadata {
+  required DOMHighResTimeStamp presentationTime;
+  required DOMHighResTimeStamp expectedDisplayTime;
+  required unsigned long width;
+  required unsigned long height;
+  required double mediaTime;
+  required unsigned long presentedFrames;
+  double processingDuration;
+};
+
+callback VideoFrameRequestCallback = undefined(DOMHighResTimeStamp now, VideoFrameCallbackMetadata metadata);
+
+partial interface HTMLVideoElement {
+  unsigned long requestVideoFrameCallback(VideoFrameRequestCallback callback);
+  undefined cancelVideoFrameCallback(unsigned long handle);
+};
+
+// Added for Sanderling.
+// https://w3c.github.io/picture-in-picture/#htmlvideoelement-extensions
+partial interface HTMLVideoElement {
+  Promise<PictureInPictureWindow> requestPictureInPicture();
+
+  attribute EventHandler onenterpictureinpicture;
+  attribute EventHandler onleavepictureinpicture;
+
+  [CEReactions] attribute boolean disablePictureInPicture;
+};

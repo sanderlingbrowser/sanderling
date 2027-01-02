@@ -39,7 +39,7 @@ use net::image_cache::ImageCacheFactoryImpl;
 use net::protocols::ProtocolRegistry;
 use net::resource_thread::new_resource_threads;
 #[cfg(feature = "multiprocess")]
-use net_traits::FetchThread;
+use net_traits::{FetchThread, page_policies};
 use net_traits::ResourceThreads;
 use paint::{InitialPaintState, Paint};
 pub use paint_api::rendering_context::RenderingContext;
@@ -52,7 +52,6 @@ use profile_traits::{mem, time};
 use rustc_hash::FxHashMap;
 use script::JSEngineSetup;
 #[cfg(feature = "multiprocess")]
-use script::ServiceWorkerManager;
 #[cfg(feature = "multiprocess")]
 use servo_background_hang_monitor::HangMonitorRegister;
 #[cfg(all(feature = "multiprocess", unix))]
@@ -89,16 +88,16 @@ use servo_constellation::{
 };
 #[cfg(feature = "multiprocess")]
 use servo_constellation::{FromScriptLogger, NewScriptEventLoopProcessInfo};
-use servo_constellation_traits::EmbedderToConstellationMessage;
+use servo_constellation_traits::{EmbedderToConstellationMessage, ProcessUse};
 #[cfg(feature = "multiprocess")]
 use servo_constellation_traits::ScriptToConstellationSender;
 use servo_geometry::{
     DeviceIndependentIntRect, convert_rect_to_css_pixel, convert_size_to_css_pixel,
 };
 use servo_media::ServoMedia;
+use servo_url::ImmutableOrigin;
 use servo_url::outside::OutsideLink;
 use servo_media::player::context::GlContext;
-use servo_wakelock::DefaultWakeLockDelegate;
 use storage::new_storage_threads;
 use storage_traits::StorageThreads;
 #[cfg(feature = "multiprocess")]
@@ -112,6 +111,9 @@ use crate::gamepad_delegate::{GamepadHapticEffectRequest, GamepadHapticEffectReq
 use crate::geolocation_delegate::{PositionRequest, PositionWatch};
 use crate::javascript_evaluator::JavaScriptEvaluator;
 use crate::network_manager::NetworkManager;
+use crate::calls::Calls;
+use crate::capture::{CaptureDevicesRequest, CaptureRequest};
+use embedder_traits::small_window::SmallWindowMessage;
 use crate::passkeys::PasskeyRequest;
 use crate::proxies::ConstellationProxy;
 use crate::responders::ServoErrorChannel;
@@ -289,11 +291,16 @@ struct ServoInner {
     /// [`InputEventId`]s that have been handled, but for which the embedder has
     /// not been notified yet.
     pending_handled_input_events: RefCell<Vec<PendingHandledInputEvent>>,
+    /// Sanderling: the pages where the mouse has come to a scroll bar or has left it. Their delegates
+    /// hear of it later, as the painter is at work when it finds out.
+    pending_scroll_bar_visits: RefCell<Vec<(WebViewId, bool)>>,
     /// An [`EventLoopWaker`] used to wake up the main embedder event loop.
     event_loop_waker: Box<dyn EventLoopWaker>,
     /// Geolocation watches that have been handed to a GeolocationDelegate grouped by the pipeline
     /// that asked for them.
     geolocation_watches: RefCell<FxHashMap<PipelineId, Vec<GeolocationWatchId>>>,
+    /// Sanderling: for WebRTC.
+    calls: RefCell<Calls>,
 }
 
 impl ServoInner {
@@ -368,6 +375,12 @@ impl ServoInner {
             }
             if self.shutdown_state.get() == ShutdownState::FinishedShuttingDown {
                 break;
+            }
+        }
+        let visits = std::mem::take(&mut *self.pending_scroll_bar_visits.borrow_mut());
+        for (webview_id, is_on_bar) in visits {
+            if let Some(webview) = self.get_webview_handle(webview_id) {
+                webview.set_mouse_on_scroll_bar(is_on_bar);
             }
         }
         let pending_handled_input_events =
@@ -550,7 +563,11 @@ impl ServoInner {
             NetToEmbedderMsg::OutsideLink(webview_id, link) => {
                 self.request_outside_link(webview_id, link);
             },
-            NetToEmbedderMsg::ClearStorageForOrigin(url, is_private) => {
+            NetToEmbedderMsg::ForgetCompiledScripts(url) => {
+                let origin = url.origin().ascii_serialization().into_owned();
+                servo_constellation::forget_machine_code_at_request_of(&origin);
+            },
+            NetToEmbedderMsg::ClearStorageForOrigin(url, is_private, done) => {
                 // The origin is derived here from the net-authenticated response URL, never from a
                 // value the page supplied. Clear-Site-Data "storage" is scoped per origin, so a
                 // sibling subdomain's storage is left alone (unlike cookies, which are domain-wide).
@@ -563,6 +580,7 @@ impl ServoInner {
                         is_private,
                     );
                 }
+                let _ = done.send(());
             },
         }
     }
@@ -578,6 +596,12 @@ impl ServoInner {
             EmbedderMsg::Status(webview_id, status_text) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview.set_status_text(status_text);
+                }
+            },
+            EmbedderMsg::LinkToPrepare(webview_id, link) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    let link = link.map(|(url, tells_only_origin)| (url.into_url(), tells_only_origin));
+                    webview.delegate().notify_link_to_prepare(webview, link);
                 }
             },
             EmbedderMsg::ChangePageTitle(webview_id, title) => {
@@ -685,6 +709,18 @@ impl ServoInner {
                     webview.clipboard_delegate().get_files(webview, request);
                 }
             },
+            EmbedderMsg::GetClipboardHtml(webview_id, result_sender) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview
+                        .clipboard_delegate()
+                        .get_html(webview, StringRequest::from(result_sender));
+                }
+            },
+            EmbedderMsg::CheckSpelling(webview_id, words, answer) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview.delegate().check_spelling(webview, words, answer);
+                }
+            },
             EmbedderMsg::SetClipboardText(webview_id, string) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview.clipboard_delegate().set_text(webview, string);
@@ -705,6 +741,71 @@ impl ServoInner {
                 access.can_write |= is_active(webview_id);
                 if let Err(error) = response_sender.send(access) {
                     warn!("Failed to respond to GetClipboardAccess: {error}");
+                }
+            },
+            EmbedderMsg::Capture(webview_id, origin, wish, callback) => {
+                let request = CaptureRequest::new(*wish, origin, callback);
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview.delegate().request_capture(webview, request);
+                }
+            },
+            EmbedderMsg::CaptureDevices(webview_id, origin, callback) => {
+                let request = CaptureDevicesRequest::new(origin, callback);
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview.delegate().request_capture_devices(webview, request);
+                }
+            },
+            EmbedderMsg::WatchCaptureDevices(webview_id, _, callback) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview.delegate().watch_capture_devices(webview, callback);
+                }
+            },
+            EmbedderMsg::CapturePermission(webview_id, origin, kind, sender) => {
+                let state = match self.get_webview_handle(webview_id) {
+                    Some(webview) => webview.delegate().capture_permission(webview, origin, kind),
+                    None => Some(false),
+                };
+                let _ = sender.send(state);
+            },
+            EmbedderMsg::SitePermission(webview_id, origin, feature, sender) => {
+                let state = match webview_id {
+                    Some(webview_id) => match self.get_webview_handle(webview_id) {
+                        // Its first scripts can ask before there is news of the page itself.
+                        Some(webview)
+                            if webview.url().is_none_or(|url| ImmutableOrigin::new(&url) != origin) =>
+                        {
+                            let question = EmbedderToConstellationMessage::SitePermission(
+                                webview_id, origin, feature, sender,
+                            );
+                            self.constellation_proxy.send(question);
+                            return;
+                        },
+                        Some(webview) => {
+                            webview.delegate().site_permission(webview, origin, feature)
+                        },
+                        None => Some(false),
+                    },
+                    None => self.delegate.borrow().site_permission(origin, feature),
+                };
+                let _ = sender.send(state);
+            },
+            EmbedderMsg::ProtectedMedia(webview_id, is_needed) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview.delegate().notify_protected_media(webview, is_needed);
+                }
+            },
+            EmbedderMsg::SmallWindow(webview_id, id, message) => {
+                let is_fine = match &message {
+                    SmallWindowMessage::Picture(picture) => picture.is_fine(),
+                    _ => true,
+                };
+                if is_fine && let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview.delegate().handle_small_window(webview, id, message);
+                }
+            },
+            EmbedderMsg::OpenCalls(webview_id, origin, orders, events) => {
+                if self.get_webview_handle(webview_id).is_some() {
+                    self.calls.borrow_mut().open(webview_id, origin, orders, events);
                 }
             },
             EmbedderMsg::Passkey(webview_id, origin, request, callback) => {
@@ -770,6 +871,7 @@ impl ServoInner {
             EmbedderMsg::PromptPermission(webview_id, requested_feature, response_sender) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     let permission_request = PermissionRequest {
+                        origin: None,
                         requested_feature,
                         allow_deny_request: AllowOrDenyRequest::new(
                             response_sender,
@@ -782,9 +884,10 @@ impl ServoInner {
                         .request_permission(webview, permission_request);
                 }
             },
-            EmbedderMsg::RequestPermission(webview_id, requested_feature, callback) => {
+            EmbedderMsg::RequestPermission(webview_id, origin, requested_feature, callback) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     let permission_request = PermissionRequest {
+                        origin: Some(origin),
                         requested_feature,
                         allow_deny_request: AllowOrDenyRequest::new_from_callback(
                             callback,
@@ -797,15 +900,15 @@ impl ServoInner {
                         .request_permission(webview, permission_request);
                 }
             },
-            EmbedderMsg::RequestGeolocationPosition(webview_id, options, result_sender) => {
+            EmbedderMsg::RequestGeolocationPosition(webview_id, origin, options, result_sender) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview.geolocation_delegate().request_position(
                         webview.clone(),
-                        PositionRequest::new(result_sender, options),
+                        PositionRequest::new(origin, result_sender, options),
                     );
                 }
             },
-            EmbedderMsg::StartGeolocationWatch(watch_id, options, result_sender) => {
+            EmbedderMsg::StartGeolocationWatch(watch_id, origin, options, result_sender) => {
                 if let Some(webview) = self.get_webview_handle(watch_id.webview_id) {
                     self.geolocation_watches
                         .borrow_mut()
@@ -814,7 +917,7 @@ impl ServoInner {
                         .push(watch_id.clone());
                     webview.geolocation_delegate().start_watch(
                         webview.clone(),
-                        PositionWatch::new(watch_id, result_sender, options),
+                        PositionWatch::new(watch_id, origin, result_sender, options),
                     );
                 }
             },
@@ -879,11 +982,34 @@ impl ServoInner {
                         .handle_haptic_effect_request(request);
                 }
             },
-            EmbedderMsg::ShowNotification(webview_id, notification) => {
-                match webview_id.and_then(|webview_id| self.get_webview_handle(webview_id)) {
-                    Some(webview) => webview.delegate().show_notification(webview, notification),
-                    None => self.delegate.borrow().show_notification(notification),
+            EmbedderMsg::ShowNotification(webview_id, notification) => match webview_id {
+                Some(webview_id) => match self.get_webview_handle(webview_id) {
+                    Some(webview) => webview.delegate().show_notification(webview, *notification),
+                    None => {
+                        let _ = notification.events.send(NotificationEvent::Refused);
+                    },
+                },
+                None => self.delegate.borrow().show_notification(*notification),
+            },
+            EmbedderMsg::CloseNotification(webview_id, id) => match webview_id {
+                Some(webview_id) => {
+                    if let Some(webview) = self.get_webview_handle(webview_id) {
+                        webview.delegate().close_notification(webview, id);
+                    }
+                },
+                None => self.delegate.borrow().close_notification(id),
+            },
+            EmbedderMsg::FocusWebView(webview_id, is_for_worker) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview.delegate().request_focus(webview, is_for_worker);
                 }
+            },
+            EmbedderMsg::OpenWindowForWorker(url, origin, answer) => {
+                let delegate = self.delegate.borrow();
+                delegate.open_window_for_worker(url.into_url(), origin, answer);
+            },
+            EmbedderMsg::Push(scope, act, answer) => {
+                self.delegate.borrow().push(scope.into_url(), act, answer);
             },
             EmbedderMsg::WorldMessage(webview_id, message, result_sender) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
@@ -989,11 +1115,13 @@ impl ServoInner {
                 request_id,
                 servo_url,
                 is_top_level,
+                is_plain,
             ) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     let request = NavigationRequest {
                         url: servo_url.into_url(),
                         is_top_level,
+                        is_plain,
                         pipeline_id,
                         request_id,
                         constellation_proxy: self.constellation_proxy.clone(),
@@ -1026,6 +1154,7 @@ impl ServoInner {
                 }
             },
             ConstellationToEmbedderMsg::WebViewClosed(webview_id) => {
+                self.calls.borrow_mut().close(webview_id);
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview.delegate().notify_closed(webview);
                 }
@@ -1063,13 +1192,29 @@ impl ServoInner {
                         .notify_traversal_complete(webview.clone(), traversal_id);
                 }
             },
+            ConstellationToEmbedderMsg::SitePermission(
+                webview_id,
+                origin,
+                feature,
+                sender,
+                is_next,
+            ) => {
+                let state = match self.get_webview_handle(webview_id) {
+                    // All that there is to say about a page that is just beginning.
+                    Some(_) if is_next => self.delegate.borrow().site_permission(origin, feature),
+                    Some(webview) => webview.delegate().site_permission(webview, origin, feature),
+                    None => Some(false),
+                };
+                let _ = sender.send(state);
+            },
             ConstellationToEmbedderMsg::HistoryChanged(
                 webview_id,
+                pipeline_id,
                 new_back_forward_list,
                 current_list_index,
             ) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
-                    webview.set_history(new_back_forward_list, current_list_index);
+                    webview.set_history(pipeline_id, new_back_forward_list, current_list_index);
                 }
             },
             ConstellationToEmbedderMsg::LeftPagesGone(webview_id) => {
@@ -1224,6 +1369,13 @@ impl Servo {
             mem_profiler_chan: mem_profiler_chan.clone(),
             shutdown_state: shutdown_state.clone(),
             event_loop_waker: event_loop_waker.clone(),
+            #[cfg(feature = "webgl")]
+            start_webgl: opts.multiprocess.then_some(servo_constellation::start_graphics as _),
+            // Not tried yet with real graphics cards.
+            #[cfg(feature = "webgl")]
+            start_drawing: (opts.multiprocess &&
+                std::env::var_os("SANDERLING_DRAW_APART").is_some_and(|value| value == "1"))
+            .then_some(servo_constellation::start_drawing as _),
         });
 
         let protocols = Arc::new(protocols);
@@ -1237,6 +1389,10 @@ impl Servo {
                 opts.certificate_path.clone(),
                 opts.ignore_certificate_errors,
                 protocols.clone(),
+                #[cfg(feature = "multiprocess")]
+                opts.multiprocess.then_some(servo_constellation::start_network as _),
+                #[cfg(not(feature = "multiprocess"))]
+                None,
             );
 
         let (private_storage_threads, public_storage_threads) = new_storage_threads(
@@ -1296,8 +1452,10 @@ impl Servo {
             servo_errors: ServoErrorChannel::default(),
             _js_engine_setup: js_engine_setup,
             pending_handled_input_events: Default::default(),
+            pending_scroll_bar_visits: Default::default(),
             event_loop_waker,
             geolocation_watches: Default::default(),
+            calls: Default::default(),
         }))
     }
 
@@ -1385,16 +1543,75 @@ impl Servo {
             .send(EmbedderToConstellationMessage::CreateMemoryReport(snd));
     }
 
-    pub fn execute_webdriver_command(&self, command: WebDriverCommandMsg) {
+    /// Added for Sanderling: asks which processes there are, and whose pages they have. The answer
+    /// comes later.
+    pub fn list_processes(&self) -> std::sync::mpsc::Receiver<Vec<ProcessUse>> {
+        let (sender, processes) = std::sync::mpsc::channel();
         self.0
             .constellation_proxy
-            .send(EmbedderToConstellationMessage::WebDriverCommand(command));
+            .send(EmbedderToConstellationMessage::ListProcesses(sender));
+        processes
+    }
+
+    pub fn execute_webdriver_command(&self, command: WebDriverCommandMsg) {
+        // Sanderling: not through the page. WebDriver sees the cookies for the network too.
+        let cookies = self.site_data_manager();
+        match command {
+            WebDriverCommandMsg::IsDrawn(webview, pipeline, epoch, sender) => {
+                let _ = sender.send(self.0.paint.borrow().has_drawn(webview, pipeline, epoch));
+            },
+            WebDriverCommandMsg::GetCookies(url, sender) => {
+                let _ = sender.send(cookies.cookies_for_url(url, net_traits::CookieSource::HTTP));
+            },
+            WebDriverCommandMsg::SetCookie(url, cookie, sender) => {
+                let done = move || drop(sender.send(()));
+                cookies.set_cookie_for_url(url, cookie, Some(Box::new(done)));
+            },
+            WebDriverCommandMsg::DeleteCookies(url, name, sender) => {
+                cookies.delete_cookies_for_url(url, name);
+                let _ = sender.send(());
+            },
+            command => self
+                .0
+                .constellation_proxy
+                .send(EmbedderToConstellationMessage::WebDriverCommand(command)),
+        }
     }
 
     pub fn set_preference(&self, name: &str, value: PrefValue) {
         let mut preferences = prefs::get().clone();
         preferences.set_value(name, value);
         prefs::set(preferences);
+    }
+
+    /// Sanderling: call this when [`WebViewDelegate::check_spelling`] would give other answers than
+    /// before. Pages then ask again.
+    pub fn spelling_changed(&self) {
+        self.0
+            .constellation_proxy
+            .send(EmbedderToConstellationMessage::SpellingChanged);
+    }
+
+    /// Sanderling: chooses whether sites are told with Global Privacy Control that the user's data must
+    /// be neither sold nor shared. Pages that are open stay as they are until they are loaded again.
+    pub fn turn_privacy_control(&self, is_on: bool) {
+        page_policies::turn_privacy_control(is_on);
+        self.0
+            .constellation_proxy
+            .send(EmbedderToConstellationMessage::PrivacyControlTurned);
+    }
+
+    /// Sanderling: whether pages of this origin in this tab, or in a frame of it, use a camera or a
+    /// microphone now. Only then calls (WebRTC) tell them the addresses of this computer in the
+    /// local network. Otherwise there are names in place of them.
+    pub fn set_capturing(&self, webview: WebViewId, origin: &ImmutableOrigin, is_capturing: bool) {
+        self.0.calls.borrow_mut().set_capturing(webview, origin, is_capturing);
+    }
+
+    /// Sanderling: whether this tab, or a frame of it, is in a call (WebRTC) and hears from the
+    /// other side. That can be without any sound or picture.
+    pub fn is_in_call(&self, webview: WebViewId) -> bool {
+        self.0.calls.borrow().is_in_call(webview)
     }
 
     pub fn network_manager<'a>(&'a self) -> Ref<'a, NetworkManager> {
@@ -1442,6 +1659,14 @@ impl Servo {
 
     pub(crate) fn javascript_evaluator_mut<'a>(&'a self) -> RefMut<'a, JavaScriptEvaluator> {
         self.0.javascript_evaluator.borrow_mut()
+    }
+
+    pub(crate) fn add_pending_scroll_bar_visit(&self, webview_id: WebViewId, is_on_bar: bool) {
+        self.0
+            .pending_scroll_bar_visits
+            .borrow_mut()
+            .push((webview_id, is_on_bar));
+        self.0.event_loop_waker.wake();
     }
 
     pub(crate) fn add_pending_handled_input_event(&self, residue_event: PendingHandledInputEvent) {
@@ -1568,15 +1793,15 @@ fn create_constellation(
         webgl_threads: Some(paint.webgl_threads()),
         webrender_external_image_id_manager: paint.webrender_external_image_id_manager(),
         #[cfg(feature = "webgpu")]
-        wgpu_image_map: paint.webgpu_image_map(),
+        canvas_fronts: paint.canvas_fronts(),
         async_runtime,
         privileged_urls,
-        wake_lock_provider: Box::new(DefaultWakeLockDelegate),
+        wake_lock_provider: Box::new(Screen),
     };
 
     let layout_factory = Arc::new(LayoutFactoryImpl());
 
-    Constellation::<script::ScriptThread, script::ServiceWorkerManager>::start(
+    Constellation::<script::ScriptThread>::start(
         embedder_to_constellation_receiver,
         initial_state,
         layout_factory,
@@ -1676,14 +1901,36 @@ fn raise_file_handle_limit() {}
 /// Sanderling: from here on, this process has nothing but its channels to the browser. It has not
 /// been told anything about a page yet.
 #[cfg(all(feature = "multiprocess", any(target_os = "linux", target_os = "macos")))]
-fn lock_in() -> std::io::Result<()> {
+fn lock_in(work: Work) -> std::io::Result<()> {
+    use sanderling_sandbox::Kind;
+
+    match work {
+        Work::Pages => {},
+        Work::Decoding => {
+            sanderling_media::prepare_decoders();
+            // The driver of the graphics card is only started once it can no longer reach files of
+            // the user.
+            #[cfg(target_os = "linux")]
+            if sanderling_media::hardware_decoding() {
+                sanderling_sandbox::confine_to_drivers()?;
+                if sanderling_media::prepare_card() {
+                    return sanderling_sandbox::confine(Kind::DecodersOnCard);
+                }
+            }
+            return sanderling_sandbox::confine(Kind::Decoders);
+        },
+        Work::Graphics => return sanderling_sandbox::confine(Kind::Graphics),
+        Work::Drawing => return sanderling_sandbox::confine(Kind::Drawing),
+        Work::Network => return sanderling_sandbox::confine(Kind::Network),
+    }
+
     // These look at files of the system, once.
     #[cfg(target_os = "linux")]
     {
         servo_base::threadboost::prepare();
         let _ = servo_allocator::process_memory();
     }
-    sanderling_sandbox::confine()
+    sanderling_sandbox::confine(Kind::Pages)
 }
 
 /// Content process entry point.
@@ -1692,6 +1939,61 @@ fn lock_in() -> std::io::Result<()> {
 /// Sanderling: `last_error` says what is known about the last panic of the thread that calls it. The
 /// browser gets that with the news that a page has crashed.
 pub fn run_content_process(token: String, last_error: fn() -> Option<String>) {
+    run_process(token, last_error, Work::Pages);
+}
+
+/// Sanderling: the same for a process that decodes films and sound, and has no pages. It is started
+/// with [`DECODER_PROCESS`].
+#[cfg(feature = "multiprocess")]
+pub fn run_decoder_process(token: String, last_error: fn() -> Option<String>) {
+    // What a page sends is not to be trusted here either.
+    #[cfg(target_os = "linux")]
+    ipc::expect_untrusted_messages();
+    run_process(token, last_error, Work::Decoding);
+}
+
+/// Sanderling: the same for the process that has WebGL, and those that have WebGPU. They are started
+/// with [`GRAPHICS_PROCESS`].
+#[cfg(feature = "multiprocess")]
+pub fn run_graphics_process(token: String, last_error: fn() -> Option<String>) {
+    // What a page sends is not to be trusted here either.
+    #[cfg(target_os = "linux")]
+    ipc::expect_untrusted_messages();
+    run_process(token, last_error, Work::Graphics);
+}
+
+/// Sanderling: the same for a process that draws whole pages. It is started with
+/// [`DRAWING_PROCESS`].
+#[cfg(feature = "multiprocess")]
+pub fn run_drawing_process(token: String, last_error: fn() -> Option<String>) {
+    // What a page sends is not to be trusted here either.
+    #[cfg(target_os = "linux")]
+    ipc::expect_untrusted_messages();
+    run_process(token, last_error, Work::Drawing);
+}
+
+/// Sanderling: the same for the process that reads what servers send. It is started with
+/// [`NETWORK_PROCESS`].
+#[cfg(feature = "multiprocess")]
+pub fn run_network_process(token: String, last_error: fn() -> Option<String>) {
+    #[cfg(target_os = "linux")]
+    ipc::expect_untrusted_messages();
+    run_process(token, last_error, Work::Network);
+}
+
+/// Sanderling: what a process of the browser is for.
+#[cfg(feature = "multiprocess")]
+#[derive(Clone, Copy)]
+enum Work {
+    Pages,
+    Decoding,
+    Graphics,
+    Drawing,
+    Network,
+}
+
+#[cfg(feature = "multiprocess")]
+fn run_process(token: String, last_error: fn() -> Option<String>, work: Work) {
     // SAFETY: nothing has run in this process yet.
     #[cfg(target_os = "linux")]
     unsafe { sanderling_sandbox::close_inherited() }.expect("Could not close files");
@@ -1712,7 +2014,7 @@ pub fn run_content_process(token: String, last_error: fn() -> Option<String>) {
     raise_file_handle_limit();
     // The browser gives nothing to a process that is not locked in, and says why no page opens.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if let Err(error) = lock_in() {
+    if let Err(error) = lock_in(work) {
         connection_bootstrap.send(Err(error.to_string())).unwrap();
         return;
     }
@@ -1724,6 +2026,27 @@ pub fn run_content_process(token: String, last_error: fn() -> Option<String>) {
     let unprivileged_content = unprivileged_content_receiver.recv().unwrap();
     opts::initialize_options(unprivileged_content.opts());
     prefs::set(unprivileged_content.prefs().clone());
+
+    // Pages pass what they log on to the browser as well, see `set_logger`.
+    if !matches!(work, Work::Pages) {
+        let _ = EnvLoggerBuilder::from_env(env_logger::Env::default())
+            .write_style(env_logger::WriteStyle::Never)
+            .try_init();
+    }
+
+    let unprivileged_content = match unprivileged_content {
+        UnprivilegedContent::Decoders(content) => {
+            return sanderling_media::serve_decoders(content.jobs);
+        },
+        #[cfg(feature = "webgl")]
+        UnprivilegedContent::Graphics(content) => return webgl::apart::serve(content.content),
+        #[cfg(feature = "webgl")]
+        UnprivilegedContent::Drawing(content) => return paint::apart::serve(content.content),
+        UnprivilegedContent::Network(content) => return net::apart::serve(content.content),
+        #[cfg(feature = "webgpu")]
+        UnprivilegedContent::WebGpu(content) => return webgpu::apart::serve(content.content),
+        other => other,
+    };
 
     // Enter the sandbox if necessary.
     if opts::get().sandbox {
@@ -1737,6 +2060,18 @@ pub fn run_content_process(token: String, last_error: fn() -> Option<String>) {
             new_event_loop_info.style_settings.apply();
             embedder_traits::IS_AUTOMATED.store(
                 new_event_loop_info.is_automated,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            embedder_traits::REDUCES_MOTION.store(
+                new_event_loop_info.reduces_motion,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            embedder_traits::HAS_PUSH.store(
+                new_event_loop_info.has_push,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            embedder_traits::SKIPS_ANIMATIONS.store(
+                new_event_loop_info.skips_animations,
                 std::sync::atomic::Ordering::Relaxed,
             );
             media_platform::init();
@@ -1810,9 +2145,8 @@ pub fn run_content_process(token: String, last_error: fn() -> Option<String>) {
             // Shut down the `FetchThread` if it had been started in the course of execution.
             FetchThread::exit();
         },
-        UnprivilegedContent::ServiceWorker(content) => {
-            content.start::<ServiceWorkerManager>();
-        },
+        // Done above.
+        _ => {},
     }
 }
 
@@ -1922,4 +2256,26 @@ fn register_system_memory_reporter_for_event_loop(
             format!("system-content-{}", std::process::id()),
             Reporter(callback),
         ));
+}
+
+/// Added for Sanderling: called with whether the screen has to stay on, as somebody watches a film
+/// or is in a call. Servo's own way asks nobody, and neither does a browser that agents drive.
+pub static KEEP_SCREEN_ON: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
+
+struct Screen;
+
+impl embedder_traits::WakeLockDelegate for Screen {
+    fn acquire(&self, _: embedder_traits::WakeLockType) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some(keep) = KEEP_SCREEN_ON.get() {
+            keep(true);
+        }
+        Ok(())
+    }
+
+    fn release(&self, _: embedder_traits::WakeLockType) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some(keep) = KEEP_SCREEN_ON.get() {
+            keep(false);
+        }
+        Ok(())
+    }
 }

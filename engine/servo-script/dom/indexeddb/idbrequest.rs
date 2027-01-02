@@ -41,6 +41,7 @@ use crate::dom::indexeddb::idbcursor::{IDBCursor, IterationParam, iterate_cursor
 use crate::dom::indexeddb::idbcursorwithvalue::IDBCursorWithValue;
 use crate::dom::indexeddb::idbindex::IDBIndex;
 use crate::dom::indexeddb::idbobjectstore::IDBObjectStore;
+use crate::dom::indexeddb::idbrecord::IDBRecord;
 use crate::dom::indexeddb::idbtransaction::IDBTransaction;
 use crate::dom::indexeddb::key::{key_type_to_jsval, map_backend_error_to_dom_error};
 use crate::realms::enter_auto_realm;
@@ -182,8 +183,7 @@ impl RequestListener {
                 array.to_jsval(cx, answer.handle_mut());
             },
             IdbResult::Value(serialized_data) => {
-                let result = postcard::from_bytes(&serialized_data)
-                    .map_err(|_| Error::Data(None))
+                let result = structuredclone::from_stored(&serialized_data)
                     .and_then(|data| structuredclone::read(cx, &global, data, answer.handle_mut()));
                 if let Err(e) = result {
                     warn!("Error reading structuredclone data");
@@ -194,8 +194,7 @@ impl RequestListener {
             IdbResult::Values(serialized_values) => {
                 rooted!(&in(cx) let mut values = vec![JSVal::default(); serialized_values.len()]);
                 for (i, serialized_data) in serialized_values.into_iter().enumerate() {
-                    let result = postcard::from_bytes(&serialized_data)
-                        .map_err(|_| Error::Data(None))
+                    let result = structuredclone::from_stored(&serialized_data)
                         .and_then(|data| {
                             structuredclone::read(cx, &global, data, values.handle_mut_at(i))
                         });
@@ -209,6 +208,26 @@ impl RequestListener {
             },
             IdbResult::Count(count) => {
                 answer.handle_mut().set(DoubleValue(count as f64));
+            },
+            // `getAllRecords()`
+            IdbResult::Iterate(records) if self.iteration_param.is_none() => {
+                let mut objects = Vec::with_capacity(records.len());
+                for record in records {
+                    match IDBRecord::new(cx, &global, record) {
+                        Ok(object) => objects.push(object),
+                        Err(error) => {
+                            Self::handle_async_request_error(
+                                &global,
+                                cx,
+                                request,
+                                error,
+                                self.request_id,
+                            );
+                            return;
+                        },
+                    }
+                }
+                objects.to_jsval(cx, answer.handle_mut());
             },
             IdbResult::Iterate(records) => {
                 let param = self.iteration_param.as_ref().expect(

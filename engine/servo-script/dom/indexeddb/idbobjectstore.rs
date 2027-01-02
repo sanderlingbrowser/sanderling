@@ -11,6 +11,7 @@ use js::gc::MutableHandleValue;
 use js::jsapi::Heap;
 use js::jsval::{JSVal, NullValue};
 use js::rust::HandleValue;
+use profile_traits::generic_callback::GenericCallback;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::IDBIndexBinding::IDBIndexMethods;
 use script_bindings::codegen::GenericBindings::IDBObjectStoreBinding::IDBIndexParameters;
@@ -18,15 +19,17 @@ use script_bindings::codegen::GenericUnionTypes::StringOrStringSequence;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::error::ErrorResult;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
+use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{self, GenericSend, GenericSender};
 use storage_traits::indexeddb::{
     self, AsyncOperation, AsyncReadOnlyOperation, AsyncReadWriteOperation, AsyncSchemaOperation,
-    IndexKeys, IndexedDBKeyType, IndexedDBThreadMsg,
+    BackendResult, IndexKeys, IndexedDBKeyType, IndexedDBThreadMsg,
 };
 
 use crate::dom::bindings::codegen::Bindings::IDBCursorBinding::IDBCursorDirection;
 use crate::dom::bindings::codegen::Bindings::IDBDatabaseBinding::IDBObjectStoreParameters;
 use crate::dom::bindings::codegen::Bindings::IDBObjectStoreBinding::IDBObjectStoreMethods;
+use crate::dom::bindings::codegen::Bindings::IDBRecordBinding::IDBGetAllOptions;
 use crate::dom::bindings::codegen::Bindings::IDBTransactionBinding::{
     IDBTransactionMethods, IDBTransactionMode,
 };
@@ -43,10 +46,10 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::indexeddb::idbcursor::{IDBCursor, IterationParam, ObjectStoreOrIndex};
 use crate::dom::indexeddb::idbcursorwithvalue::IDBCursorWithValue;
 use crate::dom::indexeddb::idbindex::IDBIndex;
-use crate::dom::indexeddb::idbrequest::IDBRequest;
+use crate::dom::indexeddb::idbrequest::{IDBRequest, IdbResult};
 use crate::dom::indexeddb::idbtransaction::IDBTransaction;
 use crate::dom::indexeddb::key::{
-    ExtractionResult, can_inject_key_into_value, convert_value_to_key, convert_value_to_key_range,
+    ExtractionResult, WantedRecords, can_inject_key_into_value, convert_value_to_key, convert_value_to_key_range,
     extract_key, inject_key_into_value, is_valid_key_path, map_backend_error_to_dom_error,
 };
 
@@ -699,7 +702,7 @@ impl IDBObjectStore {
             let mut entries = Vec::with_capacity(records.len());
             for (primary_key, value) in records {
                 rooted!(&in(cx) let mut js_value = NullValue());
-                let data = postcard::from_bytes(&value).map_err(|_| Error::Data(None))?;
+                let data = structuredclone::from_stored(&value)?;
                 structuredclone::read(cx, &self.global(), data, js_value.handle_mut())?;
                 let keys = index.extract_keys(cx, js_value.handle())?;
                 if !keys.is_empty() {
@@ -753,6 +756,32 @@ impl IDBObjectStore {
         self.index_set
             .borrow_mut()
             .insert(new_name.clone().traced(), Dom::from_ref(&index));
+    }
+
+    /// Added for Sanderling: the steps that `getAll()`, `getAllKeys()` and `getAllRecords()` share.
+    /// <https://w3c.github.io/IndexedDB/#create-a-request-to-retrieve-multiple-items>
+    fn request_many<T>(
+        &self,
+        cx: &mut JSContext,
+        wanted: impl FnOnce(&mut JSContext) -> Fallible<WantedRecords>,
+        operation: impl FnOnce(
+            GenericCallback<BackendResult<T>>,
+            WantedRecords,
+        ) -> AsyncReadOnlyOperation,
+    ) -> Fallible<DomRoot<IDBRequest>>
+    where
+        T: Into<IdbResult> + for<'a> Deserialize<'a> + Serialize + Send + Sync + 'static,
+    {
+        self.verify_not_deleted()?;
+        self.check_transaction_active()?;
+        let wanted = wanted(cx)?;
+        IDBRequest::execute_async(
+            cx,
+            self,
+            |callback| AsyncOperation::ReadOnly(operation(callback, wanted)),
+            None,
+            None,
+        )
     }
 }
 
@@ -899,82 +928,63 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
         })
     }
 
-    /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbobjectstore-getall>
+    /// <https://w3c.github.io/IndexedDB/#dom-idbobjectstore-getall>
     fn GetAll(
         &self,
         cx: &mut JSContext,
-        query: HandleValue,
+        query_or_options: HandleValue,
         count: Option<u32>,
     ) -> Fallible<DomRoot<IDBRequest>> {
-        // Step 1. Let transaction be this’s transaction.
-        // Step 2. Let store be this's object store.
-        // Step 3. If store has been deleted, throw an "InvalidStateError" DOMException.
-        self.verify_not_deleted()?;
-
-        // Step 4. If transaction’s state is not active, then throw a "TransactionInactiveError" DOMException.
-        self.check_transaction_active()?;
-
-        // Step 5. Let range be the result of converting a value to a key range with query and true. Rethrow any exceptions.
-        let serialized_query = convert_value_to_key_range(cx, query, None);
-
-        // Step 6. Run the steps to asynchronously execute a request and return the IDBRequest created by these steps.
-        // The steps are run with this object store handle as source and the steps to retrieve a key from an object
-        // store as operation, using store and range.
-        serialized_query.and_then(|q| {
-            IDBRequest::execute_async(
-                cx,
-                self,
-                |callback| {
-                    AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllItems {
-                        callback,
-                        index: None,
-                        key_range: q,
-                        count,
-                    })
-                },
-                None,
-                None,
-            )
-        })
+        self.request_many(
+            cx,
+            |cx| WantedRecords::from_query_or_options(cx, query_or_options, count),
+            |callback, wanted| AsyncReadOnlyOperation::GetAllItems {
+                callback,
+                index: None,
+                key_range: wanted.range,
+                count: wanted.count,
+                direction: wanted.direction,
+            },
+        )
     }
 
-    /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbobjectstore-getallkeys>
+    /// <https://w3c.github.io/IndexedDB/#dom-idbobjectstore-getallkeys>
     fn GetAllKeys(
         &self,
         cx: &mut JSContext,
-        query: HandleValue,
+        query_or_options: HandleValue,
         count: Option<u32>,
     ) -> Fallible<DomRoot<IDBRequest>> {
-        // Step 1. Let transaction be this’s transaction.
-        // Step 2. Let store be this's object store.
-        // Step 3. If store has been deleted, throw an "InvalidStateError" DOMException.
-        self.verify_not_deleted()?;
+        self.request_many(
+            cx,
+            |cx| WantedRecords::from_query_or_options(cx, query_or_options, count),
+            |callback, wanted| AsyncReadOnlyOperation::GetAllKeys {
+                callback,
+                index: None,
+                key_range: wanted.range,
+                count: wanted.count,
+                direction: wanted.direction,
+            },
+        )
+    }
 
-        // Step 4. If transaction’s state is not active, then throw a "TransactionInactiveError" DOMException.
-        self.check_transaction_active()?;
-
-        // Step 5. Let range be the result of converting a value to a key range with query and true. Rethrow any exceptions.
-        let serialized_query = convert_value_to_key_range(cx, query, None);
-
-        // Step 6. Run the steps to asynchronously execute a request and return the IDBRequest created by these steps.
-        // The steps are run with this object store handle as source and the steps to retrieve a key from an object
-        // store as operation, using store and range.
-        serialized_query.and_then(|q| {
-            IDBRequest::execute_async(
-                cx,
-                self,
-                |callback| {
-                    AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllKeys {
-                        callback,
-                        index: None,
-                        key_range: q,
-                        count,
-                    })
-                },
-                None,
-                None,
-            )
-        })
+    /// <https://w3c.github.io/IndexedDB/#dom-idbobjectstore-getallrecords>
+    fn GetAllRecords(
+        &self,
+        cx: &mut JSContext,
+        options: &IDBGetAllOptions,
+    ) -> Fallible<DomRoot<IDBRequest>> {
+        self.request_many(
+            cx,
+            |cx| WantedRecords::from_options(cx, options),
+            |callback, wanted| AsyncReadOnlyOperation::GetAllRecords {
+                callback,
+                index: None,
+                key_range: wanted.range,
+                count: wanted.count,
+                direction: wanted.direction,
+            },
+        )
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbobjectstore-count>

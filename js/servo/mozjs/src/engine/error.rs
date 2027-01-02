@@ -59,5 +59,8 @@ pub(crate) unsafe fn JS_SetPendingException(
     v: root::JS::HandleValue,
     _: root::JS::ExceptionStackBehavior,
 ) {
-    let _ = Cx::from_raw(cx).scope().throw_value(to_value(*v.ptr));
+    let cx = Cx::from_raw(cx);
+    let (v, mc) = (to_value(*v.ptr), cx.scope().mc);
+    // The embedder takes exceptions and puts them back: the script that threw one stays the one that did.
+    let _ = if (*cx.executor).thrower_of(v).is_some() { mc.rethrow(v) } else { mc.raise(v) };
 }

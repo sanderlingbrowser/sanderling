@@ -65,3 +65,8 @@ interface HTMLTextAreaElement : HTMLElement {
   [Throws]
            undefined setSelectionRange(unsigned long start, unsigned long end, optional DOMString direction);
 };
+
+// Added for Sanderling: attributes that had been left out.
+partial interface HTMLTextAreaElement {
+  [CEReactions] attribute DOMString autocomplete;
+};

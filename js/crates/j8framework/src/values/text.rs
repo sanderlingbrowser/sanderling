@@ -160,6 +160,83 @@ impl Hash for SmallStr {
     }
 }
 
+/// How many UTF-16 code units the UTF-8 text `bytes` has: one for every byte that starts a character, and two for those that start with four ones.
+pub(crate) fn units_in(bytes: &[u8]) -> usize {
+    const PART: usize = 64;
+    /// One in each byte.
+    const ONES: u64 = u64::MAX / 0xFF;
+    let count = |part: &[u8]| part.iter().fold(0_u8, |n, &b| n + u8::from(b & 0xC0 != 0x80) + u8::from(b >= 0xF0));
+    // The same for eight bytes, as one number with the count of each in its byte. Multiplying adds them up in the highest.
+    let count_eight = |part: &[u8; 8]| {
+        let w = u64::from_le_bytes(*part);
+        let goes_on = w >> 7 & !(w >> 6) & ONES;
+        let has_two_units = w >> 7 & w >> 6 & w >> 5 & w >> 4 & ONES;
+        ((ONES - goes_on + has_two_units).wrapping_mul(ONES) >> 56) as usize
+    };
+    // At most two for each byte, so that those of a part fit into a byte: the processor then counts many at once.
+    let (parts, rest) = bytes.as_chunks::<PART>();
+    // Most texts are shorter than a part, and what is left after the last is as long as most texts.
+    let (eights, rest) = rest.as_chunks();
+    parts.iter().map(|part| usize::from(count(part))).sum::<usize>() + eights.iter().map(count_eight).sum::<usize>() + usize::from(count(rest))
+}
+
+/// Writes ASCII letters as code units, as many as there is room for.
+fn widen_ascii(to: &mut [MaybeUninit<u16>], from: &[u8]) {
+    const PART: usize = 8;
+    let n = to.len().min(from.len());
+    let ((to, to_rest), (from, from_rest)) = (to[..n].as_chunks_mut::<PART>(), from[..n].as_chunks::<PART>());
+    for (to, from) in to.iter_mut().zip(from) {
+        for (to, &b) in to.iter_mut().zip(from) {
+            to.write(u16::from(b));
+        }
+    }
+    for (to, &b) in to_rest.iter_mut().zip(from_rest) {
+        to.write(u16::from(b));
+    }
+}
+
+/// Writes the code units of `text`, or as many as there is room for. Returns how many.
+fn write_wide(to: &mut [MaybeUninit<u16>], text: &str) -> usize {
+    const PART: usize = 16;
+    let bytes = text.as_bytes();
+    let (mut at, mut n) = (0, 0);
+    while at < bytes.len() {
+        if let (Some(part), Some(room)) = (bytes[at..].first_chunk::<PART>(), to.get_mut(n..n + PART))
+            && part.is_ascii()
+        {
+            for (to, &b) in room.iter_mut().zip(part) {
+                to.write(u16::from(b));
+            }
+            (at, n) = (at + PART, n + PART);
+            continue;
+        }
+        // Then one after the other for about as many bytes. The text is well-formed, so all bytes of a character are there.
+        let end = bytes.len().min(at + PART);
+        while at < end {
+            let next = |i: usize| u32::from(bytes.get(at + i).copied().unwrap_or_default() & 0x3F);
+            let first = bytes[at];
+            let (c, len) = match first {
+                0..0x80 => (u32::from(first), 1),
+                0x80..0xE0 => (u32::from(first & 0x1F) << 6 | next(1), 2),
+                0xE0..0xF0 => (u32::from(first & 0x0F) << 12 | next(1) << 6 | next(2), 3),
+                0xF0.. => (u32::from(first & 0x07) << 18 | next(1) << 12 | next(2) << 6 | next(3), 4),
+            };
+            at += len;
+            let mut put = |unit: u32| {
+                let Some(to) = to.get_mut(n) else { return false };
+                to.write(unit as u16);
+                n += 1;
+                true
+            };
+            let fits = if len == 4 { put(0xD800 + ((c - 0x1_0000) >> 10)) && put(0xDC00 + (c & 0x3FF)) } else { put(c) };
+            if !fits {
+                return n;
+            }
+        }
+    }
+    n
+}
+
 const EXTEND_MIN: usize = 128;
 
 /// Room kept past a string that `+` may extend in place: as much as the string holds, but at most this much, so a long string asks for little more than it needs.
@@ -188,7 +265,7 @@ impl TextBuilder {
     }
 
     pub fn push_str(&mut self, piece: &str) -> Result<(), StringTooLong> {
-        let units = if piece.is_ascii() { piece.len() } else { piece.encode_utf16().count() };
+        let units = if piece.is_ascii() { piece.len() } else { units_in(piece.as_bytes()) };
         self.grow(units)?;
         match &mut self.wide {
             Some(wide) => wide.extend(piece.encode_utf16()),
@@ -463,21 +540,31 @@ impl<'scope> JsStr<'scope> {
     }
 
     fn write(to: Tail<'_>, from: &[u8]) -> usize {
-        for (t, &b) in to.iter_mut().zip(from) {
-            t.write(b);
-        }
+        let n = to.len().min(from.len());
+        to[..n].write_copy_of_slice(&from[..n]);
         from.len()
     }
 
-    fn write_units(to: Tail<'_>, from: impl Iterator<Item = u16>) -> usize {
-        let mut n = 0;
-        for (t, u) in to.as_chunks_mut::<2>().0.iter_mut().zip(from) {
-            let [lo, hi] = u.to_ne_bytes();
-            t[0].write(lo);
-            t[1].write(hi);
-            n += 2;
+    /// The room for code units, which begins at an even offset of an aligned object.
+    #[expect(clippy::cast_ptr_alignment, reason = "see above, and it is asserted")]
+    fn as_units(room: Tail<'_>) -> &mut [MaybeUninit<u16>] {
+        let start = room.as_mut_ptr().cast::<MaybeUninit<u16>>();
+        assert!(room.is_empty() || start.is_aligned());
+        // SAFETY: aligned, within the room, and what may be uninitialized may also be of any type
+        unsafe { core::slice::from_raw_parts_mut(if room.is_empty() { core::ptr::dangling_mut() } else { start }, room.len() / 2) }
+    }
+
+    /// Writes as many of the units as there is room for, and returns how many bytes they took.
+    fn write_units(to: Tail<'_>, from: Units<'_>) -> usize {
+        let to = Self::as_units(to);
+        let n = to.len().min(from.len());
+        match from {
+            Units::Ascii(bytes) => widen_ascii(to, bytes),
+            Units::Wide(units) => {
+                to[..n].write_copy_of_slice(&units[..n]);
+            }
         }
-        n
+        2 * n
     }
 
     pub fn alloc(mc: &Mutation<'scope>, s: &str) -> ScopeLocal<'scope, Self> {
@@ -497,10 +584,10 @@ impl<'scope> JsStr<'scope> {
     }
 
     fn text(mc: &Mutation<'scope>, s: &str, ascii: bool, max_units: usize) -> Result<ScopeLocal<'scope, Self>, StringTooLong> {
-        let units = if ascii { s.len() } else { s.encode_utf16().count() };
+        let units = if ascii { s.len() } else { units_in(s.as_bytes()) };
         Self::try_own(mc, s.len(), units, s.len(), false, max_units, |bytes, wide| {
             Self::write(bytes, s.as_bytes());
-            Self::write_units(wide, s.encode_utf16());
+            write_wide(Self::as_units(wide), s);
         })
     }
 
@@ -547,7 +634,7 @@ impl<'scope> JsStr<'scope> {
                 }
                 rest = other;
             }
-            Self::write_units(wide, units.iter().copied());
+            Self::write_units(wide, Units::Wide(units));
         })
     }
 
@@ -679,8 +766,8 @@ impl<'scope> JsStr<'scope> {
         let fill = |to: Tail<'_>, wide: Tail<'_>| {
             let at = Self::write(to, s.as_bytes());
             Self::write(&mut to[at..], bytes);
-            let at = Self::write_units(wide, s.units().iter());
-            Self::write_units(&mut wide[at..], units.iter());
+            let at = Self::write_units(wide, s.units());
+            Self::write_units(&mut wide[at..], units);
         };
         Self::try_own(mc, total, total_units, cap, false, MAX_STRING_LENGTH, fill).or_else(|StringTooLong| Self::try_own(mc, total, total_units, total, false, MAX_STRING_LENGTH, fill))
     }
@@ -700,9 +787,8 @@ impl<'scope> JsStr<'scope> {
             let tail = own.as_ptr().cast_mut().add(1).cast::<u8>();
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), tail.add(end), bytes.len());
             let wide = tail.add(own.capacity().next_multiple_of(2)).cast::<u16>().add(end_units);
-            for (i, unit) in units.iter().enumerate() {
-                wide.add(i).write(unit);
-            }
+            // Nobody reads there yet: `used` has just been moved past it, by this thread alone.
+            Self::write_units(core::slice::from_raw_parts_mut(wide.cast(), 2 * units.len()), units);
         }
         Some(Self::view_of(mc, own, [start, before], a.byte_len() + bytes.len(), a.utf16_len() + units.len()))
     }
@@ -721,8 +807,8 @@ impl<'scope> JsStr<'scope> {
         Self::try_own(mc, total, units, total, false, MAX_STRING_LENGTH, |to, wide| {
             let at = Self::write(to, bytes[0]);
             Self::write(&mut to[at..], bytes[1]);
-            let at = Self::write_units(wide, a.iter());
-            Self::write_units(&mut wide[at..], b.iter());
+            let at = Self::write_units(wide, a);
+            Self::write_units(&mut wide[at..], b);
         })
     }
 
@@ -756,9 +842,44 @@ impl<'scope> JsStr<'scope> {
             if !wide.is_empty() {
                 let mut at = 0;
                 for text in all() {
-                    at += Self::write_units(&mut wide[at..], text.units().iter());
+                    at += Self::write_units(&mut wide[at..], text.units());
                 }
             }
+        })
+    }
+
+    /// See [`Scope::replace_places`](crate::Scope::replace_places).
+    pub(crate) fn try_replace(mc: &Mutation<'scope>, text: &Self, places: &[usize], old: &Self, with: &Self) -> Result<ScopeLocal<'scope, Self>, StringTooLong> {
+        let (all, n) = (text.as_bytes(), places.len());
+        let swapped = |of: usize, old: usize, with: usize| with.checked_mul(n).and_then(|more| more.checked_add(of.checked_sub(old.checked_mul(n)?)?)).ok_or(StringTooLong);
+        let len = swapped(all.len(), old.byte_len(), with.byte_len())?;
+        let units = swapped(text.utf16_len(), old.utf16_len(), with.utf16_len())?;
+        if units > MAX_STRING_LENGTH {
+            return Err(StringTooLong);
+        }
+        Self::try_own(mc, len, units, len, false, MAX_STRING_LENGTH, |bytes, wide| {
+            let (mut at, mut end) = (0, 0);
+            for &place in places {
+                at += Self::write(&mut bytes[at..], &all[end..place]);
+                at += Self::write(&mut bytes[at..], with.as_bytes());
+                end = place + old.byte_len();
+            }
+            at += Self::write(&mut bytes[at..], &all[end..]);
+            assert_eq!(at, len);
+            if wide.is_empty() {
+                return;
+            }
+            let (from, put) = (text.units(), with.units());
+            let (mut at, mut end, mut read) = (0, 0, 0);
+            for &place in places {
+                let piece = units_in(&all[end..place]);
+                at += Self::write_units(&mut wide[2 * at..], from.after(read).first(piece)) / 2;
+                at += Self::write_units(&mut wide[2 * at..], put) / 2;
+                end = place + old.byte_len();
+                read += piece + old.utf16_len();
+            }
+            at += Self::write_units(&mut wide[2 * at..], from.after(read)) / 2;
+            assert_eq!(at, units);
         })
     }
 
@@ -954,6 +1075,22 @@ impl<'a> Units<'a> {
         self.len() == 0
     }
 
+    /// The units from `i` on, none past the end. Skipping in [`Self::iter`] would read all those before it.
+    fn after(self, i: usize) -> Self {
+        match self {
+            Units::Ascii(b) => Units::Ascii(b.get(i..).unwrap_or_default()),
+            Units::Wide(w) => Units::Wide(w.get(i..).unwrap_or_default()),
+        }
+    }
+
+    /// At most the first `n` units.
+    fn first(self, n: usize) -> Self {
+        match self {
+            Units::Ascii(b) => Units::Ascii(b.get(..n).unwrap_or(b)),
+            Units::Wide(w) => Units::Wide(w.get(..n).unwrap_or(w)),
+        }
+    }
+
     pub fn get(self, i: usize) -> Option<u16> {
         match self {
             Units::Ascii(b) => b.get(i).map(|&c| u16::from(c)),
@@ -1005,6 +1142,28 @@ mod tests {
 
     fn ascii<'scope>(mc: &Mutation<'scope>, n: usize, byte: u8) -> crate::ScopeLocal<'scope, JsStr<'scope>> {
         JsStr::alloc_known(mc, core::str::from_utf8(&alloc::vec![byte; n]).expect("one ASCII byte"), true)
+    }
+
+    #[test]
+    fn units_are_those_of_the_standard_library() {
+        const PIECES: [&str; 8] = ["a", "0123456789abcdef", "é", "ß ", "漢字", "\u{ffff}", "😀", "\u{10ffff}x"];
+        let mut seed = 1_u32;
+        for round in 0..3000 {
+            let mut text = alloc::string::String::new();
+            for _ in 0..round % 40 {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                text.push_str(PIECES[(seed >> 16) as usize % PIECES.len()]);
+            }
+            let right: alloc::vec::Vec<u16> = text.encode_utf16().collect();
+            assert_eq!(super::units_in(text.as_bytes()), right.len());
+            for room in [right.len(), right.len() + 3, right.len() / 2] {
+                let mut to = alloc::vec![core::mem::MaybeUninit::new(7); room];
+                let n = super::write_wide(&mut to, &text);
+                assert_eq!(n, right.len().min(room));
+                let made: alloc::vec::Vec<u16> = to[..n].iter().map(|u| unsafe { u.assume_init() }).collect();
+                assert_eq!(made, right[..n]);
+            }
+        }
     }
 
     #[test]

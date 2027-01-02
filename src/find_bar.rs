@@ -9,6 +9,7 @@ use winit::window::Theme;
 
 use crate::canvas::Canvas;
 use crate::overlay::Room;
+use crate::parts::{Kind, Part};
 use crate::strip::{
     self, CROSS, TEXT_SIZE, draw_field, draw_lines, field_position, rounded, scaled,
 };
@@ -102,6 +103,27 @@ impl FindBar {
     pub fn contains(&self, point: DevicePoint) -> bool {
         self.place
             .contains((f64::from(point.x), f64::from(point.y)))
+    }
+
+    /// The text box is 0, then come the buttons, and 4 says how many places there are.
+    pub fn parts(&self) -> Vec<Part> {
+        let (corner, scale) = (self.place.origin(), self.scale);
+        let found = self.answer.get().filter(|_| !self.field.text().is_empty());
+        let mut parts = vec![Part::field(0, "Find on page", &self.field, field_area(), corner, scale)];
+        if let Some((current, count)) = found {
+            let text = match count {
+                0 => "Nothing found".to_owned(),
+                count => format!("{current} of {count}"),
+            };
+            let place = Rect::new(PADDING + FIELD, PADDING, PADDING + FIELD + COUNT, HEIGHT - PADDING);
+            parts.push(Part::new(4, Kind::Text, &text, place, corner, scale));
+        }
+        let can_step = found.is_some_and(|(_, count)| count > 0);
+        for (index, name) in ["Previous", "Next", "Close"].into_iter().enumerate() {
+            let button = Part::new(index + 1, Kind::Button, name, button_area(index), corner, scale);
+            parts.push(button.enabled(can_step || BUTTONS[index] == Wish::Close));
+        }
+        parts
     }
 
     fn inside(&self, point: DevicePoint) -> (f64, f64) {

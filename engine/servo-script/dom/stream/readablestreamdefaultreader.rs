@@ -40,6 +40,16 @@ use crate::realms::enter_auto_realm;
 type ReadAllBytesSuccessSteps = dyn Fn(&mut js::context::JSContext, Vec<u8>);
 type ReadAllBytesFailureSteps = dyn Fn(&mut js::context::JSContext, SafeHandleValue);
 
+/// Added for Sanderling: what [`ReadableStreamDefaultReader::read_parts`] gives.
+pub(crate) enum BodyPart {
+    Bytes(Vec<u8>),
+    End,
+    /// The stream has ended with an error, or a chunk was not made of bytes.
+    Failure,
+}
+
+type ReadPartsSteps = dyn Fn(BodyPart);
+
 impl js::gc::Rootable for ContinueReadMicrotask {}
 
 /// Microtask handler to continue the read loop without recursion.
@@ -109,9 +119,37 @@ pub(crate) enum ReadRequest {
     ByteTee {
         byte_tee_read_request: Dom<ByteTeeReadRequest>,
     },
+    /// Added for Sanderling: as `ReadLoop`, but gives each part as soon as it comes.
+    Parts {
+        #[ignore_malloc_size_of = "dyn Fn"]
+        #[no_trace]
+        steps: Rc<ReadPartsSteps>,
+        reader: Dom<ReadableStreamDefaultReader>,
+    },
 }
 
 impl js::rust::Rootable for ReadRequest {}
+
+/// Added for Sanderling: the bytes of a chunk, or `None` if it is no `Uint8Array`.
+fn bytes_of_chunk(
+    cx: &mut js::context::JSContext,
+    chunk: &RootedTraceableBox<Heap<JSVal>>,
+) -> Option<Vec<u8>> {
+    auto_root!(&in(cx) let array = match Uint8Array::from_jsval(cx, chunk.handle(), ()) {
+        Ok(ConversionResult::Success(array)) => array,
+        _ => return None,
+    });
+    if !array.is_shared() {
+        return array
+            .as_slice_safe(cx.no_gc())
+            .map(|bytes| bytes.to_vec())
+            .or(Some(Vec::new()));
+    }
+    match Vec::<u8>::from_jsval(cx, chunk.handle(), ConversionBehavior::EnforceRange) {
+        Ok(ConversionResult::Success(bytes)) => Some(bytes),
+        _ => None,
+    }
+}
 
 impl ReadRequest {
     /// <https://streams.spec.whatwg.org/#read-request-chunk-steps>
@@ -191,24 +229,43 @@ impl ReadRequest {
                 // Step 3. Read-loop given reader, bytes, successSteps, and failureSteps.
                 // Spec note: Avoid direct recursion; queue into a microtask.
                 // Resolving the promise will queue a microtask to call into the native handler.
-                let tick = Promise::new(cx, &global);
-                tick.resolve_native(cx, &());
-
-                let handler = PromiseNativeHandler::new(
-                    cx,
-                    &global,
-                    Some(Box::new(ContinueReadMicrotask {
-                        reader: Dom::from_ref(reader),
-                        request: self.clone(),
-                    })),
-                    None,
-                );
-
-                let mut realm = enter_auto_realm(cx, &*global);
-                let cx = &mut realm.current_realm();
-                tick.append_native_handler(cx, &handler);
+                self.read_on(cx, reader);
+            },
+            ReadRequest::Parts { steps, reader } => match bytes_of_chunk(cx, &chunk) {
+                Some(bytes) => {
+                    if !bytes.is_empty() {
+                        steps(BodyPart::Bytes(bytes));
+                    }
+                    self.read_on(cx, reader);
+                },
+                None => {
+                    steps(BodyPart::Failure);
+                    reader.cancel_natively(cx);
+                },
             },
         }
+    }
+
+    /// Reads the next chunk in a microtask, and gives it to the same request.
+    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
+    fn read_on(&self, cx: &mut js::context::JSContext, reader: &ReadableStreamDefaultReader) {
+        let global = reader.global();
+        let tick = Promise::new(cx, &global);
+        tick.resolve_native(cx, &());
+
+        let handler = PromiseNativeHandler::new(
+            cx,
+            &global,
+            Some(Box::new(ContinueReadMicrotask {
+                reader: Dom::from_ref(reader),
+                request: self.clone(),
+            })),
+            None,
+        );
+
+        let mut realm = enter_auto_realm(cx, &*global);
+        let cx = &mut realm.current_realm();
+        tick.append_native_handler(cx, &handler);
     }
 
     /// <https://streams.spec.whatwg.org/#read-request-close-steps>
@@ -235,6 +292,8 @@ impl ReadRequest {
                     .close_steps(cx)
                     .expect("ByteTeeReadRequest close steps should not fail");
             },
+            // The reader keeps the stream: nobody else may use what is left of it.
+            ReadRequest::Parts { steps, .. } => steps(BodyPart::End),
             ReadRequest::ReadLoop {
                 success_steps,
                 reader,
@@ -268,6 +327,7 @@ impl ReadRequest {
             } => {
                 byte_tee_read_request.error_steps();
             },
+            ReadRequest::Parts { steps, .. } => steps(BodyPart::Failure),
             ReadRequest::ReadLoop {
                 failure_steps,
                 reader,
@@ -618,6 +678,23 @@ impl ReadableStreamDefaultReader {
         // and failureSteps, which is an algorithm accepting a JavaScript value:
         // read-loop given reader, a new byte sequence, successSteps, and failureSteps.
         read_loop(cx, self, success_steps, failure_steps);
+    }
+
+    /// Added for Sanderling: gives everything that comes to `steps`, part by part. The last one is
+    /// [`BodyPart::End`] or [`BodyPart::Failure`].
+    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
+    pub(crate) fn read_parts(&self, cx: &mut js::context::JSContext, steps: Rc<ReadPartsSteps>) {
+        rooted!(&in(cx) let request = ReadRequest::Parts {
+            steps,
+            reader: Dom::from_ref(self),
+        });
+        self.read(cx, &request);
+    }
+
+    /// Added for Sanderling: nobody wants the rest.
+    pub(crate) fn cancel_natively(&self, cx: &mut js::context::JSContext) {
+        let promise = self.generic_cancel(cx, &self.global(), SafeHandleValue::undefined());
+        promise.set_promise_is_handled(cx);
     }
 
     /// step 3 of <https://streams.spec.whatwg.org/#abstract-opdef-readablebytestreamcontrollerprocessreadrequestsusingqueue>

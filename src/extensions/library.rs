@@ -3,10 +3,11 @@
 //! Those that were added from a file are below `programs` in the folder for extensions' data, each
 //! version in a folder of its own. Others are where the user has copied them.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use base64::prelude::{BASE64_STANDARD, Engine};
@@ -15,8 +16,9 @@ use serde_json::{Value, json};
 
 use super::manifest::Access;
 use super::package::Package;
+use super::updating::{Block, Mark, Next};
+use super::{Extension, Extensions, Installed, permissions, random_name};
 use crate::whole_file::write as write_whole;
-use super::{Extension, Extensions, permissions, random_name};
 
 const LIST: &str = "installed.json";
 pub(super) const PROGRAMS: &str = "programs";
@@ -27,7 +29,7 @@ const LONGEST_NAME: usize = 75;
 
 #[derive(Default)]
 pub(super) struct Library {
-    saved: Saved,
+    pub(super) saved: Saved,
     /// The folders that the user has copied.
     copied: Vec<PathBuf>,
     /// Why there is nothing to change. The list must not be written over then.
@@ -36,17 +38,26 @@ pub(super) struct Library {
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
-struct Saved {
+pub(super) struct Saved {
     /// By id.
-    extensions: BTreeMap<String, Record>,
+    pub(super) extensions: BTreeMap<String, Record>,
     /// The ids of removed extensions whose data may still be there.
     leftovers: BTreeSet<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-struct Record {
-    place: Place,
-    is_on: bool,
+pub(super) struct Record {
+    pub(super) place: Place,
+    pub(super) is_on: bool,
+    /// A newer version that waits until the extension has nothing to do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) next: Option<Next>,
+    /// The version that wants more than this one, and that the user does not want for that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) declined: Option<String>,
+    /// Why the store has had it switched off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) blocked: Option<Block>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -61,6 +72,9 @@ pub(super) enum Place {
         /// The browser that it was moved from.
         #[serde(default)]
         from: Option<String>,
+        /// Whether the Chrome Web Store has signed it too.
+        #[serde(default)]
+        is_from_store: bool,
     },
     /// Copied by the user. It is only in the list while it is switched off.
     Folder(PathBuf),
@@ -75,9 +89,10 @@ pub struct Opener {
 
 /// An extension that waits for the user to say yes. Dropping it deletes its files.
 pub struct Candidate {
-    extension: Option<Extension>,
-    folder: PathBuf,
-    is_signed: bool,
+    pub(super) extension: Option<Extension>,
+    pub(super) folder: PathBuf,
+    pub(super) is_signed: bool,
+    pub(super) is_from_store: bool,
 }
 
 /// What to ask before an extension is added.
@@ -105,13 +120,18 @@ impl Library {
         library.saved.leftovers.retain(|id| is_id(id));
         library.saved.extensions.retain(|id, record| {
             let is_name = |name: &str| name.chars().all(|c| c.is_ascii_alphanumeric());
+            record.next.take_if(|next| !is_name(&next.folder));
             is_id(id) && !matches!(&record.place, Place::Program { folder, .. } if !is_name(folder))
         });
         library
     }
 
     /// Saves a change, or leaves everything as it was.
-    fn change(&mut self, folder: &Path, change: impl FnOnce(&mut Saved)) -> Result<(), String> {
+    pub(super) fn change(
+        &mut self,
+        folder: &Path,
+        change: impl FnOnce(&mut Saved),
+    ) -> Result<(), String> {
         if let Some(error) = &self.error {
             return Err(error.clone());
         }
@@ -142,9 +162,13 @@ impl Library {
             .saved
             .extensions
             .values()
-            .filter_map(|record| match &record.place {
-                Place::Program { folder, .. } => Some(folder.as_str()),
-                Place::Folder(_) => None,
+            .flat_map(|record| {
+                let now = match &record.place {
+                    Place::Program { folder, .. } => Some(folder.as_str()),
+                    Place::Folder(_) => None,
+                };
+                let next = record.next.as_ref().map(|next| next.folder.as_str());
+                now.into_iter().chain(next)
             })
             .collect();
         let programs = folder.join(PROGRAMS).read_dir().into_iter().flatten();
@@ -166,14 +190,24 @@ pub(super) fn is_id(text: &str) -> bool {
 }
 
 impl Record {
-    fn folder(&self, folder: &Path) -> PathBuf {
+    fn new(place: Place, is_on: bool) -> Self {
+        Self {
+            place,
+            is_on,
+            next: None,
+            declined: None,
+            blocked: None,
+        }
+    }
+
+    pub(super) fn folder(&self, folder: &Path) -> PathBuf {
         match &self.place {
             Place::Program { folder: name, .. } => folder.join(PROGRAMS).join(name),
             Place::Folder(path) => path.clone(),
         }
     }
 
-    fn is_signed(&self) -> bool {
+    pub(super) fn is_signed(&self) -> bool {
         matches!(
             self.place,
             Place::Program {
@@ -183,14 +217,22 @@ impl Record {
         )
     }
 
-    fn is_program(&self) -> bool {
+    /// Whether nobody can switch it on.
+    pub(super) fn is_malware(&self) -> bool {
+        matches!(&self.blocked, Some(block) if block.mark == Mark::Malware)
+    }
+
+    pub(super) fn is_program(&self) -> bool {
         matches!(self.place, Place::Program { .. })
     }
 }
 
 impl Opener {
     pub fn open(&self, file: &Path) -> Result<Candidate, String> {
-        let package = Package::read(file)?;
+        self.unpack(Package::read(file)?)
+    }
+
+    pub(super) fn unpack(&self, package: Package) -> Result<Candidate, String> {
         let name = random_name().map_err(|error| error.to_string())?;
         let folder = self.folder.join(PROGRAMS).join(name);
         fs::create_dir_all(&folder)
@@ -199,6 +241,7 @@ impl Opener {
         let mut candidate = Candidate {
             extension: None,
             is_signed: package.signed_id.is_some(),
+            is_from_store: package.is_from_store,
             folder,
         };
         package.unpack(&candidate.folder)?;
@@ -222,7 +265,8 @@ impl Extensions {
     /// Loads the extensions that the user has added, and those in the folders `copied`. One that
     /// does not work is left out.
     pub fn load_installed(&self, copied: Vec<PathBuf>) {
-        let library = Library::open(&self.storage_folder, copied);
+        let mut library = Library::open(&self.storage_folder, copied);
+        self.use_waiting_updates(&mut library);
         library.clean_up(&self.storage_folder);
         if let Some(error) = &library.error {
             eprintln!("sanderling: {error}");
@@ -251,7 +295,7 @@ impl Extensions {
         *self.library.borrow_mut() = library;
     }
 
-    fn load_record(
+    pub(super) fn load_record(
         &self,
         id: &str,
         record: &Record,
@@ -288,6 +332,12 @@ impl Extensions {
         if is_copied || old.is_some_and(|old| !old.is_program()) {
             return Err(format!(
                 "{name} is there already, in a folder. Delete that folder first."
+            ));
+        }
+        if old.is_some_and(Record::is_malware) {
+            return Err(format!(
+                "{name} is there already. {}",
+                Mark::Malware.describe()
             ));
         }
         if old.is_some_and(Record::is_signed) && !candidate.is_signed {
@@ -332,6 +382,7 @@ impl Extensions {
             folder: folder.to_string_lossy().into_owned(),
             is_signed: candidate.is_signed,
             from: None,
+            is_from_store: candidate.is_from_store,
         };
         let mut library = self.library.borrow_mut();
         let old = library.saved.extensions.get(&id).cloned();
@@ -339,7 +390,7 @@ impl Extensions {
             // It has been removed, and starts anew.
             delete(&self.storage_folder.join(&id))?;
         }
-        let record = Record { place, is_on: true };
+        let record = Record::new(place, true);
         library.change(&self.storage_folder, |saved| {
             saved.leftovers.remove(&id);
             saved.extensions.insert(id.clone(), record);
@@ -387,6 +438,9 @@ impl Extensions {
         if record.is_program() && self.is_unfinished(id) {
             return Err("It is still being moved here.".into());
         }
+        if record.is_malware() {
+            return Err(Mark::Malware.describe().into());
+        }
         let extension = self.load_record(id, &record);
         let added = extension.and_then(|extension| self.add(extension));
         added.map_err(|error| error.to_string())?;
@@ -430,10 +484,7 @@ impl Extensions {
             if let Some(record) = saved.extensions.get_mut(id) {
                 record.is_on = false;
             } else if let Some(copied) = copied {
-                let record = Record {
-                    place: Place::Folder(copied),
-                    is_on: false,
-                };
+                let record = Record::new(Place::Folder(copied), false);
                 saved.extensions.insert(id.to_owned(), record);
             }
         })?;
@@ -497,7 +548,7 @@ impl Extensions {
         let mut library = self.library.borrow_mut();
         library.change(&self.storage_folder, |saved| {
             saved.leftovers.remove(id);
-            let record = Record { place, is_on };
+            let record = Record::new(place, is_on);
             saved.extensions.insert(id.to_owned(), record);
         })
     }
@@ -511,6 +562,12 @@ impl Extensions {
             added.map_err(|error| error.to_string())?;
         }
         Ok(())
+    }
+
+    /// What those that run are called, by their ids.
+    pub fn names(&self) -> HashMap<String, String> {
+        let name = |it: &Rc<Installed>| (it.extension.id.clone(), short_name(&it.extension.name));
+        self.all().iter().map(name).collect()
     }
 
     /// All extensions for the page that shows them, also those that are switched off.
@@ -582,6 +639,14 @@ fn describe(extension: &Arc<Extension>, record: Option<&Record>, is_on: bool) ->
             },
             ..
         }) => format!("Moved from {from}"),
+        Some(Record {
+            place:
+                Place::Program {
+                    is_from_store: true,
+                    ..
+                },
+            ..
+        }) => "From the Chrome Web Store".to_owned(),
         Some(record) if record.is_signed() => "From a file signed by its maker".to_owned(),
         Some(record) if record.is_program() => "From a file that is not signed".to_owned(),
         _ => format!("From the folder {}", extension.folder.display()),
@@ -600,6 +665,11 @@ fn describe(extension: &Arc<Extension>, record: Option<&Record>, is_on: bool) ->
         "permissions": wishes,
         "unsupported": extension.missing_parts(),
         "source": source,
+        // A newer version that waits for a break, and one that waits for the user.
+        "next": record.and_then(|record| Some(&record.next.as_ref()?.version)),
+        "blocked": record.and_then(|record| Some(record.blocked.as_ref()?.mark.describe())),
+        "is_malware": record.is_some_and(Record::is_malware),
+        "declined": record.and_then(|record| record.declined.as_ref()),
         "error": null,
     })
 }
@@ -648,7 +718,7 @@ pub(super) fn short_name(name: &str) -> String {
 
 impl Extension {
     /// What it can do without another question, with the sites that its scripts run on.
-    fn all_access(&self) -> Access {
+    pub(super) fn all_access(&self) -> Access {
         let mut access = self.access();
         let scripts = self.manifest["content_scripts"].as_array();
         let sites = scripts

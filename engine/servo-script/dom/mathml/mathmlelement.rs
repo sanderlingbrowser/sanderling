@@ -274,6 +274,12 @@ impl MathMLElementMethods<crate::DomTypeHolder> for MathMLElement {
             return;
         }
 
+        if let Some(focus_visible) = options.focusVisible {
+            self.owner_document()
+                .focus_handler()
+                .indicate_focus(cx.no_gc(), focus_visible);
+        }
+
         if !options.preventScroll {
             let scroll_axis = ScrollAxisState {
                 position: ScrollLogicalPosition::Center,
@@ -281,7 +287,7 @@ impl MathMLElementMethods<crate::DomTypeHolder> for MathMLElement {
             };
             self.upcast::<Element>().scroll_into_view_with_options(
                 cx,
-                ScrollBehavior::Smooth,
+                ScrollBehavior::Auto,
                 scroll_axis,
                 scroll_axis,
                 None,

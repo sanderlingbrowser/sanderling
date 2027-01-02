@@ -24,6 +24,7 @@ const PAGE: &str = r#"data:text/html,<!DOCTYPE html><title>loading</title>
 @counter-style thumbs { system: cyclic; symbols: "x"; }
 @font-feature-values Font { @styleset { nice: 1; } }
 @page { margin: 1cm; }
+@-moz-keyframes appear { to { opacity: 1; } }
 @starting-style { body { opacity: 0; } }
 div { color: red; }
 </style>
@@ -89,6 +90,14 @@ fn scripts_can_read_all_rules() {
     let Ok(JSValue::String(report)) = result else {
         panic!("reading cssRules threw or gave the wrong kind of value: {result:?}");
     };
-    assert!(report.contains("14:true") && report.ends_with("1:true"), "{report}");
-    assert!(!report.contains(":false"), "a rule had an empty cssText: {report}");
+    assert!(
+        report.contains("14:true") && report.ends_with("1:true"),
+        "{report}"
+    );
+    // Libraries write the prefix where they find `MozTransform`.
+    assert!(report.contains("7:true"), "{report}");
+    assert!(
+        !report.contains(":false"),
+        "a rule had an empty cssText: {report}"
+    );
 }

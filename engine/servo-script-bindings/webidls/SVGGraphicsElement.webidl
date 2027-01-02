@@ -18,6 +18,9 @@ interface SVGGraphicsElement : SVGElement {
   [NewObject] DOMRect getBBox();
   [NewObject] DOMMatrix? getCTM();
   [NewObject] DOMMatrix? getScreenCTM();
+
+  // From SVGTests.
+  [SameObject] readonly attribute SVGStringList requiredExtensions;
+  [SameObject] readonly attribute SVGStringList systemLanguage;
 };
 
-//SVGGraphicsElement includes SVGTests;

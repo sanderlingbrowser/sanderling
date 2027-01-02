@@ -46,7 +46,7 @@ pub use self::box_::{
     AlignmentBaseline, Appearance, BackfaceVisibility, BaselineShift, BaselineSource, BoxAlign,
     BoxCollapse, BoxDirection, BoxOrient, BoxPack, BreakBetween, BreakWithin, Clear, Contain,
     ContainIntrinsicSize, ContainerName, ContainerType, ContentVisibility, DirectionProperty,
-    Display, DominantBaseline, Float, ImageOrientation, Isolation, LineClamp, MarginTrim, Orient,
+    Display, DominantBaseline, Float, ImageOrientation, Isolation, LineClamp, MarginTrim, NativeWidget, Orient,
     Overflow, OverflowAnchor, OverflowClipMargin, OverscrollBehavior, Perspective,
     PositionProperty, Resize, ScrollBehavior, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStop,
     ScrollSnapStrictness, ScrollSnapType, ScrollbarGutter, ScrollbarInset, TextOrientation,
@@ -56,7 +56,7 @@ pub use self::calc::{CalcLengthPercentage, CalcNumeric};
 pub use self::color::{
     Color, ColorOrAuto, ColorPropertyValue, ColorScheme, ForcedColorAdjust, PrintColorAdjust,
 };
-pub use self::column::{ColumnCount, ColumnFill, ColumnSpan};
+pub use self::column::{ColumnCount, ColumnFill, ColumnSpan, ColumnWrap};
 pub use self::corner_shape::{CornerShape, CornerShapeRect, SuperellipseArg};
 pub use self::counters::{Content, ContentItem, CounterIncrement, CounterReset, CounterSet};
 pub use self::easing::TimingFunction;
@@ -106,7 +106,7 @@ pub use self::ratio::Ratio;
 pub use self::rect::NonNegativeLengthOrNumberRect;
 pub use self::resolution::{NoCalcResolution, Resolution};
 pub use self::svg::{
-    ColorInterpolation, DProperty, MaskComposite, MaskMode, MaskType, MozContextProperties,
+    ColorInterpolation, DProperty, MaskBorderMode, MaskComposite, MaskMode, MaskType, MozContextProperties,
     ShapeRendering, StrokeLinecap, StrokeLinejoin, TextAnchor,
 };
 pub use self::svg::{SVGLength, SVGOpacity, SVGPaint};
@@ -114,7 +114,7 @@ pub use self::svg::{SVGPaintOrder, SVGStrokeDashArray, SVGWidth, VectorEffect};
 pub use self::svg_path::SVGPathData;
 pub use self::table::{BorderCollapse, EmptyCells, TableLayout};
 pub use self::text::{
-    HyphenateCharacter, HyphenateLimitChars, Hyphens, RubyAlign, RubyPosition, TextCombineUpright,
+    HyphenateCharacter, HyphenateLimitChars, Hyphens, InterpolateSize, RubyAlign, RubyPosition, TextCombineUpright,
     TextDecorationStyle, TextRendering, TextSecurity, TextSizeAdjust, TextWrapMode, TextWrapStyle,
     UnicodeBidi, WhiteSpaceCollapse,
 };

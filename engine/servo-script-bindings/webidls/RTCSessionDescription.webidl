@@ -6,15 +6,20 @@
 
 [Exposed=Window, Pref="dom_webrtc_enabled"]
 interface RTCSessionDescription {
-    [Throws] constructor(RTCSessionDescriptionInit descriptionInitDict);
+    constructor(RTCSessionDescriptionInit descriptionInitDict);
     readonly attribute RTCSdpType type;
-    readonly attribute DOMString  sdp;
+    readonly attribute DOMString sdp;
     [Default] object toJSON();
 };
 
 dictionary RTCSessionDescriptionInit {
     required RTCSdpType type;
-             DOMString  sdp = "";
+    DOMString sdp = "";
+};
+
+dictionary RTCLocalSessionDescriptionInit {
+    RTCSdpType type;
+    DOMString sdp = "";
 };
 
 enum RTCSdpType {

@@ -12,7 +12,7 @@ use atomic_refcell::AtomicRefCell;
 use bytes::Bytes;
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use dom_struct::dom_struct;
-use embedder_traits::{MediaPositionState, MediaSessionEvent, MediaSessionPlaybackState};
+use embedder_traits::{EmbedderMsg, MediaPositionState, MediaSessionEvent, MediaSessionPlaybackState};
 use headers::{ContentLength, ContentRange, HeaderMapExt, Range as RangeHeader};
 use html5ever::{LocalName, Prefix, local_name};
 use http::StatusCode;
@@ -24,7 +24,7 @@ use net_traits::fetch::fetch_controller::FetchController;
 use net_traits::request::{Destination, RequestId};
 use net_traits::{CoreResourceThread, FetchMetadata, Metadata, NetworkError, ResourceFetchTiming};
 use pixels::{CorsStatus, RasterImage};
-use sanderling_media::MediaPlayer;
+use sanderling_media::{MediaPlayer, StreamPlayer, Tap};
 use script_bindings::assert::assert_in_script;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::InheritTypes::{
@@ -33,10 +33,11 @@ use script_bindings::codegen::InheritTypes::{
 use script_bindings::weakref::WeakRef;
 use servo_base::generic_channel::{self};
 use servo_config::pref;
+use servo_media::streams::MediaStreamType;
 use servo_media::player::audio::AudioRenderer;
 use servo_media::player::video::{VideoFrame, VideoFrameRenderer};
-use servo_media::player::{PlaybackState, Player, PlayerError, PlayerEvent, SeekLock, StreamType};
-use servo_media::{ClientContextId, ServoMedia, SupportsMediaType};
+use servo_media::player::{PlaybackState, Player, PlayerError, PlayerEvent, SeekLock};
+use servo_media::{ServoMedia, SupportsMediaType};
 use servo_url::ServoUrl;
 use stylo_atoms::Atom;
 use uuid::Uuid;
@@ -65,10 +66,11 @@ use crate::dom::bindings::codegen::UnionTypes::{
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::num::Finite;
-use crate::dom::bindings::refcounted::Trusted;
+use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom, UnrootedDom};
 use crate::dom::bindings::str::{DOMString, USVString};
+use crate::dom::mediadevices::find_speaker;
 use crate::dom::blob::Blob;
 use crate::dom::csp::{GlobalCspReporting, Violation};
 use crate::dom::document::Document;
@@ -85,11 +87,14 @@ use crate::dom::html::htmlaudioelement::HTMLAudioElement;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlsourceelement::HTMLSourceElement;
 use crate::dom::html::htmlvideoelement::HTMLVideoElement;
+use crate::dom::mediaencryptedevent::MediaEncryptedEvent;
 use crate::dom::mediaerror::MediaError;
 use crate::dom::mediafragmentparser::MediaFragmentParser;
+use crate::dom::mediakeys::MediaKeys;
 use crate::dom::medialist::MediaList;
 use crate::dom::mediasource::MediaSource;
 use crate::dom::mediastream::MediaStream;
+use crate::dom::mediastreamtrack::MediaStreamTrack;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{Node, NodeDamage, NodeTraits, UnbindContext};
 use crate::dom::performance::performanceresourcetiming::InitiatorType;
@@ -127,6 +132,9 @@ static MEDIA_CONTROL_JS: &str = include_str!("../../../resources/media-controls.
 /// requested position (e.g. snapping to the nearest keyframe), so we use a threshold
 /// instead of strict equality. (Unit is second)
 const SEEK_POSITION_THRESHOLD: f64 = 0.5;
+
+/// How many streams of an element get the tracks of what it plays next.
+const MOST_CAPTURED: usize = 16;
 
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 #[derive(JSTraceable, MallocSizeOf)]
@@ -215,6 +223,12 @@ pub(crate) struct HTMLMediaElement {
     ready_state: Cell<ReadyState>,
     /// <https://html.spec.whatwg.org/multipage/#dom-media-srcobject>
     src_object: DomRefCell<Option<SrcObject>>,
+    /// Where the tracks of [`Self::CaptureStream`] come from.
+    #[no_trace]
+    #[ignore_malloc_size_of = "is in sanderling-media"]
+    tap: Tap,
+    /// The streams that get the tracks of whatever is played next, too.
+    captured: DomRefCell<Vec<Dom<MediaStream>>>,
     /// <https://html.spec.whatwg.org/multipage/#dom-media-currentsrc>
     #[no_trace]
     current_src: AtomicRefCell<String>,
@@ -283,6 +297,8 @@ pub(crate) struct HTMLMediaElement {
     default_playback_start_position: Cell<f64>,
     /// <https://html.spec.whatwg.org/multipage/#dom-media-volume>
     volume: Cell<f64>,
+    /// <https://w3c.github.io/mediacapture-output/#dom-htmlmediaelement-sinkid>
+    speaker: RefCell<String>,
     /// <https://html.spec.whatwg.org/multipage/#dom-media-seeking>
     seeking: Cell<bool>,
     /// The latest seek position (in seconds) is used to distinguish whether the seek request was
@@ -382,6 +398,9 @@ enum PlaybackPositionWasMoved {
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 struct ShadowTree {
     cue_container: Dom<Element>,
+    /// Sanderling: a `<style>` with what the files of subtitles say about their cues, and its text.
+    cue_styles: Dom<Element>,
+    cue_styles_text: RefCell<String>,
 }
 
 impl UAShadowRoot<ShadowTree> for HTMLMediaElement {
@@ -434,8 +453,13 @@ impl UAShadowRoot<ShadowTree> for HTMLMediaElement {
             warn!("Could not render media controls {:?}", e);
         }
 
+        let cue_styles = self.create_element_in_ua_shadowroot(cx, local_name!("style"));
+        let _ = (shadow_root.upcast::<Node>()).AppendChild(cx, cue_styles.upcast::<Node>());
+
         let _ = self.shadow_tree.borrow_mut().insert(ShadowTree {
             cue_container: cue_container.as_traced(),
+            cue_styles: cue_styles.as_traced(),
+            cue_styles_text: Default::default(),
         });
     }
 
@@ -447,6 +471,12 @@ impl UAShadowRoot<ShadowTree> for HTMLMediaElement {
     fn should_mark_as_ua_widget(&self) -> bool {
         false
     }
+}
+
+/// Added for Sanderling: in the same way as the player counts positions. `as_secs_f64()` can give a
+/// little more, and then the end is never reached.
+fn seconds(duration: Duration) -> f64 {
+    duration.as_micros() as f64 / 1e6
 }
 
 impl HTMLMediaElement {
@@ -482,6 +512,8 @@ impl HTMLMediaElement {
             pending_play_promises: Default::default(),
             in_flight_play_promises_queue: Default::default(),
             player: Default::default(),
+            tap: Default::default(),
+            captured: Default::default(),
             video_renderer: Arc::new(Mutex::new(MediaFrameRenderer::new(
                 document.webview_id(),
                 document.window().paint_api().clone(),
@@ -498,6 +530,7 @@ impl HTMLMediaElement {
             position_was_read: Cell::new(false),
             default_playback_start_position: Cell::new(0.),
             volume: Cell::new(1.0),
+            speaker: RefCell::default(),
             seeking: Cell::new(false),
             current_seek_position: Cell::new(f64::NAN),
             resource_url: DomRefCell::new(None),
@@ -626,19 +659,49 @@ impl HTMLMediaElement {
         }
     }
 
+    /// Added for Sanderling: whether this makes no sound.
+    fn is_silent(&self) -> bool {
+        self.is_muted() || self.volume.get() == 0.
+    }
+
+    /// Added for Sanderling: whether somebody may hear this, or is about to.
+    pub(crate) fn may_be_heard(&self) -> bool {
+        !self.paused.get() && !self.is_silent()
+    }
+
     /// Added for Sanderling: lets the player leave out pictures that nobody sees. Playback goes on,
     /// so the page doesn't notice. With sound it is likely to be looked at again any moment.
     fn update_out_of_sight(&self) {
-        let is_silent = self.is_muted() || self.volume.get() == 0.;
+        let is_silent = self.is_silent();
         if let Some(ref player) = *self.player.borrow() {
             let player = player.lock().unwrap();
             player.set_out_of_sight(
-                is_silent && self.is_out_of_view.get() && !self.is_read_by_script.get(),
+                is_silent &&
+                    self.is_out_of_view.get() &&
+                    !self.is_read_by_script.get() &&
+                    !self.is_in_small_window(),
             );
             player.set_in_hidden_tab(
-                self.owner_document().is_tab_hidden() && !self.is_read_in_hidden_tab.get(),
+                self.owner_document().is_tab_hidden() &&
+                    !self.is_read_in_hidden_tab.get() &&
+                    !self.is_in_small_window(),
             );
         }
+    }
+
+    fn speaker_name(&self) -> Option<String> {
+        Some(self.speaker.borrow().clone()).filter(|name| !name.is_empty())
+    }
+
+    fn is_in_small_window(&self) -> bool {
+        self.downcast::<HTMLVideoElement>()
+            .is_some_and(HTMLVideoElement::is_in_small_window)
+    }
+
+    /// Added for Sanderling: hands all pictures from now on to a small window as well.
+    pub(crate) fn set_small_window(&self, small_window: Option<Arc<crate::dom::media::smallwindow::SmallWindow>>) {
+        self.video_renderer.lock().unwrap().set_small_window(small_window);
+        self.update_out_of_sight();
     }
 
     /// Added for Sanderling: the tab has been hidden or shown.
@@ -678,6 +741,9 @@ impl HTMLMediaElement {
 
     pub(crate) fn update_keep_alive(&self) {
         let document = self.owner_document();
+        if let Some(video) = self.downcast::<HTMLVideoElement>() {
+            video.tell_small_window();
+        }
         if self.should_keep_alive() {
             document.register_active_media_element(self);
             // Only those that play hear when the tab is hidden or shown.
@@ -685,6 +751,16 @@ impl HTMLMediaElement {
         } else {
             document.unregister_active_media_element(self);
         }
+        document.update_screen();
+    }
+
+    /// Added for Sanderling: somebody watches this. Silent films are mostly decoration, but not
+    /// the pictures of a call, whose sound comes from elsewhere.
+    pub(crate) fn keeps_screen_on(&self) -> bool {
+        let is_stream = matches!(&*self.src_object.borrow(), Some(SrcObject::MediaStream(_)));
+        self.is_potentially_playing() &&
+            self.is::<HTMLVideoElement>() &&
+            (is_stream || !self.is_muted() && self.volume.get() > 0.)
     }
 
     pub(crate) fn clean_up_on_document_unload(&self, unloading_doc: &Document, no_gc: &NoGC) {
@@ -692,6 +768,9 @@ impl HTMLMediaElement {
             return;
         }
         self.paused.set(true);
+        if let Some(video) = self.downcast::<HTMLVideoElement>() {
+            video.update_film_offer();
+        }
         if let Some(ref mut current_fetch_context) = *self.current_fetch_context.borrow_mut() {
             current_fetch_context.cancel(CancelReason::Abort);
         }
@@ -745,6 +824,51 @@ impl HTMLMediaElement {
 
     pub(crate) fn cue_container(&self, cx: &mut JSContext) -> DomRoot<Element> {
         self.shadow_tree(cx).cue_container.as_rooted()
+    }
+
+    /// Sanderling: the rules for the cues of the tracks that show.
+    pub(crate) fn set_cue_styles(&self, cx: &mut JSContext, text: String) {
+        let element = {
+            let shadow_tree = self.shadow_tree(cx);
+            if *shadow_tree.cue_styles_text.borrow() == text {
+                return;
+            }
+            *shadow_tree.cue_styles_text.borrow_mut() = text.clone();
+            shadow_tree.cue_styles.as_rooted()
+        };
+        element
+            .upcast::<Node>()
+            .set_text_content_for_element(cx, Some(DOMString::from(text)));
+    }
+
+    /// Sanderling: draws the cues that are to be seen now, where they are not yet.
+    pub(crate) fn update_cues(&self, cx: &mut JSContext) {
+        let Some(list) = self.text_tracks_list.get() else {
+            return;
+        };
+        let tracks = (list.iter(cx.no_gc())).map(|track| track.as_rooted()).collect();
+        RulesForUpdatingTheTextTrackRendering::WebVTT.run(
+            cx,
+            self,
+            tracks,
+            None,
+            ShouldResetRenderingControls::No,
+        );
+    }
+
+    /// Sanderling: cues may have to come or go though the film did not go on.
+    pub(crate) fn look_for_current_cues(&self, cx: &mut JSContext) {
+        if !self.show_poster.get() {
+            self.time_marches_on(cx, PlaybackPositionWasMoved::ExplicitMove);
+        }
+    }
+
+    /// Sanderling: see [`Self::add_newly_added_cue`].
+    pub(crate) fn add_newly_added_cues(&self, cx: &mut JSContext, cues: &[DomRoot<TextTrackCue>]) {
+        self.newly_introduced_cues
+            .borrow_mut()
+            .extend(cues.iter().map(|cue| Dom::from_ref(&**cue)));
+        self.look_for_current_cues(cx);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#time-marches-on>
@@ -1429,6 +1553,13 @@ impl HTMLMediaElement {
             return;
         }
         *self.waiting_base_url.borrow_mut() = None;
+        // Sanderling: Documents that are never shown, such as those of a `DOMParser`, load nothing.
+        // It goes on when the element moves into the page.
+        if !self.owner_document().has_browsing_context() {
+            *self.waiting_base_url.borrow_mut() = Some(base_url);
+            self.delay_load_event(cx, false);
+            return;
+        }
 
         // TODO Step 5. If the media element's blocked-on-parser flag is false, then populate the
         // list of pending text tracks.
@@ -1945,23 +2076,8 @@ impl HTMLMediaElement {
                             self.fetch_request(cx, None, None);
                         },
                         SrcObject::MediaSource(_) => {},
-                        SrcObject::MediaStream(stream) => {
-                            let tracks = &*stream.get_tracks();
-                            for (pos, track) in tracks.iter().enumerate() {
-                                if self
-                                    .player
-                                    .borrow()
-                                    .as_ref()
-                                    .unwrap()
-                                    .lock()
-                                    .unwrap()
-                                    .set_stream(&track.id(), pos == tracks.len() - 1)
-                                    .is_err()
-                                {
-                                    self.resource_selection_algorithm_failure_steps(cx);
-                                }
-                            }
-                        },
+                        // The player has the tracks, and a page may wait long for the first one.
+                        SrcObject::MediaStream(_) => self.queue_stop_delaying_load_event(),
                     }
                 }
             },
@@ -2499,21 +2615,11 @@ impl HTMLMediaElement {
         resource: &Resource,
         media_source: Option<Arc<sanderling_media::MediaSource>>,
     ) -> Result<(), ()> {
-        let stream_type = match *resource {
-            Resource::Object => {
-                if let Some(ref src_object) = *self.src_object.borrow() {
-                    match src_object {
-                        SrcObject::MediaStream(_) => StreamType::Stream,
-                        _ => StreamType::Seekable,
-                    }
-                } else {
-                    return Err(());
-                }
-            },
-            _ => StreamType::Seekable,
+        let stream = match (resource, &*self.src_object.borrow()) {
+            (Resource::Object, Some(SrcObject::MediaStream(stream))) => Some(stream.live().clone()),
+            (Resource::Object, None) => return Err(()),
+            _ => None,
         };
-
-        let window = self.owner_window();
 
         let video_renderer: Option<Arc<Mutex<dyn VideoFrameRenderer>>> = match self.media_type_id()
         {
@@ -2521,11 +2627,7 @@ impl HTMLMediaElement {
             HTMLMediaElementTypeId::HTMLVideoElement => Some(self.video_renderer.clone()),
         };
 
-        let audio_renderer = self.audio_renderer.borrow().as_ref().cloned();
-
-        let pipeline_id = window.pipeline_id();
-        let client_context_id =
-            ClientContextId::build(pipeline_id.namespace_id.0, pipeline_id.index.0.get());
+        let page = Some(self.global().pipeline_id());
 
         // This player id will be set later when we have a player.
         // The callback will be the only valid user after this function.
@@ -2562,20 +2664,22 @@ impl HTMLMediaElement {
             }));
         })
         .unwrap();
-        let player: Arc<Mutex<dyn Player>> = match media_source {
-            Some(_) => Arc::new(Mutex::new(MediaPlayer::new(
+        let player: Arc<Mutex<dyn Player>> = match stream {
+            Some(tracks) => {
+                Arc::new(Mutex::new(StreamPlayer::new(
+                page,
+                tracks,
+                action_callback,
+                video_renderer,
+            )))
+            },
+            None => Arc::new(Mutex::new(MediaPlayer::with_tap(
+                page,
                 media_source,
                 action_callback,
                 video_renderer,
+                self.tap.clone(),
             ))),
-            None => ServoMedia::get().create_player(
-                &client_context_id,
-                stream_type,
-                action_callback,
-                video_renderer,
-                audio_renderer,
-                Box::new(window.get_player_context()),
-            ),
         };
 
         let player_id = {
@@ -2598,6 +2702,7 @@ impl HTMLMediaElement {
                 warn!("Could not set download buffering: {error:?}");
             }
 
+            player_guard.set_speaker(self.speaker_name());
             if let Err(error) = player_guard.set_mute(self.is_muted()) {
                 warn!("Could not set mute state: {error:?}");
             }
@@ -2668,6 +2773,7 @@ impl HTMLMediaElement {
 
     fn reset_media_player(&self, no_gc: &NoGC) {
         self.detach_media_source();
+        self.tap.end();
 
         if self.player.borrow().is_none() {
             return;
@@ -2820,7 +2926,12 @@ impl HTMLMediaElement {
         }
 
         match self.direction_of_playback() {
-            PlaybackDirection::Forwards => self.end_of_playback_in_forwards_direction(cx),
+            PlaybackDirection::Forwards => {
+                self.end_of_playback_in_forwards_direction(cx);
+                if !self.Loop() {
+                    self.tap.end();
+                }
+            },
             PlaybackDirection::Backwards => self.end_of_playback_in_backwards_direction(),
         }
     }
@@ -2835,6 +2946,12 @@ impl HTMLMediaElement {
             return;
         }
 
+        // Added for Sanderling: this is what a page hears of a film from another site too, where it must
+        // not get the data.
+        if error == sanderling_media::PROTECTED {
+            self.needs_key(cx, "", None);
+        }
+
         // <https://html.spec.whatwg.org/multipage/#media-data-processing-steps-list>
         if self.ready_state.get() == ReadyState::HaveNothing {
             // => "If the media data can be fetched but is found by inspection to be in an
@@ -2844,6 +2961,18 @@ impl HTMLMediaElement {
             // => "If the media data is corrupted"
             self.media_data_processing_fatal_steps(cx, MEDIA_ERR_DECODE);
         }
+    }
+
+    /// Added for Sanderling: the film cannot be played without a key, which nobody can have here. Tells
+    /// the page, and the browser, which tells the user.
+    /// <https://w3c.github.io/encrypted-media/#initdata-encountered>
+    pub(crate) fn needs_key(&self, cx: &mut JSContext, kind: &str, data: Option<Vec<u8>>) {
+        let window = self.owner_window();
+        if window.Document().note_protected_film() {
+            window.send_to_embedder(EmbedderMsg::ProtectedMedia(window.webview_id(), true));
+        }
+        let event = MediaEncryptedEvent::new(cx, &window, kind, data);
+        event.upcast::<Event>().fire(cx, self.upcast());
     }
 
     fn playback_metadata_updated(
@@ -3019,7 +3148,7 @@ impl HTMLMediaElement {
         self.duration.set(
             metadata
                 .duration
-                .map_or(f64::INFINITY, |duration| duration.as_secs_f64()),
+                .map_or(f64::INFINITY, seconds),
         );
         self.queue_media_element_task_to_fire_event(atom!("durationchange"));
 
@@ -3088,10 +3217,16 @@ impl HTMLMediaElement {
                 .clone()
                 .unwrap_or(window.get_url().into_string()),
         );
+
+        let captured: Vec<_> =
+            self.captured.borrow().iter().map(|stream| stream.as_rooted()).collect();
+        for stream in captured {
+            self.add_captured_tracks(cx, &stream, true);
+        }
     }
 
     fn playback_duration_changed(&self, duration: Option<Duration>) {
-        self.duration_changed(duration.map_or(f64::INFINITY, |duration| duration.as_secs_f64()));
+        self.duration_changed(duration.map_or(f64::INFINITY, seconds));
     }
 
     fn duration_changed(&self, duration: f64) {
@@ -3149,6 +3284,56 @@ impl HTMLMediaElement {
         if self.presented_image.replace(image) != image {
             self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
         }
+        video_element.picture_shown();
+    }
+
+    /// Gives a stream the tracks of what is played, if that is known yet.
+    fn add_captured_tracks(&self, cx: &mut JSContext, stream: &MediaStream, tell: bool) {
+        // Another site's film is not for the page.
+        if self.ready_state.get() == ReadyState::HaveNothing || !self.origin_is_clean() {
+            return;
+        }
+        let own = match &*self.src_object.borrow() {
+            Some(SrcObject::MediaStream(source)) => Some(source.live().get()),
+            _ => None,
+        };
+        let tracks = match own {
+            Some(own) => own.iter().map(|track| track.another()).collect(),
+            None if self.ended_playback(LoopCondition::Ignored) => Vec::new(),
+            None => {
+                let mut tracks = Vec::new();
+                if self.VideoTracks(cx).len() > 0 {
+                    tracks.push(self.tap.track(MediaStreamType::Video));
+                    // Nothing else comes if it is paused.
+                    let frame = self.get_current_frame();
+                    if let Some(frame) = &frame &&
+                        let Some((pixels, color)) = frame.planes()
+                    {
+                        let (width, height) = (frame.get_width(), frame.get_height());
+                        self.tap.picture(width as u32, height as u32, pixels, color);
+                    }
+                }
+                if self.AudioTracks(cx).len() > 0 {
+                    tracks.push(self.tap.track(MediaStreamType::Audio));
+                }
+                tracks
+            },
+        };
+        let global = self.global();
+        for track in tracks {
+            let track = MediaStreamTrack::new(cx, &global, track, Default::default());
+            if tell {
+                stream.track_came(cx, &track);
+            } else {
+                stream.add_track(&track);
+            }
+        }
+    }
+
+    /// How many pictures were shown, and what the time of the last one is.
+    pub(crate) fn shown(&self) -> (u32, f64) {
+        let player = self.player.borrow();
+        player.as_ref().map_or((0, 0.0), |player| player.lock().unwrap().shown())
     }
 
     fn playback_need_data(&self) {
@@ -3687,9 +3872,54 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
         // computed value of the IDL attribute.
         if idl_value_changed {
             // Step 4. Queue a media element task given element to
+            if let Some(video) = self.downcast::<HTMLVideoElement>() {
+                video.update_film_offer();
+            }
             // fire an event named volumechange at element.
             self.queue_media_element_task_to_fire_event(atom!("volumechange"));
         }
+    }
+
+    /// <https://w3c.github.io/mediacapture-output/#dom-htmlmediaelement-sinkid>
+    fn SinkId(&self) -> DOMString {
+        DOMString::from(&**self.speaker.borrow())
+    }
+
+    /// <https://w3c.github.io/mediacapture-output/#dom-htmlmediaelement-setsinkid>
+    fn SetSinkId(&self, cx: &mut CurrentRealm, id: DOMString) -> RootedPromise {
+        let promise = Promise::new_in_realm(cx);
+        let (element, trusted) = (Trusted::new(self), TrustedPromise::from(&promise));
+        let id = id.to_string();
+        let wanted = id.clone();
+        find_speaker(&self.owner_window(), id, move |cx, found| {
+            let (element, promise) = (element.root(), trusted.root(cx));
+            if let Err(error) = found {
+                return promise.reject_error(cx, error);
+            }
+            *element.speaker.borrow_mut() = wanted;
+            if let Some(player) = &*element.player.borrow() {
+                player.lock().unwrap().set_speaker(element.speaker_name());
+            }
+            promise.resolve_native(cx, &());
+        });
+        promise
+    }
+
+    /// <https://w3c.github.io/mediacapture-fromelement/#dom-htmlmediaelement-capturestream>
+    fn CaptureStream(&self, cx: &mut JSContext) -> Fallible<DomRoot<MediaStream>> {
+        if !self.origin_is_clean() {
+            return Err(Error::Security(Some("The media is from another origin".into())));
+        }
+        let stream = MediaStream::new(cx, &self.global());
+        self.add_captured_tracks(cx, &stream, false);
+        let mut captured = self.captured.borrow_mut();
+        // They are kept as long as the element, so not for every call of a page that never stops.
+        if captured.len() == MOST_CAPTURED {
+            captured.remove(0);
+        }
+        captured.push(Dom::from_ref(&stream));
+        drop(captured);
+        Ok(stream)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-media-srcobject>
@@ -3727,6 +3957,25 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
 
     // https://html.spec.whatwg.org/multipage/#attr-media-preload
     make_setter!(SetPreload, "preload");
+
+    /// <https://w3c.github.io/encrypted-media/#dom-htmlmediaelement-mediakeys>
+    fn GetMediaKeys(&self) -> Option<DomRoot<MediaKeys>> {
+        None
+    }
+
+    /// <https://w3c.github.io/encrypted-media/#dom-htmlmediaelement-setmediakeys>
+    fn SetMediaKeys(&self, cx: &mut CurrentRealm, _: Option<&MediaKeys>) -> RootedPromise {
+        // Nobody has any, so this can only be null, which is what there is.
+        let promise = Promise::new_in_realm(cx);
+        promise.resolve_native(cx, &());
+        promise
+    }
+
+    // https://w3c.github.io/encrypted-media/#dom-htmlmediaelement-onencrypted
+    event_handler!(encrypted, GetOnencrypted, SetOnencrypted);
+
+    // https://w3c.github.io/encrypted-media/#dom-htmlmediaelement-onwaitingforkey
+    event_handler!(waitingforkey, GetOnwaitingforkey, SetOnwaitingforkey);
 
     /// <https://html.spec.whatwg.org/multipage/#dom-media-currentsrc>
     fn CurrentSrc(&self) -> USVString {
@@ -4117,6 +4366,9 @@ impl VirtualMethods for HTMLMediaElement {
 
         old_doc.unregister_active_media_element(self);
         self.update_keep_alive();
+        if !old_doc.has_browsing_context() && self.waiting_base_url.borrow_mut().take().is_some() {
+            self.invoke_resource_selection_algorithm(cx);
+        }
 
         // Sanderling: from now on the new document watches where the video is.
         if self.is_watched.get() {

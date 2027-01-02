@@ -158,7 +158,7 @@ impl Browser {
         let mut requests = Vec::new();
         for window in std::mem::take(&mut self.password_windows) {
             match window.page == page {
-                true => requests.push((page, window.into_request())),
+                true => requests.extend(window.into_request().map(|request| (page, request))),
                 false => self.password_windows.push(window),
             }
         }
@@ -335,12 +335,16 @@ impl App {
         let source = &mut self.windows[from];
         let old = (source.id, source.tabs.index_of(tab)?);
         let page = source.tabs.webview_of(tab);
+        let captures = page.map_or(Vec::new(), |page| source.captures_leave(page));
+        let wishes = page.map_or(Vec::new(), |page| source.wishes_leave(page));
         let requests = page.map_or(Vec::new(), |page| source.page_leaves(page));
         let taken = source.tabs.take_tab(tab)?;
         let source = source.tabs.clone();
         let target = &mut self.windows[to];
         let tab = target.tabs.put_tab(place, taken)?;
         target.tabs.sign_in_requests.borrow_mut().extend(requests);
+        target.tabs.capture_requests.borrow_mut().extend(captures);
+        target.tabs.permission_wishes.borrow_mut().extend(wishes);
         shared.windows.set_current(target.id);
         if source.count() == 0 {
             source.hand_closed_to(&target.tabs);

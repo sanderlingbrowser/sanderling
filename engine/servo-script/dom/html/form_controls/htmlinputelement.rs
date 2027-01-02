@@ -22,18 +22,19 @@ use js::rust::wrappers2::{
 };
 use js::rust::{HandleObject, MutableHandleObject, MutableHandleValue};
 use num_traits::ToPrimitive;
+use layout_api::AccessibilityDamage;
 use script_bindings::cell::{DomRefCell, Ref};
 use script_bindings::codegen::GenericBindings::SelectionBinding::SelectionMethods;
 use script_bindings::domstring::{TracedDOMString, parse_floating_point_number};
 use script_bindings::traits::DomEventTrait;
 use servo_base::generic_channel::GenericSender;
 use servo_base::text::{RangeAny, Utf16CodeUnits, Utf32CodeUnits};
+use servo_constellation_traits::BlobImpl;
 use style::attr::{AttrValue, LengthOrPercentageOrAuto};
 use style::str::split_commas;
 use stylo_atoms::Atom;
 use stylo_dom::ElementState;
 use time::OffsetDateTime;
-use unicode_bidi::{BidiClass, bidi_class};
 use webdriver::error::ErrorStatus;
 use xml5ever::ns;
 
@@ -49,16 +50,20 @@ use crate::dom::bindings::codegen::Bindings::NodeBinding::{GetRootNodeOptions, N
 use crate::dom::bindings::error::{Error, ErrorResult};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom};
 use crate::dom::bindings::str::{DOMString, USVString};
+use crate::dom::characterdata::CharacterData;
 use crate::dom::bindings::utils::to_frozen_array;
 use crate::dom::document::Document;
 use crate::dom::document_embedder_controls::ControlElement;
 use crate::dom::element::attributes::storage::AttrRef;
+use crate::dom::element::directionality::is_text_right_to_left;
 use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::event::Event;
 use crate::dom::event::event::{EventBubbles, EventCancelable, EventComposed};
 use crate::dom::eventtarget::EventTarget;
+use crate::dom::file::File;
 use crate::dom::filelist::FileList;
 use crate::dom::filesystementry::FileSystemEntry;
 use crate::dom::html::form_controls::input_type::radio_input_type::perform_radio_group_validation;
@@ -70,9 +75,10 @@ use crate::dom::html::form_controls::text_input::{KeyReaction, Lines, TextInput}
 use crate::dom::html::htmldatalistelement::HTMLDataListElement;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlformelement::{
-    FormControl, FormDatum, FormDatumValue, FormSubmitterElement, HTMLFormElement, SubmittedFrom,
+    FormControl, FormDatum, FormDatumValue, FormSubmitterElement, HTMLFormElement,
 };
 use crate::dom::input_type::radio_input_type::radio_group_iter_unrooted;
+use crate::dom::input_type::step::{StepRounding, add_steps, is_on_step, round_to_step};
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{
@@ -115,6 +121,9 @@ pub(crate) struct HTMLInputElement {
     /// textual input. This is cached so that it can be read during layout.
     is_textual_or_password: Cell<bool>,
 
+    /// Sanderling: whether this was a field for a password, which a button may have made readable.
+    was_password: Cell<bool>,
+
     placeholder: DomRefCell<TracedDOMString>,
     size: Cell<u32>,
     maxlength: Cell<i32>,
@@ -140,6 +149,9 @@ pub(crate) struct HTMLInputElement {
     pending_webdriver_response: RefCell<Option<Box<PendingWebDriverResponse>>>,
     /// <https://html.spec.whatwg.org/multipage/#concept-input-value-dirty-flag>
     value_dirty: Cell<bool>,
+    /// Sanderling: set while the parser gives this new element its attributes. Nothing can look
+    /// at it before it has them all, so its validity waits for the last of them.
+    being_made: Cell<bool>,
     /// <https://html.spec.whatwg.org/multipage/#concept-fe-value>
     internal_value: DomRefCell<TracedDOMString>,
     /// <https://html.spec.whatwg.org/multipage/#user-validity>
@@ -185,6 +197,7 @@ impl HTMLInputElement {
             ),
             input_type: DomRefCell::new(InputType::new_text()),
             is_textual_or_password: Cell::new(true),
+            was_password: Cell::new(false),
             placeholder: DomRefCell::new(DOMString::new().traced()),
             checkedness: Cell::new(false),
             checked_changed: Cell::new(false),
@@ -201,6 +214,7 @@ impl HTMLInputElement {
                 },
             )),
             value_dirty: Cell::new(false),
+            being_made: Cell::new(false),
             internal_value: Default::default(),
             user_validity: Cell::new(false),
             changed_by_user_while_focused: Cell::new(false),
@@ -229,34 +243,22 @@ impl HTMLInputElement {
         )
     }
 
-    pub(crate) fn auto_directionality(&self) -> Option<String> {
-        match *self.input_type() {
-            InputType::Text(_) | InputType::Search(_) | InputType::Url(_) | InputType::Email(_) => {
-                let value: String = String::from(self.Value());
-                Some(HTMLInputElement::directionality_from_value(&value))
-            },
-            _ => None,
-        }
+    /// Sanderling: for `dir=auto`. The value of a checkbox, for example, does not count.
+    pub(crate) fn is_value_right_to_left(&self) -> bool {
+        self.is_auto_directionality_form_associated_element() &&
+            is_text_right_to_left(&self.Value().str()).unwrap_or(false)
     }
 
-    pub(crate) fn directionality_from_value(value: &str) -> String {
-        if HTMLInputElement::is_first_strong_character_rtl(value) {
-            "rtl".to_owned()
-        } else {
-            "ltr".to_owned()
-        }
+    pub(crate) fn is_telephone_field(&self) -> bool {
+        matches!(*self.input_type(), InputType::Tel(_))
     }
 
-    fn is_first_strong_character_rtl(value: &str) -> bool {
-        for ch in value.chars() {
-            return match bidi_class(ch) {
-                BidiClass::L => false,
-                BidiClass::AL => true,
-                BidiClass::R => true,
-                _ => continue,
-            };
+    /// Sanderling: most fields have the direction of their parent, whatever is in them.
+    fn update_direction_after_change(&self, no_gc: &NoGC) {
+        let element = self.upcast::<Element>();
+        if element.state().intersects(ElementState::DIR_STATES) || self.is_telephone_field() {
+            element.update_own_direction(no_gc);
         }
-        false
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-input-value>
@@ -547,11 +549,7 @@ impl HTMLInputElement {
     pub(crate) fn stepped_minimum(&self) -> Option<f64> {
         match (self.minimum(), self.allowed_value_step()) {
             (Some(min), Some(allowed_step)) => {
-                let step_base = self.step_base();
-                // how many steps is min from step_base?
-                let nsteps = (min - step_base) / allowed_step;
-                // count that many integer steps, rounded +, from step_base
-                Some(step_base + (allowed_step * nsteps.ceil()))
+                Some(round_to_step(min, self.step_base(), allowed_step, StepRounding::Up))
             },
             (_, _) => None,
         }
@@ -562,11 +560,7 @@ impl HTMLInputElement {
     pub(crate) fn stepped_maximum(&self) -> Option<f64> {
         match (self.maximum(), self.allowed_value_step()) {
             (Some(max), Some(allowed_step)) => {
-                let step_base = self.step_base();
-                // how many steps is max from step_base?
-                let nsteps = (max - step_base) / allowed_step;
-                // count that many integer steps, rounded -, from step_base
-                Some(step_base + (allowed_step * nsteps.floor()))
+                Some(round_to_step(max, self.step_base(), allowed_step, StepRounding::Down))
             },
             (_, _) => None,
         }
@@ -721,21 +715,12 @@ impl HTMLInputElement {
         // then set value to the nearest value that, when subtracted from the step base, is an integral multiple
         // of the allowed value step, and that is less than value if the method invoked was the stepDown() method,
         // and more than value otherwise.
-        if (value - step_base) % allowed_value_step != 0.0 {
-            value = match dir {
-                StepDirection::Down =>
-                // step down a fractional step to be on a step multiple
-                {
-                    let intervals_from_base = ((value - step_base) / allowed_value_step).floor();
-                    intervals_from_base * allowed_value_step + step_base
-                },
-                StepDirection::Up =>
-                // step up a fractional step to be on a step multiple
-                {
-                    let intervals_from_base = ((value - step_base) / allowed_value_step).ceil();
-                    intervals_from_base * allowed_value_step + step_base
-                },
+        if !is_on_step(value, step_base, allowed_value_step) {
+            let rounding = match dir {
+                StepDirection::Down => StepRounding::Down,
+                StepDirection::Up => StepRounding::Up,
             };
+            value = round_to_step(value, step_base, allowed_value_step, rounding);
         }
         // Otherwise (value subtracted from the step base is an integral multiple of the allowed value step):
         else {
@@ -743,10 +728,11 @@ impl HTMLInputElement {
             // Step 7.2 Let delta be the allowed value step multiplied by n.
             // Step 7.3 If the method invoked was the stepDown() method, negate delta.
             // Step 7.4 Let value be the result of adding delta to value.
-            value += match dir {
-                StepDirection::Down => -f64::from(n) * allowed_value_step,
-                StepDirection::Up => f64::from(n) * allowed_value_step,
+            let count = match dir {
+                StepDirection::Down => -f64::from(n),
+                StepDirection::Up => f64::from(n),
             };
+            value = add_steps(value, count, allowed_value_step);
         }
 
         // Step 8. If the element has a minimum, and value is less than that minimum, then set value to the smallest
@@ -820,6 +806,14 @@ impl HTMLInputElement {
     }
 
     /// Sanderling: whether no value can be wrong for this element, which is so for most.
+    fn is_valid_without_constraints(&self) -> bool {
+        self.validity_state.get().is_none() &&
+            self.upcast::<Element>()
+                .state()
+                .contains(ElementState::VALID) &&
+            self.has_no_constraints()
+    }
+
     fn has_no_constraints(&self) -> bool {
         matches!(
             *self.input_type(),
@@ -846,6 +840,73 @@ impl HTMLInputElement {
                         local_name!("required")
                 )
             })
+    }
+
+    /// Sanderling: whether `bind_to_tree` outside of a `datalist` and `unbind_from_tree` leave the
+    /// validity of this as it is, or as it will be once it has been looked at for the first time.
+    /// Not if it is disabled.
+    fn has_settled_validity(&self) -> bool {
+        self.validity_state.get().is_none() &&
+            !self.being_made.get() &&
+            !self.user_validity.get() &&
+            !self.is_telephone_field() &&
+            self.has_no_constraints() &&
+            !self.upcast::<Element>().state().intersects(
+                ElementState::INVALID |
+                    ElementState::INRANGE |
+                    ElementState::OUTOFRANGE |
+                    ElementState::USER_VALID |
+                    ElementState::USER_INVALID |
+                    ElementState::DIR_STATES,
+            )
+    }
+
+    /// Whether this is valid with [settled validity](Self::has_settled_validity), and not barred
+    /// from being asked. See `is_instance_validatable`.
+    fn is_settled_as_valid(&self) -> bool {
+        !matches!(
+            *self.input_type(),
+            InputType::Hidden(_) | InputType::Button(_) | InputType::Reset(_)
+        ) && !self.ReadOnly()
+    }
+
+    /// Sanderling: does what is left of `bind_to_tree` and returns true, for an element in no form,
+    /// `fieldset` or `datalist`. See [`Element::bind_quickly`].
+    pub(crate) fn bind_quickly(&self, no_gc: &NoGC) -> bool {
+        if !self.has_settled_validity() {
+            return false;
+        }
+        let element = self.upcast::<Element>();
+        let is_valid = self.is_settled_as_valid();
+        if element.state().contains(ElementState::VALID) != is_valid {
+            element.set_state(no_gc, ElementState::VALID, is_valid);
+        }
+        self.changed_by_user_while_focused.set(false);
+        let node = self.upcast::<Node>();
+        node.note_for_accessibility(AccessibilityDamage::Node);
+        self.maybe_update_shared_selection();
+        if node.is_connected() {
+            self.make_shadow_tree_later(no_gc);
+        }
+        true
+    }
+
+    /// The same for `unbind_from_tree`.
+    pub(crate) fn unbind_quickly(&self, no_gc: &NoGC) -> bool {
+        if !self.has_settled_validity() ||
+            self.upcast::<Element>()
+                .state()
+                .contains(ElementState::VALID) !=
+                self.is_settled_as_valid()
+        {
+            return false;
+        }
+        let document = self.owner_document_unrooted(no_gc);
+        document.forget_late_shadow_tree(self);
+        document
+            .embedder_controls()
+            .hide_embedder_control_for_element(self.upcast());
+        true
     }
 
     /// <https://html.spec.whatwg.org/multipage/#suffering-from-a-type-mismatch>
@@ -971,11 +1032,7 @@ impl HTMLInputElement {
 
         // https://html.spec.whatwg.org/multipage/#the-step-attribute%3Asuffering-from-a-step-mismatch
         if let Some(step) = self.allowed_value_step() {
-            // TODO: Spec has some issues here, see https://github.com/whatwg/html/issues/5207.
-            // Chrome and Firefox parse values as decimals to get exact results,
-            // we probably should too.
-            let diff = (self.step_base() - value_as_number) % step / value_as_number;
-            if diff.abs() > 1e-12 {
+            if !is_on_step(value_as_number, self.step_base(), step) {
                 failed_flags.insert(ValidationFlags::STEP_MISMATCH);
             }
         }
@@ -984,6 +1041,10 @@ impl HTMLInputElement {
     }
 
     /// Whether this input type renders as a basic text input widget.
+    pub(crate) fn was_password(&self) -> bool {
+        self.was_password.get()
+    }
+
     pub(crate) fn is_textual_or_password(&self) -> bool {
         self.is_textual_or_password.get()
     }
@@ -1157,6 +1218,19 @@ impl<'dom> LayoutDom<'dom, HTMLInputElement> {
         text_input.selection_for_layout
     }
 
+    /// Added for Sanderling.
+    pub(crate) fn value_for_accessibility(self) -> String {
+        let element = self.unsafe_get();
+        let value = String::from(element.text_input.borrow().get_content());
+        let is_password = (self.upcast::<Element>())
+            .get_attr_val_for_layout(&ns!(), &local_name!("type"))
+            .is_some_and(|value| value.eq_ignore_ascii_case("password"));
+        if is_password {
+            return "•".repeat(value.chars().count());
+        }
+        value
+    }
+
     pub(crate) fn width(self) -> LengthOrPercentageOrAuto {
         self.image_button_dimension(&local_name!("width"))
     }
@@ -1240,6 +1314,12 @@ impl TextControlElement for HTMLInputElement {
         self.maybe_update_shared_selection();
     }
 
+    fn value_character_data(&self) -> Option<DomRoot<CharacterData>> {
+        let input_type = self.input_type.borrow();
+        let widget = input_type.as_specific().text_input_widget()?;
+        widget.borrow().value_character_data()
+    }
+
     fn maybe_update_shared_selection(&self) {
         let selection = {
             let mut text_input = self.text_input.borrow_mut();
@@ -1251,6 +1331,8 @@ impl TextControlElement for HTMLInputElement {
                 return;
             }
 
+            self.upcast::<Node>()
+                .note_for_accessibility(AccessibilityDamage::Node);
             if !range_remained_equal {
                 // https://w3c.github.io/selection-api/#selectionchange-event
                 // > When an input or textarea element provide a text selection and its selection changes
@@ -1295,6 +1377,7 @@ impl TextControlElement for HTMLInputElement {
     fn handle_text_content_changed(&self, cx: &mut JSContext) {
         *self.internal_value.safe_borrow_mut(cx.no_gc()) =
             self.text_input.borrow().get_content().traced();
+        self.update_direction_after_change(cx.no_gc());
         self.update_placeholder_shown_state(cx.no_gc());
         self.upcast::<Node>()
             .dirty(cx.no_gc(), NodeDamage::ContentOrHeritage);
@@ -1320,6 +1403,18 @@ impl TextControlElement for HTMLInputElement {
 }
 
 impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
+    /// <https://html.spec.whatwg.org/multipage/#dom-fe-autocomplete>
+    fn Autocomplete(&self) -> DOMString {
+        crate::dom::html::typing_hints::autocomplete(self.upcast())
+    }
+
+    // https://html.spec.whatwg.org/multipage/#dom-fe-autocomplete
+    make_setter!(SetAutocomplete, "autocomplete");
+
+    // https://html.spec.whatwg.org/multipage/#dom-input-align
+    make_getter!(Align, "align");
+    make_setter!(SetAlign, "align");
+
     // https://html.spec.whatwg.org/multipage/#dom-input-accept
     make_getter!(Accept, "accept");
 
@@ -1505,6 +1600,9 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
     /// <https://html.spec.whatwg.org/multipage/#dom-input-valueasdate>
     #[expect(unsafe_code)]
     fn GetValueAsDate(&self, cx: &mut JSContext, mut return_value: MutableHandleObject) {
+        if !self.does_value_as_date_apply() {
+            return;
+        }
         if let Some(date_time) = self
             .input_type()
             .as_specific()
@@ -1942,6 +2040,7 @@ impl HTMLInputElement {
     /// Steps range from 5.1 to 5.10 (specific to HTMLInputElement)
     pub(crate) fn form_datums(
         &self,
+        cx: &mut JSContext,
         submitter: Option<FormSubmitterElement>,
         encoding: Option<&'static Encoding>,
     ) -> (Vec<FormDatum>, bool) {
@@ -2037,24 +2136,32 @@ impl HTMLInputElement {
                 // Step 5.2-5.7
                 let name = self.Name();
 
-                match self.GetFiles() {
+                match self.GetFiles().filter(|files| files.Length() > 0) {
                     // Step 5.8.1: If there are no selected files, then create an entry with name and a new File object with an empty name, application/octet-stream as type, and an empty body, and append it to entry list.
                     None => {
+                        let file = File::new(
+                            cx,
+                            &self.global(),
+                            BlobImpl::new_from_bytes(
+                                vec![],
+                                "application/octet-stream".to_owned(),
+                            ),
+                            DOMString::new(),
+                            None,
+                        );
                         datums.push(FormDatum {
-                            // XXX(izgzhen): Spec says 'application/octet-stream' as the type,
-                            // but this is _type_ of element rather than content right?
                             ty,
                             name,
-                            value: FormDatumValue::String(DOMString::new()),
+                            value: FormDatumValue::File(file),
                         })
                     },
                     // Step 5.8.2: Otherwise, for each file in selected files, create an entry with name and a File object representing the file, and append it to entry list.
                     Some(fl) => {
-                        for f in fl.iter_files() {
+                        for f in fl.files() {
                             datums.push(FormDatum {
                                 ty: ty.clone(),
                                 name: name.clone(),
-                                value: FormDatumValue::File(DomRoot::from_ref(f)),
+                                value: FormDatumValue::File(f),
                             });
                         }
                     },
@@ -2320,65 +2427,12 @@ impl HTMLInputElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#implicit-submission>
-    fn implicit_submission(&self, cx: &mut JSContext) {
-        let doc = self.owner_document();
-        let node = doc.upcast::<Node>();
-        let owner = self.form_owner();
-        let form = match owner {
-            None => return,
-            Some(ref f) => f,
-        };
-
+    pub(crate) fn implicit_submission(&self, cx: &mut JSContext) {
         if self.upcast::<Element>().click_in_progress() {
             return;
         }
-        match form.default_button() {
-            Some(ref button) => {
-                if button
-                    .as_maybe_activatable()
-                    .is_some_and(|button| button.is_instance_activatable())
-                {
-                    // spec does not actually say to set the not trusted flag,
-                    // but we can get here from synthetic keydown events
-                    button
-                        .upcast::<Node>()
-                        .fire_synthetic_pointer_event_not_trusted(cx, atom!("click"));
-                }
-            },
-            None => {
-                let mut inputs = node
-                    .traverse_preorder(ShadowIncluding::No)
-                    .filter_map(DomRoot::downcast::<HTMLInputElement>)
-                    .filter(|input| {
-                        input.form_owner() == owner &&
-                            matches!(
-                                *input.input_type(),
-                                InputType::Text(_) |
-                                    InputType::Search(_) |
-                                    InputType::Url(_) |
-                                    InputType::Tel(_) |
-                                    InputType::Email(_) |
-                                    InputType::Password(_) |
-                                    InputType::Date(_) |
-                                    InputType::Month(_) |
-                                    InputType::Week(_) |
-                                    InputType::Time(_) |
-                                    InputType::DatetimeLocal(_) |
-                                    InputType::Number(_)
-                            )
-                    });
-
-                if inputs.nth(1).is_some() {
-                    // lazily test for > 1 submission-blocking inputs
-                    return;
-                }
-
-                form.submit(
-                    cx,
-                    SubmittedFrom::NotFromForm,
-                    FormSubmitterElement::Form(form),
-                );
-            },
+        if let Some(form) = self.form_owner() {
+            form.submit_implicitly(cx);
         }
     }
 
@@ -2408,11 +2462,30 @@ impl HTMLInputElement {
         self.update_user_valid_state(cx.no_gc());
     }
 
+    /// Sanderling: see [`Self::being_made`]. Whoever starts this has to add the element to a
+    /// parent after ending it, which does all that was put off.
+    pub(crate) fn set_being_made(&self, no_gc: &NoGC, being_made: bool) {
+        self.being_made.set(being_made);
+        if !being_made {
+            self.update_placeholder_shown_state(no_gc);
+        }
+    }
+
     fn value_changed(&self, cx: &mut JSContext, changed_by_user: bool) {
+        if self.being_made.get() {
+            return;
+        }
+        self.value_changed_and_still_valid(cx, changed_by_user);
+        self.update_related_validity_states(cx);
+    }
+
+    fn value_changed_and_still_valid(&self, cx: &mut JSContext, changed_by_user: bool) {
         self.changed_by_user_while_focused
             .set(changed_by_user && self.upcast::<Element>().focus_state());
+        self.upcast::<Node>()
+            .note_for_accessibility(AccessibilityDamage::Node);
         self.maybe_update_shared_selection();
-        self.update_related_validity_states(cx);
+        self.update_direction_after_change(cx.no_gc());
         if self.upcast::<Node>().is_connected() {
             if self.upcast::<Element>().is_shadow_host() {
                 self.input_type().as_specific().update_shadow_tree(cx, self);
@@ -2616,6 +2689,16 @@ impl HTMLInputElement {
     }
 }
 
+/// Sanderling: whether an attribute has no part in an input element's value, its validity, or
+/// what is shown inside it. Scripts set most of these far more often than any other.
+fn says_nothing_about_value(name: &LocalName) -> bool {
+    matches!(
+        *name,
+        local_name!("class") | local_name!("id") | local_name!("style") | local_name!("tabindex")
+    ) || name.starts_with("data-") ||
+        name.starts_with("aria-")
+}
+
 impl VirtualMethods for HTMLInputElement {
     fn super_type(&self) -> Option<&dyn VirtualMethods> {
         Some(self.upcast::<HTMLElement>() as &dyn VirtualMethods)
@@ -2632,6 +2715,10 @@ impl VirtualMethods for HTMLInputElement {
         self.super_type()
             .unwrap()
             .attribute_mutated(cx, attr, mutation);
+
+        if says_nothing_about_value(attr.local_name()) {
+            return;
+        }
 
         match *attr.local_name() {
             local_name!("checked") => {
@@ -2654,6 +2741,8 @@ impl VirtualMethods for HTMLInputElement {
             local_name!("size") => {
                 let size = mutation.new_value(attr).map(|value| value.as_uint());
                 self.size.set(size.unwrap_or(DEFAULT_INPUT_SIZE));
+                // So we can recalculate the preferred width.
+                self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
             },
             local_name!("type") => {
                 let element = self.upcast::<Element>();
@@ -2672,6 +2761,9 @@ impl VirtualMethods for HTMLInputElement {
                         let (old_value_mode, old_idl_value) = (self.value_mode(), self.Value());
                         let previously_selectable = self.selection_api_applies();
 
+                        if matches!(*self.input_type(), InputType::Password(_)) {
+                            self.was_password.set(true);
+                        }
                         *self.input_type.safe_borrow_mut(cx.no_gc()) =
                             InputType::new_from_atom(attr.value().as_atom());
                         self.is_textual_or_password
@@ -2723,9 +2815,12 @@ impl VirtualMethods for HTMLInputElement {
 
                         // Step 6
                         let mut text_input = self.text_input.safe_borrow_mut(cx.no_gc());
-                        let mut value = text_input.get_content();
-                        self.sanitize_value(&mut value);
-                        text_input.set_content(value);
+                        // The parser resets it when all attributes are there, which does this.
+                        if !self.being_made.get() {
+                            let mut value = text_input.get_content();
+                            self.sanitize_value(&mut value);
+                            text_input.set_content(value);
+                        }
                         self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
 
                         // Set or remove the length restrictions depending on whether they apply
@@ -2767,6 +2862,9 @@ impl VirtualMethods for HTMLInputElement {
                 self.update_required_and_optional_state(cx.no_gc());
             },
             local_name!("value") if !self.value_dirty.get() => {
+                if self.being_made.get() {
+                    return;
+                }
                 // This is only run when the `value` or `defaultValue` attribute is set. It
                 // has a different behavior than `SetValue` which is triggered by setting the
                 // value property in script.
@@ -2879,7 +2977,15 @@ impl VirtualMethods for HTMLInputElement {
         self.input_type()
             .as_specific()
             .run_shared_bind_to_tree_or_moving_steps(cx, self);
-        self.value_changed(cx, false);
+        // A valid element without constraints stays valid in any place but a `datalist`. Being
+        // disabled by a `fieldset` has been looked at before.
+        if self.is_valid_without_constraints() &&
+            !is_barred_by_datalist_ancestor(cx.no_gc(), self.upcast())
+        {
+            self.value_changed_and_still_valid(cx, false);
+        } else {
+            self.value_changed(cx, false);
+        }
     }
 
     fn moving_steps(&self, cx: &mut JSContext, context: &MoveContext) {
@@ -2907,7 +3013,11 @@ impl VirtualMethods for HTMLInputElement {
             .as_specific()
             .unbind_from_tree(cx, self, form_owner, context);
 
-        self.validate(cx, ValidationFlags::all());
+        // A valid element without constraints stays valid: leaving a tree can take away what bars
+        // it from validation, but adds nothing of the kind.
+        if !self.is_valid_without_constraints() {
+            self.validate(cx, ValidationFlags::all());
+        }
     }
 
     // This represents behavior for which the UIEvents spec and the
@@ -3010,6 +3120,9 @@ impl Validatable for HTMLInputElement {
     }
 
     fn validate(&self, cx: &mut JSContext, flags: ValidationFlags) {
+        if self.being_made.get() {
+            return;
+        }
         // Most elements never fail, and then nobody needs the object.
         if self.validity_state.get().is_none() && self.perform_validation(cx, flags).is_empty() {
             ValidityState::update_pseudo_classes_of(cx, self.upcast(), ValidationFlags::empty());

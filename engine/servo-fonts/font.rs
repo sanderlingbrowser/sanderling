@@ -3,9 +3,9 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::collections::HashMap;
-use std::hash::Hash;
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::ops::Deref;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::{iter, str};
 
@@ -15,8 +15,8 @@ use bitflags::bitflags;
 use euclid::default::Rect;
 use euclid::num::Zero;
 use font_types::{BigEndian, NameId};
-use fonts_traits::tag::{CBDT, COLR, ITAL, SBIX, SLNT, WDTH, WGHT};
-use fonts_traits::{FontDescriptor, SkrifaFont};
+use fonts_traits::tag::{CBDT, CLIG, COLR, ITAL, LIGA, SBIX, SLNT, WDTH, WGHT};
+use fonts_traits::{FontDescriptor, FontFaceRuleInfo, FontSizeAdjustMetric, SkrifaFont};
 use hashlink::LruCache;
 use icu_locale_core::subtags::Language;
 use icu_properties::props::{EnumeratedProperty, GeneralCategory};
@@ -25,9 +25,9 @@ use malloc_size_of_derive::MallocSizeOf;
 use parking_lot::RwLock;
 use read_fonts::TableProvider;
 use read_fonts::collections::int_set::Domain;
-use read_fonts::model::glyph::outline::{DrawMemory, DrawOptions, PathSink};
+use read_fonts::model::glyph::outline::{DrawMemory, DrawOptions, PathElement, PathSink};
 use read_fonts::types::Tag;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::{Deserialize, Serialize};
 use servo_base::id::PainterId;
 use servo_base::text::{UnicodeBlock, UnicodeBlockMethod};
@@ -54,6 +54,7 @@ use webrender_api::{
 use crate::font_context::SkrifaFontCache;
 use crate::font_feature_values::ResolvedFontVariantAlternates;
 use crate::fonts_on_demand::FontOnDemand;
+use crate::shaped_words::ShapedWords;
 use crate::platform::font::{FontTable, PlatformFont};
 use crate::platform::font_list::fallback_font_families;
 use crate::{
@@ -73,6 +74,14 @@ const MAXIMUM_SHAPE_CACHE_STRING_BYTE_LENGTH: usize = 4096;
 /// The maximum number of entries to keep in the shape cache. Before changing this
 /// value you should ensure that the change does not regress Speedometer.
 const MAXIMUM_SHAPE_CACHE_ENTRIES: usize = 4096;
+
+/// Sanderling: Sentinel values for the lock-free ASCII `glyph_index` cache on [`Font`].
+const ASCII_GLYPH_UNCACHED: u32 = u32::MAX;
+const ASCII_GLYPH_MISSING: u32 = u32::MAX - 1;
+
+/// Sanderling: Sentinel value for the lock-free low-glyph `glyph_h_advance` cache on [`Font`].
+/// Uses the all-ones NaN bit pattern (`u64::MAX`), which no valid finite advance produces.
+const LOW_GLYPH_ADVANCE_UNCACHED: u64 = u64::MAX;
 
 // PlatformFont encapsulates access to the platform's font API,
 // e.g. quartz, FreeType. It provides access to metrics and tables
@@ -263,39 +272,117 @@ impl FontMetrics {
     }
 }
 
-#[derive(Debug)]
-struct CachedShapeData {
-    glyph_advances: FxHashMap<GlyphId, FractionalPixel>,
-    glyph_bounds: FxHashMap<GlyphId, Rect<f32>>,
-    glyph_indices: FxHashMap<char, Option<GlyphId>>,
-    shaped_text: LruCache<ShapeCacheEntry, Arc<ShapedText>>,
+/// Sanderling: finds which part of an outline is between two heights, for lines below or above text
+/// that leave a gap where letters reach into them.
+struct InkInBand {
+    lower: f32,
+    upper: f32,
+    start: (f32, f32),
+    point: (f32, f32),
+    ink: Option<(f32, f32)>,
 }
 
-impl Default for CachedShapeData {
-    fn default() -> Self {
+impl InkInBand {
+    fn new(lower: f32, upper: f32) -> Self {
         Self {
-            glyph_advances: Default::default(),
-            glyph_bounds: Default::default(),
-            glyph_indices: Default::default(),
-            shaped_text: LruCache::new(MAXIMUM_SHAPE_CACHE_ENTRIES),
+            lower,
+            upper,
+            start: (0.0, 0.0),
+            point: (0.0, 0.0),
+            ink: None,
+        }
+    }
+
+    fn curve_through(&mut self, place: impl Fn(f32, f32) -> (f32, f32)) {
+        const STEPS: usize = 8;
+        for step in 1..=STEPS {
+            let share = step as f32 / STEPS as f32;
+            let (x, y) = place(1.0 - share, share);
+            self.line_to(x, y);
         }
     }
 }
 
+impl PathSink for InkInBand {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.start = (x, y);
+        self.point = (x, y);
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        let from = std::mem::replace(&mut self.point, (x, y));
+        let to = (x, y);
+        if from.1.max(to.1) <= self.lower || from.1.min(to.1) >= self.upper {
+            return;
+        }
+        // Where the line enters and leaves the band.
+        let at_height = |height: f32| {
+            if from.1 == to.1 {
+                return from.0;
+            }
+            let share = ((height - from.1) / (to.1 - from.1)).clamp(0.0, 1.0);
+            from.0 + (to.0 - from.0) * share
+        };
+        let (one, other) = if from.1 == to.1 {
+            (from.0, to.0)
+        } else {
+            (at_height(self.lower), at_height(self.upper))
+        };
+        let (left, right) = self.ink.unwrap_or((f32::MAX, f32::MIN));
+        self.ink = Some((left.min(one).min(other), right.max(one).max(other)));
+    }
+
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        let (x0, y0) = self.point;
+        self.curve_through(|a, b| {
+            let (first, middle, last) = (a * a, 2.0 * a * b, b * b);
+            (
+                x0 * first + x1 * middle + x * last,
+                y0 * first + y1 * middle + y * last,
+            )
+        });
+    }
+
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        let (x0, y0) = self.point;
+        self.curve_through(|a, b| {
+            let weights = [a * a * a, 3.0 * a * a * b, 3.0 * a * b * b, b * b * b];
+            (
+                x0 * weights[0] + x1 * weights[1] + x2 * weights[2] + x * weights[3],
+                y0 * weights[0] + y1 * weights[1] + y2 * weights[2] + y * weights[3],
+            )
+        });
+    }
+
+    fn close(&mut self) {
+        let (x, y) = self.start;
+        self.line_to(x, y);
+    }
+}
+
+#[derive(Debug, Default)]
+struct CachedShapeData {
+    /// Sanderling: see [`Font::ink_between`]. The keys are a glyph and two heights, as bits.
+    ink: FxHashMap<(GlyphId, u32, u32), Option<(f32, f32)>>,
+    glyph_advances: FxHashMap<GlyphId, FractionalPixel>,
+    glyph_bounds: FxHashMap<GlyphId, Rect<f32>>,
+    glyph_indices: FxHashMap<char, Option<GlyphId>>,
+}
+
 impl malloc_size_of::MallocSizeOf for CachedShapeData {
     fn size_of(&self, ops: &mut malloc_size_of::MallocSizeOfOps) -> usize {
-        // Estimate the size of the shaped text cache. This will be smaller, because
-        // LruCache has some overhead, but we are mainly interested in the actual data.
-        let shaped_text_size = self
-            .shaped_text
-            .iter()
-            .map(|(key, value)| key.size_of(ops) + (*value).size_of(ops))
-            .sum::<usize>();
         self.glyph_advances.size_of(ops) +
             self.glyph_bounds.size_of(ops) +
-            self.glyph_indices.size_of(ops) +
-            shaped_text_size
+            self.glyph_indices.size_of(ops)
     }
+}
+
+fn cap_height(font: &SkrifaFont, size: Au) -> Option<Au> {
+    font.metrics()
+        .scaled_f32(size.to_f32_px())
+        .cap_height()
+        .filter(|height| *height > 0.)
+        .map(Au::from_f32_px)
 }
 
 pub struct Font {
@@ -318,6 +405,16 @@ pub struct Font {
 
     shaper: OnceLock<Shaper>,
     cached_shape_data: RwLock<CachedShapeData>,
+    /// Sanderling: Dedicated shaped-text LRU cache using `FxBuildHasher` so read-locked
+    /// cache hits do not contend with glyph metric writes or other Rayon readers.
+    shaped_text_cache: RwLock<LruCache<ShapeCacheEntry, Arc<ShapedText>, FxBuildHasher>>,
+    /// Sanderling: the words that were shaped with this font.
+    shaped_words: ShapedWords,
+    /// Sanderling: Lock-free cache for ASCII `glyph_index` lookups (`codepoint < 128`).
+    ascii_glyphs: [AtomicU32; 128],
+    /// Sanderling: Lock-free cache for low glyph ID `glyph_h_advance` lookups (`glyph_id < 256`),
+    /// stored as `f64::to_bits`.
+    low_glyph_advances: [AtomicU64; 256],
     font_instance_key: RwLock<FxHashMap<PainterId, FontInstanceKey>>,
 
     /// If this is a synthesized small caps font, then this font reference is for
@@ -358,9 +455,19 @@ impl malloc_size_of::MallocSizeOf for Font {
         // This skips the template, because they are already stored in the template cache.
 
         let metrics_size = self.metrics.get().map_or(0, |metrics| metrics.size_of(ops));
+        // Estimate the size of the shaped text cache. This will be smaller, because
+        // LruCache has some overhead, but we are mainly interested in the actual data.
+        let shaped_text_size = self
+            .shaped_text_cache
+            .read()
+            .iter()
+            .map(|(key, value)| key.size_of(ops) + (*value).size_of(ops))
+            .sum::<usize>();
         metrics_size +
             self.descriptor.size_of(ops) +
             self.cached_shape_data.read().size_of(ops) +
+            shaped_text_size +
+            self.shaped_words.size_of(ops) +
             self.font_instance_key
                 .read()
                 .values()
@@ -372,7 +479,7 @@ impl malloc_size_of::MallocSizeOf for Font {
 impl Font {
     pub fn new(
         template: FontTemplateRef,
-        descriptor: FontDescriptor,
+        mut descriptor: FontDescriptor,
         data: Option<FontData>,
         synthesized_small_caps: Option<FontRef>,
         skrifa_font_cache: &SkrifaFontCache,
@@ -380,6 +487,7 @@ impl Font {
         let mut handle =
             PlatformFont::new_from_template(template.clone(), Some(descriptor.pt_size), &data)?;
 
+        let data_for_size = descriptor.size_adjust.and_then(|_| data.clone());
         let data_and_index = data
             .map(|data| OnceLock::from(FontDataAndIndex { data, index: 0 }))
             .unwrap_or_default();
@@ -388,6 +496,39 @@ impl Font {
         else {
             return Err("Could not create Skrifa font for font");
         };
+
+        // Added for Sanderling.
+        // <https://drafts.csswg.org/css-fonts-5/#font-size-adjust-prop>
+        if let Some(size_adjust) = descriptor.size_adjust {
+            let metrics = handle.metrics();
+            let metric = match size_adjust.metric {
+                FontSizeAdjustMetric::ExHeight => Some(metrics.x_height),
+                FontSizeAdjustMetric::CapHeight => cap_height(&skrifa_font, descriptor.pt_size),
+                FontSizeAdjustMetric::ChWidth => metrics.zero_horizontal_advance,
+                FontSizeAdjustMetric::IcWidth => metrics.ic_horizontal_advance,
+                FontSizeAdjustMetric::IcHeight => None,
+            };
+            let aspect = metric
+                .map(|metric| metric.to_f32_px() / descriptor.pt_size.to_f32_px())
+                .filter(|aspect| aspect.is_finite() && *aspect > 0.)
+                .unwrap_or(match size_adjust.metric {
+                    FontSizeAdjustMetric::ExHeight | FontSizeAdjustMetric::ChWidth => 0.5,
+                    FontSizeAdjustMetric::CapHeight => {
+                        metrics.ascent.to_f32_px() / metrics.em_size.to_f32_px().max(1.)
+                    },
+                    FontSizeAdjustMetric::IcWidth | FontSizeAdjustMetric::IcHeight => 1.,
+                });
+            // Larger text than this is of no use, and would need too much memory.
+            let scale = size_adjust.factor() / aspect;
+            if scale.is_finite() {
+                descriptor.pt_size = descriptor.pt_size.scale_by(scale).min(Au::from_px(10_000));
+                handle = PlatformFont::new_from_template(
+                    template.clone(),
+                    Some(descriptor.pt_size),
+                    &data_for_size,
+                )?;
+            }
+        }
 
         let variation_axes = servo_config::pref!(layout_css_font_variations_enabled)
             .then(|| VariationAxes::from_skrifa_font(&skrifa_font))
@@ -432,11 +573,23 @@ impl Font {
             _original_skrifa_font: original_skrifa_font,
             shaper: OnceLock::new(),
             cached_shape_data: Default::default(),
+            shaped_text_cache: RwLock::new(LruCache::with_hasher(
+                MAXIMUM_SHAPE_CACHE_ENTRIES,
+                FxBuildHasher,
+            )),
+            shaped_words: Default::default(),
+            ascii_glyphs: [const { AtomicU32::new(ASCII_GLYPH_UNCACHED) }; 128],
+            low_glyph_advances: [const { AtomicU64::new(LOW_GLYPH_ADVANCE_UNCACHED) }; 256],
             font_instance_key: Default::default(),
             synthesized_small_caps,
             has_color_bitmap_or_colr_table: OnceLock::new(),
             family_name: Default::default(),
         })
+    }
+
+    /// Added for Sanderling: the height of capital letters, if the font tells it.
+    pub fn cap_height(&self) -> Option<Au> {
+        cap_height(&self.skrifa_font, self.descriptor.pt_size)
     }
 
     /// A unique identifier for the font, allowing comparison.
@@ -516,6 +669,8 @@ bitflags! {
         const RTL_FLAG = 1 << 4;
         /// Set if word-break is set to keep-all.
         const KEEP_ALL_FLAG = 1 << 5;
+        /// Sanderling: the letters stand upright below each other. The advances are heights.
+        const UPRIGHT_FLAG = 1 << 6;
     }
 }
 
@@ -565,7 +720,7 @@ impl ShapingOptions {
 }
 
 /// An entry in the shape cache.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct ShapeCacheEntry {
     text: String,
     letter_spacing: Au,
@@ -577,42 +732,134 @@ struct ShapeCacheEntry {
     flags: ShapingFlags,
 }
 
+/// Sanderling: Borrowed lookup view matching [`ShapeCacheEntry`] for zero-allocation
+/// read-locked lookups via `LruCache::raw_entry().from_hash(...)`.
+#[derive(Eq, Hash, PartialEq)]
+struct ShapeCacheLookup<'a> {
+    text: &'a str,
+    letter_spacing: Au,
+    word_spacing: Au,
+    script: Script,
+    language: &'a Atom,
+    language_override: Option<Tag>,
+    font_features: &'a [(Tag, u32)],
+    flags: ShapingFlags,
+}
+
+impl ShapeCacheEntry {
+    #[inline]
+    fn as_lookup(&self) -> ShapeCacheLookup<'_> {
+        ShapeCacheLookup {
+            text: &self.text,
+            letter_spacing: self.letter_spacing,
+            word_spacing: self.word_spacing,
+            script: self.script,
+            language: &self.language,
+            language_override: self.language_override,
+            font_features: &self.font_features,
+            flags: self.flags,
+        }
+    }
+}
+
+// Sanderling: Delegate `Hash` through `as_lookup()` so `ShapeCacheEntry` and
+// `ShapeCacheLookup` are guaranteed to hash identically.
+impl Hash for ShapeCacheEntry {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_lookup().hash(state);
+    }
+}
+
+/// Sanderling: Returns true when `compute_used_font_features` would only emit the default
+/// `(LIGA, 1)` and `(CLIG, 1)` features, letting us skip its temporary `FxHashMap` allocation.
+#[inline]
+fn has_default_font_features(
+    options: &ShapingOptions,
+    font_face_rule: Option<&FontFaceRuleInfo>,
+) -> bool {
+    options.ligatures == FontVariantLigatures::NORMAL &&
+        options.numeric == FontVariantNumeric::NORMAL &&
+        options.east_asian == FontVariantEastAsian::NORMAL &&
+        options.position == FontVariantPosition::Normal &&
+        !options.alternates.historical_forms &&
+        options.alternates.stylistic.is_none() &&
+        options.alternates.styleset.is_empty() &&
+        options.alternates.character_variant.is_empty() &&
+        options.alternates.swash.is_none() &&
+        options.alternates.ornaments.is_none() &&
+        options.alternates.annotation.is_none() &&
+        !options
+            .flags
+            .contains(ShapingFlags::DISABLE_KERNING_SHAPING_FLAG) &&
+        options.feature_settings.0.is_empty() &&
+        font_face_rule
+            .and_then(|rule| rule.descriptors.font_feature_settings.as_ref())
+            .is_none_or(|settings| settings.0.is_empty())
+}
+
 impl Font {
     #[servo_tracing::instrument(name = "Font::shape_text", skip_all)]
     pub fn shape_text(&self, text: &str, options: &ShapingOptions) -> Arc<ShapedText> {
-        let font_features: Box<[(Tag, u32)]> =
-            compute_used_font_features(options, self.template.borrow().font_face_rule.as_deref())
-                .collect();
+        // Sanderling: Keep small feature lists on the stack and skip the temporary `FxHashMap`
+        // in `compute_used_font_features` when no non-default features are active.
+        let font_features: SmallVec<[(Tag, u32); 8]> = {
+            let template = self.template.borrow();
+            let font_face_rule = template.font_face_rule.as_deref();
+            if has_default_font_features(options, font_face_rule) {
+                SmallVec::from_slice(&[(LIGA, 1), (CLIG, 1)])
+            } else {
+                compute_used_font_features(options, font_face_rule).collect()
+            }
+        };
 
-        let mut lookup_key = None;
-        if text.len() <= MAXIMUM_SHAPE_CACHE_STRING_BYTE_LENGTH {
-            let key = ShapeCacheEntry {
+        let cacheable = text.len() <= MAXIMUM_SHAPE_CACHE_STRING_BYTE_LENGTH;
+        if cacheable {
+            let lookup = ShapeCacheLookup {
+                text,
+                letter_spacing: options.letter_spacing,
+                word_spacing: options.word_spacing,
+                script: options.script,
+                language: &options.language,
+                language_override: options.language_override,
+                font_features: &font_features,
+                flags: options.flags,
+            };
+            let hash = FxBuildHasher.hash_one(&lookup);
+
+            // Sanderling: Zero-allocation read-locked lookup via `raw_entry().from_hash(...)`
+            // eliminates per-hit allocations and write-lock contention across Rayon threads.
+            let cache = self.shaped_text_cache.read();
+            if let Some((_, shaped_text)) = cache
+                .raw_entry()
+                .from_hash(hash, |entry| entry.as_lookup() == lookup)
+            {
+                return shaped_text.clone();
+            }
+        }
+
+        let shaper = self.shaper.get_or_init(|| Shaper::new(self));
+        let shape = |text: &str| shaper.shape_text(self, text, options, &font_features);
+        let shaped_text = Arc::new(
+            self.shaped_words
+                .shape(self, text, options, &font_features, shape)
+                .unwrap_or_else(|| shape(text)),
+        );
+
+        if cacheable {
+            let entry = ShapeCacheEntry {
                 text: text.to_owned(),
                 letter_spacing: options.letter_spacing,
                 word_spacing: options.word_spacing,
                 script: options.script,
                 language: options.language.clone(),
                 language_override: options.language_override,
+                font_features: font_features.into_boxed_slice(),
                 flags: options.flags,
-                font_features: font_features.clone(),
             };
-
-            if let Some(shaped_text) = self.cached_shape_data.write().shaped_text.get(&key) {
-                return shaped_text.clone();
-            }
-            lookup_key = Some(key);
-        }
-
-        let shaped_text = Arc::new(self.shaper.get_or_init(|| Shaper::new(self)).shape_text(
-            self,
-            text,
-            options,
-            &font_features,
-        ));
-
-        if let Some(lookup_key) = lookup_key {
-            let mut cache = self.cached_shape_data.write();
-            cache.shaped_text.insert(lookup_key, shaped_text.clone());
+            self.shaped_text_cache
+                .write()
+                .insert(entry, shaped_text.clone());
         }
 
         shaped_text
@@ -636,14 +883,8 @@ impl Font {
     }
 
     #[inline]
-    pub fn glyph_index(&self, codepoint: char) -> Option<GlyphId> {
-        {
-            let cache = self.cached_shape_data.read();
-            if let Some(glyph) = cache.glyph_indices.get(&codepoint) {
-                return *glyph;
-            }
-        }
-        let codepoint = match self.descriptor.variant {
+    fn resolve_variant_codepoint(&self, codepoint: char) -> char {
+        match self.descriptor.variant {
             font_variant_caps::T::SmallCaps => codepoint.to_ascii_uppercase(),
             font_variant_caps::T::Normal => codepoint,
             // The other values are behind `layout.css.font-variant-caps.all-values.enabled`
@@ -653,7 +894,38 @@ impl Font {
             font_variant_caps::T::AllPetiteCaps |
             font_variant_caps::T::Unicase |
             font_variant_caps::T::TitlingCaps => unreachable!(),
-        };
+        }
+    }
+
+    #[inline]
+    pub fn glyph_index(&self, codepoint: char) -> Option<GlyphId> {
+        // Sanderling: Lock-free fast path for ASCII codepoints.
+        if let Some(slot) = self.ascii_glyphs.get(codepoint as usize) {
+            let cached = slot.load(Ordering::Relaxed);
+            if cached != ASCII_GLYPH_UNCACHED {
+                return (cached != ASCII_GLYPH_MISSING).then_some(cached);
+            }
+
+            let resolved_codepoint = self.resolve_variant_codepoint(codepoint);
+            let glyph_index = self.handle.glyph_index(resolved_codepoint);
+            let encoded = match glyph_index {
+                Some(glyph) if glyph < ASCII_GLYPH_MISSING => glyph,
+                None => ASCII_GLYPH_MISSING,
+                Some(_) => ASCII_GLYPH_UNCACHED,
+            };
+            if encoded != ASCII_GLYPH_UNCACHED {
+                slot.store(encoded, Ordering::Relaxed);
+            }
+            return glyph_index;
+        }
+
+        {
+            let cache = self.cached_shape_data.read();
+            if let Some(glyph) = cache.glyph_indices.get(&codepoint) {
+                return *glyph;
+            }
+        }
+        let codepoint = self.resolve_variant_codepoint(codepoint);
         let glyph_index = self.handle.glyph_index(codepoint);
 
         let mut cache = self.cached_shape_data.write();
@@ -665,7 +937,34 @@ impl Font {
         self.glyph_index(codepoint).is_some()
     }
 
+    fn uncached_glyph_h_advance(&self, glyph_id: GlyphId) -> FractionalPixel {
+        // Sanderling: with `font-size: 0`, there is no glyph to load on Linux, and macOS takes a size
+        // of 12 instead.
+        if self.descriptor.pt_size <= Au(0) {
+            return 0.0;
+        }
+        self.handle
+            .glyph_h_advance(glyph_id)
+            .unwrap_or(LAST_RESORT_GLYPH_ADVANCE as FractionalPixel)
+    }
+
+    #[inline]
     pub fn glyph_h_advance(&self, glyph_id: GlyphId) -> FractionalPixel {
+        // Sanderling: Lock-free fast path for low glyph IDs (covers ASCII and common glyphs).
+        if let Some(slot) = self.low_glyph_advances.get(glyph_id as usize) {
+            let cached = slot.load(Ordering::Relaxed);
+            if cached != LOW_GLYPH_ADVANCE_UNCACHED {
+                return f64::from_bits(cached);
+            }
+
+            let new_width = self.uncached_glyph_h_advance(glyph_id);
+            let bits = new_width.to_bits();
+            if bits != LOW_GLYPH_ADVANCE_UNCACHED {
+                slot.store(bits, Ordering::Relaxed);
+            }
+            return new_width;
+        }
+
         {
             let cache = self.cached_shape_data.read();
             if let Some(width) = cache.glyph_advances.get(&glyph_id) {
@@ -673,10 +972,7 @@ impl Font {
             }
         }
 
-        let new_width = self
-            .handle
-            .glyph_h_advance(glyph_id)
-            .unwrap_or(LAST_RESORT_GLYPH_ADVANCE as FractionalPixel);
+        let new_width = self.uncached_glyph_h_advance(glyph_id);
         let mut cache = self.cached_shape_data.write();
         cache.glyph_advances.insert(glyph_id, new_width);
         new_width
@@ -703,6 +999,25 @@ impl Font {
         if let Some(outline) = self.skrifa_font().outline_glyphs().get(glyph_id.into()) {
             let _ = outline.draw(&options, DrawMemory::Scratch, sink);
         }
+    }
+
+    /// Sanderling: whether a glyph can be drawn from its outline.
+    pub fn has_outline(&self, glyph_id: GlyphId) -> bool {
+        let mut elements: Vec<PathElement> = Vec::new();
+        self.draw_outline(glyph_id, &mut elements);
+        !elements.is_empty()
+    }
+
+    /// Sanderling: from where to where a glyph has ink between two heights above the baseline.
+    pub fn ink_between(&self, glyph_id: GlyphId, lower: f32, upper: f32) -> Option<(f32, f32)> {
+        let key = (glyph_id, lower.to_bits(), upper.to_bits());
+        if let Some(ink) = self.cached_shape_data.read().ink.get(&key) {
+            return *ink;
+        }
+        let mut band = InkInBand::new(lower, upper);
+        self.draw_outline(glyph_id, &mut band);
+        self.cached_shape_data.write().ink.insert(key, band.ink);
+        band.ink
     }
 
     /// Sanderling: see [`FontMetrics::square_glyph`].
@@ -922,6 +1237,44 @@ impl FontGroup {
     fn ascii_bit(&self, character: char) -> Option<(&AtomicU64, u64)> {
         let bits = self.ascii_characters.get(character as usize / 64)?;
         Some((bits, 1 << (character as usize % 64)))
+    }
+
+    /// Added for Sanderling: whether [`Self::find_by_codepoint`] is known to answer `font` for an
+    /// ASCII character before another one or at the end. This counts no reference: several threads
+    /// that lay out text with the same font would wait for each other at every letter.
+    #[inline]
+    pub fn is_known_ascii_font(
+        &self,
+        character: char,
+        next_character: Option<char>,
+        font: &FontRef,
+    ) -> bool {
+        next_character.is_none_or(|next| next.is_ascii()) &&
+            self.ascii_bit(character)
+                .is_some_and(|(bits, bit)| bits.load(Ordering::Acquire) & bit != 0) &&
+            self.ascii_font.get() == Some(font)
+    }
+
+    /// Added for Sanderling: how many bytes at the start of `text` are printable ASCII characters for
+    /// which [`Self::is_known_ascii_font`] is true.
+    pub fn known_ascii_length(&self, text: &str, font: &FontRef) -> usize {
+        if self.ascii_font.get() != Some(font) {
+            return 0;
+        }
+        let bits = [0, 1].map(|index| self.ascii_characters[index].load(Ordering::Acquire));
+        let bytes = text.as_bytes();
+        let length = bytes
+            .iter()
+            .position(|byte| {
+                !matches!(byte, b' '..=b'~') ||
+                    bits[usize::from(byte / 64)] & (1 << (byte % 64)) == 0
+            })
+            .unwrap_or(bytes.len());
+        // What follows the last one can turn it into an emoji.
+        match bytes.get(length) {
+            Some(next) if !next.is_ascii() => length.saturating_sub(1),
+            _ => length,
+        }
     }
 
     /// Finds the first font, or else the first fallback font, which contains a glyph for
@@ -1501,5 +1854,34 @@ impl VariationAxes {
         }
 
         result
+    }
+}
+
+#[cfg(test)]
+mod ink_tests {
+    use super::{InkInBand, PathSink};
+
+    #[test]
+    fn ink_between_two_heights() {
+        // A triangle that stands on its point, 10 wide at the height 0 and ending at -10.
+        let ink = |lower, upper| {
+            let mut band = InkInBand::new(lower, upper);
+            band.move_to(0.0, 0.0);
+            band.line_to(10.0, 0.0);
+            band.line_to(5.0, -10.0);
+            band.close();
+            band.ink
+        };
+        assert_eq!(ink(-4.0, -2.0), Some((1.0, 9.0)));
+        assert_eq!(ink(-14.0, -11.0), None);
+        assert_eq!(ink(1.0, 2.0), None);
+
+        // A round letter that only just reaches into the band.
+        let mut band = InkInBand::new(-3.0, -1.0);
+        band.move_to(0.0, 0.0);
+        band.quad_to(5.0, -4.0, 10.0, 0.0);
+        band.close();
+        let (left, right) = band.ink.unwrap();
+        assert!(left > 0.5 && left < 4.0 && right > 6.0 && right < 9.5);
     }
 }

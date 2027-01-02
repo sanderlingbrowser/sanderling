@@ -108,10 +108,11 @@ impl Browser {
     pub(super) fn draw_side(&mut self) {
         // The strip can have another height, with or without the bookmarks.
         self.arrange_side();
+        let in_sight = self.tab_in_sight();
         let Some(side) = &mut self.side else { return };
         let tabs = self.tabs.views();
         let active = self.tabs.active_index();
-        side.follow(tabs.len(), self.tabs.pinned_count(), active);
+        side.follow(tabs.len(), self.tabs.pinned_count(), in_sight);
         side.draw(
             &mut self.fonts,
             &View {

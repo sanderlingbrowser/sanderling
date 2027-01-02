@@ -1217,10 +1217,9 @@ def getJSToNativeConversionInfo(
     if type.isEnum():
         assert not isEnforceRange and not isClamp
 
-        if type.nullable():
-            raise TypeError("We don't support nullable enumerated arguments yet")
+        # Changed for Sanderling: they can also be null. Servo did not know that.
         # pyrefly: ignore  # missing-attribute
-        enum = type.inner.identifier.name
+        enum = type.unroll().inner.identifier.name
         if invalidEnumValueFatal:
             handleInvalidEnumValueCode = failureCode or f"throw_type_error(cx, error.as_ref()); {exceptionCode}"
         else:
@@ -1228,12 +1227,19 @@ def getJSToNativeConversionInfo(
 
         template = fromJSValTemplate("()", handleInvalidEnumValueCode, exceptionCode)
 
-        if defaultValue is not None:
+        if defaultValue is None:
+            default = None
+        elif isinstance(defaultValue, IDLNullValue):
+            assert type.nullable()
+            default = "None"
+        else:
             assert defaultValue.type.tag() == IDLType.Tags.domstring
             default = f"{enum}::{getEnumValueName(defaultValue.value)}"
-        else:
-            default = None
+            if type.nullable():
+                default = f"Some({default})"
 
+        if type.nullable():
+            enum = f"Option<{enum}>"
         return handleOptional(template, CGGeneric(enum), default)
 
     if type.isCallback():
@@ -1348,6 +1354,10 @@ def getJSToNativeConversionInfo(
 
         if type_needs_tracing(type) and not isArgument:
             declType = CGTemplatedType("RootedTraceableBox", declType)
+
+        # Changed for Sanderling: they can also be null, in a sequence. Servo did not know that.
+        if type.nullable():
+            declType = CGTemplatedType("Option", declType)
 
         template = fromJSValTemplate("()", failOrPropagate, exceptionCode)
 
@@ -3082,6 +3092,8 @@ def DomTypes(
                 valuetype = fixupInterfaceTypeReferences(
                     getRetvalDeclarationForType(iterableDecl.valueType, descriptor).define()
                 )
+                # This file imports nothing of the engine.
+                valuetype = valuetype.replace("*mut JSObject", "*mut js::jsapi::JSObject")
                 traits += [f"crate::like::Maplike<Key={keytype}, Value={valuetype}>"]
             if iterableDecl.isSetlike():
                 keytype = fixupInterfaceTypeReferences(
@@ -3491,6 +3503,7 @@ class CGWrapMethod(CGAbstractMethod):
                     proxy_handler: {proxy_handler},
                     class: {c},
                     proto_object_fn: {proto_object_fn},
+                    proto_index: PrototypeList::ID::{MakeNativeName(self.descriptor.name)} as usize,
                     has_legacy_unforgeable_members: {python_bool_to_rust(self.descriptor.hasLegacyUnforgeableMembers)},
                 }};
 
@@ -4963,7 +4976,8 @@ class CGMethodPromiseWrapper(CGAbstractExternMethod):
             let cx = &mut cx;
             return exception_to_promise(cx, (*args).rval());
             """,
-                methodName=self.method.identifier.name,
+                # Sanderling: also right for keywords, as `match` is a method of caches.
+                methodName=CGDictionary.makeMemberName(self.method.identifier.name),
                 args=", ".join(arg.name for arg in self.args),
             )
         )
@@ -8727,6 +8741,9 @@ def getTracingConversion(type: IDLType, resolvedType: str) -> tuple[str, str | N
     elif type.isSequence():
         tracedType, conversionCode = getTracingConversion(innerContainerType(type), resolvedType)
         if conversionCode is not None:
+            # Changed for Sanderling: what is in it can be null.
+            if innerContainerType(type).nullable():
+                conversionCode = f".map(|val| val{conversionCode})"
             return (tracedType, f".into_iter().map(|val| val{conversionCode}).collect()")
 
     elif type.isGeckoInterface():

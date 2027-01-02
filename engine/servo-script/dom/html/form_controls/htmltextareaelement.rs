@@ -12,6 +12,7 @@ use embedder_traits::{EmbedderControlRequest, InputMethodRequest, InputMethodTyp
 use html5ever::{LocalName, Prefix, local_name, ns};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
+use layout_api::AccessibilityDamage;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::SelectionBinding::SelectionMethods;
 use script_bindings::domstring::TracedDOMString;
@@ -27,14 +28,15 @@ use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::characterdata::CharacterData;
 use crate::dom::document::Document;
 use crate::dom::document_embedder_controls::ControlElement;
 use crate::dom::element::attributes::storage::AttrRef;
+use crate::dom::element::directionality::is_text_right_to_left;
 use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::event::Event;
 use crate::dom::event::event::{EventBubbles, EventCancelable, EventComposed};
 use crate::dom::eventtarget::EventTarget;
-use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
 use crate::dom::html::form_controls::input_type::text_input_widget::TextInputWidget;
 use crate::dom::html::form_controls::text_control::TextControlElement;
 use crate::dom::html::form_controls::text_input::{KeyReaction, Lines, TextInput};
@@ -72,6 +74,11 @@ pub(crate) struct HTMLTextAreaElement {
 }
 
 impl LayoutDom<'_, HTMLTextAreaElement> {
+    /// Added for Sanderling.
+    pub(crate) fn value_for_accessibility(self) -> String {
+        String::from(self.unsafe_get().text_input.borrow().get_content())
+    }
+
     pub(crate) fn selection_for_layout(self) -> Option<RangeAny<Utf32CodeUnits>> {
         let element = self.unsafe_get();
         let text_input = element.text_input.borrow();
@@ -155,9 +162,16 @@ impl HTMLTextAreaElement {
         )
     }
 
-    pub(crate) fn auto_directionality(&self) -> String {
-        let value: String = String::from(self.Value());
-        HTMLInputElement::directionality_from_value(&value)
+    /// Sanderling: for `dir=auto`.
+    pub(crate) fn is_value_right_to_left(&self) -> bool {
+        is_text_right_to_left(&self.Value().str()).unwrap_or(false)
+    }
+
+    fn update_direction_after_change(&self, no_gc: &NoGC) {
+        let element = self.upcast::<Element>();
+        if element.state().intersects(ElementState::DIR_STATES) {
+            element.update_own_direction(no_gc);
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#concept-fe-mutable>
@@ -293,6 +307,10 @@ impl TextControlElement for HTMLTextAreaElement {
         self.maybe_update_shared_selection();
     }
 
+    fn value_character_data(&self) -> Option<DomRoot<CharacterData>> {
+        self.text_input_widget.borrow().value_character_data()
+    }
+
     fn maybe_update_shared_selection(&self) {
         let selection = {
             let mut text_input = self.text_input.borrow_mut();
@@ -304,6 +322,8 @@ impl TextControlElement for HTMLTextAreaElement {
                 return;
             }
 
+            self.upcast::<Node>()
+                .note_for_accessibility(AccessibilityDamage::Node);
             if !range_remained_equal {
                 // https://w3c.github.io/selection-api/#selectionchange-event
                 // > When an input or textarea element provide a text selection and its selection changes
@@ -343,6 +363,7 @@ impl TextControlElement for HTMLTextAreaElement {
     }
 
     fn handle_text_content_changed(&self, cx: &mut JSContext) {
+        self.update_direction_after_change(cx.no_gc());
         self.update_related_validity_states(cx);
 
         let placeholder_shown =
@@ -376,6 +397,14 @@ impl TextControlElement for HTMLTextAreaElement {
 }
 
 impl HTMLTextAreaElementMethods<crate::DomTypeHolder> for HTMLTextAreaElement {
+    /// <https://html.spec.whatwg.org/multipage/#dom-fe-autocomplete>
+    fn Autocomplete(&self) -> DOMString {
+        crate::dom::html::typing_hints::autocomplete(self.upcast())
+    }
+
+    // https://html.spec.whatwg.org/multipage/#dom-fe-autocomplete
+    make_setter!(SetAutocomplete, "autocomplete");
+
     // TODO A few of these attributes have default values and additional
     // constraints
 
@@ -793,6 +822,7 @@ impl VirtualMethods for HTMLTextAreaElement {
         el.text_input
             .safe_borrow_mut(cx.no_gc())
             .clone_content_from(&self.text_input.borrow());
+        el.update_direction_after_change(cx.no_gc());
         el.update_related_validity_states(cx);
     }
 

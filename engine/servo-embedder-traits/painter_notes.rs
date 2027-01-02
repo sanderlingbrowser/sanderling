@@ -25,6 +25,21 @@ pub enum PainterNote {
     RemoveTransforms(PipelineId),
 }
 
+impl PainterNote {
+    /// The page that it is about.
+    pub fn page(&self) -> PipelineId {
+        match self {
+            Self::BlockingWheel(page) |
+            Self::SetOpacities(page, _) |
+            Self::UpdateOpacities(page, _) |
+            Self::RemoveOpacities(page) |
+            Self::SetTransforms(page, _) |
+            Self::UpdateTransforms(page, _) |
+            Self::RemoveTransforms(page) => *page,
+        }
+    }
+}
+
 /// Only set in a content process.
 static SENDER: OnceLock<Mutex<Sender>> = OnceLock::new();
 

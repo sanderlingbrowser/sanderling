@@ -26,11 +26,11 @@ cargo run --release -- https://servo.org
 
 `packaging/linux/package.py` makes an AppImage, a `.deb`, an `.rpm` and a plain archive, and says how. The program needs at least the glibc of the system it was built on, so packages for others are built on Ubuntu 22.04.
 
-Sanderling runs on Wayland and X11. When it is started again, the window that is open gets a new tab. Two things differ from Windows: cookies are not encrypted on disk, and extensions also load from the folder `extensions` in the data folder, `~/.local/share/sanderling`.
+Sanderling runs on Wayland and X11. When it is started again, the window that is open gets a new tab. Two things differ from Windows: cookies and other data are encrypted on disk only if the desktop has a keyring, and extensions also load from the folder `extensions` in the data folder, `~/.local/share/sanderling`.
 
 ## Building on macOS
 
-You need a Mac with Apple silicon, macOS 12 or later, Xcode's command line tools, CMake and rustup. `packaging/macos/package.py` makes the app; `.github/workflows/mac.yml` has the exact steps.
+You need a Mac with macOS 12 or later, Xcode's command line tools, CMake and rustup. `packaging/macos/package.py` makes the app for the kind of processor that the Mac has; `.github/workflows/mac.yml` has the exact steps.
 
 ## Building as for the downloads
 

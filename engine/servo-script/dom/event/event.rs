@@ -43,6 +43,7 @@ use crate::dom::document::Document;
 use crate::dom::element::Element;
 use crate::dom::eventtarget::{EventListeners, EventTarget, ListenerPhase};
 use crate::dom::focusevent::FocusEvent;
+use crate::event_loop::recording::{self, Kind};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::form_controls::htmlinputelement::InputActivationState;
 use crate::dom::html::htmllabelelement::HTMLLabelElement;
@@ -332,6 +333,16 @@ impl Event {
             }
         }
 
+        // Sanderling: animations of drawings can begin with an event.
+        if let Some(node) = target.downcast::<Node>() {
+            node.owner_doc().animation_manager().drawings().hear_of_event(
+                cx,
+                node,
+                &self.type_(),
+                self.bubbles.get(),
+            );
+        }
+
         let mut target = DomRoot::from_ref(target);
 
         // Save the original dispatch target. Keyboard default actions need the
@@ -431,7 +442,47 @@ impl Event {
             let mut slot_in_closed_tree = false;
 
             // Step 6.8. Let parent be the result of invoking target’s get the parent with event.
-            let mut parent_or_none = target.get_the_parent(self);
+            //
+            // Sanderling: from a node that is in its document and in no shadow tree the path leads straight up, and what
+            // step 6.9 asks about each ancestor is known beforehand: there is nothing to retarget, and the root is the
+            // document. Only the document itself and a node that a shadow tree shows in a slot go through step 6.9.
+            let mut parent_or_none = match target.downcast::<Node>() {
+                Some(node)
+                    if event_related_target.is_none() &&
+                        slottable.is_none() &&
+                        node.is_connected() &&
+                        !node.is_in_a_shadow_tree() &&
+                        !node.is::<Document>() =>
+                {
+                    let no_gc = cx.no_gc();
+                    let mut path = self.path.borrow_mut();
+                    let mut next = node.get_parent_node_unrooted(no_gc);
+                    while let Some(parent) = &next &&
+                        !parent.is::<Document>() &&
+                        parent.assigned_slot_unrooted(no_gc).is_none()
+                    {
+                        if is_activation_event &&
+                            activation_target.is_none() &&
+                            self.bubbles.get() &&
+                            let Some(element) = parent.downcast::<Element>() &&
+                            element.as_maybe_activatable().is_some()
+                        {
+                            activation_target = Some(DomRoot::from_ref(element));
+                        }
+                        path.push(EventPathSegment {
+                            invocation_target: Dom::from_ref(parent.upcast::<EventTarget>()),
+                            shadow_adjusted_target: None,
+                            related_target: None,
+                            invocation_target_in_shadow_tree: false,
+                            root_of_closed_tree: false,
+                            slot_in_closed_tree: false,
+                        });
+                        next = parent.get_parent_node_unrooted(no_gc);
+                    }
+                    next.map(|node| DomRoot::from_ref(node.upcast::<EventTarget>()))
+                },
+                _ => target.get_the_parent(self),
+            };
             let mut done = false;
 
             let target_root_of = |target: &EventTarget| {
@@ -616,7 +667,7 @@ impl Event {
             // per-segment backward scan which made dispatch O(path^2) into O(path). Indices
             // keep this free of unrooted GC pointers: the targets stay reachable through the
             // traced `self.path`.
-            let target_indices: SmallVec<[usize; EVENT_PATH_INLINE_CAPACITY]> = {
+            let target_indices: SmallVec<[usize; 4 * EVENT_PATH_INLINE_CAPACITY]> = {
                 let path = self.path.borrow();
                 let mut current = 0;
                 let mut indices = SmallVec::with_capacity(path.len());
@@ -629,8 +680,18 @@ impl Event {
                 indices
             };
 
+            // Sanderling: most of a path has no listeners, and then nothing can see what "invoke" sets before it looks for
+            // them. Only what the last one sets stays: this is its place in the path if it was passed over.
+            let mut passed_over = None;
+
             // Step 6.13. For each struct in event’s path, in reverse order:
             for (index, segment) in self.path.borrow().iter().enumerate().rev() {
+                if !segment.invocation_target.has_handlers() {
+                    passed_over = Some(index);
+                    continue;
+                }
+                passed_over = None;
+
                 // Step 6.13.1. If struct’s shadow-adjusted target is non-null, then set event’s
                 // eventPhase attribute to AT_TARGET.
                 if segment.shadow_adjusted_target.is_some() {
@@ -671,6 +732,12 @@ impl Event {
                     self.phase.set(EventPhase::Bubbling);
                 }
 
+                if !segment.invocation_target.has_handlers() {
+                    passed_over = Some(index);
+                    continue;
+                }
+                passed_over = None;
+
                 // Step 6.14.3. Invoke with struct, event, "bubbling", and legacyOutputDidListenersThrowFlag if given.
                 invoke(
                     cx,
@@ -681,6 +748,10 @@ impl Event {
                     timeline_window.as_deref(),
                     legacy_output_did_listeners_throw,
                 );
+            }
+
+            if let Some(index) = passed_over {
+                set_targets(&self.path.borrow()[index], target_indices[index], self);
             }
         }
 
@@ -915,6 +986,11 @@ impl Event {
         };
 
         &*target_node.GetRootNode(&GetRootNodeOptions::empty()) != shadow_root.upcast::<Node>()
+    }
+
+    /// Added for Sanderling: sets the canceled flag, also if a listener could not.
+    pub(crate) fn cancel(&self) {
+        self.set_flags(EventFlags::Canceled);
     }
 
     /// <https://dom.spec.whatwg.org/#set-the-canceled-flag>
@@ -1342,16 +1418,8 @@ impl TaskOnce for SimpleEventTask {
     }
 }
 
-/// <https://dom.spec.whatwg.org/#concept-event-listener-invoke>
-fn invoke(
-    cx: &mut JSContext,
-    segment: &EventPathSegment,
-    resolved_target_index: usize,
-    event: &Event,
-    phase: ListenerPhase,
-    timeline_window: Option<&Window>,
-    legacy_output_did_listeners_throw: Option<&Cell<bool>>,
-) {
+/// The first two steps of [`invoke`].
+fn set_targets(segment: &EventPathSegment, resolved_target_index: usize, event: &Event) {
     // Step 1. Set event’s target to the shadow-adjusted target of the last struct in event’s path,
     // that is either struct or preceding struct, whose shadow-adjusted target is non-null.
     event.target.set(
@@ -1362,6 +1430,20 @@ fn invoke(
 
     // Step 2. Set event’s relatedTarget to struct’s relatedTarget.
     event.related_target.set(segment.related_target.as_deref());
+}
+
+/// <https://dom.spec.whatwg.org/#concept-event-listener-invoke>
+fn invoke(
+    cx: &mut JSContext,
+    segment: &EventPathSegment,
+    resolved_target_index: usize,
+    event: &Event,
+    phase: ListenerPhase,
+    timeline_window: Option<&Window>,
+    legacy_output_did_listeners_throw: Option<&Cell<bool>>,
+) {
+    // Step 1 and 2.
+    set_targets(segment, resolved_target_index, event);
 
     // TODO: Set event’s touch target list to struct’s touch target list.
 
@@ -1374,7 +1456,7 @@ fn invoke(
     event.current_target.set(Some(&segment.invocation_target));
 
     // Step 6. Let listeners be a clone of event’s currentTarget attribute value’s event listener list.
-    rooted!(&in(cx) let listeners = segment.invocation_target.get_listeners_for(&event.type_()));
+    rooted!(&in(cx) let listeners = segment.invocation_target.get_listeners_for(&event.type_.borrow()));
 
     // Step 7. Let invocationTargetInShadowTree be struct’s invocation-target-in-shadow-tree.
     let invocation_target_in_shadow_tree = segment.invocation_target_in_shadow_tree;
@@ -1506,6 +1588,7 @@ fn inner_invoke(
         //     Step 2.10.2 Set legacyOutputDidListenersThrowFlag if given.
         #[cfg(feature = "devtools")]
         let marker = TimelineMarker::start("DOMEvent".to_owned());
+        let _note = recording::note(Kind::Event, || (event.type_().to_string(), String::new()));
         if compiled_listener
             .call_or_handle_event(cx, &event_target, event, ExceptionHandling::Report)
             .is_err() &&

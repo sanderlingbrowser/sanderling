@@ -151,24 +151,43 @@ impl DOMTokenListMethods<crate::DomTypeHolder> for DOMTokenList {
 
     /// <https://dom.spec.whatwg.org/#dom-domtokenlist-toggle>
     fn Toggle(&self, cx: &mut JSContext, token: DOMString, force: Option<bool>) -> Fallible<bool> {
-        let mut atoms = self.element.get_tokenlist_attribute(&self.local_name);
         let token = self.check_token_exceptions(&token)?;
-        match atoms.iter().position(|atom| *atom == token) {
-            Some(index) => match force {
-                Some(true) => Ok(true),
-                _ => {
-                    atoms.remove(index);
-                    self.perform_update_steps(cx, atoms);
-                    Ok(false)
-                },
+        // Sanderling: inspect tokens in-place to short-circuit no-op toggles without cloning `Vec<Atom>`.
+        enum Action {
+            Return(bool),
+            Remove(Vec<Atom>, usize),
+            Push(Vec<Atom>),
+        }
+        let action = self
+            .element
+            .with_tokenlist_attribute(&self.local_name, |tokens| {
+                match tokens.iter().position(|atom| *atom == token) {
+                    Some(index) => match force {
+                        Some(true) => Action::Return(true),
+                        _ => Action::Remove(tokens.to_vec(), index),
+                    },
+                    None => match force {
+                        Some(false) => Action::Return(false),
+                        _ => Action::Push(tokens.to_vec()),
+                    },
+                }
+            })
+            .unwrap_or_else(|| match force {
+                Some(false) => Action::Return(false),
+                _ => Action::Push(Vec::new()),
+            });
+
+        match action {
+            Action::Return(result) => Ok(result),
+            Action::Remove(mut atoms, index) => {
+                atoms.remove(index);
+                self.perform_update_steps(cx, atoms);
+                Ok(false)
             },
-            None => match force {
-                Some(false) => Ok(false),
-                _ => {
-                    atoms.push(token);
-                    self.perform_update_steps(cx, atoms);
-                    Ok(true)
-                },
+            Action::Push(mut atoms) => {
+                atoms.push(token);
+                self.perform_update_steps(cx, atoms);
+                Ok(true)
             },
         }
     }
@@ -203,38 +222,46 @@ impl DOMTokenListMethods<crate::DomTypeHolder> for DOMTokenList {
         }
         // Steps 3-4.
         let token = Atom::from(token);
+        // Sanderling: check membership in-place to avoid cloning `Vec<Atom>` on no-op replace.
+        let Some((mut atoms, pos)) = self
+            .element
+            .with_tokenlist_attribute(&self.local_name, |tokens| {
+                tokens
+                    .iter()
+                    .position(|atom| *atom == token)
+                    .map(|pos| (tokens.to_vec(), pos))
+            })
+            .flatten()
+        else {
+            return Ok(false);
+        };
         let new_token = Atom::from(new_token);
-        let mut atoms = self.element.get_tokenlist_attribute(&self.local_name);
-        let mut result = false;
-        if let Some(pos) = atoms.iter().position(|atom| *atom == token) {
-            match atoms.iter().position(|atom| *atom == new_token) {
-                Some(redundant_pos) if redundant_pos > pos => {
-                    // The replacement is already in the list, later,
-                    // so we perform the replacement and remove the
-                    // later copy.
-                    atoms[pos] = new_token;
-                    atoms.remove(redundant_pos);
-                },
-                Some(redundant_pos) if redundant_pos < pos => {
-                    // The replacement is already in the list, earlier,
-                    // so we remove the index where we'd be putting the
-                    // later copy.
-                    atoms.remove(pos);
-                },
-                Some(_) => {
-                    // Else we are replacing the token with itself, nothing to change
-                },
-                None => {
-                    // The replacement is not in the list already
-                    atoms[pos] = new_token;
-                },
-            }
-
-            // Step 5.
-            self.perform_update_steps(cx, atoms);
-            result = true;
+        match atoms.iter().position(|atom| *atom == new_token) {
+            Some(redundant_pos) if redundant_pos > pos => {
+                // The replacement is already in the list, later,
+                // so we perform the replacement and remove the
+                // later copy.
+                atoms[pos] = new_token;
+                atoms.remove(redundant_pos);
+            },
+            Some(redundant_pos) if redundant_pos < pos => {
+                // The replacement is already in the list, earlier,
+                // so we remove the index where we'd be putting the
+                // later copy.
+                atoms.remove(pos);
+            },
+            Some(_) => {
+                // Else we are replacing the token with itself, nothing to change
+            },
+            None => {
+                // The replacement is not in the list already
+                atoms[pos] = new_token;
+            },
         }
-        Ok(result)
+
+        // Step 5.
+        self.perform_update_steps(cx, atoms);
+        Ok(true)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-domtokenlist-supports>

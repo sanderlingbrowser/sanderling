@@ -10,6 +10,7 @@ use std::sync::{Arc, PoisonError, RwLock, Weak};
 
 use cookie::Cookie;
 use net_traits::CookieSource;
+use net_traits::cookie_context::CookiePartition;
 use servo_url::ServoUrl;
 
 use crate::cookie::ServoCookie;
@@ -21,6 +22,8 @@ pub struct StoredCookie {
     pub cookie: Cookie<'static>,
     /// Whether only the domain itself gets it, and not those below it.
     pub host_only: bool,
+    /// For one with `Partitioned`, the frames that it is for. Only `all_cookies` returns such.
+    pub partition: Option<CookiePartition>,
 }
 
 #[derive(Clone, Debug)]
@@ -116,7 +119,64 @@ pub fn remove(url: &ServoUrl, name: &str) -> bool {
     state().is_some_and(|state| state.cookie_jar.write().remove_for_url(url, name))
 }
 
-fn state() -> Option<Arc<HttpState>> {
+/// For the developer tools: also those with `Partitioned`, for all frames. With an address, only
+/// those that requests to it can have.
+pub fn all_cookies(url: Option<&ServoUrl>) -> Vec<StoredCookie> {
+    let Some(state) = state() else {
+        return Vec::new();
+    };
+    let mut jar = state.cookie_jar.write();
+    jar.remove_all_expired_cookies();
+    let is_for = |cookie: &&ServoCookie| {
+        url.is_none_or(|url| cookie.appropriate_for_url(url, CookieSource::HTTP))
+    };
+    let cookies = jar.all_with_partitions().into_iter().filter(is_for);
+    cookies.map(StoredCookie::from).collect()
+}
+
+/// The same as `set`, for these frames if there is a partition. Also false if the cookie may not
+/// take the place of another.
+pub fn set_in(
+    url: &ServoUrl,
+    cookie: Cookie<'static>,
+    partition: Option<CookiePartition>,
+) -> bool {
+    let Some(state) = state() else {
+        return false;
+    };
+    let Some(mut cookie) = ServoCookie::new_wrapped(cookie, url, CookieSource::HTTP) else {
+        return false;
+    };
+    cookie.partition = partition;
+    let wanted = cookie.clone();
+    let mut jar = state.cookie_jar.write();
+    jar.push(cookie, url, CookieSource::HTTP);
+    let is_there = jar.all_with_partitions().into_iter().any(|other| {
+        other.cookie == wanted.cookie
+            && other.cookie.same_site() == wanted.cookie.same_site()
+            && other.partition == wanted.partition
+    });
+    // One whose end has passed only takes away another.
+    let is_over = (wanted.expiry_time).is_some_and(|end| end <= std::time::SystemTime::now());
+    is_there || is_over
+}
+
+/// Removes those that `is_meant` returns true for, by the cookie and its partition. With an address,
+/// only those that requests to it can have. Returns how many there were.
+pub fn remove_all(
+    url: Option<&ServoUrl>,
+    is_meant: impl Fn(&Cookie<'static>, Option<&CookiePartition>) -> bool,
+) -> usize {
+    let Some(state) = state() else {
+        return 0;
+    };
+    state.cookie_jar.write().remove_where(|cookie| {
+        is_meant(&cookie.cookie, cookie.partition.as_ref())
+            && url.is_none_or(|url| cookie.appropriate_for_url(url, CookieSource::HTTP))
+    })
+}
+
+pub(crate) fn state() -> Option<Arc<HttpState>> {
     STATE
         .read()
         .unwrap_or_else(PoisonError::into_inner)
@@ -128,6 +188,7 @@ impl From<&ServoCookie> for StoredCookie {
         Self {
             cookie: cookie.cookie.clone(),
             host_only: cookie.host_only,
+            partition: cookie.partition.clone(),
         }
     }
 }

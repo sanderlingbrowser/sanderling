@@ -130,6 +130,11 @@ fn labels() {
     // The caret blinks there, and goes with the focus.
     browser.wait_until(|| page.has_caret.get());
     assert_eq!(browser.click(20.0, 60.0), "far");
+    // On a slow machine a picture from before the click can still be on its way.
+    let is_drawn = Rc::new(Cell::new(false));
+    let slot = is_drawn.clone();
+    browser.webview.take_screenshot(None, move |_| slot.set(true));
+    browser.wait_until(|| is_drawn.get());
     let end = Instant::now() + Duration::from_millis(1500);
     browser.wait_until(|| !page.has_caret.get());
     browser.wait_until(|| {

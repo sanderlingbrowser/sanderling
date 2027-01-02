@@ -4,25 +4,38 @@
 
 use dom_struct::dom_struct;
 use js::rust::HandleObject;
+use sanderling_media::Tracks;
 use script_bindings::cell::{DomRefCell, Ref};
 use script_bindings::reflector::reflect_dom_object_with_proto;
 use servo_media::streams::MediaStreamType;
-use servo_media::streams::registry::MediaStreamId;
+use stylo_atoms::Atom;
 
 use crate::dom::bindings::codegen::Bindings::MediaStreamBinding::MediaStreamMethods;
+use crate::dom::bindings::codegen::Bindings::MediaStreamTrackBinding::MediaStreamTrackMethods;
 use crate::dom::bindings::error::Fallible;
+use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::event::Event;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::media::mediastreamtrack::MediaStreamTrack;
+use crate::dom::mediarecorder::MediaRecorder;
+use crate::dom::mediastreamtrackevent::MediaStreamTrackEvent;
 use crate::dom::window::Window;
 
 #[dom_struct]
 pub(crate) struct MediaStream {
     eventtarget: EventTarget,
     tracks: DomRefCell<Vec<Dom<MediaStreamTrack>>>,
+    /// The same for those who play or record it.
+    #[no_trace]
+    #[ignore_malloc_size_of = "is in sanderling-media"]
+    live: Tracks,
+    /// Those that record it, and fail when a track comes or goes.
+    recorders: DomRefCell<Vec<Dom<MediaRecorder>>>,
+    id: String,
 }
 
 impl MediaStream {
@@ -30,6 +43,9 @@ impl MediaStream {
         MediaStream {
             eventtarget: EventTarget::new_inherited(),
             tracks: DomRefCell::new(vec![]),
+            live: Tracks::default(),
+            recorders: DomRefCell::new(vec![]),
+            id: uuid::Uuid::new_v4().to_string(),
         }
     }
 
@@ -48,24 +64,68 @@ impl MediaStream {
         reflect_dom_object_with_proto(cx, Box::new(MediaStream::new_inherited()), global, proto)
     }
 
-    pub(crate) fn new_single(
+    /// Of a call: the other side has chosen the id.
+    pub(crate) fn new_with_id(
         cx: &mut js::context::JSContext,
         global: &GlobalScope,
-        id: MediaStreamId,
-        ty: MediaStreamType,
+        id: String,
     ) -> DomRoot<MediaStream> {
-        let this = Self::new(cx, global);
-        let track = MediaStreamTrack::new(cx, global, id, ty);
-        this.AddTrack(&track);
-        this
+        let mut stream = MediaStream::new_inherited();
+        stream.id = id;
+        reflect_dom_object_with_proto(cx, Box::new(stream), global, None)
     }
 
     pub(crate) fn get_tracks(&self) -> Ref<'_, [Dom<MediaStreamTrack>]> {
         Ref::map(self.tracks.borrow(), |tracks| &**tracks)
     }
 
+    pub(crate) fn live(&self) -> &Tracks {
+        &self.live
+    }
+
+    pub(crate) fn add_recorder(&self, recorder: &MediaRecorder) {
+        let mut recorders = self.recorders.borrow_mut();
+        recorders.retain(|other| *other != recorder && other.is_active());
+        recorders.push(Dom::from_ref(recorder));
+    }
+
+    fn tracks_changed(&self) {
+        let tracks = self.tracks.borrow();
+        self.live.set(tracks.iter().map(|track| track.stream_track().clone()).collect());
+        drop(tracks);
+        self.recorders.borrow_mut().retain(|recorder| recorder.tracks_changed());
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// As when the browser does it, and not the page: it is told.
+    pub(crate) fn track_came(&self, cx: &mut js::context::JSContext, track: &MediaStreamTrack) {
+        if !self.tracks.borrow().iter().any(|x| x == &track) {
+            self.add_track(track);
+            self.tell(cx, atom!("addtrack"), track);
+        }
+    }
+
+    /// The same if one goes.
+    pub(crate) fn track_went(&self, cx: &mut js::context::JSContext, track: &MediaStreamTrack) {
+        if self.tracks.borrow().iter().any(|x| x == &track) {
+            self.RemoveTrack(track);
+            self.tell(cx, atom!("removetrack"), track);
+        }
+    }
+
+    fn tell(&self, cx: &mut js::context::JSContext, name: Atom, track: &MediaStreamTrack) {
+        if let Some(window) = self.global().downcast::<Window>() {
+            let event = MediaStreamTrackEvent::new(cx, window, name, false, false, track);
+            event.upcast::<Event>().fire(cx, self.upcast::<EventTarget>());
+        }
+    }
+
     pub(crate) fn add_track(&self, track: &MediaStreamTrack) {
-        self.tracks.borrow_mut().push(Dom::from_ref(track))
+        self.tracks.borrow_mut().push(Dom::from_ref(track));
+        self.tracks_changed();
     }
 }
 
@@ -86,7 +146,11 @@ impl MediaStreamMethods<crate::DomTypeHolder> for MediaStream {
         proto: Option<HandleObject>,
         stream: &MediaStream,
     ) -> Fallible<DomRoot<MediaStream>> {
-        Ok(stream.clone_with_proto(cx, proto))
+        let new = MediaStream::new_with_proto(cx, &stream.global(), proto);
+        for track in stream.GetTracks() {
+            new.add_track(&track);
+        }
+        Ok(new)
     }
 
     /// <https://w3c.github.io/mediacapture-main/#dom-mediastream-constructor>
@@ -139,7 +203,7 @@ impl MediaStreamMethods<crate::DomTypeHolder> for MediaStream {
         self.tracks
             .borrow()
             .iter()
-            .find(|x| x.id().id().to_string() == id)
+            .find(|x| x.Id() == id)
             .map(|x| DomRoot::from_ref(&**x))
     }
 
@@ -155,24 +219,31 @@ impl MediaStreamMethods<crate::DomTypeHolder> for MediaStream {
 
     /// <https://w3c.github.io/mediacapture-main/#dom-mediastream-removetrack>
     fn RemoveTrack(&self, track: &MediaStreamTrack) {
+        let count = self.tracks.borrow().len();
         self.tracks.borrow_mut().retain(|x| *x != track);
+        if self.tracks.borrow().len() != count {
+            self.tracks_changed();
+        }
     }
+
+    /// <https://w3c.github.io/mediacapture-main/#dom-mediastream-id>
+    fn Id(&self) -> DOMString {
+        self.id.as_str().into()
+    }
+
+    /// <https://w3c.github.io/mediacapture-main/#dom-mediastream-active>
+    fn Active(&self) -> bool {
+        self.tracks.borrow().iter().any(|track| !track.has_ended())
+    }
+
+    event_handler!(addtrack, GetOnaddtrack, SetOnaddtrack);
+    event_handler!(removetrack, GetOnremovetrack, SetOnremovetrack);
 
     /// <https://w3c.github.io/mediacapture-main/#dom-mediastream-clone>
     fn Clone(&self, cx: &mut js::context::JSContext) -> DomRoot<MediaStream> {
-        self.clone_with_proto(cx, None)
-    }
-}
-
-impl MediaStream {
-    fn clone_with_proto(
-        &self,
-        cx: &mut js::context::JSContext,
-        proto: Option<HandleObject>,
-    ) -> DomRoot<MediaStream> {
-        let new = MediaStream::new_with_proto(cx, &self.global(), proto);
-        for track in &*self.tracks.borrow() {
-            new.add_track(track)
+        let new = MediaStream::new(cx, &self.global());
+        for track in self.GetTracks() {
+            new.add_track(&track.Clone(cx));
         }
         new
     }

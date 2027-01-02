@@ -387,9 +387,55 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
     ///
     /// <https://lists.w3.org/Archives/Public/www-style/2017Mar/0045.html>
     /// <https://github.com/servo/servo/issues/15754>
-    fn adjust_for_writing_mode(&mut self, layout_parent_style: &ComputedValues) {
+    fn adjust_for_writing_mode<E>(
+        &mut self,
+        layout_parent_style: &ComputedValues,
+        element: Option<E>,
+    ) where
+        E: TElement,
+    {
         let our_writing_mode = *self.style.get_inherited_box().get_writing_mode();
         let parent_writing_mode = *layout_parent_style.get_inherited_box().get_writing_mode();
+
+        // Added for Sanderling: the initial containing block and the root element take the writing
+        // mode of the <body>, or else that of the root element, unless these are containers.
+        // <https://drafts.csswg.org/css-writing-modes/#principal-flow>
+        let shares_its_writing_mode = self.style.pseudo.is_none()
+            && element.is_some_and(|element| {
+                element.is_root()
+                    || element.is_html_document_body_element()
+                        && [self.style.get_box(), layout_parent_style.get_box()]
+                            .iter()
+                            .all(|style| style.container_type.is_empty())
+            });
+        // The rows of a table have the writing mode of the table, whatever their style says. So a cell
+        // is to be compared with the table.
+        let parent_is_row = matches!(
+            layout_parent_style.get_box().slow_clone_display(),
+            Display::TableRow
+                | Display::TableRowGroup
+                | Display::TableHeaderGroup
+                | Display::TableFooterGroup
+        );
+        let parent_flags = match parent_is_row {
+            true => layout_parent_style.flags,
+            false => ComputedValueFlags::empty(),
+        };
+        if !shares_its_writing_mode {
+            if our_writing_mode != parent_writing_mode
+                || parent_flags.contains(ComputedValueFlags::HAS_OTHER_WRITING_MODE_THAN_PARENT)
+            {
+                self.style
+                    .add_flags(ComputedValueFlags::HAS_OTHER_WRITING_MODE_THAN_PARENT);
+            }
+            if (self.style.writing_mode.is_vertical()
+                != layout_parent_style.writing_mode.is_vertical())
+                != parent_flags.contains(ComputedValueFlags::IS_ORTHOGONAL_TO_PARENT)
+            {
+                self.style
+                    .add_flags(ComputedValueFlags::IS_ORTHOGONAL_TO_PARENT);
+            }
+        }
 
         if our_writing_mode != parent_writing_mode
             && *self.style.get_box().get_display() == Display::Inline
@@ -1046,6 +1092,71 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         }
     }
 
+    /// Sanderling: a checkbox beside a long text in a flexbox does not get smaller, unless the page
+    /// draws it. Others have contents of a certain size for that.
+    #[cfg(feature = "servo")]
+    fn adjust_for_native_widget(&mut self, layout_parent_style: &ComputedValues) {
+        use crate::properties::longhands::appearance::computed_value::T as Appearance;
+        use crate::values::computed::{NativeWidget, Size};
+        let box_style = self.style.get_box();
+        if matches!(
+            box_style.slow_clone__servo_native_widget(),
+            NativeWidget::None | NativeWidget::Accent
+        ) || box_style.slow_clone_appearance() == Appearance::None ||
+            !layout_parent_style.get_box().get_display().is_item_container()
+        {
+            return;
+        }
+        // One with a width in percent makes room for what is beside it.
+        let position = self.style.get_position();
+        let depends_on_flexbox = match position.slow_clone_width() {
+            Size::LengthPercentage(width) => width.0.has_percentage(),
+            _ => false,
+        };
+        if position.slow_clone_min_width().is_auto() && !depends_on_flexbox {
+            self.style.mutate_position().set_flex_shrink(0.0.into());
+        }
+    }
+
+    /// Sanderling: a `<select>` with `appearance: none` has no arrow. The arrow is the only `<span>` in
+    /// the shadow tree that the browser gives it, and inherits `appearance`.
+    #[cfg(feature = "servo")]
+    fn adjust_for_arrow_of_select<E>(&mut self, element: Option<E>)
+    where
+        E: TElement,
+    {
+        use crate::properties::longhands::appearance::computed_value::T as Appearance;
+        if self.style.pseudo.is_none()
+            && self.style.get_box().slow_clone_appearance() == Appearance::None
+            && let Some(element) = element
+            && *element.local_name() == *local_name!("span")
+            && element
+                .containing_shadow_host()
+                .is_some_and(|host| *host.local_name() == *local_name!("select"))
+        {
+            self.style.mutate_box().set_display(Display::None);
+        }
+    }
+
+    /// Added for Sanderling: only absolutely positioned elements have anchors. For others, layout never
+    /// sees an anchor function.
+    #[cfg(feature = "servo")]
+    fn adjust_for_missing_anchors(&mut self) {
+        use crate::servo::anchor_functions::{
+            NoAnchors, margin_has_anchor_functions, position_has_anchor_functions, resolve_margins,
+            resolve_position,
+        };
+        if self.style.is_absolutely_positioned() {
+            return;
+        }
+        if position_has_anchor_functions(self.style.get_position()) {
+            resolve_position(self.style.mutate_position(), &NoAnchors);
+        }
+        if margin_has_anchor_functions(self.style.get_margin()) {
+            resolve_margins(self.style.mutate_margin(), &NoAnchors);
+        }
+    }
+
     /// Adjusts the style to account for various fixups that don't fit naturally into the cascade.
     #[allow(unused_variables)]
     pub fn adjust<E>(
@@ -1086,10 +1197,16 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
             self.adjust_for_text_control_editing_root();
         }
         self.adjust_for_top_layer();
+        #[cfg(feature = "servo")]
+        self.adjust_for_arrow_of_select(element);
+        #[cfg(feature = "servo")]
+        self.adjust_for_native_widget(layout_parent_style);
         self.blockify_if_necessary(layout_parent_style, element);
         #[cfg(feature = "gecko")]
         self.adjust_for_webkit_line_clamp();
         self.adjust_for_position();
+        #[cfg(feature = "servo")]
+        self.adjust_for_missing_anchors();
         self.adjust_for_overflow();
         #[cfg(feature = "gecko")]
         {
@@ -1098,7 +1215,7 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         }
         self.adjust_for_justify_items();
         self.adjust_for_table_text_align();
-        self.adjust_for_writing_mode(layout_parent_style);
+        self.adjust_for_writing_mode(layout_parent_style, element);
         #[cfg(feature = "gecko")]
         self.adjust_for_ruby(element);
         self.adjust_for_appearance(element);

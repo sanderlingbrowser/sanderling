@@ -2,30 +2,35 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::Cell;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use dom_struct::dom_struct;
 use embedder_traits::{
-    EmbedderMsg, Notification as EmbedderNotification,
-    NotificationAction as EmbedderNotificationAction,
+    AllowOrDeny, EmbedderMsg, MOST_NOTIFICATION_ACTIONS, NotificationEvent, NotificationId,
+    NotificationInfo, NotificationTextDirection,
 };
 use js::context::JSContext;
 use js::jsapi::Heap;
-use js::jsval::JSVal;
-use js::rust::{HandleObject, MutableHandleValue};
+use js::jsval::{JSVal, NullValue, UndefinedValue};
+use js::rust::{HandleObject, HandleValue, MutableHandleValue};
 use net_traits::image_cache::{
     ImageCache, ImageCacheResponseMessage, ImageCacheResult, ImageLoadListener,
     ImageOrMetadataAvailable, ImageResponse, PendingImageId,
 };
 use net_traits::request::{Destination, RequestBuilder, RequestId};
 use net_traits::{FetchMetadata, FetchResponseMsg, NetworkError, ResourceFetchTiming};
+use parking_lot::Mutex;
 use pixels::RasterImage;
 use rustc_hash::FxHashSet;
 use script_bindings::cell::DomRefCell;
-use script_bindings::domstring::TracedDOMString;
 use script_bindings::reflector::reflect_dom_object_with_proto;
+use servo_base::generic_channel::{GenericCallback, SendError};
+use servo_base::id::ServiceWorkerRegistrationId;
+use servo_constellation_traits::StructuredSerializedData;
+use servo_constellation_traits::service_workers::{PersistentNotification, ServiceWorkerMessage};
 use servo_url::{ImmutableOrigin, ServoUrl};
 use uuid::Uuid;
 
@@ -35,72 +40,55 @@ use crate::dom::bindings::codegen::Bindings::NotificationBinding::{
     NotificationPermission, NotificationPermissionCallback,
 };
 use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::{
-    PermissionDescriptor, PermissionName, PermissionState, PermissionStatusMethods,
+    PermissionName, PermissionState,
 };
 use crate::dom::bindings::codegen::UnionTypes::UnsignedLongOrUnsignedLongSequence;
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
 use crate::dom::bindings::reflector::DomGlobal;
-use crate::dom::bindings::root::{Dom, DomRoot};
+use crate::dom::bindings::root::{AsHandleValue, DomRoot};
 use crate::dom::bindings::str::{DOMString, USVString};
-use crate::dom::bindings::utils::to_frozen_array;
+use crate::dom::bindings::structuredclone;
+use crate::dom::bindings::utils::{to_frozen_array, to_frozen_object};
 use crate::dom::csp::{GlobalCspReporting, Violation};
 use crate::dom::eventtarget::EventTarget;
+use crate::dom::exchange::EmptyAnswer;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::performanceresourcetiming::InitiatorType;
-use crate::dom::permissions::{PermissionAlgorithm, Permissions, descriptor_permission_state};
-use crate::dom::permissionstatus::PermissionStatus;
-use crate::dom::promise::{Promise, RootedPromise};
+use crate::dom::permissions::{
+    AsyncPermissionRequest, descriptor_permission_state, record_permission_request_result,
+    request_permission_to_use_async,
+};
+use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
 use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
-use crate::dom::serviceworkerregistration::ServiceWorkerRegistration;
 use crate::fetch::fetch::{RequestWithGlobalScope, create_a_potential_cors_request_with_claim};
 use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
 use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
-// TODO: Service Worker API (persistent notification)
-// https://notifications.spec.whatwg.org/#service-worker-api
 
 /// <https://notifications.spec.whatwg.org/#notifications>
+///
+/// Changed for Sanderling: shows, replaces and closes notifications, hears what the user does with
+/// them, and can belong to a service worker.
 #[dom_struct]
 pub(crate) struct Notification {
     eventtarget: EventTarget,
-    /// <https://notifications.spec.whatwg.org/#service-worker-registration>
-    serviceworker_registration: Option<Dom<ServiceWorkerRegistration>>,
-    /// <https://notifications.spec.whatwg.org/#concept-title>
-    title: TracedDOMString,
-    /// <https://notifications.spec.whatwg.org/#body>
-    body: TracedDOMString,
+    #[no_trace]
+    info: NotificationInfo,
     /// <https://notifications.spec.whatwg.org/#data>
     #[ignore_malloc_size_of = "mozjs"]
     data: Heap<JSVal>,
-    /// <https://notifications.spec.whatwg.org/#concept-direction>
-    dir: NotificationDirection,
-    /// <https://notifications.spec.whatwg.org/#image-url>
-    image: Option<USVString>,
-    /// <https://notifications.spec.whatwg.org/#icon-url>
-    icon: Option<USVString>,
-    /// <https://notifications.spec.whatwg.org/#badge-url>
-    badge: Option<USVString>,
-    /// <https://notifications.spec.whatwg.org/#concept-language>
-    lang: TracedDOMString,
-    /// <https://notifications.spec.whatwg.org/#silent-preference-flag>
-    silent: Option<bool>,
-    /// <https://notifications.spec.whatwg.org/#tag>
-    tag: TracedDOMString,
     /// <https://notifications.spec.whatwg.org/#concept-origin>
     #[no_trace] // ImmutableOrigin is not traceable
     origin: ImmutableOrigin,
-    /// <https://notifications.spec.whatwg.org/#vibration-pattern>
-    vibration_pattern: Vec<u32>,
-    /// <https://notifications.spec.whatwg.org/#timestamp>
-    timestamp: u64,
-    /// <https://notifications.spec.whatwg.org/#renotify-preference-flag>
-    renotify: bool,
-    /// <https://notifications.spec.whatwg.org/#require-interaction-preference-flag>
-    require_interaction: bool,
-    /// <https://notifications.spec.whatwg.org/#actions>
-    actions: Vec<Action>,
-    /// Pending image, icon, badge, action icon resource request's id
+    /// Whether it belongs to a service worker. Nothing is ever fired at it then.
+    ///
+    /// <https://notifications.spec.whatwg.org/#persistent-notification>
+    is_persistent: bool,
+    is_closed: Cell<bool>,
+    /// What is sent once the pictures have come, for one of a service worker.
+    wish: DomRefCell<Option<PersistentWish>>,
+    /// The pictures that are not there yet.
     #[no_trace] // RequestId is not traceable
     pending_request_ids: DomRefCell<FxHashSet<RequestId>>,
     /// <https://notifications.spec.whatwg.org/#image-resource>
@@ -111,234 +99,182 @@ pub(crate) struct Notification {
     #[conditional_malloc_size_of]
     #[no_trace]
     icon_resource: DomRefCell<Option<Arc<RasterImage>>>,
-    /// <https://notifications.spec.whatwg.org/#badge-resource>
-    #[conditional_malloc_size_of]
+}
+
+/// Somebody has called `showNotification()`.
+#[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct PersistentWish {
+    promise: TracedPromise,
     #[no_trace]
-    badge_resource: DomRefCell<Option<Arc<RasterImage>>>,
+    registration: ServiceWorkerRegistrationId,
+    #[no_trace]
+    data: StructuredSerializedData,
 }
 
 impl Notification {
-    #[expect(clippy::too_many_arguments)]
-    pub(crate) fn new(
+    fn new(
         cx: &mut JSContext,
         global: &GlobalScope,
-        title: DOMString,
-        options: &NotificationOptions,
-        origin: ImmutableOrigin,
-        base_url: ServoUrl,
-        fallback_timestamp: u64,
+        info: NotificationInfo,
+        is_persistent: bool,
+        data: HandleValue,
         proto: Option<HandleObject>,
     ) -> DomRoot<Self> {
         let notification = reflect_dom_object_with_proto(
             cx,
-            Box::new(Notification::new_inherited(
-                global,
-                title,
-                options,
-                origin,
-                base_url,
-                fallback_timestamp,
-            )),
+            Box::new(Self {
+                eventtarget: EventTarget::new_inherited(),
+                info,
+                data: Heap::default(),
+                origin: global.origin().immutable().clone(),
+                is_persistent,
+                is_closed: Cell::new(false),
+                wish: DomRefCell::new(None),
+                pending_request_ids: Default::default(),
+                image_resource: DomRefCell::new(None),
+                icon_resource: DomRefCell::new(None),
+            }),
             global,
             proto,
         );
-
-        notification.data.set(options.data.get());
-
+        notification.data.set(data.get());
         notification
     }
 
-    /// partial implementation of <https://notifications.spec.whatwg.org/#create-a-notification>
-    fn new_inherited(
+    /// One that the browser has, for `getNotifications()` and events.
+    pub(crate) fn of_service_worker(
+        cx: &mut JSContext,
         global: &GlobalScope,
+        notification: PersistentNotification,
+    ) -> DomRoot<Self> {
+        rooted!(&in(cx) let mut data = UndefinedValue());
+        if structuredclone::read(cx, global, notification.data, data.handle_mut()).is_err() {
+            data.set(NullValue());
+        }
+        Self::new(cx, global, notification.info, true, data.handle(), None)
+    }
+
+    /// <https://notifications.spec.whatwg.org/#dom-serviceworkerregistration-shownotification>, from
+    /// step 4 on. The promise gets the answer of the browser.
+    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
+    pub(crate) fn show_for_service_worker(
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        registration: ServiceWorkerRegistrationId,
         title: DOMString,
         options: &NotificationOptions,
-        origin: ImmutableOrigin,
-        base_url: ServoUrl,
-        fallback_timestamp: u64,
-    ) -> Self {
-        // TODO: missing call to https://html.spec.whatwg.org/multipage/#structuredserializeforstorage
-        // may be find in `dom/bindings/structuredclone.rs`
-
-        let dir = options.dir;
-        let lang = options.lang.clone();
-        let body = options.body.clone();
-        let tag = options.tag.clone();
-
-        // If options["image"] exists, then parse it using baseURL, and if that does not return failure,
-        // set notification’s image URL to the return value. (Otherwise notification’s image URL is not set.)
-        let image = options.image.as_ref().and_then(|image_url| {
-            ServoUrl::parse_with_base(Some(&base_url), image_url.as_ref())
-                .map(|url| USVString::from(url.to_string()))
-                .ok()
-        });
-        // If options["icon"] exists, then parse it using baseURL, and if that does not return failure,
-        // set notification’s icon URL to the return value. (Otherwise notification’s icon URL is not set.)
-        let icon = options.icon.as_ref().and_then(|icon_url| {
-            ServoUrl::parse_with_base(Some(&base_url), icon_url.as_ref())
-                .map(|url| USVString::from(url.to_string()))
-                .ok()
-        });
-        // If options["badge"] exists, then parse it using baseURL, and if that does not return failure,
-        // set notification’s badge URL to the return value. (Otherwise notification’s badge URL is not set.)
-        let badge = options.badge.as_ref().and_then(|badge_url| {
-            ServoUrl::parse_with_base(Some(&base_url), badge_url.as_ref())
-                .map(|url| USVString::from(url.to_string()))
-                .ok()
-        });
-        // If options["vibrate"] exists, then validate and normalize it and
-        // set notification’s vibration pattern to the return value.
-        let vibration_pattern = match &options.vibrate {
-            Some(pattern) => validate_and_normalize_vibration_pattern(pattern),
-            None => Vec::new(),
+    ) -> RootedPromise {
+        let promise = Promise::new(cx, global);
+        let (info, data) = match create_notification(cx, global, title, options) {
+            Ok(created) => created,
+            Err(error) => {
+                promise.reject_error(cx, error);
+                return promise;
+            },
         };
-        // If options["timestamp"] exists, then set notification’s timestamp to the value.
-        // Otherwise, set notification’s timestamp to fallbackTimestamp.
-        let timestamp = options.timestamp.unwrap_or(fallback_timestamp);
-        let renotify = options.renotify;
-        let silent = options.silent;
-        let require_interaction = options.requireInteraction;
+        rooted!(&in(cx) let nothing = NullValue());
+        let notification = Self::new(cx, global, info, true, nothing.handle(), None);
+        *notification.wish.borrow_mut() = Some(PersistentWish {
+            promise: promise.to_traced(),
+            registration,
+            data,
+        });
+        notification.fetch_resources_and_show_when_ready(cx);
+        promise
+    }
 
-        // For each entry in options["actions"]
-        // up to the maximum number of actions supported (skip any excess entries):
-        let mut actions: Vec<Action> = Vec::new();
-        let max_actions = Notification::MaxActions(global);
-        for action in options.actions.iter().take(max_actions as usize) {
-            actions.push(Action {
-                id: Uuid::new_v4().simple().to_string(),
-                name: action.action.clone(),
-                title: action.title.clone(),
-                // If entry["icon"] exists, then parse it using baseURL, and if that does not return failure
-                // set action’s icon URL to the return value. (Otherwise action’s icon URL remains null.)
-                icon_url: action.icon.as_ref().and_then(|icon_url| {
-                    ServoUrl::parse_with_base(Some(&base_url), icon_url.as_ref())
-                        .map(|url| USVString::from(url.to_string()))
-                        .ok()
-                }),
-                icon_resource: DomRefCell::new(None),
+    /// <https://notifications.spec.whatwg.org/#notification-show-steps>, from step 3 on. The browser
+    /// does the rest: it has the list of notifications, and replaces those with the same tag.
+    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
+    fn show(&self, cx: &mut JSContext) {
+        let global = self.global();
+        let picture = |resource: &DomRefCell<Option<Arc<RasterImage>>>| {
+            resource.borrow().as_ref().map(|image| image.to_shared())
+        };
+        let icon = picture(&self.icon_resource);
+        let image = picture(&self.image_resource);
+
+        if self.is_persistent {
+            let Some(wish) = self.wish.borrow_mut().take() else {
+                return;
+            };
+            let promise = wish.promise.root(cx);
+            let notification = PersistentNotification {
+                info: self.info.clone(),
+                data: wish.data,
+            };
+            global.ask_service_workers_for(cx, &promise, EmptyAnswer::Undefined, |number| {
+                ServiceWorkerMessage::ShowNotification {
+                    number,
+                    registration: wish.registration,
+                    notification: Box::new(notification),
+                    icon,
+                    image,
+                }
             });
+            return;
         }
 
-        Self {
-            eventtarget: EventTarget::new_inherited(),
-            // A non-persistent notification is a notification whose service worker registration is null.
-            serviceworker_registration: None,
-            title: title.traced(),
-            body: body.traced(),
-            data: Heap::default(),
-            dir,
-            image,
+        // `close()` was faster than the pictures.
+        if self.is_closed.get() {
+            return;
+        }
+        // This keeps the object until the notification is gone, so that the events get to it.
+        let this = Trusted::new(self);
+        let task_source = global
+            .task_manager()
+            .dom_manipulation_task_source()
+            .to_sendable();
+        let events = GenericCallback::new(move |event| {
+            let Ok(event) = event else {
+                return;
+            };
+            let this = this.clone();
+            task_source.queue(task!(notification_event: move |cx| {
+                this.root().handle_event(cx, event);
+            }));
+        });
+        let (Ok(events), Some(webview_id)) = (events, global.webview_id()) else {
+            self.upcast::<EventTarget>().fire_event(cx, atom!("error"));
+            return;
+        };
+        let notification = embedder_traits::Notification {
+            info: self.info.clone(),
+            origin: self.origin.clone(),
             icon,
-            badge,
-            lang: lang.traced(),
-            silent,
-            origin,
-            vibration_pattern,
-            timestamp,
-            renotify,
-            tag: tag.traced(),
-            require_interaction,
-            actions,
-            pending_request_ids: DomRefCell::new(Default::default()),
-            image_resource: DomRefCell::new(None),
-            icon_resource: DomRefCell::new(None),
-            badge_resource: DomRefCell::new(None),
-        }
+            image,
+            events,
+        };
+        global.send_to_embedder(EmbedderMsg::ShowNotification(
+            Some(webview_id),
+            Box::new(notification),
+        ));
     }
 
-    /// <https://notifications.spec.whatwg.org/#notification-show-steps>
-    fn show(&self) {
-        // step 3: set shown to false
-        let shown = false;
-
-        // TODO: step 4: Let oldNotification be the notification in the list of notifications
-        //               whose tag is not the empty string and is notification’s tag,
-        //               and whose origin is same origin with notification’s origin,
-        //               if any, and null otherwise.
-
-        // TODO: step 5: If oldNotification is non-null, then:
-        // TODO:   step 5.1: Handle close events with oldNotification.
-        // TODO:   step 5.2: If the notification platform supports replacement, then:
-        // TODO:     step 5.2.1: Replace oldNotification with notification, in the list of notifications.
-        // TODO:     step 5.2.2: Set shown to true.
-        // TODO:   step 5.3: Otherwise, remove oldNotification from the list of notifications.
-
-        // step 6: If shown is false, then:
-        if !shown {
-            // TODO: step 6.1: Append notification to the list of notifications.
-            // step 6.2: Display notification on the device
-            self.global()
-                .send_to_embedder(EmbedderMsg::ShowNotification(
-                    self.global().webview_id(),
-                    self.to_embedder_notification(),
-                ));
-        }
-
-        // TODO: step 7: If shown is false or oldNotification is non-null,
-        //               and notification’s renotify preference is true,
-        //               then run the alert steps for notification.
-
-        // step 8: If notification is a non-persistent notification,
-        //         then queue a task to fire an event named show on
-        //         the Notification object representing notification.
-        if self.serviceworker_registration.is_none() {
-            self.global()
-                .task_manager()
-                .dom_manipulation_task_source()
-                .queue_simple_event(self.upcast(), atom!("show"));
-        }
-    }
-
-    /// Create an [`embedder_traits::Notification`].
-    fn to_embedder_notification(&self) -> EmbedderNotification {
-        let icon_resource = self
-            .icon_resource
-            .borrow()
-            .as_ref()
-            .map(|image| image.to_shared());
-        EmbedderNotification {
-            title: self.title.to_string(),
-            body: self.body.to_string(),
-            tag: self.tag.to_string(),
-            language: self.lang.to_string(),
-            require_interaction: self.require_interaction,
-            silent: self.silent,
-            icon_url: self
-                .icon
-                .as_ref()
-                .and_then(|icon| ServoUrl::parse(icon).ok()),
-            badge_url: self
-                .badge
-                .as_ref()
-                .and_then(|badge| ServoUrl::parse(badge).ok()),
-            image_url: self
-                .image
-                .as_ref()
-                .and_then(|image| ServoUrl::parse(image).ok()),
-            actions: self
-                .actions
-                .iter()
-                .map(|action| EmbedderNotificationAction {
-                    name: action.name.to_string(),
-                    title: action.title.to_string(),
-                    icon_url: action
-                        .icon_url
-                        .as_ref()
-                        .and_then(|icon| ServoUrl::parse(icon).ok()),
-                    icon_resource: icon_resource.clone(),
-                })
-                .collect(),
-            icon_resource,
-            badge_resource: self
-                .badge_resource
-                .borrow()
-                .as_ref()
-                .map(|image| image.to_shared()),
-            image_resource: self
-                .image_resource
-                .borrow()
-                .as_ref()
-                .map(|image| image.to_shared()),
+    /// Something has happened to this notification, which is one of a page.
+    fn handle_event(&self, cx: &mut JSContext, event: NotificationEvent) {
+        let target = self.upcast::<EventTarget>();
+        match event {
+            NotificationEvent::Shown => {
+                target.fire_event(cx, atom!("show"));
+            },
+            NotificationEvent::Refused => {
+                target.fire_event(cx, atom!("error"));
+            },
+            // <https://notifications.spec.whatwg.org/#activating-a-notification>
+            NotificationEvent::Clicked(_) => {
+                let is_wanted = target.fire_cancelable_event(cx, atom!("click"));
+                let global = self.global();
+                if is_wanted && let Some(webview_id) = global.webview_id() {
+                    global.send_to_embedder(EmbedderMsg::FocusWebView(webview_id, false));
+                }
+            },
+            // <https://notifications.spec.whatwg.org/#close-steps>
+            NotificationEvent::Closed { .. } => {
+                self.is_closed.set(true);
+                target.fire_event(cx, atom!("close"));
+            },
         }
     }
 }
@@ -367,24 +303,23 @@ impl NotificationMethods<crate::DomTypeHolder> for Notification {
         }
 
         // step 3: Create a notification with a settings object
-        let notification =
-            create_notification_with_settings_object(cx, global, title, options, proto)?;
+        let (info, data) = create_notification(cx, global, title, options)?;
+        rooted!(&in(cx) let mut own_data = UndefinedValue());
+        structuredclone::read(cx, global, data, own_data.handle_mut())?;
+        let notification = Self::new(cx, global, info, false, own_data.handle(), proto);
 
-        // TODO: Run step 5.1, 5.2 in parallel
         // step 5.1: If the result of getting the notifications permission state is not "granted",
         //           then queue a task to fire an event named error on this, and abort these steps.
-        let permission_state = get_notifications_permission_state(global);
-        if permission_state != NotificationPermission::Granted {
+        if get_notifications_permission_state(global) != NotificationPermission::Granted {
             global
                 .task_manager()
                 .dom_manipulation_task_source()
                 .queue_simple_event(notification.upcast(), atom!("error"));
-            // TODO: abort steps
         } else {
             // step 5.2: Run the notification show steps for notification
             // <https://notifications.spec.whatwg.org/#notification-show-steps>
             // step 1: Run the fetch steps for notification.
-            notification.fetch_resources_and_show_when_ready();
+            notification.fetch_resources_and_show_when_ready(cx);
         }
 
         Ok(notification)
@@ -404,37 +339,69 @@ impl NotificationMethods<crate::DomTypeHolder> for Notification {
         // Step 2: Let promise be a new promise in this’s relevant Realm.
         let promise = Promise::new(cx, global);
 
-        // TODO: Step 3: Run these steps in parallel:
-        // Step 3.1: Let permissionState be the result of requesting permission to use "notifications".
-        let notification_permission = request_notification_permission(cx, global);
-
-        // Step 3.2: Queue a global task on the DOM manipulation task source given global to run these steps:
-        let trusted_promise = TrustedPromise::from(&promise);
         let uuid = Uuid::new_v4().simple().to_string();
-        let uuid_ = uuid.clone();
-
         if let Some(callback) = permission_callback {
-            global.add_notification_permission_request_callback(uuid, callback);
+            global.add_notification_permission_request_callback(uuid.clone(), callback);
         }
 
-        global.task_manager().dom_manipulation_task_source().queue(
-            task!(request_permission: move |cx| {
+        // Step 3: Run these steps in parallel:
+        // Step 3.1: Let permissionState be the result of requesting permission to use
+        //           "notifications".
+        // Step 3.2: Queue a global task on the DOM manipulation task source given global to run
+        //           these steps:
+        let trusted_promise = Mutex::new(Some(TrustedPromise::from(&promise)));
+        let task_source = global
+            .task_manager()
+            .dom_manipulation_task_source()
+            .to_sendable();
+        let answer = move |permission: Option<Result<AllowOrDeny, _>>| {
+            let Some(trusted_promise) = trusted_promise.lock().take() else {
+                return;
+            };
+            let uuid = uuid.clone();
+            task_source.queue(task!(request_permission: move |cx| {
                 let promise = trusted_promise.root(cx);
                 let global = promise.global();
+                if let Some(Ok(answer)) = permission {
+                    record_permission_request_result(
+                        PermissionName::Notifications,
+                        &global,
+                        answer,
+                    );
+                }
+                // The user can also have closed the question without an answer.
+                let permission = get_notifications_permission_state(&global);
 
                 // Step 3.2.1: If deprecatedCallback is given,
                 //             then invoke deprecatedCallback with « permissionState » and "report".
                 if let Some(callback) = global
-                    .remove_notification_permission_request_callback(uuid_)
+                    .remove_notification_permission_request_callback(uuid)
                     .as_deref()
                 {
-                    let _ = callback.Call__(cx, notification_permission, ExceptionHandling::Report);
+                    let _ = callback.Call__(cx, permission, ExceptionHandling::Report);
                 }
 
                 // Step 3.2.2: Resolve promise with permissionState.
-                promise.resolve_native(cx, &notification_permission);
-            }),
-        );
+                promise.resolve_native(cx, &permission);
+            }));
+        };
+        let answer = Arc::new(Mutex::new(answer));
+        let later = answer.clone();
+        let callback = GenericCallback::new(move |result: Result<AllowOrDeny, SendError>| {
+            later.lock()(Some(result))
+        });
+        match callback {
+            Ok(callback)
+                if matches!(
+                    request_permission_to_use_async(
+                        PermissionName::Notifications,
+                        global,
+                        callback.clone()
+                    ),
+                    AsyncPermissionRequest::Prompting
+                ) => {},
+            _ => answer.lock()(None),
+        }
 
         promise
     }
@@ -450,69 +417,72 @@ impl NotificationMethods<crate::DomTypeHolder> for Notification {
 
     /// <https://notifications.spec.whatwg.org/#maximum-number-of-actions>
     fn MaxActions(_global: &GlobalScope) -> u32 {
-        // TODO: determine the maximum number of actions
-        2
+        MOST_NOTIFICATION_ACTIONS as u32
     }
 
     /// <https://notifications.spec.whatwg.org/#dom-notification-title>
     fn Title(&self) -> DOMString {
-        self.title.clone().root()
+        DOMString::from(&*self.info.title)
     }
 
     /// <https://notifications.spec.whatwg.org/#dom-notification-dir>
     fn Dir(&self) -> NotificationDirection {
-        self.dir
+        match self.info.direction {
+            NotificationTextDirection::Auto => NotificationDirection::Auto,
+            NotificationTextDirection::LeftToRight => NotificationDirection::Ltr,
+            NotificationTextDirection::RightToLeft => NotificationDirection::Rtl,
+        }
     }
 
     /// <https://notifications.spec.whatwg.org/#dom-notification-lang>
     fn Lang(&self) -> DOMString {
-        self.lang.clone().root()
+        DOMString::from(&*self.info.language)
     }
 
     /// <https://notifications.spec.whatwg.org/#dom-notification-body>
     fn Body(&self) -> DOMString {
-        self.body.clone().root()
+        DOMString::from(&*self.info.body)
     }
 
     /// <https://notifications.spec.whatwg.org/#dom-notification-tag>
     fn Tag(&self) -> DOMString {
-        self.tag.clone().root()
+        DOMString::from(&*self.info.tag)
     }
 
     /// <https://notifications.spec.whatwg.org/#dom-notification-image>
     fn Image(&self) -> USVString {
         // step 1: If there is no this’s notification’s image URL, then return the empty string.
         // step 2: Return this’s notification’s image URL, serialized.
-        self.image.clone().unwrap_or_default()
+        address(&self.info.image_url)
     }
 
     /// <https://notifications.spec.whatwg.org/#dom-notification-icon>
     fn Icon(&self) -> USVString {
         // step 1: If there is no this’s notification’s icon URL, then return the empty string.
         // step 2: Return this’s notification’s icon URL, serialized.
-        self.icon.clone().unwrap_or_default()
+        address(&self.info.icon_url)
     }
 
     /// <https://notifications.spec.whatwg.org/#dom-notification-badge>
     fn Badge(&self) -> USVString {
         // step 1: If there is no this’s notification’s badge URL, then return the empty string.
         // step 2: Return this’s notification’s badge URL, serialized.
-        self.badge.clone().unwrap_or_default()
+        address(&self.info.badge_url)
     }
 
     /// <https://notifications.spec.whatwg.org/#dom-notification-renotify>
     fn Renotify(&self) -> bool {
-        self.renotify
+        self.info.renotify
     }
 
     /// <https://notifications.spec.whatwg.org/#dom-notification-silent>
     fn GetSilent(&self) -> Option<bool> {
-        self.silent
+        self.info.silent
     }
 
     /// <https://notifications.spec.whatwg.org/#dom-notification-requireinteraction>
     fn RequireInteraction(&self) -> bool {
-        self.require_interaction
+        self.info.require_interaction
     }
 
     /// <https://notifications.spec.whatwg.org/#dom-notification-data>
@@ -523,21 +493,22 @@ impl NotificationMethods<crate::DomTypeHolder> for Notification {
     /// <https://notifications.spec.whatwg.org/#dom-notification-actions>
     fn Actions(&self, cx: &mut JSContext, retval: MutableHandleValue) {
         // step 1: Let frozenActions be an empty list of type NotificationAction.
-        let mut frozen_actions: Vec<NotificationAction> = Vec::new();
+        rooted!(&in(cx) let mut frozen_actions = vec![]);
 
         // step 2: For each entry of this’s notification’s actions
-        for action in self.actions.iter() {
+        for action in &self.info.actions {
             let action = NotificationAction {
-                action: action.name.clone(),
-                title: action.title.clone(),
+                action: DOMString::from(&*action.name),
+                title: DOMString::from(&*action.title),
                 // If entry’s icon URL is non-null,
                 // then set action["icon"] to entry’s icon URL, icon_url, serialized.
-                icon: action.icon_url.clone(),
+                icon: action.icon_url.as_ref().map(|_| address(&action.icon_url)),
             };
-
-            // TODO: step 2.5: Call Object.freeze on action, to prevent accidental mutation by scripts.
+            rooted!(&in(cx) let mut value = UndefinedValue());
+            // step 2.5: Call Object.freeze on action, to prevent accidental mutation by scripts.
+            to_frozen_object(cx, &action, value.handle_mut());
             // step 2.6: Append action to frozenActions.
-            frozen_actions.push(action);
+            frozen_actions.push(value.get());
         }
 
         // step 3: Return the result of create a frozen array from frozenActions.
@@ -546,92 +517,50 @@ impl NotificationMethods<crate::DomTypeHolder> for Notification {
 
     /// <https://notifications.spec.whatwg.org/#dom-notification-vibrate>
     fn Vibrate(&self, cx: &mut JSContext, retval: MutableHandleValue) {
-        to_frozen_array(cx, self.vibration_pattern.as_slice(), retval);
+        to_frozen_array(cx, self.info.vibration.as_slice(), retval);
     }
 
     /// <https://notifications.spec.whatwg.org/#dom-notification-timestamp>
     fn Timestamp(&self) -> u64 {
-        self.timestamp
+        self.info.timestamp
     }
 
     /// <https://notifications.spec.whatwg.org/#dom-notification-close>
     fn Close(&self) {
-        // TODO: If notification is a persistent notification and notification was closed by the end user
-        // then fire a service worker notification event named "notificationclose" given notification.
-
-        // If notification is a non-persistent notification
-        // then queue a task to fire an event named close on the Notification object representing notification.
-        if self.serviceworker_registration.is_none() {
-            self.global()
-                .task_manager()
-                .dom_manipulation_task_source()
-                .queue_simple_event(self.upcast(), atom!("close"));
+        if self.is_closed.replace(true) {
+            return;
+        }
+        let global = self.global();
+        let id = self.info.id;
+        if self.is_persistent {
+            global.send_to_service_workers(ServiceWorkerMessage::CloseNotification(id));
+        } else if let Some(webview_id) = global.webview_id() {
+            // The event comes when it is gone.
+            global.send_to_embedder(EmbedderMsg::CloseNotification(Some(webview_id), id));
         }
     }
 }
 
-/// <https://notifications.spec.whatwg.org/#actions>
-#[derive(JSTraceable, MallocSizeOf)]
-struct Action {
-    id: String,
-    /// <https://notifications.spec.whatwg.org/#action-name>
-    name: DOMString,
-    /// <https://notifications.spec.whatwg.org/#action-title>
-    title: DOMString,
-    /// <https://notifications.spec.whatwg.org/#action-icon-url>
-    icon_url: Option<USVString>,
-    /// <https://notifications.spec.whatwg.org/#action-icon-resource>
-    #[no_trace]
-    #[conditional_malloc_size_of]
-    icon_resource: DomRefCell<Option<Arc<RasterImage>>>,
+fn address(url: &Option<ServoUrl>) -> USVString {
+    USVString(url.as_ref().map(ServoUrl::to_string).unwrap_or_default())
 }
 
-/// <https://notifications.spec.whatwg.org/#create-a-notification-with-a-settings-object>
-fn create_notification_with_settings_object(
-    cx: &mut JSContext,
-    global: &GlobalScope,
-    title: DOMString,
-    options: &NotificationOptions,
-    proto: Option<HandleObject>,
-) -> Fallible<DomRoot<Notification>> {
-    // step 1: Let origin be settings’s origin.
-    let origin = global.origin().immutable().clone();
-    // step 2: Let baseURL be settings’s API base URL.
-    let base_url = global.api_base_url();
-    // step 3: Let fallbackTimestamp be the number of milliseconds from
-    //         the Unix epoch to settings’s current wall time, rounded to the nearest integer.
-    let fallback_timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-    // step 4: Return the result of creating a notification given title, options, origin,
-    //         baseURL, and fallbackTimestamp.
-    create_notification(
-        cx,
-        global,
-        title,
-        options,
-        origin,
-        base_url,
-        fallback_timestamp,
-        proto,
-    )
-}
-
-/// <https://notifications.spec.whatwg.org/#create-a-notification
-#[expect(clippy::too_many_arguments)]
+/// <https://notifications.spec.whatwg.org/#create-a-notification-with-a-settings-object> and
+/// <https://notifications.spec.whatwg.org/#create-a-notification>
 fn create_notification(
     cx: &mut JSContext,
     global: &GlobalScope,
     title: DOMString,
     options: &NotificationOptions,
-    origin: ImmutableOrigin,
-    base_url: ServoUrl,
-    fallback_timestamp: u64,
-    proto: Option<HandleObject>,
-) -> Fallible<DomRoot<Notification>> {
+) -> Fallible<(NotificationInfo, StructuredSerializedData)> {
+    let base_url = global.api_base_url();
+    // The number of milliseconds from the Unix epoch to settings’s current wall time.
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
     // If options["silent"] is true and options["vibrate"] exists, then throw a TypeError.
-    if options.silent.is_some() && options.vibrate.is_some() {
+    if options.silent == Some(true) && options.vibrate.is_some() {
         return Err(Error::Type(
             c"Can't specify vibration patterns when setting notification to silent.".to_owned(),
         ));
@@ -642,17 +571,44 @@ fn create_notification(
             c"tag must be set to renotify as an existing notification.".to_owned(),
         ));
     }
-
-    Ok(Notification::new(
-        cx,
-        global,
-        title,
-        options,
-        origin,
-        base_url,
-        fallback_timestamp,
-        proto,
-    ))
+    // Set notification’s data to StructuredSerializeForStorage(options["data"]).
+    let data = structuredclone::write(cx, options.data.as_handle_value(), None)?;
+    // An address that cannot be parsed counts as none.
+    let parse = |url: &Option<USVString>| base_url.join(&url.as_ref()?.0).ok();
+    // For each entry in options["actions"], up to the maximum number of actions supported
+    // (skip any excess entries):
+    let actions = options.actions.iter().take(MOST_NOTIFICATION_ACTIONS);
+    let actions = actions.map(|action| embedder_traits::NotificationAction {
+        name: action.action.to_string(),
+        title: action.title.to_string(),
+        icon_url: parse(&action.icon),
+    });
+    let info = NotificationInfo {
+        id: NotificationId::new(),
+        title: title.to_string(),
+        body: options.body.to_string(),
+        tag: options.tag.to_string(),
+        language: options.lang.to_string(),
+        direction: match options.dir {
+            NotificationDirection::Auto => NotificationTextDirection::Auto,
+            NotificationDirection::Ltr => NotificationTextDirection::LeftToRight,
+            NotificationDirection::Rtl => NotificationTextDirection::RightToLeft,
+        },
+        require_interaction: options.requireInteraction,
+        renotify: options.renotify,
+        silent: options.silent,
+        // If options["vibrate"] exists, then validate and normalize it and
+        // set notification’s vibration pattern to the return value.
+        vibration: (options.vibrate.as_ref())
+            .map(validate_and_normalize_vibration_pattern)
+            .unwrap_or_default(),
+        timestamp: options.timestamp.unwrap_or(now),
+        icon_url: parse(&options.icon),
+        badge_url: parse(&options.badge),
+        image_url: parse(&options.image),
+        actions: actions.collect(),
+    };
+    Ok((info, data))
 }
 
 /// <https://w3c.github.io/vibration/#dfn-validate-and-normalize>
@@ -701,33 +657,10 @@ fn get_notifications_permission_state(global: &GlobalScope) -> NotificationPermi
     }
 }
 
-fn request_notification_permission(
-    cx: &mut JSContext,
-    global: &GlobalScope,
-) -> NotificationPermission {
-    let promise = &Promise::new(cx, global);
-    let descriptor = PermissionDescriptor {
-        name: PermissionName::Notifications,
-    };
-    let status = PermissionStatus::new(cx, global, &descriptor);
-
-    // The implementation of `request_notification_permission` seemed to be synchronous
-    Permissions::permission_request(cx, promise, &descriptor, &status);
-
-    match status.State() {
-        PermissionState::Granted => NotificationPermission::Granted,
-        PermissionState::Denied => NotificationPermission::Denied,
-        // Should only receive "Granted" or "Denied" from the permission request
-        PermissionState::Prompt => NotificationPermission::Default,
-    }
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum ResourceType {
     Image,
     Icon,
-    Badge,
-    ActionIcon(String), // action id
 }
 
 struct ResourceFetchListener {
@@ -771,7 +704,7 @@ impl FetchResponseListener for ResourceFetchListener {
         if self.status.is_ok() {
             self.image_cache.notify_pending_response(
                 self.pending_image_id,
-                FetchResponseMsg::ProcessResponseChunk(request_id, payload),
+                FetchResponseMsg::ProcessResponseChunk(request_id, payload.into()),
             );
         }
     }
@@ -820,7 +753,7 @@ impl Notification {
         let global = &self.global();
         let url = ensure_blob_referenced_by_url_is_kept_alive(global, url.clone());
         create_a_potential_cors_request_with_claim(
-            None,
+            global.webview_id(),
             url,
             Destination::Image,
             None, // TODO: check which CORS should be used
@@ -831,45 +764,33 @@ impl Notification {
     }
 
     /// <https://notifications.spec.whatwg.org/#fetch-steps>
-    fn fetch_resources_and_show_when_ready(&self) {
-        let mut pending_requests: Vec<(RequestBuilder, ResourceType)> = vec![];
-        if let Some(image_url) = &self.image &&
-            let Ok(url) = ServoUrl::parse(image_url)
-        {
-            let request = self.build_resource_request(&url);
-            self.pending_request_ids.borrow_mut().insert(request.id);
-            pending_requests.push((request, ResourceType::Image));
+    ///
+    /// The systems have no use for the badge and the icons of actions, so these stay where they are.
+    fn fetch_resources_and_show_when_ready(&self, cx: &mut JSContext) {
+        let wanted = [
+            (&self.info.image_url, ResourceType::Image),
+            (&self.info.icon_url, ResourceType::Icon),
+        ];
+        let requests: Vec<_> = wanted
+            .into_iter()
+            .filter_map(|(url, kind)| Some((self.build_resource_request(url.as_ref()?), kind)))
+            .collect();
+        if requests.is_empty() {
+            return self.show(cx);
         }
-        if let Some(icon_url) = &self.icon &&
-            let Ok(url) = ServoUrl::parse(icon_url)
-        {
-            let request = self.build_resource_request(&url);
-            self.pending_request_ids.borrow_mut().insert(request.id);
-            pending_requests.push((request, ResourceType::Icon));
-        }
-        if let Some(badge_url) = &self.badge &&
-            let Ok(url) = ServoUrl::parse(badge_url)
-        {
-            let request = self.build_resource_request(&url);
-            self.pending_request_ids.borrow_mut().insert(request.id);
-            pending_requests.push((request, ResourceType::Badge));
-        }
-        for action in self.actions.iter() {
-            if let Some(icon_url) = &action.icon_url &&
-                let Ok(url) = ServoUrl::parse(icon_url)
-            {
-                let request = self.build_resource_request(&url);
-                self.pending_request_ids.borrow_mut().insert(request.id);
-                pending_requests.push((request, ResourceType::ActionIcon(action.id.clone())));
-            }
-        }
-
-        for (request, resource_type) in pending_requests {
-            self.fetch_and_show_when_ready(request, resource_type);
+        let ids = requests.iter().map(|(request, _)| request.id);
+        self.pending_request_ids.borrow_mut().extend(ids);
+        for (request, kind) in requests {
+            self.fetch_and_show_when_ready(cx, request, kind);
         }
     }
 
-    fn fetch_and_show_when_ready(&self, request: RequestBuilder, resource_type: ResourceType) {
+    fn fetch_and_show_when_ready(
+        &self,
+        cx: &mut JSContext,
+        request: RequestBuilder,
+        resource_type: ResourceType,
+    ) {
         let global: &GlobalScope = &self.global();
         let request_id = request.id;
 
@@ -886,7 +807,7 @@ impl Notification {
                 if image.is_none() {
                     warn!("Vector images are not supported in notifications yet");
                 };
-                self.set_resource_and_show_when_ready(request_id, &resource_type, image);
+                self.set_resource_and_show_when_ready(cx, request_id, resource_type, image);
             },
             ImageCacheResult::Available(ImageOrMetadataAvailable::MetadataAvailable(
                 _,
@@ -902,7 +823,7 @@ impl Notification {
                 self.fetch(pending_image_id, request, global);
             },
             ImageCacheResult::FailedToLoadOrDecode => {
-                self.set_resource_and_show_when_ready(request_id, &resource_type, None);
+                self.set_resource_and_show_when_ready(cx, request_id, resource_type, None);
             },
         };
     }
@@ -919,14 +840,13 @@ impl Notification {
 
         let callback = Box::new(move |response| {
             let trusted_this = trusted_this.clone();
-            let resource_type = resource_type.clone();
-            task_source.queue(task!(handle_response: move || {
+            task_source.queue(task!(handle_response: move |cx| {
                 let this = trusted_this.root();
                 let ImageCacheResponseMessage::NotifyPendingImageLoadStatus(status) = response else {
                     warn!("Received unexpected message from image cache: {response:?}");
                     return;
                 };
-                this.handle_image_cache_response(request_id, status.response, resource_type);
+                this.handle_image_cache_response(cx, request_id, status.response, resource_type);
             }));
         });
 
@@ -939,6 +859,7 @@ impl Notification {
 
     fn handle_image_cache_response(
         &self,
+        cx: &mut JSContext,
         request_id: RequestId,
         response: ImageResponse,
         resource_type: ResourceType,
@@ -949,10 +870,10 @@ impl Notification {
                 if image.is_none() {
                     warn!("Vector images are not yet supported in notification attribute");
                 };
-                self.set_resource_and_show_when_ready(request_id, &resource_type, image);
+                self.set_resource_and_show_when_ready(cx, request_id, resource_type, image);
             },
             ImageResponse::FailedToLoadOrDecode => {
-                self.set_resource_and_show_when_ready(request_id, &resource_type, None);
+                self.set_resource_and_show_when_ready(cx, request_id, resource_type, None);
             },
             _ => (),
         };
@@ -960,8 +881,9 @@ impl Notification {
 
     fn set_resource_and_show_when_ready(
         &self,
+        cx: &mut JSContext,
         request_id: RequestId,
-        resource_type: &ResourceType,
+        resource_type: ResourceType,
         image: Option<Arc<RasterImage>>,
     ) {
         match resource_type {
@@ -971,23 +893,15 @@ impl Notification {
             ResourceType::Icon => {
                 *self.icon_resource.borrow_mut() = image;
             },
-            ResourceType::Badge => {
-                *self.badge_resource.borrow_mut() = image;
-            },
-            ResourceType::ActionIcon(id) => {
-                if let Some(action) = self.actions.iter().find(|&action| *action.id == *id) {
-                    *action.icon_resource.borrow_mut() = image;
-                }
-            },
         }
 
-        let mut pending_requests_id = self.pending_request_ids.borrow_mut();
-        pending_requests_id.remove(&request_id);
+        // One can also come twice.
+        let was_pending = self.pending_request_ids.borrow_mut().remove(&request_id);
 
         // <https://notifications.spec.whatwg.org/#notification-show-steps>
         // step 2: Wait for any fetches to complete and notification’s resources to be set
-        if pending_requests_id.is_empty() {
-            self.show();
+        if was_pending && self.pending_request_ids.borrow().is_empty() {
+            self.show(cx);
         }
     }
 

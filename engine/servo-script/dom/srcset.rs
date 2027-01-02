@@ -50,6 +50,9 @@ const SUPPORTED_IMAGE_MIME_TYPES: &[&str] = &[
 pub(crate) struct SourceSet {
     pub image_sources: SmallVec<[ImageSource; 1]>,
     pub source_size: SourceSizeList,
+    /// Added for Sanderling: whether the source size is the width that the image has on the page,
+    /// because of `sizes=auto`.
+    pub(crate) is_auto_sized: bool,
 }
 
 /// <https://html.spec.whatwg.org/multipage/#image-source>
@@ -79,6 +82,17 @@ impl SourceSet {
         SourceSet {
             image_sources: SmallVec::new(),
             source_size: SourceSizeList::empty(),
+            is_auto_sized: false,
+        }
+    }
+
+    /// Added for Sanderling: gives the sources with a width descriptor the density that they have
+    /// at this width on the page.
+    pub(crate) fn fit_to_width(&mut self, width: f64) {
+        for image_source in self.image_sources.iter_mut() {
+            if let Some(source_width) = image_source.descriptor.width {
+                image_source.descriptor.density = Some(source_width as f64 / width);
+            }
         }
     }
 
@@ -126,6 +140,7 @@ impl SourceSet {
         let mut source_set = SourceSet {
             image_sources,
             source_size,
+            is_auto_sized: false,
         };
         // Step 5. Normalize the source densities of source set.
         source_set.normalise_source_densities(document);
@@ -235,6 +250,12 @@ impl SourceSet {
                     &sizes.value(),
                     &el.owner_document(),
                 );
+                if let Some(image) = img &&
+                    image.is_lazy() &&
+                    is_auto_size(&sizes.value())
+                {
+                    self.size_automatically(image);
+                }
 
                 // Step 5.1.11. Return.
                 return;
@@ -270,12 +291,12 @@ impl SourceSet {
 
             // Step 5.7. Parse child's sizes attribute with img, and let source set's source size be
             // the returned value.
-            let source_size =
-                if let Some(sizes) = child.get_attribute_string_value(&local_name!("sizes")) {
-                    parse_a_sizes_attribute(&sizes)
-                } else {
-                    SourceSizeList::empty()
-                };
+            let sizes = child.get_attribute_string_value(&local_name!("sizes"));
+            let source_size = if let Some(sizes) = &sizes {
+                parse_a_sizes_attribute(sizes)
+            } else {
+                SourceSizeList::empty()
+            };
 
             // Step 5.8. If child has a type attribute, and its value is an unknown or unsupported
             // MIME type, continue to the next child.
@@ -297,15 +318,32 @@ impl SourceSet {
             let mut source_set = SourceSet {
                 image_sources,
                 source_size,
+                is_auto_sized: false,
             };
             // Step 5.10. Normalize the source densities of source set.
             source_set.normalise_source_densities(&el.owner_document());
 
             // Step 5.11. Set el's source set to source set.
             *self = source_set;
+            if let Some(image) = img &&
+                image.is_lazy() &&
+                sizes.is_none_or(|sizes| is_auto_size(&sizes)) &&
+                el.get_attribute_string_value(&local_name!("sizes"))
+                    .is_some_and(|sizes| is_auto_size(&sizes))
+            {
+                self.size_automatically(image);
+            }
 
             // Step 5.12. Return.
             return;
+        }
+    }
+
+    /// Added for Sanderling: until it is known how wide the image is, the other sizes count.
+    fn size_automatically(&mut self, image: &HTMLImageElement) {
+        self.is_auto_sized = true;
+        if let Some(width) = image.auto_width() {
+            self.fit_to_width(width);
         }
     }
 
@@ -748,4 +786,13 @@ fn is_supported_image_mime_type(input: &str) -> bool {
     }
 
     SUPPORTED_IMAGE_MIME_TYPES.contains(&mime_type_essence)
+}
+
+/// Added for Sanderling: whether a `sizes` attribute starts with `auto`.
+/// <https://html.spec.whatwg.org/multipage/#sizes-attributes>
+fn is_auto_size(sizes: &str) -> bool {
+    sizes
+        .split(',')
+        .next()
+        .is_some_and(|size| size.trim_ascii().eq_ignore_ascii_case("auto"))
 }

@@ -26,6 +26,33 @@ const PREVENTING: &str = "<body style='height: 5000px'><script>
     addEventListener('wheel', (event) => event.preventDefault(), { passive: false });
 </script>";
 
+/// Gets something new at its top on each of the first scroll events.
+const GROWING_ABOVE: &str = "<body style='height: 5000px; margin: 0'><script>
+    let left = 5;
+    addEventListener('scroll', () => {
+        if (scrollY < 500 || !left) return;
+        left--;
+        document.body.insertAdjacentHTML('afterbegin', '<p style=\"height: 300px; margin: 0\">new');
+    });
+</script><div>What is read</div>";
+
+/// The bar at its top gets lower once one scrolls. Counts how often what is read moves back.
+const SHRINKING_BAR: &str = "<body style='margin: 0'>
+    <header style='position: sticky; top: 0; height: 200px'>Bar</header><script>
+    document.body.insertAdjacentHTML('beforeend', '<p style=\"height: 60px; margin: 0\">x</p>'.repeat(300));
+    const bar = document.querySelector('header');
+    const line = document.querySelectorAll('p')[20];
+    addEventListener('scroll', () => bar.style.height = scrollY > 50 ? '60px' : '200px');
+    let last = Infinity, back = 0;
+    function look() {
+        const now = line.getBoundingClientRect().top;
+        if (now > last + 3) back++;
+        last = now;
+        requestAnimationFrame(look);
+    }
+    look();
+</script>";
+
 /// Takes a few milliseconds to draw, and ends in blue.
 const MUCH_TEXT: &str = "<body style='margin: 0'><script>
     for (let i = 0; i < 2000; i++) {
@@ -229,6 +256,38 @@ fn wheel_scrolls_each_time() {
     browser.turn_wheel();
     browser.wait(Duration::from_millis(600));
     assert_eq!(browser.scroll_position(), 0.0);
+
+    // The wheel turns on while the page grows above what is shown, which must not move for it.
+    browser.open(GROWING_ABOVE);
+    browser.run("document.body.insertAdjacentHTML('beforeend', '<p>x</p>'.repeat(200)); scrollTo(0, 600)");
+    browser.wait(Duration::from_millis(300));
+    browser.turn_wheel();
+    browser.turn_wheel();
+    browser.wait(Duration::from_millis(1000));
+    let position = browser.scroll_position();
+    let expected = 600.0 + 2.0 * NOTCH + 5.0 * 300.0;
+    assert!(
+        (position - expected).abs() < 1.0,
+        "{position} instead of {expected}"
+    );
+
+    for gap in [20, 60, 150, 600] {
+        browser.open(SHRINKING_BAR);
+        for _ in 0..8 {
+            browser.turn_wheel();
+            browser.wait(Duration::from_millis(gap));
+        }
+        browser.wait(Duration::from_millis(600));
+        let JSValue::Number(back) = browser.run("back") else {
+            panic!("no count");
+        };
+        let position = browser.scroll_position();
+        assert_eq!(back, 0.0, "moved back with {gap} ms between notches");
+        assert!(
+            (position - 8.0 * NOTCH).abs() < 1.0,
+            "{position} with {gap} ms between notches"
+        );
+    }
 
     browser.open(ADDING_FRAMES);
     browser.run("scrollTo(0, 2000)");

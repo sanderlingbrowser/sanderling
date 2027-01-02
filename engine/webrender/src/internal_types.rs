@@ -336,8 +336,60 @@ impl Filter {
     }
 }
 
+/// Added for Sanderling: the largest number for a place or length in a filter graph. Pages choose
+/// these numbers, and larger ones do not fit into the integers that tasks have.
+const MAX_FILTER_LENGTH: f32 = 1_000_000.0;
+
+pub fn limited_filter_length(length: f32) -> f32 {
+    if length.is_nan() {
+        0.0
+    } else {
+        length.clamp(-MAX_FILTER_LENGTH, MAX_FILTER_LENGTH)
+    }
+}
+
+pub fn limited_filter_rect(rect: LayoutRect) -> LayoutRect {
+    LayoutRect {
+        min: LayoutPoint::new(limited_filter_length(rect.min.x), limited_filter_length(rect.min.y)),
+        max: LayoutPoint::new(limited_filter_length(rect.max.x), limited_filter_length(rect.max.y)),
+    }
+}
+
+fn limit_filter_lengths(op: &mut FilterOp) {
+    let (x, y) = match op {
+        FilterOp::SVGFEGaussianBlur { std_deviation_x, std_deviation_y, .. } => (std_deviation_x, std_deviation_y),
+        FilterOp::SVGFEDropShadow { dx, dy, std_deviation_x, std_deviation_y, .. } => {
+            *dx = limited_filter_length(*dx);
+            *dy = limited_filter_length(*dy);
+            (std_deviation_x, std_deviation_y)
+        }
+        FilterOp::SVGFEOffset { offset_x, offset_y, .. } => (offset_x, offset_y),
+        FilterOp::SVGFEMorphologyDilate { radius_x, radius_y, .. } |
+        FilterOp::SVGFEMorphologyErode { radius_x, radius_y, .. } => (radius_x, radius_y),
+        FilterOp::SVGFEDisplacementMap { scale, .. } => {
+            *scale = limited_filter_length(*scale);
+            return;
+        }
+        FilterOp::SVGFEConvolveMatrixEdgeModeDuplicate { kernel_unit_length_x, kernel_unit_length_y, .. } |
+        FilterOp::SVGFEConvolveMatrixEdgeModeNone { kernel_unit_length_x, kernel_unit_length_y, .. } |
+        FilterOp::SVGFEConvolveMatrixEdgeModeWrap { kernel_unit_length_x, kernel_unit_length_y, .. } |
+        FilterOp::SVGFEDiffuseLightingDistant { kernel_unit_length_x, kernel_unit_length_y, .. } |
+        FilterOp::SVGFEDiffuseLightingPoint { kernel_unit_length_x, kernel_unit_length_y, .. } |
+        FilterOp::SVGFEDiffuseLightingSpot { kernel_unit_length_x, kernel_unit_length_y, .. } |
+        FilterOp::SVGFESpecularLightingDistant { kernel_unit_length_x, kernel_unit_length_y, .. } |
+        FilterOp::SVGFESpecularLightingPoint { kernel_unit_length_x, kernel_unit_length_y, .. } |
+        FilterOp::SVGFESpecularLightingSpot { kernel_unit_length_x, kernel_unit_length_y, .. } => {
+            (kernel_unit_length_x, kernel_unit_length_y)
+        }
+        _ => return,
+    };
+    *x = limited_filter_length(*x);
+    *y = limited_filter_length(*y);
+}
+
 impl From<FilterOp> for Filter {
-    fn from(op: FilterOp) -> Self {
+    fn from(mut op: FilterOp) -> Self {
+        limit_filter_lengths(&mut op);
         match op {
             FilterOp::Identity => Filter::Identity,
             FilterOp::Blur(width, height) => Filter::Blur {
@@ -413,7 +465,7 @@ impl From<FilterOp> for Filter {
                             source_padding: LayoutRect::zero(),
                             target_padding: LayoutRect::zero(),
                         }].to_vec(),
-                        subregion: node.subregion,
+                        subregion: limited_filter_rect(node.subregion),
                     },
                     FilterGraphOp::SVGFEIdentity,
                 )

@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>flex columns</title>
+<!-- The heights were measured in Chromium. -->
+<style>
+    body { margin: 0 }
+    .window { display: flex; flex-direction: column; width: 300px; height: 500px }
+    .column { display: flex; flex-direction: column; flex-grow: 1 }
+    .card { max-height: 400px; overflow: hidden }
+    .basis { flex-basis: 0; overflow: hidden }
+    .full { height: 100% }
+    .row { display: flex; flex-grow: 1 }
+    .content { height: 900px; flex-shrink: 0 }
+</style>
+<div id="place"></div>
+<script>
+    const box = (classes, inside) => `<div class="${classes}">${inside}</div>`;
+    const content = box("content", "");
+    const list = box("column basis", content);
+    const inCard = (inside) => box("window", box("column card", inside));
+    const cases = {
+        // What scrolls adds nothing to the height of the columns around it.
+        list: [inCard(box("column", list)), "400 400 400 900"],
+        twice: [inCard(box("column", box("column", list))), "400 400 400 400 900"],
+        inRow: [inCard(box("column", box("row full", box("column", list)))), "400 400 400 400 400 900"],
+        fullHeight: [inCard(box("column", box("column full", list))), "400 400 400 400 900"],
+        scrolls: [
+            inCard(box("column", box("column basis", box("column full", box("column", content))))),
+            "400 400 400 400 900 900",
+        ],
+        alone: [box("column", list), "0 0 900"],
+        // Without a height to count from, percentages are as high as the content.
+        percent: [box("column", `<div style="flex: 1; overflow: hidden">${content}</div>`), "900 900 900"],
+        // What does not scroll is never lower than its contents.
+        visible: [box("column", `<div style="flex: 1 1 0px">${content}</div>`), "900 900 900"],
+        basisAndContent: [
+            box("column", `<div style="flex: 1 1 30px; overflow: hidden">${content}</div><div style="height: 50px"></div>`),
+            "80 30 900 50",
+        ],
+        limited: [box("column", `<div style="flex: 1; max-height: 70px">${content}</div>`), "70 70 900"],
+    };
+    const wrong = [];
+    for (const [name, [html, expected]] of Object.entries(cases)) {
+        place.innerHTML = html;
+        const all = [...place.querySelectorAll(".window > *, .window > * *, #place > :not(.window), #place > :not(.window) *")];
+        const found = all.map((element) => Math.round(element.getBoundingClientRect().height)).join(" ");
+        if (found !== expected) wrong.push(`${name}: ${found} instead of ${expected}`);
+    }
+    document.title = wrong.length ? wrong.join("; ") : "columns ready";
+</script>

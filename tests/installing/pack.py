@@ -75,8 +75,13 @@ with tempfile.TemporaryDirectory() as folder:
 
     # The store signs with a key of its own too.
     both = [(2, rsa), (3, curve)]
-    (HERE / "tool-1.0.crx").write_bytes(crx(archive("1.0"), both, 0))
-    (HERE / "tool-1.1.crx").write_bytes(crx(archive("1.1"), both, 0))
+    source = "https://updates.example/tools.xml"
+    for version, more in [("1.0", []), ("1.1", []), ("1.2", ["tabs"])]:
+        def change(manifest):
+            manifest.update(update_url=source)
+            manifest["permissions"] += more
+
+        (HERE / f"tool-{version}.crx").write_bytes(crx(archive(version, change), both, 0))
     # Says that it is the same extension, and is not signed.
     same = archive("1.2", lambda manifest: manifest.update(key=key))
     (HERE / "same-id.zip").write_bytes(same)

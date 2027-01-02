@@ -14,7 +14,11 @@ use arrayvec::ArrayVec;
 use icu_casemap::CaseMapper;
 use icu_casemap::options::TitlecaseOptions;
 use icu_locale_core::LanguageIdentifier;
-use icu_properties::props::{EnumeratedProperty, GeneralCategory, GeneralCategoryGroup};
+use icu_properties::props::{
+    EastAsianWidth, EmojiPresentation, EnumeratedProperty, GeneralCategory, GeneralCategoryGroup,
+    Script,
+};
+use icu_properties::{CodePointMapData, CodePointSetData};
 use icu_segmenter::WordSegmenter;
 use icu_segmenter::options::WordBreakInvariantOptions;
 use malloc_size_of_derive::MallocSizeOf;
@@ -100,6 +104,30 @@ pub struct WhitespaceCollapse<InputIterator> {
     /// the collapsed whitespace and in the next iteration the non-whitespace character
     /// must be returned. This value caches it until the next iteration.
     character_pending_to_return: Option<char>,
+
+    /// Sanderling: the last character that was not white space.
+    previous_character: Option<char>,
+}
+
+/// Sanderling: whether a line break in the source is removed instead of being shown as a space, which
+/// Chinese and Japanese text does without. Like in other browsers, emoji keep the space.
+///
+/// <https://drafts.csswg.org/css-text-3/#line-break-transform>
+fn line_break_is_removed(before: Option<char>, after: Option<char>) -> bool {
+    const ZERO_WIDTH_SPACE: char = '\u{200b}';
+    if before == Some(ZERO_WIDTH_SPACE) || after == Some(ZERO_WIDTH_SPACE) {
+        return true;
+    }
+    let is_wide = |character: char| {
+        !character.is_ascii() &&
+            matches!(
+                CodePointMapData::<EastAsianWidth>::new().get(character),
+                EastAsianWidth::Fullwidth | EastAsianWidth::Wide | EastAsianWidth::Halfwidth
+            ) &&
+            CodePointMapData::<Script>::new().get(character) != Script::Hangul &&
+            !CodePointSetData::new::<EmojiPresentation>().contains(character)
+    };
+    before.is_some_and(is_wide) && after.is_some_and(is_wide)
 }
 
 impl<InputIterator: Iterator<Item = char>> WhitespaceCollapse<InputIterator> {
@@ -114,6 +142,7 @@ impl<InputIterator: Iterator<Item = char>> WhitespaceCollapse<InputIterator> {
             following_newline: false,
             trimming_leading_white_space: should_trim_leading_white_space,
             character_pending_to_return: None,
+            previous_character: None,
         }
     }
 
@@ -166,6 +195,7 @@ impl<InputIterator: Iterator<Item = char>> Iterator for WhitespaceCollapse<Input
             // Once we produce a non-whitespace character, we are no longer trimming leading whitespace.
             self.trimming_leading_white_space = false;
             self.following_newline = false;
+            self.previous_character = Some(character);
             return Some(CharacterTransformIteration::one_to_one(character));
         }
 
@@ -206,9 +236,25 @@ impl<InputIterator: Iterator<Item = char>> Iterator for WhitespaceCollapse<Input
                         Some('\n'),
                     )
                 } else {
-                    self.iteration_for_collapsed_whitespace(
-                        collected_whitespace + Utf32CodeUnits(1),
-                    )
+                    collected_whitespace += Utf32CodeUnits(1);
+                    let next = loop {
+                        match self.input_iterator.next() {
+                            Some(next)
+                                if InlineFormattingContextBuilder::is_document_white_space(
+                                    next,
+                                ) =>
+                            {
+                                collected_whitespace += Utf32CodeUnits(1)
+                            },
+                            next => break next,
+                        }
+                    };
+                    self.character_pending_to_return = next;
+                    if line_break_is_removed(self.previous_character, next) {
+                        CharacterTransformIteration::collapse(collected_whitespace, None)
+                    } else {
+                        self.iteration_for_collapsed_whitespace(collected_whitespace)
+                    }
                 };
 
                 self.following_newline = true;
@@ -234,6 +280,7 @@ impl<InputIterator: Iterator<Item = char>> Iterator for WhitespaceCollapse<Input
             // Once we produce a non-whitespace character, we are no longer trimming leading whitespace.
             self.trimming_leading_white_space = false;
             self.following_newline = false;
+            self.previous_character = Some(character);
             return Some(CharacterTransformIteration::one_to_one(character));
         }
 
@@ -328,6 +375,71 @@ impl<'a> TextTransformationIterator<'a> {
             full_size_kana: text_transform.intersects(TextTransform::FULL_SIZE_KANA),
         }
     }
+}
+
+/// Added for Sanderling: whether nothing is done to this character without `text-transform`, unless it
+/// is white space, and it is not written from right to left.
+fn is_plain(character: char) -> bool {
+    matches!(character,
+        '\0'..='\u{57F}' |
+        '\u{1E00}'..='\u{1FFF}' |
+        '\u{2010}'..='\u{2027}' |
+        '\u{2030}'..='\u{205E}' |
+        '\u{20A0}'..='\u{20CF}' |
+        '\u{2100}'..='\u{214F}')
+}
+
+/// Added for Sanderling: if [`TextTransformationIterator`] would give back `text` as it is, how many
+/// characters it has. There are none from right to left among them then. `None` may be wrong.
+pub(crate) fn stays_the_same(
+    text: &str,
+    style: &ComputedValues,
+    trim_leading_white_space: bool,
+) -> Option<Utf32CodeUnits> {
+    let text_transform = style.get_text_transform();
+    if *style.get__webkit_text_security() != WebKitTextSecurity::None ||
+        text_transform.case() != TextTransformCase::None ||
+        text_transform.intersects(
+            TextTransform::MATH_AUTO | TextTransform::FULL_WIDTH | TextTransform::FULL_SIZE_KANA,
+        )
+    {
+        return None;
+    }
+    // Written like this, the loops look at many bytes at once.
+    let bytes = text.as_bytes();
+    let white_space_stays = match style.slow_clone_white_space_collapse() {
+        WhiteSpaceCollapse::Preserve | WhiteSpaceCollapse::BreakSpaces => {
+            bytes.iter().fold(true, |all, byte| all & (*byte != b'\r'))
+        },
+        _ => {
+            let has_only_spaces = bytes
+                .iter()
+                .fold(true, |all, byte| all & (*byte >= b' '));
+            let has_double_spaces = || {
+                bytes
+                    .iter()
+                    .zip(bytes.iter().skip(1))
+                    .fold(false, |any, (one, next)| any | ((*one == b' ') & (*next == b' ')))
+            };
+            has_only_spaces &&
+                !(trim_leading_white_space && bytes.first() == Some(&b' ')) &&
+                !has_double_spaces()
+        },
+    };
+    if !white_space_stays {
+        return None;
+    }
+    if text.is_ascii() {
+        return Some(Utf32CodeUnits(text.len() as u32));
+    }
+    let mut count = 0;
+    for character in text.chars() {
+        if !is_plain(character) {
+            return None;
+        }
+        count += 1;
+    }
+    Some(Utf32CodeUnits(count))
 }
 
 impl Iterator for TextTransformationIterator<'_> {
@@ -751,4 +863,50 @@ fn test_offsetmap_basic_collapse() {
     assert_eq!(map_substring(0, 7), "aaa ");
     assert_eq!(map_substring(0, 8), "aaa b");
     assert_eq!(map_substring(0, 11), "aaa b\nc");
+}
+
+#[test]
+fn text_that_stays_the_same_is_recognized() {
+    use style::properties::style_structs::Font;
+
+    const PIECES: [&str; 14] = [
+        "a", "word", "Z", " ", " ", "  ", "\n", "\r", "\t", "é", ",", "\u{5d0}", "”", "—",
+    ];
+    let mut state = 1u32;
+    let mut random = |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state as usize % below
+    };
+    let initial = ComputedValues::initial_values_with_font_override(Font::initial_values());
+    let mut found = 0;
+    for collapse in [
+        WhiteSpaceCollapse::Collapse,
+        WhiteSpaceCollapse::Preserve,
+        WhiteSpaceCollapse::PreserveBreaks,
+        WhiteSpaceCollapse::BreakSpaces,
+    ] {
+        let mut style = (*initial).clone();
+        style.mutate_inherited_text().white_space_collapse = collapse;
+        for _ in 0..20_000 {
+            let text: String = (0..random(7)).map(|_| PIECES[random(PIECES.len())]).collect();
+            let trims = random(2) == 0;
+            let Some(count) = stays_the_same(&text, &style, trims) else {
+                continue;
+            };
+            found += 1;
+            let mut map = OffsetMap::default();
+            let mut result = String::new();
+            for iteration in TextTransformationIterator::new(&text, &style, trims, false) {
+                map.push_iteration(&iteration);
+                result.extend(iteration.characters());
+            }
+            assert_eq!(result, text, "{collapse:?}");
+            assert_eq!(map.total_original_size(), count);
+            assert_eq!(count.0 as usize, text.chars().count());
+            assert!(map.known_positions.len() <= 1, "{text:?}");
+        }
+    }
+    assert!(found > 10_000, "{found}");
 }

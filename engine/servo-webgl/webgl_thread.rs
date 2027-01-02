@@ -7,9 +7,7 @@ use std::num::NonZeroU32;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, mpsc};
-use std::thread;
-use std::thread::JoinHandle;
+use std::sync::Arc;
 use std::time::Duration;
 
 use byteorder::{ByteOrder, NativeEndian};
@@ -22,7 +20,7 @@ use half::f16;
 use itertools::Itertools;
 use log::{debug, error, trace, warn};
 use paint_api::{
-    CrossProcessPaintApi, SerializableImageData, WebRenderExternalImageIdManager,
+    SerializableImageData, WebRenderExternalImageIdManager,
     WebRenderImageHandlerType,
 };
 use parking_lot::RwLock;
@@ -30,7 +28,6 @@ use pixels::{self, PixelFormat, SnapshotAlphaMode, unmultiply_inplace};
 use rustc_hash::FxHashMap;
 use sanderling_picture::{Front, RECTANGLES};
 use sanderling_webgl::{Context as Gl, ContextOptions, Gpu, stats};
-use servo_base::Epoch;
 use servo_base::generic_channel::{
     GenericReceiver, GenericSender, GenericSharedMemory, RoutedReceiver,
 };
@@ -42,7 +39,7 @@ use servo_canvas_traits::webgl::{
     WebGLContextId, WebGLCreateContextResult, WebGLFramebufferBindingRequest,
     WebGLMsg, WebGLMsgSender, WebGLProgramId, WebGLRenderbufferId, WebGLSLVersion,
     WebGLShaderId, WebGLTextureId, WebGLVersion, WebGLVertexArrayId,
-    YAxisTreatment,
+    YAxisTreatment, browsers_word,
 };
 use webrender_api::units::DeviceIntSize;
 use webrender_api::{
@@ -50,6 +47,7 @@ use webrender_api::{
     ImageDescriptorFlags, ImageFormat, ImageKey,
 };
 
+use crate::apart::{Pictures, Shown};
 use crate::webgl_limits;
 
 /// Where the painter finds the last finished picture of each canvas.
@@ -79,18 +77,15 @@ struct ContextData {
     image_key: Option<ImageKey>,
 }
 
-impl ContextData {
-    fn image_descriptor(&self) -> ImageDescriptor {
-        let mut flags = ImageDescriptorFlags::empty();
-        flags.set(ImageDescriptorFlags::IS_OPAQUE, !self.attributes.alpha);
-        let [width, height] = self.gl.drawing_buffer_size();
-        ImageDescriptor {
-            size: DeviceIntSize::new(width, height),
-            stride: None,
-            format: ImageFormat::BGRA8,
-            offset: 0,
-            flags,
-        }
+pub fn image_descriptor([width, height]: [i32; 2], alpha: bool) -> ImageDescriptor {
+    let mut flags = ImageDescriptorFlags::empty();
+    flags.set(ImageDescriptorFlags::IS_OPAQUE, !alpha);
+    ImageDescriptor {
+        size: DeviceIntSize::new(width, height),
+        stride: None,
+        format: ImageFormat::BGRA8,
+        offset: 0,
+        flags,
     }
 }
 
@@ -104,12 +99,13 @@ pub(crate) struct WebGLThread {
     gpu: Option<Rc<Gpu>>,
     /// The thread that waits for pictures and tells the painter about them. All that the painter
     /// hears about images goes this way, so that the order stays.
-    messenger: Messenger,
+    messenger: Pictures,
     /// Map of live WebGLContexts.
     contexts: FxHashMap<WebGLContextId, ContextData>,
-    /// A [`WebRenderExternalImageIdManager`] used to generate new [`ExternalImageId`]s for our
-    /// WebGL contexts.
+    /// Makes the names of contexts, which others cannot guess.
     external_image_id_manager: WebRenderExternalImageIdManager,
+    /// How often a page has asked for a context.
+    asked: u64,
     /// The receiver that will be used for processing WebGL messages.
     receiver: RoutedReceiver<WebGLMsg>,
     /// The receiver that should be used to send WebGL messages for processing.
@@ -117,42 +113,33 @@ pub(crate) struct WebGLThread {
     fronts: WebGLFronts,
 }
 
-/// The data required to initialize an instance of the WebGLThread type.
-pub(crate) struct WebGLThreadInit {
-    pub paint_api: CrossProcessPaintApi,
-    pub external_image_id_manager: WebRenderExternalImageIdManager,
-    pub sender: GenericSender<WebGLMsg>,
-    pub receiver: GenericReceiver<WebGLMsg>,
-    pub fronts: WebGLFronts,
-}
-
 impl WebGLThread {
     /// Create a new instance of WebGLThread.
-    pub(crate) fn new(init: WebGLThreadInit) -> Self {
+    pub(crate) fn new(
+        sender: GenericSender<WebGLMsg>,
+        receiver: GenericReceiver<WebGLMsg>,
+        fronts: WebGLFronts,
+        pictures: Pictures,
+    ) -> Self {
         WebGLThread {
             gpu: None,
-            messenger: Messenger::new(init.paint_api),
+            messenger: pictures,
             contexts: Default::default(),
-            external_image_id_manager: init.external_image_id_manager,
-            sender: init.sender,
-            receiver: init.receiver.route_preserving_errors(),
-            fronts: init.fronts,
+            external_image_id_manager: Default::default(),
+            asked: 0,
+            sender,
+            receiver: receiver.route_preserving_errors(),
+            fronts,
         }
     }
 
-    /// Perform all initialization required to run an instance of WebGLThread
-    /// in parallel on its own dedicated thread.
-    pub(crate) fn run_on_own_thread(init: WebGLThreadInit) -> JoinHandle<()> {
-        thread::Builder::new()
-            .name("WebGL".to_owned())
-            .spawn(move || {
-                let mut data = WebGLThread::new(init);
-                data.process();
-            })
-            .expect("Thread spawning failed")
+    /// In the process where the painter is, whose images have names from the same place.
+    pub(crate) fn with_names_from(mut self, names: WebRenderExternalImageIdManager) -> Self {
+        self.external_image_id_manager = names;
+        self
     }
 
-    fn process(&mut self) {
+    pub(crate) fn process(&mut self) {
         let webgl_chan = WebGLChan(self.sender.clone());
         UPLOADS.count(true);
         // Changed for Sanderling: a page in another process can send anything. What makes no sense
@@ -205,12 +192,16 @@ impl WebGLThread {
 
     /// Gives back memory, as no page draws at the moment.
     fn rest(&mut self) {
-        for data in self.contexts.values() {
+        for (id, data) in &self.contexts {
             data.gl.rest();
+            let (id, front) = (*id, data.gl.front());
+            self.messenger.tell(move |painter| painter.rest(id, &front));
         }
         if self.contexts.is_empty() {
             // The driver keeps much memory for it. The next context opens it again.
             self.gpu = None;
+            let asked = self.asked;
+            self.messenger.tell(move |painter| painter.idle(asked));
         }
     }
 
@@ -219,6 +210,7 @@ impl WebGLThread {
         trace!("processing {:?}", msg);
         match msg {
             WebGLMsg::CreateContext(page, version, size, attributes, result_sender) => {
+                self.asked += 1;
                 let result = self.create_webgl_context(Some(page), version, size, attributes);
                 let _ = result_sender.send(result.map(|id| {
                     let gl = &self.contexts[&id].gl;
@@ -232,8 +224,8 @@ impl WebGLThread {
                     }
                 }));
             },
-            WebGLMsg::SetImageKey(ctx_id, image_key) => {
-                self.handle_set_image_key(ctx_id, image_key);
+            WebGLMsg::SetImageKey(ctx_id, image_key, proof) => {
+                self.handle_set_image_key(ctx_id, image_key, proof);
             },
             WebGLMsg::ResizeContext(ctx_id, size, sender) => {
                 let _ = sender.send(self.resize_webgl_context(ctx_id, size));
@@ -241,7 +233,9 @@ impl WebGLThread {
             WebGLMsg::RemoveContext(ctx_id) => {
                 self.remove_webgl_context(ctx_id);
             },
-            WebGLMsg::RemoveContextsOf(page) => {
+            // Pages can count what others are called.
+            WebGLMsg::RemoveContextsOf(_, word) if word != browsers_word() => {},
+            WebGLMsg::RemoveContextsOf(page, _) => {
                 let of_page = |(id, data): (&WebGLContextId, &ContextData)| {
                     (data.page == Some(page)).then_some(*id)
                 };
@@ -287,10 +281,12 @@ impl WebGLThread {
                     // This thread goes on with the next frame while the graphics card draws
                     // this one.
                     if let Some(finishing) = finishing {
-                        self.messenger
-                            .tell(move |_| stats::PICTURES.time(|| finishing.wait()));
+                        self.messenger.tell(move |painter| {
+                            stats::PICTURES.time(|| painter.finish(context_id, finishing))
+                        });
                     }
-                    self.update_webrender_image_for_context(context_id, canvas_epoch);
+                    let when = canvas_epoch.map_or(Shown::Now, Shown::With);
+                    self.update_webrender_image_for_context(context_id, when);
                 }
             },
             WebGLMsg::Exit => {
@@ -389,6 +385,8 @@ impl WebGLThread {
             alpha: attributes.alpha,
         };
         self.fronts.write().insert(context_id, front);
+        let alpha = attributes.alpha;
+        self.messenger.tell(move |painter| painter.made(context_id, alpha));
         self.contexts.insert(
             context_id,
             ContextData {
@@ -416,7 +414,7 @@ impl WebGLThread {
             data.gl.drawing_buffer_size()
         };
         let size = self.with_context(context_id, resize).ok_or_else(missing)?;
-        self.update_webrender_image_for_context(context_id, None);
+        self.update_webrender_image_for_context(context_id, Shown::Later);
         Ok(size.into())
     }
 
@@ -424,13 +422,9 @@ impl WebGLThread {
     /// drawing stays until it is done, as the painter has a share in it.
     fn remove_webgl_context(&mut self, context_id: WebGLContextId) {
         self.fronts.write().remove(&context_id);
-        if let Some(image_key) = self
-            .contexts
-            .remove(&context_id)
-            .and_then(|data| data.image_key)
-        {
+        if let Some(data) = self.contexts.remove(&context_id) {
             self.messenger
-                .tell(move |paint_api| paint_api.delete_image(image_key));
+                .tell(move |painter| painter.removed(context_id, data.image_key));
         }
         if let Some(gpu) = &self.gpu {
             // wgpu frees what the last commands used when somebody looks if they are done.
@@ -447,89 +441,33 @@ impl WebGLThread {
     fn update_webrender_image_for_context(
         &self,
         context_id: WebGLContextId,
-        canvas_epoch: Option<Epoch>,
+        when: Shown,
     ) {
-        let data = &self.contexts[&context_id];
-        if let Some(image_key) = data.image_key {
-            let descriptor = data.image_descriptor();
-            self.messenger.tell(move |paint_api| {
-                paint_api.update_image(
-                    image_key,
-                    descriptor,
-                    external_image_data(context_id),
-                    canvas_epoch,
-                );
+        let Some(data) = self.contexts.get(&context_id) else {
+            return;
+        };
+        if let Some(key) = data.image_key {
+            let (size, alpha) = (data.gl.drawing_buffer_size(), data.attributes.alpha);
+            self.messenger.tell(move |painter| {
+                painter.update_image(context_id, key, size, alpha, when)
             });
         }
     }
 
-    fn handle_set_image_key(&mut self, context_id: WebGLContextId, image_key: ImageKey) {
+    fn handle_set_image_key(&mut self, context_id: WebGLContextId, key: ImageKey, proof: u64) {
+        // Nothing has been made for the key yet, so there is nothing to give back.
         let Some(data) = self.contexts.get_mut(&context_id) else {
-            self.messenger
-                .tell(move |paint_api| paint_api.delete_image(image_key));
             return;
         };
-
-        if let Some(old_image_key) = data.image_key.replace(image_key) {
-            self.messenger
-                .tell(move |paint_api| paint_api.delete_image(old_image_key));
-        }
-
-        let descriptor = data.image_descriptor();
-        self.messenger.tell(move |paint_api| {
-            paint_api.add_image(
-                image_key,
-                descriptor,
-                external_image_data(context_id),
-                false,
-            );
-        });
-    }
-}
-
-type Message = Box<dyn FnOnce(&CrossProcessPaintApi) + Send>;
-
-/// Does things in order on a thread of its own, which ends with this.
-struct Messenger {
-    messages: Option<mpsc::Sender<Message>>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl Messenger {
-    fn new(paint_api: CrossProcessPaintApi) -> Self {
-        let (messages, receiver) = mpsc::channel::<Message>();
-        let thread = thread::Builder::new()
-            .name("WebGLPictures".to_owned())
-            .spawn(move || {
-                for message in receiver {
-                    message(&paint_api);
-                }
-            })
-            .expect("Thread spawning failed");
-        Self {
-            messages: Some(messages),
-            thread: Some(thread),
-        }
-    }
-
-    fn tell(&self, message: impl FnOnce(&CrossProcessPaintApi) + Send + 'static) {
-        if let Some(messages) = &self.messages {
-            let _ = messages.send(Box::new(message));
-        }
-    }
-}
-
-impl Drop for Messenger {
-    fn drop(&mut self) {
-        self.messages = None;
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        let before = data.image_key.replace(key);
+        let (size, alpha) = (data.gl.drawing_buffer_size(), data.attributes.alpha);
+        self.messenger
+            .tell(move |painter| painter.add_image(context_id, key, proof, before, size, alpha));
     }
 }
 
 /// Helper function to create a `ImageData::External` instance.
-fn external_image_data(context_id: WebGLContextId) -> SerializableImageData {
+pub fn external_image_data(context_id: WebGLContextId) -> SerializableImageData {
     let kind = if RECTANGLES {
         ImageBufferKind::TextureRect
     } else {

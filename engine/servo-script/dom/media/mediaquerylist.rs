@@ -36,17 +36,20 @@ pub(crate) struct MediaQueryList {
     document: Dom<Document>,
     #[no_trace]
     media_query_list: MediaList,
-    last_match_state: Cell<Option<bool>>,
+    /// Changed for Sanderling: what scripts were told last, at first what was true when this was made.
+    last_match_state: Cell<bool>,
 }
 
 impl MediaQueryList {
     fn new_inherited(document: &Document, media_query_list: MediaList) -> MediaQueryList {
-        MediaQueryList {
+        let list = MediaQueryList {
             eventtarget: EventTarget::new_inherited(),
             document: Dom::from_ref(document),
             media_query_list,
-            last_match_state: Cell::new(None),
-        }
+            last_match_state: Default::default(),
+        };
+        list.last_match_state.set(list.evaluate());
+        list
     }
 
     pub(crate) fn new(
@@ -66,18 +69,10 @@ impl MediaQueryList {
     pub(crate) fn evaluate_changes(&self) -> MediaQueryListMatchState {
         let matches = self.evaluate();
 
-        let result = if let Some(old_matches) = self.last_match_state.get() {
-            if old_matches == matches {
-                MediaQueryListMatchState::Same
-            } else {
-                MediaQueryListMatchState::Changed
-            }
-        } else {
-            MediaQueryListMatchState::Changed
-        };
-
-        self.last_match_state.set(Some(matches));
-        result
+        match self.last_match_state.replace(matches) == matches {
+            true => MediaQueryListMatchState::Same,
+            false => MediaQueryListMatchState::Changed,
+        }
     }
 
     pub(crate) fn evaluate(&self) -> bool {
@@ -98,10 +93,9 @@ impl MediaQueryListMethods<crate::DomTypeHolder> for MediaQueryList {
 
     /// <https://drafts.csswg.org/cssom-view/#dom-mediaquerylist-matches>
     fn Matches(&self) -> bool {
-        match self.last_match_state.get() {
-            None => self.evaluate(),
-            Some(state) => state,
-        }
+        // Changed for Sanderling: a `resize` event comes before the changes are reported, and its
+        // listeners have to see what is true now.
+        self.evaluate()
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-mediaquerylist-addlistener>

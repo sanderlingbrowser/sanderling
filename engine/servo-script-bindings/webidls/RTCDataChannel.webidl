@@ -14,8 +14,8 @@ interface RTCDataChannel : EventTarget {
   readonly attribute boolean negotiated;
   readonly attribute unsigned short? id;
   readonly attribute RTCDataChannelState readyState;
-  //readonly attribute unsigned long bufferedAmount;
-  //attribute unsigned long bufferedAmountLowThreshold;
+  readonly attribute unsigned long bufferedAmount;
+  attribute [EnforceRange] unsigned long bufferedAmountLowThreshold;
   attribute EventHandler onopen;
   attribute EventHandler onbufferedamountlow;
   attribute EventHandler onerror;
@@ -23,7 +23,7 @@ interface RTCDataChannel : EventTarget {
   attribute EventHandler onclose;
   undefined close();
   attribute EventHandler onmessage;
-  [SetterThrows] attribute DOMString binaryType;
+  attribute BinaryType binaryType;
   [Throws] undefined send(USVString data);
   [Throws] undefined send(Blob data);
   [Throws] undefined send(ArrayBuffer data);
@@ -33,11 +33,11 @@ interface RTCDataChannel : EventTarget {
 // https://www.w3.org/TR/webrtc/#dom-rtcdatachannelinit
 dictionary RTCDataChannelInit {
   boolean ordered = true;
-  unsigned short maxPacketLifeTime;
-  unsigned short maxRetransmits;
+  [EnforceRange] unsigned short maxPacketLifeTime;
+  [EnforceRange] unsigned short maxRetransmits;
   USVString protocol = "";
   boolean negotiated = false;
-  unsigned short id;
+  [EnforceRange] unsigned short id;
 };
 
 // https://www.w3.org/TR/webrtc/#dom-rtcdatachannelstate

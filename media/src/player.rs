@@ -10,8 +10,10 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use servo_base::generic_channel::{self, GenericCallback, GenericSharedMemory};
+use servo_base::id::PipelineId;
 use servo_malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use servo_media::MediaInstanceError;
+use servo_media::audio::sink::Speaker;
 use servo_media::traits::MediaInstance;
 use servo_media_player::metadata::Metadata;
 use servo_media_player::video::{
@@ -23,9 +25,10 @@ use servo_media_streams::registry::MediaStreamId;
 use crate::decode::{self, AudioDecoder, Picture, Sound, VideoDecoder};
 use crate::file::{File, Report, Reporter};
 use crate::format::{Kind, Micros, SECOND, Track, micros, seconds};
-use crate::output::{self, Output};
+use crate::output::{self, Choice, Output};
 use crate::source::{Cursor, MediaSource, Next};
 use crate::stretch::{Frame, Stretch};
+use crate::tap::Tap;
 use crate::timer::Precise;
 
 /// How much has to be there before playing starts, or goes on after it had to stop.
@@ -42,21 +45,27 @@ const KEPT_AT_END: Duration = Duration::from_secs(2);
 const KEPT_IN_PAUSE: Duration = Duration::from_secs(15);
 /// The same for the pictures of a video that plays in a hidden tab. Its sound goes on. Many people
 /// only look into another tab for a moment, and coming back later takes those tenths of a second.
-const KEPT_IN_HIDDEN_TAB: Duration =
+pub const KEPT_IN_HIDDEN_TAB: Duration =
     if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(10) };
 /// How long a script waits that reads the picture of a video nobody saw. This happens once a video.
-const LONGEST_WAIT_FOR_PICTURE: Duration = Duration::from_millis(500);
+pub const LONGEST_WAIT_FOR_PICTURE: Duration = Duration::from_millis(500);
 
 pub type Renderer = Arc<Mutex<dyn VideoFrameRenderer>>;
 
 struct Shared {
+    /// Whose sound it is.
+    page: Option<PipelineId>,
+    speaker: Choice,
     source: Arc<MediaSource>,
     file: Option<Arc<File>>,
     control: Mutex<Control>,
     events: Mutex<GenericCallback<PlayerEvent>>,
     renderer: Option<Renderer>,
+    tap: Tap,
     frames: AtomicU32,
     late: AtomicU32,
+    /// How many pictures were shown, and the time of the last one in the film.
+    shown: Mutex<(u32, Micros)>,
     #[cfg(test)]
     faults: tests::Faults,
 }
@@ -393,6 +402,10 @@ struct VideoThread {
     /// for a while, so the processor does it until something else is wanted.
     stuck: bool,
     haste: Haste,
+    /// When it left out a part of the film to get to where playback is, if it has shown nothing
+    /// since. Most decoders need several samples for their first picture. Neither another jump nor
+    /// a pause may come before that, or there might never be a picture again.
+    jumped: Option<Instant>,
 }
 
 /// Whether the computer is too slow for the pictures. Decoding would take all processors then, and
@@ -410,6 +423,8 @@ struct Haste {
     /// How long each sample takes then, with the pause. Not measured while decoding one: decoders
     /// with threads of their own go on with others meanwhile.
     pace: Duration,
+    /// Until when it pauses for what was decoded.
+    until: Instant,
 }
 
 impl Haste {
@@ -421,6 +436,7 @@ impl Haste {
             late: 0,
             pausing: 0,
             pace: Duration::ZERO,
+            until: Instant::now(),
         }
     }
 
@@ -438,6 +454,7 @@ impl Haste {
             if self.pausing > 0 {
                 next.pausing = self.pausing - 1;
                 next.pace = self.pace;
+                next.until = self.until;
             } else if self.late * 2 > self.due {
                 next.pausing = 5;
                 // A third of what it can do.
@@ -469,6 +486,7 @@ impl VideoThread {
             given_up: 0,
             stuck: false,
             haste: Haste::new(),
+            jumped: None,
         }
     }
 
@@ -479,6 +497,7 @@ impl VideoThread {
         self.from = self.from.min(time);
         self.pictures.clear();
         self.at_end = false;
+        self.jumped = None;
         if let Some((_, decoder)) = &mut self.decoder {
             decoder.flush();
         }
@@ -490,7 +509,7 @@ impl VideoThread {
             let version = self.shared.source.version();
             let (closed, generation, clock, playing, unseen, silent) = {
                 let control = self.shared.control();
-                let unseen = control.is_unseen();
+                let unseen = control.is_unseen() && !self.shared.tap.is_seen();
                 let silent = control.muted || control.volume <= 0.0;
                 (control.closed, control.generation, control.clock, control.playing, unseen, silent)
             };
@@ -506,6 +525,7 @@ impl VideoThread {
                 self.again = (None, 0);
                 self.given_up = 0;
                 self.stuck = false;
+                self.haste.until = Instant::now();
                 self.go_to(clock.position);
             }
             if unseen && self.began {
@@ -546,14 +566,12 @@ impl VideoThread {
             };
             if clock.running
                 && self.shown
+                && self.jumped.is_none_or(|time| time.elapsed() > Duration::from_secs(5))
                 && now - self.cursor.end() > SECOND
                 && self.shared.source.can_skip(Kind::Video, &self.cursor, now)
             {
                 self.go_to(now);
-                if self.haste.pausing > 0 {
-                    // Shows the first picture that can be decoded, as it won't catch up anyway.
-                    self.from = 0;
-                }
+                self.jumped = Some(Instant::now());
             }
             self.haste.look(clock.running && silent);
             let missing = match self.fill() {
@@ -663,6 +681,9 @@ impl VideoThread {
         };
         let mut decoded = Vec::new();
         while self.pictures.len() < wanted && !self.at_end {
+            if self.haste.pausing > 0 && self.shown && self.jumped.is_none() {
+                self.rest(self.haste.until.saturating_duration_since(Instant::now()));
+            }
             let mut begin = Instant::now();
             let result = match self.shared.source.next(Kind::Video, &mut self.cursor) {
                 Next::Missing => return Ok(true),
@@ -704,7 +725,15 @@ impl VideoThread {
             }
             self.haste.samples += 1;
             if self.haste.pausing > 0 {
-                self.rest(self.haste.pace.saturating_sub(begin.elapsed()));
+                // Before the next one, so that this picture shows at once.
+                let until = self.haste.until.max(begin) + self.haste.pace;
+                self.haste.until = until.min(Instant::now() + Duration::from_secs(2));
+            }
+            // It won't catch up anyway: the first picture that can be decoded will do.
+            if self.jumped.is_some_and(|time| {
+                self.haste.pausing > 0 || time.elapsed() > Duration::from_secs(1)
+            }) {
+                self.from = 0;
             }
             let start = self.from;
             self.pictures.extend(decoded.drain(..).filter(|picture| picture.pts >= start - 1_000));
@@ -772,25 +801,35 @@ impl VideoThread {
             return;
         };
         self.from = picture.pts;
+        self.jumped = None;
+        self.shared.tap.picture(picture.width, picture.height, &picture.pixels, picture.color);
         let (width, height) = (picture.width as i32, picture.height as i32);
-        let planes = Arc::new(Planes {
-            width,
-            pixels: Arc::new(picture.pixels),
-            color: picture.color,
-            alpha: picture.alpha,
-        });
+        let time = picture.pts;
+        let mut planes = Planes::new(width, picture.pixels, picture.color);
+        planes.alpha = picture.alpha;
+        let planes = Arc::new(planes);
         if let Some(frame) = VideoFrame::new(width, height, planes) {
             renderer.lock().unwrap_or_else(|error| error.into_inner()).render(frame);
+            let mut shown = self.shared.shown.lock().unwrap_or_else(|error| error.into_inner());
+            *shown = (shown.0.wrapping_add(1), time);
+            drop(shown);
             self.shared.send(PlayerEvent::VideoFrameUpdated);
         }
     }
 }
 
-struct Planes {
+/// A picture for the page.
+pub struct Planes {
     width: i32,
     pixels: Arc<GenericSharedMemory>,
     color: VideoColor,
     alpha: Option<Vec<u8>>,
+}
+
+impl Planes {
+    pub fn new(width: i32, pixels: GenericSharedMemory, color: VideoColor) -> Self {
+        Self { width, pixels: Arc::new(pixels), color, alpha: None }
+    }
 }
 
 impl Buffer for Planes {
@@ -870,6 +909,7 @@ impl AudioThread {
             output.stop();
             output.clear();
         }
+        self.shared.tap.clear();
         self.started = false;
     }
 
@@ -880,13 +920,15 @@ impl AudioThread {
             let (closed, generation, clock, playing, muted, volume) = {
                 let control = self.shared.control();
                 let muted = control.muted || control.volume <= 0.0;
+                let volume = if muted { 0.0 } else { control.volume };
                 (
                     control.closed,
                     control.generation,
                     control.clock,
                     control.playing,
-                    muted,
-                    control.volume,
+                    // A recording hears it all the same.
+                    muted && !self.shared.tap.is_heard(),
+                    volume,
                 )
             };
             if closed {
@@ -916,7 +958,7 @@ impl AudioThread {
                 Err(reason) => return self.shared.fail(reason),
             };
             if playing && self.output.is_none() && self.rate != 0 {
-                self.output = Some((self.rate, output::open(self.rate)));
+                self.output = Some((self.rate, output::open(self.rate, self.shared.page, &self.shared.speaker)));
                 self.started = false;
                 if clock.running {
                     // The pictures went on in the meantime.
@@ -1018,7 +1060,7 @@ impl AudioThread {
             return;
         }
         if !matches!(&self.output, Some((rate, _)) if *rate == self.rate) {
-            self.output = Some((self.rate, output::open(self.rate)));
+            self.output = Some((self.rate, output::open(self.rate, self.shared.page, &self.shared.speaker)));
             self.started = false;
         }
         let Some((_, output)) = &mut self.output else {
@@ -1028,11 +1070,11 @@ impl AudioThread {
             // Louder than half is louder to the ear by less than half.
             let volume = volume as f32;
             let count = room.min(self.ready.len());
-            let frames: Vec<Frame> = self
-                .ready
-                .drain(..count)
-                .map(|frame| frame.map(|side| side * volume))
-                .collect();
+            let mut frames: Vec<Frame> = self.ready.drain(..count).collect();
+            self.shared.tap.sound(self.rate, &frames, output.delay());
+            for frame in &mut frames {
+                *frame = frame.map(|side| side * volume);
+            }
             if frames.is_empty() { Ok(()) } else { output.write(&frames) }
         });
         if result.is_err() {
@@ -1086,6 +1128,12 @@ fn to_stereo(sound: &Sound) -> Vec<Frame> {
     }
 }
 
+/// Tells the players of a page apart.
+pub fn new_id() -> usize {
+    static IDS: AtomicUsize = AtomicUsize::new(1);
+    IDS.fetch_add(1, Ordering::Relaxed)
+}
+
 /// What an element has. Everything ends when it is dropped.
 pub struct MediaPlayer {
     id: usize,
@@ -1095,14 +1143,29 @@ pub struct MediaPlayer {
 impl MediaPlayer {
     /// Plays a file whose bytes are pushed, or what a page appends to a media source.
     pub fn new(
+        page: Option<PipelineId>,
         source: Option<Arc<MediaSource>>,
         events: GenericCallback<PlayerEvent>,
         renderer: Option<Renderer>,
     ) -> Self {
-        static IDS: AtomicUsize = AtomicUsize::new(1);
+        Self::with_tap(page, source, events, renderer, Tap::default())
+    }
+
+    /// The same, and `tap` gets what is seen and heard.
+    pub fn with_tap(
+        page: Option<PipelineId>,
+        source: Option<Arc<MediaSource>>,
+        events: GenericCallback<PlayerEvent>,
+        renderer: Option<Renderer>,
+        tap: Tap,
+    ) -> Self {
         let file = source.is_none().then(File::new);
         let source = source.unwrap_or_else(|| file.as_ref().unwrap().source.clone());
+        let wakes = source.clone();
+        tap.on_wanted(move || wakes.wake());
         let shared = Arc::new(Shared {
+            page,
+            speaker: Choice::default(),
             source,
             file,
             control: Mutex::new(Control {
@@ -1128,8 +1191,10 @@ impl MediaPlayer {
             }),
             events: Mutex::new(events),
             renderer,
+            tap,
             frames: AtomicU32::new(0),
             late: AtomicU32::new(0),
+            shown: Mutex::default(),
             #[cfg(test)]
             faults: tests::Faults::default(),
         });
@@ -1139,7 +1204,7 @@ impl MediaPlayer {
         }
         let watched = shared.clone();
         start("Media", move || watched.run());
-        Self { id: IDS.fetch_add(1, Ordering::Relaxed), shared }
+        Self { id: new_id(), shared }
     }
 
     fn close(&self) {
@@ -1325,6 +1390,10 @@ impl Player for MediaPlayer {
         }
     }
 
+    fn set_speaker(&self, speaker: Option<String>) {
+        self.shared.speaker.set(speaker.map_or(Speaker::Default, Speaker::Named));
+    }
+
     fn set_in_hidden_tab(&self, is_hidden: bool) {
         if self.shared.control().hidden_since.is_some() != is_hidden {
             self.shared.change(|control| control.hidden_since = is_hidden.then(Instant::now));
@@ -1336,6 +1405,11 @@ impl Player for MediaPlayer {
         while self.shared.control().outdated && start.elapsed() < LONGEST_WAIT_FOR_PICTURE {
             thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    fn shown(&self) -> (u32, f64) {
+        let shown = self.shared.shown.lock().unwrap_or_else(|error| error.into_inner());
+        (shown.0, seconds(shown.1))
     }
 
     fn frame_counts(&self) -> (u32, u32) {
@@ -1350,6 +1424,7 @@ impl Player for MediaPlayer {
 mod tests {
     use std::sync::mpsc::channel;
 
+    use servo_media::streams::MediaStreamType;
     use servo_media_player::video::VideoFrameRenderer;
 
     use super::*;
@@ -1476,7 +1551,7 @@ mod tests {
         .unwrap();
         let source = Arc::new(MediaSource::default());
         let renderer: Renderer = Arc::new(Mutex::new(Nowhere));
-        let player = MediaPlayer::new(Some(source.clone()), events_to, Some(renderer));
+        let player = MediaPlayer::new(None, Some(source.clone()), events_to, Some(renderer));
         prepare(&player.shared);
         let buffer = source.add_buffer(crate::source::parser("video/mp4").unwrap());
         let file = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/files/video.frag.mp4");
@@ -1567,6 +1642,34 @@ mod tests {
         }
     }
 
+    /// What is captured needs neither eyes nor ears here.
+    #[test]
+    fn gives_tracks_of_what_it_plays() {
+        let _alone = decode::tests::alone();
+        let film = film(|_| {});
+        film.source.set_duration(6.08);
+        film.source.set_ended(true);
+        film.player.set_out_of_sight(true);
+        film.player.set_mute(true).unwrap();
+        let tap = film.player.shared.tap.clone();
+        let track = tap.track(MediaStreamType::Video);
+        let pictures = Arc::new(AtomicU32::new(0));
+        let count = pictures.clone();
+        let listener = track.listen(move |live| {
+            count.fetch_add(
+                u32::from(matches!(live, crate::track::Live::Picture(_))),
+                Ordering::Relaxed,
+            );
+        });
+        film.player.play().unwrap();
+        let start = Instant::now();
+        while pictures.load(Ordering::Relaxed) < 20 {
+            assert!(start.elapsed() < Duration::from_secs(8), "too few pictures");
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(listener);
+    }
+
     /// Out of sight, time goes on without pictures. Afterwards there are some at once.
     #[test]
     fn leaves_pictures_out() {
@@ -1642,30 +1745,38 @@ mod tests {
     #[test]
     fn leaves_time_when_too_slow() {
         let _alone = decode::tests::alone();
-        // GitHub's Macs wake a waiting thread so late that the shares say nothing there.
+        // GitHub's Macs wake a waiting thread up to 150 ms late, so the shares say nothing there, and
+        // some seconds may go by between two pictures.
         let is_late = cfg!(target_os = "macos");
-        for (muted, slow, share) in [(true, 100, 0.0..0.5), (false, 100, 0.8..1.1), (true, 5, 0.0..0.3)] {
+        let time = if is_late { 6.0 } else { 2.5 };
+        // With 130 ms it jumps ahead just before it finds out.
+        let kinds = [(true, 100, 0.0..0.5), (true, 130, 0.0..0.5), (false, 100, 0.8..1.1), (true, 5, 0.0..0.3)];
+        for (muted, slow, share) in kinds {
             let film = film(|_| {});
-            film.source.set_duration(6.08);
+            // Twice, to be long enough.
+            film.source.set_offset(film.buffer, 6.0);
+            let file = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/files/video.frag.mp4");
+            film.source.append(film.buffer, std::fs::read(file).unwrap().into()).unwrap();
+            film.source.set_duration(12.08);
             film.source.set_ended(true);
             film.player.set_mute(muted).unwrap();
             film.until("being ready", |event| matches!(event, PlayerEvent::StateChanged(_)));
             *film.player.shared.faults.slow.lock().unwrap() = Duration::from_millis(slow);
             film.player.play().unwrap();
-            // It finds out in the first second or so.
-            thread::sleep(Duration::from_millis(1_800));
+            // It looks once a second, and may need the second look to see that it is too slow. With
+            // sound it never pauses, and later it would jump ahead in the film, without pictures.
+            thread::sleep(Duration::from_millis(if muted { 2_800 } else { 1_800 }));
             while film.events.try_recv().is_ok() {}
             let spent = *film.player.shared.faults.spent.lock().unwrap();
-            thread::sleep(Duration::from_millis(2_500));
+            thread::sleep(Duration::from_secs_f64(time));
             let spent = *film.player.shared.faults.spent.lock().unwrap() - spent;
-            let part = spent.as_secs_f64() / 2.5;
+            let part = spent.as_secs_f64() / time;
             assert!(is_late || share.contains(&part), "decoded {part} of the time, muted {muted}, {slow} ms");
             let shown = film.events.try_iter();
             let shown = shown.filter(|event| matches!(event, PlayerEvent::VideoFrameUpdated)).count();
             let least = match slow > 40 {
-                true if is_late => 1,
+                _ if is_late => 1,
                 true => 2,
-                false if is_late => 10,
                 false => 40,
             };
             assert!(shown >= least, "{shown} pictures, muted {muted}, {slow} ms");

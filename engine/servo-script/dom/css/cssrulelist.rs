@@ -6,7 +6,7 @@ use std::cell::RefCell;
 
 use dom_struct::dom_struct;
 use itertools::izip;
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use script_bindings::cell::DomRefCell;
 use script_bindings::inheritance::Castable;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
@@ -305,6 +305,24 @@ impl CSSRuleList {
             panic!("Can only call append_lazy_rule with keyframes-backed CSSRules");
         }
         self.dom_rules.borrow_mut().push(MutNullableDom::new(None));
+    }
+
+    /// Added for Sanderling: the stylesheet has got other contents. The list has to stay the same
+    /// object, as `cssRules` is `[SameObject]` and scripts are given the one from before.
+    pub(super) fn replace_rules(
+        &self,
+        no_gc: &NoGC,
+        rules: Arc<Locked<CssRules>>,
+        guard: &SharedRwLockReadGuard,
+    ) {
+        let count = rules.read_with(guard).0.len();
+        let mut dom_rules = self.dom_rules.safe_borrow_mut(no_gc);
+        for rule in dom_rules.iter().filter_map(|rule| rule.get()) {
+            rule.detach();
+        }
+        dom_rules.clear();
+        dom_rules.extend((0..count).map(|_| MutNullableDom::new(None)));
+        *self.rules.borrow_mut() = RulesSource::Rules(rules);
     }
 
     pub(super) fn update_rules(&self, rules: RulesSource, guard: &SharedRwLockReadGuard) {

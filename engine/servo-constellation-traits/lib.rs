@@ -10,6 +10,9 @@
 
 mod from_script_message;
 mod structured_data;
+pub mod navigation_entries;
+pub mod service_workers;
+pub mod web_locks;
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -21,14 +24,14 @@ use embedder_traits::user_contents::{
 };
 use embedder_traits::{
     EmbedderControlId, EmbedderControlResponse, InputEventAndId, JavaScriptEvaluationId,
-    MediaSessionActionType, NewWebViewDetails, PaintHitTestResult, Theme, TraversalId, UrlRequest,
+    MediaSessionActionType, NewWebViewDetails, PaintHitTestResult, PermissionFeature, Theme, TraversalId, UrlRequest,
     ViewportDetails, WebDriverCommandMsg,
 };
 pub use from_script_message::*;
 use keyboard_types::Modifiers;
 use malloc_size_of_derive::MallocSizeOf;
 use paint_api::PinchZoomInfos;
-use paint_api::display_list::PaintTimingInfo;
+use paint_api::display_list::{PaintTimingInfo, ScrollPosition};
 use profile_traits::mem::MemoryReportResult;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -50,6 +53,44 @@ use webrender_api::{ExternalScrollId, ImageKey};
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct NavigationRequestId(pub u64);
 
+/// Added for Sanderling: a process that the browser has started, for saying what takes memory. All of
+/// this is what the browser knows, and nothing that the process says about itself.
+#[derive(Clone, Debug)]
+pub struct ProcessUse {
+    /// The number that the system has given it.
+    pub id: u32,
+    pub owner: ProcessOwner,
+    /// The tabs that it has pages in, also those that were left and can be gone back to.
+    pub pages: Vec<(WebViewId, PageRole)>,
+}
+
+/// Added for Sanderling: whose pages a process has.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ProcessOwner {
+    /// A site, such as `example.com`.
+    Site(String),
+    /// The extension with this id.
+    Extension(String),
+    /// Files of this computer.
+    Files,
+    /// The browser itself: its own pages, what all pages share, or a process that waits for a site.
+    Browser,
+    /// Pages without a site, such as those of `data:` addresses.
+    Nobody,
+}
+
+/// Added for Sanderling: what a page is in its tab.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PageRole {
+    /// What the tab shows.
+    Top,
+    Frame,
+    /// The user has left it, and can go back.
+    Left,
+    /// The empty page of a tab that sleeps.
+    Asleep,
+}
+
 /// Messages to the Constellation from the embedding layer, whether from `ServoRenderer` or
 /// from `libservo` itself.
 #[derive(IntoStaticStr)]
@@ -68,6 +109,12 @@ pub enum EmbedderToConstellationMessage {
     ChangeViewportDetails(WebViewId, ViewportDetails, WindowSizeType),
     /// Inform the constellation of a theme change.
     ThemeChange(WebViewId, Theme),
+    /// Sanderling: a page asks what it may do, and is not the one that the browser knows of in this
+    /// webview. Comes back as `ConstellationToEmbedderMsg::SitePermission`, after the news of the
+    /// page if there is a new one.
+    SitePermission(WebViewId, ImmutableOrigin, PermissionFeature, GenericSender<Option<bool>>),
+    /// Sanderling: this page has to say again what it looks like, as the painter has lost it.
+    PaintAgain(WebViewId),
     /// Requests that the constellation instruct script/layout to try to layout again and tick
     /// animations.
     TickAnimation(Vec<WebViewId>),
@@ -84,7 +131,10 @@ pub enum EmbedderToConstellationMessage {
     /// A log entry, with the top-level browsing context id and thread name
     LogEntry(Option<ScriptEventLoopId>, Option<String>, LogEntry),
     /// Create a new top level browsing context.
-    NewWebView(ServoUrl, NewWebViewDetails),
+    ///
+    /// Sanderling: also has the origin that opens it, if it is not the user. That decides about
+    /// cookies.
+    NewWebView(ServoUrl, Option<ImmutableOrigin>, NewWebViewDetails),
     /// Close a top level browsing context.
     CloseWebView(WebViewId),
     /// Added for Sanderling: how long pages that were left stay in memory for going back.
@@ -93,6 +143,11 @@ pub enum EmbedderToConstellationMessage {
     /// specification's] concept of "system focus" and is distinct from the browsing
     /// context or element that has focus within the WebView.
     SetWebViewHasSystemFocus(WebViewId, bool),
+    /// Added for Sanderling: the page that was loaded before anybody had opened it is opened.
+    OpenPrepared(WebViewId),
+    /// Added for Sanderling: the page is left for one in another webview, and only kept for going
+    /// back. Or it is not any more. `LeftPagesGone` tells when it can't be kept.
+    SetWebViewLeft(WebViewId, bool),
     /// Forward an input event to an appropriate ScriptTask.
     ForwardInputEvent(WebViewId, InputEventAndId, Option<PaintHitTestResult>),
     /// Added for Sanderling: which of Alt, Ctrl, Shift and the Windows key are down. Key events do not
@@ -120,10 +175,16 @@ pub enum EmbedderToConstellationMessage {
     EvaluateJavaScript(WebViewId, JavaScriptEvaluationId, String),
     /// Create a memory report and return it via the [`GenericCallback`]
     CreateMemoryReport(GenericCallback<MemoryReportResult>),
+    /// Added for Sanderling: says which processes there are.
+    ListProcesses(std::sync::mpsc::Sender<Vec<ProcessUse>>),
     /// Sends the generated image key to the image cache associated with this pipeline.
     SendImageKeysForPipeline(PipelineId, Vec<ImageKey>),
     /// A set of preferences were updated with the given new values.
     PreferencesUpdated(Vec<(&'static str, PrefValue)>),
+    /// Added for Sanderling: the user has chosen whether Global Privacy Control is sent.
+    PrivacyControlTurned,
+    /// Added for Sanderling: what the browser has said about the spelling of words counts no more.
+    SpellingChanged,
     /// Request preparation for a screenshot of the given WebView. The Constellation will
     /// send a message to the Embedder when the screenshot is ready to be taken.
     RequestScreenshotReadiness(WebViewId),
@@ -166,6 +227,8 @@ pub enum PaintMetricEvent {
     /// the records these IDs refer to; all paint contributes is the frame's paint time.
     /// <https://wicg.github.io/container-timing/>
     ContainerTiming(CrossProcessInstant, Vec<ContainerTimingID>),
+    /// Added for Sanderling: the old pictures of a view transition are painted.
+    OldTransitionPictures,
 }
 
 impl fmt::Debug for EmbedderToConstellationMessage {
@@ -290,5 +353,5 @@ pub struct ScrollStateUpdate {
     pub scrolled_node: ExternalScrollId,
     /// A map containing the scroll offsets of the entire scroll tree. This is necessary,
     /// because scroll events can cause other nodes to scroll due to sticky positioning.
-    pub offsets: FxHashMap<ExternalScrollId, LayoutVector2D>,
+    pub offsets: FxHashMap<ExternalScrollId, ScrollPosition>,
 }

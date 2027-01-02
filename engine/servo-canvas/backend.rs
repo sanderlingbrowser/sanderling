@@ -26,6 +26,15 @@ pub(crate) trait GenericDrawTarget {
 
     fn new(size: Size2D<u32>) -> Self;
     fn create_similar_draw_target(&self, size: &Size2D<i32>) -> Self;
+    /// Added for Sanderling: clears the bitmap to transparent black and drops all clips in place,
+    /// avoiding recreating backend resources when the canvas size is unchanged.
+    fn reset(&mut self)
+    where
+        Self: Sized,
+    {
+        let size = self.get_size();
+        *self = self.create_similar_draw_target(&size);
+    }
     fn canvas_store_sizes(
         &self,
         ops: &mut malloc_size_of::MallocSizeOfOps,
@@ -48,13 +57,6 @@ pub(crate) trait GenericDrawTarget {
         composition_options: CompositionOptions,
         transform: Transform2D<f64>,
     );
-    fn draw_surface_with_shadow(
-        &self,
-        surface: Self::SourceSurface,
-        dest: &Point2D<f32>,
-        shadow_options: ShadowOptions,
-        composition_options: CompositionOptions,
-    );
     fn fill(
         &mut self,
         path: &Path,
@@ -65,7 +67,7 @@ pub(crate) trait GenericDrawTarget {
     );
     fn fill_text(
         &mut self,
-        text_runs: Vec<TextRun>,
+        text_runs: &[TextRun],
         style: FillOrStrokeStyle,
         composition_options: CompositionOptions,
         transform: Transform2D<f64>,
@@ -91,7 +93,7 @@ pub(crate) trait GenericDrawTarget {
     );
     fn stroke_text(
         &mut self,
-        text_runs: Vec<TextRun>,
+        text_runs: &[TextRun],
         style: FillOrStrokeStyle,
         line_options: LineOptions,
         composition_options: CompositionOptions,

@@ -6,6 +6,7 @@
 //! threads. Asking the embedder's main thread would hold up every request.
 
 use std::future::Future;
+use std::mem;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -14,10 +15,15 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use http::header::HeaderMap;
+use http::{Method, StatusCode};
 use hyper_util::client::legacy::connect::dns::{GaiResolver, Name};
 use net_traits::NetworkError;
 use net_traits::http_status::HttpStatus;
-use net_traits::request::{Destination, Request};
+use ipc_channel::ipc;
+use ipc_channel::router::ROUTER;
+use net_traits::request::{
+    BodyChunkRequest, BodyChunkResponse, Destination, Request, create_request_body_with_bytes,
+};
 use servo_url::ServoUrl;
 use tokio::sync::oneshot;
 use tower::Service;
@@ -45,6 +51,26 @@ pub enum Action {
     Redirect(ServoUrl),
     /// Answers with the resource at another address. The page does not notice.
     Substitute(ServoUrl),
+    /// Answers with this, as if the site had. Only for watchers.
+    Answer(Box<Written>),
+    /// Fails the request for this reason. Only for watchers.
+    Fail(String),
+}
+
+/// An answer that no site has given.
+pub struct Written {
+    pub status: StatusCode,
+    pub status_text: Vec<u8>,
+    pub headers: HeaderMap,
+    pub body: Vec<u8>,
+}
+
+/// What is different about a request that goes on. The page does not notice.
+#[derive(Default)]
+pub struct Change {
+    pub url: Option<ServoUrl>,
+    pub method: Option<Method>,
+    pub body: Option<Vec<u8>>,
 }
 
 /// A step in the life of a request.
@@ -65,9 +91,12 @@ pub enum Stage {
 }
 
 /// What is known about a request at some stage.
+#[derive(Clone)]
 pub struct Moment<'a> {
     pub stage: Stage,
     pub request: &'a Request,
+    /// For `BeforeRequest`, if [`RequestFilter::wants_body`]: what the request sends.
+    pub body: Option<&'a [u8]>,
     /// Those of the request or of the response, by stage.
     pub headers: Option<&'a HeaderMap>,
     pub status: Option<&'a HttpStatus>,
@@ -88,6 +117,8 @@ pub struct Reply {
     pub headers: Option<HeaderMap>,
     /// For `AuthRequired`: a name and a password.
     pub credentials: Option<(String, String)>,
+    /// For `BeforeRequest`.
+    pub change: Option<Change>,
 }
 
 /// The request waits for this. If it is dropped, the request goes on.
@@ -120,6 +151,16 @@ pub trait RequestFilter: Send + Sync {
     /// The same for a page which is fetched before anybody has opened it. The tab still shows
     /// another page, and may never go to this one.
     fn check_early_page(&self, request: &Request) -> Verdict;
+
+    /// Whether `watch` wants to see what this request sends.
+    fn wants_body(&self, _request: &Request) -> bool {
+        false
+    }
+
+    /// How long a request waits for the answer of `watch`.
+    fn wait_limit(&self) -> Duration {
+        WAIT_LIMIT
+    }
 
     /// Called for the stages of [`set_watched_stages`]. Only the first five can wait.
     fn watch(&self, _moment: Moment) -> Option<Wait> {
@@ -239,6 +280,7 @@ pub(crate) fn tell<'a>(
             let mut moment = Moment {
                 stage,
                 request,
+                body: None,
                 headers: None,
                 status: None,
                 redirect_url: None,
@@ -248,16 +290,57 @@ pub(crate) fn tell<'a>(
                 is_proxy: false,
             };
             fill_in(&mut moment);
-            filter.watch(moment)
+            let limit = filter.wait_limit();
+            filter.watch(moment).map(|wait| (wait, limit))
         });
     async move {
         match wait {
-            Some(wait) => tokio::time::timeout(WAIT_LIMIT, wait)
+            Some((wait, limit)) => tokio::time::timeout(limit, wait)
                 .await
                 .unwrap_or_default(),
             None => Reply::default(),
         }
     }
+}
+
+/// What the request sends, if the watcher wants to see it. It can still be sent after this.
+pub(crate) async fn body_for_watcher(request: &mut Request) -> Option<Vec<u8>> {
+    let body = request.body.as_ref().filter(|body| !body.source_is_null())?;
+    if !is_watched(Stage::BeforeRequest) {
+        return None;
+    }
+    let filter = FILTER.read().unwrap_or_else(PoisonError::into_inner).clone()?;
+    if !filter.wants_body(request) {
+        return None;
+    }
+    let (sender, receiver) = oneshot::channel();
+    {
+        let stream = body.clone_stream();
+        let stream = stream.lock().clone()?;
+        let (chunks, heard) = ipc::channel().ok()?;
+        stream.send(BodyChunkRequest::Connect(chunks)).ok()?;
+        stream.send(BodyChunkRequest::Chunk).ok()?;
+        let (mut sender, mut bytes) = (Some(sender), Vec::new());
+        ROUTER.add_typed_route(
+            heard,
+            Box::new(move |chunk| match chunk {
+                Ok(BodyChunkResponse::Chunk(chunk)) => {
+                    bytes.extend_from_slice(&chunk);
+                    let _ = stream.send(BodyChunkRequest::Chunk);
+                },
+                Ok(BodyChunkResponse::Done) => {
+                    if let Some(sender) = sender.take() {
+                        let _ = sender.send(mem::take(&mut bytes));
+                    }
+                },
+                _ => drop(sender.take()),
+            }),
+        );
+    }
+    let bytes = receiver.await.ok()?;
+    // What has been read is gone.
+    request.body = Some(create_request_body_with_bytes(bytes.clone()));
+    Some(bytes)
 }
 
 /// [`tell`] for stages where nothing can be changed.

@@ -36,7 +36,7 @@ dictionary BasePropertyIndexedKeyframe {
 //   (CompositeOperationOrAuto or sequence<CompositeOperationOrAuto>) composite = [];
 };
 dictionary BaseKeyframe {
-   double?                  offset = null;
+   // (double? or TimelineRangeOffset or CSSNumericValue or DOMString) offset = null;
    DOMString                easing = "linear";
    CompositeOperationOrAuto composite = "auto";
 };
@@ -44,7 +44,7 @@ dictionary BaseKeyframe {
 // Part of https://drafts.csswg.org/web-animations-1/#dom-keyframeeffect-getkeyframes
 dictionary BaseComputedKeyframe {
      double?                  offset = null;
-     double                   computedOffset;
+     double?                  computedOffset;
      DOMString                easing = "linear";
      CompositeOperationOrAuto composite = "auto";
 };

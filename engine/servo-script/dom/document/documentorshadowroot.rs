@@ -32,6 +32,7 @@ use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom, ToLayo
 use crate::dom::css::stylesheetlist::StyleSheetListOwner;
 use crate::dom::customelementregistry::CustomElementRegistry;
 use crate::dom::element::Element;
+use crate::dom::html::htmlimageelement::HTMLImageElement;
 use crate::dom::svg::geometry;
 use crate::dom::svg::svgsvgelement::SVGSVGElement;
 use crate::dom::node::{self, Node};
@@ -231,6 +232,10 @@ impl DocumentOrShadowRoot {
             let Some(element) = geometry::element_at(cx, svg, x, y)
         {
             node = DomRoot::upcast(element);
+        } else if let Some(image) = node.downcast::<HTMLImageElement>() &&
+            let Some(area) = image.area_at(cx, x, y)
+        {
+            node = DomRoot::upcast(area);
         }
 
         self.retarget_hit_test_result(this, &node)

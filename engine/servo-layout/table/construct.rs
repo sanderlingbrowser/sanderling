@@ -1348,8 +1348,11 @@ struct TableColumnGroupBuilder {
 
 impl<'dom> TraversalHandler<'dom> for TableColumnGroupBuilder {
     fn handle_text(&mut self, _info: &NodeAndStyleInfo<'dom>, _text: BoxTreeString<'dom>) {}
+
     fn enter_display_contents(&mut self, _: SharedInlineStyles) {}
+
     fn leave_display_contents(&mut self) {}
+
     fn handle_element(
         &mut self,
         info: &NodeAndStyleInfo<'dom>,

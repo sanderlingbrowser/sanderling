@@ -25,7 +25,8 @@ use image::RgbaImage;
 use log::{debug, warn};
 use paint_api::rendering_context::RenderingContext;
 use paint_api::{
-    ImageUpdate, PaintMessage, PaintProxy, WebRenderExternalImageIdManager, WebViewTrait,
+    Drawer, ImageUpdate, OwnKeys, PaintMessage, PaintProxy, WebRenderExternalImageIdManager,
+    WebViewTrait,
 };
 use profile_traits::mem::{
     ProcessReports, ProfilerRegistration, Report, ReportKind, perform_memory_report,
@@ -34,6 +35,7 @@ use profile_traits::path;
 use profile_traits::time::{self as profile_time};
 use rustc_hash::FxHashMap;
 use servo_base::generic_channel::{self, GenericSender, RoutedReceiver};
+use servo_base::Epoch;
 use servo_base::id::{PainterId, PipelineId, WebViewId};
 #[cfg(feature = "webgl")]
 use servo_canvas_traits::webgl::WebGLThreads;
@@ -46,9 +48,7 @@ use style_traits::CSSPixel;
 use webgl::WebGLComm;
 #[cfg(feature = "webgl")]
 use webgl::webgl_thread::WebGLFronts;
-#[cfg(feature = "webgpu")]
-use webgpu::canvas_context::WebGpuExternalImageMap;
-use webrender::{CaptureBits, MemoryReport};
+use webrender::{MemoryReport};
 use webrender_api::units::{DevicePixel, DevicePoint, DeviceRect};
 use webrender_api::{FontInstanceKey, FontKey, ImageKey};
 #[cfg(feature = "webxr")]
@@ -153,6 +153,9 @@ pub struct Paint {
     /// Keeps track of all webgl related elements.
     pub(crate) webgl_paint: WebGLPaint,
 
+    /// Sanderling: starts a process that draws, see [`crate::apart`].
+    pub(crate) start_drawing: Option<crate::apart::Start>,
+
     /// The channel on which messages can be sent to the time profiler.
     time_profiler_chan: profile_time::ProfilerChan,
 
@@ -164,9 +167,6 @@ pub struct Paint {
     #[cfg(feature = "webxr")]
     webxr_main_thread: RefCell<webxr::MainThreadRegistry>,
 
-    /// An map of external images shared between all `WebGpuExternalImages`.
-    #[cfg(feature = "webgpu")]
-    webgpu_image_map: std::cell::OnceCell<WebGpuExternalImageMap>,
 }
 
 /// Why we need to be repainted. This is used for debugging.
@@ -211,6 +211,7 @@ impl Paint {
         } = WebGLComm::new(
             state.paint_proxy.cross_process_paint_api.clone(),
             webrender_external_image_id_manager.clone(),
+            state.start_webgl,
         );
 
         // Create the WebXR main thread.
@@ -242,12 +243,11 @@ impl Paint {
             webrender_external_image_id_manager,
             #[cfg(feature = "webgl")]
             webgl_paint,
+            start_drawing: state.start_drawing,
             time_profiler_chan: state.time_profiler_chan,
             _mem_profiler_registration: registration,
             #[cfg(feature = "webxr")]
             webxr_main_thread: RefCell::new(webxr_main_thread),
-            #[cfg(feature = "webgpu")]
-            webgpu_image_map: Default::default(),
         }))
     }
 
@@ -362,8 +362,9 @@ impl Paint {
         // Nearly always.
         if self.moved_webviews.is_empty() {
             for update in &updates {
-                if let ImageUpdate::DeleteImage(key) = update {
+                if let ImageUpdate::DeleteImage(key) | ImageUpdate::DeleteSnapshot(key) = update {
                     owners.remove(key);
+                    self.webrender_external_image_id_manager.forget_webgl_key(key);
                 }
             }
             if let Some(mut painter) = self.maybe_painter_mut(painter_id) {
@@ -378,9 +379,13 @@ impl Paint {
         for update in updates {
             let owner = match &update {
                 ImageUpdate::AddImage(key, ..) |
+                ImageUpdate::AddSnapshot(key) |
                 ImageUpdate::UpdateImage(key, ..) |
                 ImageUpdate::UpdateImageForAnimation(key, _) => owners.get(key).copied(),
-                ImageUpdate::DeleteImage(key) => owners.remove(key),
+                ImageUpdate::DeleteImage(key) | ImageUpdate::DeleteSnapshot(key) => {
+                    self.webrender_external_image_id_manager.forget_webgl_key(key);
+                    owners.remove(key)
+                },
                 ImageUpdate::Redraw => {
                     is_redraw = true;
                     continue;
@@ -412,13 +417,17 @@ impl Paint {
         Some(key)
     }
 
-    fn generate_image_key(&self, webview_id: WebViewId) -> ImageKey {
+    /// `keys` are those of the page process that it is for.
+    fn generate_image_key(&self, webview_id: WebViewId, keys: Option<&OwnKeys>) -> ImageKey {
         let first: PainterId = webview_id.into();
         let Some(number) = self.next_key(first) else {
             return ImageKey::new(first.into(), 0);
         };
         let key = ImageKey::new(first.into(), number);
         self.image_owners.borrow_mut().insert(key, webview_id);
+        if let Some(keys) = keys {
+            keys.add(key.0, key.1);
+        }
         key
     }
 
@@ -467,6 +476,12 @@ impl Paint {
         self.webgl_paint.webgl_threads.clone()
     }
 
+    /// Sanderling: where the painters find what canvases show.
+    #[cfg(feature = "webgl")]
+    pub fn canvas_fronts(&self) -> WebGLFronts {
+        self.webgl_paint.fronts.clone()
+    }
+
     pub fn webrender_external_image_id_manager(&self) -> WebRenderExternalImageIdManager {
         self.webrender_external_image_id_manager.clone()
     }
@@ -485,11 +500,6 @@ impl Paint {
     #[cfg(feature = "webxr")]
     pub fn webxr_main_thread_registry(&self) -> webxr_api::Registry {
         self.webxr_main_thread.borrow().registry()
-    }
-
-    #[cfg(feature = "webgpu")]
-    pub fn webgpu_image_map(&self) -> WebGpuExternalImageMap {
-        self.webgpu_image_map.get_or_init(Default::default).clone()
     }
 
     pub fn webviews_needing_repaint(&self) -> Vec<WebViewId> {
@@ -565,6 +575,14 @@ impl Paint {
             PaintMessage::NewWebRenderFrameReady(..) => {
                 unreachable!("New WebRender frames should be handled in the caller.");
             },
+            PaintMessage::DrawingProcessEnded(painter_id, was_able) => {
+                if let Some(mut painter) = self.maybe_painter_mut(painter_id) {
+                    // It has not seen anything yet if it was not able to draw.
+                    let start = self.start_drawing.filter(|_| was_able);
+                    let fronts = self.webgl_paint.fronts.clone();
+                    painter.draw_again(start, self.paint_proxy.clone(), fronts);
+                }
+            },
             PaintMessage::SendInitialTransaction(webview_id, pipeline_id) => {
                 if let Some(mut painter) = self.maybe_painter_mut(self.painter_of(webview_id)) {
                     painter.send_initial_pipeline_transaction(webview_id, pipeline_id);
@@ -600,6 +618,8 @@ impl Paint {
                 }
             },
             PaintMessage::PainterNote(note) => painter_notes::receive(note),
+            // Without processes, everybody may use all images.
+            PaintMessage::TakeOverImage(..) => {},
             PaintMessage::VisibleAreaReport(webview_id, pipeline_id, visible_area) => {
                 if let Some(mut painter) = self.maybe_painter_mut(self.painter_of(webview_id)) {
                     painter.handle_visible_area_report(webview_id, pipeline_id, visible_area);
@@ -608,15 +628,15 @@ impl Paint {
             PaintMessage::SendDisplayList {
                 webview_id,
                 display_list_descriptor,
-                display_list_info_receiver,
-                display_list_data_receiver,
+                display_list_info,
+                display_list_data,
             } => {
                 if let Some(mut painter) = self.maybe_painter_mut(self.painter_of(webview_id)) {
                     painter.handle_new_display_list(
                         webview_id,
                         display_list_descriptor,
-                        display_list_info_receiver,
-                        display_list_data_receiver,
+                        display_list_info,
+                        display_list_data,
                     );
                 }
             },
@@ -634,14 +654,17 @@ impl Paint {
                     }
                 }
             },
-            PaintMessage::GenerateImageKey(webview_id, result_sender) => {
-                self.handle_generate_image_key(webview_id, result_sender);
+            PaintMessage::GenerateImageKey(webview_id, result_sender, keys) => {
+                self.handle_generate_image_key(webview_id, result_sender, keys);
             },
-            PaintMessage::GenerateImageKeys(webview_id, count, result_sender) => {
-                let _ = result_sender.send(self.generate_image_keys(webview_id, count));
+            PaintMessage::GenerateWebGLImageKey(webview_id, drawer, result_sender, keys) => {
+                self.handle_generate_webgl_image_key(webview_id, drawer, result_sender, keys);
             },
-            PaintMessage::GenerateImageKeysForPipeline(webview_id, pipeline_id) => {
-                self.handle_generate_image_keys_for_pipeline(webview_id, pipeline_id);
+            PaintMessage::GenerateImageKeys(webview_id, count, result_sender, keys) => {
+                let _ = result_sender.send(self.generate_image_keys(webview_id, count, keys));
+            },
+            PaintMessage::GenerateImageKeysForPipeline(webview_id, pipeline_id, keys) => {
+                self.handle_generate_image_keys_for_pipeline(webview_id, pipeline_id, keys);
             },
             PaintMessage::UpdateImages(painter_id, updates) => {
                 self.update_images(painter_id, updates);
@@ -718,7 +741,7 @@ impl Paint {
                 }
             },
             PaintMessage::ScreenshotReadinessReponse(webview_id, pipelines_and_epochs) => {
-                if let Some(painter) = self.maybe_painter(self.painter_of(webview_id)) {
+                if let Some(mut painter) = self.maybe_painter_mut(self.painter_of(webview_id)) {
                     painter.handle_screenshot_readiness_reply(webview_id, pipelines_and_epochs);
                 }
             },
@@ -822,14 +845,17 @@ impl Paint {
                     painter.notify_pipeline_exited(webview_id, pipeline_id, pipeline_exit_source);
                 }
             },
-            PaintMessage::GenerateImageKey(webview_id, result_sender) => {
-                self.handle_generate_image_key(webview_id, result_sender);
+            PaintMessage::GenerateImageKey(webview_id, result_sender, keys) => {
+                self.handle_generate_image_key(webview_id, result_sender, keys);
             },
-            PaintMessage::GenerateImageKeys(webview_id, count, result_sender) => {
-                let _ = result_sender.send(self.generate_image_keys(webview_id, count));
+            PaintMessage::GenerateWebGLImageKey(webview_id, drawer, result_sender, keys) => {
+                self.handle_generate_webgl_image_key(webview_id, drawer, result_sender, keys);
             },
-            PaintMessage::GenerateImageKeysForPipeline(webview_id, pipeline_id) => {
-                self.handle_generate_image_keys_for_pipeline(webview_id, pipeline_id);
+            PaintMessage::GenerateImageKeys(webview_id, count, result_sender, keys) => {
+                let _ = result_sender.send(self.generate_image_keys(webview_id, count, keys));
+            },
+            PaintMessage::GenerateImageKeysForPipeline(webview_id, pipeline_id, keys) => {
+                self.handle_generate_image_keys_for_pipeline(webview_id, pipeline_id, keys);
             },
             PaintMessage::GenerateFontKeys(
                 number_of_font_keys,
@@ -858,6 +884,12 @@ impl Paint {
     pub fn show_webview(&self, webview_id: WebViewId) -> Result<(), UnknownWebView> {
         self.painter_mut(self.painter_of(webview_id))
             .set_webview_hidden(webview_id, false)
+    }
+
+    /// Added for Sanderling, see `WebView::show_in_place_of`.
+    pub fn replace_webview(&self, before: WebViewId, now: WebViewId) -> Result<(), UnknownWebView> {
+        self.painter_mut(self.painter_of(now))
+            .replace_webview(before, now)
     }
 
     pub fn hide_webview(&self, webview_id: WebViewId) -> Result<(), UnknownWebView> {
@@ -1018,7 +1050,7 @@ impl Paint {
         log::info!("Saving WebRender capture to {capture_path:?}");
         self.painter(self.painter_of(webview_id))
             .webrender_api
-            .save_capture(capture_path, CaptureBits::all());
+            .save_capture(capture_path);
     }
 
     /// Returning `false` means this is not going to reach the Constellation,
@@ -1029,6 +1061,14 @@ impl Paint {
         }
         self.painter_mut(self.painter_of(webview_id))
             .notify_input_event(webview_id, event)
+    }
+
+    /// Sanderling: the mouse is not over the page any more.
+    pub fn mouse_left(&self, webview_id: WebViewId) {
+        if self.shutdown_state() == ShutdownState::NotShuttingDown {
+            self.painter_mut(self.painter_of(webview_id))
+                .mouse_left(webview_id);
+        }
     }
 
     pub fn notify_scroll_event(&self, webview_id: WebViewId, scroll: Scroll, point: WebViewPoint) {
@@ -1068,6 +1108,28 @@ impl Paint {
         self.shutdown_state.get()
     }
 
+    /// Added for Sanderling: whether what this page had laid out at `epoch` shows, so that input
+    /// finds it.
+    pub fn has_drawn(&self, webview_id: WebViewId, pipeline_id: PipelineId, epoch: Epoch) -> bool {
+        self.maybe_painter(self.painter_of(webview_id)).is_none_or(|painter| {
+            let webview = painter.webview_renderer(webview_id);
+            // The page before can still be the one that shows.
+            if webview.is_some_and(|webview| webview.is_holding_page()) {
+                return false;
+            }
+            painter.has_drawn(pipeline_id, epoch) || {
+                // Not every update of a page leads to a new frame.
+                let details = webview.and_then(|webview| webview.pipelines.get(&pipeline_id));
+                !painter.has_pending_frames() &&
+                    details.is_some_and(|details| {
+                        details.display_list_epoch.is_some_and(|known| known >= epoch) &&
+                            (details.last_list_epoch)
+                                .is_some_and(|last| painter.has_drawn(pipeline_id, last))
+                    })
+            }
+        })
+    }
+
     pub fn request_screenshot(
         &self,
         webview_id: WebViewId,
@@ -1097,14 +1159,33 @@ impl Paint {
         &self,
         webview_id: WebViewId,
         result_sender: GenericSender<ImageKey>,
+        keys: Option<OwnKeys>,
     ) {
-        let _ = result_sender.send(self.generate_image_key(webview_id));
+        let _ = result_sender.send(self.generate_image_key(webview_id, keys.as_ref()));
+    }
+
+    /// Sanderling: the process with WebGL could be taken over, and must not name other images.
+    fn handle_generate_webgl_image_key(
+        &self,
+        webview_id: WebViewId,
+        drawer: Drawer,
+        result_sender: GenericSender<(ImageKey, u64)>,
+        keys: Option<OwnKeys>,
+    ) {
+        let key = self.generate_image_key(webview_id, keys.as_ref());
+        let proof = self.webrender_external_image_id_manager.expect_webgl_key(key, drawer);
+        let _ = result_sender.send((key, proof));
     }
 
     /// Sanderling: as many as wanted, unless that is absurd. Without a painter they are useless,
     /// as above.
-    fn generate_image_keys(&self, webview_id: WebViewId, count: usize) -> Vec<ImageKey> {
-        std::iter::repeat_with(|| self.generate_image_key(webview_id))
+    fn generate_image_keys(
+        &self,
+        webview_id: WebViewId,
+        count: usize,
+        keys: Option<OwnKeys>,
+    ) -> Vec<ImageKey> {
+        std::iter::repeat_with(|| self.generate_image_key(webview_id, keys.as_ref()))
             .take(count.min(paint_api::MAX_IMAGE_KEYS))
             .collect()
     }
@@ -1117,9 +1198,10 @@ impl Paint {
         &self,
         webview_id: WebViewId,
         pipeline_id: PipelineId,
+        keys: Option<OwnKeys>,
     ) {
         let image_keys = (0..pref!(image_key_batch_size))
-            .map(|_| self.generate_image_key(webview_id))
+            .map(|_| self.generate_image_key(webview_id, keys.as_ref()))
             .collect();
 
         let _ = self.embedder_to_constellation_sender.send(

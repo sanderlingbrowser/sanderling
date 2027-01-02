@@ -179,22 +179,22 @@ impl WebGL2RenderingContext {
 
     pub(crate) fn new(
         cx: &mut js::context::JSContext,
-        window: &Window,
+        global: &GlobalScope,
         canvas: &RootedHTMLCanvasElementOrOffscreenCanvas,
         size: Size2D<u32>,
         attrs: GLContextAttributes,
     ) -> Option<DomRoot<WebGL2RenderingContext>> {
         let base =
-            WebGLRenderingContext::new(cx, window, canvas, WebGLVersion::WebGL2, size, attrs)?;
+            WebGLRenderingContext::new(cx, global, canvas, WebGLVersion::WebGL2, size, attrs)?;
         Some(reflect_dom_object(
             cx,
             Box::new(WebGL2RenderingContext::new_inherited(&base)),
-            window,
+            global,
         ))
     }
 
-    pub(crate) fn set_image_key(&self, image_key: ImageKey) {
-        self.base.set_image_key(image_key);
+    pub(crate) fn set_image_key(&self, image_key: ImageKey, proof: u64) {
+        self.base.set_image_key(image_key, proof);
     }
 
     #[expect(unsafe_code)]
@@ -5763,7 +5763,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         let (size, ty, name) = receiver.recv().ok()?;
         Some(WebGLActiveInfo::new(
             cx,
-            self.base.global().as_window(),
+            &self.base.global(),
             size,
             ty,
             DOMString::from(name),

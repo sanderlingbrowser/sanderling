@@ -66,6 +66,9 @@ version = "2.1.2"
 [dependencies.sanderling-store]
 path = "../../store"
 
+[dependencies.sanderling-vault]
+path = "../../vault"
+
 [dependencies.serde]
 version = "1.0.228"
 

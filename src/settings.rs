@@ -4,12 +4,14 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use sanderling::spelling::Language;
 use sanderling::whole_file;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use url::Url;
 
 use crate::appearance::Appearance;
+use crate::permissions::{Kind, Stored};
 use crate::printing::Paper;
 
 pub const FILE: &str = "settings.json";
@@ -26,6 +28,9 @@ pub struct Settings {
     pub start_pages: Vec<Url>,
     /// Whether the tabs that were open when the browser closed open again when it starts.
     pub reopen_tabs: bool,
+    /// Whether none of these loads before it is chosen, not even the one that was in front. The
+    /// browser then starts with an empty tab beside them.
+    pub start_asleep: bool,
     /// Whether the browser is light or dark. None is as the system is.
     pub appearance: Option<Appearance>,
     /// Whether the window has the system's title bar, and not our own with the tabs in it. On
@@ -43,10 +48,20 @@ pub struct Settings {
     pub narrow_tabs: bool,
     /// How wide it is otherwise.
     pub tabs_width: Option<f64>,
+    /// Whether a small figure lives at the bottom of the window, see `companion.rs`.
+    pub companion: bool,
     /// How wide the side panel of extensions is.
     pub panel_width: Option<f64>,
+    /// How wide the developer tools (F12) are.
+    pub devtools_width: Option<f64>,
     /// None is the system's folder for downloads.
     pub downloads: Option<PathBuf>,
+    /// Whether spelling is checked and in which language.
+    pub spelling: Option<Spelling>,
+    /// Who reads aloud, as `sanderling_voice::voices` names them. None is the first of them.
+    pub reading_voice: Option<String>,
+    /// How fast text is read aloud, where 1 is normal.
+    pub reading_speed: Option<f32>,
     /// How large pages are, where 1 is normal.
     pub zoom: Option<f32>,
     /// How large the browser's own text, buttons and menus are, where 1 is normal.
@@ -59,16 +74,40 @@ pub struct Settings {
     pub ads_allowed_on: Vec<String>,
     /// Whether windows that pages open without a click are blocked. None is yes.
     pub pop_up_blocking: Option<bool>,
+    /// Whether sites are told not to sell or share the user's data, with Global Privacy Control.
+    /// None is yes.
+    pub privacy_control: Option<bool>,
     /// The sites that may open them anyway, such as `example.com`.
     pub pop_ups_allowed_on: Vec<String>,
     /// The sites that may reach this computer and the network around it, such as `example.com`.
     /// Other sites on the internet cannot.
     pub local_network_allowed_on: Vec<String>,
+    /// Sites that may use the camera without a question, as `capture::site` calls them.
+    pub camera_allowed_on: Vec<String>,
+    /// The same for the microphone, and then for the others of `permissions::Kind`.
+    pub microphone_allowed_on: Vec<String>,
+    pub location_allowed_on: Vec<String>,
+    pub notifications_allowed_on: Vec<String>,
+    /// Sites that may not, and do not get to ask either.
+    pub camera_blocked_on: Vec<String>,
+    pub microphone_blocked_on: Vec<String>,
+    pub location_blocked_on: Vec<String>,
+    pub notifications_blocked_on: Vec<String>,
+    /// Whether sites that are on neither list may ask where the user is. None is yes.
+    pub location_questions: Option<bool>,
+    /// The same for notifications.
+    pub notification_questions: Option<bool>,
     /// Whether the proxy counts that is set for the whole computer. None is yes. One that an
     /// extension has set counts in any case.
     pub system_proxy: Option<bool>,
     /// Whether pages can use WebGL. None is yes. For drivers that it does not work with.
     pub webgl: Option<bool>,
+    /// Whether pages can use WebGPU, which is new here and not reviewed yet. For developers: only
+    /// this file has it.
+    pub webgpu: bool,
+    /// Whether the graphics card decodes videos if it can. None is yes. For drivers that make
+    /// mistakes.
+    pub hardware_decoding: Option<bool>,
     /// Whether code can be pasted into the console (F12). The user has to allow it once.
     pub console_pasting: bool,
     /// Whether pages run in a sandbox. None is yes. For computers where it does not
@@ -77,13 +116,27 @@ pub struct Settings {
     /// Whether the page behind a link may be fetched before it is clicked, when the mouse is over it
     /// for a while. None is yes.
     pub guess_links: Option<bool>,
+    /// Whether Gmail is loaded before the user opens it, see `ahead.rs`. It takes much memory.
+    pub gmail_ahead: bool,
+    /// Whether the page behind a link is loaded whole when the mouse is about to click the link. An
+    /// experiment, see `next_page`.
+    pub prepare_pages: bool,
     /// Whether a site gets the machine code of its scripts that an earlier visit made, while the
     /// browser runs. None is yes. For the day when that code turns out to be wrong.
     pub machine_code: Option<bool>,
+    /// Whether that code is also there after the browser was closed. None is yes. See
+    /// docs/persistent-machine-code.md.
+    pub machine_code_on_disk: Option<OnDisk>,
+    /// How many MiB it may take there. None is 128.
+    pub machine_code_megabytes: Option<u64>,
     /// Whether the pages that the user goes to are kept. None is yes.
     pub keep_history: Option<bool>,
     /// Whether new versions are looked for and installed. None is yes.
     pub updates: Option<bool>,
+    /// Whether a page opens after an update that says what is new. None is yes.
+    pub whats_new: Option<bool>,
+    /// The same as `updates` for extensions.
+    pub extension_updates: Option<bool>,
     /// Whether the browser reports once a day that it was used, see `usage.rs`. None is yes.
     pub usage_report: Option<bool>,
     /// Whether Ctrl+Tab goes through the tabs as they stand, and not to the last used one.
@@ -94,6 +147,31 @@ pub struct Settings {
     pub paper: Option<Paper>,
     /// Whether the backgrounds of pages are printed.
     pub print_backgrounds: bool,
+}
+
+/// None in the settings is the language of the system, if there is a dictionary for it.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum Spelling {
+    In(Language),
+    Off(Off),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Off {
+    Off,
+}
+
+/// Which machine code is kept on the disk.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnDisk {
+    /// All that is made of scripts that are loaded again. What was used last stays.
+    All,
+    /// What saves enough for its room.
+    Choosy,
+    Nothing,
 }
 
 impl Settings {
@@ -126,6 +204,103 @@ impl Settings {
         };
         let known: Map<_, _> = all.into_iter().filter(is_understood).collect();
         serde_json::from_value(known.into())
+    }
+
+    /// The dictionary for what the user writes.
+    pub fn spelling_language(&self) -> Option<Language> {
+        match self.spelling {
+            Some(Spelling::In(language)) => Some(language),
+            Some(Spelling::Off(_)) => None,
+            None => Language::of_system(&sys_locale::get_locale()?),
+        }
+    }
+
+    /// The sites that always may do something, or never.
+    fn sites(&mut self, kind: Kind, is_allowed: bool) -> &mut Vec<String> {
+        match (kind, is_allowed) {
+            (Kind::Camera, true) => &mut self.camera_allowed_on,
+            (Kind::Camera, false) => &mut self.camera_blocked_on,
+            (Kind::Microphone, true) => &mut self.microphone_allowed_on,
+            (Kind::Microphone, false) => &mut self.microphone_blocked_on,
+            (Kind::Location, true) => &mut self.location_allowed_on,
+            (Kind::Location, false) => &mut self.location_blocked_on,
+            (Kind::Notifications, true) => &mut self.notifications_allowed_on,
+            (Kind::Notifications, false) => &mut self.notifications_blocked_on,
+        }
+    }
+
+    /// Keeps what a site may do. None is that it has to ask.
+    pub fn set_permission(&mut self, site: &str, kind: Kind, choice: Option<bool>) {
+        for is_allowed in [true, false] {
+            let sites = self.sites(kind, is_allowed);
+            sites.retain(|other| other != site);
+            if choice == Some(is_allowed) {
+                sites.push(site.to_owned());
+            }
+        }
+    }
+
+    /// The same in the form that is quick to look into.
+    pub fn permissions(&self) -> Stored {
+        let mut stored = Stored::default();
+        for (kind, allowed, blocked) in [
+            (Kind::Camera, &self.camera_allowed_on, &self.camera_blocked_on),
+            (Kind::Microphone, &self.microphone_allowed_on, &self.microphone_blocked_on),
+            (Kind::Location, &self.location_allowed_on, &self.location_blocked_on),
+            (Kind::Notifications, &self.notifications_allowed_on, &self.notifications_blocked_on),
+        ] {
+            stored.add(allowed, kind, true);
+            stored.add(blocked, kind, false);
+        }
+        for (kind, questions) in [
+            (Kind::Location, self.location_questions),
+            (Kind::Notifications, self.notification_questions),
+        ] {
+            if questions == Some(false) {
+                stored.silence(kind);
+            }
+        }
+        stored
+    }
+
+    /// What a new profile starts with: how the browser looks and works, and what the user has turned
+    /// off for the sake of privacy. Nothing that says which sites the user knows.
+    pub fn for_new_profile(&self) -> Self {
+        Self {
+            search: self.search.clone(),
+            appearance: self.appearance,
+            system_frame: self.system_frame,
+            vertical_tabs: self.vertical_tabs,
+            narrow_tabs: self.narrow_tabs,
+            tabs_width: self.tabs_width,
+            spelling: self.spelling,
+            zoom: self.zoom,
+            interface_size: self.interface_size,
+            sleep_after_minutes: self.sleep_after_minutes,
+            ad_blocking: self.ad_blocking,
+            pop_up_blocking: self.pop_up_blocking,
+            privacy_control: self.privacy_control,
+            location_questions: self.location_questions,
+            notification_questions: self.notification_questions,
+            system_proxy: self.system_proxy,
+            webgl: self.webgl,
+            hardware_decoding: self.hardware_decoding,
+            sandbox: self.sandbox,
+            guess_links: self.guess_links,
+            machine_code: self.machine_code,
+            machine_code_on_disk: self.machine_code_on_disk,
+            machine_code_megabytes: self.machine_code_megabytes,
+            keep_history: self.keep_history,
+            updates: self.updates,
+            whats_new: self.whats_new,
+            extension_updates: self.extension_updates,
+            usage_report: self.usage_report,
+            tabs_in_order: self.tabs_in_order,
+            printer: self.printer.clone(),
+            paper: self.paper,
+            print_backgrounds: self.print_backgrounds,
+            ..Self::default()
+        }
     }
 
     pub fn interface_size(&self) -> f64 {
@@ -176,13 +351,30 @@ mod tests {
 
     #[test]
     fn keeps_what_it_understands() {
-        let text = br#"{"zoom": 1.5, "webgl": "sometimes", "appearance": "dark", "of_a_newer_version": [1], "ad_blocking": false}"#;
+        let text = br#"{"zoom": 1.5, "webgl": "sometimes", "appearance": "dark", "of_a_newer_version": [1], "ad_blocking": false, "start_asleep": true}"#;
         let settings = Settings::read(text).unwrap();
         assert_eq!(settings.zoom, Some(1.5));
         assert_eq!(settings.webgl, None);
         assert_eq!(settings.appearance, Some(Appearance::Dark));
         assert_eq!(settings.ad_blocking, Some(false));
+        assert!(settings.start_asleep);
         assert!(Settings::read(b"{").is_err());
+    }
+
+    #[test]
+    fn what_sites_may_do() {
+        let mut settings = Settings::default();
+        settings.set_permission("a.test", Kind::Location, Some(true));
+        settings.set_permission("a.test", Kind::Location, Some(false));
+        settings.set_permission("a.test", Kind::Camera, Some(true));
+        assert!(settings.location_allowed_on.is_empty());
+        assert_eq!(settings.location_blocked_on, ["a.test"]);
+        let stored = settings.permissions();
+        assert_eq!(stored.choice("a.test", Kind::Location), Some(false));
+        assert_eq!(stored.choice("a.test", Kind::Camera), Some(true));
+        assert_eq!(stored.choice("b.test", Kind::Camera), None);
+        settings.set_permission("a.test", Kind::Location, None);
+        assert_eq!(settings.permissions().choice("a.test", Kind::Location), None);
     }
 
     #[test]

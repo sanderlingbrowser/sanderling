@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use sanderling::NAME;
-use sanderling::extensions::{Candidate, Icon, Notification};
+use sanderling::extensions::{Candidate, Icon, Notification, Opener, Staged, Update};
 use serde_json::Value;
 use servo::{EventLoopWaker, Sites};
 
@@ -34,8 +34,12 @@ pub(super) struct Card {
 
 enum Act {
     Add(Box<Candidate>),
+    /// To a version that wants more.
+    Update(Box<Update>),
     /// By its id.
     Remove(String),
+    /// The same, for one that was switched off because of what the store says about it.
+    RemoveMarked(String),
     /// It only says something.
     Nothing,
 }
@@ -44,7 +48,9 @@ impl Card {
     fn new(title: String, message: String, icon: Option<Icon>, act: Act) -> Self {
         let buttons: &[&str] = match act {
             Act::Add(_) => &["Add", "Cancel"],
+            Act::Update(_) => &["Update", "Not now"],
             Act::Remove(_) => &["Remove", "Cancel"],
+            Act::RemoveMarked(_) => &["Remove", "Keep it off"],
             Act::Nothing => &[],
         };
         Self {
@@ -81,13 +87,23 @@ impl Browser {
     }
 
     /// Does what the page about extensions asks for: `"add"`, or `turn_on`, `turn_off`, `remove`,
-    /// `options` or `forget_programs` with an id. `"look"` and `move_from` are about other browsers.
+    /// `options` or `forget_programs` with an id. `"look"` and `move_from` are about other browsers,
+    /// `"update"` looks for newer versions, and `"store"` opens the Chrome Web Store.
     pub(super) fn extension_wish(&mut self, wish: &Value) {
         if !self.can_change_extensions() {
             return;
         }
         if wish == "add" {
             return self.choose_extension();
+        }
+        if wish == "store" {
+            return self.open_store();
+        }
+        if wish == "update" {
+            if let Some(updater) = &self.shared.extension_updates {
+                updater.check();
+            }
+            return;
         }
         if wish == "look" {
             return self.look_for_extensions();
@@ -128,10 +144,18 @@ impl Browser {
 
     /// Reads a file on another thread, for `update_extensions`.
     fn reader(&self) -> impl FnOnce(PathBuf) + Send + 'static {
+        self.opener_for(|opener, path: PathBuf| opener.open(&path))
+    }
+
+    /// Has `open` make a candidate on another thread, for `update_extensions`.
+    pub(super) fn opener_for<T>(
+        &self,
+        open: impl FnOnce(&Opener, T) -> Result<Candidate, String> + Send + 'static,
+    ) -> impl FnOnce(T) + Send + 'static {
         let opened = self.opened_extensions.clone();
         let (opener, waker) = (self.extensions.opener(), self.waker.clone());
-        move |path| {
-            let result = opener.open(&path);
+        move |from| {
+            let result = open(&opener, from);
             let mut opened = opened.lock().unwrap_or_else(PoisonError::into_inner);
             opened.push(result);
             waker.wake();
@@ -162,6 +186,7 @@ impl Browser {
                 Err(error) => self.say("The extension was not added", error),
             }
         }
+        self.update_updates();
         let changes = self.extensions.changes();
         if std::mem::replace(&mut self.seen_extension_changes, changes) != changes {
             // It may be the page of one that is gone.
@@ -172,6 +197,57 @@ impl Browser {
             // One that has come may want to know them.
             if self.extensions.wants_bookmarks() {
                 self.bookmarks_changed();
+            }
+        }
+    }
+
+    /// Takes in newer versions of extensions. The window in front asks about those that want more.
+    fn update_updates(&mut self) {
+        let shared = self.shared.clone();
+        let Some(updater) = &shared.extension_updates else {
+            return;
+        };
+        updater.help(&self.extensions);
+        if updater.take_news() {
+            self.shared.are_settings_stale.set(true);
+        }
+        while let Some((id, mark)) = updater.take_mark() {
+            let about = self.extensions.name_and_icon(&id);
+            match self.extensions.set_mark(&id, mark) {
+                Ok(true) => {
+                    let (Some((name, icon)), Some(mark)) = (about, mark) else {
+                        continue;
+                    };
+                    self.store.warnings.push(Card::new(
+                        format!("{name} was turned off"),
+                        mark.describe().into(),
+                        icon.map(Icon::File),
+                        Act::RemoveMarked(id),
+                    ));
+                }
+                Ok(false) => {}
+                Err(error) => eprintln!("sanderling: updates of extensions: {error}"),
+            }
+        }
+        if self.extension_card.is_none()
+            && let Some(warning) = self.store.warnings.pop()
+        {
+            self.show_card(warning);
+        }
+        // One question at a time.
+        while self.extension_card.is_none()
+            && self.shared.windows.current() == self.id
+            && let Some(update) = updater.take_update()
+        {
+            match self.extensions.stage_update(update) {
+                Ok(Some(Staged::Asks(question, update))) => self.show_card(Card::new(
+                    question.title,
+                    question.message,
+                    question.icon.map(Icon::File),
+                    Act::Update(Box::new(update)),
+                )),
+                Ok(_) => {}
+                Err(error) => eprintln!("sanderling: updates of extensions: {error}"),
             }
         }
     }
@@ -221,7 +297,7 @@ impl Browser {
         self.show_card(Card::new(title.into(), message, None, Act::Nothing));
     }
 
-    fn show_card(&mut self, card: Card) {
+    pub(super) fn show_card(&mut self, card: Card) {
         self.extension_card = Some(card);
         self.update_notices();
     }
@@ -244,7 +320,12 @@ impl Browser {
                         self.say("The extension was not added", error);
                     }
                 }
-                Act::Remove(id) => {
+                Act::Update(update) => {
+                    if let Err(error) = self.extensions.accept_update(*update) {
+                        self.say("The extension was not updated", error);
+                    }
+                }
+                Act::Remove(id) | Act::RemoveMarked(id) => {
                     if let Err(error) = self.remove_extension(&id) {
                         self.say("The extension could not be removed", error);
                     }

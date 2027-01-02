@@ -24,7 +24,7 @@ pub(crate) use views::{bytes_moved, moved};
 pub use views::Views;
 pub use coroutine::{Capability, Coroutine, CoroutineState, HostHook, HostReaction, Job, Plainly, Reaction, Request, Settled, Settlement, Suspended, Waiters, Waiting};
 pub use env::{ContextKind, ContextName, ContextShape, Env, JsEnv, ShapeId};
-pub use function::{Asks, Bound, Closure, ClosureFn, Code, Forward, FunctionInfo, Native, NativeClosure, NativeFn, QuickFn, Reads, ScriptInfo, Twin};
+pub use function::{Asks, Bound, Closure, ClosureFn, Code, Forward, FunctionInfo, Native, NativeClosure, NativeFn, QuickFn, QuietFn, Reads, ScriptInfo, Twin};
 pub use host::{Calls, Exotic, Host, HostData, HostObject, Make, Resolver};
 pub use iterator::{HelperKind, HelperState, IterKind, IteratorHelper, IteratorState, ZipMode};
 pub use object::{Few, InObject, JsObject, ObjMut, ObjRef, Object, ObjectData, ObjectKind, ObjectState, ProxyData, RegExpShared};

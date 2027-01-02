@@ -36,6 +36,9 @@ pub struct Saved {
     /// Whether the window still has tabs, also if none of them has anything to come back.
     #[serde(skip)]
     pub is_open: bool,
+    /// Whether no page loads when the tabs open again, not even the one that was in front.
+    #[serde(skip)]
+    pub stays_asleep: bool,
 }
 
 impl Saved {
@@ -45,6 +48,13 @@ impl Saved {
         let mut first = windows.next()?;
         first.others.extend(windows);
         Some(first)
+    }
+
+    /// The same tabs, in all windows, which only load once they are chosen.
+    pub fn asleep(mut self) -> Self {
+        self.others = self.others.into_iter().map(Self::asleep).collect();
+        self.stays_asleep = true;
+        self
     }
 
     /// Leaves only the pinned tabs or only the others. None if there are none of them.
@@ -120,6 +130,15 @@ impl Session {
         if let Some(left) = left {
             let last = folder.join(LAST);
             write(&last, &to_json(&left.with_unanswered(read(&last))))?;
+        }
+        let last = folder.join(LAST);
+        if sanderling_vault::seals()
+            && last.is_file()
+            && !sanderling_vault::is_sealed_file(&last)
+            && let Some(saved) = read(&last)
+        {
+            // From before there was a key.
+            write(&last, &to_json(&saved))?;
         }
         // Not earlier, or a crash right now could lose them.
         for file in files {
@@ -271,6 +290,7 @@ impl Session {
         if !is_last {
             let _ = fs::remove_file(&self.path);
         } else if !self.saved.tabs.is_empty() {
+            // While the key is locked there is no new file, and the last one stays.
             let _ = fs::rename(&self.path, self.folder.join(LAST));
         }
         // Windows does not remove files that are open.
@@ -299,6 +319,10 @@ fn left_behind(folder: &Path) -> (Option<Saved>, Vec<PathBuf>) {
             continue;
         }
         let path = lock_path.with_extension("json");
+        if path.exists() && sanderling_vault::is_locked(&path) {
+            // Another time.
+            continue;
+        }
         windows.extend(read(&path));
         files.extend([path, lock_path]);
     }
@@ -306,7 +330,7 @@ fn left_behind(folder: &Path) -> (Option<Saved>, Vec<PathBuf>) {
 }
 
 fn read(path: &Path) -> Option<Saved> {
-    let mut saved: Saved = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    let mut saved: Saved = serde_json::from_slice(&sanderling_vault::read(path).ok()?).ok()?;
     saved.tabs.truncate(MOST_TABS);
     saved.others.truncate(MOST_WINDOWS);
     for other in &mut saved.others {
@@ -324,7 +348,7 @@ fn to_json(saved: &Saved) -> Vec<u8> {
 
 /// Never leaves half a file behind.
 fn write(path: &Path, json: &[u8]) -> io::Result<()> {
-    whole_file::write(path, json)
+    whole_file::write(path, &sanderling_vault::seal(json)?)
 }
 
 #[cfg(test)]
@@ -343,6 +367,17 @@ mod tests {
             }],
             ..Saved::default()
         }
+    }
+
+    #[test]
+    fn all_windows_stay_asleep() {
+        let mut two = saved("https://a.example/");
+        two.others.push(saved("https://b.example/"));
+        let json = to_json(&two);
+        let two = two.asleep();
+        assert!(two.stays_asleep && two.others[0].stays_asleep);
+        // That is about this start, and not about the next one.
+        assert_eq!(to_json(&two), json);
     }
 
     #[test]

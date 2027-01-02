@@ -9,6 +9,7 @@ use std::time::Duration;
 use minisign::{KeyPair, SecretKey};
 use mzstd::{Compressor, EncoderConfig, LdmParams, Level, LongDistanceMatching, StreamConfig};
 use sanderling_updater::announcement::{Announcement, CHANNEL, PRODUCT, Package, now, sha256};
+use sanderling_updater::whole::{APPIMAGE_ARM64, APPIMAGE_X64};
 use semver::Version;
 use tar::{Builder, EntryType, Header};
 
@@ -90,7 +91,8 @@ pub struct Urgency {
     pub oldest_safe: Version,
 }
 
-/// Describes a version, given its packages, such as `sanderling-0.1.0-windows-x64.tar.zst`.
+/// Describes a version, given its packages, such as `sanderling-0.1.0-windows-x64.tar.zst`, and
+/// its AppImages.
 /// `place` is the address of the folder they can be fetched from.
 pub fn announce(
     version: &Version,
@@ -103,10 +105,14 @@ pub fn announce(
     for path in packages {
         let name = path.file_name().and_then(|name| name.to_str());
         let name = name.ok_or("a package has no name")?;
-        let system = name
-            .strip_prefix(&start)
-            .and_then(|name| name.strip_suffix(ENDING))
-            .ok_or_else(|| format!("{name} should be called {start}SYSTEM{ENDING}"))?;
+        let system = name.strip_prefix(&start).and_then(|name| match name {
+            // People download the same files.
+            "x86_64.AppImage" => Some(APPIMAGE_X64),
+            "aarch64.AppImage" => Some(APPIMAGE_ARM64),
+            name => name.strip_suffix(ENDING),
+        });
+        let system =
+            system.ok_or_else(|| format!("{name} should be called {start}SYSTEM{ENDING}"))?;
         let content = fs::read(path).map_err(|error| format!("{name}: {error}"))?;
         let package = Package {
             url: format!("{}/{name}", place.trim_end_matches('/')),

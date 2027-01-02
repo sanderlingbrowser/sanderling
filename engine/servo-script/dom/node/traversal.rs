@@ -42,6 +42,7 @@ impl NoGcTraversal for FlatTreeForSelectionNoGcTraversal {
         if let Some(shadow_root) = node
             .downcast::<Element>()
             .and_then(|element| element.shadow_root_unrooted(no_gc))
+            .filter(|shadow_root| !shadow_root.is_beside_children())
         {
             return FlatTreeChildIterator {
                 no_gc,

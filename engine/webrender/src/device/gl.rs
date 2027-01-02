@@ -911,6 +911,16 @@ impl ProgramBinary {
         }
     }
 
+    /// Added for Sanderling: one that was kept outside of WebRender.
+    pub fn from_kept(bytes: Vec<u8>, format: gl::GLenum, source_digest: ProgramSourceDigest) -> Self {
+        Self::new(bytes, format, source_digest)
+    }
+
+    /// Added for Sanderling: what to keep of it, beside the digest.
+    pub fn format_and_bytes(&self) -> (gl::GLenum, &[u8]) {
+        (self.format, &self.bytes)
+    }
+
     /// Returns a reference to the source digest hash.
     pub fn source_digest(&self) -> &ProgramSourceDigest {
         &self.source_digest
@@ -988,7 +998,6 @@ impl ProgramCache {
 
     /// Load ProgramBinary to ProgramCache.
     /// The function is typically used to load ProgramBinary from disk.
-    #[cfg(feature = "serialize_program")]
     pub fn load_program_binary(&self, program_binary: Arc<ProgramBinary>) {
         let digest = program_binary.source_digest.clone();
         let entry = ProgramCacheEntry {

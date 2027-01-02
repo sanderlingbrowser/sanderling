@@ -4,6 +4,7 @@
 
 //! The interface to the `paint` crate, which helps to break dependency cycles.
 
+use std::collections::{BTreeMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 use std::fmt::{Debug, Error, Formatter};
 
@@ -14,7 +15,7 @@ use euclid::{Rect, Scale, Size2D};
 use log::warn;
 use malloc_size_of_derive::MallocSizeOf;
 use parking_lot::RwLock;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use servo_base::Epoch;
 use servo_base::id::{PainterId, PipelineId, WebViewId};
 use smallvec::SmallVec;
@@ -24,6 +25,7 @@ use webrender_api::{DocumentId, FontInstancePlatformOptions, FontVariation};
 
 pub mod display_list;
 pub mod rendering_context;
+pub mod scroll_bars;
 pub mod viewport_description;
 
 use std::sync::{Arc, Mutex};
@@ -35,15 +37,14 @@ use euclid::default::Size2D as UntypedSize2D;
 use profile_traits::mem::{OpaqueSender, ReportsChan};
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{
-    self, GenericCallback, GenericReceiver, GenericSender, GenericSharedMemory, SendError,
+    self, GenericCallback, GenericSender, GenericSharedMemory, SendError,
 };
-pub use webrender_api::ExternalImageSource;
+pub use webrender_api::{ExternalImageSource, PipelineId as WebRenderPipelineId};
 use webrender_api::units::{DevicePixel, LayoutVector2D, TexelRect};
 use webrender_api::{
     BuiltDisplayList, BuiltDisplayListDescriptor, ExternalImage, ExternalImageData,
     ExternalImageHandler, ExternalImageId, ExternalScrollId, FontInstanceFlags, FontInstanceKey,
-    FontKey, ImageData, ImageDescriptor, ImageKey, NativeFontHandle,
-    PipelineId as WebRenderPipelineId,
+    FontKey, IdNamespace, ImageData, ImageDescriptor, ImageKey, NativeFontHandle,
 };
 
 use crate::viewport_description::ViewportDescription;
@@ -110,6 +111,41 @@ pub enum VisibleArea {
 /// Sanderling: how many image keys can be asked for at once.
 pub const MAX_IMAGE_KEYS: usize = 1024;
 
+/// Sanderling: the names of images and fonts that the painter has given to one page process. The browser notes
+/// here whose they are before the process hears of them.
+#[derive(Clone, Default)]
+pub struct OwnKeys(Arc<Mutex<BTreeMap<(IdNamespace, u32), u32>>>);
+
+impl OwnKeys {
+    /// Images and fonts are counted together. Names that follow each other, as they nearly always
+    /// do, take the room of one: from the first to the last.
+    pub fn add(&self, space: IdNamespace, number: u32) {
+        let mut keys = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some((&(its_space, _), last)) = keys.range_mut(..=(space, number)).next_back() &&
+            its_space == space
+        {
+            if number <= *last {
+                return;
+            }
+            if number - 1 == *last {
+                *last = number;
+                return;
+            }
+        }
+        keys.insert((space, number), number);
+    }
+
+    pub fn has(&self, space: IdNamespace, number: u32) -> bool {
+        let keys = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let before = keys.range(..=(space, number)).next_back();
+        before.is_some_and(|(&(its_space, _), last)| its_space == space && number <= *last)
+    }
+
+    pub fn has_image(&self, key: &ImageKey) -> bool {
+        self.has(key.0, key.1)
+    }
+}
+
 /// Messages from (or via) the constellation thread to `Paint`.
 #[derive(Deserialize, IntoStaticStr, Serialize)]
 pub enum PaintMessage {
@@ -125,6 +161,8 @@ pub enum PaintMessage {
     /// the frame is ready. It contains a bool to indicate if it needs to composite, the
     /// `DocumentId` of the new frame and the `PainterId` of the associated painter.
     NewWebRenderFrameReady(PainterId, DocumentId, bool),
+    /// Sanderling: the process that draws for this painter is gone, and whether it was able to draw.
+    DrawingProcessEnded(PainterId, bool),
     /// Script or the Constellation is notifying the renderer that a Pipeline has finished
     /// shutting down. The renderer will not discard the Pipeline until both report that
     /// they have fully shut it down, to avoid recreating it due to any subsequent
@@ -158,27 +196,48 @@ pub enum PaintMessage {
     /// complete, with its pictures and fonts.
     VisibleAreaReport(WebViewId, PipelineId, VisibleArea),
     /// Inform WebRender of a new display list for the given pipeline.
+    /// Sanderling: inline `display_list_info` and `display_list_data` instead of creating
+    /// two throwaway one-shot channels per frame (`ipc-channel` already moves large payloads
+    /// through shared memory automatically).
     SendDisplayList {
         /// The [`WebViewId`] that this display list belongs to.
         webview_id: WebViewId,
         /// A descriptor of this display list used to construct this display list from raw data.
         display_list_descriptor: BuiltDisplayListDescriptor,
-        /// A [`GenericReceiver`] used to send the [`PaintDisplayListInfo`].
-        display_list_info_receiver: GenericReceiver<PaintDisplayListInfo>,
-        /// A [`GenericReceiver`] used to send the serialized  version of `DisplayListPayload.
-        display_list_data_receiver: GenericReceiver<SerializableDisplayListPayload>,
+        /// Paint-side metadata for this display list.
+        display_list_info: Box<PaintDisplayListInfo>,
+        /// The serialized version of `DisplayListPayload`.
+        display_list_data: SerializableDisplayListPayload,
     },
     /// Ask the renderer to generate a frame for the current set of display lists
     /// for the given `WebViewId`s that have been sent to the renderer.
     GenerateFrame(Vec<WebViewId>),
     /// Create a new image key. The result will be returned via the
     /// provided channel sender.
-    GenerateImageKey(WebViewId, GenericSender<ImageKey>),
+    /// Sanderling: the browser adds whose it will be, if a page process asks. This is never sent.
+    GenerateImageKey(WebViewId, GenericSender<ImageKey>, #[serde(skip)] Option<OwnKeys>),
+    /// Sanderling: the same for a canvas with WebGL or WebGPU. Their processes get no other names.
+    /// The number proves that it got this one, see [`WebRenderExternalImageIdManager::expect_webgl_key`].
+    GenerateWebGLImageKey(
+        WebViewId,
+        Drawer,
+        GenericSender<(ImageKey, u64)>,
+        #[serde(skip)] Option<OwnKeys>,
+    ),
     /// Sanderling: create this many image keys, but at most [`MAX_IMAGE_KEYS`].
-    GenerateImageKeys(WebViewId, usize, GenericSender<Vec<ImageKey>>),
+    GenerateImageKeys(
+        WebViewId,
+        usize,
+        GenericSender<Vec<ImageKey>>,
+        #[serde(skip)] Option<OwnKeys>,
+    ),
     /// The same as the above but it will be forwarded to the pipeline instead
     /// of send via a channel.
-    GenerateImageKeysForPipeline(WebViewId, PipelineId),
+    GenerateImageKeysForPipeline(WebViewId, PipelineId, #[serde(skip)] Option<OwnKeys>),
+    /// Sanderling: this process draws into an image that another one has asked for, and has handed
+    /// over with its proof (see [`WebRenderExternalImageIdManager::is_proof`]): the canvas of a page
+    /// whose `OffscreenCanvas` was sent elsewhere. Only for the browser's check of page processes.
+    TakeOverImage(ImageKey, u64),
     /// Perform a resource update operation.
     UpdateImages(PainterId, SmallVec<[ImageUpdate; 1]>),
     /// Pause all pipeline display list processing for the given pipeline until the
@@ -366,8 +425,8 @@ impl CrossProcessPaintApi {
     }
 
     /// Inform WebRender of a new display list for the given pipeline.
-    /// We send the `PaintDisplayListInfo` and `DisplayListPayload` separately to not overwhelm
-    /// the ipc_channel (see <https://github.com/servo/servo/pull/36484>)
+    /// Sanderling: send the info and payload inline in a single message to avoid creating two
+    /// throwaway IPC channels (and Windows named pipes) on every frame.
     #[servo_tracing::instrument(skip_all)]
     pub fn send_display_list(
         &self,
@@ -376,30 +435,17 @@ impl CrossProcessPaintApi {
         list: BuiltDisplayList,
     ) {
         let (display_list_data, display_list_descriptor) = list.into_data();
-        let (display_list_data_sender, display_list_data_receiver) =
-            generic_channel::channel().unwrap();
-        let (display_list_info_sender, display_list_info_receiver) =
-            generic_channel::channel().unwrap();
-        if let Err(e) = self.0.send(PaintMessage::SendDisplayList {
-            webview_id,
-            display_list_descriptor,
-            display_list_info_receiver,
-            display_list_data_receiver,
-        }) {
-            warn!("Error sending display list: {}", e);
-        }
-
-        if let Err(error) = display_list_info_sender.send(display_list_info.clone()) {
-            warn!("Error sending display list info: {error}. Not sending the rest");
-            return;
-        }
         let display_list_data = SerializableDisplayListPayload {
             items_data: display_list_data.items_data,
             spatial_tree: display_list_data.spatial_tree,
         };
-
-        if let Err(error) = display_list_data_sender.send(display_list_data) {
-            warn!("Error sending display list: {error}");
+        if let Err(e) = self.0.send(PaintMessage::SendDisplayList {
+            webview_id,
+            display_list_descriptor,
+            display_list_info: Box::new(display_list_info.clone()),
+            display_list_data,
+        }) {
+            warn!("Error sending display list: {}", e);
         }
     }
 
@@ -427,7 +473,21 @@ impl CrossProcessPaintApi {
     pub fn generate_image_key_blocking(&self, webview_id: WebViewId) -> Option<ImageKey> {
         let (sender, receiver) = generic_channel::channel().unwrap();
         self.0
-            .send(PaintMessage::GenerateImageKey(webview_id, sender))
+            .send(PaintMessage::GenerateImageKey(webview_id, sender, None))
+            .ok()?;
+        receiver.recv().ok()
+    }
+
+    /// Added for Sanderling: create an image key for WebGL, with its proof. Blocks until it is
+    /// available.
+    pub fn generate_webgl_image_key_blocking(
+        &self,
+        webview_id: WebViewId,
+        drawer: Drawer,
+    ) -> Option<(ImageKey, u64)> {
+        let (sender, receiver) = generic_channel::channel()?;
+        self.0
+            .send(PaintMessage::GenerateWebGLImageKey(webview_id, drawer, sender, None))
             .ok()?;
         receiver.recv().ok()
     }
@@ -441,7 +501,7 @@ impl CrossProcessPaintApi {
         let Some((sender, receiver)) = generic_channel::channel() else {
             return vec![];
         };
-        let message = PaintMessage::GenerateImageKeys(webview_id, count, sender);
+        let message = PaintMessage::GenerateImageKeys(webview_id, count, sender, None);
         if self.0.send(message).is_err() {
             return vec![];
         }
@@ -455,8 +515,16 @@ impl CrossProcessPaintApi {
         if let Err(e) = self.0.send(PaintMessage::GenerateImageKeysForPipeline(
             webview_id,
             pipeline_id,
+            None,
         )) {
             warn!("Could not send image keys to Paint {}", e);
+        }
+    }
+
+    /// Added for Sanderling: see [`PaintMessage::TakeOverImage`].
+    pub fn take_over_image(&self, key: ImageKey, proof: u64) {
+        if let Err(error) = self.0.send(PaintMessage::TakeOverImage(key, proof)) {
+            warn!("Error taking over an image: {error}");
         }
     }
 
@@ -597,6 +665,10 @@ impl CrossProcessPaintApi {
 pub trait WebRenderExternalImageApi {
     fn lock(&mut self, id: u64) -> (ExternalImageSource<'_>, UntypedSize2D<i32>);
     fn unlock(&mut self, id: u64);
+    /// Sanderling: whether the first row of what `lock` has returned is the top one.
+    fn is_upright(&self, _id: u64) -> bool {
+        false
+    }
 }
 
 /// Type of WebRender External Image Handler.
@@ -638,7 +710,32 @@ struct WebRenderExternalImageIdManagerInner {
     /// Id generator for the next external image identifier.
     next_image_id: u64,
     secret: RandomState,
+    /// Sanderling: names of images for WebGL and WebGPU that they have not used yet.
+    webgl_keys: FxHashMap<ImageKey, Drawer>,
+    /// Sanderling: names of the images that WebGPU has made, until they are deleted.
+    webgpu_keys: FxHashSet<ImageKey>,
+    /// Sanderling: names of their images that are gone, oldest first.
+    gone_webgl_keys: VecDeque<ImageKey>,
 }
+
+impl WebRenderExternalImageIdManagerInner {
+    /// The text keeps these apart from the names of external images, which have the same secret.
+    fn proof(&self, key: &ImageKey) -> u64 {
+        self.secret.hash_one(("image for WebGL", key))
+    }
+}
+
+/// Sanderling: who makes an image, in a process that is not trusted.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum Drawer {
+    WebGl,
+    WebGpu,
+}
+
+/// Sanderling: far more than a page has canvases that are just being made.
+const MOST_WEBGL_KEYS: usize = 16384;
+/// Sanderling: pages hear soon that an image is gone. This only keeps the memory for it small.
+const MOST_GONE_WEBGL_KEYS: usize = 2 * MOST_WEBGL_KEYS;
 
 #[derive(Default, Clone)]
 pub struct WebRenderExternalImageIdManager(Arc<RwLock<WebRenderExternalImageIdManagerInner>>);
@@ -657,6 +754,76 @@ impl WebRenderExternalImageIdManager {
         };
         inner.external_images.insert(key, handler_type);
         key
+    }
+
+    /// Sanderling: WebGL or WebGPU may make an image with this name, once, and with the proof that this
+    /// returns. Only the page that the name is for gets it.
+    pub fn expect_webgl_key(&self, key: ImageKey, drawer: Drawer) -> u64 {
+        let mut inner = self.0.write();
+        if inner.webgl_keys.len() < MOST_WEBGL_KEYS {
+            inner.webgl_keys.insert(key, drawer);
+        }
+        inner.proof(&key)
+    }
+
+    /// Sanderling: whether they may make an image with this name. After that it may not again.
+    /// A wrong proof changes nothing for the page that the name is for.
+    pub fn take_webgl_key(&self, key: &ImageKey, proof: u64) -> bool {
+        let mut inner = self.0.write();
+        if inner.proof(key) != proof {
+            return false;
+        }
+        let drawer = inner.webgl_keys.remove(key);
+        if drawer == Some(Drawer::WebGpu) {
+            inner.webgpu_keys.insert(*key);
+        }
+        drawer.is_some()
+    }
+
+    /// Sanderling: whether there still is an image with this name that WebGPU has made.
+    pub fn is_webgpu_key(&self, key: &ImageKey) -> bool {
+        self.0.read().webgpu_keys.contains(key)
+    }
+
+    /// Sanderling: whether this is the proof for the name, which only the page that it is for gets,
+    /// and whoever that page gives it to.
+    pub fn is_proof(&self, key: &ImageKey, proof: u64) -> bool {
+        self.0.read().proof(key) == proof
+    }
+
+    /// Sanderling: an image with this name is gone. Those of canvases that were transferred to a
+    /// worker can also end without a drawing of WebGPU.
+    pub fn forget_webgl_key(&self, key: &ImageKey) {
+        let inner = self.0.read();
+        if inner.webgl_keys.is_empty() && inner.webgpu_keys.is_empty() {
+            return;
+        }
+        drop(inner);
+        let mut inner = self.0.write();
+        inner.webgl_keys.remove(key);
+        inner.webgpu_keys.remove(key);
+    }
+
+    /// Sanderling: the process with WebGL has ended. Takes the names that it has not used, and
+    /// never will. Those for WebGPU stay, as each site has a process of its own for that.
+    pub fn take_unused_webgl_keys(&self) -> Vec<ImageKey> {
+        let keys = &mut self.0.write().webgl_keys;
+        keys.extract_if(|_, drawer| *drawer == Drawer::WebGl).map(|(key, _)| key).collect()
+    }
+
+    /// Sanderling: no picture will come for this image any more. This has to be known before the
+    /// image is deleted: a page can still say after that that it waits for a picture.
+    pub fn webgl_key_is_gone(&self, key: ImageKey) {
+        let gone = &mut self.0.write().gone_webgl_keys;
+        if gone.len() >= MOST_GONE_WEBGL_KEYS {
+            gone.pop_front();
+        }
+        gone.push_back(key);
+    }
+
+    /// Sanderling: whether it makes no sense to wait for a picture for this image.
+    pub fn is_gone_webgl_key(&self, key: &ImageKey) -> bool {
+        self.0.read().gone_webgl_keys.contains(key)
     }
 
     pub fn remove(&mut self, key: &ExternalImageId) {
@@ -733,13 +900,14 @@ impl ExternalImageHandler for WebRenderExternalImageHandlers {
             .expect("Tried to get unknown external image");
         match handler_type {
             WebRenderImageHandlerType::WebGl => {
-                let (source, size) = self.webgl_handler.as_mut().unwrap().lock(key.0);
+                let handler = self.webgl_handler.as_mut().unwrap();
+                let (source, size) = handler.lock(key.0);
                 let texture_id = match source {
                     ExternalImageSource::NativeTexture(b) => b,
                     _ => panic!("Wrong type"),
                 };
                 ExternalImage {
-                    uv: TexelRect::new(0.0, size.height as f32, size.width as f32, 0.0),
+                    uv: rows(size, handler.is_upright(key.0)),
                     source: ExternalImageSource::NativeTexture(texture_id),
                 }
             },
@@ -792,6 +960,16 @@ impl ExternalImageHandler for WebRenderExternalImageHandlers {
     }
 }
 
+/// Sanderling: where a texture has its corners, if its first row is the top or the bottom one.
+pub fn rows(size: UntypedSize2D<i32>, upright: bool) -> TexelRect {
+    let (width, height) = (size.width as f32, size.height as f32);
+    if upright {
+        TexelRect::new(0.0, 0.0, width, height)
+    } else {
+        TexelRect::new(0.0, height, width, 0.0)
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 /// Serializable image updates that must be performed by WebRender.
 pub enum ImageUpdate {
@@ -802,8 +980,12 @@ pub enum ImageUpdate {
         SerializableImageData,
         bool, /* is_animated_image */
     ),
+    /// Sanderling: make room for a picture that a display list makes from a part of a page.
+    AddSnapshot(ImageKey),
     /// Delete a previously registered image registration.
     DeleteImage(ImageKey),
+    /// Sanderling: for those of `AddSnapshot`.
+    DeleteSnapshot(ImageKey),
     /// Update an existing image registration.
     UpdateImage(
         ImageKey,
@@ -828,6 +1010,10 @@ impl Debug for ImageUpdate {
                 .field(image_desc)
                 .field(is_animated_image)
                 .finish(),
+            Self::AddSnapshot(image_key) => f.debug_tuple("AddSnapshot").field(image_key).finish(),
+            Self::DeleteSnapshot(image_key) => {
+                f.debug_tuple("DeleteSnapshot").field(image_key).finish()
+            },
             Self::DeleteImage(image_key) => f.debug_tuple("DeleteImage").field(image_key).finish(),
             Self::UpdateImage(image_key, image_desc, _, epoch) => f
                 .debug_tuple("UpdateImage")
@@ -875,6 +1061,8 @@ pub trait WebViewTrait {
     fn id(&self) -> WebViewId;
     fn screen_geometry(&self) -> Option<ScreenGeometry>;
     fn set_animating(&self, new_value: bool);
+    /// Sanderling: over a scroll bar the mouse is an arrow, whatever the page has below it.
+    fn set_mouse_on_scroll_bar(&self, is_on_bar: bool);
     /// Notify the embedding layer that this `WebView`'s viewport geometry changed — its size, page
     /// or pinch zoom, or HiDPI scale — so it can refresh geometry, such as the accessibility root
     /// node, that the embedder derives from the viewport rather than from a pipeline update.
@@ -913,5 +1101,58 @@ impl PinchZoomInfos {
             zoom_factor: Scale::identity(),
             rect: Rect::from_size(size),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use webrender_api::IdNamespace;
+
+    use super::*;
+
+    #[test]
+    fn names_for_webgl_need_their_proof() {
+        let names = WebRenderExternalImageIdManager::default();
+        let [mine, other] = [1, 2].map(|number| ImageKey::new(IdNamespace(1), number));
+        let (proof, proof_of_other) = (names.expect_webgl_key(mine, Drawer::WebGl), names.expect_webgl_key(other, Drawer::WebGl));
+        assert!(!names.take_webgl_key(&other, proof));
+        assert!(!names.take_webgl_key(&other, 0));
+        assert!(names.take_webgl_key(&other, proof_of_other));
+        assert!(!names.take_webgl_key(&other, proof_of_other), "only once");
+        assert!(names.take_webgl_key(&mine, proof));
+        let unused = ImageKey::new(IdNamespace(1), 3);
+        names.expect_webgl_key(unused, Drawer::WebGl);
+        let of_webgpu = ImageKey::new(IdNamespace(1), 4);
+        let proof_of_webgpu = names.expect_webgl_key(of_webgpu, Drawer::WebGpu);
+        assert_eq!(names.take_unused_webgl_keys(), [unused]);
+        assert!(!names.is_gone_webgl_key(&unused));
+        names.webgl_key_is_gone(unused);
+        assert!(names.is_gone_webgl_key(&unused) && !names.is_gone_webgl_key(&mine));
+        assert!(!names.is_webgpu_key(&of_webgpu));
+        assert!(names.take_webgl_key(&of_webgpu, proof_of_webgpu), "WebGL's end takes only its own");
+        assert!(names.is_webgpu_key(&of_webgpu) && !names.is_webgpu_key(&mine));
+        names.forget_webgl_key(&of_webgpu);
+        assert!(!names.is_webgpu_key(&of_webgpu));
+        // Another browser has other proofs.
+        let elsewhere = WebRenderExternalImageIdManager::default();
+        assert_ne!(elsewhere.expect_webgl_key(mine, Drawer::WebGl), proof);
+    }
+
+    #[test]
+    fn names_that_follow_each_other_take_little_room() {
+        let keys = OwnKeys::default();
+        let [space, other] = [1, 2].map(IdNamespace);
+        for number in (1..=1000).chain([5, 2000, 1999, 1001, 2000]) {
+            keys.add(space, number);
+        }
+        keys.add(other, 0);
+        for number in [1, 500, 1000, 1001, 1999, 2000] {
+            assert!(keys.has(space, number), "{number}");
+        }
+        for number in [0, 1002, 1998, 2001, u32::MAX] {
+            assert!(!keys.has(space, number), "{number}");
+        }
+        assert!(keys.has(other, 0) && !keys.has(other, 1) && !keys.has(IdNamespace(3), 1));
+        assert!(keys.0.lock().unwrap().len() <= 4);
     }
 }

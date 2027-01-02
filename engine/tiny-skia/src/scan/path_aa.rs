@@ -171,6 +171,48 @@ impl<'a> BaseSuperBlitter<'a> {
     }
 }
 
+#[cfg(feature = "std")]
+std::thread_local! {
+    /// Sanderling: thread-local scratch `AlphaRuns` buffer to avoid allocating two `Vec`s per filled path.
+    static ALPHA_RUNS_SCRATCH: std::cell::RefCell<Option<AlphaRuns>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn take_alpha_runs(width: LengthU32) -> AlphaRuns {
+    #[cfg(feature = "std")]
+    {
+        let reused = ALPHA_RUNS_SCRATCH
+            .try_with(|slot| slot.try_borrow_mut().ok().and_then(|mut s| s.take()))
+            .ok()
+            .flatten();
+        if let Some(mut runs) = reused {
+            let needed = (width.get() + 1) as usize;
+            if runs.runs.len() < needed {
+                runs.runs.resize(needed, None);
+                runs.alpha.resize(needed, 0);
+            }
+            runs.reset(width);
+            return runs;
+        }
+    }
+    AlphaRuns::new(width)
+}
+
+#[cfg(feature = "std")]
+fn return_alpha_runs(runs: AlphaRuns) {
+    let _ = ALPHA_RUNS_SCRATCH.try_with(|slot| {
+        if let Ok(mut s) = slot.try_borrow_mut() {
+            let keep = match s.as_ref() {
+                None => true,
+                Some(existing) => runs.runs.capacity() > existing.runs.capacity(),
+            };
+            if keep {
+                *s = Some(runs);
+            }
+        }
+    });
+}
+
 struct SuperBlitter<'a> {
     base: BaseSuperBlitter<'a>,
     runs: AlphaRuns,
@@ -187,7 +229,7 @@ impl<'a> SuperBlitter<'a> {
         let runs_width = base.width;
         Some(SuperBlitter {
             base,
-            runs: AlphaRuns::new(runs_width),
+            runs: take_alpha_runs(runs_width),
             offset_x: 0,
         })
     }
@@ -216,10 +258,22 @@ impl Drop for SuperBlitter<'_> {
     fn drop(&mut self) {
         // Sanderling: another panic now would end the process.
         #[cfg(feature = "std")]
-        if std::thread::panicking() {
-            return;
+        if !std::thread::panicking() {
+            self.flush();
         }
+        #[cfg(not(feature = "std"))]
         self.flush();
+
+        // Sanderling: return scratch `AlphaRuns` buffer to thread-local storage for reuse.
+        #[cfg(feature = "std")]
+        {
+            let empty = AlphaRuns {
+                runs: alloc::vec::Vec::new(),
+                alpha: alloc::vec::Vec::new(),
+            };
+            let runs = core::mem::replace(&mut self.runs, empty);
+            return_alpha_runs(runs);
+        }
     }
 }
 

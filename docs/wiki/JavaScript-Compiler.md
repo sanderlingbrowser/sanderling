@@ -1,6 +1,6 @@
 # The machine code compiler
 
-Functions that run often are compiled to machine code. The compiler lives in [js/crates/j8cranelift](https://github.com/sanderlingbrowser/sanderling/tree/main/js/crates/j8cranelift/src) and the rules for when it is used in [machine.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/js/crates/j8executor/src/machine.rs). It has one tier, it never deoptimizes in the usual sense, and it is built on [Cranelift](https://cranelift.dev/), the code generator of Wasmtime.
+Functions that run often are compiled to machine code. The compiler lives in [js/crates/j8cranelift](https://github.com/sanderlingbrowser/sanderling/tree/main/js/crates/j8cranelift/src) and the rules for when it is used in [machine.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/js/crates/j8executor/src/machine.rs). It has one tier, it never deoptimizes in the usual sense, and it is built on [Cranelift](https://cranelift.dev/), the code generator of Wasmtime. For a shorter telling, there is [a post on the blog](https://github.com/sanderlingbrowser/sanderling/blob/main/docs/blog/03-a-compiler-that-never-backs-out.md).
 
 ## The constraint that came first
 
@@ -91,13 +91,28 @@ What is slow is the border. Calls between JavaScript and WebAssembly are far mor
 
 Code is written to fresh pages which are then made executable and never writable again ([executable.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/js/crates/j8cranelift/src/executable.rs)). Finished functions wait up to 5 ms or 64 KiB for each other and share pages, because on Windows such regions start 64 KiB apart, and code spread out like this also competes for the same few places in the processor's caches.
 
+On a Mac such memory has to be asked for in a special way, and a test machine may not tell you if it isn't. [That story](Build-and-Releases.md#test-machines-that-allow-too-much) is told elsewhere.
+
 The code contains no addresses. Whatever belongs to the function is reached through a context. This was a safety choice, since the collector moves objects, but it made something else possible: machine code can be stored and used by another process.
 
 ## Code that outlives its process
 
 When you go from one page of a site to the next, Sanderling often starts a new process for it. The browser now hands the site's machine code to the next process, in memory only ([kept.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/js/crates/j8cranelift/src/kept.rs), [code_store.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-constellation/code_store.rs)). A React page opened again in a new process was ready after 266 ms instead of 291.
 
-We also built the more ambitious version, keeping machine code on disk across restarts, and measured it for several days. On 100 local test sites the browser used 19 % less processor time by the fourth start. But no page was ready sooner, the second start cost 10 % *more*, and of four real sites that we tried none showed a sure saving, because most sites compile very little. It is off, and it stays an experiment until there is a measurement of battery life on a laptop. It would also need careful review, since whoever can write to that file can run code.
+### On disk
+
+The more ambitious version keeps a site's machine code on disk for the next day. It was an experiment for a few days, and since preview.29 it is on, for websites that use `https`. Extensions get none. [docs/persistent-machine-code.md](https://github.com/sanderlingbrowser/sanderling/blob/main/docs/persistent-machine-code.md) is the full design.
+
+**What it brings** is less work and not more speed. On 100 local test sites, the browser used 19 % less processor time by the fourth start. The first visit only notes a script, the second compiles code that can be kept, which costs 10 % *more*, and the third is the first that saves. The typical page isn't ready sooner. Three of four real sites compile so little that we couldn't see a clear saving. So it is for the sites that you open every day, and we have never measured what it does for a battery.
+
+**What makes it delicate** is that whoever can write to such a file can have code run. The hash of a function's bytecode finds the *right* function, and proves nothing about the machine code beside it. What counts is who brought the bytes:
+
+- Only the browser's process touches the files. They are sealed with a key of this profile, and a file that was changed, cut or moved doesn't open. Then the page compiles as always.
+- The [gateway](Processes-and-Sandbox.md#the-guard-at-the-door) decides from its own records which site a page's process may give code for, and that is also the only one whose code it gets.
+- The seal doesn't show that the process was honest when it handed the code over. So code has an end: two weeks after its line began, however often it was used or stored again meanwhile, it is gone, and everything is compiled anew.
+- After a crash of a process with kept code, that site's code is deleted.
+
+**What it says about you.** A folder with a file for each site would be a second history. So names are keyed hashes, the index is sealed, private windows write nothing, and everything goes when you clear your history. There is a switch in the settings.
 
 ## How we test it
 

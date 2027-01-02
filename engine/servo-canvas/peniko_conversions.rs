@@ -157,6 +157,16 @@ impl Convert<peniko::Brush> for FillOrStrokeStyle {
                 gradient.stops = style.stops.convert();
                 peniko::Brush::Gradient(gradient)
             },
+            ConicGradient(style) => {
+                let center = kurbo::Point::new(style.x, style.y);
+                let start = style.angle.rem_euclid(std::f64::consts::TAU) as f32;
+                let mut gradient =
+                    peniko::Gradient::new_sweep(center, start, start + std::f32::consts::TAU);
+                // Directions before the first one belong to the end of the turn.
+                gradient.extend = peniko::Extend::Repeat;
+                gradient.stops = style.stops.convert();
+                peniko::Brush::Gradient(gradient)
+            },
             RadialGradient(style) => {
                 let center1 = kurbo::Point::new(style.x0, style.y0);
                 let center2 = kurbo::Point::new(style.x1, style.y1);

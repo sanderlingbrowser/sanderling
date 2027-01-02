@@ -83,7 +83,7 @@ pub enum IndexedDBKeyType {
     String(String),
     Binary(Vec<u8>),
     Date(f64),
-    Array(Vec<IndexedDBKeyType>),
+    Array(#[serde(deserialize_with = "servo_base::nesting::read")] Vec<IndexedDBKeyType>),
     // FIXME:(arihant2math) implment ArrayBuffer
 }
 
@@ -339,12 +339,22 @@ pub enum AsyncReadOnlyOperation {
         index: Option<String>,
         key_range: IndexedDBKeyRange,
         count: Option<u32>,
+        direction: CursorDirection,
     },
     GetAllItems {
         callback: GenericCallback<BackendResult<Vec<Vec<u8>>>>,
         index: Option<String>,
         key_range: IndexedDBKeyRange,
         count: Option<u32>,
+        direction: CursorDirection,
+    },
+    /// Added for Sanderling: `getAllRecords()`.
+    GetAllRecords {
+        callback: GenericCallback<BackendResult<Vec<IndexedDBRecord>>>,
+        index: Option<String>,
+        key_range: IndexedDBKeyRange,
+        count: Option<u32>,
+        direction: CursorDirection,
     },
 
     Count {
@@ -361,6 +371,21 @@ pub enum AsyncReadOnlyOperation {
     },
 }
 
+impl CursorStep {
+    /// Added for Sanderling: from one end of the range, for requests that get many records.
+    pub fn from_the_end(direction: CursorDirection) -> Self {
+        Self {
+            direction,
+            key: None,
+            primary_key: None,
+            position: None,
+            object_store_position: None,
+            count: 1,
+            key_only: false,
+        }
+    }
+}
+
 impl AsyncReadOnlyOperation {
     fn notify_error(&self, error: BackendError) {
         let _ = match self {
@@ -368,6 +393,7 @@ impl AsyncReadOnlyOperation {
             Self::GetItem { callback, .. } => callback.send(Err(error)),
             Self::GetAllKeys { callback, .. } => callback.send(Err(error)),
             Self::GetAllItems { callback, .. } => callback.send(Err(error)),
+            Self::GetAllRecords { callback, .. } => callback.send(Err(error)),
             Self::Count { callback, .. } => callback.send(Err(error)),
             Self::Iterate { callback, .. } => callback.send(Err(error)),
         };

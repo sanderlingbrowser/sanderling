@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>PDF</title>
+<style>
+  :root { color-scheme: light dark; --back: #e6e8eb; --bar: #fff; --text: #25282c; --quiet: #646a73; --line: #d3d7dc; --over: #eceef1; --accent: #0a66c9; scroll-padding-top: 72px; }
+  @media (prefers-color-scheme: dark) {
+    :root { --back: #191b1e; --bar: #26292d; --text: #e9ebee; --quiet: #a2a9b2; --line: #3a3e44; --over: #353a40; --accent: #7db7ff; }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html { background: var(--back); }
+  body { margin: 0; min-width: min-content; color: var(--text); font: 14px/1.4 system-ui, sans-serif; }
+
+  #bar { position: fixed; z-index: 5; inset: 0 0 auto 0; height: 48px; display: flex; align-items: center; gap: 2px; padding: 0 10px; background: var(--bar); border-bottom: 1px solid var(--line); user-select: none; }
+  #name { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 10px 0 6px; }
+  #bar button { flex: none; display: grid; place-items: center; width: 36px; height: 36px; padding: 0; border: 0; border-radius: 8px; background: none; color: inherit; font: inherit; }
+  #bar button:hover { background: var(--over); }
+  #bar button:disabled { opacity: 0.35; background: none; }
+  #bar svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+  #bar .gap { flex: none; width: 1px; height: 22px; margin: 0 8px; background: var(--line); }
+  #page { width: 52px; height: 30px; padding: 0 6px; text-align: right; border: 1px solid var(--line); border-radius: 6px; background: var(--back); color: inherit; font: inherit; }
+  #count { padding: 0 4px 0 6px; white-space: nowrap; color: var(--quiet); }
+  #zoom { min-width: 48px; text-align: center; color: var(--quiet); }
+  button:focus-visible, input:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  #progress { position: fixed; z-index: 6; top: 47px; left: 0; height: 2px; width: 100%; background: var(--accent); transform-origin: 0 0; transform: scaleX(0); }
+
+  #outline { position: fixed; z-index: 4; top: 48px; bottom: 0; left: 0; width: 280px; max-width: 85vw; overflow: auto; padding: 10px; background: var(--bar); border-right: 1px solid var(--line); }
+  #outline button { display: block; width: 100%; padding: 6px 8px; border: 0; border-radius: 6px; background: none; color: inherit; font: inherit; text-align: left; }
+  #outline button:hover { background: var(--over); }
+
+  main { padding: 60px 12px 12px; }
+  .page { position: relative; margin: 0 auto 12px; background: #fff; box-shadow: 0 1px 4px rgb(0 0 0 / 0.28); overflow: clip; }
+  .page canvas { position: absolute; display: block; pointer-events: none; }
+  .page .whole { inset: 0; width: 100%; height: 100%; }
+  .page .over { position: absolute; top: 0; left: 0; transform-origin: 0 0; }
+  .over span { position: absolute; white-space: pre; line-height: 1; color: transparent; font-family: sans-serif; transform-origin: 0 80%; cursor: text; }
+  .over span::selection { background: rgb(20 110 255 / 0.32); color: transparent; }
+  .over a { position: absolute; border-radius: 2px; }
+  .over a:hover { background: rgb(20 110 255 / 0.1); }
+  .page .form { position: absolute; top: 0; left: 0; transform-origin: 0 0; pointer-events: none; color-scheme: light; }
+  .form > * { position: absolute; margin: 0; padding: 0 2px; border: 0; border-radius: 1px; background: #e6effd; color: #000; font-family: Arial, Helvetica, sans-serif; line-height: normal; resize: none; pointer-events: auto; }
+  .form > :hover { background: #d9e6fb; }
+  .form > [type=checkbox], .form > [type=radio] { padding: 0; }
+  .page .wrong { position: absolute; inset: 0; display: grid; place-items: center; color: #6b7078; }
+
+  #note { max-width: 400px; margin: 18vh auto 0; padding: 28px; border-radius: 14px; background: var(--bar); border: 1px solid var(--line); }
+  #note h1 { margin: 0 0 8px; font-size: 19px; }
+  #note p { margin: 0 0 16px; color: var(--quiet); }
+  #note form { display: flex; gap: 8px; }
+  #note input { flex: 1; min-width: 0; height: 36px; padding: 0 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--back); color: inherit; font: inherit; }
+  #note button { height: 36px; padding: 0 16px; border: 0; border-radius: 8px; background: var(--accent); color: var(--bar); font: inherit; font-weight: 600; }
+
+  #told { position: fixed; z-index: 6; bottom: 24px; left: 50%; max-width: 90vw; transform: translateX(-50%); padding: 12px 18px; border: 1px solid var(--line); border-radius: 10px; background: var(--bar); box-shadow: 0 4px 16px rgb(0 0 0 / 0.25); }
+
+  @media (max-width: 620px) { #name, .wide { display: none !important; } #bar { justify-content: center; } }
+  @media (max-width: 380px) { .middle { display: none !important; } }
+</style>
+</head>
+<body>
+<header id="bar" role="toolbar" aria-label="PDF">
+  <button id="contents" title="Contents" aria-label="Contents" aria-expanded="false" hidden><svg viewBox="0 0 24 24"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/></svg></button>
+  <div id="name"></div>
+  <input id="page" inputmode="numeric" aria-label="Page" autocomplete="off" value="1" disabled><span id="count"></span>
+  <span class="gap middle"></span>
+  <button id="smaller" title="Smaller" aria-label="Smaller" disabled><svg viewBox="0 0 24 24"><path d="M5 12h14"/></svg></button>
+  <span id="zoom" class="middle"></span>
+  <button id="larger" title="Larger" aria-label="Larger" disabled><svg viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></svg></button>
+  <button id="fit" title="Fit to width" aria-label="Fit to width" disabled><svg viewBox="0 0 24 24"><path d="M3 5v14M21 5v14M7 12h10M10 9l-3 3 3 3M14 9l3 3-3 3"/></svg></button>
+  <button id="turn" class="middle" title="Turn to the right" aria-label="Turn to the right" disabled><svg viewBox="0 0 24 24"><path d="M19 12a7 7 0 1 1-2.5-5.4M19 3v5h-5"/></svg></button>
+  <span class="gap middle"></span>
+  <button id="print" title="Print" aria-label="Print" disabled><svg viewBox="0 0 24 24"><path d="M7 9V4h10v5M7 17H4V9h16v8h-3M7 14h10v6H7z"/></svg></button>
+  <button id="save" title="Save" aria-label="Save"><svg viewBox="0 0 24 24"><path d="M12 4v11M7.5 11l4.5 4.5 4.5-4.5M5 20h14"/></svg></button>
+</header>
+<div id="progress"></div>
+<nav id="outline" aria-label="Contents" hidden></nav>
+<main></main>
+</body>
+</html>

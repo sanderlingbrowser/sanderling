@@ -5,6 +5,21 @@ chrome.runtime.onInstalled.addListener(() => {
   const parentId = chrome.contextMenus.create({ title: "Links", contexts: ["link"] });
   chrome.contextMenus.create({ id: "check", title: "Check", type: "checkbox", parentId, contexts: ["link"] });
 });
+// As in a service worker, although it runs in a page. Several put their own `window` there.
+const surroundings = (() => {
+  "use strict";
+  const missing = [typeof window, typeof document, typeof localStorage, typeof HTMLElement, typeof XMLHttpRequest];
+  self.window = self;
+  self.document = { mine: true };
+  return {
+    missing: missing.join(),
+    replaced: window === globalThis && document.mine,
+    isWorker: self instanceof ServiceWorkerGlobalScope && self instanceof WorkerGlobalScope && !({} instanceof WorkerGlobalScope),
+    name: String(self),
+    canvas: new OffscreenCanvas(2, 2).getContext("2d") !== null,
+    worker: registration.active.scriptURL.endsWith("/worker.js") && typeof registration.addEventListener,
+  };
+})();
 let clicked;
 const heard = [];
 for (const name of ["onClicked", "onButtonClicked", "onClosed"]) {
@@ -36,18 +51,19 @@ chrome.runtime.onMessage.addListener(({ api, argument }, sender) => {
     return download.finally(() => URL.revokeObjectURL(url));
   }
   if (api === "locks") return tryLocks();
+  if (api === "held") return void lockIsHeld();
+  if (api === "surroundings") return Promise.resolve(surroundings);
   const [namespace, name] = api.split(".");
   if (argument?.target) argument.target.tabId = sender.tab.id;
   return chrome[namespace][name](...(argument === undefined ? [] : [argument]));
 });
 
-// The other page is a frame, which has the same locks and loses them when it is removed.
+// The other page is the offscreen one, which has the same locks and loses them when it closes.
+let lockIsHeld;
 async function tryLocks() {
   const steps = [];
-  const frame = document.createElement("iframe");
-  frame.src = chrome.runtime.getURL("locks.html");
-  const isHeld = new Promise((resolve) => addEventListener("message", resolve, { once: true }));
-  document.documentElement.append(frame);
+  const isHeld = new Promise((resolve) => (lockIsHeld = resolve));
+  await chrome.offscreen.createDocument({ url: "locks.html", reasons: ["TESTING"], justification: "a second page" });
   await isHeld;
   await navigator.locks.request("a", { ifAvailable: true }, (lock) => steps.push(lock));
   const { held } = await navigator.locks.query();
@@ -69,7 +85,7 @@ async function tryLocks() {
     steps.push(step);
     return step;
   }));
-  frame.remove();
+  await chrome.offscreen.closeDocument();
   await first;
   steps.push(...(await Promise.all(others)));
   steps.push((await navigator.locks.query()).held.length);

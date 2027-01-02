@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use bytes::Bytes;
@@ -18,6 +18,7 @@ use net_traits::{FetchMetadata, NetworkError, ResourceFetchTiming};
 use script_bindings::cell::DomRefCell;
 use servo_url::ServoUrl;
 use servo_webvtt::cue::settings::WebVttCue;
+use servo_webvtt::region::WebVttRegion;
 use servo_webvtt::{IncrementalWebVTTParser, WebVttParserSink};
 
 use crate::dom::bindings::codegen::Bindings::HTMLMediaElementBinding::HTMLMediaElementMethods;
@@ -26,6 +27,7 @@ use crate::dom::bindings::codegen::Bindings::HTMLTrackElementBinding::{
 };
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::TextTrackBinding::{TextTrackMethods, TextTrackMode};
+use crate::dom::bindings::codegen::Bindings::VTTCueBinding::VTTCueMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
@@ -44,7 +46,9 @@ use crate::dom::node::{BindContext, MoveContext, Node, UnbindContext};
 use crate::dom::performanceresourcetiming::InitiatorType;
 use crate::dom::security::csp::GlobalCspReporting;
 use crate::dom::texttrack::TextTrack;
+use crate::dom::texttrackcue::TextTrackCue;
 use crate::dom::virtualmethods::VirtualMethods;
+use crate::dom::vttregion::VTTRegion;
 use crate::dom::webvtt::vttcue::VTTCue;
 use crate::dom::{AttributeMutation, cors_setting_for_element};
 use crate::event_loop::script_thread::ScriptThread;
@@ -358,7 +362,7 @@ impl VirtualMethods for HTMLTrackElement {
                     // > the user agent must immediately empty the element's text track's text track list of cues.
                     // > (This also causes the algorithm above to stop adding cues from the resource
                     // > being obtained using the previously given URL, if any.)
-                    self.track.empty_cue_list();
+                    self.track.empty_cue_list(cx);
 
                     if self.is_hidden_or_showing() {
                         // Step 10.4 of https://html.spec.whatwg.org/multipage/#start-the-track-processing-model
@@ -427,7 +431,7 @@ impl VirtualMethods for HTMLTrackElement {
             // > given the media element to fire an event named removetrack at the media element's
             // > textTracks attribute's TextTrackList object, using TrackEvent,
             // > with the track attribute initialized to the text track's TextTrack object.
-            parent.TextTracks(cx).remove(&self.track);
+            parent.TextTracks(cx).remove(cx, &self.track);
         }
 
         self.check_if_track_parent_element_changed(cx);
@@ -454,7 +458,7 @@ impl VirtualMethods for HTMLTrackElement {
             // > given the media element to fire an event named removetrack at the media element's
             // > textTracks attribute's TextTrackList object, using TrackEvent,
             // > with the track attribute initialized to the text track's TextTrack object.
-            parent.TextTracks(cx).remove(&self.track);
+            parent.TextTracks(cx).remove(cx, &self.track);
         }
     }
 }
@@ -561,18 +565,46 @@ impl MicrotaskRunnable for TrackElementMicrotask {
     }
 }
 
+/// Sanderling: keeps what is in a file until all of it has been read, as looking for the cues to show
+/// after each of a few thousand takes long.
+#[derive(Default)]
 struct TextTrackCueSink {
-    track_element: Trusted<HTMLTrackElement>,
+    cues: RefCell<Vec<WebVttCue>>,
+    regions: RefCell<Vec<WebVttRegion>>,
+    styles: RefCell<String>,
 }
 
 impl WebVttParserSink<JSContext> for TextTrackCueSink {
-    fn consume_cue(&self, cx: &mut JSContext, cue: WebVttCue) {
-        let element = self.track_element.root();
-        let global = element.global();
-        let text_track = &element.track;
+    fn consume_cue(&self, _: &mut JSContext, cue: WebVttCue) {
+        self.cues.borrow_mut().push(cue);
+    }
 
-        let cue = VTTCue::create_from_vtt(cx, cue, global.as_window(), Some(text_track));
-        text_track.text_track_cue_list(cx).add(cx, cue.upcast());
+    fn consume_region(&self, _: &mut JSContext, region: WebVttRegion) {
+        self.regions.borrow_mut().push(region);
+    }
+
+    fn consume_style(&self, _: &mut JSContext, style: &str) {
+        self.styles.borrow_mut().push_str(&servo_webvtt::cue_styles::rewrite(style));
+    }
+}
+
+impl TextTrackCueSink {
+    fn put_into(self, cx: &mut JSContext, text_track: &TextTrack) {
+        let global = text_track.global();
+        let window = global.as_window();
+        let regions: Vec<_> = (self.regions.into_inner().into_iter())
+            .map(|region| (region.identifier.clone(), VTTRegion::create_from_vtt(cx, window, region)))
+            .collect();
+        let mut cues = Vec::new();
+        for cue in self.cues.into_inner() {
+            let name = cue.region.clone();
+            let region = name.and_then(|name| regions.iter().rev().find(|(id, _)| *id == name));
+            let cue = VTTCue::create_from_vtt(cx, cue, window, Some(text_track));
+            cue.SetRegion(region.map(|(_, region)| &**region));
+            cues.push(DomRoot::upcast::<TextTrackCue>(cue));
+        }
+        text_track.set_style_sheet(self.styles.into_inner());
+        text_track.text_track_cue_list(cx).add_all(cx, &cues);
     }
 }
 
@@ -663,18 +695,14 @@ impl FetchResponseListener for HTMLTrackElementFetchListener {
             // > as described below. Otherwise, the resource's data must be passed to the appropriate parser
             // > (e.g., the WebVTT parser) as it is received, with the text track list of cues
             // > being used for that parser's output. [WEBVTT]
-            let result = str::from_utf8(&self.payload)
-                .map_err(|str_error| debug!("WebVTT file contains non-utf8 data: {str_error}"))
-                .and_then(|payload| {
-                    let sink = TextTrackCueSink {
-                        track_element: track.clone(),
-                    };
-                    IncrementalWebVTTParser::new(sink)
-                        .parse_sync(cx, payload)
-                        .map_err(|parser_error| {
-                            debug!("Failed to parse WEBVTT file: {parser_error}")
-                        })
-                });
+            //
+            // Sanderling: wrong bytes become U+FFFD, as <https://w3c.github.io/webvtt/#file-parsing>
+            // says. One in a file made all of its subtitles stay away.
+            let mut parser = IncrementalWebVTTParser::new(TextTrackCueSink::default());
+            let result = parser
+                .parse_sync(cx, &String::from_utf8_lossy(&self.payload))
+                .map_err(|parser_error| debug!("Failed to parse WEBVTT file: {parser_error}"));
+            parser.sink.put_into(cx, &element.track);
             if result.is_ok() {
                 // > If fetching does not fail, and the file was successfully processed,
                 // > then the final task that is queued by the networking task source,

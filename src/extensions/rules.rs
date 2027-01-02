@@ -21,8 +21,9 @@ use serde_json::Value;
 use servo::{ServoUrl, WebViewId};
 use url::Url;
 
+use super::identity::Returns;
 use super::manifest::Extension;
-use super::protocol::SCHEME;
+use super::protocol::{SCHEME, may_fetch, way_through};
 use super::requests::WebRequests;
 use crate::ad_block::{AdBlocker, Answer};
 use crate::local_network::LocalNetwork;
@@ -1118,6 +1119,9 @@ pub struct Rules {
     pub local_network: Arc<LocalNetwork>,
     /// For scripts that listen instead of having rules.
     pub web_requests: WebRequests,
+    pub returns: Returns,
+    /// Those whose files are served, by id, with or without rules.
+    pub extensions: RwLock<HashMap<String, Arc<Extension>>>,
 }
 
 /// One extension's.
@@ -1266,6 +1270,10 @@ impl Rules {
 impl Rules {
     /// None if no rules are for this request.
     fn facts(&self, request: &Request) -> Option<Facts> {
+        // As in Chrome.
+        if request.is_browsers_own {
+            return None;
+        }
         let url = request.current_url();
         if !matches!(url.scheme(), "http" | "https" | "ws" | "wss") {
             return None;
@@ -1426,6 +1434,18 @@ impl RequestFilter for Rules {
                 ..Verdict::default()
             };
         }
+        if is_return(request, |page, url| self.returns.catch(page, url)) {
+            return Verdict {
+                action: Action::Block,
+                ..Verdict::default()
+            };
+        }
+        if let Some(through) = self.way_for_extension(request) {
+            return Verdict {
+                action: Action::Substitute(through),
+                ..Verdict::default()
+            };
+        }
         let mut verdict = self.check_for_extensions(request, true);
         // An extension may have a script to put in place of a tracker's, which is better than
         // nothing at all.
@@ -1449,7 +1469,9 @@ impl RequestFilter for Rules {
 
     // The ad blocker lets every page through, so it need not know.
     fn check_early_page(&self, request: &Request) -> Verdict {
-        if !self.local_network.may_ask(request) {
+        if !self.local_network.may_ask(request)
+            || is_return(request, |page, url| self.returns.is_return(page, url))
+        {
             return Verdict {
                 action: Action::Block,
                 ..Verdict::default()
@@ -1472,6 +1494,23 @@ impl RequestFilter for Rules {
 }
 
 impl Rules {
+    /// An extension's own pages can read from the sites that it has permission for. This is the
+    /// address that such a request goes through, see `protocol.rs`. What other sites answer follows
+    /// the usual rules between sites.
+    fn way_for_extension(&self, request: &Request) -> Option<ServoUrl> {
+        let Origin::Origin(origin) = &request.origin else {
+            return None;
+        };
+        let is_for_script = request.destination == Destination::None
+            && matches!(request.mode, RequestMode::CorsMode | RequestMode::NoCors);
+        let id = origin.host().filter(|_| is_for_script && origin.scheme() == Some(SCHEME))?;
+        let id = id.to_string();
+        let url = request.current_url();
+        let extensions = self.extensions.read();
+        let extensions = extensions.unwrap_or_else(PoisonError::into_inner);
+        may_fetch(extensions.get(&id)?, &url).then(|| way_through(&id, &url))
+    }
+
     /// Nothing is noted about the tab if `is_opened` is false.
     fn check_for_extensions(&self, request: &Request, is_opened: bool) -> Verdict {
         let Some(facts) = self.facts(request) else {
@@ -1734,6 +1773,13 @@ fn change_headers(headers: &mut HeaderMap, changes: &[HeaderChange]) {
             _ => {}
         }
     }
+}
+
+/// Whether this is a tab's own page, and `check` says that it leads back to an extension.
+fn is_return(request: &Request, check: impl FnOnce(WebViewId, &Url) -> bool) -> bool {
+    request.destination == Destination::Document
+        && (request.target_webview_id)
+            .is_some_and(|page| check(page, request.current_url().as_url()))
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

@@ -4,7 +4,7 @@
 
 //! Color mixing/interpolation.
 
-use super::{AbsoluteColor, ColorFlags, ColorSpace};
+use super::{AbsoluteColor, ColorComponents, ColorFlags, ColorSpace};
 use crate::color::ColorMixItemList;
 use crate::derives::*;
 use crate::parser::{Parse, ParserContext};
@@ -175,7 +175,14 @@ pub fn mix_many(
     // - legacy srgb when every mixed color used legacy syntax.
     let finalize = |result: AbsoluteColor| -> AbsoluteColor {
         if flags.contains(ColorMixFlags::RESULT_IN_MODERN_SYNTAX) {
-            if result.is_legacy_syntax() {
+            if matches!(result.color_space, ColorSpace::Hsl | ColorSpace::Hwb)
+                && result.flags.intersects(ColorFlags::NONE_FLAGS)
+            {
+                // Added for Sanderling: only hsl() and hwb() can say what is missing.
+                let mut result = result;
+                result.flags.remove(ColorFlags::IS_LEGACY_SRGB);
+                result
+            } else if result.is_legacy_syntax() {
                 // If the result *MUST* be in modern syntax, then make sure it is in a color space
                 // that allows the modern syntax. So hsl and hwb will be converted to srgb.
                 let mut srgb = result.to_color_space(ColorSpace::Srgb);
@@ -199,13 +206,15 @@ pub fn mix_many(
     let normalize = flags.contains(ColorMixFlags::NORMALIZE_WEIGHTS);
     let mut weight_scale = 1.0;
     let mut alpha_multiplier = 1.0;
+    let mut equal_weight = None;
     if normalize {
         // https://drafts.csswg.org/css-color-5/#color-mix-percent-norm
         let sum: f32 = items.iter().map(|item| item.weight).sum();
         if sum == 0.0 {
-            return finalize(AbsoluteColor::TRANSPARENT_BLACK.to_color_space(interpolation.space));
-        }
-        if (sum - 1.0).abs() > f32::EPSILON {
+            // Changed for Sanderling: all colors count the same, and the result is transparent.
+            equal_weight = Some(1.0 / items.len() as f32);
+            alpha_multiplier = 0.0;
+        } else if (sum - 1.0).abs() > f32::EPSILON {
             weight_scale = 1.0 / sum;
             if sum < 1.0 {
                 alpha_multiplier = sum;
@@ -216,10 +225,10 @@ pub fn mix_many(
     // We can unwrap here, because we already checked for no items.
     let (first, rest) = items.split_first().unwrap();
     let mut accumulated_color = convert_for_mix(&first.color, interpolation.space);
-    let mut accumulated_weight = first.weight * weight_scale;
+    let mut accumulated_weight = equal_weight.unwrap_or(first.weight * weight_scale);
 
     for item in rest {
-        let weight = item.weight * weight_scale;
+        let weight = equal_weight.unwrap_or(item.weight * weight_scale);
         let combined = accumulated_weight + weight;
         if combined == 0.0 {
             // If both are 0, this fold doesn't contribute anything to the result.
@@ -298,6 +307,22 @@ impl ComponentMixOutcome {
 }
 
 impl AbsoluteColor {
+    /// Whether this is a gray, for which a hue says nothing. Added for Sanderling.
+    /// <https://drafts.csswg.org/css-color-4/#powerless>
+    fn is_achromatic(&self) -> bool {
+        let ColorComponents(c0, c1, c2) = self.components;
+        match self.color_space {
+            ColorSpace::Hsl => c1.abs() <= 0.001,
+            ColorSpace::Hwb => c1 + c2 >= 99.999,
+            ColorSpace::Lch => c1.abs() <= 0.0015,
+            ColorSpace::Oklch => c1.abs() <= 0.000004,
+            ColorSpace::Lab => c1.hypot(c2) <= 0.0015,
+            ColorSpace::Oklab => c1.hypot(c2) <= 0.000004,
+            ColorSpace::XyzD50 | ColorSpace::XyzD65 => false,
+            _ => c0 == c1 && c1 == c2,
+        }
+    }
+
     /// Calculate the flags that should be carried forward a color before converting
     /// it to the interpolation color space according to:
     /// <https://drafts.csswg.org/css-color-4/#interpolation-missing>
@@ -309,11 +334,63 @@ impl AbsoluteColor {
             return;
         }
 
+        // Added for Sanderling: a gray has no hue, and the way through other color spaces must not
+        // give it a little color.
+        if source.is_achromatic() || self.is_achromatic() {
+            match self.color_space {
+                S::Hsl | S::Lch | S::Oklch => self.components.1 = 0.0,
+                S::Lab | S::Oklab => {
+                    self.components.1 = 0.0;
+                    self.components.2 = 0.0;
+                },
+                _ => {},
+            }
+            match self.color_space {
+                S::Hsl | S::Hwb => self.flags.insert(F::C0_IS_NONE),
+                S::Lch | S::Oklch => self.flags.insert(F::C2_IS_NONE),
+                _ => {},
+            }
+        }
+
         // Reds             r, x
         // Greens           g, y
         // Blues            b, z
         if source.color_space.is_rgb_or_xyz_like() && self.color_space.is_rgb_or_xyz_like() {
+            self.flags |= source.flags & (F::C0_IS_NONE | F::C1_IS_NONE | F::C2_IS_NONE);
             return;
+        }
+
+        // Added for Sanderling: a color of which nothing is known stays one in all spaces, and
+        // sets of components stand for each other: a and b for the colorfulness, whiteness and
+        // blackness for the lightness and colorfulness.
+        let all = F::C0_IS_NONE | F::C1_IS_NONE | F::C2_IS_NONE;
+        if source.flags.contains(all) {
+            self.flags |= all;
+            return;
+        }
+        let lightness_and_colorfulness = |space| match space {
+            S::Hsl => Some(F::C1_IS_NONE | F::C2_IS_NONE),
+            S::Lch | S::Oklch => Some(F::C0_IS_NONE | F::C1_IS_NONE),
+            S::Hwb => Some(F::C1_IS_NONE | F::C2_IS_NONE),
+            _ => None,
+        };
+        if (source.color_space == S::Hwb) != (self.color_space == S::Hwb)
+            && let Some(from) = lightness_and_colorfulness(source.color_space)
+            && let Some(to) = lightness_and_colorfulness(self.color_space)
+            && source.flags.contains(from)
+        {
+            self.flags |= to;
+        }
+        let colorfulness = |space| match space {
+            S::Hsl | S::Lch | S::Oklch => Some(F::C1_IS_NONE),
+            S::Lab | S::Oklab => Some(F::C1_IS_NONE | F::C2_IS_NONE),
+            _ => None,
+        };
+        if let Some(from) = colorfulness(source.color_space)
+            && let Some(to) = colorfulness(self.color_space)
+            && source.flags.contains(from)
+        {
+            self.flags |= to;
         }
 
         // Lightness        L
@@ -404,7 +481,9 @@ fn mix_with_weights(
     result
 }
 
-fn convert_for_mix(color: &AbsoluteColor, color_space: ColorSpace) -> AbsoluteColor {
+/// Converts a color, where missing components stay missing if there is something like them in the
+/// other color space. <https://drafts.csswg.org/css-color-4/#interpolation-missing>
+pub(super) fn convert_for_mix(color: &AbsoluteColor, color_space: ColorSpace) -> AbsoluteColor {
     let mut converted = color.to_color_space(color_space);
     converted.carry_forward_analogous_missing_components(color);
     converted

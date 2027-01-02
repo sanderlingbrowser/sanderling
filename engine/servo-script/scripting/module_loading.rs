@@ -34,6 +34,7 @@ use crate::dom::bindings::error::throw_dom_exception;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::trace::RootedTraceableBox;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
 use crate::dom::promise::promisenativehandler::{Callback, PromiseNativeHandler};
 use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
 use crate::dom::window::Window;
@@ -385,7 +386,16 @@ pub(crate) fn host_load_imported_module(
 
     let load_state = load_state_from_handle_value(host_defined);
 
-    // TODO Step 2. If settingsObject's global object implements WorkletGlobalScope or ServiceWorkerGlobalScope and loadState is undefined, then:
+    // Step 2. If settingsObject's global object implements WorkletGlobalScope or ServiceWorkerGlobalScope and loadState is undefined, then:
+    // TODO: worklets
+    if load_state.is_none() && global_scope.is::<ServiceWorkerGlobalScope>() {
+        // Step 2.1. Perform FinishLoadingImportedModule(referrer, moduleRequest, payload, ThrowCompletion(a new TypeError)).
+        throw_type_error(cx, c"import() is not allowed in service workers");
+        unsafe { FinishLoadingImportedModuleFailedWithPendingException(cx, payload) };
+
+        // Step 2.2. Return.
+        return;
+    }
 
     // Step 3. Let referencingScript be null.
     rooted!(&in(cx) let mut script_private = UndefinedValue());

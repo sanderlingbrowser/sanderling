@@ -6,9 +6,11 @@
 
 #![cfg_attr(crown, allow(crown::jscontext_first_arg))]
 
+use std::collections::VecDeque;
 use std::ffi::CStr;
 use std::os::raw;
 use std::ptr::{self, NonNull};
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use js::context::{JSContext, NoGC};
 use js::conversions::ToJSValConvertible;
@@ -37,15 +39,17 @@ use script_bindings::serializable::Serializable;
 use script_bindings::structuredclone::{
     StructuredData, StructuredDataReader, StructuredDataWriter,
 };
-use servo_base::id::{Index, NamespaceIndex, PipelineNamespaceId};
+use servo_base::id::{Index, NamespaceIndex, PipelineId, PipelineNamespaceId};
 use servo_constellation_traits::{
-    Serializable as SerializableInterface, SharedWithClone, StructuredSerializedData,
+    Serializable as SerializableInterface, SharedLeft, SharedWithClone, StructuredSerializedData,
     Transferrable as TransferrableInterface,
 };
+use servo_url::ImmutableOrigin;
 use strum::IntoEnumIterator;
 
 use crate::dom::bindings::conversions::root_from_object;
 use crate::dom::bindings::error::{Error, Fallible};
+use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::serializable::StorageKey;
 use crate::dom::bindings::transferable::Transferable;
@@ -57,6 +61,10 @@ use crate::dom::dompointreadonly::DOMPointReadOnly;
 use crate::dom::file::File;
 use crate::dom::filelist::FileList;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
+use crate::dom::sharedworkerglobalscope::SharedWorkerGlobalScope;
+use crate::dom::workerglobalscope::WorkerGlobalScope;
+use crate::dom::workletglobalscope::WorkletGlobalScope;
 use crate::dom::imagebitmap::ImageBitmap;
 use crate::dom::imagedata::ImageData;
 use crate::dom::messageport::MessagePort;
@@ -189,12 +197,14 @@ unsafe fn read_object<T: Serializable<crate::DomTypeHolder>>(
 
     // 2. Get the transferred object from its storage, using the key.
     let objects = T::serialized_storage(StructuredData::Reader(sc_reader));
-    let objects_map = objects
-        .as_mut()
-        .expect("The SC holder does not have any relevant objects");
-    let serialized = objects_map
-        .remove(&id)
-        .expect("No object to be deserialized found.");
+    // Changed for Sanderling: Servo ended the page here. The history keeps `history.state` without
+    // files and pictures.
+    let Some((objects_map, serialized)) = objects.as_mut().and_then(|objects_map| {
+        let serialized = objects_map.remove(&id)?;
+        Some((objects_map, serialized))
+    }) else {
+        return ptr::null_mut();
+    };
     if objects_map.is_empty() {
         *objects = None;
     }
@@ -652,8 +662,8 @@ pub(crate) fn write(
 }
 
 /// Sanderling: like [`write`], for data that goes to a global of the same process or to another
-/// one of its agents. If `global` is isolated, it may share memory and WebAssembly modules that
-/// way. [`read`] gives them only to globals that are isolated too.
+/// one of its agents. It may share WebAssembly modules that way, which never change, and if
+/// `global` is isolated also memory. [`read`] gives memory only to globals that are isolated too.
 pub(crate) fn write_shared(
     cx: &mut JSContext,
     global: &GlobalScope,
@@ -663,8 +673,122 @@ pub(crate) fn write_shared(
     write_with_policy(cx, message, transfer, policy_of(global))
 }
 
+/// Sanderling: like [`write_shared`], for data that goes through a message port. Nobody knows yet
+/// where the port is when the message arrives. What is shared waits in this process, so that only
+/// a port in the same process gets it. In another one [`read`] fails, as it should.
+pub(crate) fn write_for_port(
+    cx: &mut JSContext,
+    global: &GlobalScope,
+    message: HandleValue,
+    transfer: Option<CustomAutoRooterGuard<Vec<*mut JSObject>>>,
+) -> Fallible<StructuredSerializedData> {
+    // What a worker leaves after the end of its page would stay for good.
+    let is_closing = global.downcast::<WorkerGlobalScope>().is_some_and(|it| it.is_closing());
+    if is_closing || !has_company(global) {
+        return write(cx, message, transfer);
+    }
+    let mut data = write_shared(cx, global, message, transfer)?;
+    if data.shared.get::<SharedObjects>().is_some() {
+        let page = global.pipeline_id();
+        let shared = std::mem::take(&mut data.shared);
+        let origin = origin_of(global);
+        let mut left = LEFT.lock().unwrap_or_else(PoisonError::into_inner);
+        let number = left.last + 1;
+        left.last = number;
+        let of_page = left.pages.entry(page).or_default();
+        if of_page.len() >= MOST_LEFT {
+            of_page.pop_front();
+        }
+        of_page.push_back(Left { number, origin, shared });
+        data.shared_left = Some(SharedLeft { page, number });
+    }
+    Ok(data)
+}
+
+/// What messages share that are on their way through ports of this process.
+static LEFT: LazyLock<Mutex<AllLeft>> = LazyLock::new(Default::default);
+
+/// How many messages of a page can wait. They wait for long only if nobody listens to the port.
+const MOST_LEFT: usize = 16384;
+
+#[derive(Default)]
+struct AllLeft {
+    last: u64,
+    pages: FxHashMap<PipelineId, VecDeque<Left>>,
+}
+
+struct Left {
+    number: u64,
+    /// Only globals of the same origin may get it. Several sites can have the same process.
+    origin: ImmutableOrigin,
+    shared: SharedWithClone,
+}
+
+fn take_left(global: &GlobalScope, left: SharedLeft) -> SharedWithClone {
+    let mut all = LEFT.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(of_page) = all.pages.get_mut(&left.page) else {
+        return SharedWithClone::default();
+    };
+    let Ok(index) = of_page.binary_search_by_key(&left.number, |it| it.number) else {
+        return SharedWithClone::default();
+    };
+    let is_allowed = has_company(global) && of_page[index].origin == origin_of(global);
+    let found = of_page.remove(index).filter(|_| is_allowed);
+    if of_page.is_empty() {
+        all.pages.remove(&left.page);
+    }
+    found.map(|it| it.shared).unwrap_or_default()
+}
+
+/// Nobody will read this.
+pub(crate) fn forget_shared(data: StructuredSerializedData) {
+    if let Some(SharedLeft { page, number }) = data.shared_left {
+        let mut all = LEFT.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(of_page) = all.pages.get_mut(&page) {
+            of_page.retain(|it| it.number != number);
+        }
+    }
+}
+
+/// A page has gone, and with it what its messages share that nobody has read.
+pub(crate) fn forget_left(page: PipelineId) {
+    let left = LEFT.lock().unwrap_or_else(PoisonError::into_inner).pages.remove(&page);
+    drop(left);
+}
+
+/// The origin that an agent has in common with the others of its cluster. That of a worklet is
+/// opaque, yet it belongs to its page.
+fn origin_of(global: &GlobalScope) -> ImmutableOrigin {
+    match global.downcast::<WorkletGlobalScope>() {
+        Some(worklet) => worklet.page_origin().clone(),
+        None => global.origin().immutable().clone(),
+    }
+}
+
+/// Shared and service workers are alone in their agent cluster, whatever process they are in.
+fn has_company(global: &GlobalScope) -> bool {
+    global.downcast::<SharedWorkerGlobalScope>().is_none() &&
+        global.downcast::<ServiceWorkerGlobalScope>().is_none()
+}
+
+/// Sanderling: reads what a database has kept. Versions up to 0.1.0-preview.32 wrote it without
+/// `shared_left`, the last field, which is a single zero if there is nothing.
+pub(crate) fn from_stored(bytes: &[u8]) -> Fallible<StructuredSerializedData> {
+    let mut data: StructuredSerializedData = postcard::from_bytes(bytes)
+        .or_else(|_| postcard::from_bytes(&[bytes, &[0]].concat()))
+        .map_err(|_| Error::Data(None))?;
+    // Nothing in a database waits in this process.
+    data.shared_left = None;
+    Ok(data)
+}
+
 const NOTHING_SHARED: CloneDataPolicy = CloneDataPolicy {
     allowIntraClusterClonableSharedObjects_: false,
+    allowSharedMemoryObjects_: false,
+};
+
+const MODULES_SHARED: CloneDataPolicy = CloneDataPolicy {
+    allowIntraClusterClonableSharedObjects_: true,
     allowSharedMemoryObjects_: false,
 };
 
@@ -678,7 +802,7 @@ fn policy_of(global: &GlobalScope) -> &'static CloneDataPolicy {
     if script_bindings::shared_memory::is_isolated(&global.origin()) {
         &ALL_SHARED
     } else {
-        &NOTHING_SHARED
+        &MODULES_SHARED
     }
 }
 
@@ -747,6 +871,7 @@ fn write_with_policy(
             image_data: sc_writer.image_data.take(),
             crypto_keys: sc_writer.crypto_keys.take(),
             shared: SharedWithClone::new(shared),
+            shared_left: None,
         };
 
         Ok(data)
@@ -794,6 +919,10 @@ pub(crate) fn read(
 ) -> Fallible<Vec<DomRoot<MessagePort>>> {
     let mut realm = enter_auto_realm(cx, global);
     let cx = &mut realm.current_realm();
+
+    if let Some(left) = data.shared_left.take() {
+        data.shared = take_left(global, left);
+    }
 
     rooted_vec!(let mut roots);
     let mut sc_reader = StructuredDataReader {

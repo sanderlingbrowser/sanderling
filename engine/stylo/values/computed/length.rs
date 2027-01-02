@@ -12,16 +12,17 @@ use crate::typed_om::{NumericType, NumericValue, ToTyped, TypedValue, UnitValue}
 use crate::values::CSSFloat;
 #[cfg(feature = "gecko")]
 use crate::values::DashedIdent;
-use crate::values::animated::{Context as AnimatedContext, ToAnimatedValue};
+use crate::values::animated::{Animate, Context as AnimatedContext, Procedure, ToAnimatedValue};
 use crate::values::computed::position::TryTacticAdjustment;
 use crate::values::computed::{NonNegativeNumber, Percentage, Zoom};
 use crate::values::generics::NonNegative;
 use crate::values::generics::length::{
-    GenericFitTolerance, GenericLengthOrNumber, GenericLengthPercentageOrNormal, GenericMaxSize,
+    CalcSizeBasis, GenericFitTolerance, GenericLengthOrNumber, GenericLengthPercentageOrNormal, GenericMaxSize,
     GenericSize,
 };
 #[cfg(feature = "gecko")]
 use crate::values::generics::position::TreeScoped;
+use crate::values::specified::text::InterpolateSize;
 use crate::values::generics::{ClampToNonNegative, length as generics};
 use crate::values::resolved::{Context as ResolvedContext, ToResolvedValue};
 use app_units::Au;
@@ -460,10 +461,124 @@ pub type FitTolerance = GenericFitTolerance<NonNegativeLengthPercentage>;
 pub type NonNegativeLengthOrNumber = GenericLengthOrNumber<NonNegativeLength, NonNegativeNumber>;
 
 /// A computed value for `min-width`, `min-height`, `width` or `height` property.
-pub type Size = GenericSize<NonNegativeLengthPercentage>;
+pub type Size = GenericSize<NonNegativeLengthPercentage, LengthPercentage>;
 
 /// A computed value for `max-width` or `max-height` property.
-pub type MaxSize = GenericMaxSize<NonNegativeLengthPercentage>;
+pub type MaxSize = GenericMaxSize<NonNegativeLengthPercentage, LengthPercentage>;
+
+/// A computed `calc-size()`.
+pub type CalcSize = generics::GenericCalcSize<LengthPercentage>;
+
+// Added for Sanderling: the sizes are animated by hand. A keyword is worth a `calc-size()` if
+// `interpolate-size` or the other end of the animation says so.
+macro_rules! animate_size {
+    ($size:ident, $($keyword:ident => $basis:ident),+) => {
+        impl $size {
+            fn as_calc_size(&self) -> Option<CalcSize> {
+                let (basis, factor, offset) = match self {
+                    Self::CalcSize(calc) => return Some((**calc).clone()),
+                    Self::LengthPercentage(lp) => (CalcSizeBasis::Any, 0., lp.0.clone()),
+                    $(Self::$keyword => (CalcSizeBasis::$basis, 1., LengthPercentage::zero()),)+
+                    _ => return None,
+                };
+                Some(CalcSize {
+                    basis,
+                    factor,
+                    offset,
+                })
+            }
+        }
+
+        impl ToAnimatedValue for $size {
+            type AnimatedValue = Self;
+
+            fn to_animated_value(self, context: &AnimatedContext) -> Self {
+                match self {
+                    Self::LengthPercentage(lp) => {
+                        Self::LengthPercentage(lp.to_animated_value(context))
+                    },
+                    Self::FitContentFunction(lp) => {
+                        Self::FitContentFunction(lp.to_animated_value(context))
+                    },
+                    Self::StretchFunction(lp) => {
+                        Self::StretchFunction(lp.to_animated_value(context))
+                    },
+                    Self::CalcSize(mut calc) => {
+                        calc.offset = calc.offset.to_animated_value(context);
+                        Self::CalcSize(calc)
+                    },
+                    $(Self::$keyword
+                        if context.style.get_inherited_text().interpolate_size
+                            == InterpolateSize::AllowKeywords =>
+                    {
+                        Self::CalcSize(Box::new(CalcSize {
+                            basis: CalcSizeBasis::$basis,
+                            factor: 1.,
+                            offset: LengthPercentage::zero(),
+                        }))
+                    },)+
+                    other => other,
+                }
+            }
+
+            fn from_animated_value(value: Self) -> Self {
+                match value {
+                    Self::LengthPercentage(lp) => Self::LengthPercentage(
+                        NonNegativeLengthPercentage::from_animated_value(lp),
+                    ),
+                    Self::FitContentFunction(lp) => Self::FitContentFunction(
+                        NonNegativeLengthPercentage::from_animated_value(lp),
+                    ),
+                    Self::StretchFunction(lp) => {
+                        Self::StretchFunction(NonNegativeLengthPercentage::from_animated_value(lp))
+                    },
+                    Self::CalcSize(calc) if calc.factor == 1. && calc.offset.is_zero() => {
+                        match calc.basis {
+                            $(CalcSizeBasis::$basis => Self::$keyword,)+
+                            _ => Self::CalcSize(calc),
+                        }
+                    },
+                    other => other,
+                }
+            }
+        }
+
+        impl Animate for $size {
+            fn animate(&self, other: &Self, procedure: Procedure) -> Result<Self, ()> {
+                match (self, other) {
+                    (Self::LengthPercentage(this), Self::LengthPercentage(other)) => {
+                        return Ok(Self::LengthPercentage(this.animate(other, procedure)?));
+                    },
+                    (Self::StretchFunction(this), Self::StretchFunction(other)) => {
+                        return Ok(Self::StretchFunction(this.animate(other, procedure)?));
+                    },
+                    (Self::FitContentFunction(this), Self::FitContentFunction(other)) => {
+                        return Ok(Self::FitContentFunction(this.animate(other, procedure)?));
+                    },
+                    (Self::CalcSize(_), _) | (_, Self::CalcSize(_)) => {},
+                    _ => return Err(()),
+                }
+                let this = self.as_calc_size().ok_or(())?;
+                let other = other.as_calc_size().ok_or(())?;
+                let basis = match (this.basis, other.basis) {
+                    (CalcSizeBasis::Any, basis) | (basis, CalcSizeBasis::Any) => basis,
+                    (this, other) if this == other => this,
+                    _ => return Err(()),
+                };
+                Ok(Self::CalcSize(Box::new(CalcSize {
+                    basis,
+                    factor: this.factor.animate(&other.factor, procedure)?,
+                    offset: this.offset.animate(&other.offset, procedure)?,
+                })))
+            }
+        }
+    };
+}
+
+animate_size!(Size, Auto => Auto, MaxContent => MaxContent, MinContent => MinContent,
+    FitContent => FitContent, Stretch => Stretch);
+animate_size!(MaxSize, MaxContent => MaxContent, MinContent => MinContent,
+    FitContent => FitContent, Stretch => Stretch);
 
 #[cfg(feature = "gecko")]
 use crate::{
@@ -513,6 +628,7 @@ impl TryTacticAdjustment for MaxSize {
         );
         match self {
             Self::FitContentFunction(lp)
+            | Self::StretchFunction(lp)
             | Self::LengthPercentage(lp)
             | Self::AnchorContainingCalcFunction(lp) => {
                 lp.try_tactic_adjustment(old_side, new_side);
@@ -521,6 +637,7 @@ impl TryTacticAdjustment for MaxSize {
             Self::None
             | Self::MaxContent
             | Self::MinContent
+            | Self::CalcSize(_)
             | Self::FitContent
             | Self::WebkitFillAvailable
             | Self::Stretch => {},
@@ -538,6 +655,7 @@ impl TryTacticAdjustment for Size {
         );
         match self {
             Self::FitContentFunction(lp)
+            | Self::StretchFunction(lp)
             | Self::LengthPercentage(lp)
             | Self::AnchorContainingCalcFunction(lp) => {
                 lp.try_tactic_adjustment(old_side, new_side);
@@ -546,6 +664,7 @@ impl TryTacticAdjustment for Size {
             Self::Auto
             | Self::MaxContent
             | Self::MinContent
+            | Self::CalcSize(_)
             | Self::FitContent
             | Self::WebkitFillAvailable
             | Self::Stretch => {},

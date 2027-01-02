@@ -11,7 +11,7 @@
 
 dictionary FocusOptions {
   boolean preventScroll = false;
-  // boolean focusVisible;
+  boolean focusVisible;
 };
 
 interface mixin HTMLOrSVGOrMathMLElement {

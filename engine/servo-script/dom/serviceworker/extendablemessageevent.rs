@@ -5,10 +5,15 @@
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::jsapi::Heap;
-use js::jsval::JSVal;
+use js::jsval::{JSVal, NullValue, UndefinedValue};
 use js::rust::{HandleObject, HandleValue, MutableHandleValue};
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::reflector::reflect_dom_object_with_proto;
+use servo_constellation_traits::StructuredSerializedData;
+use servo_constellation_traits::service_workers::{
+    ServiceWorkerMessageSource, ServiceWorkerNumber,
+};
+use servo_url::ImmutableOrigin;
 use stylo_atoms::Atom;
 
 use crate::dom::bindings::codegen::Bindings::ExtendableEventBinding::ExtendableEventMethods;
@@ -21,9 +26,9 @@ use crate::dom::bindings::frozenarray::CachedFrozenArray;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{AsHandleValue, Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::bindings::structuredclone;
 use crate::dom::client::Client;
 use crate::dom::event::Event;
-use crate::dom::eventtarget::EventTarget;
 use crate::dom::extendableevent::ExtendableEvent;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::messageport::MessagePort;
@@ -113,34 +118,6 @@ impl ExtendableMessageEvent {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn new(
-        cx: &mut JSContext,
-        global: &GlobalScope,
-        type_: Atom,
-        bubbles: bool,
-        cancelable: bool,
-        data: HandleValue,
-        origin: DOMString,
-        lastEventId: DOMString,
-        source: Option<&ClientOrServiceWorkerOrMessagePort>,
-        ports: Vec<DomRoot<MessagePort>>,
-    ) -> DomRoot<ExtendableMessageEvent> {
-        Self::new_with_proto(
-            cx,
-            global,
-            None,
-            type_,
-            bubbles,
-            cancelable,
-            data,
-            origin,
-            lastEventId,
-            source,
-            ports,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn new_with_proto(
         cx: &mut JSContext,
         global: &GlobalScope,
@@ -170,43 +147,51 @@ impl ExtendableMessageEvent {
         ev
     }
 
-    pub(crate) fn dispatch_jsval(
+    /// Fires the event for a message that the browser has passed on.
+    ///
+    /// <https://w3c.github.io/ServiceWorker/#dom-serviceworker-postmessage-message-options>, from
+    /// step 6.4 on.
+    pub(crate) fn dispatch(
         cx: &mut JSContext,
-        target: &EventTarget,
-        scope: &GlobalScope,
-        message: HandleValue,
-        source: Option<&ClientOrServiceWorkerOrMessagePort>,
-        ports: Vec<DomRoot<MessagePort>>,
+        worker: &ServiceWorkerGlobalScope,
+        number: ServiceWorkerNumber,
+        source: ServiceWorkerMessageSource,
+        origin: ImmutableOrigin,
+        data: StructuredSerializedData,
     ) {
-        let Extendablemessageevent = ExtendableMessageEvent::new(
+        let global = worker.upcast::<GlobalScope>();
+        let source = match source {
+            ServiceWorkerMessageSource::Client(info) => {
+                ClientOrServiceWorkerOrMessagePort::Client(Client::new(cx, global, info))
+            },
+            ServiceWorkerMessageSource::Worker(info) => {
+                ClientOrServiceWorkerOrMessagePort::ServiceWorker(global.service_worker(cx, &info))
+            },
+        };
+        rooted!(&in(cx) let mut message = UndefinedValue());
+        let (type_, ports) = match structuredclone::read(cx, global, data, message.handle_mut()) {
+            Ok(ports) => (atom!("message"), ports),
+            Err(_) => {
+                message.set(NullValue());
+                (atom!("messageerror"), Vec::new())
+            },
+        };
+        let event = ExtendableMessageEvent::new_with_proto(
             cx,
-            scope,
-            atom!("message"),
+            global,
+            None,
+            type_,
             false,
             false,
-            message,
+            message.handle(),
+            origin.ascii_serialization().into(),
             DOMString::new(),
-            DOMString::new(),
-            source,
+            Some(&source),
             ports,
         );
-        Extendablemessageevent.upcast::<Event>().fire(cx, target);
-    }
-
-    pub(crate) fn dispatch_error(cx: &mut JSContext, target: &EventTarget, scope: &GlobalScope) {
-        let ExtendableMsgEvent = ExtendableMessageEvent::new(
-            cx,
-            scope,
-            atom!("messageerror"),
-            false,
-            false,
-            HandleValue::null(),
-            DOMString::new(),
-            DOMString::new(),
-            None,
-            Vec::new(),
-        );
-        ExtendableMsgEvent.upcast::<Event>().fire(cx, target);
+        let event = event.upcast::<ExtendableEvent>();
+        event.fire(cx, worker, number);
+        event.end_if_done();
     }
 }
 
@@ -231,7 +216,10 @@ impl ExtendableMessageEventMethods<crate::DomTypeHolder> for ExtendableMessageEv
             init.origin.clone(),
             init.lastEventId.clone(),
             init.source.as_ref().and_then(Option::as_ref),
-            vec![],
+            init.ports
+                .iter()
+                .map(|port| DomRoot::from_ref(&**port))
+                .collect(),
         );
         Ok(ev)
     }

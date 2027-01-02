@@ -1,0 +1,107 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>waiting</title>
+<script>
+const code = `
+registerProcessor("gain", class extends AudioWorkletProcessor {
+  static get parameterDescriptors() {
+    return [{ name: "gain", defaultValue: 0.5, minValue: 0, maxValue: 2 }, { name: "add", automationRate: "k-rate" }];
+  }
+  constructor({ processorOptions }) {
+    super();
+    this.factor = processorOptions.factor;
+    this.port.onmessage = ({ data }) => this.port.postMessage([data, sampleRate]);
+  }
+  process([input], [output], { gain, add }) {
+    for (const [index, channel] of output.entries()) {
+      for (let at = 0; at < channel.length; at++) {
+        channel[at] = (input[index]?.[at] ?? 0) * (gain[at] ?? gain[0]) * this.factor + add[0];
+      }
+    }
+    return true;
+  }
+});
+registerProcessor("module", class extends AudioWorkletProcessor {
+  constructor({ processorOptions: { module } }) {
+    super();
+    WebAssembly.instantiate(module).then(({ exports }) => this.port.postMessage(exports.add(2, 3)));
+    this.port.onmessage = ({ data }) => this.port.postMessage(data);
+  }
+  process() { return true; }
+});
+registerProcessor("faulty", class extends AudioWorkletProcessor {
+  process() { throw new RangeError("on purpose"); }
+});
+registerProcessor("endless", class extends AudioWorkletProcessor {
+  process() { for (;;); }
+});`;
+const file = (code) => "data:text/javascript;charset=utf-8," + encodeURIComponent(code);
+const check = (name, actual, expected) => {
+  if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+    throw new Error(`${name}: ${JSON.stringify(actual)} instead of ${JSON.stringify(expected)}`);
+  }
+};
+const nameOf = async (work) => { try { await work(); return "nothing"; } catch (error) { return error.name; } };
+// A constant on one channel, through a worklet.
+const render = async (name, options) => {
+  const context = new OfflineAudioContext(2, 4800, 48000);
+  await context.audioWorklet.addModule(file(code));
+  const source = new ConstantSourceNode(context, { offset: 0.5 });
+  const node = new AudioWorkletNode(context, name, options);
+  source.connect(node).connect(context.destination);
+  source.start();
+  const fault = new Promise((done) => node.onprocessorerror = done);
+  const sound = await context.startRendering();
+  return { node, sound, fault };
+};
+
+(async () => {
+  const context = new OfflineAudioContext(1, 128, 48000);
+  check("without a module", await nameOf(() => new AudioWorkletNode(context, "gain")), "InvalidStateError");
+  check("a module with an error", await nameOf(() => context.audioWorklet.addModule(file("throw 1"))), "nothing");
+  check("a name nobody has", await nameOf(() => new AudioWorkletNode(context, "other")), "InvalidStateError");
+
+  const { node, sound } = await render("gain", {
+    processorOptions: { factor: 3 }, parameterData: { add: 0.125 }, outputChannelCount: [2],
+  });
+  check("parameters", [...node.parameters.keys()].sort(), ["add", "gain"]);
+  check("sound", [0, 1].map((channel) => sound.getChannelData(channel)[3000]), [0.875, 0.125]);
+  const answer = new Promise((done) => node.port.onmessage = done);
+  node.port.postMessage("hello");
+  check("message", (await answer).data, ["hello", 48000]);
+
+  // Too large for 32 bits, so the parameter's own limit counts.
+  const loud = await render("gain", { processorOptions: { factor: 1 }, parameterData: { gain: 1e39 } });
+  check("large parameter", loud.sound.getChannelData(0)[3000], 1);
+  check("options nobody can copy", await nameOf(() => render("gain", { processorOptions: { f() {} } })), "DataCloneError");
+
+  // As Google Meet does. Memory is only for isolated pages.
+  const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 7, 1, 96, 2, 127, 127, 1,
+    127, 3, 2, 1, 0, 7, 7, 1, 3, 97, 100, 100, 0, 0, 10, 9, 1, 7, 0, 32, 0, 32, 1, 106, 11]));
+  const counting = await render("module", { processorOptions: { module } });
+  check("module", await new Promise((done) => counting.node.port.onmessage = ({ data }) => done(data)), 5);
+  check("module through its port", await new Promise((done) => {
+    counting.node.port.onmessage = ({ data }) => done(data instanceof WebAssembly.Module);
+    counting.node.port.postMessage(module);
+  }), true);
+  check("module in a worker", await new Promise((done) => {
+    const worker = new Worker(file("onmessage = ({ data }) => postMessage([new WebAssembly.Instance(data).exports.add(3, 4), data])"));
+    worker.onmessage = ({ data: [sum, back] }) => done([sum, back instanceof WebAssembly.Module]);
+    worker.postMessage(module);
+  }), [7, true]);
+  const memory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+  check("memory", await nameOf(() => structuredClone(memory)), "DataCloneError");
+
+  const faulty = await render("faulty");
+  check("fault", (await faulty.fault).type, "processorerror");
+  check("after a fault", faulty.sound.getChannelData(0)[3000], 0);
+
+  // Code that never ends must not keep the page, or the tests, from ending.
+  const live = new AudioContext();
+  await live.audioWorklet.addModule(file(code));
+  new AudioWorkletNode(live, "endless");
+  live.resume();
+  await new Promise((done) => setTimeout(done, 300));
+  document.title = "worklets ready";
+})().catch((error) => document.title = `${error.name}: ${error.message}`);
+</script>

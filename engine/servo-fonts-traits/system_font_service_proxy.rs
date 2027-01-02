@@ -24,6 +24,11 @@ pub enum SystemFontServiceMessage {
         SingleFontFamily,
         GenericSender<Vec<FontTemplate>>,
     ),
+    /// Sanderling: fetch full template lists for multiple font families in a single IPC.
+    GetFontTemplatesBatch(
+        Vec<SingleFontFamily>,
+        GenericSender<Vec<Vec<FontTemplate>>>,
+    ),
     GetFontInstance(
         PainterId,
         FontIdentifier,
@@ -42,6 +47,13 @@ pub enum SystemFontServiceMessage {
     PrefetchFontKeys(PainterId),
     GetFontKey(PainterId, GenericSender<FontKey>),
     GetFontInstanceKey(PainterId, GenericSender<FontInstanceKey>),
+    /// Sanderling: allocate a batch of font keys and font instance keys in a single IPC.
+    GetFontKeysBatch(
+        PainterId,
+        usize,
+        usize,
+        GenericSender<(Vec<FontKey>, Vec<FontInstanceKey>)>,
+    ),
     CollectMemoryReport(ReportsChan),
     Exit(GenericSender<()>),
     Ping,

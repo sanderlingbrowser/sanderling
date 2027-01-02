@@ -158,8 +158,11 @@ impl ContentAttributeData {
 pub(crate) enum AttrValueRef<'a> {
     /// Direct reference to a value (from [`ContentAttributeData`]).
     Direct(&'a AttrValue),
-    /// Borrowed from a [`DomRefCell`] (from [`Attr`]).
+    /// Borrowed from a [`DomRefCell`] (from [`Attr`] or [`AttributeStorage`]).
     Borrowed(Ref<'a, AttrValue>),
+    /// Sanderling: owned fallback used only when a re-entrant mutation changed storage under
+    /// [`AttrRef::Stored`].
+    Owned(AttrValue),
 }
 
 impl Deref for AttrValueRef<'_> {
@@ -169,6 +172,7 @@ impl Deref for AttrValueRef<'_> {
         match self {
             AttrValueRef::Direct(value) => value,
             AttrValueRef::Borrowed(value) => value,
+            AttrValueRef::Owned(value) => value,
         }
     }
 }
@@ -188,6 +192,14 @@ pub(crate) enum AttrRef<'a> {
     Raw(&'a ContentAttributeData),
     /// Full Attr DOM node.
     Dom(&'a Attr),
+    /// Sanderling: lightweight data already stored inside [`AttributeStorage`]. Borrows storage
+    /// only during `.value()` access so re-entrant callbacks can safely mutate attributes without
+    /// cloning `AttrValue` upfront.
+    Stored {
+        storage: &'a AttributeStorage,
+        identifier: &'a AttrName,
+        index: usize,
+    },
 }
 
 impl<'a> AttrRef<'a> {
@@ -196,6 +208,7 @@ impl<'a> AttrRef<'a> {
         match self {
             AttrRef::Raw(data) => data.local_name(),
             AttrRef::Dom(attr) => attr.local_name(),
+            AttrRef::Stored { identifier, .. } => identifier.local_name(),
         }
     }
 
@@ -204,6 +217,7 @@ impl<'a> AttrRef<'a> {
         match self {
             AttrRef::Raw(data) => data.name(),
             AttrRef::Dom(attr) => attr.name(),
+            AttrRef::Stored { identifier, .. } => identifier.name(),
         }
     }
 
@@ -212,6 +226,7 @@ impl<'a> AttrRef<'a> {
         match self {
             AttrRef::Raw(data) => data.namespace(),
             AttrRef::Dom(attr) => attr.namespace(),
+            AttrRef::Stored { identifier, .. } => identifier.namespace(),
         }
     }
 
@@ -220,6 +235,7 @@ impl<'a> AttrRef<'a> {
         match self {
             AttrRef::Raw(data) => data.prefix(),
             AttrRef::Dom(attr) => attr.prefix(),
+            AttrRef::Stored { identifier, .. } => identifier.prefix(),
         }
     }
 
@@ -228,6 +244,11 @@ impl<'a> AttrRef<'a> {
         match self {
             AttrRef::Raw(data) => AttrValueRef::Direct(data.value()),
             AttrRef::Dom(attr) => AttrValueRef::Borrowed(attr.value()),
+            AttrRef::Stored {
+                storage,
+                identifier,
+                index,
+            } => storage.get_value_ref(*index, identifier),
         }
     }
 
@@ -237,7 +258,7 @@ impl<'a> AttrRef<'a> {
     pub(crate) fn as_attr(&self) -> Option<&'a Attr> {
         match self {
             AttrRef::Dom(attr) => Some(attr),
-            AttrRef::Raw(_) => None,
+            AttrRef::Raw(_) | AttrRef::Stored { .. } => None,
         }
     }
 
@@ -261,8 +282,16 @@ impl<'a> AttrRef<'a> {
         match self {
             AttrRef::Raw(data) => data.identifier.as_identifier(),
             AttrRef::Dom(attr) => attr.identifier().clone(),
+            AttrRef::Stored { identifier, .. } => identifier.as_identifier(),
         }
     }
+}
+
+/// Sanderling: rooted result of removing an entry from [`AttributeStorage`] without forcing
+/// materialization of raw entries into GC `Attr` nodes.
+pub(crate) enum RemovedAttribute {
+    Raw(ContentAttributeData),
+    Dom(DomRoot<Attr>),
 }
 
 /// A single attribute entry, either lightweight raw data or a full DOM Attr node.
@@ -560,23 +589,97 @@ impl AttributeStorage {
     }
 
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
-    fn push(&self, entry: AttributeEntry) {
+    fn push(&self, entry: AttributeEntry) -> usize {
         self.reserve(1);
         let mut attributes = self.0.borrow_mut();
         let attributes = attributes.as_mut().unwrap();
         let current_length = attributes.header.length;
         attributes.slice_mut()[current_length].write(entry);
         attributes.header.length = current_length + 1;
+        current_length
     }
 
-    /// Push raw attribute data.
-    pub(crate) fn push_raw(&self, data: ContentAttributeData) {
-        self.push(AttributeEntry::Raw(data));
+    /// Push raw attribute data, returning its index.
+    pub(crate) fn push_raw(&self, data: ContentAttributeData) -> usize {
+        self.push(AttributeEntry::Raw(data))
     }
 
     /// Push a Dom Attr node.
     pub(crate) fn push_dom(&self, attr: &Attr) {
-        self.push(AttributeEntry::Dom(Dom::from_ref(attr)));
+        let _ = self.push(AttributeEntry::Dom(Dom::from_ref(attr)));
+    }
+
+    /// Sanderling: swap a `Raw` attribute's value in place without materializing a GC `Attr`
+    /// node or cloning either value. Returns a clone of its `AttrName`.
+    #[expect(unsafe_code)]
+    pub(crate) fn swap_raw_value(&self, index: usize, value: &mut AttrValue) -> AttrName {
+        let mut attributes = self.0.borrow_mut();
+        let Some(attributes) = &mut *attributes else {
+            assert_valid_index(index, 0);
+            unreachable!("The above should panic with the right message");
+        };
+        assert_valid_index(index, attributes.header.length);
+        let entry = unsafe { attributes.slice_mut()[index].assume_init_mut() };
+        match entry {
+            AttributeEntry::Raw(data) => {
+                std::mem::swap(&mut data.value, value);
+                data.identifier.clone()
+            },
+            AttributeEntry::Dom(_) => unreachable!("Expected Raw attribute entry"),
+        }
+    }
+
+    /// Sanderling: borrow an attribute's `AttrValue` on demand for [`AttrRef::Stored`] without
+    /// holding a `DomRefCell` borrow across re-entrant callbacks.
+    #[expect(unsafe_code)]
+    pub(crate) fn get_value_ref(&self, index: usize, identifier: &AttrName) -> AttrValueRef<'_> {
+        let guard = self.0.borrow();
+        let found = match &*guard {
+            None => None,
+            Some(attributes) => {
+                let len = attributes.header.length;
+                let slice = &attributes.slice()[..len];
+                let matches_id = |entry_ref: AttrRef<'_>| {
+                    entry_ref.local_name() == identifier.local_name() &&
+                        entry_ref.namespace() == identifier.namespace() &&
+                        entry_ref.name() == identifier.name()
+                };
+                let pos = if index < len &&
+                    matches_id(unsafe { slice[index].assume_init_ref() }.as_ref())
+                {
+                    Some(index)
+                } else {
+                    slice
+                        .iter()
+                        .position(|slot| matches_id(unsafe { slot.assume_init_ref() }.as_ref()))
+                };
+                pos.map(|pos| match unsafe { slice[pos].assume_init_ref() } {
+                    AttributeEntry::Raw(_) => Ok(pos),
+                    AttributeEntry::Dom(attr) => Err(attr.value().clone()),
+                })
+            },
+        };
+
+        match found {
+            Some(Ok(pos)) => AttrValueRef::Borrowed(Ref::map(guard, |inner| {
+                let entry = unsafe { inner.as_ref().unwrap().slice()[pos].assume_init_ref() };
+                match entry {
+                    AttributeEntry::Raw(data) => &data.value,
+                    AttributeEntry::Dom(_) => unreachable!(),
+                }
+            })),
+            Some(Err(value)) => AttrValueRef::Owned(value),
+            None => AttrValueRef::Owned(AttrValue::String(String::new())),
+        }
+    }
+
+    /// Sanderling: remove an attribute by index and root it only if it is already a DOM `Attr`.
+    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
+    pub(crate) fn remove_rooted(&self, index: usize) -> RemovedAttribute {
+        match self.remove(index) {
+            AttributeEntry::Raw(data) => RemovedAttribute::Raw(data),
+            AttributeEntry::Dom(attr) => RemovedAttribute::Dom(DomRoot::from_ref(&*attr)),
+        }
     }
 
     /// Remove an attribute by index, returning the entry.

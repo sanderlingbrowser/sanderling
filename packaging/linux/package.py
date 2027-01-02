@@ -1,7 +1,7 @@
 """Makes the Linux packages from a finished build with the profile `preview`: an archive for
 every distribution, an AppImage, a .deb and an .rpm.
 
-    python3 packaging/linux/package.py VERSION
+    python3 packaging/linux/package.py VERSION [x64|arm64]
 
 Build and run this on the oldest distribution to support, which is Ubuntu 22.04, because a
 program does not start with an older glibc than the one it was linked with. Needs cargo-about,
@@ -10,6 +10,14 @@ readelf, dpkg-deb, rpmbuild and mksquashfs. Writes to package/linux in the targe
 For a version that people download, build with it in the environment, so that it counts its users:
 
     SANDERLING_RELEASE=VERSION python3 packaging/profile/build.py --profile preview --locked --bin sanderling
+
+For computers with ARM64, on the same x64 computer (needs gcc-aarch64-linux-gnu, and Rust's target of that name):
+
+    export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+    ... packaging/profile/build.py --target aarch64-unknown-linux-gnu --profile preview --locked --bin sanderling
+    python3 packaging/linux/package.py VERSION arm64
+
+That does not write the source again, which is the same.
 """
 
 import hashlib
@@ -30,15 +38,44 @@ sys.path.insert(0, str(HERE.parent))
 from package import check_release, native_licenses, run, source_note  # noqa: E402
 
 BUILT = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
-OUT = BUILT / "package" / "linux"
-TARGET = "x86_64-unknown-linux-gnu"
+
+# What the two kinds of processors are called. `runtime` is what the AppImage starts with, see below.
+PROCESSORS = {
+    "x64": {
+        "target": "x86_64-unknown-linux-gnu",
+        "program": BUILT / "preview" / "sanderling",
+        "machine": "Advanced Micro Devices X86-64",
+        "loader": "ld-linux-x86-64.so.2",
+        "deb": "amd64",
+        "rpm": "x86_64",
+        "runtime": "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d",
+        "needs": "a 64-bit Intel or AMD processor",
+    },
+    "arm64": {
+        "target": "aarch64-unknown-linux-gnu",
+        "program": BUILT / "aarch64-unknown-linux-gnu" / "preview" / "sanderling",
+        "machine": "AArch64",
+        "loader": "ld-linux-aarch64.so.1",
+        "deb": "arm64",
+        "rpm": "aarch64",
+        "runtime": "00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444",
+        "needs": "a 64-bit ARM processor",
+    },
+}
+KIND = sys.argv[2] if len(sys.argv) > 2 else "x64"
+if KIND not in PROCESSORS:
+    sys.exit(__doc__)
+PROCESSOR = PROCESSORS[KIND]
+OUT = BUILT / "package" / ("linux" if KIND == "x64" else "linux-arm64")
+TARGET = PROCESSOR["target"]
+PROGRAM = PROCESSOR["program"]
 OLDEST_GLIBC = (2, 35)
 OLDEST_CXX = (3, 4, 30)
 
 # What an AppImage starts with: a program that mounts the rest of the file. It needs no library of
 # the system, only `fusermount` or `fusermount3`. See appimage-runtime.txt for what is in it.
-APPIMAGE_RUNTIME = "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64"
-APPIMAGE_RUNTIME_SHA256 = "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d"
+APPIMAGE_RUNTIME = "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-" + PROCESSOR["rpm"]
+APPIMAGE_RUNTIME_SHA256 = PROCESSOR["runtime"]
 
 SUMMARY = "Web browser on the Servo engine (preview)"
 DESCRIPTION = """\
@@ -51,7 +88,7 @@ MAINTAINER = "Sanderling <social@sanderlingbrowser.com>"
 # What the program links to, and the packages that have it. A library that is not in here stops
 # the script, so that no package forgets one.
 LIBRARIES = {
-    "ld-linux-x86-64.so.2": "libc6",
+    PROCESSOR["loader"]: "libc6",
     "libc.so.6": "libc6",
     "libm.so.6": "libc6",
     "libdl.so.2": "libc6",
@@ -81,16 +118,23 @@ DEB_VIDEO = " | ".join(
     ]
     + ["ffmpeg"]
 )
-# Without these there is no WebGL, sound or choosing of files, and everything else works.
-DEB_RECOMMENDED = ["mesa-vulkan-drivers", "xdg-desktop-portal", "libpulse0", "libasound2t64 | libasound2"]
+# Without these there is no WebGL, sound, choosing of files or, under Wayland, sharing of a screen
+# (PipeWire), and everything else works.
+DEB_RECOMMENDED = [
+    "mesa-vulkan-drivers", "xdg-desktop-portal", "libpulse0", "libasound2t64 | libasound2",
+    "libpipewire-0.3-0t64 | libpipewire-0.3-0",
+]
 RPM_RECOMMENDED = [
     "xdg-desktop-portal", "libvulkan.so.1()(64bit)", "mesa-vulkan-drivers", "libpulse.so.0()(64bit)",
-    "libasound.so.2()(64bit)", "(libavcodec-free or ffmpeg-libs or libavcodec63 or libavcodec62 or libavcodec61)",
+    "libasound.so.2()(64bit)", "libpipewire-0.3.so.0()(64bit)",
+    "(libavcodec-free or ffmpeg-libs or libavcodec63 or libavcodec62 or libavcodec61)",
 ]
 
 
 def linked(program):
     """The libraries that the program links to. Fails if it needs newer ones than promised."""
+    if PROCESSOR["machine"] not in run("readelf", "--file-header", "--wide", str(program)):
+        sys.exit(f"{program} is not for {KIND}")
     names = re.findall(r"\(NEEDED\).*\[(.+)\]", run("readelf", "--dynamic", "--wide", str(program)))
     unknown = set(names) - set(LIBRARIES)
     if unknown:
@@ -128,12 +172,12 @@ def write(path, text, mode=0o644):
 def program_folder(folder, version):
     """What every package has: the program and the files next to it."""
     folder.mkdir(parents=True)
-    shutil.copyfile(BUILT / "preview" / "sanderling", folder / "sanderling")
+    shutil.copyfile(PROGRAM, folder / "sanderling")
     (folder / "sanderling").chmod(0o755)
     shutil.copytree(ROOT / "lists", folder / "lists", copy_function=shutil.copyfile)
     write(folder / "extensions" / "README.txt", (HERE.parent / "extensions.txt").read_text(encoding="utf-8"))
     readme = (HERE / "README.txt").read_text(encoding="utf-8")
-    write(folder / "README.txt", readme.replace("VERSION", version, 1))
+    write(folder / "README.txt", readme.replace("VERSION", version, 1).replace("PROCESSOR", PROCESSOR["needs"], 1))
     write(folder / "LICENSE.txt", (ROOT / "LICENSE").read_text(encoding="utf-8"))
     licenses = run(
         "cargo", "about", "generate", "--fail", "--target", TARGET,
@@ -208,7 +252,7 @@ def make_appimage(root, version):
         "mksquashfs", str(folder), str(content), "-root-owned", "-noappend", "-no-xattrs", "-quiet", "-no-progress",
         "-comp", "zstd", "-Xcompression-level", "22", "-b", "128K",
     )
-    package = OUT / f"sanderling-{version}-x86_64.AppImage"
+    package = OUT / f"sanderling-{version}-{PROCESSOR['rpm']}.AppImage"
     package.write_bytes(appimage_runtime() + content.read_bytes())
     content.unlink()
     shutil.rmtree(folder)
@@ -251,7 +295,7 @@ def make_deb(root, version, libraries):
     # Desktops notice new entries and icons by the triggers of other packages.
     write(
         folder / "DEBIAN" / "control",
-        f"Package: sanderling\nVersion: {version}\nArchitecture: amd64\nSection: web\n"
+        f"Package: sanderling\nVersion: {version}\nArchitecture: {PROCESSOR['deb']}\nSection: web\n"
         f"Priority: optional\nMaintainer: {MAINTAINER}\nHomepage: {WEBSITE}\n"
         f"Installed-Size: {size // 1024}\n"
         f"Depends: {', '.join([f'libc6 (>= {glibc})', *depends, *DEB_OPENED, DEB_VIDEO])}\n"
@@ -274,7 +318,7 @@ def make_deb(root, version, libraries):
         "fi\n",
         0o755,
     )
-    package = OUT / f"sanderling_{version.replace('~', '-')}_amd64.deb"
+    package = OUT / f"sanderling_{version.replace('~', '-')}_{PROCESSOR['deb']}.deb"
     # Debian 11 and others cannot read zstd, which is what Ubuntu would use.
     run("dpkg-deb", "--root-owner-group", "-Zxz", "--build", str(folder), str(package))
     shutil.rmtree(folder)
@@ -290,7 +334,7 @@ def make_rpm(root, version):
         spec,
         f"Name: sanderling\nVersion: {name}\nRelease: 1\nSummary: {SUMMARY}\n"
         "License: MIT AND MPL-2.0 AND BSD-3-Clause AND Apache-2.0\n"
-        f"URL: {WEBSITE}\nBuildArch: x86_64\nProvides: webclient\n"
+        f"URL: {WEBSITE}\nProvides: webclient\n"
         f"{requires}Requires: ca-certificates\nRequires: xdg-utils\nRequires: fontconfig\n{recommends}"
         # The program is stripped already, and has no parts for debugging.
         "%global debug_package %{nil}\n%global __strip /bin/true\n%global _build_id_links none\n"
@@ -301,9 +345,9 @@ def make_rpm(root, version):
         "/usr/share/icons/hicolor/*/apps/sanderling.*\n",
     )
     top = OUT / "rpm"
-    run("rpmbuild", "-bb", "--define", f"_topdir {top}", "--target", "x86_64", str(spec))
+    run("rpmbuild", "-bb", "--define", f"_topdir {top}", "--target", PROCESSOR["rpm"], str(spec))
     built = next(top.rglob("*.rpm"))
-    package = OUT / f"sanderling-{version}.x86_64.rpm"
+    package = OUT / f"sanderling-{version}.{PROCESSOR['rpm']}.rpm"
     shutil.move(built, package)
     shutil.rmtree(top)
     spec.unlink()
@@ -313,36 +357,36 @@ def make_rpm(root, version):
 def main(version):
     shutil.rmtree(OUT, ignore_errors=True)
     OUT.mkdir(parents=True)
-    program = BUILT / "preview" / "sanderling"
-    check_release(program, version)
-    libraries = linked(program)
+    check_release(PROGRAM, version)
+    libraries = linked(PROGRAM)
     files = OUT / "files"
     program_folder(files, version)
     root = make_root(files)
     packages = [
-        make_archive(files, f"sanderling-{version}-linux-x64"),
+        make_archive(files, f"sanderling-{version}-linux-{KIND}"),
         make_appimage(root, version),
         make_deb(root, version, libraries),
         make_rpm(root, version),
     ]
     shutil.rmtree(files)
     shutil.rmtree(root)
-    source_archive = OUT / f"sanderling-{version}-source.tar.gz"
-    run(
-        "git", "archive", "--format=tar.gz", f"--prefix=sanderling-{version}-source/",
-        "-o", str(source_archive), "HEAD",
-    )
-    packages.append(source_archive)
+    if KIND == "x64":
+        source_archive = OUT / f"sanderling-{version}-source.tar.gz"
+        run(
+            "git", "archive", "--format=tar.gz", f"--prefix=sanderling-{version}-source/",
+            "-o", str(source_archive), "HEAD",
+        )
+        packages.append(source_archive)
     sums = ""
     for path in packages:
         path.chmod(0o755 if path.suffix == ".AppImage" else 0o644)
         sums += f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
         print(f"{path.stat().st_size:>12,}  {path.name}")
-    (OUT / "SHA256SUMS-linux.txt").write_text(sums, encoding="utf-8")
+    (OUT / f"SHA256SUMS-{OUT.name}.txt").write_text(sums, encoding="utf-8")
     print(sums, end="")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
+    if len(sys.argv) not in (2, 3):
         sys.exit(__doc__)
     main(sys.argv[1])

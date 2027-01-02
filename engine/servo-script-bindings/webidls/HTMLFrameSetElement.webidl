@@ -14,3 +14,9 @@ interface HTMLFrameSetElement : HTMLElement {
 };
 
 HTMLFrameSetElement includes WindowEventHandlers;
+
+// Added for Sanderling: attributes that had been left out.
+partial interface HTMLFrameSetElement {
+  [CEReactions] attribute DOMString cols;
+  [CEReactions] attribute DOMString rows;
+};

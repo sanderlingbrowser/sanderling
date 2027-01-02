@@ -131,6 +131,31 @@ impl TextField {
         self.composing = one_line(text);
     }
 
+    /// From where to where the text on the screen is selected, with the cursor at the second.
+    pub fn selected_from_to(&self) -> (usize, usize) {
+        if !self.is_secret {
+            return (self.anchor, self.cursor);
+        }
+        let shown = |position: usize| self.text[..position].chars().count() * '•'.len_utf8();
+        (shown(self.anchor), shown(self.cursor))
+    }
+
+    /// Selects from one place to another, with the cursor at the second. They are counted in the
+    /// characters on the screen.
+    pub fn select(&mut self, from: usize, to: usize) {
+        let place = |count: usize| {
+            let start = self.text.char_indices().nth(count);
+            start.map_or(self.text.len(), |(start, _)| start)
+        };
+        let (from, to) = (place(from), place(to));
+        self.move_to(from, false);
+        self.move_to(to, true);
+    }
+
+    pub fn is_secret(&self) -> bool {
+        self.is_secret
+    }
+
     pub fn selection(&self) -> Range<usize> {
         self.cursor.min(self.anchor)..self.cursor.max(self.anchor)
     }

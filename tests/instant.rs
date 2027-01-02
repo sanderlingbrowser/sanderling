@@ -339,6 +339,10 @@ fn pages_come_at_once() {
 
     // An image that comes soon: the old page stays until all of the new one can show.
     browser.open_links();
+    // The first picture of all can take a while on a slow machine.
+    browser.wait_until("the first page", || {
+        matches!(pictures.borrow().last(), Some((BLUE, BLUE, _)))
+    });
     pictures.borrow_mut().clear();
     let start = Instant::now();
     browser.open("/soon", "soon.bmp");
@@ -346,6 +350,18 @@ fn pages_come_at_once() {
         matches!(pictures.borrow().last(), Some((RED, GREEN, _)))
     });
     check_came_at_once(&pictures.borrow(), start);
+
+    // A picture that is asked for shows the page that is there, even if that is a plain one, and not
+    // the one before it, which stays on the screen for a moment.
+    let picture = Rc::new(Cell::new(None));
+    browser.webview.load(browser.url.join("/plain").unwrap());
+    browser.wait_for_title("plain");
+    let result = picture.clone();
+    browser.webview.take_screenshot(None, move |image| {
+        result.set(Some(image.unwrap().get_pixel(250, 250).0));
+    });
+    browser.wait_until("the picture", || picture.get().is_some());
+    assert_eq!(picture.get(), Some(BLUE));
 
     // A page of one plain colour stays as well.
     browser.open("/plain", "plain");
@@ -377,16 +393,12 @@ fn pages_come_at_once() {
     // So do lazy images that are in view.
     browser.open_links();
     pictures.borrow_mut().clear();
+    let start = Instant::now();
     browser.open("/lazy", "lazy");
     browser.wait_until("the page with its lazy image", || {
         matches!(pictures.borrow().last(), Some((RED, GREEN, _)))
     });
-    for (image, below, _) in pictures.borrow().iter() {
-        assert!(
-            [(BLUE, BLUE), (RED, GREEN)].contains(&(*image, *below)),
-            "{image:?} {below:?}"
-        );
-    }
+    check_came_at_once(&pictures.borrow(), start);
 
     // Neither does a font that comes at once leave them behind the script.
     browser.open_links();

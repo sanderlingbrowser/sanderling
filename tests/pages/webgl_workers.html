@@ -1,0 +1,76 @@
+<!doctype html>
+<body style="margin: 0">
+<script>
+let state;
+// Half of the pictures is a colour that changes only with the last one, the other half a picture
+// that the page has sent.
+const work = async ({ data: [canvases, bitmap] }) => {
+  try {
+    const seen = canvases.map((canvas, index) => {
+      const gl = canvas.getContext(index ? "webgl2" : "webgl"), program = gl.createProgram();
+      const add = (type, source) => {
+        const shader = gl.createShader(type);
+        gl.shaderSource(shader, source);
+        gl.compileShader(shader);
+        gl.attachShader(program, shader);
+      };
+      add(gl.VERTEX_SHADER, `attribute vec2 corner; varying vec2 at;
+        void main() { at = corner; gl_Position = vec4(corner * 2. - 1., 0, 1); }`);
+      add(gl.FRAGMENT_SHADER, `precision mediump float; varying vec2 at; uniform sampler2D picture; uniform vec4 tint;
+        void main() { gl_FragColor = at.x < .5 ? tint : texture2D(picture, at); }`);
+      gl.linkProgram(program);
+      gl.useProgram(program);
+      gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 2, 0, 0, 2]), gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+      gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
+      const tint = gl.getUniformLocation(program, "tint");
+      let frame = 0;
+      const draw = () => {
+        const isLast = ++frame === 20;
+        gl.uniform4f(tint, isLast && !index ? 1 : 0, isLast && index ? 1 : 0, 0, 1);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        if (isLast) postMessage(gl.getError());
+        else requestAnimationFrame(draw);
+      };
+      draw();
+      return [gl.constructor.name, gl.getActiveAttrib(program, 0).name, !!gl.getExtension("OES_texture_float_linear"),
+        gl.getShaderPrecisionFormat(gl.VERTEX_SHADER, gl.HIGH_FLOAT).precision > 0];
+    });
+    const hidden = new OffscreenCanvas(2, 2), gl = hidden.getContext("webgl");
+    gl.clearColor(0, 0, 1, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    postMessage([String(seen), hidden.transferToImageBitmap()]);
+  } catch (error) { postMessage([String(error)]); }
+};
+async function start() {
+  const canvas = document.createElement("canvas"), context = canvas.getContext("2d");
+  // WebGL 1 repeats only pictures whose sides are powers of two.
+  canvas.width = canvas.height = 4;
+  context.fillStyle = "#f0f";
+  context.fillRect(0, 0, 4, 4);
+  const bitmap = await createImageBitmap(canvas);
+  const worker = new Worker(URL.createObjectURL(new Blob([`onmessage = ${work}`])));
+  const canvases = [0, 1].map(() => {
+    const canvas = document.body.appendChild(document.createElement("canvas"));
+    [canvas.width, canvas.height, canvas.style.display] = [60, 40, "block"];
+    return canvas.transferControlToOffscreen();
+  });
+  const errors = [];
+  let text;
+  worker.onmessage = ({ data }) => {
+    if (Array.isArray(data)) {
+      if (data[1]) context.drawImage(data[1], 0, 0);
+      text = `${data[0]} ${context.getImageData(1, 1, 1, 1).data}`;
+    } else errors.push(data);
+    if (!data[1] && Array.isArray(data)) state = text;
+    if (errors.length == 2) state = `${text} ${errors}`;
+  };
+  worker.onerror = ({ message }) => state = message;
+  worker.postMessage([canvases, bitmap], [...canvases, bitmap]);
+}
+start().catch((error) => state = String(error));
+</script>

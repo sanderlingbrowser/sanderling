@@ -8,6 +8,7 @@
   const MOST = 10000;
   const SKIPPED = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "TEXTAREA", "SELECT", "IFRAME", "OBJECT", "svg", "HEAD", "TITLE"]);
   const old = window[KEY];
+  const pdf = window[Symbol.for("sanderling.pdf")];
 
   if (action === "close") {
     if (!old) return null;
@@ -37,8 +38,16 @@
         if (node.nodeType === Node.TEXT_NODE) {
           if (node.data) add(node.data, node);
         } else if (node.nodeType === Node.ELEMENT_NODE && !SKIPPED.has(node.nodeName)) {
+          // The page that shows a PDF file has an element for each line, and says what is between them.
+          const end = pdf && node.dataset.end;
+          if (end !== undefined && end !== null) {
+            walk(node);
+            add(end ? " " : "", null);
+            continue;
+          }
           const style = getComputedStyle(node);
-          if (style.display === "none") continue;
+          // Pages of a PDF file that are far away have their text, but do not show it.
+          if (style.display === "none" && !(pdf && node.className === "over")) continue;
           const isInline = style.display.startsWith("inline") || style.display === "contents";
           // Nothing that is looked for has this in it, so nothing is found over two paragraphs.
           if (!isInline || node.nodeName === "BR") add("\0", null);
@@ -71,7 +80,7 @@
       }
       const [start, startOffset] = locate(match.index, false);
       const [end, endOffset] = locate(match.index + match[0].length, true);
-      if (!start || !end || getComputedStyle(start.parentElement ?? document.body).visibility !== "visible") continue;
+      if (!start || !end || !pdf && getComputedStyle(start.parentElement ?? document.body).visibility !== "visible") continue;
       const range = document.createRange();
       range.setStart(start, startOffset);
       range.setEnd(end, endOffset);
@@ -85,6 +94,7 @@
   // Whether some of it can be seen, also inside of boxes that scroll.
   const isInView = (range) => {
     const { left, top, right, bottom } = range.getBoundingClientRect();
+    if (pdf && right === left) return false;
     const x = (left + right) / 2, y = (top + bottom) / 2;
     if (x < 0 || x > innerWidth || y < 0 || y > innerHeight) return false;
     for (let box = range.startContainer.parentElement; box; box = box.parentElement ?? box.getRootNode().host) {
@@ -171,6 +181,7 @@
     const from = before?.startContainer.isConnected ? before : null;
     state.current = state.ranges.findIndex((range) => from
       ? range.compareBoundaryPoints(Range.START_TO_START, from) >= 0
+      : pdf ? !pdf.isAbove(range.startContainer) && (range.getBoundingClientRect().bottom > 0 || !range.getClientRects().length)
       : range.getBoundingClientRect().bottom > 0);
     if (state.current < 0 && state.ranges.length) state.current = 0;
   }
@@ -189,6 +200,7 @@
 
   const range = state.ranges[state.current];
   if (range) {
+    pdf?.show(range.startContainer);
     const isClear = () => {
       const rect = range.getBoundingClientRect();
       // The bar covers the top.

@@ -5,15 +5,13 @@
 use std::ops::{Deref, DerefMut};
 
 use malloc_size_of_derive::MallocSizeOf;
+use net_traits::cookie_context::FramePlace;
+use net_traits::service_workers::{WireRequest, WireResponse};
+use net_traits::sites::Sites;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{GenericCallback, GenericSender};
+use servo_base::id::PipelineId;
 use servo_url::ImmutableOrigin;
-
-
-#[derive(Debug, Deserialize, Serialize)]
-pub enum CacheStorageError<T> {
-    Internal(T),
-}
 
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct CacheStorageThreadHandle {
@@ -52,43 +50,90 @@ impl DerefMut for CacheStorageThreadHandle {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub enum CacheStorageThreadMessage {
-    /// <https://w3c.github.io/ServiceWorker/#cache-storage-has>
-    HasCache {
-        cache_name: String,
-        callback: GenericCallback<CacheStorageThreadResponse>,
-        origin: ImmutableOrigin,
-    },
-    /// <https://w3c.github.io/ServiceWorker/#cache-storage-open>
-    OpenCache {
-        cache_name: String,
-        callback: GenericCallback<CacheStorageThreadResponse>,
-        origin: ImmutableOrigin,
-    },
-    /// <https://w3c.github.io/ServiceWorker/#cache-keys>
-    Keys {
-        cache_name: String,
-        callback: GenericCallback<CacheStorageThreadResponse>,
-        origin: ImmutableOrigin,
-    },
-    DeleteCache {
-        cache_name: String,
-        callback: GenericCallback<CacheStorageThreadResponse>,
-        origin: ImmutableOrigin,
-    },
-    /// Sanderling: forgets the caches of these sites. Their files are for whoever sends this.
-    Forget(GenericSender<()>, net_traits::sites::Sites),
-    Exit(GenericSender<()>),
+/// Sanderling: a cache that a page or worker has opened. The browser gives out these numbers, and
+/// they mean something only together with the [`StorageKey`]. One that is deleted while a page has
+/// it open goes on working for that page, as in other browsers.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
+pub struct CacheId(pub u64);
+
+/// <https://w3c.github.io/ServiceWorker/#dictdef-cachequeryoptions>
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct CacheQuery {
+    pub ignore_search: bool,
+    pub ignore_method: bool,
+    pub ignore_vary: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub enum CacheStorageThreadResponse {
-    HasCacheResult(Result<bool, String>),
-    OpenCacheResult {
-        result: Result<(), String>,
-        cache_name: String,
+pub enum CacheOperation {
+    /// `caches.has()`: [`CacheResult::Bool`].
+    Has(String),
+    /// `caches.open()`: [`CacheResult::Opened`].
+    Open(String),
+    /// `caches.delete()`: [`CacheResult::Bool`].
+    DeleteCache(String),
+    /// `caches.keys()`, in the order in which they were made: [`CacheResult::Names`].
+    CacheNames,
+    /// `caches.match()`, in the named cache or in the first one that has it:
+    /// [`CacheResult::Responses`] with one or none.
+    MatchAny(Option<String>, Box<WireRequest>, CacheQuery),
+    /// `cache.match()`: [`CacheResult::Responses`] with one or none.
+    Match(CacheId, Box<WireRequest>, CacheQuery),
+    /// `cache.matchAll()`: [`CacheResult::Responses`].
+    MatchAll(CacheId, Option<Box<WireRequest>>, CacheQuery),
+    /// `cache.put()`, `add()` and `addAll()`, all or nothing: [`CacheResult::Done`].
+    Put(CacheId, Vec<(WireRequest, WireResponse)>),
+    /// `cache.delete()`: [`CacheResult::Bool`].
+    Delete(CacheId, Box<WireRequest>, CacheQuery),
+    /// `cache.keys()`: [`CacheResult::Requests`].
+    Keys(CacheId, Option<Box<WireRequest>>, CacheQuery),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub enum CacheError {
+    /// `InvalidStateError`: two entries of `addAll()` are the same.
+    Duplicate,
+    /// `QuotaExceededError`.
+    QuotaExceeded,
+    /// Not allowed, or a file could not be read or written.
+    Failed,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub enum CacheResult {
+    Done,
+    Bool(bool),
+    Opened(CacheId),
+    Names(Vec<String>),
+    Responses(Vec<WireResponse>),
+    Requests(Vec<WireRequest>),
+}
+
+/// The number is the one of the question.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CacheAnswer {
+    pub number: u64,
+    pub result: Result<CacheResult, CacheError>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub enum CacheStorageThreadMessage {
+    Operation {
+        /// The gateway checks both of these.
+        origin: ImmutableOrigin,
+        place: FramePlace,
+        /// The page or service worker that asks. Answers that it may not read are held for it.
+        client: PipelineId,
+        number: u64,
+        operation: CacheOperation,
+        callback: GenericCallback<CacheAnswer>,
     },
-    KeysResult(Result<Vec<String>, String>),
-    DeleteCacheResult(Result<bool, String>),
+    /// This page or service worker has ended, so it has no caches open any more. Those that were
+    /// deleted and that nobody else has open go then. Only the browser itself sends this.
+    ClientGone(PipelineId),
+    /// Sanderling: forgets the caches of these sites, also those in frames, and those of other
+    /// sites in frames of theirs. Their files are gone when the answer comes. It says whether that
+    /// worked.
+    Forget(GenericSender<bool>, Sites),
+    Exit(GenericSender<()>),
 }

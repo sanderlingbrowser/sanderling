@@ -616,7 +616,6 @@ pub mod vertical_align {
     }
 }
 
-#[cfg(feature = "gecko")]
 pub mod offset {
     use super::*;
     use crate::Zero;
@@ -719,7 +718,7 @@ pub mod columns {
     pub use crate::properties::generated::shorthands::columns::*;
 
     use super::*;
-    use crate::properties::longhands::{column_count, column_width};
+    use crate::properties::longhands::{column_count, column_height, column_width, column_wrap};
 
     pub fn parse_value(
         context: &ParserContext,
@@ -760,9 +759,16 @@ pub mod columns {
         if values == 0 || values > 2 {
             Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError))
         } else {
+            // Sanderling
+            let height = match input.try_parse(|input| input.expect_delim('/')) {
+                Ok(()) => column_height::parse(context, input)?,
+                Err(_) => column_height::get_initial_specified_value(),
+            };
             Ok(expanded! {
                 column_count: unwrap_or_initial!(column_count),
                 column_width: unwrap_or_initial!(column_width),
+                column_height: height,
+                column_wrap: column_wrap::get_initial_specified_value(),
             })
         }
     }
@@ -772,20 +778,28 @@ pub mod columns {
         where
             W: fmt::Write,
         {
-            if self.column_width.is_auto() {
-                return self.column_count.to_css(dest);
+            // Sanderling: this can't be written in the shorthand.
+            if *self.column_wrap != column_wrap::get_initial_specified_value() {
+                return Ok(());
             }
-            self.column_width.to_css(dest)?;
-            if !self.column_count.is_auto() {
-                dest.write_char(' ')?;
+            if self.column_width.is_auto() {
                 self.column_count.to_css(dest)?;
+            } else {
+                self.column_width.to_css(dest)?;
+                if !self.column_count.is_auto() {
+                    dest.write_char(' ')?;
+                    self.column_count.to_css(dest)?;
+                }
+            }
+            if !self.column_height.is_auto() {
+                dest.write_str(" / ")?;
+                self.column_height.to_css(dest)?;
             }
             Ok(())
         }
     }
 }
 
-#[cfg(feature = "gecko")]
 pub mod column_rule {
     pub use crate::properties::generated::shorthands::column_rule::*;
 
@@ -975,7 +989,6 @@ pub mod white_space {
     }
 }
 
-#[cfg(feature = "gecko")]
 pub mod _webkit_text_stroke {
     pub use crate::properties::generated::shorthands::_webkit_text_stroke::*;
 
@@ -1624,7 +1637,6 @@ pub mod position_try {
     }
 }
 
-#[cfg(feature = "gecko")]
 pub mod scroll_timeline {
     pub use crate::properties::generated::shorthands::scroll_timeline::*;
 
@@ -1681,7 +1693,6 @@ pub mod scroll_timeline {
     }
 }
 
-#[cfg(feature = "gecko")]
 pub mod view_timeline {
     pub use crate::properties::generated::shorthands::view_timeline::*;
 
@@ -1768,7 +1779,6 @@ pub mod view_timeline {
     }
 }
 
-#[cfg(feature = "gecko")]
 pub mod animation_range {
     pub use crate::properties::generated::shorthands::animation_range::*;
 
@@ -2425,6 +2435,48 @@ pub mod font {
         let mut variant_caps = None;
         let mut weight = None;
         let mut width = None;
+        // Added for Sanderling: the fonts of the system's own interface.
+        // <https://drafts.csswg.org/css-fonts-4/#system-family-name-value>
+        #[cfg(feature = "servo")]
+        if let Ok(size) = input.try_parse(|input| -> Result<f32, ParseError> {
+            let is_mac = cfg!(target_os = "macos");
+            let ident = input.expect_ident()?;
+            Ok(cssparser::match_ignore_ascii_case! { &ident,
+                "caption" | "icon" | "menu" | "message-box" => if is_mac { 13. } else { 12. },
+                "small-caption" | "status-bar" => if is_mac { 11. } else { 12. },
+                _ => return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError)),
+            })
+        }) {
+            use crate::values::computed::font::{
+                FontFamilyList, GenericFontFamily, SingleFontFamily,
+            };
+            use crate::values::specified::{LengthPercentage, NoCalcLength};
+            return Ok(Longhands {
+                font_family: FontFamily::Values(FontFamilyList {
+                    list: crate::ArcSlice::from_iter(std::iter::once(SingleFontFamily::Generic(
+                        GenericFontFamily::SystemUi,
+                    ))),
+                }),
+                font_size: FontSize::Length(LengthPercentage::Length(NoCalcLength::from_px(size))),
+                font_style: font_style::get_initial_specified_value(),
+                font_width: font_width::get_initial_specified_value(),
+                font_weight: font_weight::get_initial_specified_value(),
+                line_height: LineHeight::normal(),
+                font_kerning: font_kerning::get_initial_specified_value(),
+                font_language_override: font_language_override::get_initial_specified_value(),
+                font_size_adjust: font_size_adjust::get_initial_specified_value(),
+                font_variant_alternates: font_variant_alternates::get_initial_specified_value(),
+                font_variant_east_asian: font_variant_east_asian::get_initial_specified_value(),
+                font_variant_emoji: font_variant_emoji::get_initial_specified_value(),
+                font_variant_ligatures: font_variant_ligatures::get_initial_specified_value(),
+                font_variant_numeric: font_variant_numeric::get_initial_specified_value(),
+                font_variant_position: font_variant_position::get_initial_specified_value(),
+                font_feature_settings: font_feature_settings::get_initial_specified_value(),
+                font_optical_sizing: font_optical_sizing::get_initial_specified_value(),
+                font_variant_caps: font_variant_caps::get_initial_specified_value(),
+                font_variation_settings: font_variation_settings::get_initial_specified_value(),
+            });
+        }
         if let Ok(sys) = input.try_parse(|i| SystemFont::parse(context, i)) {
             return Ok(Longhands {
                 font_family: font_family::SpecifiedValue::system_font(sys),
@@ -3353,6 +3405,10 @@ pub mod mask {
         mask_clip, mask_composite, mask_mode, mask_origin, mask_position_x, mask_position_y,
         mask_repeat,
     };
+    use crate::properties::longhands::{
+        mask_border_mode, mask_border_outset, mask_border_repeat, mask_border_slice,
+        mask_border_source, mask_border_width,
+    };
     use crate::properties::longhands::{mask_image, mask_size};
     use crate::values::specified::{Position, PositionComponent};
 
@@ -3474,6 +3530,12 @@ pub mod mask {
            mask_origin: mask_origin::SpecifiedValue(mask_origin.into()),
            mask_clip: mask_clip::SpecifiedValue(mask_clip.into()),
            mask_composite: mask_composite::SpecifiedValue(mask_composite.into()),
+           mask_border_outset: mask_border_outset::get_initial_specified_value(),
+           mask_border_repeat: mask_border_repeat::get_initial_specified_value(),
+           mask_border_slice: mask_border_slice::get_initial_specified_value(),
+           mask_border_source: mask_border_source::get_initial_specified_value(),
+           mask_border_width: mask_border_width::get_initial_specified_value(),
+           mask_border_mode: mask_border_mode::get_initial_specified_value(),
         })
     }
 
@@ -3485,6 +3547,17 @@ pub mod mask {
             use crate::properties::longhands::mask_clip::single_value::computed_value::T as Clip;
             use crate::properties::longhands::mask_origin::single_value::computed_value::T as Origin;
             use style_traits::values::SequenceWriter;
+
+            // What `mask` sets back to the initial value cannot be written in it.
+            if !self.mask_border_outset_has_initial_specified_value()
+                || !self.mask_border_repeat_has_initial_specified_value()
+                || !self.mask_border_slice_has_initial_specified_value()
+                || !self.mask_border_source_has_initial_specified_value()
+                || !self.mask_border_width_has_initial_specified_value()
+                || !self.mask_border_mode_has_initial_specified_value()
+            {
+                return Ok(());
+            }
 
             let len = self.mask_image.0.len();
             if len == 0 {
@@ -3602,6 +3675,168 @@ pub mod mask {
                 }
             }
 
+            Ok(())
+        }
+    }
+}
+
+/// Added for Sanderling.
+pub mod mask_border {
+    pub use crate::properties::generated::shorthands::mask_border::*;
+
+    use super::*;
+    use crate::properties::longhands::{
+        mask_border_mode, mask_border_outset, mask_border_repeat, mask_border_slice,
+        mask_border_source, mask_border_width,
+    };
+
+    pub fn parse_value(
+        context: &ParserContext,
+        input: &mut Parser,
+    ) -> Result<Longhands, ParseError> {
+        let mut outset = mask_border_outset::get_initial_specified_value();
+        let mut repeat = mask_border_repeat::get_initial_specified_value();
+        let mut slice = mask_border_slice::get_initial_specified_value();
+        let mut source = mask_border_source::get_initial_specified_value();
+        let mut width = mask_border_width::get_initial_specified_value();
+        let mut mode = None;
+        let mut any = false;
+        let mut parsed_slice = false;
+        let mut parsed_source = false;
+        let mut parsed_repeat = false;
+        loop {
+            if !parsed_slice
+                && let Ok(value) =
+                    input.try_parse(|input| mask_border_slice::parse(context, input))
+            {
+                parsed_slice = true;
+                any = true;
+                slice = value;
+                // Parse border image width and outset, if applicable.
+                let maybe_width_outset: Result<_, ParseError> = input.try_parse(|input| {
+                    input.expect_delim('/')?;
+
+                    // Parse border image width, if applicable.
+                    let w = input
+                        .try_parse(|input| mask_border_width::parse(context, input))
+                        .ok();
+
+                    // Parse border image outset if applicable.
+                    let o = input
+                        .try_parse(|input| {
+                            input.expect_delim('/')?;
+                            mask_border_outset::parse(context, input)
+                        })
+                        .ok();
+                    if w.is_none() && o.is_none() {
+                        return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+                    }
+                    Ok((w, o))
+                });
+                if let Ok((w, o)) = maybe_width_outset {
+                    if let Some(w) = w {
+                        width = w;
+                    }
+                    if let Some(o) = o {
+                        outset = o;
+                    }
+                }
+                continue;
+            }
+            if !parsed_source
+                && let Ok(value) =
+                    input.try_parse(|input| mask_border_source::parse(context, input))
+            {
+                source = value;
+                parsed_source = true;
+                any = true;
+                continue;
+            }
+            if !parsed_repeat
+                && let Ok(value) =
+                    input.try_parse(|input| mask_border_repeat::parse(context, input))
+            {
+                repeat = value;
+                parsed_repeat = true;
+                any = true;
+                continue;
+            }
+            if mode.is_none()
+                && let Ok(value) = input.try_parse(|input| mask_border_mode::parse(context, input))
+            {
+                mode = Some(value);
+                any = true;
+                continue;
+            }
+            break;
+        }
+        if !any {
+            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+        }
+        Ok(expanded! {
+           mask_border_outset: outset,
+           mask_border_repeat: repeat,
+           mask_border_slice: slice,
+           mask_border_source: source,
+           mask_border_width: width,
+           mask_border_mode: mode.unwrap_or_else(mask_border_mode::get_initial_specified_value),
+        })
+    }
+
+    impl<'a> ToCss for LonghandsToSerialize<'a> {
+        fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+        where
+            W: fmt::Write,
+        {
+            let mut has_any = false;
+            let has_source = !self.mask_border_source_has_initial_specified_value();
+            has_any = has_any || has_source;
+            let has_slice = !self.mask_border_slice_has_initial_specified_value();
+            has_any = has_any || has_slice;
+            let has_outset = !self.mask_border_outset_has_initial_specified_value();
+            has_any = has_any || has_outset;
+            let has_width = !self.mask_border_width_has_initial_specified_value();
+            has_any = has_any || has_width;
+            let has_repeat = !self.mask_border_repeat_has_initial_specified_value();
+            has_any = has_any || has_repeat;
+            let has_mode = !self.mask_border_mode_has_initial_specified_value();
+            has_any = has_any || has_mode;
+            if has_source || !has_any {
+                self.mask_border_source.to_css(dest)?;
+                if !has_any {
+                    return Ok(());
+                }
+            }
+            let needs_slice = has_slice || has_width || has_outset;
+            if needs_slice {
+                if has_source {
+                    dest.write_char(' ')?;
+                }
+                self.mask_border_slice.to_css(dest)?;
+                if has_width || has_outset {
+                    dest.write_str(" /")?;
+                    if has_width {
+                        dest.write_char(' ')?;
+                        self.mask_border_width.to_css(dest)?;
+                    }
+                    if has_outset {
+                        dest.write_str(" / ")?;
+                        self.mask_border_outset.to_css(dest)?;
+                    }
+                }
+            }
+            if has_repeat {
+                if has_source || needs_slice {
+                    dest.write_char(' ')?;
+                }
+                self.mask_border_repeat.to_css(dest)?;
+            }
+            if has_mode {
+                if has_source || needs_slice || has_repeat {
+                    dest.write_char(' ')?;
+                }
+                self.mask_border_mode.to_css(dest)?;
+            }
             Ok(())
         }
     }

@@ -1,0 +1,38 @@
+{
+  "title": "Water molecule",
+  "about": "Two hydrogen atoms and one oxygen atom, H₂O. Its bent shape makes one side slightly negative and the other slightly positive, which is why water sticks together and dissolves so much.",
+  "simplified": "Atoms have no hard surface or color, and the sticks stand for shared electrons. The angle of 104.5° is right, the sizes are not to scale.",
+  "parts": [
+    {
+      "name": "Oxygen atom", "color": "#d8392b", "apart": [0, 0.5, 0],
+      "note": "Pulls the shared electrons closer to itself, so this end of the molecule is slightly negative (δ−).",
+      "shapes": [{"shape": "ball", "radius": 0.66}]
+    },
+    {
+      "name": "First hydrogen atom", "color": "#f1f4f6", "apart": [-1.1, -0.85, 0],
+      "note": "One proton that shares its only electron. This end is slightly positive (δ+), and is drawn to the oxygen of other water molecules.",
+      "shapes": [{"shape": "ball", "radius": 0.42, "at": [-1.186, -0.918, 0]}]
+    },
+    {
+      "name": "Second hydrogen atom", "color": "#f1f4f6", "apart": [1.1, -0.85, 0],
+      "note": "The same as the first. The two are 104.5° apart, seen from the oxygen.",
+      "shapes": [{"shape": "ball", "radius": 0.42, "at": [1.186, -0.918, 0]}]
+    },
+    {
+      "name": "Covalent bonds", "color": "#8d99a3", "apart": [0, -0.35, 0],
+      "note": "In each bond, oxygen and hydrogen share two electrons. Oxygen holds them more strongly, so the bond is polar.",
+      "shapes": [
+        {"shape": "rod", "from": [0, 0, 0], "to": [-1.186, -0.918, 0], "radius": 0.13},
+        {"shape": "rod", "from": [0, 0, 0], "to": [1.186, -0.918, 0], "radius": 0.13}
+      ]
+    },
+    {
+      "name": "Lone pairs", "color": "#6aa9e9", "finish": "glass", "apart": [0, 1.15, 0],
+      "note": "Two pairs of oxygen's electrons that are not shared. They push the hydrogen atoms together, which bends the molecule.",
+      "shapes": [
+        {"shape": "ball", "size": [0.3, 0.52, 0.3], "at": [0, 0.47, 0.62], "turn": [53, 0, 0]},
+        {"shape": "ball", "size": [0.3, 0.52, 0.3], "at": [0, 0.47, -0.62], "turn": [-53, 0, 0]}
+      ]
+    }
+  ]
+}

@@ -11,6 +11,7 @@ use dom_struct::dom_struct;
 use euclid::default::{Point2D, Rect, Size2D};
 use js::context::{JSContext, NoGC};
 use js::realm::CurrentRealm;
+use net_traits::image_cache::Image;
 use pixels::{CorsStatus, Snapshot, SnapshotAlphaMode, SnapshotPixelFormat};
 use rustc_hash::FxHashMap;
 use script_bindings::cell::DomRefCell;
@@ -591,6 +592,16 @@ impl ImageBitmap {
 
                 // If no ImageBitmap object can be constructed, then the promise
                 // is rejected instead.
+                // Sanderling: an SVG file that says nothing about its size has to be given one.
+                if let Some(Image::Vector(vector_image)) = image.image_data() &&
+                    !vector_image.has_width &&
+                    !vector_image.has_height &&
+                    (options.resizeWidth.is_none() || options.resizeHeight.is_none())
+                {
+                    p.reject_error(realm, Error::InvalidState(None));
+                    return p;
+                }
+
                 let Some(snapshot) = image.get_raster_image_data() else {
                     p.reject_error(realm, Error::InvalidState(None));
                     return p;

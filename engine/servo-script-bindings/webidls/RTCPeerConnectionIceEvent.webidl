@@ -6,7 +6,7 @@
 
 [Exposed=Window, Pref="dom_webrtc_enabled"]
 interface RTCPeerConnectionIceEvent : Event {
-    [Throws] constructor(DOMString type, optional RTCPeerConnectionIceEventInit eventInitDict = {});
+    constructor(DOMString type, optional RTCPeerConnectionIceEventInit eventInitDict = {});
     readonly attribute RTCIceCandidate? candidate;
     readonly attribute DOMString?       url;
 };

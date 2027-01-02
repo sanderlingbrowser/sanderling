@@ -12,28 +12,6 @@ use crate::private;
 use crate::settings::Settings;
 use crate::strip::{self, Target};
 
-/// The first is what None stands for in the settings.
-pub(super) const SEARCH_ENGINES: [(&str, Option<&str>); 6] = [
-    ("Brave Search", None),
-    (
-        "DuckDuckGo",
-        Some("https://duckduckgo.com/?q={searchTerms}"),
-    ),
-    (
-        "Google",
-        Some("https://www.google.com/search?q={searchTerms}"),
-    ),
-    ("Bing", Some("https://www.bing.com/search?q={searchTerms}")),
-    (
-        "Ecosia",
-        Some("https://www.ecosia.org/search?q={searchTerms}"),
-    ),
-    (
-        "Startpage",
-        Some("https://www.startpage.com/sp/search?query={searchTerms}"),
-    ),
-];
-
 impl Browser {
     pub(super) fn open_main_menu(&mut self) {
         self.close_popup();
@@ -45,6 +23,8 @@ impl Browser {
             row("New window (Ctrl+N)", Choice::NewWindow(false)),
             row("New private window (Ctrl+Shift+N)", Choice::NewWindow(true)),
             Row::separator(),
+            Row::new("Profiles", Choice::Profiles).with_arrow(),
+            self.focus_row(),
             row("Downloads (Ctrl+J)", Choice::ShowDownloads),
             Row::new("History", self.history.as_ref().map(|_| Choice::History)).with_arrow(),
             Row::new(
@@ -52,15 +32,21 @@ impl Browser {
                 can_import.then_some(Choice::Import),
             ),
             Row::separator(),
+            Row::with_keys(
+                if self.tabs.reader() == Some(true) { "Leave Read Mode (F9)" } else { "Read Mode (F9)" },
+                self.can_read().then_some(Choice::Read),
+            ),
             on_page("Find on page (Ctrl+F)", Choice::Find),
             on_page("Save page as… (Ctrl+S)", Choice::SavePage),
             on_page("Print or save as PDF (Ctrl+P)", Choice::PrintPage),
             row("Full screen (F11)", Choice::FullScreen),
             Row::separator(),
             row("Settings (Ctrl+,)", Choice::OpenSettings("")),
+            Row::new("Set up in your own words…", Choice::Welcome),
             row("Extensions", Choice::OpenSettings("extensions")),
+            row("Memory used by sites", Choice::ShowMemory),
             Row::new("Updates", Choice::Updates).with_arrow(),
-            Row::new("Report a problem", Choice::Report).with_arrow(),
+            Row::new("Report a problem…", Choice::Report),
         ];
         let scale = self.window.scale_factor();
         let anchor = self.with_view(|view, _| strip::scaled(view.menu_area(), scale));
@@ -126,7 +112,7 @@ mod tests {
 
     #[test]
     fn search_engines_take_words() {
-        for (name, address) in SEARCH_ENGINES {
+        for (name, address) in address::SEARCH_ENGINES {
             let is_search = address.is_none_or(|address| address.contains(address::WORDS));
             assert!(is_search, "{name}");
         }

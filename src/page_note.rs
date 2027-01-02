@@ -30,6 +30,8 @@ pub struct PageNote {
     canvas: Canvas,
     /// What it was drawn for: the width, the scale and the colours.
     drawn: Option<(f64, f64, Theme)>,
+    /// Where it is on the window, in pixels of the screen.
+    place: Rect,
 }
 
 impl PageNote {
@@ -43,7 +45,20 @@ impl PageNote {
             lines,
             canvas: Canvas::new(window),
             drawn: None,
+            place: Rect::ZERO,
         }
+    }
+
+    pub fn area(&self) -> Rect {
+        self.place
+    }
+
+    pub fn heading(&self) -> &'static str {
+        self.heading
+    }
+
+    pub fn lines(&self) -> &[String] {
+        &self.lines
     }
 
     pub fn draw(&mut self, fonts: &mut Fonts, theme: Theme, room: Room) {
@@ -71,6 +86,7 @@ impl PageNote {
         }
         let free = room.height - room.top - HEIGHT * scale;
         let top = room.top + (free / 3.0).max(0.0);
+        self.place = Rect::new(room.left, top, room.width, top + HEIGHT * scale);
         self.canvas.show(room.left as i32, top.round() as i32);
     }
 }

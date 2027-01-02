@@ -15,20 +15,24 @@ use servo_constellation_traits::DomPoint;
 use crate::dom::bindings::codegen::Bindings::DOMPointBinding::{DOMPointInit, DOMPointMethods};
 use crate::dom::bindings::codegen::Bindings::DOMPointReadOnlyBinding::DOMPointReadOnlyMethods;
 use crate::dom::bindings::error::Fallible;
-use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::dompointreadonly::{DOMPointReadOnly, DOMPointWriteMethods};
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::svg::svgpointlist::SVGPointList;
 
 // http://dev.w3.org/csswg/geometry/Overview.html#dompoint
 #[dom_struct]
 pub(crate) struct DOMPoint {
     point: DOMPointReadOnly,
+    /// Added for Sanderling: the list that this is in. Its attribute changes with this.
+    list: MutNullableDom<SVGPointList>,
 }
 
 impl DOMPoint {
     fn new_inherited(x: f64, y: f64, z: f64, w: f64) -> DOMPoint {
         DOMPoint {
             point: DOMPointReadOnly::new_inherited(x, y, z, w),
+            list: Default::default(),
         }
     }
 
@@ -67,6 +71,37 @@ impl DOMPoint {
     ) -> DomRoot<DOMPoint> {
         DOMPoint::new(cx, global, p.x, p.y, p.z, p.w)
     }
+
+    pub(crate) fn is_in_use(&self) -> bool {
+        self.list.get().is_some()
+    }
+
+    pub(crate) fn set_list(&self, list: Option<&SVGPointList>) {
+        self.list.set(list);
+    }
+
+    pub(crate) fn contents(&self) -> (f64, f64) {
+        (self.X(), self.Y())
+    }
+
+    pub(crate) fn take_over(&self, _: &mut JSContext, (x, y): (f64, f64)) {
+        self.point.SetX(x);
+        self.point.SetY(y);
+    }
+
+    /// A script changes a number. That also counts for the list, unless that is animated.
+    fn change(&self, cx: &mut JSContext, change: impl FnOnce(&DOMPointReadOnly)) {
+        let Some(list) = self.list.get() else {
+            return change(&self.point);
+        };
+        if list.check_writable().is_ok() {
+            list.read(cx);
+            change(&self.point);
+            if self.is_in_use() {
+                list.write(cx);
+            }
+        }
+    }
 }
 
 impl DOMPointMethods<crate::DomTypeHolder> for DOMPoint {
@@ -94,8 +129,8 @@ impl DOMPointMethods<crate::DomTypeHolder> for DOMPoint {
     }
 
     /// <https://dev.w3.org/csswg/geometry/Overview.html#dom-dompointreadonly-x>
-    fn SetX(&self, value: f64) {
-        self.point.SetX(value);
+    fn SetX(&self, cx: &mut JSContext, value: f64) {
+        self.change(cx, |point| point.SetX(value));
     }
 
     /// <https://dev.w3.org/csswg/geometry/Overview.html#dom-dompointreadonly-y>
@@ -104,8 +139,8 @@ impl DOMPointMethods<crate::DomTypeHolder> for DOMPoint {
     }
 
     /// <https://dev.w3.org/csswg/geometry/Overview.html#dom-dompointreadonly-y>
-    fn SetY(&self, value: f64) {
-        self.point.SetY(value);
+    fn SetY(&self, cx: &mut JSContext, value: f64) {
+        self.change(cx, |point| point.SetY(value));
     }
 
     /// <https://dev.w3.org/csswg/geometry/Overview.html#dom-dompointreadonly-z>

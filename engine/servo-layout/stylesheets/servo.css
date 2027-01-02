@@ -1,7 +1,4 @@
-/* Sanderling: "normal" means light, as in other browsers, also for people who prefer dark colors.
-   Otherwise a page that knows nothing of dark colors gets light text on its own light background. */
 :root {
-  color-scheme: light;
   color: CanvasText;
 }
 
@@ -168,18 +165,6 @@ input[type="file"]:active::file-selector-button {
   background: gainsboro;
 }
 
-button:focus,
-select:focus,
-input[type="button"]:focus,
-input[type="color"]:focus,
-input[type="range"]:focus,
-input[type="reset"]:focus,
-input[type="submit"]:focus,
-input[type="file"]:focus::file-selector-button,
-input[type="radio"]:focus {
-  outline: none;
-}
-
 button:disabled,
 select:disabled,
 input[type="button"]:disabled,
@@ -264,15 +249,17 @@ input[type="range"]:active::slider-track {
 
 input[type="range"]::slider-fill {
   height: 4px;
-  background-color: #007aff;
-  border-color: #007aff;
+  border: none;
+  background-color: #0075ff;
+  -servo-native-widget: accent;
 }
 
 input[type="range"]::slider-thumb {
   width: 16px;
   height: 16px;
   border-radius: 50%;
-  background: #007aff;
+  background: #0075ff;
+  -servo-native-widget: accent;
 
   /* The thumb is placed by setting `inset-inline-start` to the value's position within the
      input's padding box. Adjust inline direction by width so thumb is centered on range value. */
@@ -281,128 +268,31 @@ input[type="range"]::slider-thumb {
 
 input[type="range"]:disabled::slider-fill,
 input[type="range"]:disabled::slider-thumb {
+  -servo-native-widget: none;
   background-color: rgba(180, 180, 180);
   border-color: rgba(180, 180, 180);
 }
 
-/* Checkbox and radio button inputs */
-input[type="checkbox"],
-input[type="radio"] {
-  margin-inline: 4px 2px;
-
-  /* Offset the outline a bit so that it doesn't just make the rounded border thicker. */
-  outline-offset: 0.4px;
-
-  /* Allow for centering the bullet or check. */
-  position: relative;
+/* Checkbox and radio button inputs. Layout draws them (display_list/widgets.rs), unless the page
+   sets `appearance: none`. Then they are empty boxes without a border. */
+input[type="checkbox" i],
+input[type="radio" i] {
+  background: initial;
+  border: initial;
+  padding: initial;
+  width: 13px;
+  height: 13px;
 }
-
-input[type="checkbox"] {
-  border: 1px solid grey;
-}
-
-input[type="checkbox"]:disabled {
-  border-color: lightgrey;
-}
-
-input[type="checkbox"] {
-  display: inline-block;
-  position: relative;
-
-  width: 14px;
-  height: 14px;
-  max-width: 14px;
-  max-height: 14px;
-  min-width: 14px;
-  min-height: 14px;
-
-  border-radius: 2px;
-
-  /* This prevents the baseline from escaping and changing the baseline of the containing line. */
-  overflow: hidden;
-}
-
-input[type="checkbox"]::before {
-  content: "";
-  font-size: 12px;
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-}
-
-input[type="checkbox"]:disabled::before {
-  color: grey;
-}
-
-input[type="checkbox"]:checked::before {
-  content: "✔";
-}
-
-input[type="checkbox"]:indeterminate::before {
-  content: "—";
-}
-
-input[type="radio"] {
-  display: inline-block;
-
-  /* TODO: According to https://wpt.fyi/results/css/css-grid/stretch-grid-item-radio-input.html,
-     radio buttons should be able to grow / shrink depending of the width/height of the input
-     element. These values should probably be changed once `aspect-ratio` has been supported
-     for non-replaced elements.
-  */
-  min-height: 14px;
-  min-width: 14px;
-  height: 14px;
-  width: 14px;
-}
-
-/* This creates the ring of the radio input. TODO: It might be better to add a UA shadow tree instead of using pseudo elements. */
-input[type="radio"]::before {
-  content: "";
-  background: transparent;
-
-  /* TODO: The ring should be able to grow & shrink according to min(width, height).
-    However, this is currently not possible to be implemented as `aspect-ratio` hasn't
-    been supported for non-replaced elements.
-  */
-  width: 10px;
-  height: 10px;
-
-  /* Center the bullet in the containing block. */
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  border: 2px solid grey;
-  border-radius: 50%;
-}
-
-/* This creates the bullet of the radio input. TODO: It might be better to add a UA shadow tree instead of using pseudo elements.*/
-input[type="radio"]::after {
-  content: "";
-  background: transparent;
-
-  /* TODO:  The bullet should be able to grow & shrink according to min(width, height).
-  However, this is currently not possible to be implemented as `aspect-ratio` hasn't been supported for non-replaced elements. */
-  width: 8px;
-  height: 8px;
-
-  /* Center the bullet in the containing block. */
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  border-radius: 50%;
-}
-
-input[type="radio"]:checked::after {
-  background: black;
-}
-
-input[type="radio"]:checked:disabled::after {
-  background: grey;
-}
+input[type="checkbox" i] { margin: 3px 3px 3px 4px; -servo-native-widget: checkbox; }
+input[type="checkbox" i]:checked { -servo-native-widget: checkbox-checked; }
+input[type="checkbox" i]:indeterminate { -servo-native-widget: checkbox-mixed; }
+input[type="checkbox" i]:disabled { -servo-native-widget: checkbox-disabled; }
+input[type="checkbox" i]:disabled:checked { -servo-native-widget: checkbox-checked-disabled; }
+input[type="checkbox" i]:disabled:indeterminate { -servo-native-widget: checkbox-mixed-disabled; }
+input[type="radio" i] { margin: 3px 3px 0px 5px; -servo-native-widget: radio; }
+input[type="radio" i]:checked { -servo-native-widget: radio-checked; }
+input[type="radio" i]:disabled { -servo-native-widget: radio-disabled; }
+input[type="radio" i]:disabled:checked { -servo-native-widget: radio-checked-disabled; }
 
 center { text-align: -moz-center; }
 
@@ -461,7 +351,7 @@ svg foreignObject {
   overflow: hidden;
 }
 
-svg :not(svg) {
+svg :not(svg), svg > svg, svg :not(foreignObject) > svg {
   transform-origin: 0 0;
 }
 
@@ -570,29 +460,17 @@ progress {
 progress::-moz-progress-bar {
   display: block;
   height: 100%;
-  background-color: #7a3;
+  background-color: #0075ff;
+  -servo-native-widget: accent;
 }
 
 slot {
   display: contents;
 }
 
+/* If this is the only rule for an element, its `::selection` has no style: see
+   `has_usual_selection` in style_resolver.rs, and `selection_color` in display_list/mod.rs, which
+   has the same color. */
 *::selection {
   background: rgba(176, 214, 255, 1.0);
-}
-
-/* Ensure the entire document uses the same writing mode, until we support orthogonal flows. */
-:not(:root, html:root > body:first-of-type),
-::before,
-::after,
-::backdrop,
-::file-selector-button,
-::marker,
-::details-content,
-::color-swatch,
-::slider-fill,
-::slider-thumb,
-::slider-track,
-::-moz-progress-bar {
-  writing-mode: inherit !important;
 }

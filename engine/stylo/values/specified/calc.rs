@@ -6,6 +6,7 @@
 //!
 //! [calc]: https://drafts.csswg.org/css-values/#calc-notation
 
+use crate::Zero;
 use crate::color::AbsoluteColor;
 use crate::color::parsing::ChannelKeyword;
 use crate::derives::*;
@@ -22,7 +23,7 @@ use crate::values::generics::length::GenericAnchorSizeFunction;
 use crate::values::generics::position::{
     AnchorSideKeyword, GenericAnchorFunction, GenericAnchorSide, TreeScoped,
 };
-use crate::values::specified::length::NoCalcLength;
+use crate::values::specified::length::{LengthPercentage, NoCalcLength};
 use crate::values::specified::random::RandomKey;
 use crate::values::specified::{
     NoCalcAngle, NoCalcNumber, NoCalcPercentage, NoCalcResolution, NoCalcTime, TreeCountingFunction,
@@ -893,6 +894,45 @@ pub enum CalcNodeParseInPlaceOperations {
     Yes,
 }
 
+/// What a `calc-size()` adds to the multiple of `size`.
+pub struct CalcSizeRest(Vec<CalcNode>);
+
+impl CalcSizeRest {
+    /// Adds `length * factor`.
+    pub fn add_scaled(&mut self, length: LengthPercentage, factor: f32) {
+        if factor == 0. {
+            return;
+        }
+        let node = match length {
+            LengthPercentage::Length(length) => CalcNode::Leaf(Leaf::Length(length)),
+            LengthPercentage::Percentage(percentage) => CalcNode::Leaf(Leaf::Percentage(
+                CalcPercentageLeaf::new(percentage.get(), Optional::Some(NumericBaseType::Length)),
+            )),
+            LengthPercentage::Calc(calc) => calc.0.node,
+        };
+        let factor = CalcNode::Leaf(Leaf::Number(NoCalcNumber::new(factor)));
+        self.0.push(CalcNode::Product(vec![node, factor].into()));
+    }
+
+    fn into_node(mut self) -> Option<CalcNode> {
+        if self.0.len() > 1 {
+            Some(CalcNode::Sum(self.0.into()))
+        } else {
+            self.0.pop()
+        }
+    }
+
+    /// The sum, if it is a length or a percentage.
+    pub fn into_length_percentage(self) -> Result<LengthPercentage, ParseError> {
+        let Some(node) = self.into_node() else {
+            return Ok(LengthPercentage::zero());
+        };
+        node.into_length_or_percentage(AllowedNumericType::All)
+            .map(|calc| LengthPercentage::Calc(Box::new(calc)))
+            .map_err(|()| ParseError::custom(StyleParseErrorKind::UnspecifiedError))
+    }
+}
+
 /// A calc node representation for specified values.
 pub type SpecifiedCalcNode = generic::GenericCalcNode<Leaf>;
 pub use self::SpecifiedCalcNode as CalcNode;
@@ -1588,6 +1628,121 @@ impl CalcNode {
             clamping_mode,
             node: self,
         })
+    }
+
+    /// Parses the sum in a `calc-size()`, as the factor of `size` and the rest.
+    pub fn parse_calc_size_sum(
+        context: &ParserContext,
+        input: &mut Parser,
+        allow_size: bool,
+    ) -> Result<(f32, CalcSizeRest), ParseError> {
+        let (mut factor, first) = Self::parse_calc_size_product(context, input, allow_size)?;
+        let mut rest = CalcSizeRest(first.into_iter().collect());
+        loop {
+            let start = input.state();
+            let has_space = matches!(input.next_including_whitespace(), Ok(Token::WhiteSpace(_)));
+            if !has_space || input.is_exhausted() {
+                input.reset(&start);
+                break;
+            }
+            let sign = match *input.next()? {
+                Token::Delim('+') => 1.,
+                Token::Delim('-') => -1.,
+                _ => return Err(ParseError::unexpected_token()),
+            };
+            let (next_factor, node) = Self::parse_calc_size_product(context, input, allow_size)?;
+            factor += sign * next_factor;
+            if let Some(mut node) = node {
+                if sign < 0. {
+                    node.negate();
+                }
+                rest.0.push(node);
+            }
+        }
+        Ok((factor, rest))
+    }
+
+    fn parse_calc_size_product(
+        context: &ParserContext,
+        input: &mut Parser,
+        allow_size: bool,
+    ) -> Result<(f32, Option<Self>), ParseError> {
+        // Numbers are the only things that `size` can be multiplied with.
+        fn to_number(node: &CalcNode) -> Result<f32, ParseError> {
+            node.resolve()
+                .ok()
+                .and_then(|leaf| leaf.as_number())
+                .ok_or_else(|| ParseError::custom(StyleParseErrorKind::UnspecifiedError))
+        }
+
+        let (mut factor, mut node) = Self::parse_calc_size_one(context, input, allow_size)?;
+        loop {
+            let start = input.state();
+            let divide = match input.next() {
+                Ok(&Token::Delim('*')) => false,
+                Ok(&Token::Delim('/')) => true,
+                _ => {
+                    input.reset(&start);
+                    return Ok((factor, node));
+                },
+            };
+            let (rhs_factor, rhs) = Self::parse_calc_size_one(context, input, allow_size)?;
+            let scale = |node: Option<Self>, by: Self| match node {
+                Some(node) => Self::Product(vec![node, by].into()),
+                None => by,
+            };
+            if rhs_factor == 0. {
+                let rhs = rhs.ok_or_else(ParseError::unexpected_token)?;
+                if factor != 0. {
+                    let number = to_number(&rhs)?;
+                    factor = if divide {
+                        factor / number
+                    } else {
+                        factor * number
+                    };
+                }
+                if node.is_some() {
+                    let by = if divide {
+                        Self::Invert(Box::new(rhs))
+                    } else {
+                        rhs
+                    };
+                    node = Some(scale(node, by));
+                }
+            } else {
+                let lhs = match node {
+                    Some(lhs) if factor == 0. && !divide => lhs,
+                    _ => return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError)),
+                };
+                factor = to_number(&lhs)? * rhs_factor;
+                node = rhs.map(|rhs| scale(Some(rhs), lhs));
+            }
+        }
+    }
+
+    fn parse_calc_size_one(
+        context: &ParserContext,
+        input: &mut Parser,
+        allow_size: bool,
+    ) -> Result<(f32, Option<Self>), ParseError> {
+        if allow_size && input.try_parse(|i| i.expect_ident_matching("size")).is_ok() {
+            return Ok((1., None));
+        }
+        let nested = input.try_parse(|input| {
+            match input.next()? {
+                Token::ParenthesisBlock => {},
+                Token::Function(name) if name.eq_ignore_ascii_case("calc") => {},
+                _ => return Err(ParseError::unexpected_token()),
+            }
+            input.parse_nested_block(|input| Self::parse_calc_size_sum(context, input, allow_size))
+        });
+        if let Ok((factor, rest)) = nested {
+            return Ok((factor, rest.into_node()));
+        }
+        let flags = CalcParseFlags::new(PercentageContext::allowed_with_hint(
+            NumericBaseType::Length,
+        ));
+        Ok((0., Some(Self::parse_one(context, input, flags)?)))
     }
 
     /// Given a function name, and the location from where the token came from,

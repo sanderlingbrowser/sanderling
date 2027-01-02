@@ -25,6 +25,55 @@ pub fn current() -> io::Result<Memory> {
     of_process(std::process::id())
 }
 
+/// How much memory the system could still give to programs, in bytes, or None if it does not say.
+#[cfg(windows)]
+pub fn available() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `status` says how large it is.
+    let is_known = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
+    // The second is what may still be promised, which can run out first.
+    is_known.then(|| status.ullAvailPhys.min(status.ullAvailPageFile))
+}
+
+#[cfg(target_os = "linux")]
+pub fn available() -> Option<u64> {
+    let all = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = all.lines().find_map(|line| line.strip_prefix("MemAvailable:"))?;
+    Some(line.split_whitespace().next()?.parse::<u64>().ok()? * 1024)
+}
+
+#[cfg(target_os = "macos")]
+pub fn available() -> Option<u64> {
+    fn number<T: Default>(name: &std::ffi::CStr) -> Option<T> {
+        let mut value = T::default();
+        let mut size = size_of::<T>();
+        // SAFETY: `value` has room for `size` bytes, and any number is fine for it.
+        let result = unsafe {
+            libc::sysctlbyname(
+                name.as_ptr(),
+                (&raw mut value).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (result == 0 && size == size_of::<T>()).then_some(value)
+    }
+    let percent = number::<i32>(c"kern.memorystatus_level")?;
+    let all = number::<u64>(c"hw.memsize")?;
+    Some(all / 100 * u64::try_from(percent).ok()?)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+pub fn available() -> Option<u64> {
+    None
+}
+
 /// How often [`report`] is called when there is a [`report_file`].
 pub const REPORT_EVERY: Duration = Duration::from_secs(30);
 
@@ -178,16 +227,28 @@ impl Use {
 /// brings back what is touched. The pictures of an idle page and most of its data are never touched.
 #[cfg(windows)]
 pub fn set_aside() {
-    use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
-    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
     // SAFETY: the handle always means this process and needs no closing. The memory keeps its
     // contents.
     unsafe { K32EmptyWorkingSet(GetCurrentProcess()) };
+    set_aside_pages_except(&[]);
+}
+
+/// The same for the memory of pages alone, except those in `others`. See [`page_processes`].
+#[cfg(windows)]
+pub fn set_aside_pages_except(others: &[u32]) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+    };
+
     for id in page_processes() {
+        if others.contains(&id) {
+            continue;
+        }
         // SAFETY: the handle is checked, and closed after its only use.
         unsafe {
             let rights = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA;
@@ -202,7 +263,7 @@ pub fn set_aside() {
 
 /// The processes that this one has started from its own program, which show pages.
 #[cfg(windows)]
-fn page_processes() -> Vec<u32> {
+pub fn page_processes() -> Vec<u32> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -242,6 +303,11 @@ fn page_processes() -> Vec<u32> {
 /// Other systems decide by themselves what to compress.
 #[cfg(not(windows))]
 pub fn set_aside() {}
+
+#[cfg(not(windows))]
+pub fn page_processes() -> Vec<u32> {
+    Vec::new()
+}
 
 #[cfg(windows)]
 pub fn of_process(id: u32) -> io::Result<Memory> {

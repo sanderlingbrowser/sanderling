@@ -12,10 +12,13 @@ interface TransitionEvent : Event {
   readonly attribute DOMString          propertyName;
   readonly attribute float              elapsedTime;
   readonly attribute DOMString          pseudoElement;
+  // https://drafts.csswg.org/css-transitions-2/#dom-transitionevent-animation
+  readonly attribute CSSTransition? animation;
 };
 
 dictionary TransitionEventInit : EventInit {
   DOMString propertyName = "";
   float elapsedTime = 0.0;
   DOMString pseudoElement = "";
+  CSSTransition? animation = null;
 };

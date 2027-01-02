@@ -17,7 +17,7 @@ use crate::graph::{AudioGraph, InputPort, NodeId, OutputPort, PortId};
 use crate::render_thread::{
     AudioRenderThread, AudioRenderThreadMsg, SinkEosCallback, SinkStartedCallback,
 };
-use crate::sink::AudioSinkError;
+use crate::sink::{AudioSinkError, Speaker};
 
 /// Describes the state of the audio context on the control thread.
 #[derive(Clone, Copy, Debug, PartialEq, MallocSizeOf)]
@@ -170,9 +170,11 @@ impl AudioContext {
         let listener = graph.listener_id();
 
         let (init_sender, init_receiver) = mpsc::channel();
+        let page = *client_context_id;
         Builder::new()
             .name("AudioRenderThread".to_owned())
             .spawn(move || {
+                B::thread_started(&page);
                 AudioRenderThread::start::<B>(
                     receiver,
                     sender_,
@@ -211,6 +213,11 @@ impl AudioContext {
 
     pub fn listener(&self) -> NodeId {
         self.listener
+    }
+
+    /// Sanderling: where the sound goes from now on.
+    pub fn set_speaker(&self, speaker: Speaker) {
+        let _ = self.sender.send(AudioRenderThreadMsg::SetSpeaker(speaker));
     }
 
     /// Sanderling: calls this, on some other thread, once what was resumed is really running.

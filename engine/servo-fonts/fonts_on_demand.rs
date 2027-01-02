@@ -101,6 +101,7 @@ pub fn distance_of_font_face_rule(
         variation_settings: vec![],
         synthesis_weight: FontSynthesis::Auto,
         optical_sizing: FontOpticalSizing::Auto,
+        size_adjust: None,
     })
 }
 

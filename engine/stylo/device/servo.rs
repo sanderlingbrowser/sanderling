@@ -66,6 +66,9 @@ pub(super) struct ExtraDeviceData {
     font_metrics_provider: Box<dyn FontMetricsProvider>,
     /// Document-scoped key for hashing the inputs of CSS `random()` functions.
     document_random_hasher_key: (u64, u64),
+    /// Added for Sanderling: <https://html.spec.whatwg.org/multipage/#concept-document-supported-color-schemes>,
+    /// which `<meta name=color-scheme>` says.
+    page_color_schemes: ColorSchemeFlags,
 }
 
 #[derive(Debug, MallocSizeOf, Clone, PartialEq)]
@@ -134,6 +137,7 @@ impl Device {
                 media_data,
                 font_metrics_provider,
                 document_random_hasher_key,
+                page_color_schemes: ColorSchemeFlags::empty(),
             },
         }
     }
@@ -349,6 +353,16 @@ impl Device {
         self.extra.media_data.prefers_color_scheme
     }
 
+    /// Added for Sanderling: the color schemes that the page says it supports.
+    pub fn page_color_schemes(&self) -> ColorSchemeFlags {
+        self.extra.page_color_schemes
+    }
+
+    /// Added for Sanderling: like [`Self::set_color_scheme`], for [`Self::page_color_schemes`].
+    pub fn set_page_color_schemes(&mut self, color_schemes: ColorSchemeFlags) {
+        self.extra.page_color_schemes = color_schemes;
+    }
+
     /// Set the [`PrefersContrast`] value on this [`Device`].
     ///
     /// Note that this does not update any associated `Stylist`. For this you must call
@@ -422,7 +436,13 @@ impl Device {
         self.extra.media_data.all_pointer_capabilities
     }
 
-    pub(crate) fn is_dark_color_scheme(&self, color_scheme_flags: ColorSchemeFlags) -> bool {
+    /// Whether something with this `color-scheme` is dark.
+    pub fn is_dark_color_scheme(&self, mut color_scheme_flags: ColorSchemeFlags) -> bool {
+        // Sanderling: `normal` means what the page says in its `<meta name=color-scheme>`.
+        if color_scheme_flags.is_empty() {
+            color_scheme_flags = self.extra.page_color_schemes;
+        }
+
         // Inspired by
         // https://searchfox.org/firefox-main/rev/0a7f146ccac85b8f413264042dcd764028d419ec/widget/nsXPLookAndFeel.cpp#1296
         let supports_dark_mode = color_scheme_flags.contains(ColorSchemeFlags::DARK);

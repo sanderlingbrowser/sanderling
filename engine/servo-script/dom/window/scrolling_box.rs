@@ -19,6 +19,7 @@ use webrender_api::units::{LayoutSize, LayoutVector2D};
 use crate::dom::bindings::codegen::Bindings::ElementBinding::ScrollLogicalPosition;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::types::{Document, Element};
+use crate::dom::window::scrolling::ScrollIntention;
 
 pub(crate) struct ScrollingBox {
     target: ScrollingBoxSource,
@@ -48,19 +49,34 @@ pub(crate) enum ScrollRequirement {
 }
 
 impl ScrollRequirement {
+    /// Returns how to scroll, if that is necessary.
+    ///
+    /// Changed for Sanderling: what is only partly visible comes to the closest edge, as in Chromium.
+    /// It stayed as it was, also if only its first line of pixels could be seen. Sideways, a bit of
+    /// it is enough there.
     fn compute_need_scroll(
         &self,
+        position: ScrollLogicalPosition,
         element_start: f32,
         element_end: f32,
         container_size: f32,
-    ) -> bool {
+        is_sideways: bool,
+    ) -> Option<ScrollLogicalPosition> {
+        const ENOUGH_SIDEWAYS: f32 = 32.0;
         match self {
-            ScrollRequirement::Always => true,
+            ScrollRequirement::Always => Some(position),
             ScrollRequirement::IfNotVisible => {
-                let scrollport_start = 0.;
-                let scrollport_end = container_size;
-
-                element_end <= scrollport_start || element_start >= scrollport_end
+                let visible = element_end.min(container_size) - element_start.max(0.);
+                if visible <= 0. {
+                    Some(position)
+                } else if visible >= element_end - element_start ||
+                    visible >= container_size ||
+                    (is_sideways && visible >= ENOUGH_SIDEWAYS)
+                {
+                    None
+                } else {
+                    Some(ScrollLogicalPosition::Nearest)
+                }
             },
         }
     }
@@ -94,6 +110,10 @@ impl ScrollingBox {
             cached_content_size: Default::default(),
             cached_size: Default::default(),
         }
+    }
+
+    pub(crate) fn writing_mode(&self) -> WritingMode {
+        self.writing_mode
     }
 
     pub(crate) fn target(&self) -> &ScrollingBoxSource {
@@ -174,16 +194,33 @@ impl ScrollingBox {
         position: LayoutVector2D,
         behavior: ScrollBehavior,
     ) {
+        self.scroll_with_intention(cx, position, behavior, ScrollIntention::Position);
+    }
+
+    pub(crate) fn scroll_with_intention(
+        &self,
+        cx: &mut JSContext,
+        position: LayoutVector2D,
+        behavior: ScrollBehavior,
+        intention: ScrollIntention,
+    ) {
         match &self.target {
             ScrollingBoxSource::Element(element) => {
                 element
                     .owner_window()
-                    .scroll_an_element(cx, element, position.x, position.y, behavior);
+                    .scroll_an_element(
+                        cx,
+                        element,
+                        position.x,
+                        position.y,
+                        behavior,
+                        intention,
+                    );
             },
             ScrollingBoxSource::Viewport(document) => {
                 document
                     .window()
-                    .scroll(cx, position.x, position.y, behavior);
+                    .scroll_with_intention(cx, position.x, position.y, behavior, intention);
             },
         }
     }
@@ -213,6 +250,9 @@ impl ScrollingBox {
         block: ScrollAxisState,
         inline: ScrollAxisState,
         target_rect: Rect<Au, CSSPixel>,
+        // Added for Sanderling: the `scroll-margin` that `target_rect` has around it, at the top,
+        // right, bottom and left. What is in there doesn't make the target visible.
+        margin: [f32; 4],
     ) -> LayoutVector2D {
         let device_pixel_ratio = self.node().owner_window().device_pixel_ratio().get();
         let to_pixel = |value: Au| value.to_nearest_pixel(device_pixel_ratio);
@@ -251,24 +291,35 @@ impl ScrollingBox {
                 (block, block_flipped, inline, inline_flipped)
             };
 
-        let size = self.size(cx);
+        // Changed for Sanderling: `scroll-padding` makes the box smaller for this.
+        let [top, right, bottom, left] = self.scroll_padding(cx);
+        let adjusted_element_top_left = adjusted_element_top_left - Vector2D::new(left, top);
+        let adjusted_element_bottom_right =
+            adjusted_element_bottom_right - Vector2D::new(left, top);
+        let mut size = self.size(cx);
+        size.width = (size.width - left - right).max(0.);
+        size.height = (size.height - top - bottom).max(0.);
         let current_scroll_position = self.scroll_position(cx);
         Vector2D::new(
             Self::calculate_scroll_position_one_axis(
                 x_scroll_axis_state,
+                (margin[3], margin[1]),
                 adjusted_element_top_left.x,
                 adjusted_element_bottom_right.x,
                 size.width,
                 current_scroll_position.x,
                 x_flipped,
+                true,
             ),
             Self::calculate_scroll_position_one_axis(
                 y_scroll_axis_state,
+                (margin[0], margin[2]),
                 adjusted_element_top_left.y,
                 adjusted_element_bottom_right.y,
                 size.height,
                 current_scroll_position.y,
                 y_flipped,
+                false,
             ),
         )
     }
@@ -276,22 +327,27 @@ impl ScrollingBox {
     /// Step 10 from <https://drafts.csswg.org/cssom-view/#determine-the-scroll-into-view-position>.
     fn calculate_scroll_position_one_axis(
         state: ScrollAxisState,
+        margin: (f32, f32),
         element_start: f32,
         element_end: f32,
         container_size: f32,
         current_scroll_offset: f32,
         flipped: bool,
+        is_sideways: bool,
     ) -> f32 {
-        if !state
-            .requirement
-            .compute_need_scroll(element_start, element_end, container_size)
-        {
+        let Some(position) = state.requirement.compute_need_scroll(
+            state.position,
+            element_start + margin.0,
+            element_end - margin.1,
+            container_size,
+            is_sideways,
+        ) else {
             return current_scroll_offset;
-        }
+        };
 
         let element_size = element_end - element_start;
         current_scroll_offset +
-            match (state.position, flipped) {
+            match (position, flipped) {
                 // Step 1 & 5: If inline is "start", then align element start edge with scrolling box start edge.
                 (ScrollLogicalPosition::Start, false) | (ScrollLogicalPosition::End, true) => {
                     element_start

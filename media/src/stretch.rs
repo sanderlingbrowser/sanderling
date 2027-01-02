@@ -31,6 +31,15 @@ impl Stretch {
         }
     }
 
+    /// For calls: it holds back only half as much, and is not quite as good.
+    pub fn quick(rate: u32) -> Self {
+        let mut stretch = Self::new(rate);
+        for length in [&mut stretch.piece, &mut stretch.overlap, &mut stretch.search] {
+            *length /= 2;
+        }
+        stretch
+    }
+
     pub fn clear(&mut self) {
         self.input.clear();
         self.tail.clear();

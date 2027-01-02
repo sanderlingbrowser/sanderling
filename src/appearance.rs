@@ -17,6 +17,45 @@ use serde::{Deserialize, Serialize};
 use servo::EventLoopWaker;
 use winit::window::{Theme, Window};
 
+/// The same for what the browser itself draws.
+pub fn reduces_motion() -> bool {
+    servo::REDUCES_MOTION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Tells the engine whether animations are switched off in the system's settings, which pages can
+/// ask for. A change is seen after the next start.
+pub fn read_reduced_motion() {
+    // Asking takes longer than the start of the engine may wait, and is done before there is a page.
+    #[cfg(target_os = "linux")]
+    std::thread::spawn(|| {
+        servo::REDUCES_MOTION.store(desktop::reduces_motion(), Ordering::Relaxed);
+    });
+    #[cfg(target_os = "macos")]
+    {
+        use std::sync::atomic::Ordering;
+
+        // Safety: the method has no arguments, is there since macOS 10.12, and returns a BOOL.
+        let reduces = unsafe {
+            let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace();
+            objc2::msg_send![&*workspace, accessibilityDisplayShouldReduceMotion]
+        };
+        servo::REDUCES_MOTION.store(reduces, Ordering::Relaxed);
+    }
+    #[cfg(windows)]
+    {
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+        };
+
+        let mut is_animated: windows_sys::core::BOOL = 1;
+        let place = (&raw mut is_animated).cast();
+        // Safety: this setting is a BOOL, and there is room for one.
+        let is_known = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, place, 0) };
+        servo::REDUCES_MOTION.store(is_known != 0 && is_animated == 0, Ordering::Relaxed);
+    }
+}
+
 /// What the user can choose instead of the system's theme.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -139,6 +178,12 @@ mod desktop {
         let setting = |name| run("gsettings", &["get", "org.gnome.desktop.interface", name]);
         setting("color-scheme").is_some_and(|scheme| scheme.contains("prefer-dark"))
             || setting("gtk-theme").is_some_and(|name| is_dark_name(&name))
+    }
+
+    /// GNOME's switch for animations, which the settings of most desktops for GTK carry as well.
+    pub fn reduces_motion() -> bool {
+        let arguments = ["get", "org.gnome.desktop.interface", "enable-animations"];
+        run("gsettings", &arguments).is_some_and(|answer| answer.trim() == "false")
     }
 
     fn run(program: &str, arguments: &[&str]) -> Option<String> {

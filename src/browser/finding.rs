@@ -15,12 +15,13 @@ impl Browser {
     /// Opens the bar, or goes back to typing in it.
     pub(super) fn open_find_bar(&mut self) {
         let Some(page) = self.tabs.page() else { return };
-        if let Some(panel) = &mut self.devtools { panel.blur(); }
+        self.blur_dock();
         self.close_popup();
         self.close_lists();
         if self.is_address_focused || self.side_panel.is_focused() {
             self.focus_address(false);
         }
+        self.focus = None;
         let room = self.room();
         match &mut self.find_bar {
             Some(bar) => {
@@ -58,7 +59,7 @@ impl Browser {
             page.evaluate_javascript(format!("({FIND})('', 'close')"), |_| {});
         }
         if let Some(page) = self.tabs.page() {
-            page.set_focused(!self.is_address_focused);
+            page.set_focused(!self.is_address_focused && self.focus.is_none());
         }
         self.last_words = bar.field.text().to_owned();
         self.update_ime();
@@ -142,7 +143,7 @@ impl Browser {
                 bar.is_focused = false;
                 bar.changed();
                 if let Some(page) = self.tabs.page() {
-                    page.set_focused(!self.is_address_focused);
+                    page.set_focused(!self.is_address_focused && self.focus.is_none());
                 }
                 self.update_ime();
                 self.window.request_redraw();

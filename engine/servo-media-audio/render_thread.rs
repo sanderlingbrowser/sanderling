@@ -27,9 +27,11 @@ use crate::media_stream_source_node::MediaStreamSourceNode;
 use crate::offline_sink::OfflineAudioSink;
 use crate::oscillator_node::OscillatorNode;
 use crate::panner_node::PannerNode;
-use crate::sink::{AudioSink, AudioSinkError};
+use crate::script_processor_node::ScriptProcessorNode;
+use crate::sink::{AudioSink, AudioSinkError, Speaker};
 use crate::stereo_panner::StereoPannerNode;
 use crate::wave_shaper_node::WaveShaperNode;
+use crate::worklet_node::WorkletNode;
 use crate::{AudioBackend, AudioStreamReader};
 
 pub type SinkEosCallback = Box<dyn Fn(Box<dyn AsRef<[f32]>>) + Send + Sync + 'static>;
@@ -59,6 +61,8 @@ pub enum AudioRenderThreadMsg {
     SetSinkEosCallback(#[ignore_malloc_size_of = "Fn"] SinkEosCallback),
 
     SetMute(bool),
+    /// Sanderling.
+    SetSpeaker(Speaker),
 }
 
 pub enum Sink {
@@ -67,6 +71,12 @@ pub enum Sink {
 }
 
 impl AudioSink for Sink {
+    fn set_speaker(&self, speaker: Speaker) {
+        if let Sink::RealTime(sink) = self {
+            sink.set_speaker(speaker);
+        }
+    }
+
     fn init(
         &self,
         sample_rate: f32,
@@ -222,7 +232,12 @@ impl AudioRenderThread {
         let mut needs_listener = false;
         let mut is_dest = false;
         let node: Box<dyn AudioNodeEngine> = match node_type {
-            AudioNodeInit::AnalyserNode(sender) => Box::new(AnalyserNode::new(sender, ch)),
+            AudioNodeInit::AnalyserNode(sender) => {
+                // Sanderling: it hears what it is given also if it leads nowhere, as the meters
+                // of microphones do.
+                is_dest = true;
+                Box::new(AnalyserNode::new(sender, ch))
+            },
             AudioNodeInit::AudioBufferSourceNode(options) => {
                 Box::new(AudioBufferSourceNode::new(options, ch))
             },
@@ -262,9 +277,17 @@ impl AudioRenderThread {
                     ch,
                 ))
             },
+            AudioNodeInit::ScriptProcessorNode(options) => {
+                Box::new(ScriptProcessorNode::new(options, ch))
+            },
             AudioNodeInit::ChannelSplitterNode => Box::new(ChannelSplitterNode::new(ch)),
             AudioNodeInit::WaveShaperNode(options) => Box::new(WaveShaperNode::new(options, ch)),
             AudioNodeInit::MediaElementSourceNode => Box::new(MediaElementSourceNode::new(ch)),
+            AudioNodeInit::AudioWorkletNode(options) => {
+                // Sanderling: it is asked also if it leads nowhere, as in other browsers.
+                is_dest = true;
+                Box::new(WorkletNode::new(options, ch))
+            },
             AudioNodeInit::IIRFilterNode(options) => Box::new(IIRFilterNode::new(options, ch)),
             _ => unimplemented!(),
         };
@@ -353,6 +376,7 @@ impl AudioRenderThread {
                 AudioRenderThreadMsg::WhenStarted(callback) => {
                     context.sink.when_started(callback);
                 },
+                AudioRenderThreadMsg::SetSpeaker(speaker) => context.sink.set_speaker(speaker),
                 AudioRenderThreadMsg::SetMute(val) => {
                     context.set_mute(val);
                 },

@@ -10,6 +10,8 @@
 //!
 //! A new version is put next to the one that runs, and is used from the next start on. The
 //! switch is the replacement of one small file, so it happens whole or not at all.
+//!
+//! whole.rs is about the copies that are not a folder like this one.
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -22,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use tar::EntryType;
 
 use crate::announcement::{Announcement, now};
+use crate::whole::Whole;
 use crate::{LAUNCHER, PROGRAM, UNINSTALLER};
 
 const VERSIONS: &str = "versions";
@@ -31,12 +34,12 @@ const STATE_LOCK: &str = "state.lock";
 /// Held while a new version is fetched and put in place.
 const UPDATE_LOCK: &str = "update.lock";
 /// In the folder of a version. Whoever runs it holds this one.
-const IN_USE: &str = "in-use.lock";
+pub(crate) const IN_USE: &str = "in-use.lock";
 /// What the names of folders begin with that are not finished, or that are on their way out.
 const PARTIAL: &str = "partial-";
 const REMOVED: &str = "removed-";
 /// How often a new version can fail to start before the one before comes back.
-const MOST_TRIES: u32 = 3;
+pub(crate) const MOST_TRIES: u32 = 3;
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
@@ -58,12 +61,28 @@ pub struct State {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Installation {
-    root: PathBuf,
+    pub(crate) root: PathBuf,
+    /// Set for a copy that is replaced as a whole. The root only has the notes then.
+    pub(crate) whole: Option<Whole>,
+}
+
+impl State {
+    /// Otherwise somebody who can make the browser crash could bring back an old hole.
+    pub(crate) fn is_safe(&self, version: &Version) -> bool {
+        (self.oldest_safe.as_ref()).is_none_or(|safe| version >= safe)
+    }
+
+    /// Notes that the one before is the current one again.
+    pub(crate) fn went_back(&mut self) {
+        self.failed = std::mem::replace(&mut self.current, self.previous.take());
+        self.is_proven = true;
+        self.tries = 0;
+    }
 }
 
 impl Installation {
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self { root, whole: None }
     }
 
     /// The installation that a browser's program is part of, and its version. None if somebody
@@ -122,7 +141,7 @@ impl Installation {
         }
     }
 
-    fn change<T>(&self, change: impl FnOnce(&mut State) -> T) -> io::Result<T> {
+    pub(crate) fn change<T>(&self, change: impl FnOnce(&mut State) -> T) -> io::Result<T> {
         let lock = self.lock_file(STATE_LOCK)?;
         lock.lock()?;
         let mut state = self.state();
@@ -186,26 +205,28 @@ impl Installation {
     }
 
     fn go_back(&self, state: &mut State) -> bool {
-        // Otherwise somebody who can make the browser crash could bring back an old hole.
-        let is_safe = |version: &Version| {
-            state
-                .oldest_safe
-                .as_ref()
-                .is_none_or(|safe| version >= safe)
-        };
-        let previous = state
-            .previous
-            .take_if(|previous| self.is_there(previous) && is_safe(previous));
-        let has_previous = previous.is_some();
-        if has_previous {
-            state.failed = std::mem::replace(&mut state.current, previous);
-            state.is_proven = true;
-            state.tries = 0;
+        let can = self.can_go_back(state);
+        if can {
+            state.went_back();
         }
-        has_previous
+        can
     }
 
-    fn is_there(&self, version: &Version) -> bool {
+    pub(crate) fn can_go_back(&self, state: &State) -> bool {
+        (state.previous.as_ref()).is_some_and(|previous| {
+            let is_there = match &self.whole {
+                Some(whole) => self.has_previous(whole),
+                None => self.is_there(previous),
+            };
+            is_there && state.is_safe(previous)
+        })
+    }
+
+    /// Whether a version that is the current one can be started.
+    pub fn is_there(&self, version: &Version) -> bool {
+        if let Some(whole) = &self.whole {
+            return self.has_next(whole);
+        }
         self.folder(version).join(PROGRAM).is_file()
     }
 
@@ -221,8 +242,13 @@ impl Installation {
             }
             is_current
         })?;
-        if is_current {
+        if is_current && let Some(whole) = &self.whole {
+            self.clean_up_whole(whole);
+        } else if is_current {
             self.place_programs(version)?;
+            // Before the folder that they lead to is gone. A browser without its pins still works.
+            #[cfg(windows)]
+            let _ = crate::windows::repair_pins(self);
             self.clean_up();
         }
         Ok(())
@@ -239,7 +265,11 @@ impl Installation {
 
     /// Marks a version as running, for as long as the file is open.
     pub fn hold(&self, version: &Version) -> io::Result<File> {
-        let file = open_lock(&self.folder(version).join(IN_USE))?;
+        let folder = match self.whole {
+            Some(_) => self.root.clone(),
+            None => self.folder(version),
+        };
+        let file = open_lock(&folder.join(IN_USE))?;
         file.lock_shared()?;
         Ok(file)
     }
@@ -262,21 +292,13 @@ impl Installation {
 
     /// Unpacks a version and uses it from the next start on.
     ///
-    /// `package` is a tar file compressed with Zstandard, whose signature was checked.
+    /// `package` is a tar file compressed with Zstandard, or an AppImage, whose signature was
+    /// checked.
     pub fn install(&self, version: &Version, package: impl Read) -> io::Result<()> {
-        fs::create_dir_all(self.versions())?;
-        let partial = self.versions().join(format!("{PARTIAL}{version}"));
-        remove(&partial)?;
-        unpack(package, &partial)?;
-        if !partial.join(PROGRAM).is_file() {
-            return Err(io::Error::other("there is no browser in the package"));
+        match &self.whole {
+            Some(whole) => self.install_whole(whole, version, package)?,
+            None => self.install_folder(version, package)?,
         }
-        let folder = self.folder(version);
-        if folder.exists() {
-            // Left from before, or being installed again.
-            self.retire(version)?;
-        }
-        rename(&partial, &folder)?;
         self.change(|state| {
             if state.current.as_ref() != Some(version) {
                 let current = state.current.replace(version.clone());
@@ -290,6 +312,22 @@ impl Installation {
             state.is_proven = state.previous.is_none();
             state.failed.take_if(|failed| failed == version);
         })
+    }
+
+    fn install_folder(&self, version: &Version, package: impl Read) -> io::Result<()> {
+        fs::create_dir_all(self.versions())?;
+        let partial = self.versions().join(format!("{PARTIAL}{version}"));
+        remove(&partial)?;
+        unpack(package, &partial)?;
+        if !partial.join(PROGRAM).is_file() {
+            return Err(io::Error::other("there is no browser in the package"));
+        }
+        let folder = self.folder(version);
+        if folder.exists() {
+            // Left from before, or being installed again.
+            self.retire(version)?;
+        }
+        rename(&partial, &folder)
     }
 
     /// Copies the launcher and the uninstaller of a version to where shortcuts expect them.
@@ -315,6 +353,16 @@ impl Installation {
             let _ = fs::remove_file(old);
         }
         Ok(())
+    }
+
+    /// Whether a path leads to the browser of one version, there or not, instead of to the launcher.
+    #[cfg(any(windows, test))]
+    pub(crate) fn is_of_one_version(&self, program: &Path) -> bool {
+        let lower = |path: &Path| PathBuf::from(path.as_os_str().to_ascii_lowercase());
+        let program = lower(program);
+        let rest = program.strip_prefix(lower(&self.versions()));
+        let name = rest.ok().and_then(|rest| rest.file_name());
+        name.is_some_and(|name| name == PROGRAM) && program != lower(&self.launcher())
     }
 
     /// Removes what is not needed any more. What still runs goes another time.
@@ -444,7 +492,7 @@ fn is_plain(name: &OsStr) -> bool {
 }
 
 /// Does not empty the file, which fails on Windows while somebody else has locked it.
-fn open_lock(path: &Path) -> io::Result<File> {
+pub(crate) fn open_lock(path: &Path) -> io::Result<File> {
     let mut options = File::options();
     options.write(true).create(true).truncate(false).open(path)
 }
@@ -478,7 +526,7 @@ fn retry(mut action: impl FnMut() -> io::Result<()>) -> io::Result<()> {
 }
 
 /// Removes a folder, which does not have to be there.
-fn remove(folder: &Path) -> io::Result<()> {
+pub(crate) fn remove(folder: &Path) -> io::Result<()> {
     match fs::remove_dir_all(folder) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
@@ -486,12 +534,12 @@ fn remove(folder: &Path) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn make_executable(path: &Path) -> io::Result<()> {
+pub(crate) fn make_executable(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(0o755))
 }
 
 #[cfg(not(unix))]
-fn make_executable(_: &Path) -> io::Result<()> {
+pub(crate) fn make_executable(_: &Path) -> io::Result<()> {
     Ok(())
 }

@@ -126,6 +126,24 @@ VertexInfo write_vertex(vec2 local_pos,
     return vi;
 }
 
+// Sanderling: leaves out what lies outside of the render task, apart from a pixel on each side, as
+// ps_quad does. macOS's software renderer, which runs without a graphics card, can lose a rectangle
+// completely that reaches far out of the target.
+RectWithEndpoint clip_to_task(RectWithEndpoint local_clip_rect, Transform transform, PictureTask task) {
+    vec2 scale = vec2(transform.m[0].x, transform.m[1].y) * task.device_pixel_scale;
+    bool only_scales = transform.m[0].y == 0.0 && transform.m[1].x == 0.0;
+    if (!only_scales || scale.x == 0.0 || scale.y == 0.0) {
+        return local_clip_rect;
+    }
+    vec2 origin = task.content_origin - transform.m[3].xy * task.device_pixel_scale;
+    vec2 a = (origin - 1.0) / scale;
+    vec2 b = (origin + rect_size(task.task_rect) + 1.0) / scale;
+    return RectWithEndpoint(
+        rect_clamp(local_clip_rect, min(a, b)),
+        rect_clamp(local_clip_rect, max(a, b))
+    );
+}
+
 RectWithEndpoint clip_and_init_antialiasing(RectWithEndpoint segment_rect,
                                             RectWithEndpoint prim_rect,
                                             RectWithEndpoint clip_rect,

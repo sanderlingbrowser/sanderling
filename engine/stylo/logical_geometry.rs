@@ -211,6 +211,24 @@ impl WritingMode {
         flags
     }
 
+    /// Added for Sanderling: the writing mode in which to place what is on a line. There, the
+    /// block axis starts at the side that the tops of the letters point to. With `vertical-lr`
+    /// that is not where the lines start.
+    #[inline]
+    pub fn of_line_contents(self) -> Self {
+        if self.intersects(WritingMode::LINE_INVERTED) {
+            self.difference(WritingMode::VERTICAL_LR | WritingMode::LINE_INVERTED)
+        } else {
+            self
+        }
+    }
+
+    /// Added for Sanderling: whether the block axis starts at the bottoms of the letters.
+    #[inline]
+    pub fn is_line_inverted(&self) -> bool {
+        self.intersects(WritingMode::LINE_INVERTED)
+    }
+
     /// Returns the `horizontal-tb` value.
     pub fn horizontal_tb() -> Self {
         Self::empty()

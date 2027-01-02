@@ -1,0 +1,28 @@
+name: Update
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 * * * *"
+
+permissions:
+  contents: write
+
+concurrency: update
+
+jobs:
+  update:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Describe the newest version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(bash tools/latest.sh out)
+          cp out/homebrew/Casks/sanderling.rb Casks/sanderling.rb
+          git add Casks
+          git diff --cached --quiet && exit 0
+          git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -m "Sanderling $version"
+          git push

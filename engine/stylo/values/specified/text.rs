@@ -1616,6 +1616,34 @@ pub enum TextSizeAdjust {
     None,
 }
 
+/// Added for Sanderling: whether sizes that are keywords take part in animations.
+/// https://drafts.csswg.org/css-values-5/#interpolate-size
+#[allow(missing_docs)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Deserialize,
+    Eq,
+    FromPrimitive,
+    Hash,
+    MallocSizeOf,
+    Parse,
+    PartialEq,
+    Serialize,
+    SpecifiedValueInfo,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[repr(u8)]
+pub enum InterpolateSize {
+    NumericOnly,
+    AllowKeywords,
+}
+
 /// https://drafts.csswg.org/css-ruby/#ruby-align-property
 #[allow(missing_docs)]
 #[derive(

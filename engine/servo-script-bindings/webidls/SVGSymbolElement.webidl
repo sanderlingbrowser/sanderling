@@ -5,6 +5,7 @@
 // https://svgwg.org/svg2-draft/struct.html#InterfaceSVGSymbolElement
 [Exposed=Window]
 interface SVGSymbolElement : SVGGraphicsElement {
+  // From SVGFitToViewBox.
+  [SameObject] readonly attribute SVGAnimatedRect viewBox;
+  [SameObject] readonly attribute SVGAnimatedPreserveAspectRatio preserveAspectRatio;
 };
-
-//SVGSymbolElement includes SVGFitToViewBox;

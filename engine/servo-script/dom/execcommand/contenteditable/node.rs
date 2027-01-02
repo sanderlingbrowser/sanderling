@@ -11,7 +11,7 @@ use html5ever::local_name;
 use js::context::{JSContext, NoGC};
 use script_bindings::codegen::GenericBindings::RangeBinding::RangeMethods;
 use script_bindings::inheritance::Castable;
-use style::attr::parse_legacy_color;
+use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
 use style::values::specified::box_::DisplayOutside;
 
 use crate::dom::Document;
@@ -19,6 +19,7 @@ use crate::dom::abstractrange::bp_position;
 use crate::dom::bindings::codegen::Bindings::CharacterDataBinding::CharacterDataMethods;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLAnchorElementBinding::HTMLAnchorElementMethods;
+use crate::dom::bindings::codegen::Bindings::HTMLElementBinding::HTMLElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::inheritance::NodeTypeId;
@@ -26,7 +27,7 @@ use crate::dom::bindings::root::{DomRoot, DomSlice, UnrootedDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::characterdata::CharacterData;
 use crate::dom::element::{AdjacentPosition, Element};
-use crate::dom::execcommand::basecommand::{CommandName, CssPropertyName};
+use crate::dom::execcommand::basecommand::{CommandName, CssPropertyName, parse_css_color};
 use crate::dom::execcommand::commands::forecolor::serialize_to_simple_color;
 use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
 use crate::dom::html::htmlbrelement::HTMLBRElement;
@@ -167,8 +168,7 @@ where
         .GetSelection(cx)
         .expect("Must always have a selection");
     let active_range = selection
-        .active_range(cx)
-        .expect("Must always have an active range");
+        .expect_active_range(cx);
 
     // Selection is currently implemented as a live range (not great!), which means that
     // we need to record the old boundary point (container and offset) before actually
@@ -186,7 +186,10 @@ where
         unreachable!("Must always be able to move");
     }
 
-    let new_parent = node.GetParentNode().expect("Must always have a new parent");
+    // Sanderling: A script that ran while it moved can have taken it out again.
+    let Some(new_parent) = node.GetParentNode() else {
+        return;
+    };
     let new_index = node.index();
 
     let adjust_boundary_point = |mut container, mut offset, should_adjust: bool| {
@@ -250,7 +253,7 @@ pub(crate) fn is_allowed_child(child: NodeOrString, parent: NodeOrString) -> boo
     ) && child.as_node().is_some_and(|node| {
         // Note: cannot use `.and_then` here, since `downcast` would outlive its reference
         node.downcast::<Text>()
-            .is_some_and(|text| !text.data().bytes().all(|byte| byte == b' '))
+            .is_some_and(|text| !text.data().bytes().all(|byte| byte.is_ascii_whitespace()))
     }) {
         return false;
     }
@@ -446,8 +449,9 @@ pub(crate) fn split_the_parent<'a>(cx: &mut JSContext, node_list: &'a [&'a Node]
     if !first_child_is_in_node_list && last_child_is_in_node_list {
         // Step 6.1. For each node in node list, in reverse order,
         // insert node into the parent of original parent immediately after original parent, preserving ranges.
-        let next_of_original_parent = original_parent.GetNextSibling();
+        // Sanderling: Servo put all of them before what followed the parent, which reversed them.
         for node in node_list.iter().rev() {
+            let next_of_original_parent = original_parent.GetNextSibling();
             move_preserving_ranges(cx, node, |cx| {
                 parent_of_original_parent.InsertBefore(cx, node, next_of_original_parent.as_deref())
             });
@@ -920,6 +924,16 @@ pub(crate) fn restore_the_values(cx: &mut JSContext, values: Vec<RecordedValueAn
     }
 }
 
+/// Sanderling: What a node by itself, without its descendants, adds to a line.
+#[derive(PartialEq)]
+enum OnLine {
+    /// The start or end of a block, which ends the line too.
+    Break,
+    LineBreak,
+    Content,
+    Nothing,
+}
+
 impl HTMLBRElement {
     /// <https://w3c.github.io/editing/docs/execCommand/#extraneous-line-break>
     fn is_extraneous_line_break(&self, cx: &mut JSContext) -> bool {
@@ -933,12 +947,149 @@ impl HTMLBRElement {
         {
             return false;
         }
-        // TODO: Figure out what this actually makes it have no visual effect
-        !node.is_block_node(cx)
+        // Sanderling: Servo took every line break for one. It has no effect if it only ends the last
+        // line of a block, with something in that line.
+        if node.is_block_node(cx) {
+            return false;
+        }
+        let Some(root) = node
+            .ancestors()
+            .find(|ancestor| ancestor.is_editing_host() || ancestor.is_block_node(cx))
+        else {
+            return true;
+        };
+        for next in node.following_nodes(&root, ShadowIncluding::No) {
+            match next.on_line(cx) {
+                OnLine::Break => break,
+                OnLine::LineBreak | OnLine::Content => return false,
+                OnLine::Nothing => {},
+            }
+        }
+        !node.starts_line(cx, &root)
     }
 }
 
 impl Node {
+    fn on_line(&self, cx: &mut JSContext) -> OnLine {
+        if self.is::<HTMLBRElement>() {
+            OnLine::LineBreak
+        } else if self.is_block_node(cx) {
+            OnLine::Break
+        } else if self.is_atom(cx) ||
+            self.downcast::<Text>()
+                .is_some_and(|text| !text.is_whitespace_node(cx))
+        {
+            OnLine::Content
+        } else {
+            OnLine::Nothing
+        }
+    }
+
+    /// Whether nothing is before this node on its line, in the block `root`.
+    fn starts_line(&self, cx: &mut JSContext, root: &Node) -> bool {
+        let mut node = DomRoot::from_ref(self);
+        while *node != *root {
+            let Some(previous) = node.GetPreviousSibling() else {
+                let Some(parent) = node.GetParentNode() else {
+                    return true;
+                };
+                node = parent;
+                continue;
+            };
+            if let Some(ends) = previous.ends_a_line(cx) {
+                return ends;
+            }
+            node = previous;
+        }
+        true
+    }
+
+    /// Whether what comes after this node begins a line, or `None` if that depends on what is before
+    /// it, as there is nothing to see in it.
+    pub(crate) fn ends_a_line(&self, cx: &mut JSContext) -> Option<bool> {
+        match self.on_line(cx) {
+            OnLine::Break | OnLine::LineBreak => return Some(true),
+            OnLine::Content => return Some(self.ends_with_preserved_line_feed(cx)),
+            OnLine::Nothing => {},
+        }
+        let children: Vec<_> = self.children().collect();
+        children.iter().rev().find_map(|child| child.ends_a_line(cx))
+    }
+
+    fn ends_with_preserved_line_feed(&self, cx: &mut JSContext) -> bool {
+        self.downcast::<Text>()
+            .is_some_and(|text| text.data().ends_with('\n')) &&
+            self.preserves_line_feeds(cx)
+    }
+
+    pub(crate) fn preserves_line_feeds(&self, cx: &mut JSContext) -> bool {
+        self.GetParentElement()
+            .and_then(|parent| parent.style(cx))
+            .is_some_and(|style| {
+                style.get_inherited_text().white_space_collapse != WhiteSpaceCollapse::Collapse
+            })
+    }
+
+    /// Sanderling: Whether the place is at the start of a line in `root`, the block around it.
+    pub(crate) fn is_place_at_line_start(
+        &self,
+        cx: &mut JSContext,
+        offset: u32,
+        root: &Node,
+    ) -> bool {
+        if let Some(text) = self.downcast::<Text>() {
+            let before = offset.checked_sub(1).and_then(|last| text.code_unit(last));
+            return match before {
+                None => self.starts_line(cx, root),
+                Some('\n') => self.preserves_line_feeds(cx),
+                Some(_) => false,
+            };
+        }
+        // In such an element, the place counts as the one after it.
+        if self.is_atom(cx) {
+            return false;
+        }
+        let before = offset
+            .checked_sub(1)
+            .and_then(|last| self.children().nth(last as usize));
+        let Some(before) = before else {
+            return self.starts_line(cx, root);
+        };
+        match before.ends_a_line(cx) {
+            Some(ends) => ends,
+            None => before.starts_line(cx, root),
+        }
+    }
+
+    /// Sanderling: Whether this is deleted as a whole, as there is no text in it to edit: an
+    /// element that isn't editable, such as a name that is mentioned in a chat, or a control.
+    pub(crate) fn is_atom(&self, cx: &mut JSContext) -> bool {
+        let Some(element) = self.downcast::<Element>() else {
+            return false;
+        };
+        if self.is_block_node(cx) {
+            return false;
+        }
+        element
+            .downcast::<HTMLElement>()
+            .is_some_and(|element| element.ContentEditable().str() == "false") ||
+            matches!(
+                &**element.local_name(),
+                "img" |
+                    "audio" |
+                    "video" |
+                    "canvas" |
+                    "embed" |
+                    "iframe" |
+                    "input" |
+                    "meter" |
+                    "progress" |
+                    "select" |
+                    "svg" |
+                    "textarea"
+            )
+    }
+
     /// <https://w3c.github.io/editing/docs/execCommand/#push-down-values>
     pub(crate) fn push_down_values(
         &self,
@@ -1283,8 +1434,8 @@ impl Node {
                 // Step 10.5. If command is "foreColor", and new value is fully opaque with
                 // red, green, and blue components in the range 0 to 255:
                 CommandName::ForeColor => {
-                    if let Ok(legacy_color) = parse_legacy_color(&new_value.str()) &&
-                        legacy_color.alpha() == Some(OPAQUE)
+                    if let Some(color) = parse_css_color(new_value) &&
+                        color.alpha() == Some(OPAQUE)
                     {
                         // Step 10.5.1. Let new parent be the result of calling createElement("font") on the ownerDocument of node.
                         let new_font_element = document.create_element(cx, "font");
@@ -1293,7 +1444,7 @@ impl Node {
                         new_font_element.set_string_attribute(
                             cx,
                             &local_name!("color"),
-                            serialize_to_simple_color(legacy_color),
+                            serialize_to_simple_color(color),
                         );
                         new_parent = Some(new_font_element);
                     }
@@ -1556,7 +1707,8 @@ impl Node {
             return true;
         }
         // > or an img, or a br that is not an extraneous line break, or any node with a visible descendant;
-        if self.is::<HTMLImageElement>() {
+        // Sanderling: Other things without text can be seen as well, such as controls.
+        if self.is_atom(cx) {
             return true;
         }
         if self
@@ -1763,9 +1915,9 @@ impl Node {
 
     /// <https://w3c.github.io/editing/docs/execCommand/#normalize-sublists>
     pub(crate) fn normalize_sublists(&self, cx: &mut JSContext) {
-        let item_element = self
-            .downcast::<Element>()
-            .expect("item should be an element.");
+        let Some(item_element) = self.downcast::<Element>() else {
+            return;
+        };
 
         // Step 1. If item is not an li or it is not editable or its parent is not editable, abort these steps.
         if !self.is::<HTMLLIElement>() ||
@@ -1794,7 +1946,7 @@ impl Node {
                 (new_item.is_none() &&
                     child
                         .downcast::<Text>()
-                        .is_some_and(|text| text.data().bytes().all(|byte| byte == b' ')))
+                        .is_some_and(|text| text.data().bytes().all(|byte| byte.is_ascii_whitespace())))
             {
                 // Step 3.2.1. Set new item to null.
                 new_item = None;
@@ -1814,9 +1966,14 @@ impl Node {
             //             then insert new item into the parent of item immediately after item.
             if new_item.is_none() {
                 new_item = Some(self.owner_document().create_element(cx, "li"));
-                item_element
-                    .insert_adjacent(cx, AdjacentPosition::AfterEnd, &child)
-                    .expect("Insertion should always work here.");
+                // Sanderling: Servo inserted the child, and lost the new item with it.
+                if let Some(new_item) = &new_item {
+                    let _ = item_element.insert_adjacent(
+                        cx,
+                        AdjacentPosition::AfterEnd,
+                        new_item.upcast(),
+                    );
+                }
             }
 
             // Step 3.3.2. Insert child into new item as its first child, preserving ranges.
@@ -1926,13 +2083,27 @@ impl Node {
         true
     }
 
+    /// Sanderling: Whether the next thing to see after this node is a `<br>`.
+    fn precedes_br(&self, cx: &mut JSContext) -> bool {
+        let Some(root) = self.editing_host_of() else {
+            return false;
+        };
+        for next in self.following_nodes(&root, ShadowIncluding::No) {
+            match next.on_line(cx) {
+                OnLine::LineBreak => return true,
+                OnLine::Nothing => {},
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// <https://w3c.github.io/editing/docs/execCommand/#canonical-space-sequence>
     fn canonical_space_sequence(
         n: usize,
         non_breaking_start: bool,
         non_breaking_end: bool,
     ) -> String {
-        let mut n = n;
         // Step 1. If n is zero, return the empty string.
         if n == 0 {
             return String::new();
@@ -1945,37 +2116,20 @@ impl Node {
             // Step 3. If n is one, return a single non-breaking space (U+00A0).
             return "\u{00A0}".to_owned();
         }
-        // Step 4. Let buffer be the empty string.
-        let mut buffer = String::new();
-        // Step 5. If non-breaking start is true, let repeated pair be U+00A0 U+0020. Otherwise, let it be U+0020 U+00A0.
-        let repeated_pair = if non_breaking_start {
-            "\u{00A0}\u{0020}"
-        } else {
-            "\u{0020}\u{00A0}"
-        };
-        // Step 6. While n is greater than three, append repeated pair to buffer and subtract two from n.
-        while n > 3 {
-            buffer.push_str(repeated_pair);
-            n -= 2;
-        }
-        // Step 7. If n is three, append a three-code unit string to buffer depending on non-breaking start and non-breaking end:
-        if n == 3 {
-            buffer.push_str(match (non_breaking_start, non_breaking_end) {
-                (false, false) => "\u{0020}\u{00A0}\u{0020}",
-                (true, false) => "\u{00A0}\u{00A0}\u{0020}",
-                (false, true) => "\u{0020}\u{00A0}\u{00A0}",
-                (true, true) => "\u{00A0}\u{0020}\u{00A0}",
-            });
-        } else {
-            // Step 8. Otherwise, append a two-code unit string to buffer depending on non-breaking start and non-breaking end:
-            buffer.push_str(match (non_breaking_start, non_breaking_end) {
-                (false, false) | (true, false) => "\u{00A0}\u{0020}",
-                (false, true) => "\u{0020}\u{00A0}",
-                (true, true) => "\u{00A0}\u{00A0}",
-            });
-        }
-        // Step 9. Return buffer.
-        buffer
+        // Steps 4 to 9.
+        //
+        // Sanderling: The specification keeps the first space breaking where it can, and has special
+        // endings for two and three spaces. Chrome always begins with a non-breaking space and
+        // alternates, and that is what pages get to see everywhere else.
+        (0..n)
+            .map(|index| {
+                if index % 2 == 0 || (index + 1 == n && non_breaking_end) {
+                    '\u{00A0}'
+                } else {
+                    '\u{0020}'
+                }
+            })
+            .collect()
     }
 
     /// <https://w3c.github.io/editing/docs/execCommand/#canonicalize-whitespace>
@@ -2170,7 +2324,9 @@ impl Node {
         let replacement_whitespace = Node::canonical_space_sequence(
             length,
             start_offset == 0 && start_node.follows_a_line_break(cx),
-            end_offset == end_node.len() && end_node.precedes_a_line_break(cx),
+            // Sanderling: A space before a <br> can't be seen either.
+            end_offset == end_node.len() &&
+                (end_node.precedes_a_line_break(cx) || end_node.precedes_br(cx)),
         );
         let mut replacement_whitespace_chars = replacement_whitespace.chars();
         // Step 10. While (start node, start offset) is before (end node, end offset):
@@ -2473,14 +2629,22 @@ impl Node {
         //
         // Only in the case that a `<br>` is followed by nothing (whitespace or no nodes) leading immediately
         // to a block node, it is considered collapsed.
-        let editing_host = self.editing_host_of().expect("Must always be editable");
-        let root = self
+        // Sanderling: there is no editing host for a line break right after or before one.
+        let editing_host = self.editing_host_of();
+        let Some(root) = self
             .block_node_of(cx)
             // It could be that all ancestors up to and including the editing host are all inline. In that case
             // we should only consider up to the editing host, as it acts as the bounding box for considering
             // whether something is collapsed.
-            .filter(|block_node| editing_host.is_ancestor_of(block_node))
-            .unwrap_or(editing_host);
+            .filter(|block_node| {
+                editing_host
+                    .as_ref()
+                    .is_none_or(|editing_host| editing_host.is_ancestor_of(block_node))
+            })
+            .or_else(|| editing_host.clone())
+        else {
+            return false;
+        };
 
         for following in self.following_nodes(&root, ShadowIncluding::No) {
             if let Some(text) = following.downcast::<Text>() {

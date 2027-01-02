@@ -26,7 +26,9 @@ interface URL {
            attribute USVString hash;
 
   // https://w3c.github.io/FileAPI/#creating-revoking
+  [Exposed=(Window,DedicatedWorker,SharedWorker)]
   static DOMString createObjectURL((Blob or MediaSource) obj);
+  [Exposed=(Window,DedicatedWorker,SharedWorker)]
   static undefined revokeObjectURL(DOMString url);
 
   USVString toJSON();

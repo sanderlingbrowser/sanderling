@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<title>What's new in Sanderling</title>
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231f7480'/%3E%3Cpath d='M0 25q8-3 16 0t16 0v0a7 7 0 0 1-7 7H7a7 7 0 0 1-7-7z' fill='%23ecc98d'/%3E%3Cpath d='M3 16C8 12 12 10 16 9c2-4 9-5 10 0 0 7-4 12-10 12-6 0-10-2-13-5z' fill='%23fffdf8'/%3E%3Cpath d='M3 16C8 12 12 10 16 9c2-4 9-5 10 0-3 1-4 3-6 5-4 3-9 4-17 2z' fill='%23c8552b'/%3E%3Cpath d='M26 8l5 2-5 1z' fill='%230c2a30'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/page.css">
+<body>
+<header>
+  <div class="sun" aria-hidden="true"></div>
+  <div class="sea far" aria-hidden="true"></div>
+  <div class="sea near" aria-hidden="true"></div>
+  <div class="sand" aria-hidden="true"></div>
+  <div class="title">
+    <p id="version"></p>
+    <h1 id="headline"></h1>
+  </div>
+  <div class="track">
+    <p class="bubble">All fresh!</p>
+    <button id="bird" type="button" aria-label="Make the bird hop">
+      <svg class="leg back" viewBox="0 0 210 176" aria-hidden="true"><path d="M84 122L64 140L38 141"/></svg>
+      <svg class="leg front" viewBox="0 0 210 176" aria-hidden="true"><path d="M110 124L130 140L121 166L133 168"/></svg>
+      <svg viewBox="0 0 210 176" aria-hidden="true">
+        <defs><clipPath id="c"><path d="M14 90C42 73 72 56 104 52C113 32 131 22 149 24C166 26 175 38 173 53C176 92 154 127 112 128C74 129 38 114 14 90Z"/></clipPath></defs>
+        <g clip-path="url(#c)">
+          <path fill="#fffdf8" d="M0 87C28 89 44 92 62 94C96 99 122 87 140 66C156 52 172 47 200 41V140H0Z"/>
+          <path fill="#d3e2df" d="M0 90C60 122 140 122 180 62V140H0Z"/>
+          <path fill="#c8552b" d="M0 0H200V46C176 52 160 56 146 70C128 92 96 104 62 99C44 97 28 94 0 92Z"/>
+          <path fill="#a4401d" d="M104 52C100 72 80 90 40 96L62 99C96 104 128 92 146 70C136 60 122 53 104 52Z"/>
+        </g>
+        <path fill="#0c2a30" d="M4 88C34 90 62 88 92 78C82 98 54 106 34 99Z"/>
+        <path fill="#0c2a30" d="M172 41L203 51.5Q188 54 173 52.5Z"/>
+        <circle cx="153" cy="42" r="5" fill="#0c2a30"/><circle cx="154.8" cy="40.3" r="1.6" fill="#fff"/>
+      </svg>
+    </button>
+  </div>
+</header>
+<main>
+  <div id="news"></div>
+  <section id="share" aria-labelledby="share-title">
+    <h2 id="share-title">Tell your flock</h2>
+    <textarea id="blurb" rows="4" spellcheck="false" aria-label="A line to share"></textarea>
+    <div class="buttons">
+      <button id="copy" type="button" class="main">Copy</button>
+      <a id="x" class="button" target="_blank" rel="noopener noreferrer">Post on X</a>
+      <a id="bluesky" class="button" target="_blank" rel="noopener noreferrer">Post on Bluesky</a>
+    </div>
+    <p class="soft">Change it as you like. Nothing is sent until you post it there.</p>
+  </section>
+  <div id="skipped"></div>
+  <section id="earlier"></section>
+  <p class="soft end">This page opens once after an update. Settings, Updates turns that off.</p>
+</main>
+<p id="said" role="status"></p>
+<script src="/page.js"></script>
+</html>

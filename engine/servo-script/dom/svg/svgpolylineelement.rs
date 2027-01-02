@@ -8,16 +8,20 @@ use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix};
 use js::rust::HandleObject;
 
+use crate::dom::bindings::codegen::Bindings::SVGPolylineElementBinding::SVGPolylineElementMethods;
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::document::Document;
 use crate::dom::node::Node;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::svg::svggeometryelement::SVGGeometryElement;
+use crate::dom::svg::svgpointlist::SVGPointList;
 
 #[dom_struct]
 pub(crate) struct SVGPolylineElement {
     svggeometryelement: SVGGeometryElement,
+    points: MutNullableDom<SVGPointList>,
+    animated_points: MutNullableDom<SVGPointList>,
 }
 
 impl SVGPolylineElement {
@@ -28,6 +32,8 @@ impl SVGPolylineElement {
     ) -> SVGPolylineElement {
         SVGPolylineElement {
             svggeometryelement: SVGGeometryElement::new_inherited(local_name, prefix, document),
+            points: Default::default(),
+            animated_points: Default::default(),
         }
     }
 
@@ -46,6 +52,20 @@ impl SVGPolylineElement {
             document,
             proto,
         )
+    }
+}
+
+impl SVGPolylineElementMethods<crate::DomTypeHolder> for SVGPolylineElement {
+    /// <https://svgwg.org/svg2-draft/shapes.html#__svg__SVGAnimatedPoints__points>
+    fn Points(&self, cx: &mut js::context::JSContext) -> DomRoot<SVGPointList> {
+        self.points
+            .or_init(|| SVGPointList::new(cx, self.upcast(), false))
+    }
+
+    /// <https://svgwg.org/svg2-draft/shapes.html#__svg__SVGAnimatedPoints__animatedPoints>
+    fn AnimatedPoints(&self, cx: &mut js::context::JSContext) -> DomRoot<SVGPointList> {
+        self.animated_points
+            .or_init(|| SVGPointList::new(cx, self.upcast(), true))
     }
 }
 

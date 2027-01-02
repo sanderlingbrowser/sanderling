@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 
 use accesskit::{
-    Affine as AccesskitAffine, Node as AccesskitNode, NodeId, Rect as AccesskitRect, Role, Tree,
-    TreeId, TreeUpdate, Uuid as AccesskitUuid,
+    Affine as AccesskitAffine, Node as AccesskitNode, NodeId, Rect as AccesskitRect, Role, TreeId,
+    TreeInfo, TreeUpdate, Uuid as AccesskitUuid,
 };
 use dpi::PhysicalSize;
 use embedder_traits::{
@@ -20,19 +20,19 @@ use embedder_traits::{
 };
 use euclid::{Scale, Size2D};
 use image::RgbaImage;
-use log::debug;
+use log::{debug, warn};
 use paint_api::WebViewTrait;
 use paint_api::rendering_context::RenderingContext;
 use servo_base::Epoch;
 use servo_base::generic_channel::GenericSender;
-use servo_base::id::WebViewId;
+use servo_base::id::{PipelineId, WebViewId};
 use servo_config::pref;
 use servo_constellation_traits::{
     EmbedderToConstellationMessage, HistoryTraversalSource, SessionHistoryTraversalRequest,
     TraversalDirection,
 };
 use servo_geometry::DeviceIndependentPixel;
-use servo_url::ServoUrl;
+use servo_url::{ImmutableOrigin, ServoUrl};
 use style_traits::CSSPixel;
 use url::Url;
 use webrender_api::units::{DeviceIntRect, DevicePixel, DevicePoint, DeviceSize};
@@ -139,12 +139,16 @@ pub(crate) struct WebViewInner {
     focused: bool,
     animating: bool,
     cursor: Cursor,
+    /// Sanderling: while the mouse is on a scroll bar, the cursor that the page wants.
+    cursor_beside_bar: Option<Cursor>,
 
     /// The back / forward list of this WebView.
     back_forward_list: Vec<Url>,
 
     /// The current index in the back / forward list.
     back_forward_list_index: usize,
+    /// Sanderling: the accessibility tree of the document that [`WebView::url()`] is of.
+    url_accesskit_tree_id: Option<TreeId>,
 
     /// The current opened context menu.
     open_context_menu: Cell<Option<EmbedderControlId>>,
@@ -158,6 +162,7 @@ pub(crate) struct WebViewInner {
 impl Drop for WebViewInner {
     fn drop(&mut self) {
         net::written_pages::forget(self.id);
+        net::prepared::give_up(self.id);
         self.servo
             .constellation_proxy()
             .send(EmbedderToConstellationMessage::CloseWebView(self.id));
@@ -175,6 +180,11 @@ impl WebView {
         let id = WebViewId::new(painter_id);
         if let Some(html) = builder.html {
             net::written_pages::set(id, html);
+        }
+        if builder.prepared_from.is_some() &&
+            let Some(url) = &builder.url
+        {
+            net::prepared::begin(id, &ServoUrl::from_url(url.clone()));
         }
         let webview = Self(Rc::new(RefCell::new(WebViewInner {
             id,
@@ -204,8 +214,10 @@ impl WebView {
             focused: true,
             animating: false,
             cursor: Cursor::Pointer,
+            cursor_beside_bar: None,
             back_forward_list: Default::default(),
             back_forward_list_index: 0,
+            url_accesskit_tree_id: None,
             user_content_manager: builder.user_content_manager.clone(),
             open_context_menu: Default::default(),
             dropped_files: Vec::new(),
@@ -234,6 +246,7 @@ impl WebView {
             webview_id: webview.id(),
             viewport_details,
             user_content_manager_id,
+            prepared_from: builder.prepared_from,
         };
 
         // There are two possibilities here. Either the WebView is a new toplevel
@@ -255,6 +268,7 @@ impl WebView {
                     .constellation_proxy()
                     .send(EmbedderToConstellationMessage::NewWebView(
                         url.into(),
+                        builder.opener.take(),
                         new_webview_details,
                     ));
             },
@@ -450,6 +464,31 @@ impl WebView {
     }
 
     /// Whether or not this [`WebView`] currently has system focus.
+    /// Sanderling: whether a page loaded with [`WebViewBuilder::prepared`] may be opened. If not, the
+    /// link has to be followed in the ordinary way.
+    pub fn is_prepared_page_sound(&self) -> bool {
+        net::prepared::is_sound(self.id()) && storage::is_prepared_sound(self.id())
+    }
+
+    /// Sanderling: the user has opened the page that was loaded with [`WebViewBuilder::prepared`].
+    pub fn open_prepared(&self) {
+        net::prepared::open(self.id());
+        self.inner()
+            .servo
+            .constellation_proxy()
+            .send(EmbedderToConstellationMessage::OpenPrepared(self.id()));
+    }
+
+    /// Sanderling: the page is left for one in another webview, and is only kept for going back, or
+    /// it is not any more. `notify_left_pages_gone` tells when it can't be kept: then this webview is
+    /// of no use.
+    pub fn set_left(&self, is_left: bool) {
+        self.inner()
+            .servo
+            .constellation_proxy()
+            .send(EmbedderToConstellationMessage::SetWebViewLeft(self.id(), is_left));
+    }
+
     pub fn focused(&self) -> bool {
         self.inner().focused
     }
@@ -463,7 +502,32 @@ impl WebView {
         self.inner().cursor
     }
 
+    /// Sanderling: shows an arrow while the mouse is on a scroll bar, and then again what the page
+    /// wants.
+    pub(crate) fn set_mouse_on_scroll_bar(self, is_on_bar: bool) {
+        if is_on_bar {
+            let cursor = self.inner().cursor;
+            if self.inner().cursor_beside_bar.is_none() {
+                self.clone().change_cursor(Cursor::Default);
+                self.inner_mut().cursor_beside_bar = Some(cursor);
+            }
+        } else {
+            let cursor = self.inner_mut().cursor_beside_bar.take();
+            if let Some(cursor) = cursor {
+                self.change_cursor(cursor);
+            }
+        }
+    }
+
     pub(crate) fn set_cursor(self, new_value: Cursor) {
+        if let Some(cursor) = &mut self.inner_mut().cursor_beside_bar {
+            *cursor = new_value;
+            return;
+        }
+        self.change_cursor(new_value);
+    }
+
+    fn change_cursor(self, new_value: Cursor) {
         if self.inner().cursor == new_value {
             return;
         }
@@ -551,6 +615,15 @@ impl WebView {
         self.servo()
             .paint()
             .show_webview(self.id())
+            .expect("BUG: invalid WebView instance");
+    }
+
+    /// Sanderling: shows this [`WebView`] and hides another of the same [`RenderingContext`]. The page
+    /// of that stays in sight until this one has something to see.
+    pub fn show_in_place_of(&self, before: &WebView) {
+        self.servo()
+            .paint()
+            .replace_webview(before.id(), self.id())
             .expect("BUG: invalid WebView instance");
     }
 
@@ -728,6 +801,9 @@ impl WebView {
                 servo.event_loop_waker().wake();
             }
         } else {
+            if matches!(event.event, InputEvent::MouseLeftViewport(..)) {
+                servo.paint().mouse_left(webview_id);
+            }
             servo
                 .constellation_proxy()
                 .send(EmbedderToConstellationMessage::ForwardInputEvent(
@@ -867,9 +943,21 @@ impl WebView {
             .request_screenshot(self.id(), rect, Box::new(callback));
     }
 
-    pub(crate) fn set_history(self, new_back_forward_list: Vec<ServoUrl>, new_index: usize) {
+    /// Sanderling: the accessibility tree of the document that [`Self::url()`] is of. After a
+    /// navigation the tree of the page before stays until the new page has described itself.
+    pub fn url_accesskit_tree_id(&self) -> Option<TreeId> {
+        self.inner().url_accesskit_tree_id
+    }
+
+    pub(crate) fn set_history(
+        self,
+        pipeline_id: PipelineId,
+        new_back_forward_list: Vec<ServoUrl>,
+        new_index: usize,
+    ) {
         {
             let mut inner_mut = self.inner_mut();
+            inner_mut.url_accesskit_tree_id = Some(pipeline_id.into());
             inner_mut.back_forward_list_index = new_index;
             inner_mut.back_forward_list = new_back_forward_list
                 .into_iter()
@@ -966,7 +1054,7 @@ impl WebView {
                 })
             },
             EmbedderControlRequest::FilePicker { .. } => {
-                unreachable!("This message should be routed through the FileManagerThread")
+                return warn!("Files are asked for through the FileManagerThread");
             },
             EmbedderControlRequest::Tooltip(tooltip_request) => {
                 EmbedderControl::Tooltip(TooltipControl {
@@ -1105,7 +1193,7 @@ impl WebView {
             self.clone(),
             TreeUpdate {
                 nodes: vec![(root_node_id, root_node), (graft_node_id, graft_node)],
-                tree: Some(Tree {
+                tree: Some(TreeInfo {
                     root: root_node_id,
                     toolkit_name: None,
                     toolkit_version: None,
@@ -1129,7 +1217,7 @@ impl WebView {
             self.clone(),
             TreeUpdate {
                 nodes: vec![],
-                tree: Some(Tree {
+                tree: Some(TreeInfo {
                     root: root_node_id,
                     toolkit_name: None,
                     toolkit_version: None,
@@ -1141,6 +1229,12 @@ impl WebView {
     }
 
     pub(crate) fn process_accessibility_tree_update(&self, tree_update: TreeUpdate, epoch: Epoch) {
+        // Sanderling: from a page in a frame.
+        if epoch == Epoch::default() {
+            self.delegate()
+                .notify_accessibility_tree_update(self.clone(), tree_update);
+            return;
+        }
         if self
             .inner()
             .grafted_accesskit_tree_epoch
@@ -1208,6 +1302,13 @@ impl WebViewTrait for ServoRendererWebView {
         }
     }
 
+    fn set_mouse_on_scroll_bar(&self, is_on_bar: bool) {
+        if let Some(webview) = WebView::from_weak_handle(&self.weak_handle) {
+            let servo = &webview.inner().servo;
+            servo.add_pending_scroll_bar_visit(self.id, is_on_bar);
+        }
+    }
+
     fn notify_viewport_updated(&self) {
         if let Some(webview) = WebView::from_weak_handle(&self.weak_handle) {
             webview.note_accessibility_viewport_changed();
@@ -1223,6 +1324,7 @@ pub struct WebViewBuilder {
     url: Option<Url>,
     hidpi_scale_factor: Scale<f32, DeviceIndependentPixel, DevicePixel>,
     is_paper: bool,
+    prepared_from: Option<(WebViewId, ServoUrl)>,
     html: Option<String>,
     create_new_webview_responder: Option<AutomaticResponder<Option<NewWebViewDetails>>>,
     user_content_manager: Option<Rc<UserContentManager>>,
@@ -1230,6 +1332,8 @@ pub struct WebViewBuilder {
     #[cfg(feature = "gamepad")]
     gamepad_delegate: Option<Rc<dyn GamepadDelegate>>,
     geolocation_delegate: Option<Rc<dyn GeolocationDelegate>>,
+    /// Sanderling: who opens it, if not the user.
+    opener: Option<ImmutableOrigin>,
 }
 
 impl WebViewBuilder {
@@ -1244,6 +1348,7 @@ impl WebViewBuilder {
             url: None,
             hidpi_scale_factor: Scale::new(1.0),
             is_paper: false,
+            prepared_from: None,
             html: None,
             delegate: Rc::new(DefaultWebViewDelegate),
             create_new_webview_responder: None,
@@ -1252,6 +1357,7 @@ impl WebViewBuilder {
             #[cfg(feature = "gamepad")]
             gamepad_delegate: None,
             geolocation_delegate: None,
+            opener: None,
         }
     }
 
@@ -1287,9 +1393,32 @@ impl WebViewBuilder {
         self
     }
 
+    /// Sanderling: a site of this origin opens the page, and not the user. It gets only the cookies
+    /// that such a request may have.
+    pub fn opened_by(mut self, origin: ImmutableOrigin) -> Self {
+        self.opener = Some(origin);
+        self
+    }
+
     /// Sanderling: lay the page out for printing, with the styles for `print`.
     pub fn for_paper(mut self) -> Self {
         self.is_paper = true;
+        self
+    }
+
+    /// Sanderling: load the page before anybody has opened it. What it writes and sends waits for
+    /// [`WebView::open_prepared`], and is lost if the webview goes before. `from` is the page with the
+    /// link, which has to be of the same origin. With `tells_only_origin` the address of that page
+    /// stays between the user and the browser, as the page wants it.
+    pub fn prepared(mut self, from: &WebView, tells_only_origin: bool) -> Self {
+        self.prepared_from = from.url().map(|mut url| {
+            if tells_only_origin {
+                url.set_path("");
+                url.set_query(None);
+                url.set_fragment(None);
+            }
+            (from.id(), ServoUrl::from_url(url))
+        });
         self
     }
 

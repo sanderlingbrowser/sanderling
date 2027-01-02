@@ -9,16 +9,23 @@
 interface ServiceWorkerGlobalScope : WorkerGlobalScope {
   // A container for a list of Client objects that correspond to
   // browsing contexts (or shared workers) that are on the origin of this SW
-  //[SameObject] readonly attribute Clients clients;
-  //[SameObject] readonly attribute ServiceWorkerRegistration registration;
+  [SameObject] readonly attribute Clients clients;
+  [SameObject] readonly attribute ServiceWorkerRegistration registration;
+  [SameObject] readonly attribute ServiceWorker serviceWorker;
 
-  //[NewObject] Promise<void> skipWaiting();
+  [NewObject] Promise<undefined> skipWaiting();
 
-  //attribute EventHandler oninstall;
-  //attribute EventHandler onactivate;
-  //attribute EventHandler onfetch;
+  attribute EventHandler oninstall;
+  attribute EventHandler onactivate;
+  attribute EventHandler onfetch;
 
   // event
   attribute EventHandler onmessage; // event.source of the message events is Client object
   attribute EventHandler onmessageerror;
+};
+
+// https://notifications.spec.whatwg.org/#service-worker-api
+partial interface ServiceWorkerGlobalScope {
+  [Pref="dom_notification_enabled"] attribute EventHandler onnotificationclick;
+  [Pref="dom_notification_enabled"] attribute EventHandler onnotificationclose;
 };

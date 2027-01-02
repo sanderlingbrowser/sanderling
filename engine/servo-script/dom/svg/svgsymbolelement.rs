@@ -6,18 +6,24 @@ use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix};
+use js::context::JSContext;
 use js::rust::HandleObject;
 
+use crate::dom::bindings::codegen::Bindings::SVGSymbolElementBinding::SVGSymbolElementMethods;
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::document::Document;
 use crate::dom::node::Node;
 use crate::dom::node::virtualmethods::VirtualMethods;
+use crate::dom::svg::svganimatedpreserveaspectratio::SVGAnimatedPreserveAspectRatio;
+use crate::dom::svg::svganimatedrect::SVGAnimatedRect;
 use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
 
 #[dom_struct]
 pub(crate) struct SVGSymbolElement {
     svggraphicselement: SVGGraphicsElement,
+    view_box: MutNullableDom<SVGAnimatedRect>,
+    preserve_aspect_ratio: MutNullableDom<SVGAnimatedPreserveAspectRatio>,
 }
 
 impl SVGSymbolElement {
@@ -28,6 +34,8 @@ impl SVGSymbolElement {
     ) -> SVGSymbolElement {
         SVGSymbolElement {
             svggraphicselement: SVGGraphicsElement::new_inherited(local_name, prefix, document),
+            view_box: Default::default(),
+            preserve_aspect_ratio: Default::default(),
         }
     }
 
@@ -46,6 +54,20 @@ impl SVGSymbolElement {
             document,
             proto,
         )
+    }
+}
+
+impl SVGSymbolElementMethods<crate::DomTypeHolder> for SVGSymbolElement {
+    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGSymbolElement__viewBox>
+    fn ViewBox(&self, cx: &mut JSContext) -> DomRoot<SVGAnimatedRect> {
+        self.view_box
+            .or_init(|| SVGAnimatedRect::new(cx, self.upcast()))
+    }
+
+    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGSymbolElement__preserveAspectRatio>
+    fn PreserveAspectRatio(&self, cx: &mut JSContext) -> DomRoot<SVGAnimatedPreserveAspectRatio> {
+        self.preserve_aspect_ratio
+            .or_init(|| SVGAnimatedPreserveAspectRatio::new(cx, self.upcast()))
     }
 }
 

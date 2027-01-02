@@ -1,7 +1,7 @@
 //! The window of `--show`, where a person can watch what an agent does, help it by signing in, and
 //! stop it by closing the window.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::error::Error;
 use std::rc::Rc;
 use std::time::Duration;
@@ -9,8 +9,8 @@ use std::time::Duration;
 use sanderling::NAME;
 use sanderling::pop_ups::is_press;
 use servo::{
-    DevicePoint, InputEvent, MouseButtonAction, MouseButtonEvent, MouseLeftViewportEvent,
-    MouseMoveEvent, RenderingContext, WheelDelta, WheelEvent, WheelMode, WindowRenderingContext,
+    DevicePoint, InputEvent, InputEventId, MouseButtonAction, MouseButtonEvent, MouseLeftViewportEvent,
+    MouseMoveEvent, RenderingContext, WheelDelta, WheelEvent, WebView, WheelMode, WindowRenderingContext,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -21,13 +21,29 @@ use winit::platform::pump_events::EventLoopExtPumpEvents;
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::{Window, WindowId};
 
-use super::pages::Pages;
 use crate::browser::left_monitor_position;
 use crate::drawing::Failed;
 use crate::keys;
 
 /// How far one notch of the mouse wheel scrolls.
 const NOTCH: f64 = 100.0;
+
+/// What the window shows.
+pub trait Shown {
+    /// Who controls the page, for the title.
+    const WHO: &str;
+
+    fn page(&self) -> Option<WebView>;
+
+    fn is_frame_ready(&self) -> &Cell<bool>;
+
+    fn scale(&self) -> f32;
+
+    fn set_scale(&self, scale: f32);
+
+    /// The person has pressed or let go of something.
+    fn note_input(&self, _: InputEventId, _is_down: bool) {}
+}
 
 pub struct AgentWindow {
     event_loop: RefCell<EventLoop<()>>,
@@ -122,7 +138,7 @@ impl AgentWindow {
 
     /// Waits for something to happen, but not longer than `limit`, and hands it to the page.
     /// Returns whether the person has closed the window.
-    pub fn turn(&self, limit: Duration, pages: &Pages) -> bool {
+    pub fn turn(&self, limit: Duration, pages: &impl Shown) -> bool {
         let events = {
             let mut state = self.state.borrow_mut();
             let mut event_loop = self.event_loop.borrow_mut();
@@ -139,7 +155,7 @@ impl AgentWindow {
         is_closed
     }
 
-    fn handle(&self, event: WindowEvent, pages: &Pages) {
+    fn handle(&self, event: WindowEvent, pages: &impl Shown) {
         let mut state = self.state.borrow_mut();
         let page = pages.page();
         let input = match event {
@@ -149,14 +165,14 @@ impl AgentWindow {
                     if let Some(page) = page {
                         page.resize(size);
                     }
-                    pages.is_frame_ready.set(true);
+                    pages.is_frame_ready().set(true);
                 }
                 return;
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 return pages.set_scale(scale_factor as f32);
             }
-            WindowEvent::RedrawRequested => return pages.is_frame_ready.set(true),
+            WindowEvent::RedrawRequested => return pages.is_frame_ready().set(true),
             WindowEvent::ModifiersChanged(modifiers) => {
                 state.modifiers = modifiers.state();
                 return;
@@ -218,12 +234,13 @@ impl AgentWindow {
     }
 
     /// Draws the page, and says in the title whose window this is.
-    pub fn draw(&self, pages: &Pages) {
+    pub fn draw<S: Shown>(&self, pages: &S) {
         let page = pages.page();
         let name = page.as_ref().and_then(|page| page.page_title());
         // First, so that a long title of a page cannot push it out.
         let title = format!(
-            "{NAME} · an AI agent controls this window, close it to stop · {}",
+            "{NAME} · {} controls this window, close it to stop · {}",
+            S::WHO,
             name.unwrap_or_default().chars().take(80).collect::<String>()
         );
         let mut state = self.state.borrow_mut();
@@ -231,7 +248,7 @@ impl AgentWindow {
             self.window.set_title(&title);
             state.title = title;
         }
-        if !pages.is_frame_ready.take() || self.context.make_current().is_err() {
+        if !pages.is_frame_ready().take() || self.context.make_current().is_err() {
             return;
         }
         self.context.prepare_for_rendering();

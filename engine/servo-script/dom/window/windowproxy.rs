@@ -87,10 +87,11 @@ use crate::dom::document::Document;
 use crate::dom::element::Element;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::node::node::NodeTraits;
+use crate::dom::navigation::navigation::NavigateSource;
 use crate::dom::window::Window;
 use crate::event_loop::script_thread::{ScriptThread, with_script_thread};
 use crate::event_loop::script_window_proxies::ScriptWindowProxies;
-use crate::navigation::navigate;
+use crate::navigation::{navigate, navigate_elsewhere};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum WindowOpenType {
@@ -368,6 +369,7 @@ impl WindowProxy {
             sandboxing_flag_set,
         );
         load_data.is_initial_about_blank = true;
+        load_data.privacy_control = document.privacy_control();
         load_data.has_transient_activation = has_activation;
         let load_info = AuxiliaryWebViewCreationRequest {
             load_data: load_data.clone(),
@@ -389,6 +391,7 @@ impl WindowProxy {
                 theme: Cell::new(window.webview_theme()),
                 // WebViews start focused by default for now.
                 has_system_focus: Cell::new(true),
+                is_prepared: Cell::new(false),
             },
             parent_info: None,
             new_pipeline_id: response.new_pipeline_id,
@@ -586,16 +589,35 @@ impl WindowProxy {
             // Step 14. If targetNavigable is null, then return null.
             (None, _) => return Ok(None),
         };
-        let target_document = match chosen.document() {
-            Some(target_document) => target_document,
-            None => return Ok(None),
-        };
-        let target_window = target_document.window();
+        // Changed for Sanderling: the page that opens the window is the referrer. It was the target,
+        // so that a new window, which is empty at first, never had one.
         let referrer = if noreferrer {
             Referrer::NoReferrer
         } else {
-            target_window.as_global_scope().get_referrer()
+            source_document.global().get_referrer()
         };
+        let referrer_policy = if referrer_policy == ReferrerPolicy::EmptyString {
+            source_document.get_referrer_policy()
+        } else {
+            referrer_policy
+        };
+        let load_origin = LoadOrigin::Script(source_document.origin().snapshot());
+
+        // Changed for Sanderling: `target` can name a window that has gone to another site since,
+        // as pages do that open their sign-in window again. They got none back.
+        let Some(target_document) = chosen.document() else {
+            if let Some(url_record) = url_record {
+                let source_window = source_document.window();
+                let mut load_data =
+                    source_window.load_data_for_document(url_record, source_window.pipeline_id());
+                load_data.referrer = referrer;
+                load_data.referrer_policy = referrer_policy;
+                let history_handling = NavigationHistoryBehavior::Push;
+                navigate_elsewhere(&source_document, &chosen, history_handling, load_data);
+            }
+            return Ok((!noopener).then_some(chosen));
+        };
+        let target_window = target_document.window();
 
         // Step 15. If windowType is either "new and unrestricted" or "new with no opener":
         if matches!(
@@ -629,6 +651,7 @@ impl WindowProxy {
                 // FIXME: exceptionsEnabled not used.
                 let mut load_data =
                     target_window.load_data_for_document(url_record, source_document.pipeline_id());
+                load_data.load_origin = load_origin;
                 load_data.referrer = referrer;
                 load_data.referrer_policy = referrer_policy;
                 load_data.has_trustworthy_ancestor_origin = has_trustworthy_ancestor_origin;
@@ -639,6 +662,7 @@ impl WindowProxy {
                     NavigationHistoryBehavior::Replace,
                     false,
                     load_data,
+                    NavigateSource::default(),
                 );
             }
         } else {
@@ -649,6 +673,7 @@ impl WindowProxy {
             if let Some(url_record) = url_record {
                 let mut load_data =
                     target_window.load_data_for_document(url_record, target_window.pipeline_id());
+                load_data.load_origin = load_origin;
                 load_data.referrer = referrer;
                 load_data.referrer_policy = referrer_policy;
                 navigate(
@@ -657,6 +682,7 @@ impl WindowProxy {
                     NavigationHistoryBehavior::Push,
                     false,
                     load_data,
+                    NavigateSource::default(),
                 );
             }
         }
@@ -963,6 +989,11 @@ impl WindowProxy {
         })
     }
 
+    /// Added for Sanderling.
+    pub(crate) fn opener_id(&self) -> Option<BrowsingContextId> {
+        self.opener
+    }
+
     pub(crate) fn is_auxiliary(&self) -> bool {
         self.opener.is_some()
     }
@@ -1026,6 +1057,11 @@ impl WindowProxy {
         &self,
     ) -> Option<(OriginSnapshot, Vec<ImmutableOrigin>)> {
         let pipeline_id = self.currently_active()?;
+        // Sanderling: this thread knows it.
+        if let Some(document) = ScriptThread::find_document(pipeline_id) {
+            let ancestors = document.internal_ancestor_origin_objects_list().clone()?;
+            return Some((document.origin().snapshot(), ancestors));
+        }
         let (result_sender, result_receiver) = generic_channel::channel().unwrap();
         self.global()
             .script_to_constellation_chan()

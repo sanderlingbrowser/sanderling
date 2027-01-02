@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::Cell;
 use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -13,6 +14,7 @@ use layout_api::LayoutDamage;
 use malloc_size_of_derive::MallocSizeOf;
 use servo_arc::Arc as ServoArc;
 use style::Zero;
+use style::computed_value_flags::ComputedValueFlags;
 use style::computed_values::position::T as Position;
 use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
@@ -69,6 +71,10 @@ pub(crate) struct LayoutBoxBase {
 
     pub fragments: AtomicRefCell<Vec<Fragment>>,
     pub parent_box: Option<WeakLayoutBox>,
+
+    /// Sanderling: whether the lines of the container of this positioned box are perpendicular to
+    /// those of its parent.
+    pub is_container_turned: AtomicBool,
 }
 
 impl LayoutBoxBase {
@@ -86,6 +92,27 @@ impl LayoutBoxBase {
             subtree_size: AtomicUsize::default(),
             fragments: AtomicRefCell::default(),
             parent_box: None,
+            is_container_turned: AtomicBool::default(),
+        }
+    }
+
+    /// Sanderling: whether the lines in this box are perpendicular to those of its container.
+    pub(crate) fn is_orthogonal(&self) -> bool {
+        self.style
+            .flags
+            .contains(ComputedValueFlags::IS_ORTHOGONAL_TO_PARENT) !=
+            self.is_container_turned.load(Ordering::Relaxed)
+    }
+
+    /// Sanderling: a writing mode with the axes of the container, in which a box gets its sizes. It
+    /// says nothing about where these axes start.
+    pub(crate) fn writing_mode_of_sizes(&self) -> WritingMode {
+        if !self.is_orthogonal() {
+            self.style.writing_mode
+        } else if self.style.writing_mode.is_vertical() {
+            WritingMode::horizontal_tb()
+        } else {
+            WritingMode::WRITING_MODE_VERTICAL_RL
         }
     }
 
@@ -132,6 +159,10 @@ impl LayoutBoxBase {
 
         let mut result =
             layout_box.compute_inline_content_sizes_with_fixup(layout_context, constraint_space);
+        if layout_box.lays_out_contents_for_sizes() {
+            self.cached_layout_result_dirty
+                .store(true, Ordering::Relaxed);
+        }
         self.transfer_block_size(constraint_space, &mut result);
         *cache = Some(Box::new((
             constraint_space.maybe_quirky_block_size,
@@ -144,7 +175,7 @@ impl LayoutBoxBase {
     /// Added for Sanderling: the content sizes of a box with a preferred aspect ratio follow from its
     /// block size, if it has one. Like in other browsers, the box still has room for what is in it,
     /// unless `min-width` or `overflow` say otherwise.
-    fn transfer_block_size(
+    pub(crate) fn transfer_block_size(
         &self,
         constraint_space: &ConstraintSpace,
         result: &mut InlineContentSizesResult,
@@ -207,6 +238,12 @@ impl LayoutBoxBase {
         self.cached_layout_result_dirty
             .store(true, Ordering::Relaxed);
         *self.cached_inline_content_size.borrow_mut() = None;
+    }
+
+    /// Sanderling: the same for the layout alone, after its fragments have been cut up.
+    pub(crate) fn forget_layout_but_not_sizes(&self) {
+        self.cached_layout_result_dirty
+            .store(true, Ordering::Relaxed);
     }
 
     pub(crate) fn repair_style(&mut self, new_style: &ServoArc<ComputedValues>) {
@@ -309,16 +346,25 @@ impl LayoutBoxBase {
         if !cache.applicable_for_inline_size(containing_block_for_children.inline_size()) {
             return Err(None);
         }
-        if !cache.applicable_for_block_size(
+        if !cache.applicable_for_block_constraints(
             containing_block_for_children.maybe_quirky_block_size(),
             containing_block_for_children.size.has_quirky_block_size,
-        ) || !cache.applicable_for_fixed_block_size(fixed_block_size)
-        {
+            fixed_block_size,
+        ) {
             return Err(cache.content_block_size_under_default_constraint);
         }
 
         positioning_context.append(cache.positioning_context.clone());
-        Ok(cache.result.clone())
+        let mut result = cache.result.clone();
+        if let Some(fixed_block_size) = fixed_block_size &&
+            cache.block_size_dependence == BlockSizeDependence::ShrinkingOnly
+        {
+            // Sanderling: for a single-line column flex container reused at a taller fixed height
+            // (where `flex-shrink` does not activate and `flex-grow == 0`), `FlexContainer::layout`
+            // reports `container_main_size` as `content_block_size`.
+            result.content_block_size = fixed_block_size;
+        }
+        Ok(result)
     }
 
     pub(crate) fn cache_independent_formatting_context_layout(
@@ -332,6 +378,12 @@ impl LayoutBoxBase {
     ) {
         self.cached_layout_result_dirty
             .store(false, Ordering::Relaxed);
+        let recorded_dependence = take_last_layout_block_size_dependence(&self.style);
+        let block_size_dependence = if self.style.used_container_type().is_empty() {
+            recorded_dependence
+        } else {
+            BlockSizeDependence::Full
+        };
         let mut result_and_inputs = IndependentFormattingContextLayoutResultAndInputs {
             result: result.clone(),
             positioning_context: child_positioning_context.clone(),
@@ -339,13 +391,14 @@ impl LayoutBoxBase {
             content_block_size_under_default_constraint,
             has_fixed_block_size: fixed_block_size.is_some(),
             resolved_block_size,
+            block_size_dependence,
         };
         if content_block_size_under_default_constraint.is_none() &&
-            result_and_inputs.applicable_for_block_size(
+            result_and_inputs.applicable_for_block_constraints(
                 SizeConstraint::default(),
                 HasQuirkyBlockSize::default(),
-            ) &&
-            result_and_inputs.applicable_for_fixed_block_size(None)
+                None,
+            )
         {
             result_and_inputs.content_block_size_under_default_constraint =
                 Some(result.content_block_size);
@@ -353,6 +406,17 @@ impl LayoutBoxBase {
         *self.cached_layout_result.borrow_mut() = Some(
             LayoutResultAndInputs::IndependentFormattingContext(Box::new(result_and_inputs)),
         );
+    }
+
+    /// Sanderling: how the layout that is in the cache depends on the block size. Only says something
+    /// else than `Full` right after an independent formatting context was laid out.
+    pub(crate) fn block_size_dependence_of_cached_layout(&self) -> BlockSizeDependence {
+        match &*self.cached_layout_result.borrow() {
+            Some(LayoutResultAndInputs::IndependentFormattingContext(cache)) => {
+                cache.block_size_dependence
+            },
+            _ => BlockSizeDependence::Full,
+        }
     }
 
     pub(crate) fn cached_same_formatting_context_block_if_applicable(
@@ -497,6 +561,54 @@ pub(crate) struct IndependentFormattingContextLayoutResult {
     pub specific_layout_info: Option<SpecificLayoutInfo>,
 }
 
+/// Sanderling: refines `depends_on_block_constraints == true` so containers whose layout does not
+/// depend on `containing_block.block_size()` definiteness (no `%` block sizes, `%` gaps, `%`
+/// `flex-basis`, or children with `depends_on_block_constraints`) can still reuse their
+/// `ComputeSize` layout during `PerformLayout` when the final fixed block size matches.
+#[derive(Clone, Copy, Debug, Default, Eq, MallocSizeOf, PartialEq)]
+pub(crate) enum BlockSizeDependence {
+    /// May depend on both block size value and whether `containing_block.block_size()` is definite.
+    #[default]
+    Full,
+    /// Independent of `containing_block.block_size()` definiteness; only depends on the final
+    /// `fixed_block_size` matching `resolved_block_size`.
+    FixedSizeOnly,
+    /// Same as [`Self::FixedSizeOnly`], and also invariant when `fixed_block_size >= resolved_block_size`
+    /// (for example, a single-line start-aligned column flex container with `flex-grow: 0` and
+    /// default `flex-shrink: 1`, which only changes when shrunk below its content height).
+    ShrinkingOnly,
+}
+
+thread_local! {
+    /// Sanderling: side-channel from `FlexContainer::layout` / `TaffyContainer::layout` to the
+    /// immediately following `LayoutBoxBase::cache_independent_formatting_context_layout` call on
+    /// the same thread, keyed by the `ComputedValues` address so mismatched calls default to `Full`.
+    static LAST_LAYOUT_BLOCK_SIZE_DEPENDENCE: Cell<(usize, BlockSizeDependence)> =
+        const { Cell::new((0, BlockSizeDependence::Full)) };
+}
+
+#[inline]
+pub(crate) fn record_last_layout_block_size_dependence(
+    style: &ComputedValues,
+    dependence: BlockSizeDependence,
+) {
+    LAST_LAYOUT_BLOCK_SIZE_DEPENDENCE.with(|cell| {
+        cell.set((std::ptr::from_ref(style) as usize, dependence));
+    });
+}
+
+#[inline]
+fn take_last_layout_block_size_dependence(style: &ComputedValues) -> BlockSizeDependence {
+    LAST_LAYOUT_BLOCK_SIZE_DEPENDENCE.with(|cell| {
+        let (recorded_ptr, dependence) = cell.replace((0, BlockSizeDependence::Full));
+        if recorded_ptr == std::ptr::from_ref(style) as usize {
+            dependence
+        } else {
+            BlockSizeDependence::Full
+        }
+    })
+}
+
 /// A collection of layout inputs and a cached layout result for an IndependentFormattingContext for
 /// use in [`LayoutBoxBase`].
 #[derive(MallocSizeOf)]
@@ -527,6 +639,10 @@ pub(crate) struct IndependentFormattingContextLayoutResultAndInputs {
 
     /// Added for Sanderling: the block size of the box after this layout.
     resolved_block_size: Option<Au>,
+
+    /// Added for Sanderling: refined block-size dependence for flex/grid cache reuse across
+    /// `Indefinite -> Definite(resolved_block_size)` transitions.
+    block_size_dependence: BlockSizeDependence,
 }
 
 impl IndependentFormattingContextLayoutResultAndInputs {
@@ -547,20 +663,58 @@ impl IndependentFormattingContextLayoutResultAndInputs {
         self.containing_block_for_children_size.inline_size == inline_size
     }
 
+    /// Sanderling: combined block-constraint applicability check supporting `BlockSizeDependence`.
     #[inline]
-    fn applicable_for_block_size(
+    fn applicable_for_block_constraints(
         &self,
         maybe_quirky_block_size: SizeConstraint,
         has_quirky_block_size: HasQuirkyBlockSize,
+        fixed_block_size: Option<Au>,
     ) -> bool {
-        !self.result.depends_on_block_constraints ||
-            (self
-                .containing_block_for_children_size
-                .maybe_quirky_block_size ==
-                maybe_quirky_block_size &&
-                self.containing_block_for_children_size
-                    .has_quirky_block_size ==
-                    has_quirky_block_size)
+        if !self.result.depends_on_block_constraints {
+            return true;
+        }
+
+        if self
+            .containing_block_for_children_size
+            .maybe_quirky_block_size ==
+            maybe_quirky_block_size &&
+            self.containing_block_for_children_size
+                .has_quirky_block_size ==
+                has_quirky_block_size &&
+            self.applicable_for_fixed_block_size(fixed_block_size)
+        {
+            return true;
+        }
+
+        if has_quirky_block_size.0 ||
+            self.containing_block_for_children_size
+                .has_quirky_block_size
+                .0
+        {
+            return false;
+        }
+
+        let Some(resolved) = self.resolved_block_size else {
+            return false;
+        };
+
+        let Some(fixed) = fixed_block_size else {
+            return false;
+        };
+        // A flex item in a column often has its size from before as the least one.
+        let allows_fixed_size = match maybe_quirky_block_size {
+            SizeConstraint::Definite(size) => size == fixed,
+            SizeConstraint::MinMax(min, max) => {
+                min <= fixed && max.is_none_or(|max| fixed <= max)
+            },
+        };
+        allows_fixed_size &&
+            match self.block_size_dependence {
+                BlockSizeDependence::Full => false,
+                BlockSizeDependence::FixedSizeOnly => fixed == resolved,
+                BlockSizeDependence::ShrinkingOnly => fixed >= resolved,
+            }
     }
 }
 

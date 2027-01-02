@@ -24,7 +24,7 @@ use http::HeaderMap;
 use http::header::{self, HeaderName, HeaderValue};
 use log::{debug, trace, warn};
 use net_traits::cookie_context::CookieContext;
-use net_traits::request::{Origin, RequestBuilder, RequestMode};
+use net_traits::request::{CredentialsMode, Origin, RequestBuilder, RequestMode};
 use net_traits::{CookieSource, MessageData, WebSocketDomAction, WebSocketNetworkEvent};
 use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
 use servo_base::generic_channel::CallbackSetter;
@@ -39,12 +39,14 @@ use tungstenite::protocol::CloseFrame;
 use tungstenite::{ClientRequestBuilder, Message};
 
 use crate::async_runtime::spawn_task;
-use crate::connector::TlsConfig;
+use crate::connector::{Network, TlsConfig};
 use crate::cookie::ServoCookie;
 use crate::hosts::replace_host;
 use crate::proxy::{self, ProxyStream, Route};
+use crate::inspector::Talk;
 use crate::request_filter;
 use crate::http_loader::HttpState;
+
 
 /// Create a Request object for the initial HTTP request.
 /// This request contains `Origin`, `Sec-WebSocket-Protocol`, `Authorization`,
@@ -115,7 +117,9 @@ pub fn create_handshake_request(
     let mut cookie_jar = http_state.cookie_jar.write();
     cookie_jar.remove_expired_cookies_for_url(&request.url);
     let context = CookieContext::for_request_builder(&request);
-    if let Some(cookie_list) =
+    // Changed for Sanderling: the browser's own connections have none.
+    if request.credentials_mode != CredentialsMode::Omit &&
+        let Some(cookie_list) =
         cookie_jar.cookies_for_url(&request.url, CookieSource::HTTP, &context)
     {
         headers.insert("Cookie", HeaderValue::from_str(&cookie_list)?);
@@ -225,6 +229,54 @@ fn setup_dom_listener(
     receiver
 }
 
+/// Tells the page what the server has said. Returns false if it was the last word.
+fn pass_on(
+    msg: Message,
+    resource_event_sender: &ProfileGenericCallback<WebSocketNetworkEvent>,
+) -> bool {
+    match msg {
+        Message::Text(s) => {
+            let message = MessageData::Text(s.as_str().to_owned());
+            if let Err(e) = resource_event_sender
+                .send(WebSocketNetworkEvent::MessageReceived(message))
+            {
+                warn!("Error sending websocket notification: {:?}", e);
+                return false;
+            }
+        }
+
+        Message::Binary(v) => {
+            let message = MessageData::Binary(v.to_vec());
+            if let Err(e) = resource_event_sender
+                .send(WebSocketNetworkEvent::MessageReceived(message))
+            {
+                warn!("Error sending websocket notification: {:?}", e);
+                return false;
+            }
+        }
+
+        Message::Ping(_) | Message::Pong(_) => {}
+
+        Message::Close(frame) => {
+            let (reason, code) = match frame {
+                Some(frame) => (frame.reason, Some(frame.code.into())),
+                None => ("".into(), None),
+            };
+            debug!("Websocket connection closing due to ({:?}) {}", code, reason);
+            let _ = resource_event_sender.send(WebSocketNetworkEvent::Close(
+                code,
+                reason.to_string(),
+            ));
+            return false;
+        }
+
+        Message::Frame(_) => {
+            warn!("Unexpected websocket frame message");
+        }
+    }
+    true
+}
+
 /// Listen for WS events from the DOM and the network until one side
 /// closes the connection or an error occurs. Since this is an async
 /// function that uses the select operation, it will run as a task
@@ -233,6 +285,7 @@ async fn run_ws_loop(
     mut dom_receiver: UnboundedReceiver<DomMsg>,
     resource_event_sender: ProfileGenericCallback<WebSocketNetworkEvent>,
     mut stream: WebSocketStream<ClientStream<ProxyStream>>,
+    inspected: Talk,
 ) {
     loop {
         select! {
@@ -245,6 +298,7 @@ async fn run_ws_loop(
                 match dom_msg {
                     DomMsg::Abort => break,
                     DomMsg::Send(m) => {
+                        inspected.sent(&m);
                         if let Err(e) = stream.send(m).await {
                             warn!("error sending websocket message: {:?}", e);
                         }
@@ -276,49 +330,34 @@ async fn run_ws_loop(
                         break;
                     }
                 };
-                match msg {
-                    Message::Text(s) => {
-                        let message = MessageData::Text(s.as_str().to_owned());
-                        if let Err(e) = resource_event_sender
-                            .send(WebSocketNetworkEvent::MessageReceived(message))
-                        {
-                            warn!("Error sending websocket notification: {:?}", e);
-                            break;
-                        }
-                    }
-
-                    Message::Binary(v) => {
-                        let message = MessageData::Binary(v.to_vec());
-                        if let Err(e) = resource_event_sender
-                            .send(WebSocketNetworkEvent::MessageReceived(message))
-                        {
-                            warn!("Error sending websocket notification: {:?}", e);
-                            break;
-                        }
-                    }
-
-                    Message::Ping(_) | Message::Pong(_) => {}
-
-                    Message::Close(frame) => {
-                        let (reason, code) = match frame {
-                            Some(frame) => (frame.reason, Some(frame.code.into())),
-                            None => ("".into(), None),
-                        };
-                        debug!("Websocket connection closing due to ({:?}) {}", code, reason);
-                        let _ = resource_event_sender.send(WebSocketNetworkEvent::Close(
-                            code,
-                            reason.to_string(),
-                        ));
-                        break;
-                    }
-
-                    Message::Frame(_) => {
-                        warn!("Unexpected websocket frame message");
-                    }
+                inspected.heard(&msg);
+                if !pass_on(msg, &resource_event_sender) {
+                    break;
                 }
             }
         }
     }
+}
+
+/// Which address decides about the proxy. The scheme is that of a page by now, but there can be a
+/// proxy for WebSockets alone.
+fn way(request: &net_traits::request::Request) -> url::Url {
+    let url = request.url();
+    let mut way = url.as_url().clone();
+    let scheme = if url.is_secure_scheme() { "wss" } else { "ws" };
+    match way.set_scheme(scheme) {
+        Ok(()) => way,
+        Err(()) => request.original_url().into_url(),
+    }
+}
+
+/// The address that the server hears.
+fn address(request: &net_traits::request::Request) -> ServoUrl {
+    let mut address = request.original_url();
+    if address.scheme() == "ws" && request.url().scheme() == "https" {
+        address.as_mut_url().set_scheme("wss").unwrap();
+    }
+    address
 }
 
 async fn connect_directly(domain: &str, port: u16) -> std::io::Result<ProxyStream> {
@@ -357,18 +396,64 @@ pub(crate) async fn start_websocket(
         .port_or_known_default()
         .ok_or_else(|| Error::Url(UrlError::UnableToConnect("Unknown port".into())))?;
 
+    if let Network::Apart(network) = &*http_state.client {
+        let open = async {
+            let routes = proxy::routes(&way(client)).await?;
+            let headers = &client.headers;
+            let place = (domain.to_string(), port);
+            network.talk(&routes, address(client).to_string(), place, headers).await
+        };
+        let (mut talk, response) = select! {
+            biased;
+            _ = dom_receiver.recv() => return Err(Error::ConnectionClosed),
+            result = open => match result {
+                Ok((response, talk)) => (talk, response),
+                Err(error) => return Err(Error::Io(std::io::Error::other(error))),
+            },
+        };
+        let context = CookieContext::for_request(client);
+        let protocol_in_use =
+            process_ws_response(&http_state, &response, &url, protocols, &context)?;
+        let established = WebSocketNetworkEvent::ConnectionEstablished { protocol_in_use };
+        let inspected = Talk::new(client);
+        if !initiated_close.load(Ordering::SeqCst) &&
+            resource_event_sender.send(established).is_ok()
+        {
+            spawn_task(async move {
+                loop {
+                    select! {
+                        said = dom_receiver.recv() => match said {
+                            None | Some(DomMsg::Abort) => break,
+                            Some(DomMsg::Send(message)) => {
+                                inspected.sent(&message);
+                                talk.say(message);
+                            },
+                            Some(DomMsg::Close(frame)) => talk.close(frame),
+                        },
+                        heard = talk.hear() => {
+                            let Some(message) = heard else {
+                                warn!("Error in WebSocket communication");
+                                let _ = resource_event_sender.send(WebSocketNetworkEvent::Fail);
+                                break;
+                            };
+                            inspected.heard(&message);
+                            if !pass_on(message, &resource_event_sender) {
+                                break;
+                            }
+                        },
+                    }
+                }
+            });
+        }
+        return Ok(response);
+    }
+
     // Race the entire connection attempt (including DNS, TCP and TLS) against
     // cancellation, so a stalled handshake cannot retain the DOM callback.
     let connection = async {
         // Sanderling: only to addresses that the embedder's filter allows.
         let domain = domain.to_string();
-        // The scheme is that of a page by now, but there can be a proxy for WebSockets alone.
-        let mut way = url.as_url().clone();
-        let scheme = if url.is_secure_scheme() { "wss" } else { "ws" };
-        if way.set_scheme(scheme).is_err() {
-            way = client.original_url().into_url();
-        }
-        let routes = proxy::routes(&way).await.map_err(|error| Error::Io(std::io::Error::other(error)))?;
+        let routes = proxy::routes(&way(client)).await.map_err(|error| Error::Io(std::io::Error::other(error)))?;
         let mut result = Err(Error::Url(UrlError::UnableToConnect("no way".into())));
         for route in proxy::in_order(&routes) {
             result = match route {
@@ -390,10 +475,7 @@ pub(crate) async fn start_websocket(
         let connector = TlsConnector::from(Arc::new(tls_config));
 
         // TODO(pylbrecht): move request conversion to a separate function
-        let mut original_url = client.original_url();
-        if original_url.scheme() == "ws" && url.scheme() == "https" {
-            original_url.as_mut_url().set_scheme("wss").unwrap();
-        }
+        let original_url = address(client);
         let mut builder =
             ClientRequestBuilder::new(original_url.as_str().parse().expect("unable to parse URI"));
         for (key, value) in client.headers.iter() {
@@ -419,6 +501,7 @@ pub(crate) async fn start_websocket(
     let protocol_in_use =
         process_ws_response(&http_state, &response, &url, protocols, &context)?;
 
+    let inspected = Talk::new(client);
     if !initiated_close.load(Ordering::SeqCst) {
         if resource_event_sender
             .send(WebSocketNetworkEvent::ConnectionEstablished { protocol_in_use })
@@ -428,7 +511,7 @@ pub(crate) async fn start_websocket(
         }
 
         trace!("about to start ws loop for {}", url);
-        spawn_task(run_ws_loop(dom_receiver, resource_event_sender, stream));
+        spawn_task(run_ws_loop(dom_receiver, resource_event_sender, stream, inspected));
     } else {
         trace!("client closed connection for {}, not running loop", url);
     }

@@ -199,11 +199,9 @@ impl HitTestingScene {
         clip_tree_builder: &ClipTreeBuilder,
         interners: &Interners,
     ) {
-        if clip_node_id == ClipNodeId::NONE {
-            return;
-        }
-
-        if !self.clip_nodes.contains_key(&clip_node_id) {
+        // Sanderling: a loop.
+        let mut clip_node_id = clip_node_id;
+        while clip_node_id != ClipNodeId::NONE && !self.clip_nodes.contains_key(&clip_node_id) {
             let src_clip_node = clip_tree_builder.get_node(clip_node_id);
             let clip_item = &interners.clip[src_clip_node.handle];
 
@@ -222,11 +220,7 @@ impl HitTestingScene {
 
             self.clip_nodes.insert(clip_node_id, clip_node);
 
-            self.add_clip_node(
-                src_clip_node.parent,
-                clip_tree_builder,
-                interners,
-            );
+            clip_node_id = src_clip_node.parent;
         }
     }
 

@@ -13,6 +13,7 @@ use crate::values::computed::position::TryTacticAdjustment;
 use crate::values::generics::Optional;
 use crate::values::generics::box_::PositionProperty;
 use crate::values::generics::position::TreeScoped;
+use crate::typed_om::ToTyped;
 use cssparser::Parser;
 use std::fmt::Write;
 use style_derive::Animate;
@@ -130,6 +131,87 @@ impl<LengthPercentage: Parse> Parse for LengthPercentageOrAuto<LengthPercentage>
     }
 }
 
+/// The basis of a `calc-size()`, without the lengths: those are resolved when parsing, see
+/// [`GenericCalcSize`].
+/// <https://drafts.csswg.org/css-values-5/#calc-size>
+#[allow(missing_docs)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    MallocSizeOf,
+    PartialEq,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+)]
+#[repr(u8)]
+pub enum CalcSizeBasis {
+    Any,
+    Auto,
+    MaxContent,
+    MinContent,
+    FitContent,
+    Stretch,
+}
+
+/// Added for Sanderling: `calc-size(<basis>, <calc-sum>)`, for sums which are linear in `size`. That
+/// is all that a transition from or to a keyword needs. `factor` is zero if the basis is `any`.
+#[derive(Clone, Debug, MallocSizeOf, PartialEq, ToComputedValue, ToResolvedValue, ToShmem)]
+#[repr(C)]
+pub struct GenericCalcSize<LengthPercent> {
+    /// What `size` stands for.
+    pub basis: CalcSizeBasis,
+    /// The number by which `size` is multiplied.
+    pub factor: crate::values::CSSFloat,
+    /// The amount that is added to it.
+    pub offset: LengthPercent,
+}
+
+impl<LengthPercent> ToTyped for GenericCalcSize<LengthPercent> {}
+
+impl<LengthPercent: ToCss> ToCss for GenericCalcSize<LengthPercent> {
+    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> std::fmt::Result
+    where
+        W: Write,
+    {
+        dest.write_str("calc-size(")?;
+        self.basis.to_css(dest)?;
+        dest.write_str(", ")?;
+        let has_size = self.factor != 0.;
+        let offset = self.offset.to_css_string();
+        let has_offset = !has_size || offset != "0px";
+        if has_offset {
+            let sum = offset
+                .strip_prefix("calc(")
+                .and_then(|offset| offset.strip_suffix(')'));
+            dest.write_str(sum.unwrap_or(&offset))?;
+        }
+        if has_size {
+            if has_offset {
+                dest.write_str(" + ")?;
+            }
+            if self.factor == 1. {
+                dest.write_str("size")?;
+            } else {
+                if has_offset {
+                    dest.write_char('(')?;
+                }
+                self.factor.to_css(dest)?;
+                dest.write_str(" * size")?;
+                if has_offset {
+                    dest.write_char(')')?;
+                }
+            }
+        }
+        dest.write_char(')')
+    }
+}
+
+pub use self::GenericCalcSize as CalcSize;
+
 /// A generic value for the `width`, `height`, `min-width`, or `min-height` property.
 ///
 /// Unlike `max-width` or `max-height` properties, a Size can be `auto`,
@@ -138,13 +220,11 @@ impl<LengthPercentage: Parse> Parse for LengthPercentageOrAuto<LengthPercentage>
 /// Note that it only accepts non-negative values.
 #[allow(missing_docs)]
 #[derive(
-    Animate,
     ComputeSquaredDistance,
     Clone,
     Debug,
     MallocSizeOf,
     PartialEq,
-    ToAnimatedValue,
     ToAnimatedZero,
     ToComputedValue,
     ToCss,
@@ -153,7 +233,7 @@ impl<LengthPercentage: Parse> Parse for LengthPercentageOrAuto<LengthPercentage>
     ToTyped,
 )]
 #[repr(C, u8)]
-pub enum GenericSize<LengthPercent> {
+pub enum GenericSize<LengthPercent, Offset> {
     LengthPercentage(LengthPercent),
     Auto,
     #[animation(error)]
@@ -172,11 +252,18 @@ pub enum GenericSize<LengthPercent> {
     #[animation(error)]
     #[css(function = "fit-content")]
     FitContentFunction(LengthPercent),
+    /// Added for Sanderling: `stretch(<length-percentage>)`.
+    #[animation(error)]
+    #[css(function = "stretch")]
+    StretchFunction(LengthPercent),
+    /// Added for Sanderling: `calc-size()`.
+    #[animation(error)]
+    CalcSize(Box<GenericCalcSize<Offset>>),
     AnchorSizeFunction(Box<GenericAnchorSizeFunction<Self>>),
     AnchorContainingCalcFunction(LengthPercent),
 }
 
-impl<LengthPercent> SpecifiedValueInfo for GenericSize<LengthPercent>
+impl<LengthPercent, Offset> SpecifiedValueInfo for GenericSize<LengthPercent, Offset>
 where
     LengthPercent: SpecifiedValueInfo,
 {
@@ -205,7 +292,7 @@ where
 
 pub use self::GenericSize as Size;
 
-impl<LengthPercentage> Size<LengthPercentage> {
+impl<LengthPercentage, Offset> Size<LengthPercentage, Offset> {
     /// `auto` value.
     #[inline]
     pub fn auto() -> Self {
@@ -222,13 +309,11 @@ impl<LengthPercentage> Size<LengthPercentage> {
 /// A generic value for the `max-width` or `max-height` property.
 #[allow(missing_docs)]
 #[derive(
-    Animate,
     Clone,
     ComputeSquaredDistance,
     Debug,
     MallocSizeOf,
     PartialEq,
-    ToAnimatedValue,
     ToAnimatedZero,
     ToComputedValue,
     ToCss,
@@ -237,7 +322,7 @@ impl<LengthPercentage> Size<LengthPercentage> {
     ToTyped,
 )]
 #[repr(C, u8)]
-pub enum GenericMaxSize<LengthPercent> {
+pub enum GenericMaxSize<LengthPercent, Offset> {
     LengthPercentage(LengthPercent),
     None,
     #[animation(error)]
@@ -256,11 +341,18 @@ pub enum GenericMaxSize<LengthPercent> {
     #[animation(error)]
     #[css(function = "fit-content")]
     FitContentFunction(LengthPercent),
+    /// Added for Sanderling: `stretch(<length-percentage>)`.
+    #[animation(error)]
+    #[css(function = "stretch")]
+    StretchFunction(LengthPercent),
+    /// Added for Sanderling: `calc-size()`.
+    #[animation(error)]
+    CalcSize(Box<GenericCalcSize<Offset>>),
     AnchorSizeFunction(Box<GenericAnchorSizeFunction<Self>>),
     AnchorContainingCalcFunction(LengthPercent),
 }
 
-impl<LP> SpecifiedValueInfo for GenericMaxSize<LP>
+impl<LP, Offset> SpecifiedValueInfo for GenericMaxSize<LP, Offset>
 where
     LP: SpecifiedValueInfo,
 {
@@ -287,7 +379,7 @@ where
 
 pub use self::GenericMaxSize as MaxSize;
 
-impl<LengthPercentage> MaxSize<LengthPercentage> {
+impl<LengthPercentage, Offset> MaxSize<LengthPercentage, Offset> {
     /// `none` value.
     #[inline]
     pub fn none() -> Self {

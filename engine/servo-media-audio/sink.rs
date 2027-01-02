@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use malloc_size_of_derive::MallocSizeOf;
 use std::sync::mpsc::Sender;
 
 use servo_media_streams::MediaSocket;
@@ -17,6 +18,18 @@ pub enum AudioSinkError {
     BufferPushFailed,
     /// Could not move to a different state.
     StateChangeFailed,
+}
+
+/// Sanderling: where sound goes.
+#[derive(Clone, Debug, Default, Eq, MallocSizeOf, PartialEq)]
+pub enum Speaker {
+    /// Whatever the user has chosen for the whole computer.
+    #[default]
+    Default,
+    /// It is not heard at all.
+    Nobody,
+    /// By the name that pages have for it.
+    Named(String),
 }
 
 pub trait AudioSink: Send {
@@ -36,6 +49,8 @@ pub trait AudioSink: Send {
     fn has_enough_data(&self) -> bool;
     fn push_data(&self, chunk: Chunk) -> Result<(), AudioSinkError>;
     fn set_eos_callback(&self, callback: SinkEosCallback);
+    /// Sanderling: where the sound goes from now on.
+    fn set_speaker(&self, _speaker: Speaker) {}
     /// Sanderling: calls this once the device takes sound, or is not going to. Some take a while.
     fn when_started(&self, callback: SinkStartedCallback) {
         callback();

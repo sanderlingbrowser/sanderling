@@ -1,0 +1,118 @@
+{
+  "title": "Animal cell",
+  "about": "The smallest living part of an animal. Each of the little organs in it, the organelles, has a job of its own.",
+  "simplified": "The upper half is cut away. Real cells are far more crowded, come in many shapes, and have hundreds of mitochondria and millions of ribosomes. The colors are only there to tell parts apart.",
+  "parts": [
+    {
+      "name": "Cell membrane", "color": "#e58fa0", "apart": [0, -1.0, 0],
+      "note": "A thin double layer of fat molecules. It decides what gets in and out.",
+      "shapes": [{"shape": "ball", "size": [1.8, 1.45, 1.8], "wall": 0.07, "cut": 180, "turn": [-90, 0, 0]}]
+    },
+    {
+      "name": "Cytoplasm", "color": "#f6d5c3", "finish": "matte", "apart": [0, -0.4, 0],
+      "note": "Everything between the membrane and the nucleus. Its watery part, the cytosol, is where many reactions happen.",
+      "shapes": [{"shape": "ball", "size": [1.72, 1.37, 1.72], "cut": 180, "turn": [-90, 0, 0]}]
+    },
+    {
+      "name": "Nucleus", "color": "#7d5bb5", "apart": [0, 0.9, 0],
+      "note": "Keeps the DNA. Its envelope has pores, through which copies of the instructions leave.",
+      "shapes": [
+        {"shape": "ball", "radius": 0.6, "wall": 0.05, "cut": 120, "at": [-0.3, 0.1, 0], "turn": [-38, 0, 0]},
+        {"shape": "ball", "radius": 0.52, "wall": 0.03, "cut": 120, "at": [-0.3, 0.1, 0], "turn": [-38, 0, 0]}
+      ]
+    },
+    {
+      "name": "Chromatin", "color": "#4fb3a9", "apart": [0, 1.5, 0],
+      "note": "DNA wound around proteins. Before the cell divides, it is packed into chromosomes.",
+      "shapes": [
+        {"shape": "tube", "radius": 0.022, "at": [-0.3, 0.1, 0], "points": [[-0.36, 0.05, 0.1], [-0.2, 0.25, 0.2], [-0.28, 0.3, -0.05], [-0.1, 0.38, 0.12], [0.05, 0.28, -0.1], [0.12, 0.38, 0.14], [0.28, 0.22, 0], [0.2, 0.1, 0.3], [0.36, 0.02, 0.12]]},
+        {"shape": "tube", "radius": 0.022, "at": [-0.3, 0.1, 0], "points": [[-0.3, -0.15, 0.28], [-0.36, 0.02, 0.24], [-0.22, 0.02, 0.38], [-0.14, 0.18, 0.34], [0, 0.12, 0.42], [0.1, 0.24, 0.3], [0.24, 0, 0.36], [0.3, -0.12, 0.26]]}
+      ]
+    },
+    {
+      "name": "Nucleolus", "color": "#3d2a6b", "apart": [0, 1.2, 0],
+      "note": "The darker spot in the nucleus. It makes the parts of ribosomes.",
+      "shapes": [{"shape": "ball", "radius": 0.19, "at": [-0.28, 0.12, 0.08]}]
+    },
+    {
+      "name": "Rough endoplasmic reticulum", "color": "#4a86c9", "apart": [-1.0, 0.8, -0.6],
+      "note": "Folded sheets that carry ribosomes on the outside. Proteins for the membrane and for export are made here.",
+      "at": [-0.3, 0, 0], "turn": [0, 45, 0],
+      "shapes": [
+        {"shape": "turned", "wall": 0.045, "cut": 190, "profile": [[0.76, 0.24], [0.76, -0.1]]},
+        {"shape": "turned", "wall": 0.045, "cut": 205, "profile": [[0.89, 0.21], [0.89, -0.1]]},
+        {"shape": "turned", "wall": 0.045, "cut": 220, "profile": [[1.02, 0.17], [1.02, -0.1]]},
+        {"shape": "ball", "radius": 0.025, "at": [0, 0.14, 1.03], "copies": {"count": 22, "cut": 224}},
+        {"shape": "ball", "radius": 0.025, "at": [0, 0.05, 1.03], "copies": {"count": 26, "cut": 222}},
+        {"shape": "ball", "radius": 0.025, "at": [0, 0.24, 0.87], "copies": {"count": 22, "cut": 208}},
+        {"shape": "ball", "radius": 0.025, "at": [0, 0.27, 0.74], "copies": {"count": 20, "cut": 194}}
+      ]
+    },
+    {
+      "name": "Smooth endoplasmic reticulum", "color": "#67b7dc", "apart": [-0.3, 0.8, 0.9],
+      "note": "A net of tubes without ribosomes. It makes fats and breaks down poisons.",
+      "shapes": [
+        {"shape": "tube", "radius": 0.05, "points": [[-1.25, 0.06, 0.45], [-1.1, 0.1, 0.62], [-1.15, 0.06, 0.8], [-0.95, 0.1, 0.82], [-0.85, 0.06, 1.0], [-0.65, 0.1, 0.95], [-0.5, 0.06, 1.12]]},
+        {"shape": "tube", "radius": 0.05, "points": [[-1.05, 0.1, 0.5], [-0.95, 0.06, 0.68], [-0.75, 0.1, 0.75], [-0.72, 0.06, 0.95], [-0.5, 0.1, 0.92], [-0.35, 0.06, 1.05]]},
+        {"shape": "tube", "radius": 0.045, "points": [[-1.1, 0.1, 0.62], [-0.97, 0.13, 0.68]]},
+        {"shape": "tube", "radius": 0.045, "points": [[-0.85, 0.06, 1.0], [-0.72, 0.1, 0.95]]}
+      ]
+    },
+    {
+      "name": "Golgi apparatus", "color": "#f0a63a", "apart": [1.0, 0.9, 0.6],
+      "note": "A stack of flat sacs. It finishes proteins, sorts them, and sends them on in little bubbles.",
+      "at": [0.72, 0.06, 0.62], "turn": [0, 40, 0],
+      "shapes": [
+        {"shape": "flat", "curved": true, "depth": 0.3, "turn": [90, 0, 0], "outline": [[-0.42, 0.12], [-0.2, 0.0], [0, -0.03], [0.2, 0.0], [0.42, 0.12], [0.44, 0.07], [0.2, -0.06], [0, -0.09], [-0.2, -0.06], [-0.44, 0.07]], "copies": {"count": 4, "step": [0, 0, 0.11]}},
+        {"shape": "ball", "radius": 0.05, "at": [-0.5, 0.02, 0.1]},
+        {"shape": "ball", "radius": 0.06, "at": [0.52, 0.02, 0.2]},
+        {"shape": "ball", "radius": 0.045, "at": [0.1, 0.05, 0.56]},
+        {"shape": "ball", "radius": 0.055, "at": [-0.18, 0.05, 0.6]}
+      ]
+    },
+    {
+      "name": "Mitochondria", "color": "#d9552f", "apart": [0.9, 1.0, -0.5],
+      "note": "They turn sugar and oxygen into ATP, which powers the cell. They have DNA of their own.",
+      "shapes": [
+        {"shape": "ball", "size": [0.3, 0.14, 0.14], "wall": 0.022, "cut": 150, "at": [0.85, 0.1, -0.35], "turn": [-90, 25, 0]},
+        {"shape": "ball", "size": [0.27, 0.13, 0.13], "wall": 0.022, "cut": 150, "at": [0.45, 0.1, -1.05], "turn": [-90, -35, 0]},
+        {"shape": "ball", "size": [0.27, 0.13, 0.13], "wall": 0.022, "cut": 150, "at": [0.1, 0.1, 1.2], "turn": [-90, 10, 0]},
+        {"shape": "ball", "size": [0.26, 0.13, 0.13], "wall": 0.022, "cut": 150, "at": [1.35, 0.1, 0.15], "turn": [-90, 80, 0]}
+      ]
+    },
+    {
+      "name": "Cristae", "color": "#ffc27a", "apart": [0.9, 1.3, -0.5],
+      "note": "The folded inner membrane of a mitochondrion. More folds mean more room for making ATP.",
+      "shapes": [
+        {"shape": "tube", "radius": 0.018, "at": [0.85, 0.1, -0.35], "turn": [0, 25, 0], "points": [[-0.22, 0, 0], [-0.17, 0, 0.08], [-0.12, 0, -0.08], [-0.06, 0, 0.1], [0, 0, -0.1], [0.06, 0, 0.1], [0.12, 0, -0.08], [0.17, 0, 0.08], [0.22, 0, 0]]},
+        {"shape": "tube", "radius": 0.018, "at": [0.45, 0.1, -1.05], "turn": [0, -35, 0], "points": [[-0.2, 0, 0], [-0.15, 0, 0.07], [-0.1, 0, -0.08], [-0.05, 0, 0.09], [0, 0, -0.09], [0.05, 0, 0.09], [0.1, 0, -0.08], [0.15, 0, 0.07], [0.2, 0, 0]]},
+        {"shape": "tube", "radius": 0.018, "at": [0.1, 0.1, 1.2], "turn": [0, 10, 0], "points": [[-0.2, 0, 0], [-0.15, 0, 0.07], [-0.1, 0, -0.08], [-0.05, 0, 0.09], [0, 0, -0.09], [0.05, 0, 0.09], [0.1, 0, -0.08], [0.15, 0, 0.07], [0.2, 0, 0]]},
+        {"shape": "tube", "radius": 0.018, "at": [1.35, 0.1, 0.15], "turn": [0, 80, 0], "points": [[-0.2, 0, 0], [-0.15, 0, 0.07], [-0.1, 0, -0.08], [-0.05, 0, 0.09], [0, 0, -0.09], [0.05, 0, 0.09], [0.1, 0, -0.08], [0.15, 0, 0.07], [0.2, 0, 0]]}
+      ]
+    },
+    {
+      "name": "Lysosomes", "color": "#5da868", "apart": [0.2, 1.0, -0.9],
+      "note": "Bubbles full of enzymes that break down waste and worn-out parts.",
+      "shapes": [
+        {"shape": "ball", "radius": 0.12, "at": [1.05, 0.08, -0.78]},
+        {"shape": "ball", "radius": 0.1, "at": [-1.35, 0.07, 0.05]},
+        {"shape": "ball", "radius": 0.11, "at": [0.55, 0.08, 1.28]}
+      ]
+    },
+    {
+      "name": "Centriole", "color": "#e7c94c", "apart": [0.8, 1.3, 0],
+      "note": "A small barrel of nine groups of three tubes. A cell has two, at right angles to each other, which help to organize the threads that pull the chromosomes apart when it divides. Only one is shown.",
+      "shapes": [
+        {"shape": "rod", "from": [0, -0.11, 0.062], "to": [0, 0.11, 0.062], "radius": 0.011, "copies": {"count": 9}},
+        {"shape": "rod", "from": [0.018, -0.11, 0.074], "to": [0.018, 0.11, 0.074], "radius": 0.011, "copies": {"count": 9}},
+        {"shape": "rod", "from": [0.036, -0.11, 0.086], "to": [0.036, 0.11, 0.086], "radius": 0.011, "copies": {"count": 9}}
+      ],
+      "at": [0.6, 0.14, 0.05], "turn": [0, 0, 20]
+    },
+    {
+      "name": "Ribosomes", "color": "#3b4a5a", "apart": [-0.6, 1.2, 0.2],
+      "note": "The cell's protein makers. They read the copied instructions and join amino acids into chains.",
+      "shapes": [{"shape": "ball", "radius": 0.022, "at": [0, 0.01, 0], "copies": {"count": 130, "scatter": [1.6, 0.01, 1.6], "seed": 7}}]
+    }
+  ]
+}

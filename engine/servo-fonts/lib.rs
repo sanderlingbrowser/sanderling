@@ -10,11 +10,13 @@ pub mod font_feature_values;
 mod font_store;
 mod fonts_on_demand;
 mod glyph;
-#[expect(unsafe_code)]
+#[cfg_attr(not(windows), expect(unsafe_code))]
 pub mod platform; // Public because integration tests need this
+mod shaped_words;
 mod shapers;
 mod system_font_service;
 mod system_font_service_proxy;
+mod word_boundaries;
 
 // These items are not meant to be part of the public API but are used for integration tests
 pub use font::{

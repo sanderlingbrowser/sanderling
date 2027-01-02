@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::Cell;
 use std::io::Cursor;
 use std::rc::Rc;
 use std::{fs, ptr, str};
@@ -771,6 +772,47 @@ pub(crate) fn consume_body<T: BodyMixin + DomObject>(
     );
 
     promise
+}
+
+/// Sanderling: reads the whole body and then calls `then`, once. The body is used afterwards. It is
+/// an error if it was used or locked before, or if it ends with an error. `then` may be called
+/// before this returns, for instance if there is no body, which gives no bytes. It has to keep
+/// what it needs alive itself, for example with [`Trusted`].
+///
+/// <https://fetch.spec.whatwg.org/#body-fully-read>
+pub(crate) fn read_whole_body<T: BodyMixin + DomObject>(
+    cx: &mut js::context::JSContext,
+    object: &T,
+    then: impl FnOnce(&mut js::context::JSContext, Result<Vec<u8>, ()>) + 'static,
+) {
+    let global = object.global();
+    let mut realm = enter_auto_realm(cx, &*global);
+    let cx: &mut _ = &mut realm.current_realm();
+
+    if object.is_unusable() {
+        return then(cx, Err(()));
+    }
+    let Some(stream) = object.body() else {
+        return then(cx, Ok(Vec::new()));
+    };
+    let Ok(reader) = stream.acquire_default_reader(cx) else {
+        return then(cx, Err(()));
+    };
+    let then = Rc::new(Cell::new(Some(then)));
+    let or_else = then.clone();
+    reader.read_all_bytes(
+        cx,
+        Rc::new(move |cx, bytes| {
+            if let Some(then) = then.take() {
+                then(cx, Ok(bytes));
+            }
+        }),
+        Rc::new(move |cx, _| {
+            if let Some(then) = or_else.take() {
+                then(cx, Err(()));
+            }
+        }),
+    );
 }
 
 /// The success steps of

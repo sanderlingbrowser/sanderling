@@ -6,17 +6,19 @@ use std::cell::Cell;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
-use net_traits::request::Referrer;
-use script_bindings::cell::DomRefCell;
-use script_bindings::codegen::GenericBindings::NavigatorBinding::NavigatorMethods;
-use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::reflector::reflect_dom_object;
-use servo_base::id::{ServiceWorkerRegistrationId, WorkerId};
-use servo_constellation_traits::{ScopeThings, WorkerScriptLoadOrigin};
+use servo_base::id::ServiceWorkerRegistrationId;
+use servo_constellation_traits::service_workers::{
+    ServiceWorkerInfo, ServiceWorkerMessage, ServiceWorkerRegistrationInfo, UpdateViaCache,
+};
 use servo_url::ServoUrl;
-use uuid::Uuid;
 
-use crate::dom::RootedPromise;
+use crate::dom::bindings::codegen::Bindings::NotificationBinding::{
+    GetNotificationOptions, NotificationOptions,
+};
+use crate::dom::bindings::codegen::Bindings::ServiceWorkerBinding::{
+    ServiceWorkerMethods, ServiceWorkerState,
+};
 use crate::dom::bindings::codegen::Bindings::ServiceWorkerRegistrationBinding::{
     ServiceWorkerRegistrationMethods, ServiceWorkerUpdateViaCache,
 };
@@ -24,16 +26,20 @@ use crate::dom::bindings::error::Error;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
-use crate::dom::bindings::str::{ByteString, USVString};
+use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::cookiestoremanager::CookieStoreManager;
 use crate::dom::eventtarget::EventTarget;
+use crate::dom::exchange::EmptyAnswer;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::navigationpreloadmanager::NavigationPreloadManager;
-use crate::dom::promise::Promise;
+use crate::dom::notification::Notification;
+use crate::dom::promise::{Promise, RootedPromise};
+use crate::dom::pushmanager::PushManager;
 use crate::dom::serviceworker::ServiceWorker;
-use crate::dom::window::Window;
-use crate::dom::workerglobalscope::prepare_workerscope_init;
+use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
 
+/// What scripts see of a registration. [`GlobalScope::service_worker_registration`] makes sure that
+/// there is only one for each registration.
 #[dom_struct]
 pub(crate) struct ServiceWorkerRegistration {
     eventtarget: EventTarget,
@@ -41,62 +47,61 @@ pub(crate) struct ServiceWorkerRegistration {
     installing: MutNullableDom<ServiceWorker>,
     waiting: MutNullableDom<ServiceWorker>,
     navigation_preload: MutNullableDom<NavigationPreloadManager>,
+    push_manager: MutNullableDom<PushManager>,
     // Each ServiceWorkerRegistration has an associated CookieStoreManager object.
     // https://cookiestore.spec.whatwg.org/#dom-serviceworkerregistration-cookies
     cookie_manager: MutNullableDom<CookieStoreManager>,
     #[no_trace]
     scope: ServoUrl,
-    /// <https://w3c.github.io/ServiceWorker/#service-worker-registration-navigation-preload-enabled>
-    navigation_preload_enabled: Cell<bool>,
-    /// <https://w3c.github.io/ServiceWorker/#service-worker-registration-navigation-preload-header-value>
-    navigation_preload_header_value: DomRefCell<ByteString>,
-    update_via_cache: ServiceWorkerUpdateViaCache,
-    uninstalling: Cell<bool>,
+    #[no_trace]
+    update_via_cache: Cell<UpdateViaCache>,
     #[no_trace]
     registration_id: ServiceWorkerRegistrationId,
 }
 
 impl ServiceWorkerRegistration {
-    fn new_inherited(
-        scope: ServoUrl,
-        registration_id: ServiceWorkerRegistrationId,
-    ) -> ServiceWorkerRegistration {
+    fn new_inherited(info: &ServiceWorkerRegistrationInfo) -> ServiceWorkerRegistration {
         ServiceWorkerRegistration {
             eventtarget: EventTarget::new_inherited(),
             active: MutNullableDom::new(None),
             installing: MutNullableDom::new(None),
             waiting: MutNullableDom::new(None),
             navigation_preload: MutNullableDom::new(None),
+            push_manager: MutNullableDom::new(None),
             cookie_manager: MutNullableDom::new(None),
-            scope,
-            // https://w3c.github.io/ServiceWorker/#service-worker-registration-navigation-preload-enabled
-            // A service worker registration has an associated navigation preload enabled,
-            // which is a boolean. It is initially set to false.
-            navigation_preload_enabled: Cell::new(false),
-            // https://w3c.github.io/ServiceWorker/#service-worker-registration-navigation-preload-header-value
-            // A service worker registration has an associated navigation preload header value,
-            // which is a byte sequence. It is initially set to `true`.
-            navigation_preload_header_value: DomRefCell::new(ByteString::new(b"true".to_vec())),
-            update_via_cache: ServiceWorkerUpdateViaCache::Imports,
-            uninstalling: Cell::new(false),
-            registration_id,
+            scope: info.scope.clone(),
+            update_via_cache: Cell::new(info.update_via_cache),
+            registration_id: info.id,
         }
     }
 
     pub(crate) fn new(
         cx: &mut JSContext,
         global: &GlobalScope,
-        scope: ServoUrl,
-        registration_id: ServiceWorkerRegistrationId,
+        info: &ServiceWorkerRegistrationInfo,
     ) -> DomRoot<ServiceWorkerRegistration> {
         reflect_dom_object(
             cx,
-            Box::new(ServiceWorkerRegistration::new_inherited(
-                scope,
-                registration_id,
-            )),
+            Box::new(ServiceWorkerRegistration::new_inherited(info)),
             global,
         )
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#update-registration-state-algorithm>
+    pub(crate) fn set_workers(&self, cx: &mut JSContext, info: &ServiceWorkerRegistrationInfo) {
+        let global = self.global();
+        let mut set = |slot: &MutNullableDom<ServiceWorker>, info: Option<&ServiceWorkerInfo>| {
+            let worker = info.map(|info| global.service_worker(cx, info));
+            slot.set(worker.as_deref());
+        };
+        set(&self.installing, info.installing.as_ref());
+        set(&self.waiting, info.waiting.as_ref());
+        set(&self.active, info.active.as_ref());
+        self.update_via_cache.set(info.update_via_cache);
+    }
+
+    pub(crate) fn registration_id(&self) -> ServiceWorkerRegistrationId {
+        self.registration_id
     }
 
     /// <https://cookiestore.spec.whatwg.org/#subscribe>
@@ -110,75 +115,8 @@ impl ServiceWorkerRegistration {
         self.active.get().is_some()
     }
 
-    pub(crate) fn set_installing(&self, worker: &ServiceWorker) {
-        self.installing.set(Some(worker));
-    }
-
-    pub(crate) fn get_navigation_preload_header_value(&self) -> ByteString {
-        self.navigation_preload_header_value.borrow().clone()
-    }
-
-    pub(crate) fn set_navigation_preload_header_value(&self, value: ByteString) {
-        let mut header_value = self.navigation_preload_header_value.borrow_mut();
-        *header_value = value;
-    }
-
-    pub(crate) fn get_navigation_preload_enabled(&self) -> bool {
-        self.navigation_preload_enabled.get()
-    }
-
-    pub(crate) fn set_navigation_preload_enabled(&self, flag: bool) {
-        self.navigation_preload_enabled.set(flag)
-    }
-
-    pub(crate) fn create_scope_things(global: &GlobalScope, script_url: ServoUrl) -> ScopeThings {
-        let worker_load_origin = WorkerScriptLoadOrigin {
-            referrer_url: match global.get_referrer() {
-                Referrer::Client(url) => Some(url),
-                Referrer::ReferrerUrl(url) => Some(url),
-                _ => None,
-            },
-            referrer_policy: global.get_referrer_policy(),
-            pipeline_id: global.pipeline_id(),
-        };
-
-        #[cfg(feature = "webgl")]
-        let webgl_chan = global
-            .downcast::<Window>()
-            .and_then(|window| window.webgl_chan());
-        let worker_id = WorkerId(Uuid::new_v4());
-        #[cfg(feature = "devtools")]
-        let devtools_chan = global.devtools_chan().cloned();
-        let init = prepare_workerscope_init(
-            global,
-            #[cfg(feature = "devtools")]
-            None,
-            Some(worker_id),
-            #[cfg(feature = "webgl")]
-            webgl_chan,
-        );
-        let browsing_context_id = global
-            .downcast::<Window>()
-            .map(|w: &Window| w.window_proxy().browsing_context_id())
-            .expect("Service worker must be registered from a Window global");
-        let webview_id = global
-            .webview_id()
-            .expect("Service worker must have a WebViewId");
-        ScopeThings {
-            script_url,
-            init,
-            worker_load_origin,
-            #[cfg(feature = "devtools")]
-            devtools_chan,
-            #[cfg(feature = "devtools")]
-            worker_id,
-            browsing_context_id,
-            webview_id,
-        }
-    }
-
     /// <https://w3c.github.io/ServiceWorker/#get-newest-worker-algorithm>
-    pub(crate) fn get_newest_worker(&self) -> Option<DomRoot<ServiceWorker>> {
+    fn newest_worker(&self) -> Option<DomRoot<ServiceWorker>> {
         self.installing
             .get()
             .or_else(|| self.waiting.get())
@@ -209,55 +147,37 @@ impl ServiceWorkerRegistrationMethods<crate::DomTypeHolder> for ServiceWorkerReg
         self.installing.get()
     }
 
-    /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkerregistration-unregister>
-    fn Unregister(&self, cx: &mut JSContext) -> RootedPromise {
-        // Step 1: Let registration be the service worker registration.
-        // Note: `self` is the registration.
-
-        // Step 2: Let promise be a new promise.
-        let promise = Promise::new(cx, &self.global());
-
-        let Some(worker) = self.get_newest_worker() else {
-            promise.resolve_native(cx, &true);
-            return promise;
-        };
-
+    /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkerregistration-update>
+    fn Update(&self, cx: &mut JSContext) -> RootedPromise {
         let global = self.global();
-        let Some(window) = global.downcast::<Window>() else {
-            // Worker navigator does not have a service woker container yet.
-            promise.resolve_native(cx, &false);
-            return promise;
-        };
-        let service_worker_container = window.Navigator(cx).ServiceWorker(cx);
-
-        // Step 3: Let job be the result of running Create Job with unregister,
-        // registration’s storage key, registration’s scope url, null, promise,
-        // and this’s relevant settings object.
-        // Step 4: Invoke Schedule Job with job.
-        // Note: done in the container.
-        let Some(storage_key) = global.obtain_storage_key() else {
+        // Step 3. Let newestWorker be the result of running Get Newest Worker algorithm.
+        // Step 4. If newestWorker is null, return a promise rejected with an "InvalidStateError".
+        // Step 5. If this's relevant global object is a ServiceWorkerGlobalScope object, and its
+        // associated service worker's state is "installing", return a promise rejected with an
+        // "InvalidStateError" DOMException.
+        let is_installing = global
+            .downcast::<ServiceWorkerGlobalScope>()
+            .and_then(|scope| scope.own_worker())
+            .is_some_and(|worker| worker.State() == ServiceWorkerState::Installing);
+        if is_installing || self.newest_worker().is_none() {
+            let promise = Promise::new(cx, &global);
             promise.reject_error(
                 cx,
-                Error::Type(c"Failed to obtain a storage key".to_owned()),
+                Error::InvalidState(Some("There is no worker to update".into())),
             );
             return promise;
-        };
-        service_worker_container.create_and_schedule_unregister_job(
-            cx,
-            storage_key,
-            self.scope.clone(),
-            worker.get_script_url(),
-            &promise,
-        );
+        }
+        global.ask_service_workers(cx, EmptyAnswer::Undefined, |number| {
+            ServiceWorkerMessage::Update(number, self.registration_id)
+        })
+    }
 
-        // Set all workers to none.
-        // Note: not clear where the spec does this.
-        self.installing.set(None);
-        self.waiting.set(None);
-        self.active.set(None);
-
-        // Step 5: Return promise.
-        promise
+    /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkerregistration-unregister>
+    fn Unregister(&self, cx: &mut JSContext) -> RootedPromise {
+        self.global()
+            .ask_service_workers(cx, EmptyAnswer::Boolean, |number| {
+                ServiceWorkerMessage::Unregister(number, self.registration_id)
+            })
     }
 
     /// <https://w3c.github.io/ServiceWorker/#service-worker-registration-active-attribute>
@@ -277,13 +197,23 @@ impl ServiceWorkerRegistrationMethods<crate::DomTypeHolder> for ServiceWorkerReg
 
     /// <https://w3c.github.io/ServiceWorker/#service-worker-registration-updateviacache>
     fn UpdateViaCache(&self) -> ServiceWorkerUpdateViaCache {
-        self.update_via_cache
+        match self.update_via_cache.get() {
+            UpdateViaCache::Imports => ServiceWorkerUpdateViaCache::Imports,
+            UpdateViaCache::All => ServiceWorkerUpdateViaCache::All,
+            UpdateViaCache::None => ServiceWorkerUpdateViaCache::None,
+        }
     }
 
     /// <https://w3c.github.io/ServiceWorker/#service-worker-registration-navigationpreload>
     fn NavigationPreload(&self, cx: &mut JSContext) -> DomRoot<NavigationPreloadManager> {
         self.navigation_preload
             .or_init(|| NavigationPreloadManager::new(cx, &self.global(), self))
+    }
+
+    /// <https://w3c.github.io/push-api/#dom-serviceworkerregistration-pushmanager>
+    fn PushManager(&self, cx: &mut JSContext) -> DomRoot<PushManager> {
+        self.push_manager
+            .or_init(|| PushManager::new(cx, &self.global(), self))
     }
 
     /// <https://cookiestore.spec.whatwg.org/#dom-serviceworkerregistration-cookies>
@@ -293,4 +223,39 @@ impl ServiceWorkerRegistrationMethods<crate::DomTypeHolder> for ServiceWorkerReg
         self.cookie_manager
             .or_init(|| CookieStoreManager::new(cx, &self.global(), self))
     }
+
+    /// <https://notifications.spec.whatwg.org/#dom-serviceworkerregistration-shownotification>
+    fn ShowNotification(
+        &self,
+        cx: &mut JSContext,
+        title: DOMString,
+        options: &NotificationOptions,
+    ) -> RootedPromise {
+        let global = self.global();
+        // Step 3. If this's service worker registration's active worker is null, then reject
+        // promise with a TypeError and return promise.
+        if !self.is_active() {
+            let promise = Promise::new(cx, &global);
+            let error = c"The registration has no active worker".to_owned();
+            promise.reject_error(cx, Error::Type(error));
+            return promise;
+        }
+        Notification::show_for_service_worker(cx, &global, self.registration_id, title, options)
+    }
+
+    /// <https://notifications.spec.whatwg.org/#dom-serviceworkerregistration-getnotifications>
+    fn GetNotifications(
+        &self,
+        cx: &mut JSContext,
+        filter: &GetNotificationOptions,
+    ) -> RootedPromise {
+        self.global()
+            .ask_service_workers(cx, EmptyAnswer::Undefined, |number| {
+                let tag = filter.tag.to_string();
+                ServiceWorkerMessage::GetNotifications(number, self.registration_id, tag)
+            })
+    }
+
+    // https://w3c.github.io/ServiceWorker/#dom-serviceworkerregistration-onupdatefound
+    event_handler!(updatefound, GetOnupdatefound, SetOnupdatefound);
 }

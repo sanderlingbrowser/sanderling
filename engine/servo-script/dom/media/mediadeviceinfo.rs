@@ -6,9 +6,7 @@ use dom_struct::dom_struct;
 use js::context::JSContext;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
-use servo_media::streams::device_monitor::MediaDeviceKind as ServoMediaDeviceKind;
 
-use crate::conversions::Convert;
 use crate::dom::bindings::codegen::Bindings::MediaDeviceInfoBinding::{
     MediaDeviceInfoMethods, MediaDeviceKind,
 };
@@ -78,15 +76,5 @@ impl MediaDeviceInfoMethods<crate::DomTypeHolder> for MediaDeviceInfo {
     /// <https://w3c.github.io/mediacapture-main/#dom-mediadeviceinfo-groupid>
     fn GroupId(&self) -> DOMString {
         self.group_id.clone().root()
-    }
-}
-
-impl Convert<MediaDeviceKind> for ServoMediaDeviceKind {
-    fn convert(self) -> MediaDeviceKind {
-        match self {
-            ServoMediaDeviceKind::AudioInput => MediaDeviceKind::Audioinput,
-            ServoMediaDeviceKind::AudioOutput => MediaDeviceKind::Audiooutput,
-            ServoMediaDeviceKind::VideoInput => MediaDeviceKind::Videoinput,
-        }
     }
 }

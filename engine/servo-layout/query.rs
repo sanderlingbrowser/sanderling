@@ -43,20 +43,22 @@ use style::stylesheets::{CssRuleType, Origin, UrlExtraData};
 use style::stylist::RuleInclusion;
 use style::traversal::resolve_style;
 use style::values::computed::transform::Matrix3D;
-use style::values::computed::{Float, Size};
+use style::values::computed::{CSSPixelLength, Float, LengthPercentage, Size, TransformBox};
 use style::values::generics::font::LineHeight;
 use style::values::generics::position::AspectRatio;
 use style::values::specified::GenericGridTemplateComponent;
-use style::values::specified::box_::DisplayInside;
+use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use style_traits::{CSSPixel, ParsingMode, ToCss};
 use webrender_api::units::{LayoutPixel, LayoutVector2D};
 
+use crate::anchor_positioning::{UsedAnchoring, tree_around};
 use crate::cell::RefOrAtomicRef;
 use crate::display_list::{ClosestFragmentSearch, StackingContextTree, au_rect_to_length_rect};
 use crate::dom::NodeExt;
 use crate::flow::inline::text_transform::TextTransformationIterator;
 use crate::fragment_tree::{
-    BoxFragment, Fragment, FragmentFlags, FragmentTree, SpecificLayoutInfo,
+    BoxFragment, BoxStyleFlags, Fragment, FragmentFlags, FragmentTree, SpecificLayoutInfo,
+    part_of_text_area,
 };
 use crate::geom::{AuOrAuto, LengthPercentageOrAuto, PhysicalRect, PhysicalSides};
 use crate::layout_impl::LayoutThread;
@@ -103,6 +105,62 @@ bitflags! {
     }
 }
 
+/// Added for Sanderling: the blocks inside of an inline box, which break its lines, such as those of a
+/// link around a whole card. They count as part of it.
+/// <https://drafts.csswg.org/cssom-view/#dom-element-getclientrects>
+fn blocks_in_inline_box(
+    layout_thread: &LayoutThread,
+    node: ServoLayoutNode<'_>,
+    area: BoxAreaType,
+) -> Vec<Rect<Au, CSSPixel>> {
+    fn is_inline_box(node: ServoLayoutNode<'_>) -> bool {
+        node.with_fragments(|fragments| {
+            fragments
+                .first()
+                .and_then(Fragment::retrieve_box_fragment)
+                .is_some_and(|fragment| {
+                    fragment
+                        .ensure_style_flags()
+                        .contains(BoxStyleFlags::IS_INLINE_BOX)
+                })
+        })
+        .unwrap_or_default()
+    }
+    fn collect(
+        layout_thread: &LayoutThread,
+        node: ServoLayoutNode<'_>,
+        area: BoxAreaType,
+        found: &mut Vec<Rect<Au, CSSPixel>>,
+    ) {
+        for child in node.flat_tree_children() {
+            if is_inline_box(child) {
+                collect(layout_thread, child, area, found);
+                continue;
+            }
+            child.with_fragments(|fragments| {
+                let blocks = fragments.iter().filter(|fragment| {
+                    matches!(fragment, Fragment::Box(_) | Fragment::LayoutRoot(_)) &&
+                        fragment.retrieve_box_fragment().is_some_and(|fragment| {
+                            let fragment = fragment.with_style();
+                            let style = fragment.style();
+                            style.get_box().display.outside() == DisplayOutside::Block &&
+                                !style.get_box().position.is_absolutely_positioned()
+                        })
+                });
+                found.extend(blocks.filter_map(|block| {
+                    block.cumulative_box_area_rect(area, layout_thread.into())
+                }));
+            });
+        }
+    }
+
+    let mut found = Vec::new();
+    if is_inline_box(node) {
+        collect(layout_thread, node, area, &mut found);
+    }
+    found
+}
+
 pub(crate) fn process_box_area_request(
     layout_thread: &LayoutThread,
     movement: &Movement<'_>,
@@ -110,6 +168,10 @@ pub(crate) fn process_box_area_request(
     area: BoxAreaType,
     inclusion: BoxAreaInclusion,
 ) -> Option<Rect<Au, CSSPixel>> {
+    let blocks = match inclusion.contains(BoxAreaInclusion::Inlines) {
+        true => blocks_in_inline_box(layout_thread, node, area),
+        false => Vec::new(),
+    };
     // Borrow fragments to avoid cloning on this hot path for accessibility and
     // `getBoundingClientRect()`.
     node.with_fragments(|fragments| {
@@ -117,11 +179,14 @@ pub(crate) fn process_box_area_request(
             .iter()
             .filter(|fragment| {
                 inclusion.contains(BoxAreaInclusion::Inlines) ||
-                    fragment
-                        .retrieve_box_fragment()
-                        .is_none_or(|fragment| !fragment.with_style().is_inline_box())
+                    fragment.retrieve_box_fragment().is_none_or(|fragment| {
+                        !fragment
+                            .ensure_style_flags()
+                            .contains(BoxStyleFlags::IS_INLINE_BOX)
+                    })
             })
             .filter_map(|node| node.cumulative_box_area_rect(area, layout_thread.into()))
+            .chain(blocks)
             .peekable();
 
         rects.peek()?;
@@ -150,7 +215,8 @@ pub(crate) fn process_box_areas_request(
 
     let rects = fragments
         .into_iter()
-        .filter_map(move |fragment| fragment.cumulative_box_area_rect(area, layout_thread.into()));
+        .filter_map(move |fragment| fragment.cumulative_box_area_rect(area, layout_thread.into()))
+        .chain(blocks_in_inline_box(layout_thread, node, area));
 
     let Some(transform) = transform else {
         return rects
@@ -191,7 +257,6 @@ pub fn process_current_css_zoom_query(node: ServoLayoutNode<'_>) -> f32 {
 
 /// <https://drafts.csswg.org/cssom-view/#scrolling-area>
 pub fn process_node_scroll_area_request(
-    layout_thread: &LayoutThread,
     requested_node: Option<ServoLayoutNode<'_>>,
     fragment_tree: Option<Rc<FragmentTree>>,
 ) -> Rect<i32, CSSPixel> {
@@ -203,7 +268,7 @@ pub fn process_node_scroll_area_request(
         Some(node) => node
             .fragments_for_pseudo(None)
             .first()
-            .map(|fragment| fragment.scrolling_area(layout_thread))
+            .map(|fragment| fragment.scrolling_area())
             .unwrap_or_default(),
         None => tree
             .scrollable_overflow()
@@ -236,6 +301,39 @@ pub fn process_resolved_style_request(
         return process_resolved_style_request_for_unstyled_node(context, node, pseudo, property);
     }
 
+    // Sanderling: outside of a view transition, its parts have the style that the rules give them.
+    // `::selection` only has a style if the page changes it.
+    let style_of_part = match pseudo {
+        Some(part) if part.is_transition_part() => {
+            Some(style_of_transition_part(context, node, *part))
+        },
+        Some(PseudoElement::Selection)
+            if node
+                .as_element()
+                .unwrap()
+                .with_pseudo(PseudoElement::Selection)
+                .is_none() =>
+        {
+            Some(usual_selection_style(context, node))
+        },
+        _ => None,
+    };
+    if let Some(style) = style_of_part {
+        return style
+            .map(|style| match *property {
+                PropertyId::NonCustom(id) => match id.longhand_or_shorthand() {
+                    Ok(longhand) => {
+                        style.computed_value_to_string(PropertyDeclarationId::Longhand(longhand))
+                    },
+                    Err(shorthand) => shorthand_to_css_string(shorthand, &style),
+                },
+                PropertyId::Custom(ref name) => {
+                    style.computed_value_to_string(PropertyDeclarationId::Custom(name))
+                },
+            })
+            .unwrap_or_default();
+    }
+
     // We call process_resolved_style_request after performing a whole-document
     // traversal, so in the common case, the element is styled.
     let layout_element = node.as_element().unwrap();
@@ -255,7 +353,18 @@ pub fn process_resolved_style_request(
     };
     let node = layout_element.as_node();
 
-    let style = &*layout_element.style(context);
+    // Sanderling: a box with anchors can have got its place from `position-try-fallbacks`.
+    let style = layout_element.style(context);
+    let anchoring = style
+        .get_box()
+        .position
+        .is_absolutely_positioned()
+        .then(|| UsedAnchoring::of(node))
+        .flatten();
+    let style = match &anchoring {
+        Some(anchoring) => &anchoring.option_style,
+        None => &style,
+    };
     let longhand_id = match *property {
         PropertyId::NonCustom(id) => match id.longhand_or_shorthand() {
             Ok(longhand_id) => longhand_id,
@@ -266,6 +375,21 @@ pub fn process_resolved_style_request(
         },
     }
     .to_physical(style.writing_mode);
+    // The others have used values, or no `anchor-size()`.
+    let style = match &anchoring {
+        Some(anchoring)
+            if matches!(
+                longhand_id,
+                LonghandId::MinWidth |
+                    LonghandId::MinHeight |
+                    LonghandId::MaxWidth |
+                    LonghandId::MaxHeight
+            ) =>
+        {
+            &anchoring.used_style
+        },
+        _ => style,
+    };
 
     // From <https://drafts.csswg.org/css-transforms-2/#serialization-of-the-computed-value>
     let serialize_transform_value = |box_fragment: Option<&BoxFragment>| -> Result<String, ()> {
@@ -290,7 +414,10 @@ pub fn process_resolved_style_request(
         // >   ↪ If transform is a 2D matrix: Serialize transform to a <matrix()> function.
         // >   ↪ Otherwise: Serialize transform to a <matrix3d()> function. Chose between
         // >     <matrix()> or <matrix3d()> serialization:
-        let matrix = Matrix3D::from(transform);
+        let mut matrix = Matrix3D::from(transform);
+        matrix.m41 = style.effective_zoom.unzoom(matrix.m41);
+        matrix.m42 = style.effective_zoom.unzoom(matrix.m42);
+        matrix.m43 = style.effective_zoom.unzoom(matrix.m43);
         if !is_3d {
             Ok(matrix.into_2d()?.to_css_string())
         } else {
@@ -324,6 +451,18 @@ pub fn process_resolved_style_request(
     // properties we might need to walk the Fragment tree to figure those out. We always
     // fall back to returning the computed value.
 
+    // Sanderling: used values are without the CSS `zoom`.
+    // <https://drafts.csswg.org/css-viewport/#zoom-om>
+    let zoom = style.effective_zoom;
+    let unzoomed = |length: Au| {
+        if zoom.is_one() {
+            length
+        } else {
+            Au::from_f32_px(zoom.unzoom(length.to_f32_px()))
+        }
+    };
+    let unzoomed_inset = |inset: AuOrAuto| inset.map(unzoomed);
+
     // For line height, the resolved value is the computed value if it
     // is "normal" and the used value otherwise.
     if longhand_id == LonghandId::LineHeight {
@@ -333,8 +472,8 @@ pub fn process_resolved_style_request(
             // There could be a fragment, but it's only interesting for `min-width` and `min-height`,
             // so just pass None.
             LineHeight::Normal => computed_style(None),
-            LineHeight::Number(value) => (font_size * value.0).to_css_string(),
-            LineHeight::Length(value) => value.0.to_css_string(),
+            LineHeight::Number(value) => unzoomed(Au::from(font_size * value.0)).to_css_string(),
+            LineHeight::Length(value) => unzoomed(Au::from(value.0)).to_css_string(),
         };
     }
 
@@ -353,17 +492,23 @@ pub fn process_resolved_style_request(
                 longhand_id,
                 LonghandId::Top | LonghandId::Right | LonghandId::Bottom | LonghandId::Left,
             ) &&
-            let Some(insets) = box_fragment.resolved_insets_for_non_static(
-                node,
-                style,
-                initial_containing_block,
-            )
+            let Some(insets) = match &anchoring {
+                Some(anchoring) => Some(
+                    box_fragment
+                        .resolved_insets_in(&anchoring.used_style, anchoring.containing_block),
+                ),
+                None => box_fragment.resolved_insets_for_non_static(
+                    node,
+                    style,
+                    initial_containing_block,
+                ),
+            }
         {
             match longhand_id {
-                LonghandId::Top => return insets.top.to_css_string(),
-                LonghandId::Right => return insets.right.to_css_string(),
-                LonghandId::Bottom => return insets.bottom.to_css_string(),
-                LonghandId::Left => return insets.left.to_css_string(),
+                LonghandId::Top => return unzoomed_inset(insets.top).to_css_string(),
+                LonghandId::Right => return unzoomed_inset(insets.right).to_css_string(),
+                LonghandId::Bottom => return unzoomed_inset(insets.bottom).to_css_string(),
+                LonghandId::Left => return unzoomed_inset(insets.left).to_css_string(),
                 _ => unreachable!("Should be impossible by matches! above"),
             }
         }
@@ -375,6 +520,47 @@ pub fn process_resolved_style_request(
             let Ok(string) = serialize_transform_value(Some(&box_fragment))
         {
             return string;
+        }
+
+        // Sanderling: the used value, as in other browsers.
+        // <https://drafts.csswg.org/css-transforms-1/#transform-origin-property>
+        if matches!(
+            longhand_id,
+            LonghandId::TransformOrigin | LonghandId::PerspectiveOrigin
+        ) && let Some(box_fragment) = fragment.retrieve_box_fragment() &&
+            !box_fragment
+                .ensure_style_flags()
+                .contains(BoxStyleFlags::IS_INLINE_BOX) &&
+            style.get_box().transform_box == TransformBox::ViewBox
+        {
+            let size = box_fragment.border_rect().size;
+            let resolve = |length: &LengthPercentage, basis: Au| {
+                CSSPixelLength::new(
+                    zoom.unzoom(length.resolve(CSSPixelLength::new(basis.to_f32_px())).px()),
+                )
+                .to_css_string()
+            };
+            let style_box = style.get_box();
+            if longhand_id == LonghandId::PerspectiveOrigin {
+                let origin = &style_box.perspective_origin;
+                return format!(
+                    "{} {}",
+                    resolve(&origin.horizontal, size.width),
+                    resolve(&origin.vertical, size.height)
+                );
+            }
+            let origin = &style_box.transform_origin;
+            let mut value = format!(
+                "{} {}",
+                resolve(&origin.horizontal, size.width),
+                resolve(&origin.vertical, size.height)
+            );
+            if origin.depth.px() != 0. {
+                value.push(' ');
+                value
+                    .push_str(&CSSPixelLength::new(zoom.unzoom(origin.depth.px())).to_css_string());
+            }
+            return value;
         }
 
         if !matches!(
@@ -424,7 +610,7 @@ pub fn process_resolved_style_request(
                 .map(|fragment| fragment.padding())
                 .unwrap_or_default()
         });
-        match longhand_id {
+        let length = match longhand_id {
             LonghandId::Width if resolved_size_should_be_used_value(fragment) => {
                 content_rect.size.width
             },
@@ -440,8 +626,8 @@ pub fn process_resolved_style_request(
             LonghandId::PaddingLeft => padding.left,
             LonghandId::PaddingRight => padding.right,
             _ => return computed_style(Some(fragment)),
-        }
-        .to_css_string()
+        };
+        unzoomed(length).to_css_string()
     };
 
     node.fragments_for_pseudo(*pseudo)
@@ -457,7 +643,9 @@ fn resolved_size_should_be_used_value(fragment: &Fragment) -> bool {
         Fragment::LayoutRoot(layout_root) => {
             resolved_size_should_be_used_value(&layout_root.inner())
         },
-        Fragment::Box(box_fragment) => !box_fragment.with_style().is_inline_box(),
+        Fragment::Box(box_fragment) => !box_fragment
+            .ensure_style_flags()
+            .contains(BoxStyleFlags::IS_INLINE_BOX),
         Fragment::Float(_) |
         Fragment::Positioning(_) |
         Fragment::AbsoluteOrFixedPositionedPlaceholder(_) |
@@ -529,6 +717,61 @@ fn resolve_grid_template(
         // Outside of a grid, `subgrid` counts as `none`, and Chromium says so.
         GenericGridTemplateComponent::Subgrid(_) => Some("none".to_owned()),
     }
+}
+
+/// Sanderling: the style of a pseudo-element of view transitions that is not there. Each gets the
+/// inherited values from the one that would be around it.
+#[expect(unsafe_code)]
+fn style_of_transition_part(
+    context: &SharedStyleContext,
+    node: ServoLayoutNode<'_>,
+    part: PseudoElement,
+) -> Option<ServoArc<ComputedValues>> {
+    let element = node.as_element()?;
+    let parent = match part {
+        PseudoElement::ViewTransition => {
+            element.element_data().styles.get_primary()?.clone()
+        },
+        PseudoElement::ViewTransitionGroup(_) => {
+            style_of_transition_part(context, node, PseudoElement::ViewTransition)?
+        },
+        PseudoElement::ViewTransitionImagePair(name) => {
+            style_of_transition_part(context, node, PseudoElement::ViewTransitionGroup(name))?
+        },
+        PseudoElement::ViewTransitionOld(name) | PseudoElement::ViewTransitionNew(name) => {
+            style_of_transition_part(context, node, PseudoElement::ViewTransitionImagePair(name))?
+        },
+        _ => return None,
+    };
+    context.stylist.lazily_compute_pseudo_element_style(
+        &context.guards,
+        unsafe { element.dangerous_style_element() },
+        &part,
+        RuleInclusion::All,
+        &parent,
+        false,
+        Some(&|selector| part.is_matched_by(selector)),
+    )
+}
+
+/// Sanderling: the style of a `::selection` that the page does not change.
+#[expect(unsafe_code)]
+fn usual_selection_style(
+    context: &SharedStyleContext,
+    node: ServoLayoutNode<'_>,
+) -> Option<ServoArc<ComputedValues>> {
+    let mut context = StyleContext {
+        shared: context,
+        thread_local: &mut ThreadLocalStyleContext::new(),
+    };
+    let styles = resolve_style(
+        &mut context,
+        unsafe { node.as_element()?.dangerous_style_element() },
+        RuleInclusion::All,
+        Some(&PseudoElement::Selection),
+        None,
+    );
+    styles.pseudos.get(&PseudoElement::Selection).cloned()
 }
 
 #[expect(unsafe_code)]
@@ -634,12 +877,15 @@ fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFrag
         return None;
     }
 
-    if fragment
+    // Changed for Sanderling: as in other browsers, nothing in the top layer has one, and what is
+    // fixed only has one if that is its containing block.
+    let style_flags = fragment
         .retrieve_box_fragment()
-        .is_some_and(|fragment| fragment.style().get_box().position == Position::Fixed)
-    {
+        .map_or(BoxStyleFlags::empty(), |fragment| fragment.ensure_style_flags());
+    if style_flags.contains(BoxStyleFlags::IN_TOP_LAYER) {
         return None;
     }
+    let is_fixed = style_flags.contains(BoxStyleFlags::IS_FIXED_POS);
 
     // 2.  Return the nearest ancestor element of the element for which at least one of
     //     the following is true and terminate this algorithm if such an ancestor is found:
@@ -647,19 +893,55 @@ fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFrag
     //  * It is the HTML body element.
     //  * The computed value of the position property of the element is static and the
     //    ancestor is one of the following HTML elements: td, th, or table.
-    let mut maybe_parent_node = unsafe { node.dangerous_dom_parent() };
+    //
+    // Changed for Sanderling: this goes on outside of a shadow tree, but does not give away what is
+    // in the shadow trees around. <https://drafts.csswg.org/cssom-view-1/#dom-htmlelement-offsetparent>
+    let is_in_sight = |ancestor: ServoLayoutNode<'_>| {
+        let Some(tree) = ancestor.as_element().and_then(tree_around) else {
+            return true;
+        };
+        let mut inner = node.as_element().and_then(tree_around);
+        while let Some(host) = inner {
+            if host == tree {
+                return true;
+            }
+            inner = unsafe { ServoLayoutNode::from_opaque(host) }
+                .as_element()
+                .and_then(tree_around);
+        }
+        false
+    };
+    let mut maybe_parent_node = unsafe { node.dangerous_flat_tree_parent() };
     while let Some(parent_node) = maybe_parent_node {
-        maybe_parent_node = unsafe { parent_node.dangerous_dom_parent() };
+        maybe_parent_node = unsafe { parent_node.dangerous_flat_tree_parent() };
 
         if let Some(parent_fragment) = parent_node.fragments_for_pseudo(None).first() {
             let Some(parent_fragment) = parent_fragment.retrieve_box_fragment() else {
                 continue;
             };
 
+            if is_fixed &&
+                !parent_fragment
+                    .ensure_style_flags()
+                    .contains(BoxStyleFlags::CB_FOR_ALL)
+            {
+                continue;
+            }
+
             let grandparent_fragment =
                 maybe_parent_node.and_then(|node| node.fragments_for_pseudo(None).first().cloned());
 
-            if parent_fragment.style().get_box().position != Position::Static {
+            // Changed for Sanderling: anything else that is a containing block, such as with a
+            // transform, counts as well. <https://drafts.csswg.org/cssom-view-1/#dom-htmlelement-offsetparent>
+            let style = parent_fragment.style().clone();
+            if style.get_box().position != Position::Static ||
+                style.establishes_containing_block_for_absolute_descendants(
+                    parent_fragment.base.flags,
+                )
+            {
+                if !is_in_sight(parent_node) {
+                    continue;
+                }
                 return Some(OffsetParentFragments {
                     parent: parent_fragment.clone(),
                     grandparent: grandparent_fragment,
@@ -670,7 +952,8 @@ fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFrag
             if flags.intersects(
                 FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT |
                     FragmentFlags::IS_TABLE_TH_OR_TD_ELEMENT,
-            ) {
+            ) && is_in_sight(parent_node)
+            {
                 return Some(OffsetParentFragments {
                     parent: parent_fragment.clone(),
                     grandparent: grandparent_fragment,
@@ -792,10 +1075,15 @@ pub fn process_offset_parent_query(
             )
         }
     } else {
-        parent_fragment.offset_by_cumulative_content_offset(
-            &parent_fragment.padding_rect(),
-            layout_thread.into(),
-        )
+        // Sanderling: as in other browsers, this is the border edge of an inline box.
+        let is_inline = parent_fragment
+            .ensure_style_flags()
+            .contains(BoxStyleFlags::IS_INLINE_BOX);
+        let parent_rect = match is_inline {
+            true => parent_fragment.border_rect(),
+            false => parent_fragment.padding_rect(),
+        };
+        parent_fragment.offset_by_cumulative_content_offset(&parent_rect, layout_thread.into())
     }
     .translate(
         cumulative_sticky_offsets
@@ -1572,9 +1860,11 @@ pub(crate) fn block_around_text(
         ancestor = parent;
         let fragments = ancestor.fragments_for_pseudo(None);
         let is_block = fragments.first().is_some_and(|fragment| {
-            fragment
-                .retrieve_box_fragment()
-                .is_some_and(|fragment| !fragment.with_style().is_inline_box())
+            fragment.retrieve_box_fragment().is_some_and(|fragment| {
+                !fragment
+                    .ensure_style_flags()
+                    .contains(BoxStyleFlags::IS_INLINE_BOX)
+            })
         });
         if is_block {
             return Some((ancestor, fragments));
@@ -1613,16 +1903,22 @@ pub(crate) fn process_text_areas_request(
                 }
                 if let Some((start, end)) = text.advances_of(&range) {
                     let area = text.base.rect().translate(origin.to_vector());
-                    let area = Rect::new(
-                        Point2D::new(area.min_x() + start, area.min_y()),
-                        Size2D::new(end - start, area.height()),
-                    );
+                    let area = part_of_text_area(area, text.style().writing_mode, start, end);
                     // Each word is a text of its own here, but pages expect one area per line.
                     match areas.last_mut() {
                         Some(last)
                             if last.min_y() == area.min_y() &&
                                 last.height() == area.height() &&
                                 (last.max_x() - area.min_x()).abs() <= Au(1) =>
+                        {
+                            *last = last.union(&area);
+                        },
+                        Some(last)
+                            if last.min_x() == area.min_x() &&
+                                last.width() == area.width() &&
+                                ((last.max_y() - area.min_y()).abs() <= Au(1) ||
+                                    (area.max_y() - last.min_y()).abs() <= Au(1)) &&
+                                text.style().writing_mode.is_vertical() =>
                         {
                             *last = last.union(&area);
                         },
@@ -1892,11 +2188,18 @@ impl BoxFragment {
         style: &ComputedValues,
         initial_containing_block: &PhysicalRect<Au>,
     ) -> Option<PhysicalSides<AuOrAuto>> {
-        let insets = style.physical_box_offsets();
         let containing_block_rect = containing_block_fragment(node, self)
             .map(|fragment| fragment.containing_block_rect_for_absolute(style))
             .unwrap_or(*initial_containing_block);
+        Some(self.resolved_insets_in(style, containing_block_rect))
+    }
 
+    fn resolved_insets_in(
+        &self,
+        style: &ComputedValues,
+        containing_block_rect: PhysicalRect<Au>,
+    ) -> PhysicalSides<AuOrAuto> {
+        let insets = style.physical_box_offsets();
         let margin_rect = self.margin_rect();
         let (top, bottom) = match (&insets.top, &insets.bottom) {
             (
@@ -1925,9 +2228,7 @@ impl BoxFragment {
             ),
         };
 
-        Some(au_or_auto_sides(PhysicalSides::new(
-            top, right, bottom, left,
-        )))
+        au_or_auto_sides(PhysicalSides::new(top, right, bottom, left))
     }
 }
 

@@ -13,11 +13,15 @@ use icu_properties::props::BidiClass;
 use layout_api::LayoutNode;
 use servo_base::text::{AssumeUnder4GB, RangeAny, Utf8CodeUnits, Utf32CodeUnits};
 use style::computed_values::direction::T as Direction;
+use style::computed_values::unicode_bidi::T as UnicodeBidi;
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
 use style::dom::NodeInfo;
+use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
+use style::str::char_is_whitespace;
 use unicode_bidi::Level;
 use unicode_categories::UnicodeCategories;
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::text_run::TextRun;
 use super::{
@@ -31,10 +35,14 @@ use crate::dom_traversal::{BoxTreeString, NodeAndStyleInfo};
 use crate::flow::BlockLevelBox;
 use crate::flow::float::FloatBox;
 use crate::flow::inline::text_run::SharedTextRunData;
-use crate::flow::inline::text_transform::{OffsetMap, TextTransformationIterator};
+use crate::flow::inline::text_transform::{
+    OffsetMap, TextTransformationIterator, stays_the_same,
+};
 use crate::formatting_contexts::IndependentFormattingContext;
 use crate::positioned::AbsolutelyPositionedBox;
-use crate::style_ext::ComputedValuesExt;
+use crate::style_ext::{
+    ComputedValuesExt, Display, DisplayGeneratingBox, DisplayInside, DisplayOutside,
+};
 
 #[derive(Default)]
 pub(crate) struct InlineFormattingContextBuilder {
@@ -139,7 +147,7 @@ impl InlineFormattingContextBuilder {
         should_process_first_letter: bool,
     ) -> Self {
         let has_right_to_left_content = info.style.get_inherited_box().direction == Direction::Rtl;
-        Self {
+        let mut builder = Self {
             // For the purposes of `text-transform: capitalize` the start of the IFC is a word boundary.
             on_word_boundary: true,
             is_empty: true,
@@ -149,7 +157,19 @@ impl InlineFormattingContextBuilder {
             has_right_to_left_content,
             should_process_first_letter,
             ..Default::default()
+        };
+        // Sanderling: a block changes the order of all of its text. Its text ends where the
+        // characters that say so would be closed.
+        if matches!(
+            info.style.get_text().unicode_bidi,
+            UnicodeBidi::BidiOverride | UnicodeBidi::IsolateOverride
+        ) {
+            builder.push_control_character_string(match info.style.get_inherited_box().direction {
+                Direction::Ltr => "\u{202d}",
+                Direction::Rtl => "\u{202e}",
+            });
         }
+        builder
     }
 
     pub(crate) fn currently_processing_inline_box(&self) -> bool {
@@ -336,15 +356,15 @@ impl InlineFormattingContextBuilder {
             return false;
         }
 
-        let Some(first_letter_info) =
-            container_info.with_pseudo_element(layout_context, PseudoElement::FirstLetter)
-        else {
+        let Some(first_letter_info) = first_letter_info(container_info, layout_context) else {
             self.push_text(text, info, selection);
             return false;
         };
 
         let first_letter_range = first_letter_range(&text[..]);
         if first_letter_range.is_empty() {
+            // Changed for Sanderling: this text was left out.
+            self.push_text(text, info, selection);
             return false;
         }
 
@@ -421,12 +441,32 @@ impl InlineFormattingContextBuilder {
         let white_space_collapse = info.style.get_white_space_collapse();
         let mut character_count = Utf32CodeUnits(0);
         let mut new_text = String::with_capacity(text.len());
-        for iteration in TextTransformationIterator::new(
-            &text,
-            &info.style,
-            self.last_inline_box_ended_with_collapsible_white_space,
-            self.on_word_boundary,
-        ) {
+        // Sanderling: most text is taken over as it is, without a look at each character.
+        let trims_white_space = self.last_inline_box_ended_with_collapsible_white_space;
+        let stays_the_same = stays_the_same(&text, &info.style, trims_white_space);
+        if let Some(unchanged_count) = stays_the_same &&
+            !text.is_empty()
+        {
+            new_text.push_str(&text);
+            character_count = unchanged_count;
+            offset_map.push_range(character_count, character_count);
+            self.is_empty = self.is_empty &&
+                match white_space_collapse {
+                    WhiteSpaceCollapse::Collapse | WhiteSpaceCollapse::PreserveBreaks => {
+                        text.bytes().all(|byte| byte == b' ')
+                    },
+                    _ => false,
+                };
+        }
+        let iterations = stays_the_same.is_none().then(|| {
+            TextTransformationIterator::new(
+                &text,
+                &info.style,
+                trims_white_space,
+                self.on_word_boundary,
+            )
+        });
+        for iteration in iterations.into_iter().flatten() {
             offset_map.push_iteration(&iteration);
             for &character in iteration.characters() {
                 character_count.0 += 1;
@@ -484,6 +524,10 @@ impl InlineFormattingContextBuilder {
         self.text_segments.push(new_text);
 
         let current_inline_styles = self.shared_inline_styles();
+        let misspellings = match info.node.is_text_node() {
+            true => info.node.misspellings(),
+            false => None,
+        };
         let box_slot = info.node.is_text_node().then(|| info.node.box_slot());
         let text_run = ArcRefCell::new(TextRun::new(
             info.into(),
@@ -493,6 +537,9 @@ impl InlineFormattingContextBuilder {
                 character_range_in_ifc_text: new_character_range,
                 original_offset: original_size_before,
                 selection: AtomicRefCell::new(selection),
+                has_selection: selection.is_some().into(),
+                has_misspellings: misspellings.is_some().into(),
+                misspellings: AtomicRefCell::new(misspellings),
                 needs_caret_placeholder,
                 paints_caret: info.node.text_node_paints_caret().into(),
                 offset_map: self.offset_map.clone(),
@@ -525,7 +572,7 @@ impl InlineFormattingContextBuilder {
         layout_context: &LayoutContext,
         has_first_formatted_line: bool,
         is_single_line_text_input: bool,
-        default_bidi_level: Level,
+        default_bidi_level: Option<Level>,
     ) -> Option<InlineFormattingContext> {
         if self.is_empty {
             return None;
@@ -553,11 +600,73 @@ impl InlineFormattingContextBuilder {
     }
 }
 
+/// Sanderling: the style of the first letter in `container`. If that is the first thing in another
+/// block, it can also come from there.
+///
+/// <https://drafts.csswg.org/css-pseudo/#first-text-line>
+fn first_letter_info<'dom>(
+    container: &NodeAndStyleInfo<'dom>,
+    layout_context: &LayoutContext,
+) -> Option<NodeAndStyleInfo<'dom>> {
+    let is_block = |style: &ComputedValues| {
+        matches!(
+            Display::from(style.get_box().display),
+            Display::GeneratingBox(DisplayGeneratingBox::OutsideInside {
+                outside: DisplayOutside::Block,
+                inside: DisplayInside::Flow { .. } | DisplayInside::FlowRoot { .. },
+            })
+        )
+    };
+    let is_in_flow = |style: &ComputedValues| {
+        !style.get_box().position.is_absolutely_positioned() && !style.get_box().float.is_floating()
+    };
+
+    let mut info = container.clone();
+    loop {
+        let first_letter = info.with_pseudo_element(layout_context, PseudoElement::FirstLetter);
+        if first_letter.is_some() {
+            return first_letter;
+        }
+        if !is_block(&info.style) || !is_in_flow(&info.style) {
+            return None;
+        }
+        // Only the styles of the ancestors are read, which are ready before layout begins.
+        #[expect(unsafe_code)]
+        let parent = unsafe { info.node.dangerous_flat_tree_parent() }.filter(|it| it.is_element())?;
+        for sibling in parent.flat_tree_children() {
+            if sibling == info.node {
+                break;
+            }
+            let is_seen = if sibling.is_text_node() {
+                !sibling.text_content().chars().all(char_is_whitespace)
+            } else if sibling.is_element() {
+                let style = sibling.style(&layout_context.style_context);
+                !style.get_box().display.is_none() && is_in_flow(&style)
+            } else {
+                false
+            };
+            if is_seen {
+                return None;
+            }
+        }
+        let style = parent.style(&layout_context.style_context);
+        let parent = NodeAndStyleInfo::new(parent, style);
+        let before = parent.with_pseudo_element(layout_context, PseudoElement::Before);
+        if !is_block(&parent.style) || before.is_some() {
+            return None;
+        }
+        info = parent;
+    }
+}
+
 /// Computes the range of the first letter.
 ///
 /// The range includes any preceding punctuation and white space, and any trailing punctuation. Any
 /// non-punctuation following the letter/number/symbol of first-letter ends the range. Intervening
 /// spaces within trailing punctuation are not supported yet.
+///
+/// Changed for Sanderling: accents, and the letters that Indic scripts join to one, belong to the first
+/// letter. If there is only punctuation, as from `content: open-quote`, that is the first letter.
 ///
 /// If the resulting range is empty, no compatible first-letter text was found.
 ///
@@ -577,21 +686,35 @@ fn first_letter_range(text: &str) -> Range<usize> {
 
     let mut start = 0;
     let mut state = State::Start;
+    let mut punctuation_end = 0;
+    let mut letter_end = 0;
+    let end_of_letter = |index: usize| {
+        let length = text[index..].graphemes(true).next().map_or(0, str::len);
+        index + length
+    };
     for (index, character) in text.char_indices() {
+        if index < letter_end {
+            continue;
+        }
         match &mut state {
             State::Start => {
                 if character.is_letter() || character.is_number() || character.is_symbol() {
                     start = index;
+                    letter_end = end_of_letter(index);
                     state = State::Lns;
                 } else if character.is_punctuation() {
                     start = index;
+                    punctuation_end = index + character.len_utf8();
                     state = State::PrecedingPunctuation
                 }
             },
             State::PrecedingPunctuation => {
                 if character.is_letter() || character.is_number() || character.is_symbol() {
+                    letter_end = end_of_letter(index);
                     state = State::Lns;
-                } else if !character.is_separator_space() && !character.is_punctuation() {
+                } else if character.is_punctuation() {
+                    punctuation_end = index + character.len_utf8();
+                } else if !character.is_separator_space() {
                     return 0..0;
                 }
             },
@@ -623,7 +746,8 @@ fn first_letter_range(text: &str) -> Range<usize> {
     }
 
     match state {
-        State::Start | State::PrecedingPunctuation => 0..0,
+        State::Start => 0..0,
+        State::PrecedingPunctuation => start..punctuation_end,
         State::Lns | State::TrailingPunctuation => start..text.len(),
     }
 }
@@ -644,10 +768,14 @@ mod tests {
         assert_first_letter_eq("  ", "");
 
         // Spaces and punctuation only
-        assert_first_letter_eq("(", "");
-        assert_first_letter_eq(" (", "");
-        assert_first_letter_eq("( ", "");
-        assert_first_letter_eq("()", "");
+        assert_first_letter_eq("(", "(");
+        assert_first_letter_eq(" (", "(");
+        assert_first_letter_eq("( ", "(");
+        assert_first_letter_eq("()", "()");
+
+        // Several characters that are one letter
+        assert_first_letter_eq("e\u{301}t", "e\u{301}");
+        assert_first_letter_eq("\u{938}\u{94D}\u{925}\u{932}", "\u{938}\u{94D}\u{925}");
 
         // Invalid chars
         assert_first_letter_eq("\u{0903}", "");

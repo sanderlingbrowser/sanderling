@@ -5,6 +5,8 @@
 // https://svgwg.org/svg2-draft/shapes.html#InterfaceSVGPolylineElement
 [Exposed=Window]
 interface SVGPolylineElement : SVGGeometryElement {
+  [SameObject] readonly attribute SVGPointList points;
+  [SameObject] readonly attribute SVGPointList animatedPoints;
 };
 
 // SVGPolylineElement includes SVGAnimatedPoints;

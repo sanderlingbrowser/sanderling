@@ -609,6 +609,7 @@ impl State {
         self.frames.count(&self.gpu.device);
         self.settle();
         let mut finishing = None;
+        self.chain.wait_for_room();
         if let Some(picture) = self.chain.next(self.options.size) {
             let color = &self.drawing_buffer.color;
             let encoder = self.recorder.main();
@@ -640,6 +641,9 @@ impl State {
             }
             self.submit();
             finishing = self.chain.hand_over();
+        } else {
+            // Otherwise the commands pile up, and the page does not notice that nothing keeps up.
+            self.recorder.finish();
         }
         if !self.options.preserve_drawing_buffer {
             self.clear_drawing_buffer();

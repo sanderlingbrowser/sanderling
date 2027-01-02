@@ -12,16 +12,18 @@ use crate::dom::bindings::codegen::Bindings::SVGGeometryElementBinding::SVGGeome
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::reflector::DomGlobal;
-use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::document::Document;
 use crate::dom::geometry::dompoint::DOMPoint;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::svg::geometry;
+use crate::dom::svg::svganimatednumber::SVGAnimatedNumber;
 use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
 
 #[dom_struct]
 pub(crate) struct SVGGeometryElement {
     svggraphicselement: SVGGraphicsElement,
+    path_length: MutNullableDom<SVGAnimatedNumber>,
 }
 
 impl SVGGeometryElement {
@@ -48,11 +50,18 @@ impl SVGGeometryElement {
             svggraphicselement: SVGGraphicsElement::new_inherited_with_state(
                 state, tag_name, prefix, document,
             ),
+            path_length: Default::default(),
         }
     }
 }
 
 impl SVGGeometryElementMethods<crate::DomTypeHolder> for SVGGeometryElement {
+    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGGeometryElement__pathLength>
+    fn PathLength(&self, cx: &mut JSContext) -> DomRoot<SVGAnimatedNumber> {
+        self.path_length
+            .or_init(|| SVGAnimatedNumber::new(cx, self.upcast(), LocalName::from("pathLength")))
+    }
+
     /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGGeometryElement__isPointInFill>
     fn IsPointInFill(&self, cx: &mut JSContext, point: &DOMPointInit) -> bool {
         geometry::is_point_in_fill(cx, self.upcast(), point.x, point.y)

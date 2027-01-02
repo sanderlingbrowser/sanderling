@@ -152,6 +152,25 @@ struct Methods {
     drop: Option<unsafe fn(*mut u8)>,
     /// Whether the destructor does anything for the object: [`Trace::owns`]
     owns: unsafe fn(*const u8) -> bool,
+    /// [`Trace::ahead_of_drop`]
+    ahead: unsafe fn(*const u8),
+}
+
+/// Asks the processor for the 64 bytes at an address, to go on meanwhile. It reads nothing and never faults, so the address may be any.
+#[inline]
+pub fn fetch_ahead(address: *const u8) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    // SAFETY: see above
+    unsafe {
+        core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(address.cast());
+    }
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    // SAFETY: see above
+    unsafe {
+        core::arch::asm!("prfm pldl1keep, [{}]", in(reg) address, options(nostack, preserves_flags, readonly));
+    }
+    #[cfg(any(miri, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    let _ = address;
 }
 
 /// Header size in bytes; the object data follows it
@@ -179,7 +198,7 @@ impl core::ops::Deref for Header {
 impl Header {
     /// `mark`: the initial mark epoch.
     pub fn new<T: Trace>(bytes: usize, large: bool, mark: u32) -> Self {
-        let methods = const { &Methods { visit: Self::visit_as::<T>, drop: if needs_drop::<T>() { Some(Self::drop_as::<T>) } else { None }, owns: Self::owns_as::<T> } };
+        let methods = const { &Methods { visit: Self::visit_as::<T>, drop: if needs_drop::<T>() { Some(Self::drop_as::<T>) } else { None }, owns: Self::owns_as::<T>, ahead: Self::ahead_as::<T> } };
         Self {
             core: Core::new(bytes, large, mark),
             methods,
@@ -193,7 +212,7 @@ impl Header {
     #[cfg(crossheap)]
     pub fn new_shared<T: Trace + crate::Shared>(bytes: usize, large: bool, mark: u32) -> Self {
         const { assert!(!needs_drop::<T>(), "shareable objects must not have destructors") };
-        Self { core: Core::new(bytes, large, mark), methods: const { &Methods { visit: Self::visit_shared_as::<T>, drop: None, owns: Self::owns_as::<T> } }, moved_to: core::ptr::null() }
+        Self { core: Core::new(bytes, large, mark), methods: const { &Methods { visit: Self::visit_shared_as::<T>, drop: None, owns: Self::owns_as::<T>, ahead: Self::ahead_as::<T> } }, moved_to: core::ptr::null() }
     }
 
     /// As [`Header::visit_as`]; when the collector asks for the type ([`Tracer::asking`]) it answers `T` if the object is [`crate::Shared::shareable`] now. SAFETY as for [`Header::visit_as`]
@@ -236,6 +255,18 @@ impl Header {
     unsafe fn owns_as<T: Trace>(data: *const u8) -> bool {
         // SAFETY: see above
         unsafe { &*data.cast::<T>() }.owns()
+    }
+
+    /// SAFETY (caller): as [`Self::owns_as`]
+    unsafe fn ahead_as<T: Trace>(data: *const u8) {
+        // SAFETY: see above
+        unsafe { &*data.cast::<T>() }.ahead_of_drop();
+    }
+
+    /// See [`Trace::ahead_of_drop`]. SAFETY (caller): `this` is the header of a dead object that was not finalized yet
+    pub unsafe fn ahead_of_drop(this: *const Self) {
+        // SAFETY: see above; the function was generated for the object's own type
+        unsafe { ((*this).methods.ahead)(Self::data(this)) };
     }
 
     /// The data pointer (after the header).
@@ -701,12 +732,12 @@ impl Block {
     pub unsafe fn discard_free_lines(self, epoch: u32) {
         #[cfg(all(any(target_os = "linux", windows), not(miri)))]
         {
-            /// Lines per page
-            const PER_PAGE: usize = PAGE / LINE;
-            let mut from = PER_PAGE.max(Self::FIRST_LINE);
+            // Lines per page. With pages larger than a block, no page has only free lines that are known here.
+            let per_page = system_page() / LINE;
+            let mut from = per_page.max(Self::FIRST_LINE);
             while let Some((start, end)) = self.hole(from, epoch) {
-                let first = start.next_multiple_of(PER_PAGE);
-                let last = end / PER_PAGE * PER_PAGE;
+                let first = start.next_multiple_of(per_page);
+                let last = end / per_page * per_page;
                 if first < last {
                     // SAFETY: the whole pages lie in this block's free lines; see above
                     #[cfg(windows)]
@@ -990,6 +1021,16 @@ impl Chunks {
             // SAFETY: the blocks lie in a chunk mapped for this object; the advice only drops the contents (blocks never rely on them), the addresses stay usable
             #[cfg(unix)]
             unsafe {
+                // Pages of the system can be larger than a block, and `madvise` rounds the length up.
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let (p, bytes) = {
+                    let page = system_page();
+                    let (start, end) = (p.addr().next_multiple_of(page), (p.addr() + bytes) / page * page);
+                    if start >= end {
+                        continue;
+                    }
+                    (p.with_addr(start), end - start)
+                };
                 libc::madvise(p, bytes, ADVICE)
             };
             // SAFETY: as above, and `take` commits them again
@@ -1187,6 +1228,19 @@ pub const MAGIC: u64 = u64::from_le_bytes(*b"paragcP6");
 /// Page size: public heap parts are page aligned and the file grows by pages; the private heap gives free lines back by whole pages
 #[cfg(any(target_os = "linux", windows))]
 pub const PAGE: usize = 4096;
+
+/// How large the system's pages are. On ARM, Linux has 4, 16 or 64 KiB, as its kernel was built.
+#[cfg(all(target_os = "linux", target_arch = "aarch64", not(miri)))]
+fn system_page() -> usize {
+    static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    // SAFETY: it only reads a number
+    *SIZE.get_or_init(|| usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok().filter(|size| size.is_power_of_two()).unwrap_or(1 << 16))
+}
+
+#[cfg(all(any(all(target_os = "linux", not(target_arch = "aarch64")), windows), not(miri)))]
+const fn system_page() -> usize {
+    PAGE
+}
 /// Type table capacity
 #[cfg(crossheap)]
 pub const TYPE_CAP: usize = 1024;

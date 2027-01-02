@@ -1,0 +1,17 @@
+[package]
+name = "sanderling-wpt"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "The engine of Sanderling without its windows, driven by the web platform tests. See README.md."
+
+[dependencies]
+crossbeam-channel = "0.5"
+image = { version = "0.25", default-features = false }
+sanderling = { path = "../.." }
+servo = { version = "=0.9.0", default-features = false }
+servo-allocator = "=0.9.0"
+servo-base = "=0.9.0"
+servo-url = "=0.9.0"
+servo-webdriver-server = { version = "=0.9.0", features = ["server"] }

@@ -149,4 +149,8 @@ impl SVGStyleElementMethods<crate::DomTypeHolder> for SVGStyleElement {
     // <https://svgwg.org/svg2-draft/styling.html#StyleElementMediaAttribute>
     make_getter!(Media, "media");
     make_setter!(SetMedia, "media");
+
+    // <https://svgwg.org/svg2-draft/styling.html#StyleElementTitleAttribute>
+    make_getter!(Title, "title");
+    make_setter!(SetTitle, "title");
 }

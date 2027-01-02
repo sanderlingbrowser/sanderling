@@ -6,7 +6,7 @@ It assumes that you know how to program and have some idea of what a browser doe
 
 If you want to *use* Sanderling, read [the README](https://github.com/sanderlingbrowser/sanderling/blob/main/README.md) and [the guide](https://github.com/sanderlingbrowser/sanderling/blob/main/docs/guide.md) instead. For the story in shorter pieces, there is [the blog](https://github.com/sanderlingbrowser/sanderling/blob/main/docs/blog/README.md).
 
-> **State of this wiki:** it describes 0.1.0-preview.25 and is updated daily. [What changed](Changelog.md). Numbers are our own, mostly from single computers, and nobody outside has checked them. Like most of the code, the text was written by Claude, Anthropic's AI, under the direction of one person. If something is wrong, please [say so](https://github.com/sanderlingbrowser/sanderling/issues/new/choose).
+> **State of this wiki:** it describes 0.1.0-preview.33 and is updated daily. [What changed](Changelog.md). Numbers are our own, mostly from single computers, and nobody outside has checked them. Like most of the code, the text was written by Claude, Anthropic's AI, under the direction of one person. If something is wrong, please [say so](https://github.com/sanderlingbrowser/sanderling/issues/new/choose).
 
 ## Where to begin
 
@@ -29,7 +29,7 @@ If you want to *use* Sanderling, read [the README](https://github.com/sanderling
 |---|---|
 | [Origins, and why Servo](Origins-and-the-Choice-of-Servo.md) | The options on the first day, and what Servo gives and lacks |
 | [One hundred percent Rust](One-Hundred-Percent-Rust.md) | Each C and C++ part, what replaced it, and what the claim doesn't mean |
-| [Decision log](Decision-Log.md) | 30 decisions with their costs, and those still open |
+| [Decision log](Decision-Log.md) | 43 decisions with their costs, and those still open |
 | [What did not work](What-Did-Not-Work.md) | Experiments with a negative result |
 | [Release history](Release-History.md) | What each preview taught us |
 
@@ -67,7 +67,8 @@ If you want to *use* Sanderling, read [the README](https://github.com/sanderling
 | [Ad blocking](Ad-Blocking.md) | 140,000 rules in two microseconds |
 | [Extensions](Extensions.md) | Chromium's interface on another engine |
 | [AI agents](AI-Agents.md) | The MCP server inside |
-| [The browser's own parts](Browser-Shell.md) | Tabs, history search, windows, printing |
+| [The browser's own parts](Browser-Shell.md) | Tabs, profiles, PDF files, history search, screen readers, developer tools |
+| [Reading, listening and focus](Reading-and-Focus.md) | Read Mode, a voice and a homework mode, with models on your computer |
 
 ### Making it
 | | |

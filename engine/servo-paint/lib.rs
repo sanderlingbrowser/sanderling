@@ -21,6 +21,8 @@ pub use crate::paint::{Paint, WebRenderDebugOption};
 #[macro_use]
 mod tracing;
 
+#[cfg(feature = "webgl")]
+pub mod apart;
 mod glide;
 mod held_frames;
 mod moving;
@@ -31,6 +33,7 @@ mod pipeline_details;
 mod refresh_driver;
 mod render_notifier;
 mod screenshot;
+mod scroll_bars;
 mod touch;
 mod web_content_animation;
 #[cfg(feature = "webgl")]
@@ -55,4 +58,10 @@ pub struct InitialPaintState {
     /// An [`EventLoopWaker`] used in order to wake up the embedder when it is
     /// time to paint.
     pub event_loop_waker: Box<dyn EventLoopWaker>,
+    /// Sanderling: starts the process that has WebGL. Without this, it is a thread here.
+    #[cfg(feature = "webgl")]
+    pub start_webgl: Option<webgl::apart::Start>,
+    /// Sanderling: starts the process that draws pages. Without this, WebRender is here.
+    #[cfg(feature = "webgl")]
+    pub start_drawing: Option<apart::Start>,
 }

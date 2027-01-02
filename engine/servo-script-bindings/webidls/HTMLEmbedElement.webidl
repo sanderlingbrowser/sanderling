@@ -29,3 +29,11 @@ partial interface HTMLEmbedElement {
   [CEReactions] attribute unsigned long hspace;
   [CEReactions] attribute unsigned long vspace;
 };
+
+// Added for Sanderling: attributes that had been left out.
+partial interface HTMLEmbedElement {
+  [CEReactions] attribute USVString src;
+  [CEReactions] attribute DOMString type;
+  [CEReactions] attribute DOMString align;
+  [CEReactions] attribute DOMString name;
+};

@@ -1,0 +1,131 @@
+<!DOCTYPE html><title>no locks</title><img src="late">
+<script>
+// Runs in every browser. The title names what differs from the standard.
+const wrong = [];
+const expect = (what, found, expected) => {
+    if (JSON.stringify(found) !== JSON.stringify(expected))
+        wrong.push(`${what}: ${JSON.stringify(found)}`);
+};
+const pause = (time) => new Promise((resolve) => setTimeout(resolve, time));
+const outcome = (promise) => promise.then((value) => value, (error) => error.name ?? error);
+const { locks } = navigator;
+const frame = (path) => new Promise((resolve) => {
+    const element = document.createElement('iframe');
+    element.onload = () => resolve(element);
+    element.src = path;
+    document.body.append(element);
+});
+
+const steps = {
+    async order() {
+        const seen = [];
+        const one = locks.request('a', async (lock) => {
+            seen.push(lock.name, lock.mode, lock instanceof Lock);
+            await pause(50);
+            seen.push('one ends');
+            return 5;
+        });
+        const two = locks.request('a', () => { seen.push('two'); return 'plain'; });
+        const other = locks.request('b', () => seen.push('other name'));
+        seen.push('asked');
+        expect('results', [await one, await two], [5, 'plain']);
+        await other;
+        expect('order', seen,
+            ['asked', 'a', 'exclusive', true, 'other name', 'one ends', 'two']);
+    },
+    async shared() {
+        let most = 0, now = 0;
+        const work = async () => {
+            most = Math.max(most, ++now);
+            await pause(30);
+            now--;
+        };
+        const shared = { mode: 'shared' };
+        const readers = [locks.request('s', shared, work), locks.request('s', shared, work)];
+        const writer = locks.request('s', () => expect('writer alone', now, 0));
+        // Waits behind the writer, although the lock is shared now.
+        const late = locks.request('s', shared, () => 'late');
+        await pause(15);
+        const { held, pending } = await locks.query();
+        expect('held', held.map(({ name, mode }) => name + mode), ['sshared', 'sshared']);
+        expect('pending', pending.map(({ mode }) => mode), ['exclusive', 'shared']);
+        expect('same client', new Set(held.map(({ clientId }) => clientId)).size, 1);
+        await Promise.all([...readers, writer, late]);
+        expect('shared at once', most, 2);
+        expect('nothing left', await locks.query(), { held: [], pending: [] });
+    },
+    async options() {
+        let free;
+        const held = locks.request('o', () => new Promise((resolve) => free = resolve));
+        expect('if available', await locks.request('o', { ifAvailable: true }, (lock) => lock), null);
+        const controller = new AbortController();
+        const waiting = outcome(locks.request('o', { signal: controller.signal }, () => 'never'));
+        controller.abort('no more');
+        expect('aborted', await waiting, 'no more');
+        expect('aborted before',
+            await outcome(locks.request('o', { signal: AbortSignal.abort() }, () => 0)), 'AbortError');
+        const lost = outcome(held);
+        expect('stolen by', await locks.request('o', { steal: true }, () => 'thief'), 'thief');
+        expect('stolen from', await lost, 'AbortError');
+        free();
+        await pause(20);
+        expect('thrown', await outcome(locks.request('o', () => { throw new RangeError(); })), 'RangeError');
+        expect('rejected', await outcome(locks.request('o', async () => { throw 'x'; })), 'x');
+        expect('free again', await locks.request('o', { ifAvailable: true }, (lock) => !!lock), true);
+        const refused = [
+            ['-name', {}], ['n', { steal: true, ifAvailable: true }],
+            ['n', { steal: true, mode: 'shared' }],
+            ['n', { steal: true, signal: controller.signal }],
+        ];
+        for (const [name, options] of refused)
+            expect(`refused ${JSON.stringify(options)}`,
+                await outcome(locks.request(name, options, () => 0)), 'NotSupportedError');
+        expect('no function', await outcome(locks.request('n')), 'TypeError');
+        expect('wrong mode', await outcome(locks.request('n', { mode: 'x' }, () => 0)), 'TypeError');
+    },
+    // Only so many of a site are kept. Giving them back makes room again.
+    async limits() {
+        const stop = new AbortController();
+        const many = [];
+        for (let i = 0; i < 10000; i++)
+            many.push(outcome(locks.request('m' + i % 10, { signal: stop.signal },
+                () => new Promise(() => {}))));
+        expect('too many', await outcome(locks.request('one more', () => 0)), 'OperationError');
+        stop.abort();
+        await Promise.all(many.slice(10));
+        expect('room again', await outcome(locks.request('one more', () => 'got it')), 'got it');
+        expect('long name', await outcome(locks.request('x'.repeat(5 << 20), () => 0)), 'OperationError');
+    },
+    async frames() {
+        const other = await frame('frame');
+        await other.contentWindow.ready;
+        expect('held in a frame', await locks.request('f', { ifAvailable: true }, (lock) => lock), null);
+        const waiting = locks.request('f', () => 'got it');
+        await pause(20);
+        other.remove();
+        expect('after the frame', await waiting, 'got it');
+
+        const left = await frame('frame');
+        await left.contentWindow.ready;
+        const next = locks.request('f', () => 'got it');
+        left.src = 'about:blank';
+        expect('after the page', await next, 'got it');
+    },
+    async workers() {
+        const source = `navigator.locks.request('w', () => { postMessage('has it'); return new Promise(() => {}); })`;
+        const worker = new Worker(URL.createObjectURL(new Blob([source])));
+        await new Promise((resolve) => worker.onmessage = resolve);
+        expect('held in a worker', await locks.request('w', { ifAvailable: true }, (lock) => lock), null);
+        const waiting = locks.request('w', () => 'got it');
+        worker.terminate();
+        expect('after the worker', await waiting, 'got it');
+    },
+};
+(async () => {
+    for (const [name, step] of Object.entries(steps)) {
+        const late = pause(2000).then(() => { throw new Error('too late'); });
+        await Promise.race([step(), late]).catch((error) => wrong.push(`${name}: ${error}`));
+    }
+    document.title = wrong.length ? wrong.join('; ') : 'locks work';
+})();
+</script>

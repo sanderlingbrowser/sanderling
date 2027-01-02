@@ -18,10 +18,13 @@ use crate::dom::bindings::root::DomRoot;
 use crate::dom::comment::Comment;
 use crate::dom::document::Document;
 use crate::dom::element::Element;
+use crate::dom::execcommand::basecommand::CommandName;
 use crate::dom::execcommand::commands::insertlinebreak::execute_insert_line_break_command;
+use crate::dom::execcommand::commands::inserttext::leave_atom;
 use crate::dom::execcommand::contenteditable::node::{
     NodeOrString, is_allowed_child, node_matches_local_name, split_the_parent, wrap_node_list,
 };
+use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
 use crate::dom::html::htmlbrelement::HTMLBRElement;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::selection::Selection;
@@ -41,6 +44,9 @@ pub(crate) fn execute_insert_paragraph_command(
         Default::default(),
         Default::default(),
     );
+    // Sanderling: What deleting leaves, such as bold, goes on in the new paragraph.
+    let overrides = CommandName::record_current_overrides(document);
+    leave_atom(cx, selection);
     // Step 3. Let node and offset be the active range's start node and offset.
     let (mut node, mut offset) = selection.start_boundary(cx);
     // Step 2. If the active range's start node is neither editable
@@ -55,24 +61,66 @@ pub(crate) fn execute_insert_paragraph_command(
         let Some(text_node) = node.downcast::<Text>() &&
         text_node.SplitText(cx, offset).is_err()
     {
-        unreachable!("Must always be able to split");
+        return true;
     }
     // Step 5. If node is a Text node and offset is its length,
     // set offset to one plus the index of node, then set node to its parent.
     if node.is::<Text>() && offset == node.len() {
         offset = 1 + node.index();
-        node = node.GetParentNode().expect("Must always have a parent");
+        let Some(parent) = node.GetParentNode() else {
+            return true;
+        };
+        node = parent;
     }
     // Step 6. If node is a Text or Comment node, set offset to the index of node,
     // then set node to its parent.
     if node.is::<Text>() || node.is::<Comment>() {
         offset = node.index();
-        node = node.GetParentNode().expect("Must always have a parent");
+        let Some(parent) = node.GetParentNode() else {
+            return true;
+        };
+        node = parent;
     }
     // Step 7. Call collapse(node, offset) on the context object's selection.
     let _ = selection.Collapse(cx, Some(&node), offset);
+    // Sanderling: The formatting at the caret, from the inside to the outside. A link and what is in
+    // it ends with the line.
+    let mut formatting: Vec<DomRoot<Node>> = vec![];
+    for ancestor in node.inclusive_ancestors(ShadowIncluding::No) {
+        if !ancestor.is_editable(cx) ||
+            ancestor.is_single_line_container() ||
+            !ancestor.is_inline_node(cx)
+        {
+            break;
+        }
+        let Some(element) = ancestor.downcast::<Element>() else {
+            continue;
+        };
+        if ancestor.is::<HTMLAnchorElement>() {
+            formatting.clear();
+        } else if *element.local_name() != local_name!("span") || !element.attrs().borrow().is_empty() {
+            formatting.push(ancestor.clone());
+        }
+    }
     // Step 8. Let container equal node.
     let mut container = node.clone();
+    // Sanderling: In an editable element that cannot hold paragraphs, such as a <p>, a <span> or
+    // anything inline, only a block inside of it can be split. Other browsers insert a line break.
+    if let Some(host) = node.editing_host_of() {
+        let tag = document.default_single_line_container_name();
+        let can_hold_paragraphs = is_allowed_child(
+            NodeOrString::String(tag.str().to_owned()),
+            NodeOrString::from_node(&host, cx.no_gc()),
+        ) && !host.is_inline_node(cx);
+        if !can_hold_paragraphs &&
+            !node
+                .inclusive_ancestors(ShadowIncluding::No)
+                .take_while(|ancestor| *ancestor != host)
+                .any(|ancestor| ancestor.is_block_node(cx))
+        {
+            return execute_insert_line_break_command(cx, document, selection);
+        }
+    }
     // Step 9. While container is not a single-line container,
     // and container's parent is editable and in the same editing host as node,
     // set container to its parent.
@@ -120,20 +168,19 @@ pub(crate) fn execute_insert_paragraph_command(
         // Step 11.2. Block-extend the active range, and let new range be the result.
         let new_range = selection.expect_active_range(cx).block_extend(cx, document);
         // Step 11.4. Append to node list the first node in tree order that is contained in new range and is an allowed child of "p", if any.
-        let mut node_list = if let Some(eligible_node) = new_range
-            .contained_children(cx.no_gc())
-            .ok()
-            .and_then(|contained_children| {
-                contained_children
-                    .contained_children
-                    .into_iter()
-                    .find(|node| {
-                        is_allowed_child(
-                            NodeOrString::from_node(node, cx.no_gc()),
-                            NodeOrString::String("p".to_owned()),
-                        )
-                    })
-            }) {
+        // Sanderling: Servo only looked at the children of the range's common ancestor.
+        let eligible_node = new_range
+            .all_contained_nodes(cx, |cx, contained| {
+                contained.same_editing_host(&node) &&
+                    !contained.is_editing_host() &&
+                    is_allowed_child(
+                        NodeOrString::from_node(contained, cx.no_gc()),
+                        NodeOrString::String("p".to_owned()),
+                    )
+            })
+            .into_iter()
+            .next();
+        let mut node_list = if let Some(eligible_node) = eligible_node {
             VecDeque::from([eligible_node])
         } else {
             // Step 11.3. Let node list be a list of nodes, initially empty.
@@ -159,13 +206,13 @@ pub(crate) fn execute_insert_paragraph_command(
                 .InsertNode(cx, container)
                 .is_err()
             {
-                unreachable!("Must always be able to insert");
+                return true;
             }
             // Step 11.5.4. Call createElement("br") on the context object,
             // and append the result as the last child of container.
             let br = document.create_element(cx, "br");
             if container.AppendChild(cx, br.upcast()).is_err() {
-                unreachable!("Must always be able to append");
+                return true;
             }
             // Step 11.5.5. Call collapse(container, 0) on the context object's selection.
             let _ = selection.Collapse(cx, Some(container), 0);
@@ -214,7 +261,7 @@ pub(crate) fn execute_insert_paragraph_command(
             .InsertNode(cx, br.upcast())
             .is_err()
         {
-            unreachable!("Must always be able to insert");
+            return true;
         }
         // Step 12.3. Call collapse(node, offset + 1) on the context object's selection.
         let _ = selection.Collapse(cx, Some(&node), offset + 1);
@@ -232,7 +279,7 @@ pub(crate) fn execute_insert_paragraph_command(
                 .InsertNode(cx, br.upcast())
                 .is_err()
             {
-                unreachable!("Must always be able to insert");
+                return true;
             }
         }
         // Step 12.5. Return true.
@@ -258,7 +305,7 @@ pub(crate) fn execute_insert_paragraph_command(
         if container.children_count() == 0 {
             let br = document.create_element(cx, "br");
             if container.AppendChild(cx, br.upcast()).is_err() {
-                unreachable!("Must always be able to append");
+                return true;
             }
         }
         // Step 13.3. If container is a dd or dt,
@@ -292,9 +339,12 @@ pub(crate) fn execute_insert_paragraph_command(
             .is_prohibited_paragraph_child()
     {
         let start = new_line_range.start_container();
+        let Some(parent) = start.GetParentNode() else {
+            return true;
+        };
         let _ = new_line_range.SetStart(
             cx.no_gc(),
-            &start.GetParentNode().expect("Must always have a parent"),
+            &parent,
             start.index(),
         );
     }
@@ -307,9 +357,12 @@ pub(crate) fn execute_insert_paragraph_command(
             .is_prohibited_paragraph_child()
     {
         let start = new_line_range.start_container();
+        let Some(parent) = start.GetParentNode() else {
+            return true;
+        };
         let _ = new_line_range.SetStart(
             cx.no_gc(),
-            &start.GetParentNode().expect("Must always have a parent"),
+            &parent,
             1 + start.index(),
         );
     }
@@ -355,6 +408,7 @@ pub(crate) fn execute_insert_paragraph_command(
         // Step 21. Otherwise, let new container name be the local name of container.
         container_name.to_string()
     };
+    let has_same_name = *container_name == *new_container_name;
     // Step 22. Let new container be the result of calling createElement(new container name) on the context object.
     let new_container = document.create_element(cx, &new_container_name);
     // Step 23. Copy all attributes of container to new container.
@@ -363,9 +417,11 @@ pub(crate) fn execute_insert_paragraph_command(
     new_container.remove_attribute_by_name(cx, &local_name!("id"));
     // Step 25. Insert new container into the parent of container immediately after container.
     let new_container_node = DomRoot::upcast(new_container);
-    if container
-        .GetParentNode()
-        .expect("Must always have a parent")
+    // Sanderling: Scripts can have taken it out, as anywhere above, where something moves.
+    let Some(parent) = container.GetParentNode() else {
+        return true;
+    };
+    if parent
         .InsertBefore(
             cx,
             &new_container_node,
@@ -373,7 +429,7 @@ pub(crate) fn execute_insert_paragraph_command(
         )
         .is_err()
     {
-        unreachable!("Must always be able to insert");
+        return true;
     }
     // Step 26. Let contained nodes be all nodes contained in new line range.
     let contained_nodes: Vec<DomRoot<Node>> = new_line_range
@@ -382,7 +438,7 @@ pub(crate) fn execute_insert_paragraph_command(
         .collect();
     // Step 27. Let frag be the result of calling extractContents() on new line range.
     let Ok(frag) = new_line_range.ExtractContents(cx) else {
-        unreachable!("Must always be able to extract");
+        return true;
     };
     let frag_as_node = frag.upcast::<Node>();
     // Step 28. Unset the id attribute (if any) of each Element descendant of frag
@@ -396,7 +452,7 @@ pub(crate) fn execute_insert_paragraph_command(
     }
     // Step 29. Call appendChild(frag) on new container.
     if new_container_node.AppendChild(cx, frag_as_node).is_err() {
-        unreachable!("Must always be able to append");
+        return true;
     }
     // Step 30. While container's lastChild is a prohibited paragraph child,
     // set container to its lastChild.
@@ -424,26 +480,87 @@ pub(crate) fn execute_insert_paragraph_command(
     // Step 32. If container has no visible children,
     // call createElement("br") on the context object,
     // and append the result as the last child of container.
-    if container.children().all(|child| child.is_invisible(cx)) {
-        let br = document.create_element(cx, "br");
-        if container.AppendChild(cx, br.upcast()).is_err() {
-            unreachable!("Must always be able to append");
-        }
-    }
+    show_empty_line(cx, document, &container, &formatting);
+    // Sanderling: A space that was in the line is at its end now, where it can't be seen.
+    container.canonicalize_whitespace(cx, container.len(), false);
     // Step 33. If new container has no visible children,
     // call createElement("br") on the context object,
     // and append the result as the last child of new container.
-    if new_container_node
-        .children()
-        .all(|child| child.is_invisible(cx))
-    {
-        let br = document.create_element(cx, "br");
-        if new_container_node.AppendChild(cx, br.upcast()).is_err() {
-            unreachable!("Must always be able to append");
+    show_empty_line(
+        cx,
+        document,
+        &new_container_node,
+        if has_same_name { &formatting } else { &[] },
+    );
+    // Step 34. Call collapse(new container, 0) on the context object's selection.
+    //
+    // Sanderling: Like other browsers, put it into the formatting that is there, so that what is
+    // typed has it too.
+    let mut caret_node = new_container_node;
+    while let Some(child) = caret_node.GetFirstChild() {
+        if child.is_editable(cx) &&
+            (child.is::<Text>() ||
+                (child.is::<Element>() &&
+                    child.children_count() > 0 &&
+                    child.is_inline_node(cx)))
+        {
+            caret_node = child;
+        } else {
+            break;
         }
     }
-    // Step 34. Call collapse(new container, 0) on the context object's selection.
-    let _ = selection.Collapse(cx, Some(&new_container_node), 0);
+    let _ = selection.Collapse(cx, Some(&caret_node), 0);
+    selection.expect_active_range(cx).restore_states_and_values(
+        cx,
+        selection,
+        document,
+        overrides,
+    );
     // Step 35. Return true.
     true
+}
+
+/// Sanderling: If there is nothing to see in `container`, gives it a `<br>`. Other browsers and the
+/// tests keep the formatting on the empty line, which the specification doesn't.
+fn show_empty_line(
+    cx: &mut JSContext,
+    document: &Document,
+    container: &Node,
+    formatting: &[DomRoot<Node>],
+) {
+    let children: Vec<_> = container.children().collect();
+    if !children.iter().all(|child| child.is_invisible(cx)) ||
+        container
+            .traverse_preorder(ShadowIncluding::No)
+            .any(|node| node.is::<HTMLBRElement>())
+    {
+        return;
+    }
+    // What is left of the formatting in an empty line is made anew below.
+    for child in children {
+        // Elements that can't hold anything, such as <wbr>, are content.
+        if child.is_editable(cx) &&
+            child.is_inline_node(cx) &&
+            !child.is_atom(cx) &&
+            child
+                .downcast::<Element>()
+                .is_some_and(|element| *element.local_name() != local_name!("wbr"))
+        {
+            child.remove_self(cx);
+        }
+    }
+    let mut line = DomRoot::upcast::<Node>(document.create_element(cx, "br"));
+    for element in formatting {
+        let Ok(copy) = element.CloneNode(cx, false) else {
+            break;
+        };
+        if let Some(copy) = copy.downcast::<Element>() {
+            copy.remove_attribute_by_name(cx, &local_name!("id"));
+        }
+        if copy.AppendChild(cx, &line).is_err() {
+            break;
+        }
+        line = copy;
+    }
+    let _ = container.AppendChild(cx, &line);
 }

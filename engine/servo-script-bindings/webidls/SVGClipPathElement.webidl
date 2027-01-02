@@ -5,4 +5,6 @@
 // Added for Sanderling. https://drafts.fxtf.org/css-masking/#InterfaceSVGClipPathElement
 [Exposed=Window]
 interface SVGClipPathElement : SVGElement {
+  [SameObject] readonly attribute SVGAnimatedEnumeration clipPathUnits;
+  [SameObject] readonly attribute SVGAnimatedTransformList transform;
 };

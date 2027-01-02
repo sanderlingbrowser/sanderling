@@ -26,12 +26,15 @@ use crate::dom::links::htmlhyperlinkelementutils::{HyperlinkElement, HyperlinkEl
 use crate::dom::links::relations::LinkRelations;
 use crate::dom::node::Node;
 use crate::dom::node::virtualmethods::VirtualMethods;
+use crate::dom::svg::svganimatedstring::SVGAnimatedString;
 use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
 
 #[dom_struct]
 pub(crate) struct SVGAElement {
     svggraphicselement: SVGGraphicsElement,
     rel_list: MutNullableDom<DOMTokenList>,
+    target: MutNullableDom<SVGAnimatedString>,
+    href: MutNullableDom<SVGAnimatedString>,
     #[no_trace]
     relations: Cell<LinkRelations>,
     #[no_trace]
@@ -47,6 +50,8 @@ impl SVGAElement {
         SVGAElement {
             svggraphicselement: SVGGraphicsElement::new_inherited(local_name, prefix, document),
             rel_list: Default::default(),
+            target: Default::default(),
+            href: Default::default(),
             relations: Cell::new(LinkRelations::empty()),
             url: Default::default(),
         }
@@ -69,6 +74,18 @@ impl SVGAElement {
 }
 
 impl SVGAElementMethods<crate::DomTypeHolder> for SVGAElement {
+    /// <https://svgwg.org/svg2-draft/linking.html#__svg__SVGAElement__target>
+    fn Target(&self, cx: &mut JSContext) -> DomRoot<SVGAnimatedString> {
+        self.target
+            .or_init(|| SVGAnimatedString::new(cx, self.upcast(), local_name!("target")))
+    }
+
+    // https://svgwg.org/svg2-draft/linking.html#__svg__SVGAElement__download
+    make_getter!(Download, "download");
+
+    // https://svgwg.org/svg2-draft/linking.html#__svg__SVGAElement__download
+    make_setter!(SetDownload, "download");
+
     // https://svgwg.org/svg2-draft/linking.html#__svg__SVGAElement__rel
     make_getter!(Rel, "rel");
 
@@ -106,13 +123,24 @@ impl SVGAElementMethods<crate::DomTypeHolder> for SVGAElement {
     // https://svgwg.org/svg2-draft/linking.html#__svg__SVGAElement__type
     make_setter!(SetType, "type");
 
-    /// <https://html.spec.whatwg.org/multipage/#dom-hyperlink-href>
-    fn Href(&self, no_gc: &NoGC) -> USVString {
-        self.get_href(no_gc)
+    /// <https://svgwg.org/svg2-draft/linking.html#__svg__SVGURIReference__href>
+    fn Href(&self, cx: &mut JSContext) -> DomRoot<SVGAnimatedString> {
+        self.href
+            .or_init(|| SVGAnimatedString::new(cx, self.upcast(), local_name!("href")))
     }
 
-    // https://html.spec.whatwg.org/multipage/#dom-hyperlink-href
-    make_url_setter!(SetHref, "href");
+    /// <https://svgwg.org/svg2-draft/linking.html#__svg__SVGAElement__ping>
+    // TODO: This is only for scripts, nothing is sent there.
+    fn Ping(&self) -> USVString {
+        let element = self.upcast::<Element>();
+        USVString(element.get_string_attribute(&LocalName::from("ping")).into())
+    }
+
+    /// <https://svgwg.org/svg2-draft/linking.html#__svg__SVGAElement__ping>
+    fn SetPing(&self, cx: &mut JSContext, value: USVString) {
+        let element = self.upcast::<Element>();
+        element.set_string_attribute(cx, &LocalName::from("ping"), value.0.into());
+    }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-hyperlink-origin>
     fn Origin(&self, no_gc: &NoGC) -> USVString {

@@ -48,9 +48,12 @@ use crate::dom::element::Element;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::embedded_content::htmliframeelement::HTMLIFrameElement;
 use crate::dom::html::htmlheadelement::HTMLHeadElement;
+use crate::dom::inspecting::{INSPECT_FUNCTION, INSPECTOR_WORLD, inspect};
+use crate::dom::inspector_agent::{AGENT_FUNCTION, ask_agent};
 use crate::dom::node::{Node, NodeDamage, NodeTraits};
 use crate::dom::promise::{Promise, RootedPromise};
 use crate::dom::window::Window;
+use crate::event_loop::recording::{RECORD_FUNCTION, record};
 use crate::routed_promise::{RoutedPromiseListener, callback_promise};
 use crate::scripting::shared_script::SharedScript;
 
@@ -235,15 +238,10 @@ impl Window {
 
     /// The global of the world with this name, which is made if there is none yet.
     #[expect(unsafe_code)]
-    fn world_global(&self, cx: &mut SafeJSContext, world_info: &UserScriptWorld) -> *mut JSObject {
-        let existing = self
-            .isolated_worlds()
-            .borrow()
-            .iter()
-            .find(|world| world.name == *world_info.name)
-            .map(|world| world.global.get());
-        if let Some(global) = existing {
-            return global;
+    pub(crate) fn world_global(&self, cx: &mut SafeJSContext, world_info: &UserScriptWorld) -> *mut JSObject {
+        let existing = self.existing_world(&world_info.name);
+        if !existing.is_null() {
+            return existing;
         }
 
         rooted!(&in(cx) let mut global = ptr::null_mut::<JSObject>());
@@ -285,6 +283,41 @@ impl Window {
             };
             assert!(!function.is_null());
         }
+        if world_info.name == INSPECTOR_WORLD {
+            let function = unsafe {
+                JS_DefineFunction(
+                    &mut realm,
+                    global.handle(),
+                    INSPECT_FUNCTION.as_ptr(),
+                    Some(inspect),
+                    3,
+                    0,
+                )
+            };
+            assert!(!function.is_null());
+            let function = unsafe {
+                JS_DefineFunction(
+                    &mut realm,
+                    global.handle(),
+                    RECORD_FUNCTION.as_ptr(),
+                    Some(record),
+                    1,
+                    0,
+                )
+            };
+            assert!(!function.is_null());
+            let function = unsafe {
+                JS_DefineFunction(
+                    &mut realm,
+                    global.handle(),
+                    AGENT_FUNCTION.as_ptr(),
+                    Some(ask_agent),
+                    4,
+                    0,
+                )
+            };
+            assert!(!function.is_null());
+        }
         self.isolated_worlds().borrow_mut().push(IsolatedWorld {
             name: world_info.name.as_str().into(),
             global: Heap::boxed(global.get()),
@@ -310,7 +343,14 @@ impl Window {
         position.map_or(0, |position| position + 1)
     }
 
-    fn name_of_world(&self, global: *mut JSObject) -> Option<String> {
+    /// The global of a world, or null if there is none with this name.
+    pub(crate) fn existing_world(&self, name: &str) -> *mut JSObject {
+        let worlds = self.isolated_worlds().borrow();
+        let world = worlds.iter().find(|world| world.name == *name);
+        world.map_or(ptr::null_mut(), |world| world.global.get())
+    }
+
+    pub(crate) fn name_of_world(&self, global: *mut JSObject) -> Option<String> {
         self.isolated_worlds()
             .borrow()
             .iter()
@@ -360,7 +400,7 @@ impl Window {
 
 /// The argument as a string, or an empty one if it is none.
 #[expect(unsafe_code)]
-fn text_argument(cx: &mut SafeJSContext, args: &CallArgs, index: u32) -> String {
+pub(crate) fn text_argument(cx: &mut SafeJSContext, args: &CallArgs, index: u32) -> String {
     rooted!(&in(cx) let argument = args.get(index).get());
     match <DOMString as js::conversions::FromJSValConvertible>::from_jsval(
         cx,

@@ -24,7 +24,6 @@ use js::rust::wrappers2::{
 };
 use js::rust::{HandleObject, HandleValue, IdVector};
 use net_traits::CookieSource::{HTTP, NonHTTP};
-use net_traits::CoreResourceMsg::{DeleteCookie, DeleteCookies, GetCookiesForUrl, SetCookieForUrl};
 use script_bindings::codegen::GenericBindings::PermissionStatusBinding::{
     PermissionName, PermissionState,
 };
@@ -47,6 +46,7 @@ use webdriver::error::ErrorStatus;
 use crate::DomTypeHolder;
 use crate::dom::Promise;
 use crate::dom::attr::is_boolean_attribute;
+use crate::dom::bindings::codegen::Bindings::DOMRectListBinding::DOMRectListMethods;
 use crate::dom::bindings::codegen::Bindings::CSSStyleDeclarationBinding::CSSStyleDeclarationMethods;
 use crate::dom::bindings::codegen::Bindings::DOMRectBinding::DOMRectMethods;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
@@ -61,12 +61,13 @@ use crate::dom::bindings::codegen::Bindings::HTMLSelectElementBinding::HTMLSelec
 use crate::dom::bindings::codegen::Bindings::HTMLTextAreaElementBinding::HTMLTextAreaElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::{
-    ScrollBehavior, ScrollOptions, WindowMethods,
+    ScrollBehavior, ScrollOptions, ScrollToOptions, WindowMethods,
 };
 use crate::dom::bindings::codegen::Bindings::XMLSerializerBinding::XMLSerializerMethods;
 use crate::dom::bindings::codegen::Bindings::XPathResultBinding::{
     XPathResultConstants, XPathResultMethods,
 };
+use crate::dom::bindings::codegen::Bindings::SelectionBinding::SelectionMethods;
 use crate::dom::bindings::codegen::UnionTypes::BooleanOrScrollIntoViewOptions;
 use crate::dom::bindings::conversions::{
     ConversionBehavior, ConversionResult, get_property, get_property_jsval, jsid_to_string,
@@ -107,6 +108,16 @@ use crate::dom::xmlserializer::XMLSerializer;
 use crate::event_loop::document_collection::DocumentCollection;
 use crate::event_loop::script_thread::ScriptThread;
 use crate::realms::enter_auto_realm;
+
+/// Added for Sanderling: whoever asked may be gone by the time of the answer, such as after a
+/// timeout. That is no reason for the page to crash.
+trait OrIgnore {
+    fn or_ignore(self);
+}
+
+impl<T, E> OrIgnore for Result<T, E> {
+    fn or_ignore(self) {}
+}
 
 /// <https://w3c.github.io/webdriver/#dfn-is-stale>
 fn is_stale(element: &Element) -> bool {
@@ -290,11 +301,11 @@ pub(crate) fn find_node_by_unique_id_in_document(
     document: &Document,
     node_id: String,
 ) -> Option<DomRoot<Node>> {
-    let pipeline = document.window().pipeline_id();
+    // Changed for Sanderling: `unique_id` gave every node on the way a name, which took long.
     document
         .upcast::<Node>()
         .traverse_preorder(ShadowIncluding::Yes)
-        .find(|node| node.unique_id(pipeline) == node_id)
+        .find(|node| node.unique_id_if_already_present().as_deref() == Some(&*node_id))
 }
 
 /// <https://w3c.github.io/webdriver/#dfn-link-text-selector>
@@ -721,7 +732,71 @@ pub(crate) fn handle_get_parent_frame_id(
                 })
                 .ok_or(ErrorStatus::NoSuchWindow),
         )
-        .unwrap();
+        .or_ignore();
+}
+
+/// Added for Sanderling: where a place inside of the frame `child` is in this document. Input goes to
+/// the page around it, which knows nothing of the places in a frame. With `shows`, the page scrolls
+/// so that the place can be seen.
+pub(crate) fn handle_get_place_in_frame(
+    cx: &mut JSContext,
+    documents: &DocumentCollection,
+    pipeline: PipelineId,
+    child: BrowsingContextId,
+    (x, y): (f64, f64),
+    shows: bool,
+    reply: GenericSender<Result<(f64, f64), ErrorStatus>>,
+) {
+    let frame = documents.find_document(pipeline).and_then(|document| {
+        document
+            .iframes()
+            .iter()
+            .find(|frame| frame.browsing_context_id() == Some(child))
+    });
+    let Some(frame) = frame else {
+        return reply.send(Err(ErrorStatus::NoSuchWindow)).or_ignore();
+    };
+    let node = frame.upcast::<Node>();
+    let place = |cx: &mut JSContext| {
+        let inside = node.content_box(cx)?.origin;
+        Some((inside.x.to_f64_px() + x, inside.y.to_f64_px() + y))
+    };
+    let mut found = place(cx);
+    if shows && let Some((x, y)) = found {
+        let window = node.owner_window();
+        let (width, height) = (window.InnerWidth() as f64, window.InnerHeight() as f64);
+        if !(0.0..width).contains(&x) || !(0.0..height).contains(&y) {
+            let options = ScrollToOptions {
+                parent: ScrollOptions {
+                    behavior: ScrollBehavior::Instant,
+                },
+                left: Some(x - width / 2.0),
+                top: Some(y - height / 2.0),
+            };
+            window.ScrollBy(cx, &options);
+            found = place(cx);
+        }
+    }
+    reply
+        .send(found.ok_or(ErrorStatus::ElementNotInteractable))
+        .or_ignore();
+}
+
+/// Added for Sanderling: whether all that has changed has been laid out for drawing, and where that is
+/// to be found.
+pub(crate) fn handle_get_drawing(
+    cx: &mut JSContext,
+    documents: &DocumentCollection,
+    pipeline: PipelineId,
+    reply: GenericSender<(bool, PipelineId, Epoch)>,
+) {
+    // Without a page there is no answer, which says enough.
+    if let Some(document) = documents.find_document(pipeline) {
+        let is_settled = !document.needs_rendering_update(cx.no_gc());
+        reply
+            .send((is_settled, pipeline, document.current_rendering_epoch()))
+            .or_ignore();
+    }
 }
 
 /// Get the BrowsingContextId for <https://w3c.github.io/webdriver/#dfn-switch-to-frame>
@@ -757,7 +832,7 @@ pub(crate) fn handle_get_browsing_context_id(
                 })
             },
         })
-        .unwrap();
+        .or_ignore();
 }
 
 /// <https://w3c.github.io/webdriver/#dfn-center-point>
@@ -765,7 +840,13 @@ fn get_element_in_view_center_point(cx: &mut JSContext, element: &Element) -> Op
     let doc = element.owner_document();
     // Step 1: Let rectangle be the first element of the DOMRect sequence
     // returned by calling getClientRects() on element.
-    element.GetClientRects(cx).first().map(|rectangle| {
+    // Changed for Sanderling: the first one with an area, as the lines of a link around a block have none.
+    let rectangles = element.GetClientRects(cx);
+    let rectangle = (0..rectangles.Length())
+        .filter_map(|index| rectangles.Item(index))
+        .find(|rectangle| rectangle.Width() > 0. && rectangle.Height() > 0.)
+        .or(rectangles.first());
+    rectangle.map(|rectangle| {
         let x = rectangle.X();
         let y = rectangle.Y();
         let width = rectangle.Width();
@@ -814,7 +895,7 @@ pub(crate) fn handle_get_element_in_view_center_point(
                 get_element_in_view_center_point(cx, &element).map(|point| (point.x, point.y))
             }),
         )
-        .unwrap();
+        .or_ignore();
 }
 
 fn retrieve_document_and_check_root_existence(
@@ -856,8 +937,8 @@ pub(crate) fn handle_find_elements_css_selector(
                             .collect()
                     }),
             )
-            .unwrap(),
-        Err(error) => reply.send(Err(error)).unwrap(),
+            .or_ignore(),
+        Err(error) => reply.send(Err(error)).or_ignore(),
     }
 }
 
@@ -877,8 +958,8 @@ pub(crate) fn handle_find_elements_link_text(
                 selector,
                 partial,
             ))
-            .unwrap(),
-        Err(error) => reply.send(Err(error)).unwrap(),
+            .or_ignore(),
+        Err(error) => reply.send(Err(error)).or_ignore(),
     }
 }
 
@@ -896,8 +977,8 @@ pub(crate) fn handle_find_elements_tag_name(
                 .elements_iter(cx.no_gc())
                 .map(|x| x.upcast::<Node>().unique_id(pipeline))
                 .collect::<Vec<String>>()))
-            .unwrap(),
-        Err(error) => reply.send(Err(error)).unwrap(),
+            .or_ignore(),
+        Err(error) => reply.send(Err(error)).or_ignore(),
     }
 }
 
@@ -977,8 +1058,8 @@ pub(crate) fn handle_find_elements_xpath_selector(
                 selector,
                 pipeline,
             ))
-            .unwrap(),
-        Err(error) => reply.send(Err(error)).unwrap(),
+            .or_ignore(),
+        Err(error) => reply.send(Err(error)).or_ignore(),
     }
 }
 
@@ -1005,7 +1086,7 @@ pub(crate) fn handle_find_element_elements_css_selector(
                     })
             }),
         )
-        .unwrap();
+        .or_ignore();
 }
 
 pub(crate) fn handle_find_element_elements_link_text(
@@ -1023,7 +1104,7 @@ pub(crate) fn handle_find_element_elements_link_text(
                 all_matching_links(cx, element.upcast::<Node>(), selector.clone(), partial)
             }),
         )
-        .unwrap();
+        .or_ignore();
 }
 
 pub(crate) fn handle_find_element_elements_tag_name(
@@ -1044,7 +1125,7 @@ pub(crate) fn handle_find_element_elements_tag_name(
                     .collect::<Vec<String>>()
             }),
         )
-        .unwrap();
+        .or_ignore();
 }
 
 pub(crate) fn handle_find_element_elements_xpath_selector(
@@ -1069,7 +1150,7 @@ pub(crate) fn handle_find_element_elements_xpath_selector(
                 )
             }),
         )
-        .unwrap();
+        .or_ignore();
 }
 
 /// <https://w3c.github.io/webdriver/#find-elements-from-shadow-root>
@@ -1096,7 +1177,7 @@ pub(crate) fn handle_find_shadow_elements_css_selector(
                     })
             }),
         )
-        .unwrap();
+        .or_ignore();
 }
 
 pub(crate) fn handle_find_shadow_elements_link_text(
@@ -1114,7 +1195,7 @@ pub(crate) fn handle_find_shadow_elements_link_text(
                 all_matching_links(cx, shadow_root.upcast::<Node>(), selector.clone(), partial)
             }),
         )
-        .unwrap();
+        .or_ignore();
 }
 
 pub(crate) fn handle_find_shadow_elements_tag_name(
@@ -1145,7 +1226,7 @@ pub(crate) fn handle_find_shadow_elements_tag_name(
                     .unwrap_or_default()
             }),
         )
-        .unwrap();
+        .or_ignore();
 }
 
 pub(crate) fn handle_find_shadow_elements_xpath_selector(
@@ -1170,7 +1251,7 @@ pub(crate) fn handle_find_shadow_elements_xpath_selector(
                 )
             }),
         )
-        .unwrap();
+        .or_ignore();
 }
 
 /// <https://www.w3.org/TR/webdriver2/#dfn-get-element-shadow-root>
@@ -1188,7 +1269,7 @@ pub(crate) fn handle_get_element_shadow_root(
                     .map(|x| x.upcast::<Node>().unique_id(pipeline))
             }),
         )
-        .unwrap();
+        .or_ignore();
 }
 
 impl Element {
@@ -1340,6 +1421,7 @@ pub(crate) fn handle_will_send_keys(
             html_element.Focus(
                 cx,
                 &FocusOptions {
+                    focusVisible: None,
                     preventScroll: true,
                 },
             );
@@ -1376,10 +1458,26 @@ pub(crate) fn handle_will_send_keys(
         } else if let Some(textarea_element) = element.downcast::<HTMLTextAreaElement>() {
             let length = textarea_element.Value().len_utf16().0;
             let _ = textarea_element.SetSelectionRange(length, length, None);
+        } else if html_element_is_editable(&element) {
+            // Added for Sanderling. A caret that is in the element already stays where it is.
+            if let Some(selection) = element.owner_document().GetSelection(cx) &&
+                !selection.GetAnchorNode(cx).is_some_and(|anchor| {
+                    element.upcast::<Node>().is_inclusive_ancestor_of(&anchor)
+                })
+            {
+                let _ = selection.SelectAllChildren(cx, element.upcast());
+                let _ = selection.CollapseToEnd(cx);
+            }
         }
     }
 
     let _ = reply.send(Ok(true));
+}
+
+fn html_element_is_editable(element: &Element) -> bool {
+    element
+        .downcast::<HTMLElement>()
+        .is_some_and(|element| element.IsContentEditable())
 }
 
 pub(crate) fn handle_get_active_element(
@@ -1394,7 +1492,7 @@ pub(crate) fn handle_get_active_element(
                 .and_then(|document| document.GetActiveElement())
                 .map(|element| element.upcast::<Node>().unique_id(pipeline)),
         )
-        .unwrap();
+        .or_ignore();
 }
 
 pub(crate) fn handle_get_computed_role(
@@ -1405,7 +1503,7 @@ pub(crate) fn handle_get_computed_role(
     reply: GenericSender<Result<Option<String>, ErrorStatus>>,
 ) {
     if !pref!(accessibility_enabled) {
-        return reply.send(Err(ErrorStatus::UnsupportedOperation)).unwrap();
+        return reply.send(Err(ErrorStatus::UnsupportedOperation)).or_ignore();
     }
     reply
         .send(
@@ -1418,7 +1516,7 @@ pub(crate) fn handle_get_computed_role(
                 element.get_computed_role(cx).map(String::from)
             }),
         )
-        .unwrap();
+        .or_ignore();
 }
 
 pub(crate) fn handle_get_page_source(
@@ -1447,159 +1545,7 @@ pub(crate) fn handle_get_page_source(
                     None => Err(ErrorStatus::UnknownError),
                 }),
         )
-        .unwrap();
-}
-
-pub(crate) fn handle_get_cookies(
-    documents: &DocumentCollection,
-    pipeline: PipelineId,
-    reply: GenericSender<Result<Vec<Serde<Cookie<'static>>>, ErrorStatus>>,
-) {
-    reply
-        .send(
-            // TODO: Return an error if the pipeline doesn't exist
-            match documents.find_document(pipeline) {
-                Some(document) => {
-                    let url = document.url();
-                    let (sender, receiver) = generic_channel::channel().unwrap();
-                    let _ = document
-                        .window()
-                        .as_global_scope()
-                        .resource_threads()
-                        .send(GetCookiesForUrl(url, sender, NonHTTP));
-                    Ok(receiver.recv().unwrap())
-                },
-                None => Ok(Vec::new()),
-            },
-        )
-        .unwrap();
-}
-
-/// <https://w3c.github.io/webdriver/webdriver-spec.html#get-cookie>
-pub(crate) fn handle_get_cookie(
-    documents: &DocumentCollection,
-    pipeline: PipelineId,
-    name: String,
-    reply: GenericSender<Result<Vec<Serde<Cookie<'static>>>, ErrorStatus>>,
-) {
-    reply
-        .send(
-            // TODO: Return an error if the pipeline doesn't exist
-            match documents.find_document(pipeline) {
-                Some(document) => {
-                    let url = document.url();
-                    let (sender, receiver) = generic_channel::channel().unwrap();
-                    let _ = document
-                        .window()
-                        .as_global_scope()
-                        .resource_threads()
-                        .send(GetCookiesForUrl(url, sender, NonHTTP));
-                    let cookies = receiver.recv().unwrap();
-                    Ok(cookies
-                        .into_iter()
-                        .filter(|cookie| cookie.name() == &*name)
-                        .collect())
-                },
-                None => Ok(Vec::new()),
-            },
-        )
-        .unwrap();
-}
-
-/// <https://w3c.github.io/webdriver/webdriver-spec.html#add-cookie>
-pub(crate) fn handle_add_cookie(
-    documents: &DocumentCollection,
-    pipeline: PipelineId,
-    cookie: Cookie<'static>,
-    reply: GenericSender<Result<(), ErrorStatus>>,
-) {
-    // TODO: Return a different error if the pipeline doesn't exist
-    let document = match documents.find_document(pipeline) {
-        Some(document) => document,
-        None => {
-            return reply.send(Err(ErrorStatus::NoSuchWindow)).unwrap();
-        },
-    };
-    let url = document.url();
-    let method = if cookie.http_only().unwrap_or(false) {
-        HTTP
-    } else {
-        NonHTTP
-    };
-
-    let domain = cookie.domain().map(ToOwned::to_owned);
-    // Step 6.
-    reply
-        .send(match (document.is_cookie_averse(), domain) {
-            // If session's current browsing context's document element is a
-            // cookie-averse Document object, return error with error code invalid cookie domain.
-            (true, _) => Err(ErrorStatus::InvalidCookieDomain),
-            (false, Some(ref domain)) if url.host_str().is_some_and(|host| host == domain) => {
-                let _ = document
-                    .window()
-                    .as_global_scope()
-                    .resource_threads()
-                    .send(SetCookieForUrl(url, Serde(cookie), method, None));
-                Ok(())
-            },
-            // If cookie domain is not equal to session's current browsing context's
-            // active document's domain, return error with error code invalid cookie domain.
-            (false, Some(_)) => Err(ErrorStatus::InvalidCookieDomain),
-            (false, None) => {
-                let _ = document
-                    .window()
-                    .as_global_scope()
-                    .resource_threads()
-                    .send(SetCookieForUrl(url, Serde(cookie), method, None));
-                Ok(())
-            },
-        })
-        .unwrap();
-}
-
-/// <https://w3c.github.io/webdriver/#delete-all-cookies>
-pub(crate) fn handle_delete_cookies(
-    documents: &DocumentCollection,
-    pipeline: PipelineId,
-    reply: GenericSender<Result<(), ErrorStatus>>,
-) {
-    let document = match documents.find_document(pipeline) {
-        Some(document) => document,
-        None => {
-            return reply.send(Err(ErrorStatus::UnknownError)).unwrap();
-        },
-    };
-    let url = document.url();
-    document
-        .window()
-        .as_global_scope()
-        .resource_threads()
-        .send(DeleteCookies(Some(url), None))
-        .unwrap();
-    reply.send(Ok(())).unwrap();
-}
-
-/// <https://w3c.github.io/webdriver/#delete-cookie>
-pub(crate) fn handle_delete_cookie(
-    documents: &DocumentCollection,
-    pipeline: PipelineId,
-    name: String,
-    reply: GenericSender<Result<(), ErrorStatus>>,
-) {
-    let document = match documents.find_document(pipeline) {
-        Some(document) => document,
-        None => {
-            return reply.send(Err(ErrorStatus::UnknownError)).unwrap();
-        },
-    };
-    let url = document.url();
-    document
-        .window()
-        .as_global_scope()
-        .resource_threads()
-        .send(DeleteCookie(url, name))
-        .unwrap();
-    reply.send(Ok(())).unwrap();
+        .or_ignore();
 }
 
 pub(crate) fn handle_get_title(
@@ -1615,7 +1561,7 @@ pub(crate) fn handle_get_title(
                 .map(|document| String::from(document.Title()))
                 .unwrap_or_default(),
         )
-        .unwrap();
+        .or_ignore();
 }
 
 /// <https://w3c.github.io/webdriver/#dfn-calculate-the-absolute-position>
@@ -1639,8 +1585,8 @@ fn calculate_absolute_position(
     };
 
     // Step 3 - 5
-    let x = win.ScrollX(cx) as f64 + rect.X();
-    let y = win.ScrollY(cx) as f64 + rect.Y();
+    let x = win.ScrollX(cx) + rect.X();
+    let y = win.ScrollY(cx) + rect.Y();
 
     Ok((x, y))
 }
@@ -1669,7 +1615,7 @@ pub(crate) fn handle_get_rect(
                 ))
             }),
         )
-        .unwrap();
+        .or_ignore();
 }
 
 pub(crate) fn handle_scroll_and_get_bounding_client_rect(
@@ -1691,7 +1637,7 @@ pub(crate) fn handle_scroll_and_get_bounding_client_rect(
                 )
             }),
         )
-        .unwrap();
+        .or_ignore();
 }
 
 /// <https://w3c.github.io/webdriver/#dfn-get-element-text>
@@ -1716,7 +1662,7 @@ pub(crate) fn handle_get_text(
                     })
             }),
         )
-        .unwrap();
+        .or_ignore();
 }
 
 /// <https://w3c.github.io/webdriver/#dfn-get-element-tag-name>
@@ -1731,7 +1677,7 @@ pub(crate) fn handle_get_name(
             get_known_element(documents, pipeline, node_id)
                 .map(|element| element.qualified_name().into_owned()),
         )
-        .unwrap();
+        .or_ignore();
 }
 
 pub(crate) fn handle_get_attribute(
@@ -1757,7 +1703,7 @@ pub(crate) fn handle_get_attribute(
                 }
             }),
         )
-        .unwrap();
+        .or_ignore();
 }
 
 pub(crate) fn handle_get_property(
@@ -1798,7 +1744,7 @@ pub(crate) fn handle_get_property(
                 }
             }),
         )
-        .unwrap();
+        .or_ignore();
 }
 
 pub(crate) fn handle_get_css(
@@ -1820,7 +1766,7 @@ pub(crate) fn handle_get_css(
                 )
             }),
         )
-        .unwrap();
+        .or_ignore();
 }
 
 pub(crate) fn handle_get_url(
@@ -1836,7 +1782,7 @@ pub(crate) fn handle_get_url(
                 .map(|document| document.url().into_string())
                 .unwrap_or_else(|| "about:blank".to_string()),
         )
-        .unwrap();
+        .or_ignore();
 }
 
 /// <https://w3c.github.io/webdriver/#dfn-mutable-form-control-element>
@@ -1898,6 +1844,7 @@ fn clear_a_resettable_element(cx: &mut JSContext, element: &Element) -> Result<(
     html_element.Focus(
         cx,
         &FocusOptions {
+            focusVisible: None,
             preventScroll: true,
         },
     );
@@ -1961,7 +1908,7 @@ pub(crate) fn handle_element_clear(
                 clear_a_resettable_element(cx, &element)
             }),
         )
-        .unwrap();
+        .or_ignore();
 }
 
 fn get_option_parent(node: &Node) -> Option<DomRoot<Element>> {
@@ -2060,6 +2007,7 @@ pub(crate) fn handle_element_click(
                                 html_element.Focus(
                                     cx,
                                     &FocusOptions {
+                                        focusVisible: None,
                                         preventScroll: true,
                                     },
                                 );
@@ -2069,24 +2017,23 @@ pub(crate) fn handle_element_click(
 
                         // Step 8.6
                         if !is_disabled(&element) {
-                            // Step 8.6.1
-                            event_target.fire_event(cx, atom!("input"));
-
                             // Steps 8.6.2
                             let previous_selectedness = option_element.Selected();
 
-                            // Step 8.6.3
-                            match container.downcast::<HTMLSelectElement>() {
-                                Some(select_element) => {
-                                    if select_element.Multiple() {
-                                        option_element.SetSelected(cx, !option_element.Selected());
-                                    }
-                                },
-                                None => option_element.SetSelected(cx, true),
-                            }
+                            // Step 8.6.3. Changed for Sanderling: Servo selected nothing in a
+                            // list for one choice. This also comes before the `input` event, as
+                            // when a user selects something, so that pages see the new choice.
+                            let is_multiple = container
+                                .downcast::<HTMLSelectElement>()
+                                .is_some_and(|select| select.Multiple());
+                            option_element
+                                .SetSelected(cx, !(is_multiple && previous_selectedness));
+
+                            // Step 8.6.1
+                            event_target.fire_event(cx, atom!("input"));
 
                             // Step 8.6.4
-                            if !previous_selectedness {
+                            if option_element.Selected() != previous_selectedness {
                                 event_target.fire_event(cx, atom!("change"));
                             }
                         }
@@ -2101,7 +2048,7 @@ pub(crate) fn handle_element_click(
                 }
             }),
         )
-        .unwrap();
+        .or_ignore();
 }
 
 /// <https://w3c.github.io/webdriver/#dfn-in-view>
@@ -2112,7 +2059,19 @@ fn is_element_in_view(
 ) -> bool {
     // An element is in view if it is a member of its own pointer-interactable paint tree,
     // given the pretense that its pointer events are not disabled.
-    if !paint_tree.iter().any(|e| &**e == element) {
+    // Changed for Sanderling: of a link around a block only the block may be there.
+    let mut is_inline = || {
+        element
+            .style(cx)
+            .is_some_and(|style| style.get_box().display.is_inline_flow())
+    };
+    let is_there = paint_tree.iter().any(|e| &**e == element) ||
+        (paint_tree.first().is_some_and(|first| {
+            element
+                .upcast::<Node>()
+                .is_shadow_including_inclusive_ancestor_of(first.upcast())
+        }) && is_inline());
+    if !is_there {
         return false;
     }
     use style::computed_values::pointer_events::T as PointerEvents;
@@ -2183,7 +2142,7 @@ pub(crate) fn handle_is_enabled(
                 }
             }),
         )
-        .unwrap();
+        .or_ignore();
 }
 
 pub(crate) fn handle_is_selected(
@@ -2206,7 +2165,7 @@ pub(crate) fn handle_is_selected(
                 }
             }),
         )
-        .unwrap();
+        .or_ignore();
 }
 
 /// <https://w3c.github.io/webdriver/#dfn-scrolls-into-view>

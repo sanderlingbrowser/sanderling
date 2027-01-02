@@ -6,7 +6,7 @@
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 use servo_base::generic_channel::{GenericSharedMemory, GenericSharedMemoryPool};
 use servo_media_player::video::{VideoColor, VideoMatrix};
@@ -20,17 +20,88 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
 };
 use windows::Win32::System::LibraryLoader::{
-    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
 };
-use windows::core::{GUID, HRESULT, Interface, PCSTR, PCWSTR, Result, s, w};
+use windows::core::{
+    GUID, HRESULT, HSTRING, IUnknown, Interface, PCSTR, PCWSTR, PWSTR, Result, s, w,
+};
 
 use super::{
-    AudioDecoder, Failed, Picture, Pixels, Sound, VideoDecoder, avc_config, avc_units, picture_size,
+    Ability, AudioDecoder, Failed, FromStore, Picture, Pixels, Profile, Sound, VideoDecoder,
+    avc_units, picture_size, start_config, threads,
 };
 use crate::format::{Codec, Kind, Sample, Track};
+use crate::support::COMMON_SIZES;
 
 /// Media Foundation counts in units of 100 nanoseconds.
-const TICKS: i64 = 10;
+pub const TICKS: i64 = 10;
+
+/// What Windows says of a decoder from the store: where its library is, and what its class is called.
+/// Microsoft has not written these down.
+const STORE_LIBRARY: GUID = GUID::from_u128(0x7347c815_79fc_4ad9_877d_acdf5f46685e);
+const STORE_CLASS: GUID = GUID::from_u128(0xde106d30_42fb_4767_808d_0fcc6811b0b9);
+
+/// The decoders that the browser has found for this process.
+static STORE: Mutex<Vec<(Codec, FromStore)>> = Mutex::new(Vec::new());
+
+fn store() -> MutexGuard<'static, Vec<(Codec, FromStore)>> {
+    STORE.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+pub fn use_store(codec: Codec, found: Vec<FromStore>) {
+    let mut store = store();
+    if !store.iter().any(|(known, _)| *known == codec) {
+        store.extend(found.into_iter().map(|decoder| (codec, decoder)));
+    }
+}
+
+pub fn list_store(codec: Codec) -> Vec<FromStore> {
+    use_com();
+    let decoders = functions().map(|functions| functions.decoders(codec)).unwrap_or_default();
+    let list = decoders.iter().filter_map(|decoder| {
+        let library = text(decoder, &STORE_LIBRARY)?;
+        Some(FromStore { library, class: text(decoder, &STORE_CLASS)? })
+    });
+    list.collect()
+}
+
+fn text(attributes: &IMFAttributes, key: &GUID) -> Option<String> {
+    let (mut text, mut length) = (PWSTR::null(), 0);
+    // SAFETY: on success, the text ends with a zero and belongs to this function.
+    unsafe {
+        attributes.GetAllocatedString(key, &mut text, &mut length).ok()?;
+        let result = text.to_string().ok();
+        CoTaskMemFree(Some(text.0.cast()));
+        result
+    }
+}
+
+impl FromStore {
+    /// As the Windows Runtime would do it.
+    fn start(&self) -> Result<IMFTransform> {
+        type GetFactory = unsafe extern "system" fn(*mut c_void, Out) -> HRESULT;
+        type Make = unsafe extern "system" fn(*mut c_void, Out) -> HRESULT;
+
+        let (path, class) = (HSTRING::from(&self.library), HSTRING::from(&self.class));
+        // SAFETY: Windows has named this library. It stays loaded. The types are those of the
+        // Windows Runtime: a string is one pointer, which is only borrowed, and what is made
+        // belongs to this function.
+        unsafe {
+            let library = LoadLibraryExW(&path, None, LOAD_WITH_ALTERED_SEARCH_PATH)?;
+            let get = GetProcAddress(library, s!("DllGetActivationFactory")).ok_or(E_FAIL)?;
+            let get: GetFactory = std::mem::transmute(get);
+            let mut factory = std::ptr::null_mut();
+            get(std::mem::transmute_copy(&class), &mut factory).ok()?;
+            let factory = IUnknown::from_raw(factory);
+            // `IActivationFactory::ActivateInstance` comes after the six functions of
+            // `IInspectable`.
+            let table = *factory.as_raw().cast::<*const Make>();
+            let mut decoder = std::ptr::null_mut();
+            (*table.add(6))(factory.as_raw(), &mut decoder).ok()?;
+            IUnknown::from_raw(decoder).cast()
+        }
+    }
+}
 
 const OPUS_DECODER: GUID = GUID::from_u128(0x63e17c10_2d43_4c42_8fe3_8d8b63e46a6a);
 
@@ -42,12 +113,12 @@ impl From<windows::core::Error> for Failed {
 
 type Out = *mut *mut c_void;
 
-struct Functions {
-    create_type: unsafe extern "system" fn(Out) -> HRESULT,
-    create_sample: unsafe extern "system" fn(Out) -> HRESULT,
-    create_buffer: unsafe extern "system" fn(u32, Out) -> HRESULT,
-    create_manager: unsafe extern "system" fn(*mut u32, Out) -> HRESULT,
-    enumerate: unsafe extern "system" fn(
+pub struct Functions {
+    pub create_type: unsafe extern "system" fn(Out) -> HRESULT,
+    pub create_sample: unsafe extern "system" fn(Out) -> HRESULT,
+    pub create_buffer: unsafe extern "system" fn(u32, Out) -> HRESULT,
+    pub create_manager: unsafe extern "system" fn(*mut u32, Out) -> HRESULT,
+    pub enumerate: unsafe extern "system" fn(
         GUID,
         u32,
         *const MFT_REGISTER_TYPE_INFO,
@@ -62,7 +133,7 @@ fn library(name: PCWSTR) -> Option<HMODULE> {
     unsafe { LoadLibraryExW(name, None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok() }
 }
 
-fn functions() -> Option<&'static Functions> {
+pub fn functions() -> Option<&'static Functions> {
     static FUNCTIONS: OnceLock<Option<Functions>> = OnceLock::new();
     FUNCTIONS
         .get_or_init(|| {
@@ -92,11 +163,11 @@ pub fn use_com() {
 }
 
 impl Functions {
-    fn media_type(&self) -> Result<IMFMediaType> {
+    pub fn media_type(&self) -> Result<IMFMediaType> {
         create(self.create_type)
     }
 
-    fn sample(&self, size: u32) -> Result<(IMFSample, IMFMediaBuffer)> {
+    pub fn sample(&self, size: u32) -> Result<(IMFSample, IMFMediaBuffer)> {
         let sample: IMFSample = create(self.create_sample)?;
         let mut buffer = std::ptr::null_mut();
         // SAFETY: on success, it is a buffer that belongs to the caller.
@@ -109,7 +180,7 @@ impl Functions {
         Ok((sample, buffer))
     }
 
-    fn input(&self, data: &[u8], pts: i64, duration: i64) -> Result<IMFSample> {
+    pub fn input(&self, data: &[u8], pts: i64, duration: i64) -> Result<IMFSample> {
         // Start codes make the data larger than what was in the file.
         let size = u32::try_from(data.len()).map_err(|_| E_FAIL)?;
         let (sample, buffer) = self.sample(size.max(1))?;
@@ -164,6 +235,14 @@ impl Functions {
                 return Ok(transform);
             }
         }
+        let from_store: Vec<_> =
+            store().iter().filter(|(known, _)| *known == codec).map(|(_, found)| found.clone()).collect();
+        for decoder in from_store {
+            match decoder.start() {
+                Ok(transform) => return Ok(transform),
+                Err(error) => log::warn!("The decoder {} did not start: {error}", decoder.class),
+            }
+        }
         if codec == Codec::Opus {
             // It is there but not always listed.
             // SAFETY: no preconditions.
@@ -173,7 +252,7 @@ impl Functions {
     }
 }
 
-fn create<T: Interface>(make: unsafe extern "system" fn(Out) -> HRESULT) -> Result<T> {
+pub fn create<T: Interface>(make: unsafe extern "system" fn(Out) -> HRESULT) -> Result<T> {
     let mut object = std::ptr::null_mut();
     // SAFETY: on success, it is such an object and belongs to the caller.
     unsafe {
@@ -185,6 +264,8 @@ fn create<T: Interface>(make: unsafe extern "system" fn(Out) -> HRESULT) -> Resu
 fn formats(codec: Codec) -> Option<(GUID, GUID)> {
     Some(match codec {
         Codec::H264 => (MFMediaType_Video, MFVideoFormat_H264),
+        // Only there with an extension from the Store, which many computers come with.
+        Codec::Hevc => (MFMediaType_Video, MFVideoFormat_HEVC),
         Codec::Vp8 => (MFMediaType_Video, MFVideoFormat_VP80),
         Codec::Vp9 => (MFMediaType_Video, MFVideoFormat_VP90),
         Codec::Av1 => (MFMediaType_Video, MFVideoFormat_AV1),
@@ -200,27 +281,89 @@ pub fn supports(codec: Codec) -> bool {
     functions().is_some_and(|functions| functions.decoder(codec).is_ok())
 }
 
-fn pair(high: u32, low: u32) -> u64 {
+/// What the card decodes in the only format that is taken from it.
+pub fn abilities() -> Vec<Ability> {
+    use_com();
+    let Some(functions) = functions() else {
+        return Vec::new();
+    };
+    let Some(device) = Device::get(functions) else {
+        return Vec::new();
+    };
+    let Ok(video) = device.device.cast::<ID3D11VideoDevice>() else {
+        return Vec::new();
+    };
+    // Media Foundation goes no further with H.264.
+    let avc = (D3D11_DECODER_PROFILE_H264_VLD_NOFGT, 4096);
+    let known = [
+        (Profile::H264Baseline, avc),
+        (Profile::H264Main, avc),
+        (Profile::H264High, avc),
+        (Profile::Hevc, (D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, 8192)),
+        (Profile::Vp8, (D3D11_DECODER_PROFILE_VP8_VLD, 4096)),
+        (Profile::Vp9, (D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0, 8192)),
+        (Profile::Av1, (D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0, 8192)),
+    ];
+    // SAFETY: only asks the device, which allows several threads.
+    unsafe {
+        let profiles: Vec<GUID> = (0..video.GetVideoDecoderProfileCount())
+            .filter_map(|number| video.GetVideoDecoderProfile(number).ok())
+            .collect();
+        let decodes = |guid: GUID, width: u32, height: u32| {
+            let description = D3D11_VIDEO_DECODER_DESC {
+                Guid: guid,
+                SampleWidth: width,
+                SampleHeight: height,
+                OutputFormat: DXGI_FORMAT_NV12,
+            };
+            video.GetVideoDecoderConfigCount(&description).is_ok_and(|count| count > 0)
+        };
+        let has_nv12 = |guid: GUID| {
+            video.CheckVideoDecoderFormat(&guid, DXGI_FORMAT_NV12).is_ok_and(|answer| answer.as_bool())
+        };
+        // The card is of no use without a decoder of Windows that gives it the work.
+        let is_used = |codec: Codec| {
+            functions
+                .decoder(codec)
+                .and_then(|transform| transform.GetAttributes()?.GetUINT32(&MF_SA_D3D11_AWARE))
+                .is_ok_and(|aware| aware != 0)
+        };
+        known
+            .into_iter()
+            .filter(|(profile, (guid, _))| {
+                profiles.contains(guid) && has_nv12(*guid) && is_used(profile.codec())
+            })
+            .filter_map(|(profile, (guid, most))| {
+                let (width, height) = COMMON_SIZES
+                    .into_iter()
+                    .find(|(width, height)| *width <= most && decodes(guid, *width, *height))?;
+                Some(Ability { profile, width, height })
+            })
+            .collect()
+    }
+}
+
+pub fn pair(high: u32, low: u32) -> u64 {
     u64::from(high) << 32 | u64::from(low)
 }
 
 /// A decoder with what is needed to get something out of it.
-struct Transform {
-    functions: &'static Functions,
-    transform: IMFTransform,
+pub struct Transform {
+    pub functions: &'static Functions,
+    pub transform: IMFTransform,
     /// If it brings its own samples for the output.
-    provides: bool,
-    size: u32,
+    pub provides: bool,
+    pub size: u32,
 }
 
-enum Output {
+pub enum Output {
     Sample(IMFSample),
     NewFormat,
     Nothing,
 }
 
 impl Transform {
-    fn start(&mut self) -> Result<()> {
+    pub fn start(&mut self) -> Result<()> {
         self.look_at_output()?;
         // SAFETY: no preconditions, here and in the other messages.
         unsafe {
@@ -229,7 +372,7 @@ impl Transform {
         }
     }
 
-    fn look_at_output(&mut self) -> Result<()> {
+    pub fn look_at_output(&mut self) -> Result<()> {
         // SAFETY: the types have been set.
         let info = unsafe { self.transform.GetOutputStreamInfo(0)? };
         let provides = MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0;
@@ -239,7 +382,7 @@ impl Transform {
     }
 
     /// Takes the first output type that is wanted.
-    fn set_output(&self, wanted: impl Fn(&IMFMediaType) -> bool) -> Result<IMFMediaType> {
+    pub fn set_output(&self, wanted: impl Fn(&IMFMediaType) -> bool) -> Result<IMFMediaType> {
         for number in 0.. {
             // SAFETY: fails after the last one.
             let kind = unsafe { self.transform.GetOutputAvailableType(0, number)? };
@@ -253,7 +396,7 @@ impl Transform {
     }
 
     /// Whether it was taken. If not, there is output to get first.
-    fn send(&self, sample: &IMFSample) -> Result<bool> {
+    pub fn send(&self, sample: &IMFSample) -> Result<bool> {
         // SAFETY: no preconditions.
         match unsafe { self.transform.ProcessInput(0, sample, 0) } {
             Err(error) if error.code() == MF_E_NOTACCEPTING => Ok(false),
@@ -261,7 +404,7 @@ impl Transform {
         }
     }
 
-    fn receive(&self) -> Result<Output> {
+    pub fn receive(&self) -> Result<Output> {
         let own = if self.provides { None } else { Some(self.functions.sample(self.size.max(1))?.0) };
         let mut buffers = [MFT_OUTPUT_DATA_BUFFER {
             dwStreamID: 0,
@@ -285,7 +428,7 @@ impl Transform {
         }
     }
 
-    fn message(&self, message: MFT_MESSAGE_TYPE) -> Result<()> {
+    pub fn message(&self, message: MFT_MESSAGE_TYPE) -> Result<()> {
         // SAFETY: these messages have no parameter.
         unsafe { self.transform.ProcessMessage(message, 0) }
     }
@@ -375,7 +518,7 @@ struct Video {
     device: Option<Arc<Device>>,
     /// Where the graphics card puts a picture so that it can be read, with its size.
     staging: Option<(ID3D11Texture2D, u32, u32)>,
-    /// For H.264: the parameter sets, and how long the lengths are.
+    /// For H.264 and HEVC: the parameter sets, and how long the lengths are.
     avc: Option<(Vec<u8>, usize)>,
     /// Whether the parameter sets have to be sent.
     first: bool,
@@ -481,6 +624,18 @@ impl Video {
                     device.manager.as_raw() as usize,
                 )?;
             }
+            if track.live
+                && let Ok(attributes) = transform.GetAttributes()
+            {
+                // Not every decoder knows it, and those may hold pictures back.
+                let _ = attributes.SetUINT32(&MF_LOW_LATENCY, 1);
+            }
+            if device.is_none()
+                && let Ok(attributes) = transform.GetAttributes()
+            {
+                // By itself, Windows takes as many as there are processors.
+                let _ = attributes.SetUINT32(&CODECAPI_AVDecNumWorkerThreads, threads(track));
+            }
             let input = functions.media_type()?;
             input.SetGUID(&MF_MT_MAJOR_TYPE, &major)?;
             input.SetGUID(&MF_MT_SUBTYPE, &format)?;
@@ -501,8 +656,8 @@ impl Video {
             shape: Shape::default(),
             memory: GenericSharedMemoryPool::default(),
         };
-        if track.codec == Codec::H264 {
-            video.avc = Some(avc_config(&track.config).ok_or(E_FAIL)?);
+        if matches!(track.codec, Codec::H264 | Codec::Hevc) {
+            video.avc = Some(start_config(track.codec, &track.config).ok_or(E_FAIL)?);
         }
         video.choose_output()?;
         video.transform.start()?;

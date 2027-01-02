@@ -284,7 +284,8 @@ impl VirtualMethods for HTMLLinkElement {
         }
 
         let node = self.upcast::<Node>();
-        if !node.is_connected() {
+        // Sanderling: documents that are never shown, such as those of a `DOMParser`, load nothing.
+        if !node.is_connected_with_browsing_context(cx.no_gc()) {
             return;
         }
 
@@ -476,6 +477,11 @@ impl VirtualMethods for HTMLLinkElement {
 
         let element = self.upcast::<Element>();
         let href = element.get_attribute_string_value(&local_name!("href"));
+
+        // Sanderling: documents that are never shown load nothing, and have no icon for the tab.
+        if !self.owner_document().has_browsing_context() {
+            return;
+        }
 
         if context.tree_connected && self.relations.get().contains(LinkRelations::ICON) {
             self.owner_document().set_ever_had_favicon_link(true);

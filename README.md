@@ -55,20 +55,20 @@ Pages should snap on, not trickle in. So Sanderling:
 - **never downloads most ads and trackers**, which is the quickest way to load them
 - **puts tabs to sleep** after ten minutes and brings them back where you left them
 
-And we measure it, next to Brave and Chrome, on the same PC and the same real sites. [docs/building.md](docs/building.md#measuring) says how to measure it yourself.
+And we measure it, next to Brave and Chrome, on the same PC and the same real sites. In Speedometer 3.1, preview.28 scores [about 1.8 times as much](#benchmarks) as an early preview did a few days before. Chromium-based browsers are still well ahead. [docs/building.md](docs/building.md#measuring) says how to measure it yourself.
 
 ## Benchmarks
 
 > [!CAUTION]
 > **Take these numbers with a lot of salt.** We ran them ourselves, on our own project, and nobody outside has checked them. Each comes from a single computer and mostly from one to three runs, and some are from development builds that you cannot download. Single runs swing by 5 to 10 %, sometimes more. Benchmarks are not real browsing, and results from different tables cannot be compared. Yours will differ.
 
-**The short version:** our JavaScript engine is much faster than Boa, another engine written in Rust. The whole browser is still far behind Chromium-based browsers in speed.
+**The short version:** our JavaScript engine is much faster than Boa, another engine written in Rust. The whole browser is getting faster quickly: in Speedometer 3.1, preview.28 scores 11.6, about 1.8 times the 6.3 of an early preview on the same PC a few days before. It is still far behind Chromium-based browsers in speed.
 
 ### The browser
 
 | Test | Sanderling | Compared with | |
 |---|---|---|---|
-| [Speedometer 3.1](https://github.com/WebKit/Speedometer), higher is better | 7.8 | Brave: 26 | Brave is about 3.3 times faster |
+| [Speedometer 3.1](https://github.com/WebKit/Speedometer), higher is better | 11.6 | Brave: 26 | Brave is about 2.2 times faster |
 | [JetStream 3](https://github.com/WebKit/JetStream), higher is better | 17 to 22 | Chromium: 142 to 170 | Chromium is 7 to 8 times faster |
 | Acid3, out of 100 | 100 | Chrome, Edge, Brave, Firefox, Safari: 96 each | Not a sign of better standards support, see below |
 | Acid2 | passes | all five pass | |
@@ -76,7 +76,7 @@ And we measure it, next to Brave and Chrome, on the same PC and the same real si
 <details>
 <summary>How we measured, and what is wrong with it</summary>
 
-- **Speedometer:** one Windows PC. Sanderling is preview.11, the median of three runs (7.7, 7.8 and 8.8) with ad blocking on and the PC partly in use. Brave's score is a single run from another day, with its ad blocking off, and we did not note its version. With ad blocking on, Brave scored 23.
+- **Speedometer:** one Windows PC. Sanderling is preview.28, the median of three runs (11.4, 11.6 and 11.6) from the night to 1 January 2027, with ad blocking off and no extensions. The early preview's 6.3 and Brave's 26 are single runs from 28 December 2026 on the same PC, also with ad blocking off. We did not note the exact version of either. Preview.11 scored 7.8 there, the median of three runs (7.7, 7.8 and 8.8) with ad blocking on and the PC partly in use. With ad blocking on, Brave scored 23.
 - **JetStream:** three development builds from 27 and 28 December 2026, one run each, next to Chromium on the same cloud machine with 4 cores and no graphics card. We have not repeated it with a released version.
 - **Acid3 and Acid2:** preview.10 against Chrome 159, Edge 159, Brave (Chromium 159), Firefox 162 and Safari 27.2 on a Mac, December 2026. The web's rules have changed since Acid3 was written. The other browsers lose 4 points because they follow today's rules. We chose to follow the old ones there, so our 100 says little about how well real sites work.
 
@@ -151,18 +151,23 @@ No extension is included. [You add the ones you want](docs/guide.md#extensions),
 | ✅ | Tabs at the top or at the side | Drag them, shrink the list to icons, Ctrl+Tab to the last one you used |
 | ✅ | Sleeping tabs | Unused tabs give their memory back |
 | ✅ | Video and sound | YouTube included |
+| 🧪 | Camera, microphone, screen sharing and calls | [A page has to ask, and a sign shows while it films or listens](docs/guide.md#cameras-microphones-and-screens). New, and not yet tried with many devices and sites |
 | ✅ | Moving in | Brings bookmarks, history and settings from Chrome or Brave, and sign-ins if you want |
-| ✅ | Printing and PDF | With a preview of the sheets |
+| ✅ | Printing | With a preview of the sheets, on paper or as a PDF |
+| 🧪 | PDF files | [Open in a tab](docs/guide.md#pdf-files), with search, links, contents and forms to fill in. New |
 | ✅ | The basics | Bookmarks, downloads, uploads, search on the page, zoom, your tabs back after a crash |
 | 🔨 | Protected video | [Open Netflix and Disney+ links in an Edge or Chrome player window](docs/guide.md#protected-video). Native playback still needs a licensed decoder |
 | 🔨 | Developer tools | [F12 console, element picker and optional local chat](docs/guide.md#developer-tools-f12) |
+| 🧪 | Screen readers and keyboard | [Everything works by keyboard](docs/guide.md#using-the-keyboard). Pages and the window [describe themselves to screen readers](docs/guide.md#using-a-screen-reader): new, not yet tried with each of them |
 | | **For AI agents** | |
 | ✅ | A browser your agent can drive | An [MCP](https://modelcontextprotocol.io/) server is built in: pages as text, clicks, forms, screenshots. No port is opened, and the agent never sees your tabs or cookies |
+| 🧪 | Selenium and other test tools | `sanderling --webdriver` speaks [WebDriver](https://www.w3.org/TR/webdriver2/). Off unless you start it, only for this computer, and each session has an empty profile |
+| 🧪 | Playwright and Puppeteer | `sanderling --remote-debugging-port` speaks the main parts of Chrome's DevTools protocol, for [`connectOverCDP` and `connect`](docs/guide.md#playwright-and-puppeteer). Off unless you start it, only for this computer |
 | | **Systems** | |
 | ✅ | Windows 10 and 11 | Where we test the most |
-| 🧪 | macOS | macOS 12 or later, on Apple silicon |
+| 🧪 | macOS | macOS 12 or later, on Apple silicon and Intel processors |
 | 🧪 | Linux | Packages for Ubuntu, Debian and Fedora |
-| 🧪 | Installer and automatic updates | The installer is for Windows, and copies from it update themselves. Every update is signed |
+| 🧪 | Installer and automatic updates | The installer is for Windows. Copies from it, the Mac app and the AppImage update themselves. Every update is signed |
 
 ## Install
 
@@ -172,13 +177,15 @@ Get it from [Releases](../../releases) and compare its SHA-256 with the one in `
 |---|---|---|
 | Windows 10 and 11, 64-bit | `setup.exe` | Installs it for you alone, without an administrator, and will keep itself up to date |
 | | `.zip` | Unpack the whole folder and open `sanderling.exe`. Does not update itself |
-| macOS 12 or later, Apple silicon | `.dmg` | Drag Sanderling to Applications |
+| Windows 11 on ARM | `windows-arm64-setup.exe`, `.zip` | The same two, for computers with an ARM processor |
+| macOS 12 or later, Apple silicon | `macos-arm64.dmg` | Drag Sanderling to Applications. It keeps itself up to date there |
+| macOS 12 or later, Intel processor | `macos-x64.dmg` | The same. In the Apple menu, About This Mac says which processor yours has |
 | Ubuntu 22.04, Debian 12, Mint and later | `.deb` | `sudo apt install ./FILE.deb` |
 | Fedora 36 and later | `.rpm` | `sudo dnf install ./FILE.rpm` |
-| Other Linux, glibc 2.35 or later | `.AppImage` | One file that runs without installing: `chmod +x FILE.AppImage`, then open it |
+| Other Linux, glibc 2.35 or later | `.AppImage` | One file that runs without installing: `chmod +x FILE.AppImage`, then open it. Keeps itself up to date |
 | | `.tar.xz` | Unpack it and run `./install.sh`, which adds it to the menu |
 
-The Windows program is signed by James Merket. It is new, so Windows may still say that it does not recognise it. Linux needs a 64-bit Intel or AMD processor, and uses your system's FFmpeg for most videos. The AppImage needs FUSE, which most desktops have. Without it, take the `.tar.xz`.
+The Windows program is signed by James Merket. It is new, so Windows may still say that it does not recognise it. For Linux on 64-bit ARM, take the files with `arm64` or `aarch64` in their names. Linux uses your system's FFmpeg for most videos. The AppImage needs FUSE, which most desktops have. Without it, take the `.tar.xz`.
 
 ## What does not work yet
 
@@ -187,10 +194,11 @@ The Windows program is signed by James Merket. It is new, so Windows may still s
 - Some bot checks, such as Cloudflare Turnstile, can refuse to let you in.
 - Some sites notice the ad blocker. Ads in YouTube videos are skipped, but YouTube then can hold the video back, for 5 to 15 seconds when we measured it before the first preview.
 - Our JavaScript engine is slower than Firefox's on heavy pages. Large news sites take longer to load, and big 3D games run at fewer frames a second and take longer to start. One of them needed up to 3.6 GB of memory in preview.11.
-- Pages run in a sandbox, but drawing and video still happen outside of it. A malicious page that finds a bug there could reach your files.
-- One playing YouTube video took about 720 MB of memory in preview.11, and Fox News about 830 MB after scrolling. Several videos in a row can take much more.
-- Many Chromium extensions do not work yet. On 28 December 2026 we tried the 200 most popular ones on Linux with an earlier build: 30 worked, 17 worked in part, 51 did not, 35 needed a companion program, and 67 we could not judge.
-- Protected video does not play in Sanderling itself. For Netflix and Disney+, the menu can open the page in an Edge or Chrome window.
+- Pages run in a sandbox. Decoding video and sound, WebGL and reading what servers send have sandboxed processes of their own from preview.27 on, except for VP9 and AV1 video on Windows, if its decoders don't work there. Putting the finished page on the screen, with the driver of the graphics card, still happens outside of the sandbox. A malicious page that finds a bug there could reach your files.
+- It can use a lot of memory. In preview.31, Fox News took up to about 1 GB while we scrolled, and about 680 MB shortly afterwards, on GitHub's Windows machines. One playing YouTube video took about 720 MB in preview.11.
+- Many Chromium extensions do not work yet. Of the 200 most used ones, tried on Linux with preview.28, 31 did their job, 7 did it in part and 2 did not work. 38 need a program of their own on the computer, and 122 start but could not be judged, mostly because they need an account or a server that our tests cannot reach.
+- Calls are new. Microsoft Teams worked in one real call. In our tests with Zoom, your own picture stayed gray. Calls do not work behind a proxy, and a shared screen has no sound.
+- Protected video does not play in Sanderling itself. For Netflix and Disney+, the menu can open the page in an Edge or Chrome window, which on Windows sits in its tab.
 
 ## How it is built
 
@@ -216,6 +224,6 @@ A sanderling is the little shorebird that sprints along the edge of the waves, a
 
 ## License
 
-Sanderling's own code is under the [MIT license](LICENSE). The JavaScript engine in `js/` is under the [BSD 3-Clause license](js/LICENSE). The Servo crates in `engine/`, with our changes to them, are under the [Mozilla Public License 2.0](engine/LICENSE). `vendor/surfman` is under MIT, Apache 2.0 or MPL 2.0, whichever you prefer, and `vendor/wayland-backend` under MIT. The filter lists have [their own license](lists/README.txt).
+Sanderling's own code is under the [MIT license](LICENSE). The JavaScript engine in `js/` is under the [BSD 3-Clause license](js/LICENSE). The Servo crates in `engine/`, with our changes to them, are under the [Mozilla Public License 2.0](engine/LICENSE). `vendor/surfman` is under MIT, Apache 2.0 or MPL 2.0, whichever you prefer, `vendor/accesskit_windows` under MIT or Apache 2.0, and `vendor/wayland-backend` under MIT. The filter lists have [their own license](lists/README.txt).
 
 <p align="center"><sub>Sanderling is not part of the Servo project, and neither Servo, Brave nor Google endorses it. The extensions named here belong to their makers.</sub></p>

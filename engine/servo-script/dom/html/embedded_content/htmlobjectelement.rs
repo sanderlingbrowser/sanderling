@@ -118,7 +118,7 @@ impl ContentKind {
             _ if subtype.ends_with("+xml") => Self::Document,
             ("image", _) => Self::Image,
             ("text" | "audio" | "video", _) => Self::Document,
-            ("application", "xml" | "json" | "javascript") => Self::Document,
+            ("application", "xml" | "json" | "javascript" | "pdf") => Self::Document,
             _ => Self::Unsupported,
         }
     }
@@ -486,6 +486,38 @@ impl ResourceTimingListener for ObjectFetchContext {
 }
 
 impl HTMLObjectElementMethods<crate::DomTypeHolder> for HTMLObjectElement {
+    // https://html.spec.whatwg.org/multipage/#dom-object-align
+    make_getter!(Align, "align");
+    make_setter!(SetAlign, "align");
+
+    // https://html.spec.whatwg.org/multipage/#dom-object-archive
+    make_getter!(Archive, "archive");
+    make_setter!(SetArchive, "archive");
+
+    // https://html.spec.whatwg.org/multipage/#dom-object-code
+    make_getter!(Code, "code");
+    make_setter!(SetCode, "code");
+
+    // https://html.spec.whatwg.org/multipage/#dom-object-declare
+    make_bool_getter!(Declare, "declare");
+    make_bool_setter!(SetDeclare, "declare");
+
+    // https://html.spec.whatwg.org/multipage/#dom-object-standby
+    make_getter!(Standby, "standby");
+    make_setter!(SetStandby, "standby");
+
+    // https://html.spec.whatwg.org/multipage/#dom-object-codebase
+    make_url_getter!(CodeBase, "codebase");
+    make_url_setter!(SetCodeBase, "codebase");
+
+    // https://html.spec.whatwg.org/multipage/#dom-object-codetype
+    make_getter!(CodeType, "codetype");
+    make_setter!(SetCodeType, "codetype");
+
+    // https://html.spec.whatwg.org/multipage/#dom-object-border
+    make_getter!(Border, "border");
+    make_setter!(SetBorder, "border");
+
     // https://html.spec.whatwg.org/multipage/#dom-object-data
     make_url_getter!(Data, "data");
 

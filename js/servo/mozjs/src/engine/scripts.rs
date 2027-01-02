@@ -30,7 +30,11 @@ impl Made {
 
 /// The scripts of a runtime, the last used one at the end. Any thread may compile for it.
 #[derive(Default)]
-pub(crate) struct Scripts(Mutex<Vec<Made>>);
+pub(crate) struct Scripts {
+    made: Mutex<Vec<Made>>,
+    /// Whether the runtime has a debugger, which has to know more of them.
+    has_debugger: bool,
+}
 
 impl Scripts {
     /// Shorter ones compile about as fast as they are found.
@@ -38,15 +42,23 @@ impl Scripts {
     /// The most text kept.
     const MOST: usize = 16 << 20;
 
+    pub fn new(has_debugger: bool) -> Self {
+        Self { made: Mutex::default(), has_debugger }
+    }
+
+    pub fn debug_info(&self) -> DebugInfo {
+        debug::info(self.has_debugger)
+    }
+
     pub fn script(&self, line: u32, text: &str, file: &str) -> Result<Made, f::Error> {
         self.find_or_make(line, text, false, |text| {
-            Ok((Unit::compile_lazily(text, file, DebugInfo::Omit)?, None))
+            Ok((Unit::compile_lazily(text, file, self.debug_info())?, None))
         })
     }
 
     pub fn module(&self, line: u32, text: &str, file: &str) -> Result<Made, f::Error> {
         self.find_or_make(line, text, true, |text| {
-            let (unit, info) = Unit::compile_module_lazily(text, file, DebugInfo::Omit)?;
+            let (unit, info) = Unit::compile_module_lazily(text, file, self.debug_info())?;
             Ok((unit, Some(Arc::new(info))))
         })
     }
@@ -59,7 +71,7 @@ impl Scripts {
     }
 
     fn made(&self) -> MutexGuard<'_, Vec<Made>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.made.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn find(&self, line: u32, text: &str, module: bool) -> Option<Made> {

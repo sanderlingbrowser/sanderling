@@ -2,13 +2,14 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::thread::JoinHandle;
+use std::sync::atomic::Ordering;
+use std::thread::{self, JoinHandle};
 
-use log::debug;
 use paint_api::{CrossProcessPaintApi, WebRenderExternalImageIdManager};
-use servo_canvas_traits::webgl::{WebGLMsg, WebGLThreads, webgl_channel};
+use servo_canvas_traits::webgl::{MAY_EXIT, WebGLMsg, WebGLThreads, webgl_channel};
 
-use crate::webgl_thread::{WebGLFronts, WebGLThread, WebGLThreadInit};
+use crate::apart::{Desk, Painter, Pictures, Start};
+use crate::webgl_thread::{WebGLFronts, WebGLThread};
 
 pub struct WebGLComm {
     pub webgl_threads: WebGLThreads,
@@ -20,29 +21,40 @@ pub struct WebGLComm {
 
 impl WebGLComm {
     /// Creates a new `WebGLComm` object.
+    ///
+    /// Sanderling: with `start`, WebGL is in a process of its own. Without, a single thread here
+    /// draws for all pages.
     pub fn new(
         paint_api: CrossProcessPaintApi,
         external_image_id_manager: WebRenderExternalImageIdManager,
+        start: Option<Start>,
     ) -> WebGLComm {
-        debug!("WebGLThreads::new()");
         let (sender, receiver) = webgl_channel::<WebGLMsg>().unwrap();
         let fronts = WebGLFronts::default();
-
-        // This implementation creates a single `WebGLThread` for all the pipelines.
-        let init = WebGLThreadInit {
-            paint_api,
-            external_image_id_manager,
-            sender: sender.clone(),
-            receiver,
-            fronts: fronts.clone(),
+        let webgl_threads = WebGLThreads(sender.clone());
+        let known = fronts.clone();
+        let run = move || match start {
+            Some(start) => {
+                let desk = Desk {
+                    start,
+                    paint_api,
+                    ids: external_image_id_manager,
+                    fronts,
+                    state: Default::default(),
+                };
+                desk.run(receiver, || MAY_EXIT.load(Ordering::Acquire));
+            },
+            None => {
+                let pictures = Pictures::new(Painter::Here(paint_api));
+                WebGLThread::new(sender, receiver, fronts, pictures)
+                    .with_names_from(external_image_id_manager)
+                    .process();
+            },
         };
-
-        let join_handle = WebGLThread::run_on_own_thread(init);
-
-        WebGLComm {
-            webgl_threads: WebGLThreads(sender),
-            fronts,
-            join_handle,
-        }
+        let join_handle = thread::Builder::new()
+            .name("WebGL".to_owned())
+            .spawn(run)
+            .expect("Thread spawning failed");
+        WebGLComm { webgl_threads, fronts: known, join_handle }
     }
 }

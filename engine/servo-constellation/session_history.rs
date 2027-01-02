@@ -7,9 +7,14 @@ use std::fmt;
 
 use embedder_traits::ViewportDetails;
 use log::debug;
+use rustc_hash::FxHashMap;
 use servo_base::id::{BrowsingContextId, HistoryStateId, PipelineId, WebViewId};
 use servo_constellation_traits::LoadData;
-use servo_url::ServoUrl;
+use servo_constellation_traits::navigation_entries::{
+    NavigationActivationInfo, NavigationEntries, NavigationEntry, NavigationEntryId, NavigationKind,
+    Uuid,
+};
+use servo_url::{ImmutableOrigin, ServoUrl};
 
 use crate::browsingcontext::NewBrowsingContextInfo;
 
@@ -24,6 +29,30 @@ pub struct JointSessionHistory {
     /// Diffs used to traverse to future entries. Oldest entries are at the back,
     /// the most recent entries are at the front.
     pub future: Vec<SessionHistoryDiff>,
+
+    /// Added for Sanderling: the entries of each browsing context by themselves, for the Navigation
+    /// API. Every diff leads from one entry of its browsing context to the next.
+    places: FxHashMap<BrowsingContextId, Places>,
+
+    /// Added for Sanderling: browsing contexts that have lost entries because another one has a new
+    /// one. Their pages do not know that yet.
+    shortened: Vec<BrowsingContextId>,
+}
+
+/// Added for Sanderling: the entries of one browsing context.
+#[derive(Debug, Default)]
+struct Places {
+    entries: Vec<Place>,
+    activation: Option<(Option<Place>, NavigationEntryId, NavigationKind)>,
+}
+
+/// Added for Sanderling: one entry of a browsing context.
+#[derive(Clone, Debug)]
+pub struct Place {
+    pub entry: NavigationEntry,
+    /// A page only hears of entries of its own origin.
+    pub origin: ImmutableOrigin,
+    pub is_initial_about_blank: bool,
 }
 
 impl JointSessionHistory {
@@ -31,6 +60,8 @@ impl JointSessionHistory {
         JointSessionHistory {
             past: Vec::new(),
             future: Vec::new(),
+            places: Default::default(),
+            shortened: Default::default(),
         }
     }
 
@@ -38,10 +69,29 @@ impl JointSessionHistory {
         self.past.len() + 1 + self.future.len()
     }
 
-    pub fn push_diff(&mut self, diff: SessionHistoryDiff) -> Vec<SessionHistoryDiff> {
+    /// Changed for Sanderling: `place` is the new entry.
+    pub fn push_diff(&mut self, diff: SessionHistoryDiff, place: Place) -> Vec<SessionHistoryDiff> {
         debug!("pushing a past entry; removing future");
+        let currents: Vec<_> = (self.places.keys())
+            .map(|context_id| (*context_id, self.current_place(*context_id)))
+            .collect();
+        for (context_id, current) in currents {
+            if let Some(places) = self.places.get_mut(&context_id) {
+                if places.entries.len() > current + 1 && context_id != diff.browsing_context_id() {
+                    self.shortened.push(context_id);
+                }
+                places.entries.truncate(current + 1);
+            }
+        }
+        let places = self.places.entry(diff.browsing_context_id()).or_default();
+        places.entries.push(place);
         self.past.push(diff);
         std::mem::take(&mut self.future)
+    }
+
+    /// Added for Sanderling: see [`Self::shortened`].
+    pub fn take_shortened(&mut self) -> Vec<BrowsingContextId> {
+        std::mem::take(&mut self.shortened)
     }
 
     pub fn replace_reloader(&mut self, old_reloader: NeedsToReload, new_reloader: NeedsToReload) {
@@ -60,7 +110,7 @@ impl JointSessionHistory {
             new_history_state_id,
             new_url,
             ..
-        }) = self.past.iter_mut().find(|diff| match diff {
+        }) = self.past.iter_mut().rev().find(|diff| match diff {
             SessionHistoryDiff::Pipeline {
                 pipeline_reloader: NeedsToReload::No(id),
                 ..
@@ -75,7 +125,7 @@ impl JointSessionHistory {
             old_history_state_id,
             old_url,
             ..
-        }) = self.future.iter_mut().find(|diff| match diff {
+        }) = self.future.iter_mut().rev().find(|diff| match diff {
             SessionHistoryDiff::Pipeline {
                 pipeline_reloader: NeedsToReload::No(id),
                 ..
@@ -87,8 +137,167 @@ impl JointSessionHistory {
         }
     }
 
+    /// Added for Sanderling: which of its entries a browsing context is at.
+    fn current_place(&self, context_id: BrowsingContextId) -> usize {
+        (self.past.iter())
+            .filter(|diff| diff.browsing_context_id() == context_id)
+            .count()
+    }
+
+    fn current_place_mut(&mut self, context_id: BrowsingContextId) -> Option<&mut Place> {
+        let current = self.current_place(context_id);
+        self.places.get_mut(&context_id)?.entries.get_mut(current)
+    }
+
+    /// Added for Sanderling: the page in a browsing context is another one now. `replaces` says
+    /// what has become of its entry, or is `None` if [`Self::push_diff`] has added a new one.
+    pub fn opened_page(
+        &mut self,
+        context_id: BrowsingContextId,
+        mut place: Place,
+        from: Option<Place>,
+        kind: NavigationKind,
+    ) {
+        let current = self.current_place(context_id);
+        let place_origin = place.origin.clone();
+        let places = self.places.entry(context_id).or_default();
+        let mut from = from;
+        // Pages of other origins must not learn how this one names and marks its entries.
+        let is_from_another = |old: &Place| old.origin != place_origin;
+        if from.as_ref().is_some_and(is_from_another) {
+            place.entry.state = None;
+        }
+        match (kind, places.entries.get_mut(current)) {
+            (NavigationKind::Push, _) | (_, None) => {
+                if places.entries.len() <= current {
+                    places.entries.push(place.clone());
+                }
+            },
+            (_, Some(old)) if is_from_another(old) => *old = place.clone(),
+            (NavigationKind::Replace, Some(old)) => {
+                place.entry.id = old.entry.id.replacing();
+                *old = place.clone();
+            },
+            // The same entry, only its page had to be loaded again.
+            (NavigationKind::Reload | NavigationKind::Traverse, Some(old)) => {
+                place.entry.id = old.entry.id;
+                let old_document = old.entry.document;
+                if place.entry.state.is_none() {
+                    place.entry.state = old.entry.state.take();
+                }
+                *old = place.clone();
+                for other in &mut places.entries {
+                    if other.entry.document == old_document {
+                        other.entry.document = place.entry.document;
+                    }
+                }
+                if kind == NavigationKind::Reload {
+                    from = Some(place.clone());
+                }
+            },
+        }
+        if kind == NavigationKind::Traverse {
+            // `traversed` has noted where the user came from.
+            return;
+        }
+        places.activation = Some((from, place.entry.id, kind));
+    }
+
+    /// Added for Sanderling: the entry that a browsing context is at.
+    pub fn place(&self, context_id: BrowsingContextId) -> Option<Place> {
+        let place = (self.places.get(&context_id)?.entries).get(self.current_place(context_id))?;
+        Some(place.clone())
+    }
+
+    /// Added for Sanderling: going back or forward has led a browsing context to another page.
+    pub fn traversed(&mut self, context_id: BrowsingContextId, from: Option<Place>) {
+        if let Some(id) = self.current_place_mut(context_id).map(|place| place.entry.id) &&
+            let Some(places) = self.places.get_mut(&context_id)
+        {
+            places.activation = Some((from, id, NavigationKind::Traverse));
+        }
+    }
+
+    /// Added for Sanderling: the page has put another entry in the place of its current one.
+    pub fn replaced_place(&mut self, context_id: BrowsingContextId, entry: NavigationEntry) {
+        if let Some(place) = self.current_place_mut(context_id) {
+            let key = place.entry.id.key;
+            place.entry = entry;
+            // Only a page that uses the Navigation API knows it.
+            place.entry.id.key = key;
+        }
+    }
+
+    /// Added for Sanderling: the page keeps something else with its current entry.
+    pub fn set_navigation_state(
+        &mut self,
+        context_id: BrowsingContextId,
+        id: NavigationEntryId,
+        state: Option<Vec<u8>>,
+    ) {
+        if let Some(place) = self.current_place_mut(context_id) &&
+            place.entry.id == id
+        {
+            place.entry.state = state;
+        }
+    }
+
+    /// Added for Sanderling: how far to go back (less than 0) or forward, so that a browsing
+    /// context is at the entry with this key. `None` if it has none, or not of this origin.
+    pub fn way_to(&self, context_id: BrowsingContextId, key: Uuid) -> Option<isize> {
+        let current = self.current_place(context_id);
+        let entries = &self.places.get(&context_id)?.entries;
+        let origin = &entries.get(current)?.origin;
+        let target = entries
+            .iter()
+            .position(|place| place.entry.id.key == key && place.origin == *origin)?;
+        // The nearest entries are at the end of both lists.
+        let steps = |diffs: &[SessionHistoryDiff], places: usize| {
+            let own = (diffs.iter().rev().enumerate())
+                .filter(|(_, diff)| diff.browsing_context_id() == context_id)
+                .nth(places - 1);
+            own.map(|(steps, _)| steps as isize + 1)
+        };
+        match target.cmp(&current) {
+            std::cmp::Ordering::Equal => Some(0),
+            std::cmp::Ordering::Less => steps(&self.past, current - target).map(|steps| -steps),
+            std::cmp::Ordering::Greater => steps(&self.future, target - current),
+        }
+    }
+
+    /// Added for Sanderling: what the page of a browsing context may know of its entries.
+    /// <https://html.spec.whatwg.org/multipage/#getting-session-history-entries-for-the-navigation-api>
+    pub fn navigation_entries(&self, context_id: BrowsingContextId) -> Option<NavigationEntries> {
+        let current = self.current_place(context_id);
+        let places = self.places.get(&context_id)?;
+        let origin = &places.entries.get(current)?.origin;
+        let is_same = |place: &Place| place.origin == *origin;
+        let start = (places.entries[..current].iter())
+            .rposition(|place| !is_same(place))
+            .map_or(0, |other| other + 1);
+        let end = (places.entries[current..].iter())
+            .position(|place| !is_same(place))
+            .map_or(places.entries.len(), |other| current + other);
+        let activation = places.activation.as_ref();
+        Some(NavigationEntries {
+            entries: (places.entries[start..end].iter())
+                .map(|place| place.entry.clone())
+                .collect(),
+            current: current - start,
+            activation: activation.map(|(from, entry, kind)| NavigationActivationInfo {
+                from: from
+                    .as_ref()
+                    .filter(|from| is_same(from) && !from.is_initial_about_blank)
+                    .map(|from| from.entry.clone()),
+                entry: *entry,
+                kind: *kind,
+            }),
+        })
+    }
+
     pub fn remove_entries_for_browsing_context(&mut self, context_id: BrowsingContextId) {
         debug!("{}: Removing entries for browsing context", context_id);
+        self.places.remove(&context_id);
         self.past.retain(|diff| match diff {
             SessionHistoryDiff::BrowsingContext {
                 browsing_context_id,
@@ -191,7 +400,11 @@ pub enum SessionHistoryDiff {
         new_reloader: NeedsToReload,
     },
     /// Represents a diff where the active state of a pipeline changed.
+    /// Changed for Sanderling: also if it went to a fragment, for which Servo had another one
+    /// without a history state.
     Pipeline {
+        /// Added for Sanderling: the browsing context of that pipeline.
+        browsing_context_id: BrowsingContextId,
         /// The pipeline whose history state changed.
         pipeline_reloader: NeedsToReload,
         /// The old history state id.
@@ -203,14 +416,23 @@ pub enum SessionHistoryDiff {
         /// The new url
         new_url: ServoUrl,
     },
-    Hash {
-        pipeline_reloader: NeedsToReload,
-        old_url: ServoUrl,
-        new_url: ServoUrl,
-    },
 }
 
 impl SessionHistoryDiff {
+    /// Added for Sanderling: the browsing context that this leads from one entry to another.
+    pub fn browsing_context_id(&self) -> BrowsingContextId {
+        match self {
+            SessionHistoryDiff::BrowsingContext {
+                browsing_context_id,
+                ..
+            } |
+            SessionHistoryDiff::Pipeline {
+                browsing_context_id,
+                ..
+            } => *browsing_context_id,
+        }
+    }
+
     /// Returns the old pipeline id if that pipeline is still alive, otherwise returns `None`
     pub fn alive_old_pipeline(&self) -> Option<PipelineId> {
         match *self {
@@ -257,14 +479,6 @@ impl SessionHistoryDiff {
                 }
             },
             SessionHistoryDiff::Pipeline {
-                ref mut pipeline_reloader,
-                ..
-            } => {
-                if *pipeline_reloader == *replaced_reloader {
-                    *pipeline_reloader = reloader.clone();
-                }
-            },
-            SessionHistoryDiff::Hash {
                 ref mut pipeline_reloader,
                 ..
             } => {

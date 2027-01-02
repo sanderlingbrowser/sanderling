@@ -258,7 +258,12 @@ impl<Listener: FetchResponseListener> NetworkListener<Listener> {
                             fetch_listener.process_response(cx, &global, request_id, meta)
                         },
                         FetchResponseMsg::ProcessResponseChunk(request_id, data) => {
-                            fetch_listener.process_response_chunk(cx, &global, request_id, data)
+                            fetch_listener.process_response_chunk(
+                                cx,
+                                &global,
+                                request_id,
+                                data.into_bytes(),
+                            )
                         },
                         FetchResponseMsg::ProcessResponseEOF(request_id, result, timing) => {
                             if let Some(fetch_listener) = context.take() {

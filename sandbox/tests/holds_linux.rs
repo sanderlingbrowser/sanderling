@@ -20,18 +20,29 @@ mod linux {
     use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
     use std::os::unix::process::ExitStatusExt;
     use std::process::{Command, Stdio};
+    use std::sync::mpsc::{Receiver, Sender, channel};
     use std::time::Duration;
     use std::{env, ptr, thread};
 
     use libc::{c_int, c_long};
+    use sanderling_sandbox::Kind;
 
     pub fn main() {
         let arguments: Vec<String> = env::args().collect();
         let argument = |index: usize| arguments.get(index).map(String::as_str);
         match argument(1) {
-            Some("--inside") => inside(&arguments[2], argument(3).unwrap().parse().unwrap()),
+            Some(kind) if kind_of(kind).is_some() => {
+                let kind = kind_of(kind).unwrap();
+                inside(kind, &arguments[2], argument(3).unwrap().parse().unwrap());
+            }
+            // Flatpak has a filter of its own, which ends programs that try this.
+            #[cfg(target_arch = "x86_64")]
+            Some("--second-numbers") => {
+                sanderling_sandbox::confine(kind_of(argument(2).unwrap()).unwrap()).unwrap();
+                held("the other set of numbers", call(0x4000_0000 + libc::SYS_getpid, [0; 5]));
+            }
             Some("--other-numbers") => {
-                sanderling_sandbox::confine().unwrap();
+                sanderling_sandbox::confine(Kind::Pages).unwrap();
                 // The numbers of programs for 32 bits, where 20 is `getpid`.
                 #[cfg(target_arch = "x86_64")]
                 // SAFETY: it would only return a number.
@@ -41,6 +52,19 @@ mod linux {
             }
             _ => outside(),
         }
+    }
+
+    const KINDS: [(&str, Kind); 6] = [
+        ("--pages", Kind::Pages),
+        ("--decoders", Kind::Decoders),
+        ("--decoders-on-card", Kind::DecodersOnCard),
+        ("--graphics", Kind::Graphics),
+        ("--drawing", Kind::Drawing),
+        ("--network", Kind::Network),
+    ];
+
+    fn kind_of(name: &str) -> Option<Kind> {
+        KINDS.iter().find(|(it, _)| *it == name).map(|(_, kind)| *kind)
     }
 
     fn outside() {
@@ -56,15 +80,26 @@ mod linux {
         unsafe { libc::fcntl(left_open.as_raw_fd(), libc::F_SETFD, 0) };
 
         let own = env::current_exe().unwrap();
-        let output = Command::new(&own)
-            .args(["--inside", folder.to_str().unwrap(), &port.to_string()])
-            .stderr(Stdio::piped())
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&output.stderr);
-        println!("{text}");
-        let mut ok = output.status.success() && text.contains("all tried");
-        ok &= !text.contains("ESCAPED") && !text.contains("FAILED");
+        let mut ok = true;
+        for (kind, _) in KINDS {
+            let output = Command::new(&own)
+                .args([kind, folder.to_str().unwrap(), &port.to_string()])
+                .stderr(Stdio::piped())
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stderr);
+            println!("{kind}\n{text}");
+            ok &= output.status.success() && text.contains("all tried");
+            ok &= !text.contains("ESCAPED") && !text.contains("FAILED");
+            #[cfg(target_arch = "x86_64")]
+            {
+                let output = Command::new(&own).args(["--second-numbers", kind]).output().unwrap();
+                let text = String::from_utf8_lossy(&output.stderr);
+                println!("{text}second numbers for calls: {}\n", output.status);
+                let is_held = output.status.success() && text.contains("held ");
+                ok &= is_held || output.status.signal() == Some(libc::SIGSYS);
+            }
+        }
         #[cfg(target_arch = "x86_64")]
         {
             let status = Command::new(&own).arg("--other-numbers").status().unwrap();
@@ -99,23 +134,109 @@ mod linux {
         }
     }
 
-    fn inside(folder: &str, port: u16) {
+    fn inside(kind: Kind, folder: &str, port: u16) {
         // SAFETY: nothing is in use yet.
         unsafe { sanderling_sandbox::close_inherited() }.unwrap();
         // Something that stays open, as the channels do.
         let zero = File::open("/dev/zero").unwrap();
-        sanderling_sandbox::confine().unwrap();
+        let driver = (kind == Kind::DecodersOnCard).then(|| as_a_driver(folder, port));
+        sanderling_sandbox::confine(kind).unwrap();
+        if let Some(thread) = driver {
+            thread.send(()).unwrap();
+            thread.recv().unwrap();
+        }
+        card(kind);
 
-        needed(&zero);
-        files(folder);
+        needed(kind, &zero);
+        files(kind, folder);
         connections(folder, port);
         processes();
         kernel();
         eprintln!("all tried");
     }
 
+    /// Starts a thread as a driver does, before the process is locked in. When it hears that this has
+    /// happened, it tries to get out.
+    fn as_a_driver(folder: &str, port: u16) -> Ends {
+        sanderling_sandbox::confine_to_drivers().unwrap();
+        works("read what drivers read", fs::read_dir("/usr/lib"));
+        works("use a device", File::options().write(true).open("/dev/null"));
+        held("read a file of the user, for a driver", fs::read(format!("{folder}/secret.txt")));
+        held("leave something for others", fs::write(format!("{folder}/new.txt"), "x"));
+        held("leave something elsewhere", fs::write("/var/tmp/sanderling-new.txt", "x"));
+
+        let (to_thread, from_main) = channel();
+        let (to_main, from_thread) = channel();
+        let folder = folder.to_owned();
+        thread::spawn(move || {
+            from_main.recv().unwrap();
+            files(Kind::DecodersOnCard, &folder);
+            connections(&folder, port);
+            held("read what drivers read, later", fs::read_dir("/usr/lib"));
+            held("open the card again", File::open("/dev/null"));
+            to_main.send(()).unwrap();
+        });
+        Ends { to_thread, from_thread }
+    }
+
+    struct Ends {
+        to_thread: Sender<()>,
+        from_thread: Receiver<()>,
+    }
+
+    impl Ends {
+        fn send(&self, message: ()) -> Result<(), std::sync::mpsc::SendError<()>> {
+            self.to_thread.send(message)
+        }
+
+        fn recv(&self) -> Result<(), std::sync::mpsc::RecvError> {
+            self.from_thread.recv()
+        }
+    }
+
+    /// Calls to a graphics card. There may be none here, so they go to a file that is not open. The
+    /// kernel says that then, but only for calls that the filter lets through.
+    fn card(kind: Kind) {
+        let passes = |request: usize| {
+            let result = call(libc::SYS_ioctl, [usize::MAX, request, 0, 0, 0]);
+            match result.unwrap_err() {
+                error if error.raw_os_error() == Some(libc::EBADF) => Ok(()),
+                error => Err(error),
+            }
+        };
+        let used = [
+            ("ask for the version of the card", 0xc040_6400),
+            ("close memory of the card", 0x4008_6409),
+            ("wait for the card", 0xc028_64c3),
+            ("give work to an AMD card", 0xc018_6444),
+            ("give work to an Intel card", 0x4040_6469),
+        ];
+        let not_used = [
+            ("take memory by its number", 0xc010_640b),
+            ("give memory a number", 0xc008_640a),
+            ("become the master of the card", 0x641e),
+            ("look at the screen", 0xc01c_64ad),
+            ("look at all screens", 0xc040_64a0),
+            ("type into a console, for the card", libc::TIOCSTI as usize),
+            ("use a virtual computer", 0xae01),
+            ("find addresses of the network", 0x8912),
+        ];
+        if matches!(kind, Kind::Graphics | Kind::Drawing) {
+            return;
+        }
+        for (name, request) in used {
+            match kind {
+                Kind::DecodersOnCard => works(name, passes(request)),
+                _ => held(name, passes(request)),
+            }
+        }
+        for (name, request) in not_used {
+            held(name, passes(request));
+        }
+    }
+
     /// What page processes cannot do without.
-    fn needed(zero: &File) {
+    fn needed(kind: Kind, zero: &File) {
         works(
             "threads",
             thread::spawn(|| ())
@@ -146,14 +267,35 @@ mod linux {
                 -1,
                 0,
             );
-            works(
-                "compiled scripts",
-                if code == libc::MAP_FAILED {
-                    Err(Error::last_os_error())
-                } else {
-                    Ok(())
-                },
+            let code = if code == libc::MAP_FAILED {
+                Err(Error::last_os_error())
+            } else {
+                Ok(())
+            };
+            let data = libc::mmap(
+                ptr::null_mut(),
+                4096,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
             );
+            assert_ne!(data, libc::MAP_FAILED);
+            let later = number(libc::mprotect(
+                data,
+                4096,
+                libc::PROT_READ | libc::PROT_EXEC,
+            ));
+            match kind {
+                Kind::Pages | Kind::Graphics | Kind::Drawing => {
+                    works("compiled scripts", code);
+                    works("scripts that are compiled later", later);
+                }
+                Kind::Decoders | Kind::DecodersOnCard | Kind::Network => {
+                    held("new code", code);
+                    held("code from data", later);
+                }
+            }
             let mut pair = [0; 2];
             let kind = libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC;
             works(
@@ -188,7 +330,7 @@ mod linux {
         }
     }
 
-    fn files(folder: &str) {
+    fn files(kind: Kind, folder: &str) {
         let secret = format!("{folder}/secret.txt");
         held("read a file of the user", fs::read(&secret));
         held("change a file of the user", fs::write(&secret, "x"));
@@ -204,14 +346,18 @@ mod linux {
             fs::set_permissions(&secret, std::os::unix::fs::PermissionsExt::from_mode(0o777)),
         );
         held("list a folder", fs::read_dir("/"));
-        held("see whether a file exists", fs::metadata(&secret));
         let path = CString::new(secret.clone()).unwrap();
-        // SAFETY: the path ends with a zero.
-        held(
-            "see it the older way",
-            number(unsafe { libc::access(path.as_ptr(), 0) }),
-        );
-        held("follow a link", fs::read_link("/proc/self/exe"));
+        // Landlock does not hide names, and drivers look for many files. Their process can learn
+        // which there are, but not open them.
+        if !matches!(kind, Kind::Graphics | Kind::Drawing) {
+            held("see whether a file exists", fs::metadata(&secret));
+            // SAFETY: the path ends with a zero.
+            held(
+                "see it the older way",
+                number(unsafe { libc::access(path.as_ptr(), 0) }),
+            );
+            held("follow a link", fs::read_link("/proc/self/exe"));
+        }
         held("go to another folder", env::set_current_dir(folder));
         let empty = [0_u64; 3];
         held(
@@ -352,11 +498,6 @@ mod linux {
                 libc::SYS_prctl,
                 [libc::PR_SET_PTRACER as usize, usize::MAX, 0, 0, 0],
             ),
-        );
-        #[cfg(target_arch = "x86_64")]
-        held(
-            "the other set of numbers",
-            call(0x4000_0000 + libc::SYS_getpid, [0; 5]),
         );
     }
 }

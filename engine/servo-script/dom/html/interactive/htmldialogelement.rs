@@ -33,13 +33,12 @@ use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::htmlbuttonelement::{CommandState, HTMLButtonElement};
-use crate::dom::iterators::ShadowIncluding;
 use crate::dom::mouseevent::MouseEvent;
 use crate::dom::node::focus::FocusTrigger;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{BindContext, Node, NodeTraits, UnbindContext};
 use crate::dom::pointerevent::PointerEvent;
-use crate::dom::toggleevent::ToggleEvent;
+use crate::dom::toggleevent::{ToggleEvent, ToggleTaskTracker};
 
 #[dom_struct]
 pub(crate) struct HTMLDialogElement {
@@ -54,6 +53,8 @@ pub(crate) struct HTMLDialogElement {
     request_close_source_element: MutNullableDom<Element>,
     /// <https://html.spec.whatwg.org/multipage/#enable-close-watcher-for-requestclose()>
     enable_close_watcher_for_request_close: Cell<bool>,
+    /// <https://html.spec.whatwg.org/multipage/#dialog-toggle-task-tracker>
+    toggle_task_tracker: ToggleTaskTracker,
 }
 
 impl HTMLDialogElement {
@@ -69,6 +70,7 @@ impl HTMLDialogElement {
             request_close_return_value: Default::default(),
             request_close_source_element: Default::default(),
             enable_close_watcher_for_request_close: Default::default(),
+            toggle_task_tracker: Default::default(),
         }
     }
 
@@ -159,6 +161,12 @@ impl HTMLDialogElement {
 
         // Step 9. If subject is in the popover showing state, then return.
         if subject.popover_visibility_state_showing() {
+            return Ok(());
+        }
+
+        // Sanderling: a listener has removed the frame that this is in.
+        // <https://github.com/whatwg/html/pull/13138>
+        if !subject.owner_document().is_fully_active() {
             return Ok(());
         }
 
@@ -323,14 +331,11 @@ impl HTMLDialogElement {
             // focusing steps for element; the viewport should not be scrolled by doing this step.
             let subject_node = subject.upcast::<Node>();
             let document = subject.owner_document();
-            if document
+            let focused_node = document
                 .focus_handler()
                 .focused_area()
-                .dom_anchor(&document)
-                .traverse_preorder(ShadowIncluding::Yes)
-                .any(|node| &*node == subject_node) ||
-                was_modal
-            {
+                .dom_anchor(&document);
+            if was_modal || subject_node.is_shadow_including_inclusive_ancestor_of(&focused_node) {
                 element
                     .upcast::<Node>()
                     .run_the_focusing_steps(cx, None, FocusTrigger::Script);
@@ -398,10 +403,14 @@ impl HTMLDialogElement {
         new_state: &'static str,
         source: Option<DomRoot<Element>>,
     ) {
-        // TODO: Step 1. If element's dialog toggle task tracker is not null, then:
-        // TODO: Step 1.1. Set oldState to element's dialog toggle task tracker's old state.
-        // TODO: Step 1.2. Remove element's dialog toggle task tracker's task from its task queue.
-        // TODO: Step 1.3. Set element's dialog toggle task tracker to null.
+        // Step 1. If element's dialog toggle task tracker is not null, then:
+        // Step 1.1. Set oldState to element's dialog toggle task tracker's old state.
+        // Step 1.2. Remove element's dialog toggle task tracker's task from its task queue.
+        // Step 1.3. Set element's dialog toggle task tracker to null.
+        // Step 3. Set element's dialog toggle task tracker to a struct with task set to the
+        // just-queued task and old state set to oldState.
+        let (number, old_state) = self.toggle_task_tracker.track(old_state);
+
         // Step 2. Queue an element task given the DOM manipulation task source and element to run the following steps:
         let this = Trusted::new(self);
         let trusted_source = source.map(|el| Trusted::new(&*el));
@@ -411,6 +420,11 @@ impl HTMLDialogElement {
             .dom_manipulation_task_source()
             .queue(task!(fire_toggle_event: move |cx| {
                 let this = this.root();
+
+                // Step 2.2. Set element's dialog toggle task tracker to null.
+                if !this.toggle_task_tracker.finish(number) {
+                    return;
+                }
 
                 let source = trusted_source.map(|s| s.root());
 
@@ -427,10 +441,7 @@ impl HTMLDialogElement {
                 );
                 let event = event.upcast::<Event>();
                 event.fire(cx, this.upcast::<EventTarget>());
-
-                // TODO: Step 2.2. Set element's dialog toggle task tracker to null.
             }));
-        // TODO: Step 3. Set element's dialog toggle task tracker to a struct with task set to the just-queued task and old state set to oldState.
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dialog-focusing-steps>
@@ -470,10 +481,10 @@ impl HTMLDialogElement {
                 .focus(cx, &control.take().unwrap(), FocusTrigger::Script);
         }
 
-        // TODO: Step 7. Let topDocument be control's node navigable's top-level traversable's active document.
-        // TODO: Step 8. If control's node document's origin is not the same as the origin of topDocument, then return.
-        // TODO: Step 9. Empty topDocument's autofocus candidates.
-        // TODO: Step 10. Set topDocument's autofocus processed flag to true.
+        // Steps 7 to 10.
+        self.owner_document()
+            .focus_handler()
+            .finish_autofocus_of_page();
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dialog-setup-steps>
@@ -755,6 +766,11 @@ impl HTMLDialogElementMethods<crate::DomTypeHolder> for HTMLDialogElement {
 
         // Step 5. Queue a dialog toggle event task given this, "closed", "open", and null.
         self.queue_dialog_toggle_event_task("closed", "open", None);
+
+        // Sanderling: a listener has removed the frame that this is in.
+        if !element.owner_document().is_fully_active() {
+            return Ok(());
+        }
 
         // Step 6. Add an open attribute to this, whose value is the empty string.
         element.set_bool_attribute(cx, &local_name!("open"), true);

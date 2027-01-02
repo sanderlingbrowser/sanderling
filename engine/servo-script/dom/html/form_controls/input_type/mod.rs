@@ -77,6 +77,7 @@ pub(crate) mod radio_input_type;
 pub(crate) mod range_input_type;
 pub(crate) mod reset_input_type;
 pub(crate) mod search_input_type;
+pub(crate) mod step;
 pub(crate) mod submit_input_type;
 pub(crate) mod tel_input_type;
 pub(crate) mod text_input_type;

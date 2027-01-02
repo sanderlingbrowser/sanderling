@@ -16,6 +16,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use sanderling::extensions::{PastQuery, Visited};
 use url::Url;
 
 use fold::{fold_with_places, is_start};
@@ -215,6 +216,21 @@ impl History {
         let since = now() - last.as_millis() as i64;
         self.ask(Task::Clear(Some(since)));
         self.reload();
+    }
+
+    /// Deletes what was visited between two times, in milliseconds since 1970.
+    pub fn forget_between(&mut self, from: i64, to: i64) {
+        self.ask(Task::ClearBetween(from, to));
+        self.reload();
+    }
+
+    /// Finds pages by their times, for extensions. The thread wakes the browser with the answer.
+    pub fn find(&self, query: PastQuery, answer: Sender<Vec<Visited>>) {
+        self.ask(Task::Find(query, answer));
+    }
+
+    pub fn find_visits(&self, url: &str, answer: Sender<Vec<i64>>) {
+        self.ask(Task::FindVisits(url.to_owned(), answer));
     }
 
     /// Reads everything again, also if only this window has changed it.

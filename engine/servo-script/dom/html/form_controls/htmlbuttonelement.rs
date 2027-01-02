@@ -614,6 +614,7 @@ impl Activatable for HTMLButtonElement {
                     .get_string_attribute(&local_name!("command")),
             );
             let event = event.upcast::<Event>();
+            event.set_composed(true);
             let continue_ = event.fire(cx, target.upcast::<EventTarget>());
 
             // Step 5.4 If continue is false, then return.

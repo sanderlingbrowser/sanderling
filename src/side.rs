@@ -337,6 +337,18 @@ impl Side {
         self.layout().tab(index)
     }
 
+    /// Where something of the list is, below the strip.
+    pub fn area(&self, target: Target) -> Option<Rect> {
+        let layout = self.layout();
+        match target {
+            Target::Tab(index) if index < self.count => Some(layout.tab(index)),
+            Target::CloseTab(index) if index < self.count => close_button(layout.tab(index)),
+            Target::NewTab => Some(layout.new_tab()),
+            Target::SideToggle => Some(layout.toggle()),
+            _ => None,
+        }
+    }
+
     /// Shows only the icons, or the names again.
     pub fn toggle(&mut self) {
         self.is_narrow = !self.is_narrow;
@@ -404,13 +416,14 @@ impl Side {
         self.offset != before
     }
 
-    /// Brings the active tab into sight when another one has become active or it has moved.
-    pub fn follow(&mut self, count: usize, pinned: usize, active: usize) {
+    /// Brings a tab into sight when it has become the active one, or the keys go to it, or it has
+    /// moved.
+    pub fn follow(&mut self, count: usize, pinned: usize, tab: usize) {
         self.count = count;
         self.pinned = pinned;
         self.offset = self.offset.min(self.layout().most());
-        if self.revealed.replace(active) != Some(active) {
-            self.offset = self.layout().reveal(active);
+        if self.revealed.replace(tab) != Some(tab) {
+            self.offset = self.layout().reveal(tab);
         }
     }
 

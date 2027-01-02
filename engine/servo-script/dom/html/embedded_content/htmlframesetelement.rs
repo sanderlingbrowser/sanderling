@@ -8,6 +8,7 @@ use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix};
 use js::rust::HandleObject;
 
+use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::codegen::Bindings::HTMLFrameSetElementBinding::HTMLFrameSetElementMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::inheritance::Castable;
@@ -53,6 +54,14 @@ impl HTMLFrameSetElement {
 }
 
 impl HTMLFrameSetElementMethods<crate::DomTypeHolder> for HTMLFrameSetElement {
+    // https://html.spec.whatwg.org/multipage/#dom-frameset-cols
+    make_getter!(Cols, "cols");
+    make_setter!(SetCols, "cols");
+
+    // https://html.spec.whatwg.org/multipage/#dom-frameset-rows
+    make_getter!(Rows, "rows");
+    make_setter!(SetRows, "rows");
+
     // https://html.spec.whatwg.org/multipage/#windoweventhandlers
     window_event_handlers!(ForwardToWindow);
 }

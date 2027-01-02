@@ -1066,10 +1066,16 @@ impl ColorScheme {
     pub fn raw_bits(&self) -> u8 {
         self.bits.bits()
     }
-}
 
-impl Parse for ColorScheme {
-    fn parse(_: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+    /// Added for Sanderling: the schemes in the text of a `<meta name=color-scheme>`, if it is valid.
+    pub fn parse_page_color_schemes(text: &str) -> Option<ColorSchemeFlags> {
+        Parser::new(text)
+            .parse_entirely(Self::parse_value)
+            .ok()
+            .map(|scheme| scheme.bits)
+    }
+
+    fn parse_value(input: &mut Parser) -> Result<Self, ParseError> {
         let mut idents = vec![];
         let mut bits = ColorSchemeFlags::empty();
 
@@ -1113,6 +1119,12 @@ impl Parse for ColorScheme {
             idents: crate::ArcSlice::from_iter(idents.into_iter()),
             bits,
         })
+    }
+}
+
+impl Parse for ColorScheme {
+    fn parse(_: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+        Self::parse_value(input)
     }
 }
 

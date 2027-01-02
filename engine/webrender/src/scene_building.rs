@@ -99,6 +99,19 @@ use crate::util::{VecHelper, MaxRect};
 use crate::filterdata::{SFilterDataComponent, SFilterData, SFilterDataKey};
 use log::Level;
 
+/// Sanderling: how many pictures can be in one another. See also `STACK_SIZE` in
+/// `renderer/init.rs`.
+const MAX_NESTED_SURFACES: usize = 512;
+
+/// How many pictures `wrap_prim_with_filters` puts in one another.
+fn nested_pictures(filters: &[Filter]) -> usize {
+    match filters.first() {
+        // One for the whole graph.
+        Some(Filter::SVGGraphNode(..)) => 1,
+        _ => filters.len(),
+    }
+}
+
 /// Offsets primitives (and clips) by the external scroll offset
 /// supplied to scroll nodes.
 pub struct ScrollOffsetMapper {
@@ -2144,6 +2157,16 @@ impl<'a> SceneBuilder<'a> {
         }
     }
 
+    /// Whether one more stacking context or backdrop with these filters would exceed
+    /// `MAX_NESTED_SURFACES`.
+    fn is_too_deep(&self, filters: &[Filter]) -> bool {
+        let depth: usize = self.sc_stack
+            .iter()
+            .map(|sc| 1 + nested_pictures(&sc.composite_ops.filters))
+            .sum();
+        depth + 1 + nested_pictures(filters) > MAX_NESTED_SURFACES
+    }
+
     /// Push a new stacking context. Returns context that must be passed to pop_stacking_context().
     fn push_stacking_context(
         &mut self,
@@ -2156,6 +2179,12 @@ impl<'a> SceneBuilder<'a> {
         flags: StackingContextFlags,
     ) -> StackingContextInfo {
         profile_scope!("push_stacking_context");
+
+        // Sanderling: see `MAX_NESTED_SURFACES`. What it holds is drawn without its effects.
+        let is_too_deep = self.is_too_deep(&composite_ops.filters);
+        if is_too_deep {
+            composite_ops = CompositeOps::new(Vec::new(), Vec::new(), None, None);
+        }
 
         // Filters have to be baked into the snapshot. Most filters are applied
         // when rendering the picture into its parent, so if the stacking context
@@ -2375,6 +2404,8 @@ impl<'a> SceneBuilder<'a> {
                 }
             }
         }
+
+        is_redundant |= is_too_deep;
 
         // If stacking context is a scrollbar, force a new slice for the primitives
         // within. The stacking context will be redundant and removed by above check.
@@ -3722,6 +3753,11 @@ impl<'a> SceneBuilder<'a> {
         filters: Vec<Filter>,
         filter_datas: Vec<FilterData>,
     ) {
+        // Sanderling
+        if self.is_too_deep(&filters) {
+            return;
+        }
+
         // We don't know the spatial node for a backdrop filter, as it's whatever is the
         // backdrop root, but we can't know this if the root is a picture cache slice
         // (which is the common case). It will get resolved later during `finalize_picture`.

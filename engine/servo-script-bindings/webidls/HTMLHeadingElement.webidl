@@ -15,3 +15,8 @@ partial interface HTMLHeadingElement {
   // [CEReactions]
   //         attribute DOMString align;
 };
+
+// Added for Sanderling: attributes that had been left out.
+partial interface HTMLHeadingElement {
+  [CEReactions] attribute DOMString align;
+};

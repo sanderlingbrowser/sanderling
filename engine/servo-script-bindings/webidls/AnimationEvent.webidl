@@ -17,10 +17,13 @@ interface AnimationEvent : Event {
   readonly attribute DOMString animationName;
   readonly attribute float     elapsedTime;
   readonly attribute DOMString pseudoElement;
+  // https://drafts.csswg.org/css-animations-2/#dom-animationevent-animation
+  readonly attribute CSSAnimation? animation;
 };
 
 dictionary AnimationEventInit : EventInit {
   DOMString animationName = "";
   float elapsedTime = 0;
   DOMString pseudoElement = "";
+  CSSAnimation? animation = null;
 };

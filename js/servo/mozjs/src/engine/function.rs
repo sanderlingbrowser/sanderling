@@ -98,6 +98,36 @@ fn call_native<'scope>(
     }
 }
 
+/// What a getter of a page that `is_quiet` gives for `o`: as [`call_native`], without what only a call needs.
+fn give_quietly<'scope>(getter: f::JsObject<'scope>, o: f::JsObject<'scope>) -> Option<f::Value<'scope>> {
+    unsafe {
+        let (_, [_, info]) = getter.get().host_closure()?;
+        let info = &*from_value(std::mem::transmute::<f::Value<'scope>, Value>(info)).to_private().cast::<root::JSJitInfo>();
+        let object = from_object(f::gc_from_raw::<f::Object<'static>>(o.as_ptr().cast()));
+        let behind = class::behind(object, getter.get().owner(), info);
+        if behind.is_null() {
+            return None;
+        }
+        let mut v = UNDEFINED_VALUE;
+        let args = root::JSJitGetterCallArgs { _base: root::JS::MutableHandle::from_marked_location(&mut v) };
+        let this = root::JS::Handle::from_marked_location(&object);
+        let given = (info.__bindgen_anon_1.getter?)(current().as_raw(), this, behind, args);
+        // One that panicked is called again, by [`call_native`].
+        given.then(|| std::mem::transmute::<Value, f::Value<'scope>>(to_value(v)))
+    }
+}
+
+/// Whether the interface says of the getter of `info` that it only reads and never fails. What it gives of no kind that is
+/// made anew although it is always the same is better kept: see [`f::NativeClosure::constant`].
+fn is_quiet(info: &root::JSJitInfo) -> bool {
+    let alias = info.aliasSet_();
+    let ready = [root::JSValueType::JSVAL_TYPE_INT32, root::JSValueType::JSVAL_TYPE_BOOLEAN, root::JSValueType::JSVAL_TYPE_DOUBLE];
+    info.type_() == root::JSJitInfo_OpType::Getter as u32
+        && info.isInfallible() != 0
+        && (alias == root::JSJitInfo_AliasSet::AliasDOMSets as u32
+            || alias == root::JSJitInfo_AliasSet::AliasNone as u32 && ready.iter().any(|kind| info.returnType_() == *kind as u32))
+}
+
 /// The parts of a native function that is made.
 pub(crate) struct NewNative<'a> {
     pub native: root::JSNative,
@@ -125,6 +155,7 @@ impl NewNative<'_> {
             slots,
             constructor: self.constructor,
             constant,
+            quiet: unsafe { self.info.as_ref() }.is_some_and(is_quiet).then_some(give_quietly),
         });
         let proto = Some(a.context.function_proto);
         let function = f::ObjectData { kind, proto, ..Default::default() }.alloc(a.mc);
@@ -148,7 +179,7 @@ pub(crate) unsafe fn callable_kind(
     slots[CLASS] = pointer(clasp.cast());
     slots[CONSTRUCT] = pointer(ops.construct.unwrap_or(native) as *const c_void);
     let constructor = ops.construct.is_some();
-    Some(f::ObjectKind::NativeClosure(f::NativeClosure { f: call_native, slots, constructor, constant: false }))
+    Some(f::ObjectKind::NativeClosure(f::NativeClosure { f: call_native, slots, constructor, constant: false, quiet: None }))
 }
 
 /// The class of a function that is an object of a `JSClass`.

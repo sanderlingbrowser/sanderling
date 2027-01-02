@@ -4,13 +4,25 @@
 
 ## Why not just CDP
 
-Programs that drive a browser normally use Chrome's DevTools protocol, or WebDriver, through a library such as Playwright. We looked at that first and decided against it, for two reasons.
+Programs that drive a browser normally use Chrome's DevTools protocol, or WebDriver, through a library such as Playwright. We looked at that first and decided against it for agents, for two reasons.
 
 **Safety.** CDP opens a port on the computer. Anything that can reach the port controls the browser with all of its sessions. Other programs on the same machine can, and with some tricks so can web pages.
 
 **Fit.** CDP is made for programs that know a page's structure. An agent doesn't. It has to read, decide, and act, and each step costs a round through a language model, which takes seconds and money. What helps an agent is fewer rounds and less text.
 
-So there is an [MCP](https://modelcontextprotocol.io/) server inside, over standard input and output. The agent starts the browser as its own child process. There is nothing to connect to. The price is that Playwright scripts don't run, and WebDriver is on the [roadmap](Roadmap.md) for tests.
+So there is an [MCP](https://modelcontextprotocol.io/) server inside, over standard input and output. The agent starts the browser as its own child process. There is nothing to connect to.
+
+### And then we built both after all
+
+Agents aren't the only programs that drive a browser. Whoever tests a site has scripts for Selenium, Playwright or Puppeteer, and won't rewrite them for us. So since preview.27 there are `--webdriver` and `--remote-debugging-port` ([src/driver](https://github.com/sanderlingbrowser/sanderling/blob/main/src/driver/mod.rs)), for tests. The first argument above hasn't changed, so they were built around it:
+
+- **Nothing listens** unless you start the program that way, and a Sanderling that you have opened yourself can't be driven.
+- **The process that listens isn't a browser.** It only passes on what it hears. Each session is a browser process of its own with an empty profile that is deleted at the end. Sessions know nothing of each other, and a crash ends only one.
+- **Web pages can't connect.** Browsers add certain headers to every request that a page makes, and a request with one of these is refused.
+- **No files** without `--allow-files`.
+- **Other programs on the same computer can connect**, as with the drivers of other browsers. The guide says so.
+
+Of Chrome's protocol we have the parts that these libraries use: pages, frames, scripts, input, dialogs, screenshots, cookies, the network, and accessibility. Since preview.28 a program can also answer, change or stop the requests of a page ([routes.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/src/driver/routes.rs)). Pretending to be a phone and printing are missing. [The guide](https://github.com/sanderlingbrowser/sanderling/blob/main/docs/guide.md#playwright-and-puppeteer) has the list.
 
 ## Rules
 
@@ -50,5 +62,4 @@ Another one: letters typed right after a click in a frame went to the wrong fram
 1. Uploads, downloads and permissions.
 2. HTTP sign-in.
 3. Very long pages, which take most of the time that is left.
-4. WebDriver, for tests written by people.
-5. A way for a person to hand over *one* tab or *one* signed-in site on purpose. We don't know yet what a safe form of that would look like.
+4. A way for a person to hand over *one* tab or *one* signed-in site on purpose. We don't know yet what a safe form of that would look like.

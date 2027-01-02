@@ -3,7 +3,7 @@
   "manifest_version": 3,
   "name": "Test blocker",
   "version": "1.0",
-  "permissions": ["declarativeNetRequest", "scripting", "contextMenus", "notifications", "bookmarks", "cookies", "userScripts", "downloads", "idle"],
+  "permissions": ["declarativeNetRequest", "scripting", "contextMenus", "notifications", "bookmarks", "cookies", "userScripts", "downloads", "idle", "offscreen"],
   "host_permissions": ["http://127.0.0.1/*"],
   "action": { "default_title": "Blocks things" },
   "background": { "service_worker": "worker.js" },

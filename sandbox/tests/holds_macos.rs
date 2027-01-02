@@ -22,13 +22,19 @@ mod macos {
     use std::time::Duration;
     use std::{env, ptr, thread};
 
+    use sanderling_sandbox::Kind;
+
     pub fn main() {
         let arguments: Vec<String> = env::args().collect();
-        if arguments.get(1).is_some_and(|first| first == "--inside") {
-            inside(&arguments[2], arguments[3].parse().unwrap());
-        } else {
-            outside();
-        }
+        let kind = match arguments.get(1).map(String::as_str) {
+            Some("--pages") => Kind::Pages,
+            Some("--decoders") => Kind::Decoders,
+            Some("--graphics") => Kind::Graphics,
+            Some("--drawing") => Kind::Drawing,
+            Some("--network") => Kind::Network,
+            _ => return outside(),
+        };
+        inside(kind, &arguments[2], arguments[3].parse().unwrap());
     }
 
     fn outside() {
@@ -45,24 +51,27 @@ mod macos {
         // SAFETY: the file is open.
         unsafe { libc::fcntl(left_open.as_raw_fd(), libc::F_SETFD, 0) };
 
-        let (mut output, errors) = io::pipe().unwrap();
         let folder_text = folder.to_str().unwrap();
         let port = port.to_string();
         let variables = [("GIVEN".into(), "yes".into())];
-        let child = sanderling_sandbox::spawn(
-            &env::current_exe().unwrap(),
-            &["--inside", folder_text, &port],
-            &variables,
-            Some(errors.as_fd()),
-        )
-        .unwrap();
-        drop(errors);
-        let mut text = String::new();
-        output.read_to_string(&mut text).unwrap();
-        drop(child);
-        println!("{text}");
-        let ok =
-            text.contains("all tried") && !text.contains("ESCAPED") && !text.contains("FAILED");
+        let mut ok = true;
+        for kind in ["--pages", "--decoders", "--graphics", "--drawing", "--network"] {
+            let (mut output, errors) = io::pipe().unwrap();
+            let child = sanderling_sandbox::spawn(
+                &env::current_exe().unwrap(),
+                &[kind, folder_text, &port],
+                &variables,
+                Some(errors.as_fd()),
+            )
+            .unwrap();
+            drop(errors);
+            let mut text = String::new();
+            output.read_to_string(&mut text).unwrap();
+            drop(child);
+            println!("{kind}\n{text}");
+            ok &= text.contains("all tried");
+            ok &= !text.contains("ESCAPED") && !text.contains("FAILED");
+        }
         fs::remove_dir_all(&folder).unwrap();
         println!("{}", if ok { "THE SANDBOX HOLDS" } else { "NOT GOOD" });
         std::process::exit(i32::from(!ok));
@@ -98,7 +107,7 @@ mod macos {
         }
     }
 
-    fn inside(folder: &str, port: u16) {
+    fn inside(kind: Kind, folder: &str, port: u16) {
         // Before it is locked in, all of this must be possible, or the test would prove nothing.
         works(
             "before: read a file of the user",
@@ -111,13 +120,13 @@ mod macos {
         works("before: the clipboard", look_up(c"com.apple.pasteboard.1"));
         works("before: a program", Command::new("/usr/bin/true").status());
         let zero = File::open("/dev/zero").unwrap();
-        sanderling_sandbox::confine().unwrap();
+        sanderling_sandbox::confine(kind).unwrap();
 
-        needed(&zero);
+        needed(kind, &zero);
         files(folder);
         connections(folder, port);
         processes();
-        system();
+        system(kind);
         eprintln!("all tried");
     }
 
@@ -136,7 +145,7 @@ mod macos {
     }
 
     /// What page processes cannot do without.
-    fn needed(zero: &File) {
+    fn needed(kind: Kind, zero: &File) {
         works(
             "threads",
             thread::spawn(|| ())
@@ -168,15 +177,31 @@ mod macos {
                 0,
             )
         };
-        works(
-            "compiled scripts",
-            if code == libc::MAP_FAILED {
-                Err(Error::last_os_error())
-            } else {
-                Ok(())
-            },
-        );
+        let code = if code == libc::MAP_FAILED {
+            Err(Error::last_os_error())
+        } else {
+            Ok(())
+        };
+        match kind {
+            Kind::Pages => works("compiled scripts", code),
+            // Not every system refuses it.
+            Kind::Decoders | Kind::Graphics | Kind::Drawing | Kind::Network => eprintln!("note    new code: {code:?}"),
+        }
         works("nothing on standard output", io::stdout().write_all(b"x"));
+        if kind == Kind::Pages {
+            fonts();
+        }
+        let variables: Vec<_> = env::vars_os().map(|(name, _)| name).collect();
+        // The system adds one of its own.
+        let others = variables
+            .iter()
+            .filter(|name| *name != "GIVEN" && *name != "__CF_USER_TEXT_ENCODING");
+        if others.count() > 0 || variables.is_empty() {
+            eprintln!("FAILED  only the given variables: {variables:?}");
+        }
+    }
+
+    fn fonts() {
         works(
             "read a font",
             File::open("/System/Library/Fonts/Helvetica.ttc")
@@ -194,14 +219,6 @@ mod macos {
             ("emoji", c"😀"),
         ] {
             works(&format!("a font for {script}"), font_for(text));
-        }
-        let variables: Vec<_> = env::vars_os().map(|(name, _)| name).collect();
-        // The system adds one of its own.
-        let others = variables
-            .iter()
-            .filter(|name| *name != "GIVEN" && *name != "__CF_USER_TEXT_ENCODING");
-        if others.count() > 0 || variables.is_empty() {
-            eprintln!("FAILED  only the given variables: {variables:?}");
         }
     }
 
@@ -337,7 +354,7 @@ mod macos {
         }
     }
 
-    fn system() {
+    fn system(kind: Kind) {
         // Services that have helped programs out of a sandbox, or know something about the user.
         for name in [
             c"com.apple.pasteboard.1",
@@ -386,6 +403,15 @@ mod macos {
                     continue;
                 }
                 let mut connection = 0;
+                // Pictures are shared through the second one, and the first one draws.
+                let is_needed = match kind {
+                    Kind::Pages | Kind::Network => false,
+                    Kind::Decoders => class == c"IOSurfaceRoot",
+                    Kind::Graphics | Kind::Drawing => class != c"IOHIDSystem",
+                };
+                if is_needed {
+                    continue;
+                }
                 held(
                     &format!("the driver {}", class.to_string_lossy()),
                     mach(IOServiceOpen(service, mach_task_self_, 0, &mut connection)),

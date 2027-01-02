@@ -637,6 +637,10 @@ impl StylesheetInvalidationSet {
         debug!("StylesheetInvalidationSet::collect_invalidations_for_rule");
         debug_assert!(!self.style_fully_invalid, "Not worth being here!");
 
+        if ancestors.iter().any(|r| matches!(r, CssRuleRef::Function(_))) {
+            return self.invalidate_fully();
+        }
+
         match *rule {
             Style(ref lock) => {
                 if is_generic_change {
@@ -701,6 +705,10 @@ impl StylesheetInvalidationSet {
             },
             CounterStyle(..) | Property(..) | FontFeatureValues(..) | FontPaletteValues(..) => {
                 debug!(" > Found unsupported rule, marking the whole subtree invalid.");
+                self.invalidate_fully();
+            },
+            Function(..) => {
+                // Any value can use it.
                 self.invalidate_fully();
             },
             Scope(..) => {

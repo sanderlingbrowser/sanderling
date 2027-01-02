@@ -11,7 +11,7 @@ use storage_traits::client_storage::ClientStorageThreadHandle;
 fn test_exit() {
     let client_storage: ClientStorageThreadHandle = ClientStorageThreadFactory::new(None, true);
     let handle: CacheStorageThreadHandle =
-        CacheStorageThreadFactory::new(None, false, client_storage);
+        CacheStorageThreadFactory::new(client_storage);
 
     let (sender, receiver) = generic_channel::channel().unwrap();
     handle

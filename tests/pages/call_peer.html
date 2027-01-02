@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<title>One side of a call</title>
+<video id="video" autoplay muted playsinline width="160" height="120"></video>
+<audio id="audio"></audio>
+<button id="begin">Begin</button>
+<script type="module">
+// Both sides are this page, in two tabs or in two browsers. `?who=a` gives in when both begin at
+// once. The server passes messages between them, and takes the results.
+// Sound needs somebody who has done something here.
+await new Promise(done => begin.addEventListener("click", done, { once: true }));
+const parameters = new URLSearchParams(location.search);
+const who = parameters.get("who");
+const other = who === "a" ? "b" : "a";
+const wantsVideo = parameters.has("video");
+const codec = parameters.get("codec");
+const wait = time => new Promise(done => setTimeout(done, time));
+
+const connection = new RTCPeerConnection();
+window.connection = connection;
+const problems = [];
+const said = [];
+let sending = Promise.resolve();
+const send = message => {
+    const body = JSON.stringify(message);
+    // One after the other, as they were said.
+    sending = sending.then(() => fetch(`/send/${other}`, { method: "POST", body }));
+};
+
+let [makingOffer, ignoreOffer] = [false, false];
+connection.onnegotiationneeded = async () => {
+    try {
+        makingOffer = true;
+        await connection.setLocalDescription();
+        send({ description: connection.localDescription });
+    } catch (error) { problems.push(`offer: ${error}`); } finally { makingOffer = false; }
+};
+connection.onicecandidate = ({ candidate }) => send({ candidate });
+connection.onconnectionstatechange = () => said.push(connection.connectionState);
+
+(async () => {
+    for (let last = 0; ; ) {
+        const messages = await (await fetch(`/receive/${who}/${last}`)).json();
+        last += messages.length;
+        for (const { description, candidate } of messages) {
+            try {
+                if (description) {
+                    ignoreOffer = who === "b" && description.type === "offer"
+                        && (makingOffer || connection.signalingState !== "stable");
+                    if (ignoreOffer) continue;
+                    await connection.setRemoteDescription(description);
+                    if (description.type === "offer") {
+                        await connection.setLocalDescription();
+                        send({ description: connection.localDescription });
+                    }
+                } else {
+                    await connection.addIceCandidate(candidate);
+                }
+            } catch (error) { if (!ignoreOffer) problems.push(`${description?.type}: ${error}`); }
+        }
+    }
+})();
+
+/// The picture of the canvas changes 30 times in a second.
+function pictures() {
+    const canvas = document.createElement("canvas");
+    canvas.width = 640;
+    canvas.height = 480;
+    const paint = canvas.getContext("2d");
+    let count = 0;
+    setInterval(() => {
+        paint.fillStyle = `hsl(${count * 3} 80% 50%)`;
+        paint.fillRect(0, 0, 640, 480);
+        paint.fillStyle = "white";
+        paint.fillRect((count * 7) % 600, 200, 40, 40);
+        count++;
+    }, 33);
+    return canvas.captureStream(30);
+}
+
+const messages = [];
+const channel = connection.createDataChannel("talk", { negotiated: true, id: 3 });
+channel.binaryType = "arraybuffer";
+channel.onopen = () => { channel.send(`hello from ${who}`); channel.send(""); channel.send(new Uint8Array(50_000)); };
+channel.onmessage = ({ data }) => messages.push(data.byteLength ?? data);
+const own = connection.createDataChannel(`from ${who}`);
+const channels = [];
+connection.ondatachannel = ({ channel }) => channels.push(channel.label);
+
+const context = new AudioContext();
+const oscillator = context.createOscillator();
+const destination = context.createMediaStreamDestination();
+oscillator.connect(destination);
+oscillator.start();
+connection.addTrack(destination.stream.getAudioTracks()[0], destination.stream);
+
+const prefer = () => {
+    if (!codec) return;
+    const codecs = RTCRtpReceiver.getCapabilities("video").codecs;
+    const chosen = codecs.filter(({ mimeType }) => mimeType === codec);
+    for (const one of connection.getTransceivers()) {
+        if (one.receiver.track.kind === "video") one.setCodecPreferences(chosen);
+    }
+};
+const hasPictures = wantsVideo && "captureStream" in HTMLCanvasElement.prototype;
+if (hasPictures) {
+    const stream = pictures();
+    connection.addTrack(stream.getVideoTracks()[0], stream);
+    prefer();
+}
+const tracks = {};
+connection.ontrack = ({ track, streams }) => {
+    tracks[track.kind] = streams.length;
+    if (track.kind === "audio") {
+        // Chromium decodes only what somebody hears.
+        audio.srcObject = streams[0];
+        audio.play().catch(() => {});
+        return;
+    }
+    video.srcObject = streams[0];
+    // A browser that cannot film a canvas sends back what it gets.
+    if (!hasPictures) { connection.addTrack(track, streams[0]); prefer(); }
+};
+
+(async () => {
+    const since = performance.now();
+    const time = Number(parameters.get("time") ?? 60_000);
+    let found;
+    const find = async () => {
+        const report = [...(await connection.getStats()).values()];
+        const one = (type, kind) => report.find(object => object.type === type && object.kind === kind);
+        const [picture, sound] = [one("inbound-rtp", "video"), one("inbound-rtp", "audio")];
+        const sent = one("outbound-rtp", "video");
+        const mime = object => report.find(({ id }) => id === object?.codecId)?.mimeType;
+        const pair = report.find(object => object.type === "candidate-pair" && object.nominated);
+        found = {
+            streams: report.filter(({ type }) => type === "inbound-rtp").length,
+            who, problems, said, messages, channels, tracks,
+            video: picture && { decoded: picture.framesDecoded, width: picture.frameWidth,
+                height: picture.frameHeight, codec: mime(picture), lost: picture.packetsLost,
+                rate: picture.framesPerSecond, dropped: picture.framesDropped },
+            sent: sent && { encoded: sent.framesEncoded, codec: mime(sent), width: sent.frameWidth,
+                limit: sent.qualityLimitationReason, rate: sent.framesPerSecond },
+            sound: sound && { packets: sound.packetsReceived, energy: sound.totalAudioEnergy,
+                level: sound.audioLevel, concealed: sound.concealedSamples,
+                samples: sound.totalSamplesReceived, codec: mime(sound), delay: sound.jitterBufferDelay
+                    / sound.jitterBufferEmittedCount },
+            shown: { width: video.videoWidth, time: video.currentTime },
+            roundTrip: pair?.currentRoundTripTime,
+            heard: one("remote-inbound-rtp", "audio") !== undefined,
+        };
+        const enough = messages.length >= 3 && channels.length && found.sound?.packets > 100 && found.sound.energy > 0.1 && found.heard
+            && (!wantsVideo || (found.video?.decoded > 60 && found.sent?.encoded > 60 && found.shown.time > 1));
+        return enough;
+    };
+    while (performance.now() - since < time && !(await find())) await wait(250);
+    await fetch("/result", { method: "POST", body: JSON.stringify(found) });
+    // The other side still wants to see something.
+    await wait(5000);
+})();
+</script>

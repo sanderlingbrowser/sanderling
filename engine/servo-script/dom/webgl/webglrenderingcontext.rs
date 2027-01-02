@@ -72,7 +72,6 @@ use crate::dom::bindings::root::{DomOnceCell, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::canvas::imagebitmap::TexturePixels;
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
-#[cfg(feature = "webgl_backtrace")]
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::node::NodeTraits;
 #[cfg(feature = "webxr")]
@@ -89,6 +88,8 @@ use crate::dom::webgl::validations::types::TexImageTarget;
 use crate::dom::webgl::vertexarrayobject::{VertexAttribData, VertexAttribPointerKind};
 use crate::dom::webgl::webglactiveinfo::WebGLActiveInfo;
 use crate::dom::webgl::webglbuffer::WebGLBuffer;
+use stylo_atoms::Atom;
+use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::webgl::webglcontextevent::WebGLContextEvent;
 use crate::dom::webgl::webglframebuffer::{
     CompleteForRendering, WebGLFramebuffer, WebGLFramebufferAttachmentRoot,
@@ -240,12 +241,17 @@ pub(crate) struct WebGLRenderingContext {
     #[no_trace]
     api_type: GlType,
     droppable: DroppableWebGLRenderingContext,
+    /// Sanderling: the process that draws has ended. The page can make a new canvas.
+    is_lost: Cell<bool>,
+    /// Sanderling: the image of a transferred canvas that it draws into.
+    #[no_trace]
+    image_key_sent: Cell<Option<ImageKey>>,
 }
 
 impl WebGLRenderingContext {
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     pub(crate) fn new_inherited(
-        window: &Window,
+        global: &GlobalScope,
         canvas: HTMLCanvasElementOrOffscreenCanvas,
         webgl_version: WebGLVersion,
         size: Size2D<u32>,
@@ -255,7 +261,7 @@ impl WebGLRenderingContext {
             return Err("WebGL context creation error forced by pref `webgl.testing.context_creation_error`".into());
         }
 
-        let webgl_chan = match window.webgl_chan() {
+        let webgl_chan = match global.webgl_chan() {
             Some(chan) => chan,
             None => return Err("WebGL initialization failed early on".into()),
         };
@@ -263,7 +269,7 @@ impl WebGLRenderingContext {
         let (sender, receiver) = webgl_channel().unwrap();
         webgl_chan
             .send(WebGLMsg::CreateContext(
-                window.pipeline_id(),
+                global.pipeline_id(),
                 webgl_version,
                 size,
                 attrs,
@@ -315,6 +321,8 @@ impl WebGLRenderingContext {
                 droppable: DroppableWebGLRenderingContext {
                     webgl_sender: ctx_data.sender,
                 },
+                is_lost: Cell::new(false),
+                image_key_sent: Cell::new(None),
             }
         })
     }
@@ -322,14 +330,14 @@ impl WebGLRenderingContext {
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     pub(crate) fn new(
         cx: &mut JSContext,
-        window: &Window,
+        global: &GlobalScope,
         canvas: &RootedHTMLCanvasElementOrOffscreenCanvas,
         webgl_version: WebGLVersion,
         size: Size2D<u32>,
         attrs: GLContextAttributes,
     ) -> Option<DomRoot<WebGLRenderingContext>> {
         match WebGLRenderingContext::new_inherited(
-            window,
+            global,
             HTMLCanvasElementOrOffscreenCanvas::from(canvas),
             webgl_version,
             size,
@@ -338,13 +346,13 @@ impl WebGLRenderingContext {
             Ok(ctx) => Some(reflect_weak_referenceable_dom_object(
                 cx,
                 Rc::new(ctx),
-                window,
+                global,
             )),
             Err(msg) => {
                 error!("Couldn't create WebGLRenderingContext: {}", msg);
                 let event = WebGLContextEvent::new(
                     cx,
-                    window,
+                    global,
                     atom!("webglcontextcreationerror"),
                     EventBubbles::DoesNotBubble,
                     EventCancelable::Cancelable,
@@ -363,8 +371,8 @@ impl WebGLRenderingContext {
         }
     }
 
-    pub(crate) fn set_image_key(&self, image_key: ImageKey) {
-        self.droppable.webgl_sender.set_image_key(image_key);
+    pub(crate) fn set_image_key(&self, image_key: ImageKey, proof: u64) {
+        self.droppable.webgl_sender.set_image_key(image_key, proof);
     }
 
     pub(crate) fn update_rendering(&self, canvas_epoch: Epoch) -> bool {
@@ -373,20 +381,29 @@ impl WebGLRenderingContext {
             return false;
         }
 
-        let global = self.global();
-        let Some(window) = global.downcast::<Window>() else {
+        if self.global().downcast::<Window>().is_none() {
             return false;
-        };
+        }
 
-        window
-            .webgl_chan()
-            .expect("Where's the WebGL channel?")
-            .send(WebGLMsg::SwapBuffers(
-                vec![self.context_id()],
-                Some(canvas_epoch),
-                0, /* time */
-            ))
-            .is_ok()
+        self.swap(Some(canvas_epoch))
+    }
+
+    /// Hands what was drawn to the painter, and hears if nobody draws any more.
+    fn swap(&self, canvas_epoch: Option<Epoch>) -> bool {
+        let is_there = self.sender().send_swap(canvas_epoch).is_ok();
+        if !is_there {
+            self.lose();
+        }
+        is_there
+    }
+
+    /// Sanderling: shows what was drawn in the image of a canvas that was transferred, mostly to
+    /// a worker.
+    pub(crate) fn present_in_image(&self, image_key: ImageKey, proof: u64) {
+        if self.image_key_sent.replace(Some(image_key)) != Some(image_key) {
+            self.set_image_key(image_key, proof);
+        }
+        self.swap(None);
     }
 
     pub(crate) fn webgl_version(&self) -> WebGLVersion {
@@ -604,9 +621,45 @@ impl WebGLRenderingContext {
             .webgl_sender
             .send(command, capture_webgl_backtrace());
         if result.is_err() && matches!(fallibility, Operation::Infallible) {
-            // Sanderling: the WebGL thread has ended. The page goes on without its drawings.
-            error!("WebGL: a command found nobody");
+            self.lose();
         }
+    }
+
+    /// Sanderling: the process that draws has ended, or the thread. The page goes on without its
+    /// drawings, and hears about it once.
+    ///
+    /// <https://registry.khronos.org/webgl/specs/latest/1.0/#CONTEXT_LOST>
+    fn lose(&self) {
+        if self.is_lost.replace(true) {
+            return;
+        }
+        error!("A WebGL context is lost");
+        self.last_error.set(Some(WebGLError::ContextLost));
+        let this = Trusted::new(self);
+        let task = task!(webgl_context_lost: move |cx| {
+            let this = this.root();
+            let event = WebGLContextEvent::new(
+                cx,
+                &this.global(),
+                Atom::from("webglcontextlost"),
+                EventBubbles::DoesNotBubble,
+                EventCancelable::Cancelable,
+                DOMString::new(),
+            );
+            let event = event.upcast::<Event>();
+            match RootedHTMLCanvasElementOrOffscreenCanvas::from(&this.canvas) {
+                RootedHTMLCanvasElementOrOffscreenCanvas::HTMLCanvasElement(canvas) => {
+                    event.fire(cx, canvas.upcast());
+                },
+                RootedHTMLCanvasElementOrOffscreenCanvas::OffscreenCanvas(canvas) => {
+                    event.fire(cx, canvas.upcast());
+                },
+            }
+        });
+        self.global()
+            .task_manager()
+            .dom_manipulation_task_source()
+            .queue(task);
     }
 
     #[inline]
@@ -2400,7 +2453,7 @@ impl CanvasContext for WebGLRenderingContext {
 
         // Dirtying the canvas is unnecessary if we're actively displaying immersive
         // XR content right now.
-        if self.global().as_window().in_immersive_xr_session() {
+        if (self.global().downcast::<Window>()).is_some_and(|it| it.in_immersive_xr_session()) {
             return;
         }
 
@@ -2851,7 +2904,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.13>
     fn IsContextLost(&self) -> bool {
-        false
+        self.is_lost.get()
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.14>
@@ -4039,7 +4092,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         let (range_min, range_max, precision) = receiver.recv().unwrap_or_default();
         Some(WebGLShaderPrecisionFormat::new(
             cx,
-            self.global().as_window(),
+            &self.global(),
             range_min,
             range_max,
             precision,
@@ -4337,7 +4390,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
             return self.webgl_error(InvalidOperation);
         }
 
-        if pixels.get_array_type() != Type::Uint8 {
+        if !matches!(pixels.get_array_type(), Type::Uint8 | Type::Uint8Clamped) {
             return self.webgl_error(InvalidOperation);
         }
 

@@ -54,6 +54,8 @@ mod geolocation_delegate;
 mod gstreamer_plugins;
 mod javascript_evaluator;
 mod network_manager;
+mod calls;
+mod capture;
 mod passkeys;
 mod proxies;
 mod responders;
@@ -93,14 +95,19 @@ pub use profile_traits;
 // This should be replaced with an API on ServoBuilder.
 // See <https://github.com/servo/servo/issues/40950>.
 pub use resources;
-pub use servo_base::generic_channel::{GenericCallback, GenericSender};
-pub use servo_base::id::WebViewId;
+pub use servo_base::Epoch;
+pub use servo_base::generic_channel::{self, GenericCallback, GenericReceiver, GenericSender};
+pub use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
 pub use servo_config::opts::{DiagnosticsLogging, DiagnosticsLoggingOption, Opts, OutputOptions};
 pub use servo_config::prefs::{PrefValue, Preferences, UserAgentPlatform};
 pub use servo_config::{opts, pref, prefs};
 pub use servo_constellation::{
-    processes_with_stored_machine_code, turn_off_stored_machine_code,
+    MachineCodeOnDisk, count_machine_code, forget_extension_version, keep_machine_code_on_disk,
+    note_extension_version,
+    processes_with_stored_machine_code, save_machine_code, stop_keeping_machine_code,
+    turn_off_stored_machine_code,
 };
+pub use servo_constellation_traits::{PageRole, ProcessOwner, ProcessUse};
 pub use servo_geometry::{
     DeviceIndependentIntRect, DeviceIndependentPixel, convert_rect_to_css_pixel,
 };
@@ -123,17 +130,23 @@ pub use crate::gamepad_delegate::{
 };
 pub use crate::geolocation_delegate::{GeolocationDelegate, PositionRequest, PositionWatch};
 pub use crate::network_manager::{
-    CacheEntry, Downloader, FileHead, FilePart, FileProblem, FileStream, NetworkManager,
+    CacheEntry, Connection, ConnectionEvent, Downloader, FileHead, FilePart, FileProblem,
+    FileStream, NetworkManager, Socket, SocketClosed,
 };
 #[cfg(feature = "multiprocess")]
-pub use crate::servo::run_content_process;
-pub use crate::servo::{Servo, ServoBuilder};
+pub use crate::servo::{run_content_process, run_decoder_process, run_drawing_process, run_graphics_process, run_network_process};
+#[cfg(feature = "multiprocess")]
+pub use servo_constellation::{
+    DECODER_PROCESS, DRAWING_PROCESS, GRAPHICS_PROCESS, NETWORK_PROCESS,
+};
+pub use crate::servo::{KEEP_SCREEN_ON, Servo, ServoBuilder};
 pub use crate::servo_delegate::{ServoDelegate, ServoError};
 pub use net_traits::sites::Sites;
 
 pub use crate::site_data_manager::{SiteData, SiteDataManager, StorageType, StoredSite};
 pub use crate::user_content_manager::UserContentManager;
 pub use crate::webview::{WebView, WebViewBuilder};
+pub use crate::capture::{CaptureDevicesRequest, CaptureRequest};
 pub use crate::passkeys::PasskeyRequest;
 pub use crate::webview_delegate::{
     AlertDialog, AllowOrDenyRequest, AuthenticationRequest, BluetoothDeviceSelectionRequest,

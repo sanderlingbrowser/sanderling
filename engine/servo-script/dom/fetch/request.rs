@@ -14,6 +14,7 @@ use http::method::InvalidMethod;
 use js::context::JSContext;
 use js::gc::HandleValue;
 use js::rust::HandleObject;
+use net_traits::cookie_context::PassedOn;
 use net_traits::fetch::headers::is_forbidden_method;
 use net_traits::request::{
     CacheMode, CredentialsMode, Destination, Origin, RedirectMode, Referrer,
@@ -105,6 +106,37 @@ impl Request {
         let request = Request::new(cx, global, proto, net_request.current_url(), state);
         *request.request.borrow_mut() = net_request;
         request
+    }
+
+    /// Sanderling: a request that is not made by a script here, with a mode and headers that the
+    /// constructor would not allow.
+    pub(crate) fn from_browser(
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        net_request: NetTraitsRequest,
+        guard: Guard,
+        body: Option<&ReadableStream>,
+    ) -> DomRoot<Request> {
+        let request = Request::from_net_request(cx, global, None, net_request, None);
+        let headers = request.Headers(cx);
+        headers.set_headers(request.request.borrow().headers.clone());
+        headers.set_guard(guard);
+        request.body_stream.set(body);
+        // Not a dependent signal, as one without sources never aborts the signals of requests that
+        // a script makes of this one.
+        let signal = AbortSignal::new_with_proto(cx, global, None);
+        request.signal.set(Some(&signal));
+        request
+    }
+
+    /// Added for Sanderling: for the request of a page that goes to a service worker.
+    pub(crate) fn set_passed_on(&self, passed_on: Option<Box<PassedOn>>) {
+        self.request.borrow_mut().passed_on = passed_on;
+    }
+
+    /// Added for Sanderling: for `isReloadNavigation`.
+    pub(crate) fn set_reload_navigation(&self, is_reload: bool) {
+        self.request.borrow_mut().reload_navigation = is_reload;
     }
 
     /// <https://fetch.spec.whatwg.org/#dom-request>
@@ -204,6 +236,7 @@ impl Request {
         request.reload_navigation = temporary_request.reload_navigation;
         // history-navigation flag: request’s history-navigation flag.
         request.history_navigation = temporary_request.history_navigation;
+        request.passed_on = temporary_request.passed_on;
 
         // Step 13. If init is not empty, then:
         if init.body.is_some() ||
@@ -230,6 +263,8 @@ impl Request {
             request.history_navigation = false;
             // Step 13.4. Set request’s origin to "client".
             // TODO
+            // Sanderling: it is a request of the script by now.
+            request.passed_on = None;
             // Step 13.5. Set request’s referrer to "client".
             request.referrer = global.get_referrer();
             // Step 13.6. Set request’s referrer policy to the empty string.
@@ -623,7 +658,7 @@ impl Request {
     }
 }
 
-fn net_request_from_global(global: &GlobalScope, url: ServoUrl) -> NetTraitsRequest {
+pub(crate) fn net_request_from_global(global: &GlobalScope, url: ServoUrl) -> NetTraitsRequest {
     let url = ensure_blob_referenced_by_url_is_kept_alive(global, url);
     RequestBuilder::new(global.webview_id(), url, global.get_referrer())
         .with_global_scope(global)

@@ -12,16 +12,21 @@ use crate::dom::bindings::codegen::Bindings::SVGTextContentElementBinding::SVGTe
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::num::Finite;
+use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::document::Document;
 use crate::dom::element::Element;
 use crate::dom::node::Node;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::svg::inline_svg;
+use crate::dom::svg::svganimatedenumeration::{SVGAnimatedEnumeration, svg_enumeration_attributes};
+use crate::dom::svg::svganimatedlength::{SVGAnimatedLength, svg_length_attributes};
 use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
 
 #[dom_struct]
 pub(crate) struct SVGTextContentElement {
     svggraphicselement: SVGGraphicsElement,
+    text_length: MutNullableDom<SVGAnimatedLength>,
+    length_adjust: MutNullableDom<SVGAnimatedEnumeration>,
 }
 
 impl SVGTextContentElement {
@@ -48,6 +53,8 @@ impl SVGTextContentElement {
             svggraphicselement: SVGGraphicsElement::new_inherited_with_state(
                 state, tag_name, prefix, document,
             ),
+            text_length: Default::default(),
+            length_adjust: Default::default(),
         }
     }
 }
@@ -81,6 +88,14 @@ impl SVGTextContentElement {
 }
 
 impl SVGTextContentElementMethods<crate::DomTypeHolder> for SVGTextContentElement {
+    svg_length_attributes! {
+        TextLength => text_length, Horizontal, "0", "textLength";
+    }
+
+    svg_enumeration_attributes! {
+        LengthAdjust => length_adjust, "lengthAdjust", LENGTH_ADJUSTS, 1;
+    }
+
     /// <https://svgwg.org/svg2-draft/text.html#__svg__SVGTextContentElement__getNumberOfChars>
     fn GetNumberOfChars(&self) -> i32 {
         self.characters().len() as i32

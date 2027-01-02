@@ -479,10 +479,10 @@ impl Composition {
 #[derive(JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct Column {
-    node: Dom<Node>,
-    offset: u32,
+    pub(crate) node: Dom<Node>,
+    pub(crate) offset: u32,
     #[no_trace]
-    x: Au,
+    pub(crate) x: Au,
 }
 
 impl Column {
@@ -586,7 +586,8 @@ impl Document {
             return;
         }
 
-        self.window().layout_reflow(cx, QueryMsg::StyleQuery);
+        // Sanderling: `Content::new` and caret navigation inspect layout boxes and rendered text.
+        self.window().layout_reflow(cx, QueryMsg::BoxTreeQuery);
         let mut column = None;
         let new_focus = match motion {
             EditingMotion::Line | EditingMotion::Page => {
@@ -641,31 +642,38 @@ impl Document {
         }));
     }
 
+    /// Where a caret in this text is. Nothing if the text is not shown there, for example because it
+    /// is empty, or only a line break at the end of a line.
+    fn area_of_caret_in_text(
+        &self,
+        cx: &mut JSContext,
+        text: &CharacterData,
+        offset: u32,
+    ) -> Option<Rect<Au, CSSPixel>> {
+        let offset = Utf16CodeUnits(offset).to_utf32_code_units_in(&text.data());
+        let range = RangeAny::new(Some(offset), Some(offset));
+        self.window()
+            .text_areas_query(cx, text.upcast(), range)
+            .last()
+            .copied()
+    }
+
     /// Where a caret at this place is, in the viewport. It has no width.
     pub(crate) fn area_of_caret(
         &self,
         cx: &mut JSContext,
         place: &RootedSelectionBoundary,
     ) -> Option<Rect<Au, CSSPixel>> {
-        let node = &place.container;
-        if let Some(text) = node.downcast::<CharacterData>() {
-            let offset = Utf16CodeUnits(place.offset).to_utf32_code_units_in(&text.data());
-            let areas = self.window().text_areas_query(
-                cx,
-                node,
-                RangeAny::new(Some(offset), Some(offset)),
-            );
-            if let Some(area) = areas.last() {
-                return Some(*area);
-            }
-            // The text is not shown, for example because it is empty.
-            let parent = node.GetParentNode()?;
-            let index = node.index();
-            return self.area_of_caret(
-                cx,
-                &RootedSelectionBoundary::new_with_utf16_offset(parent, index + 1),
-            );
-        }
+        let (node, offset) = match place.container.downcast::<CharacterData>() {
+            Some(text) => {
+                if let Some(area) = self.area_of_caret_in_text(cx, text, place.offset) {
+                    return Some(area);
+                }
+                let text = text.upcast::<Node>();
+                (text.GetParentNode()?, text.index() + 1)
+            },
+            None => (DomRoot::from_ref(&*place.container), place.offset),
+        };
 
         let edge = |area: &Rect<Au, CSSPixel>, x: Au| {
             Rect::new(
@@ -673,19 +681,23 @@ impl Document {
                 Size2D::new(Au(0), area.height()),
             )
         };
-        if let Some(child) = node.children().nth(place.offset as usize) {
-            if child.is::<Text>() && child.len() > 0 {
-                return self.area_of_caret(cx, &RootedSelectionBoundary::start_of(&child));
+        if let Some(child) = node.children().nth(offset as usize) {
+            if let Some(text) = child.downcast::<Text>() &&
+                let Some(area) = self.area_of_caret_in_text(cx, text.upcast(), 0)
+            {
+                return Some(area);
             }
             if let Some(area) = child.border_boxes(cx).first() {
                 return Some(edge(area, area.min_x()));
             }
         }
-        if place.offset > 0 &&
-            let Some(child) = node.children().nth(place.offset as usize - 1)
+        if offset > 0 &&
+            let Some(child) = node.children().nth(offset as usize - 1)
         {
-            if child.is::<Text>() && child.len() > 0 {
-                return self.area_of_caret(cx, &RootedSelectionBoundary::end_of(&child));
+            if let Some(text) = child.downcast::<Text>() &&
+                let Some(area) = self.area_of_caret_in_text(cx, text.upcast(), child.len())
+            {
+                return Some(area);
             }
             if let Some(area) = child.border_boxes(cx).last() {
                 return Some(edge(area, area.max_x()));
@@ -693,7 +705,7 @@ impl Document {
         }
         let area = self
             .window()
-            .box_area_query(cx, node, BoxAreaType::Content, false)?;
+            .box_area_query(cx, &node, BoxAreaType::Content, false)?;
         Some(edge(&area, area.min_x()))
     }
 
@@ -709,7 +721,7 @@ impl Document {
             .then_some(place)
     }
 
-    fn place_in_other_line(
+    pub(crate) fn place_in_other_line(
         &self,
         cx: &mut JSContext,
         area: &Node,
@@ -756,7 +768,7 @@ impl Document {
         }
     }
 
-    fn place_at_end_of_line(
+    pub(crate) fn place_at_end_of_line(
         &self,
         cx: &mut JSContext,
         area: &Node,
@@ -800,7 +812,13 @@ impl Document {
             let nearest =
                 || ScrollAxisState::new_always_scroll_position(ScrollLogicalPosition::Nearest);
             let position =
-                current.determine_scroll_into_view_position(cx, nearest(), nearest(), caret);
+                current.determine_scroll_into_view_position(
+                    cx,
+                    nearest(),
+                    nearest(),
+                    caret,
+                    [0.; 4],
+                );
             if position != current.scroll_position(cx) {
                 current.scroll_to(cx, position, ScrollBehavior::Instant);
             }
@@ -909,7 +927,8 @@ impl Document {
         let Some((direction, motion)) = deletion.filter(|_| start == end) else {
             return (start, end, false);
         };
-        self.window().layout_reflow(cx, QueryMsg::StyleQuery);
+        // Sanderling: `Content::new` and line-end navigation inspect layout boxes and rendered text.
+        self.window().layout_reflow(cx, QueryMsg::BoxTreeQuery);
         if matches!(motion, EditingMotion::Line | EditingMotion::LineStartOrEnd) {
             return match self.place_at_end_of_line(cx, host, &start, direction) {
                 Some(place) if direction == EditingDirection::Backward => (place, end, false),
@@ -985,9 +1004,11 @@ impl Document {
                 selection.set_anchor_and_focus(cx, &start, &end);
             }
         }
+        self.set_person_typing(true);
         let has_changed = self
             .enabled_selection(cx, command)
             .is_some_and(|selection| command.execute(cx, self, &selection, text));
+        self.set_person_typing(false);
         self.stop_recording_edit(selection, is_typing(input.input_type));
         if !has_changed {
             return;

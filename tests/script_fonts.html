@@ -4,6 +4,7 @@
     span { font-family: serif; font-size: 40px; white-space: nowrap; }
     @font-face { font-family: Sheet; src: url(font.ttf?sheet); }
     @font-face { font-family: "Idle sheet"; src: url(font.ttf?idle-sheet); }
+    @font-face { font-family: Drawing; src: url(font.ttf?drawing); }
     @font-face { font-family: Broken; src: url(none.ttf?sheet); }
 </style>
 <body>
@@ -54,6 +55,16 @@ async function run() {
         check(name, font.status, "loaded");
         check(`the promise of ${name}`, await font.loaded === font, true);
     }
+    // Text in drawings is drawn elsewhere, but needs its fonts all the same.
+    const drawing = document.body.appendChild(document.createElement("div"));
+    const drawText = family => {
+        drawing.innerHTML = `<svg width=900 height=60><text y=40 font-size=40 font-family="${family}">Everyone has the right</text></svg>`;
+        return drawing.querySelector("text");
+    };
+    const drawnPlain = Math.round(drawText("serif").getBBox().width);
+    check("a drawing without its font", Math.round(drawText("Not There").getBBox().width), drawnPlain);
+    const inFont = drawText("Drawing");
+    await until("a font for a drawing", () => Math.round(inFont.getBBox().width) !== drawnPlain);
     const early = show("Late");
     width(early);
     const late = add("Late");
@@ -95,8 +106,8 @@ async function run() {
     width(show("Removed"));
 
     // The fonts of the stylesheet have a status too, and their promises are kept.
-    check("the stylesheet's fonts", ["Sheet", "Idle sheet", "Broken"].map(name => named(name).status),
-        ["unloaded", "unloaded", "unloaded"]);
+    check("the stylesheet's fonts", ["Sheet", "Idle sheet", "Drawing", "Broken"].map(name => named(name).status),
+        ["unloaded", "unloaded", "loaded", "unloaded"]);
     check("check() before", document.fonts.check("12px Sheet"), false);
     const loads = document.fonts.load("12px Sheet");
     check("load()", (await loads).map(font => font.family), ["Sheet"]);
@@ -120,7 +131,7 @@ async function run() {
 
     await document.fonts.ready;
     document.fonts.clear();
-    check("clear()", [...document.fonts].map(font => font.family), ["Sheet", "Idle sheet", "Broken"]);
+    check("clear()", [...document.fonts].map(font => font.family), ["Sheet", "Idle sheet", "Drawing", "Broken"]);
     check("rejections that nobody asked for", unhandled, []);
     check("the removed font", removed.status, "unloaded");
 }

@@ -31,7 +31,7 @@ Ordinary threads aren't punctual enough. Windows wakes them on a grid of 15.6 ms
 
 At other speeds the pitch should stay. The method, WSOLA, cuts sound into short overlapping pieces, looks for the place where the next one fits best, and moves them together. It is simple and good for speech.
 
-**Films without sound that can't keep up.** On pages with several background videos on a weak machine, each decoder produced pictures that were all too late and all dropped, so nothing ever showed. If that happens, only a third of the pictures is decoded, and they are shown. Silent films far outside the visible part aren't decoded at all, and in a hidden tab no film's pictures are after ten seconds. Its sound goes on, so music from a video site costs what music costs.
+**Films without sound that can't keep up.** On pages with several background videos on a weak machine, each decoder produced pictures that were all too late and all dropped, so nothing ever showed. If that happens, only a third of the pictures is decoded, and they are shown. Most decoders need several samples before their first picture, so a film that has jumped ahead to catch up must neither jump nor pause again until it has shown one. Without that rule, which came with preview.30, one could stay without a picture for seconds. Silent films far outside the visible part aren't decoded at all, and in a hidden tab no film's pictures are after ten seconds. Its sound goes on, so music from a video site costs what music costs.
 
 ## Films in pieces
 
@@ -52,9 +52,56 @@ One is left: when a page replaces the piece that is *playing* with one of better
 
 ## The page doesn't decode
 
-Film files come from strangers, and decoders are where many of the worst holes in browsers were. The page's process takes the *files* apart, in Rust, where a mistake stays inside the [sandbox](Processes-and-Sandbox.md). What goes on to a decoder are single samples with checked sizes. The decoders themselves run in the browser's process for now. Changing that is on the [roadmap](Roadmap.md).
+Film files come from strangers, and decoders are where many of the worst holes in browsers were. The page's process takes the *files* apart, in Rust, where a mistake stays inside the [sandbox](Processes-and-Sandbox.md). What goes on to a decoder are single samples with checked sizes. The decoders themselves run in [a locked-in process of their own](Processes-and-Sandbox.md#helpers-that-know-one-thing), one for each page process, since preview.27. Before that they were in the browser's.
 
 [hostile.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/media/src/hostile.rs) damages the test films in all kinds of ways, over and over. Each has to end in an error or in ugly pictures, and never in a crash.
+
+## Cameras, microphones and screens
+
+Since preview.28, a page can ask for a camera, a microphone or a screen. The code is in [capture/](https://github.com/sanderlingbrowser/sanderling/blob/main/capture/src/lib.rs), with a different way for each system, and on Linux for each kind of desktop.
+
+**The page never has a device.** The browser asks you, opens the device, and sends the page what comes from it. The question names the site, and for a screen you choose from small pictures each time. A frame of another site gets nothing unless the page around it allows it.
+
+**The sign.** As long as a page films or listens, a sign in the browser's own strip says so, where no page can cover it. In full screen, when there is no strip, a small sign stays in the corner. Stopping there ends it for all pages of the window.
+
+**Devices that don't exist.** Test machines have no camera. With `SANDERLING_PRETEND_DEVICES=1` there are made-up ones, and every picture carries a number that can be read again even after a video codec. So a test doesn't only see *that* a picture arrives, but which one, and how late.
+
+## Calls
+
+WebRTC was the part we had put down as "a project of its own", and it was one. The usual answer is Google's library, a very large amount of C++. We use [str0m](https://github.com/algesten/str0m), which does the connection in Rust, and wrote the rest in [calls/](https://github.com/sanderlingbrowser/sanderling/blob/main/calls/src/lib.rs). The crates that it offers for cryptography would have brought C along, so [ours](https://github.com/sanderlingbrowser/sanderling/blob/main/calls/src/crypto.rs) connects it with RustCrypto.
+
+### Cut in two
+
+A call is the opposite of what a sandbox wants. A page sends its own packets to addresses that it names, by UDP, and among them are addresses in your home. So the work is divided:
+
+- **In the page's process** is everything that needs thought: descriptions, encryption, and putting packets in order. What strangers send in a call is unpacked there, and not in the browser.
+- **In the browser's process** is [the relay](https://github.com/sanderlingbrowser/sanderling/blob/main/calls/src/relay/mod.rs). It has the sockets and looks at each packet.
+
+The relay doesn't believe the page. An address first has to show that it *wants* to talk to us, by answering a question of the protocol that is made for that (STUN). Until then nothing else goes out, and only a few of these questions. It also has to go on answering, or it is a stranger again. Without [this rule](https://github.com/sanderlingbrowser/sanderling/blob/main/calls/src/relay/filter.rs), any page could talk to every device in the network that listens for UDP. Chrome has the same one.
+
+**Your address at home.** To find each other, two computers tell their addresses. A page that isn't allowed to use the camera or microphone only gets a random name instead, and only computers in the same network can find out what it stands for.
+
+### Nothing may queue
+
+A film can wait half a second and nobody knows. In a call, whatever waits is a delay that stays. So every part has the same rule: what comes too late, or too fast, is left out. Only the newest picture is kept.
+
+Sound can't simply be left out, because you would hear it. Packets come early, late, twice or never, and the clocks of two computers are never the same. So [a buffer](https://github.com/sanderlingbrowser/sanderling/blob/main/media/src/call/buffer.rs) waits as long as the network makes necessary, plays slightly faster or slower to change that, and guesses what is missing.
+
+Pictures are VP8 and sound is Opus, in Rust and the same on all systems. H.264 is there if the system can encode it.
+
+### How far this is
+
+We have tried it with made-up devices against Chromium, and with one real camera, microphone and screen on one Windows PC. We haven't tried it with the well known services yet. Calls don't work behind a proxy, a shared screen has no sound, and you can't choose the loudspeaker.
+
+## Subtitles
+
+Films show their subtitles since preview.32. Servo could read the files but not show them. A cue is a box that says where it wants to be, as a part of the height and width of the film, and two of them mustn't cover each other. We [put them there with CSS](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-script/dom/webvtt/cue_boxes.rs), so layout does most of the work, and a file's own styles count only for its own cues.
+
+## A film in a small window
+
+A film can play in a small window that stays above all others, also those of other programs. The obvious way would be to open a window and let the page draw into it. But a page has no business in a window without an address bar. So the window [belongs to the browser](https://github.com/sanderlingbrowser/sanderling/blob/main/src/small_window.rs), and the page sends pictures, already [as small as they are shown](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-script/dom/media/smallwindow.rs). If the window is slow, the page waits after two pictures.
+
+There is one at a time, and none for a page that you haven't clicked. A button in the address bar offers it while a film plays that can be heard or has controls. Silent films without controls are decoration on most pages, and a button for each of them would be a nuisance. Subtitles don't show there yet.
 
 ## When sound may start
 
@@ -68,12 +115,13 @@ Netflix and others need a DRM module. Those are closed programs, which their mak
 
 Servo's implementation, with fixes. One panic there ended all sound of a page if an echo effect received silence.
 
+Since preview.32 a page can work on sound with a script of its own, an audio worklet. It runs on a thread for itself. Sound can't wait, so if the script is late, [the sound goes on without it](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-media-audio/worklet_node.rs).
+
 ## What is left
 
-1. **Decoders outside the browser's process.**
-2. **Decoding on the graphics card on Linux** (VA-API). Now it's the processor's work, which is noticeable at 4K.
-3. **Subtitles** (`<track>`).
+1. **Calls with real services**, many devices, and bad networks. Reports are very welcome.
+2. **Decoding on the graphics card on Linux** (VA-API). preview.28 has [the code](https://github.com/sanderlingbrowser/sanderling/blob/main/media/src/decode/card.rs). Our Linux machines have no graphics card, so the tests put a pretended driver in its place, and somebody with a real one has to tell us what happens.
+3. **Subtitles in the small window.**
 4. **Fewer copies.** Decoded pictures travel through main memory on some systems. They could stay on the card.
 5. **Changing quality** in the middle of a piece without a stop.
-6. **Recording** from camera and microphone, `MediaRecorder`, WebCodecs, picture in picture.
-7. **Video calls** (WebRTC), a project of its own.
+6. **Recording as MP4.** `MediaRecorder` writes WebM. WebCodecs and picture in picture are missing.

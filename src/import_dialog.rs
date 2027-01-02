@@ -10,6 +10,7 @@ use winit::window::Theme;
 use crate::canvas::Canvas;
 use crate::import::{self, Found, Source, sign_ins::Handover};
 use crate::overlay::{Room, centered, wrap};
+use crate::parts::{Kind, Part};
 use crate::strip::{self, draw_lines, rounded};
 use crate::text::{Fonts, Line};
 
@@ -45,6 +46,20 @@ enum Target {
     SignIns,
     /// Its place among the buttons.
     Button(usize),
+}
+
+impl Target {
+    /// Its number for the keyboard.
+    fn id(self) -> usize {
+        match self {
+            Self::Bookmarks => 0,
+            Self::Settings => 1,
+            Self::History => 2,
+            Self::SignIns => 3,
+            Self::Button(index) => 10 + index,
+            Self::Source(index) => 20 + index,
+        }
+    }
 }
 
 /// What a click asks for.
@@ -291,6 +306,42 @@ impl ImportDialog {
             ("Copy folder", Wish::CopyFolder),
             ("Cancel", Wish::Close),
         ]);
+    }
+
+    pub fn area(&self) -> Rect {
+        self.place
+    }
+
+    /// The buttons start at 10, the browsers to choose from at 20, and the texts at 100.
+    pub fn parts(&self) -> Vec<Part> {
+        let (corner, scale) = (self.place.origin(), self.room.scale);
+        let mut parts: Vec<Part> = Vec::new();
+        // What can be chosen has its name after it.
+        let mut is_name = false;
+        for (index, piece) in self.pieces.iter().enumerate() {
+            match piece {
+                Piece::Text { line, .. } if is_name => {
+                    is_name = false;
+                    if let Some(part) = parts.last_mut() {
+                        part.name = line.text.clone();
+                    }
+                }
+                Piece::Text { line, start, .. } => {
+                    let place = Rect::new(start.0, start.1 - LINE * 0.7, WIDTH - PADDING, start.1 + LINE * 0.3);
+                    parts.push(Part::new(100 + index, Kind::Text, &line.text, place, corner, scale));
+                }
+                Piece::Choice { target, is_on, is_round, place } => {
+                    is_name = true;
+                    let kind = if *is_round { Kind::Radio(*is_on) } else { Kind::Check(*is_on) };
+                    parts.push(Part::new(target.id(), kind, "", *place, corner, scale));
+                }
+                Piece::Button { index, label, place, .. } => {
+                    let id = Target::Button(*index).id();
+                    parts.push(Part::new(id, Kind::Button, &label.text, *place, corner, scale));
+                }
+            }
+        }
+        parts
     }
 
     fn at(&self, point: DevicePoint) -> Option<Target> {

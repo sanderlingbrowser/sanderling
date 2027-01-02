@@ -7,14 +7,11 @@ use script_bindings::inheritance::Castable;
 use script_bindings::root::DomRoot;
 use script_bindings::str::DOMString;
 
-use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::TextTrackBinding::{TextTrackMethods, TextTrackMode};
-use crate::dom::bindings::codegen::Bindings::VTTCueBinding::VTTCueMethods;
 use crate::dom::html::htmlmediaelement::HTMLMediaElement;
 use crate::dom::html::htmlvideoelement::HTMLVideoElement;
-use crate::dom::node::Node;
-use crate::dom::node::node::NodeTraits;
 use crate::dom::texttrack::TextTrack;
+use crate::dom::webvtt::cue_boxes;
 use crate::dom::webvtt::vttcue::VTTCue;
 
 #[derive(PartialEq)]
@@ -57,7 +54,13 @@ impl RulesForUpdatingTheTextTrackRendering {
         // All of these are handled by modifying the DOM, which in turn will invalidate
         // the layout of the video element
         let cue_container = media_element.cue_container(cx);
-        let cue_container = cue_container.upcast::<Node>();
+
+        // Sanderling: what tracks show that are not showing any more goes away.
+        for track in &text_tracks {
+            if track.Mode() != TextTrackMode::Showing {
+                track.hide_cues(cx);
+            }
+        }
 
         // Step 5. If the last time these rules were run,
         // the user agent was not exposing a user interface for video,
@@ -100,8 +103,12 @@ impl RulesForUpdatingTheTextTrackRendering {
             .map(|cue| cue.as_rooted())
             .collect();
 
-        let document = media_element.owner_document();
+        media_element.set_cue_styles(
+            cx,
+            tracks.iter().map(|track| track.style_sheet().clone()).collect(),
+        );
 
+        let mut is_any_new = false;
         for cue in cues {
             // Step 13. If reset is false, then, for each WebVTT cue cue in cues:
             // if cue’s text track cue display state has a set of CSS boxes, then:
@@ -112,13 +119,11 @@ impl RulesForUpdatingTheTextTrackRendering {
             // This is written as a CSS spec, but it essentially means we should only
             // reset a cue if either the controls are added/removed (in which case
             // the size of the viewport has changed) or if the cue is no longer active.
-            if let Some(current_display_state) = cue.display_state() {
+            if cue.display_state().is_some() {
                 if reset == ShouldResetRenderingControls::No && cue.is_active() {
                     continue;
                 }
-
-                current_display_state.remove_self(cx);
-                cue.set_display_state(None);
+                cue.hide(cx);
             }
 
             // Step 14. For each WebVTT cue cue in cues that has not yet
@@ -128,27 +133,14 @@ impl RulesForUpdatingTheTextTrackRendering {
                 continue;
             }
 
-            // Step 14.1. Let nodes be the list of WebVTT Node Objects obtained
-            // by applying the WebVTT cue text parsing rules,
-            // with the fallback language language if provided, to the cue’s cue text.
-            let nodes = cue
-                .downcast::<VTTCue>()
-                .expect("Can only have WebVTT cues")
-                .GetCueAsHTML(cx);
-            // Step 14.2. If cue’s WebVTT cue region is null, run the following substeps:
-            // TODO
-            // Step 14.2.1. Apply WebVTT cue settings to obtain CSS boxes boxes from nodes.
-            //
-            // We model boxes as a node that we add the document fragment to. Note that since
-            // `nodes` is a document fragment, `appendChild` would have added all its children
-            // rather than the fragment itself. That's why we use this wrapper `boxes` to keep
-            // track of cues so that we can later remove it.
-            let boxes = document.create_element(cx, "span");
-            let _ = boxes.upcast::<Node>().AppendChild(cx, nodes.upcast());
-            // Step 14.2.2. Let cue’s text track cue display state have the CSS boxes in boxes.
-            cue.set_display_state(Some(boxes.upcast()));
-            // Step 14.2.3. Add the CSS boxes in boxes to output.
-            let _ = cue_container.AppendChild(cx, boxes.upcast());
+            // Step 14.1 and 14.2.
+            let cue = cue.downcast::<VTTCue>().expect("Can only have WebVTT cues");
+            cue_boxes::show(cx, media_element, &cue_container, cue);
+            is_any_new = true;
+        }
+
+        if is_any_new {
+            cue_boxes::keep_apart(cx, &cue_container);
         }
     }
 }

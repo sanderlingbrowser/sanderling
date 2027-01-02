@@ -106,62 +106,131 @@ where
         None
     };
 
-    // Declare the main-thread context, as well as the worker-thread contexts,
-    // which we may or may not instantiate. It's important to declare the worker-
-    // thread contexts first, so that they get dropped second. This matters because:
-    //   * ThreadLocalContexts borrow AtomicRefCells in TLS.
-    //   * Dropping a ThreadLocalContext can run SequentialTasks.
-    //   * Sequential tasks may call into functions like
-    //     Servo_StyleSet_GetBaseComputedValuesForElement, which instantiate a
-    //     ThreadLocalStyleContext on the main thread. If the main thread
-    //     ThreadLocalStyleContext has not released its TLS borrow by that point,
-    //     we'll panic on double-borrow.
-    let mut scoped_tls = ScopedTLS::<ThreadLocalStyleContext<E>>::new(pool);
     // Process the nodes breadth-first. This helps keep similar traversal characteristics for the
     // style sharing cache.
     let work_unit_max = work_unit_max();
 
     let send_root = unsafe { SendNode::new(root.as_node()) };
-    with_pool_in_place_scope(work_unit_max, pool, |maybe_scope| {
-        let mut tlc = scoped_tls.ensure(parallel::create_thread_local_context);
-        tlc.current_dom_depth = send_root.depth();
+    let mut seq_stats = PerThreadTraversalStatistics::default();
+    let mut ran_parallel = false;
 
+    // Sanderling: start sequentially on the calling thread without allocating `ScopedTLS` or
+    // bouncing into the Rayon thread pool. Most incremental restyles touch only a handful of
+    // nodes and never reach the parallel work threshold; bouncing to a worker thread on Windows
+    // costs tens to hundreds of microseconds per reflow. Only enter Rayon once a BFS level
+    // actually exceeds the parallel threshold.
+    let local_queue_size =
+        crate::pref!("layout.css.stylo-local-work-queue.in-main-thread") as usize;
+    let can_parallelize = work_unit_max > 0 && pool.is_some();
+    let mut discovered = VecDeque::with_capacity(work_unit_max.max(8) * 2);
+    let opaque_root = send_root.opaque();
+    let root_depth = send_root.depth();
+    discovered.push_back(send_root);
+    let mut deferred_tasks = Vec::new();
+
+    let handoff = {
+        let mut tlc = ThreadLocalStyleContext::<E>::new();
+        tlc.current_dom_depth = root_depth;
         let mut context = StyleContext {
             shared: traversal.shared_context(),
             thread_local: &mut tlc,
         };
 
-        let mut discovered = VecDeque::with_capacity(work_unit_max * 2);
-        let opaque_root = send_root.opaque();
-        discovered.push_back(send_root);
-        parallel::style_trees(
-            &mut context,
-            discovered,
-            opaque_root,
-            work_unit_max,
-            maybe_scope,
-            traversal,
-            &scoped_tls,
-        );
-    });
+        let mut nodes_remaining_at_current_depth = discovered.len();
+        let mut handoff_depth = None;
 
-    // Collect statistics from thread-locals if requested.
-    if dump_stats || report_stats {
-        let mut aggregate = PerThreadTraversalStatistics::default();
-        for slot in scoped_tls.slots() {
-            if let Some(cx) = slot.get_mut() {
-                aggregate += cx.statistics.clone();
+        while let Some(node) = discovered.pop_front() {
+            let mut children_to_process = 0isize;
+            traversal.process_preorder(&mut context, *node, |n| {
+                children_to_process += 1;
+                discovered.push_back(unsafe { SendNode::new(n) });
+            });
+
+            traversal.handle_postorder_traversal(
+                &mut context,
+                opaque_root,
+                *node,
+                children_to_process,
+            );
+
+            nodes_remaining_at_current_depth -= 1;
+
+            if nodes_remaining_at_current_depth == 0 {
+                context.thread_local.current_dom_depth += 1;
+                nodes_remaining_at_current_depth = discovered.len();
+                if can_parallelize && discovered.len() >= local_queue_size + work_unit_max {
+                    handoff_depth = Some(context.thread_local.current_dom_depth);
+                    break;
+                }
             }
         }
 
+        if handoff_depth.is_some() && !context.thread_local.tasks.is_empty() {
+            deferred_tasks = std::mem::take(&mut *context.thread_local.tasks);
+        }
+        if dump_stats || report_stats {
+            seq_stats = context.thread_local.statistics.clone();
+        }
+        handoff_depth
+    };
+
+    if let Some(handoff_depth) = handoff {
+        ran_parallel = true;
+        // Declare the worker-thread contexts only when we actually parallelize.
+        let mut scoped_tls = ScopedTLS::<ThreadLocalStyleContext<E>>::new(pool);
+        with_pool_in_place_scope(work_unit_max, pool, |maybe_scope| {
+            let mut tlc = scoped_tls.ensure(parallel::create_thread_local_context);
+            tlc.current_dom_depth = handoff_depth;
+            if !deferred_tasks.is_empty() {
+                tlc.tasks.extend(deferred_tasks);
+            }
+
+            let mut context = StyleContext {
+                shared: traversal.shared_context(),
+                thread_local: &mut tlc,
+            };
+
+            if let Some(scope) = maybe_scope && discovered.len() > local_queue_size {
+                parallel::distribute_work(
+                    discovered.drain(local_queue_size..),
+                    opaque_root,
+                    work_unit_max,
+                    handoff_depth,
+                    scope,
+                    traversal,
+                    &scoped_tls,
+                );
+            }
+
+            parallel::style_trees(
+                &mut context,
+                discovered,
+                opaque_root,
+                work_unit_max,
+                maybe_scope,
+                traversal,
+                &scoped_tls,
+            );
+        });
+
+        // Collect statistics from thread-locals if requested.
+        if dump_stats || report_stats {
+            for slot in scoped_tls.slots() {
+                if let Some(cx) = slot.get_mut() {
+                    seq_stats += cx.statistics.clone();
+                }
+            }
+        }
+    }
+
+    if dump_stats || report_stats {
         if report_stats {
-            report_statistics(&aggregate);
+            report_statistics(&seq_stats);
         }
         // dump statistics to stdout if requested
         if dump_stats {
-            let parallel = pool.is_some();
             let stats =
-                TraversalStatistics::new(aggregate, traversal, parallel, start_time.unwrap());
+                TraversalStatistics::new(seq_stats, traversal, ran_parallel, start_time.unwrap());
             if stats.is_large {
                 println!("{}", stats);
             }

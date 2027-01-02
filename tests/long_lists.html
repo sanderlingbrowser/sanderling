@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<style>
+    body { margin: 0; }
+    #list, #inner, #wide { overflow: auto; scrollbar-width: none; background: white; }
+    #list { width: 400px; height: 300px; position: relative; }
+    #inner { height: 200px; position: relative; }
+    #wide { width: 400px; height: 60px; white-space: nowrap; font-size: 0; }
+    #wide > div { display: inline-block; width: 20px; height: 60px; }
+    .row { height: 20px; }
+    .row > * { height: 20px; }
+</style>
+<div id="list"></div>
+<div id="wide"></div>
+<script>
+    // The colour of each row says which one it is. White means that something is missing.
+    const COUNT = 5000;
+    const colorOf = (row) => `rgb(${row & 255}, ${row >> 8}, 128)`;
+
+    // The same rows, made in the ways that are painted in their own steps.
+    const KINDS = [
+        (color) => `<div style="background: ${color}"></div>`,
+        (color) => `<div style="background: ${color}; position: relative"></div>`,
+        (color) => `<div style="background: ${color}; transform: translate(1px)"></div>`,
+        (color) => `<div style="overflow: hidden"><div
+            style="background: ${color}; height: 100px"></div></div>`,
+        (color) => `<div style="background: ${color}; float: left; width: 100%"></div>`,
+        (color) => `<div style="font-size: 0"><span
+            style="background: ${color}; display: inline-block; width: 100%; height: 20px"></span></div>`,
+        // Only its shadow can be seen.
+        (color) => `<div><div style="position: relative; top: -40px; height: 20px;
+            box-shadow: 0 40px ${color}; clip-path: inset(40px 0 -40px)"></div></div>`,
+        // In a box far away from where it is.
+        (color, top) => `<div style="background: ${color}; position: absolute; width: 100%;
+            top: ${top}px"></div>`,
+        (color) => `<div style="background: ${color}; filter: blur(0)"></div>`,
+        (color) => `<div style="position: sticky; top: 0; background: ${color}"></div>`,
+        (color) => `<div style="opacity: 0"></div><div
+            style="background: ${color}; margin-top: -20px; z-index: 1; position: relative"></div>`,
+    ];
+
+    function fill(parent) {
+        const rows = [];
+        for (let row = 0; row < COUNT; row++) {
+            const kind = KINDS[row % KINDS.length];
+            rows.push(`<div class="row" data-row="${row}">${kind(colorOf(row), row * 20)}</div>`);
+        }
+        parent.innerHTML = rows.join('');
+    }
+    const list = document.querySelector('#list');
+    const wide = document.querySelector('#wide');
+    fill(list);
+    for (let row = 0; row < COUNT; row++) {
+        const part = document.createElement('div');
+        part.style.background = colorOf(row);
+        wide.append(part);
+    }
+
+    const frame = () => new Promise((done) => requestAnimationFrame(() => setTimeout(done)));
+
+    // Goes to places near and far, and back.
+    async function jump() {
+        for (const top of [50000, 99700, 0, 3000, 6000, 9000, 70000, 72000, 20]) {
+            list.scrollTop = top;
+            wide.scrollLeft = top;
+            for (let y = 10; y < 300; y += 20) {
+                const found = document.elementFromPoint(100, y);
+                const row = found?.closest('.row')?.dataset.row;
+                if (row != (top + y - 10) / 20) return `${row} is at ${top} + ${y}`;
+            }
+            await frame();
+            await frame();
+        }
+        return 'ok';
+    }
+
+    // Something new at the end each time, and a change elsewhere, as in a conversation.
+    async function grow() {
+        for (let row = COUNT; row < COUNT + 60; row++) {
+            const last = document.createElement('div');
+            last.className = 'row';
+            last.style.background = colorOf(row);
+            list.append(last);
+            list.scrollTop = list.scrollHeight;
+            await frame();
+        }
+        return 'ok';
+    }
+
+    // The list is in another one that has far to scroll too.
+    async function nest() {
+        list.innerHTML = '<div id="inner"></div><div id="after"></div>';
+        fill(document.querySelector('#inner'));
+        const after = document.querySelector('#after');
+        for (let row = 0; row < COUNT; row++) {
+            const next = document.createElement('div');
+            next.className = 'row';
+            next.style.background = colorOf(row);
+            after.append(next);
+        }
+        return 'ok';
+    }
+
+    async function jumpInBoth() {
+        const inner = document.querySelector('#inner');
+        for (const top of [50000, 99800, 20, 9000]) {
+            inner.scrollTop = top;
+            await frame();
+        }
+        for (const top of [50000, 20000, 0]) {
+            list.scrollTop = top;
+            inner.scrollTop = top;
+            await frame();
+        }
+        return 'ok';
+    }
+</script>

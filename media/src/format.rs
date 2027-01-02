@@ -26,6 +26,13 @@ pub enum Codec {
     Opus,
     /// Samples that are not compressed, as `f32`, interleaved.
     Pcm,
+    Hevc,
+}
+
+impl Codec {
+    /// Those that need a decoder.
+    pub const COMPRESSED: [Self; 7] =
+        [Self::H264, Self::Aac, Self::Vp9, Self::Opus, Self::Av1, Self::Vp8, Self::Hevc];
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -37,7 +44,7 @@ pub enum Kind {
 impl Codec {
     pub fn kind(self) -> Kind {
         match self {
-            Codec::H264 | Codec::Vp8 | Codec::Vp9 | Codec::Av1 => Kind::Video,
+            Codec::H264 | Codec::Hevc | Codec::Vp8 | Codec::Vp9 | Codec::Av1 => Kind::Video,
             Codec::Aac | Codec::Opus | Codec::Pcm => Kind::Audio,
         }
     }
@@ -48,7 +55,7 @@ impl Codec {
 pub struct Track {
     pub id: u32,
     pub codec: Codec,
-    /// `avcC` for H.264, `AudioSpecificConfig` for AAC, `OpusHead` for Opus, `av1C` for AV1.
+    /// `avcC` for H.264, `hvcC` for HEVC, `AudioSpecificConfig` for AAC, `OpusHead` for Opus, `av1C` for AV1.
     pub config: Bytes,
     pub width: u32,
     pub height: u32,
@@ -56,6 +63,8 @@ pub struct Track {
     pub channels: u32,
     /// Whether its samples say how opaque each pixel is.
     pub alpha: bool,
+    /// Whether it is a call: every picture is wanted at once, and none is shown out of order.
+    pub live: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

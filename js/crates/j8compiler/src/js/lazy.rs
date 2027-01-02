@@ -40,6 +40,9 @@ const STACK_HERE: usize = LEVELS_HERE * STACK_PER_LEVEL;
 /// The largest tree of a function parsed on its own that stays for the functions inside it, which are often called next.
 const KEEP: usize = 2 << 20;
 
+/// A tree of so many bytes goes on another thread.
+const LARGE: usize = 512 << 10;
+
 /// What the trees of [`Late`] may take together.
 const KEEP_ALL: usize = if cfg!(feature = "forget-trees") { 0 } else { 4 << 20 };
 
@@ -220,10 +223,16 @@ impl Deferred for Stub {
     fn release(&self) {
         // Taken: a function of the script is being compiled, and will be for a while yet.
         let Ok(mut state) = self.around.shared.state.try_lock() else { return };
-        state.trees.retain(|t| t.id > 0 || t.whole.is_some());
+        let (stay, go): (Vec<_>, Vec<_>) = core::mem::take(&mut state.trees).into_iter().partition(|t| t.id > 0 || t.whole.is_some());
+        state.trees = stay;
         if !state.settled {
             state.settled = true;
             state.tables.settle();
+        }
+        drop(state);
+        // The page waits here, between two of its scripts.
+        if go.iter().any(|t| t.alloc.used_bytes() > LARGE) {
+            crew::drop_later(go);
         }
     }
 

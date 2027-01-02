@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
 
 use crate::whole_file;
+use sanderling_vault::{is_sealed_file, seal, seals};
 
 /// How long to wait for more changes before writing a file.
 const WRITE_DELAY: Duration = Duration::from_millis(200);
@@ -62,6 +63,8 @@ pub struct StorageArea {
 struct Shared {
     /// None for what is forgotten when the browser closes.
     path: Option<PathBuf>,
+    /// Whether the files are encrypted if the system keeps a key.
+    is_sealed: bool,
     values: Mutex<BTreeMap<String, Value>>,
 }
 
@@ -81,7 +84,23 @@ struct ValueFile {
 impl StorageArea {
     /// Fails if there is a file that cannot be read, so that it is never written over.
     pub fn open(path: PathBuf, limits: Limits) -> io::Result<Self> {
-        let mut items: Items = match fs::read(&path) {
+        Self::open_with(path, limits, false)
+    }
+
+    /// The same for what the extension itself has stored, which can be anything: the files are
+    /// encrypted if the system keeps a key.
+    pub fn open_sealed(path: PathBuf, limits: Limits) -> io::Result<Self> {
+        let is_due = seals() && path.is_file() && !is_sealed_file(&path);
+        let mut area = Self::open_with(path, limits, true)?;
+        if is_due {
+            // From before there was a key.
+            area.save_soon();
+        }
+        Ok(area)
+    }
+
+    fn open_with(path: PathBuf, limits: Limits, is_sealed: bool) -> io::Result<Self> {
+        let mut items: Items = match sanderling_vault::read(&path) {
             Ok(json) => serde_json::from_slice(&json)?,
             Err(error) if error.kind() == ErrorKind::NotFound => Items::new(),
             Err(error) => return Err(error),
@@ -106,6 +125,7 @@ impl StorageArea {
                 .sum(),
             shared: Arc::new(Shared {
                 path: Some(path),
+                is_sealed,
                 values: Mutex::new(values),
             }),
             limits,
@@ -119,6 +139,7 @@ impl StorageArea {
         Self {
             shared: Arc::new(Shared {
                 path: None,
+                is_sealed: false,
                 values: Mutex::default(),
             }),
             limits,
@@ -324,10 +345,11 @@ impl Shared {
             .as_deref()
             .ok_or(ErrorKind::NotFound)
             .map(|path| file_path(path, file.number))?;
-        let read = fs::File::open(path)?.read_to_string(json)?;
-        if read != file.bytes {
+        let text = String::from_utf8(sanderling_vault::read(&path)?).map_err(io::Error::other)?;
+        if text.len() != file.bytes {
             return Err(ErrorKind::InvalidData.into());
         }
+        json.push_str(&text);
         Ok(())
     }
 
@@ -354,8 +376,40 @@ impl Shared {
         }
     }
 
+    fn write(&self, path: &Path, json: &[u8]) -> io::Result<()> {
+        if self.is_sealed {
+            whole_file::write(path, &seal(json)?)
+        } else {
+            whole_file::write(path, json)
+        }
+    }
+
+    /// Encrypts the large values that an earlier version has written.
+    fn seal_files(&self, path: &Path) -> io::Result<()> {
+        // The area's file is written after them, so they are done if that is.
+        if !self.is_sealed || !seals() || is_sealed_file(path) {
+            return Ok(());
+        }
+        let numbers: Vec<_> = self
+            .values()
+            .values()
+            .filter_map(|value| match value {
+                Value::InFile(file) => Some(file.number),
+                Value::InMemory(_) => None,
+            })
+            .collect();
+        for number in numbers {
+            let file = file_path(path, number);
+            if !is_sealed_file(&file) && file.is_file() {
+                self.write(&file, &whole_file::read(&file)?)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The large values first. Until the area's file names the new ones, the old ones stay.
     fn try_save(&self, path: &Path) -> io::Result<()> {
+        self.seal_files(path)?;
         let mut large = Vec::new();
         let mut last_number = 0;
         for (key, value) in &*self.values() {
@@ -369,7 +423,7 @@ impl Shared {
         }
         let mut written = Vec::new();
         for (number, (key, json)) in (last_number + 1..).zip(large) {
-            whole_file::write(&file_path(path, number), json.as_bytes())?;
+            self.write(&file_path(path, number), json.as_bytes())?;
             written.push((key, json, number));
         }
 
@@ -404,7 +458,7 @@ impl Shared {
         if !files.is_empty() {
             items.insert(FILES_KEY.into(), to_raw_value(&files)?);
         }
-        whole_file::write(path, &serde_json::to_vec(&items)?)?;
+        self.write(path, &serde_json::to_vec(&items)?)?;
         let used: BTreeSet<PathBuf> = files
             .values()
             .map(|file| file_path(path, file.number))
@@ -445,6 +499,60 @@ mod tests {
 
     fn items(json: &str) -> Items {
         serde_json::from_str(json).unwrap()
+    }
+
+    /// In a process of its own, because the key counts for all of it.
+    #[test]
+    fn encrypted_files() {
+        const ALONE: &str = "SANDERLING_TEST_SEALED";
+        if std::env::var_os(ALONE).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["extensions::storage::tests::encrypted_files", "--exact"])
+                .env(ALONE, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let name = format!("sanderling-sealed-{}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        let path = folder.join("local.json");
+        let large = format!(r#""{}""#, "secret ".repeat(LARGE));
+        let open = || StorageArea::open_sealed(path.clone(), Limits::default());
+        let shows_secret = || {
+            let files = files_folder(&path).read_dir().unwrap();
+            let files = files.map(|entry| entry.unwrap().path());
+            files.chain([path.clone()]).any(|file| {
+                let bytes = fs::read(file).unwrap();
+                bytes.windows(6).any(|part| part == b"secret")
+            })
+        };
+        let mut area = open().unwrap();
+        area.set(items(&format!(r#"{{"a": {large}, "b": "secret"}}"#)), false)
+            .unwrap();
+        let all = area.get(None);
+        drop(area);
+        assert!(shows_secret());
+
+        // From now on there is a key. The files change over although nothing is stored.
+        sanderling_vault::start_with([7; 32], true);
+        let area = open().unwrap();
+        assert_eq!(area.get(None), all);
+        drop(area);
+        assert!(!shows_secret());
+        let mut area = open().unwrap();
+        assert_eq!(area.get(None), all);
+        area.set(items(&format!(r#"{{"c": {large}}}"#)), false)
+            .unwrap();
+        drop(area);
+        assert!(!shows_secret());
+
+        // Nothing is written over while it is locked.
+        sanderling_vault::start_locked();
+        assert!(open().is_err());
+        sanderling_vault::start_with([7; 32], true);
+        assert_eq!(open().unwrap().keys(), ["a", "b", "c"]);
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

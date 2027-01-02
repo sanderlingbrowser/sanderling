@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::RefCell;
+use std::cell::Cell;
 
 use dom_struct::dom_struct;
 use js::context::{JSContext, NoGC};
@@ -13,7 +13,7 @@ use stylo_atoms::Atom;
 
 use crate::dom::ChildrenMutation;
 use crate::dom::bindings::codegen::Bindings::NodeListBinding::NodeListMethods;
-use crate::dom::bindings::root::{Dom, DomRoot};
+use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::document::Document;
 use crate::dom::html::htmlelement::HTMLElement;
@@ -81,6 +81,18 @@ impl NodeList {
             window,
             NodeListType::Simple(slice.iter().map(|r| Dom::from_ref(*r)).collect()),
         )
+    }
+
+    /// Sanderling: construct a static `NodeList` directly from an already-collected
+    /// `Vec<Dom<Node>>` without per-element `DomRoot` rooting/unrooting.
+    /// Caller must ensure every node in `nodes` remains reachable across `reflect_dom_object`.
+    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
+    pub(crate) fn new_simple_list_unrooted(
+        cx: &mut JSContext,
+        window: &Window,
+        nodes: Vec<Dom<Node>>,
+    ) -> DomRoot<NodeList> {
+        NodeList::new(cx, window, NodeListType::Simple(nodes))
     }
 
     pub(crate) fn new_child_list(
@@ -181,14 +193,18 @@ impl NodeList {
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct ChildrenList {
     node: Dom<Node>,
-    cached_children: RefCell<Option<Vec<Dom<Node>>>>,
+    /// Sanderling: cursor into the doubly-linked child list instead of materializing and
+    /// discarding a full `Vec<Dom<Node>>` on every child mutation.
+    cached_cursor_node: MutNullableDom<Node>,
+    cached_cursor_index: Cell<Option<u32>>,
 }
 
 impl ChildrenList {
     pub(crate) fn new(node: &Node) -> ChildrenList {
         ChildrenList {
             node: Dom::from_ref(node),
-            cached_children: RefCell::new(None),
+            cached_cursor_node: MutNullableDom::new(None),
+            cached_cursor_index: Cell::new(None),
         }
     }
 
@@ -197,25 +213,81 @@ impl ChildrenList {
     }
 
     pub(crate) fn item<'a>(&self, no_gc: &'a NoGC, index: u32) -> Option<UnrootedDom<'a, Node>> {
-        self.cached_children
-            .borrow_mut()
-            .get_or_insert_with(|| {
-                self.node
-                    .children_unrooted(no_gc)
-                    .map(|child| (*child).clone())
-                    .collect()
+        let len = self.len();
+        if index >= len {
+            return None;
+        }
+
+        let dist_from_start = index;
+        let dist_from_end = (len - 1) - index;
+
+        let result = if let Some(cursor_node) = self.cached_cursor_node.get_unrooted(no_gc) &&
+            let Some(cached_index) = self.cached_cursor_index.get()
+        {
+            if cached_index == index {
+                return Some(cursor_node);
+            }
+            let dist_from_cursor = index.abs_diff(cached_index);
+            if dist_from_cursor <= dist_from_start && dist_from_cursor <= dist_from_end {
+                if cached_index < index {
+                    cursor_node
+                        .following_siblings_unrooted(no_gc)
+                        .nth((index - (cached_index + 1)) as usize)
+                } else {
+                    cursor_node
+                        .preceding_siblings_unrooted(no_gc)
+                        .nth((cached_index - (index + 1)) as usize)
+                }
+            } else if dist_from_end < dist_from_start {
+                self.node.get_last_child_unrooted(no_gc).and_then(|last| {
+                    last.inclusively_preceding_siblings_unrooted(no_gc)
+                        .nth(dist_from_end as usize)
+                })
+            } else {
+                self.node.children_unrooted(no_gc).nth(index as usize)
+            }
+        } else if dist_from_end < dist_from_start {
+            self.node.get_last_child_unrooted(no_gc).and_then(|last| {
+                last.inclusively_preceding_siblings_unrooted(no_gc)
+                    .nth(dist_from_end as usize)
             })
-            .get(index as usize)
-            .map(|child| child.as_unrooted(no_gc))
+        } else {
+            self.node.children_unrooted(no_gc).nth(index as usize)
+        };
+
+        if let Some(ref node) = result {
+            self.cached_cursor_node.set(Some(node));
+            self.cached_cursor_index.set(Some(index));
+        }
+        result
     }
 
-    pub(crate) fn children_changed(&self, mutation: &ChildrenMutation) {
+    pub(crate) fn children_changed(&self, no_gc: &NoGC, mutation: &ChildrenMutation) {
         match mutation {
-            ChildrenMutation::Append { .. } |
+            ChildrenMutation::Append { prev } => {
+                if prev.get_parent_node_unrooted(no_gc).as_deref() != Some(&self.node) {
+                    self.cached_cursor_node.set(None);
+                    self.cached_cursor_index.set(None);
+                }
+                // Appending after the end leaves all existing child indices unchanged.
+            },
+            ChildrenMutation::Prepend { next } => {
+                if let Some(idx) = self.cached_cursor_index.get() {
+                    if next.get_parent_node_unrooted(no_gc).as_deref() != Some(&self.node) {
+                        self.cached_cursor_node.set(None);
+                        self.cached_cursor_index.set(None);
+                        return;
+                    }
+                    let added = next.preceding_siblings_unrooted(no_gc).count() as u32;
+                    self.cached_cursor_index.set(Some(idx + added));
+                }
+            },
             ChildrenMutation::Insert { .. } |
-            ChildrenMutation::Prepend { .. } |
             ChildrenMutation::Replace { .. } |
-            ChildrenMutation::ReplaceAll { .. } => *self.cached_children.borrow_mut() = None,
+            ChildrenMutation::ReplaceAll => {
+                self.cached_cursor_node.set(None);
+                self.cached_cursor_index.set(None);
+            },
             ChildrenMutation::ChangeText => {},
         }
     }

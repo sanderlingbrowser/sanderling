@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
+use html5ever::local_name;
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use rustc_hash::FxHashMap;
@@ -17,19 +18,45 @@ use crate::dom::bindings::codegen::Bindings::DOMRectReadOnlyBinding::{
     DOMRectInit, DOMRectReadOnlyMethods,
 };
 use crate::dom::bindings::error::Fallible;
-use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::inheritance::Castable;
+use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::domrectreadonly::{DOMRectReadOnly, create_a_domrectreadonly_from_the_dictionary};
+use crate::dom::element::Element;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::svg::svgelement::SVGElement;
 
 #[dom_struct]
 pub(crate) struct DOMRect {
     rect: DOMRectReadOnly,
+    /// Added for Sanderling: the drawing whose attribute `viewBox` this is.
+    view_box_of: MutNullableDom<SVGElement>,
 }
 
 impl DOMRect {
     fn new_inherited(x: f64, y: f64, width: f64, height: f64) -> DOMRect {
         DOMRect {
             rect: DOMRectReadOnly::new_inherited(x, y, width, height),
+            view_box_of: Default::default(),
+        }
+    }
+
+    pub(crate) fn set_view_box_of(&self, element: &SVGElement) {
+        self.view_box_of.set(Some(element));
+    }
+
+    /// A script has changed a number.
+    fn changed(&self, cx: &mut JSContext) {
+        if let Some(element) = self.view_box_of.get() {
+            let value = format!(
+                "{} {} {} {}",
+                self.X(),
+                self.Y(),
+                self.Width(),
+                self.Height()
+            );
+            element
+                .upcast::<Element>()
+                .set_string_attribute(cx, &local_name!("viewBox"), value.into());
         }
     }
 
@@ -83,7 +110,10 @@ impl DOMRectMethods<crate::DomTypeHolder> for DOMRect {
     fn FromRect(cx: &mut JSContext, global: &GlobalScope, other: &DOMRectInit) -> DomRoot<DOMRect> {
         let rect = create_a_domrectreadonly_from_the_dictionary(other);
 
-        reflect_dom_object(cx, Box::new(Self { rect }), global)
+        reflect_dom_object(cx, Box::new(Self {
+                rect,
+                view_box_of: Default::default(),
+            }), global)
     }
 
     /// <https://drafts.csswg.org/geometry/#dom-domrect-x>
@@ -92,8 +122,9 @@ impl DOMRectMethods<crate::DomTypeHolder> for DOMRect {
     }
 
     /// <https://drafts.csswg.org/geometry/#dom-domrect-x>
-    fn SetX(&self, value: f64) {
+    fn SetX(&self, cx: &mut JSContext, value: f64) {
         self.rect.set_x(value);
+        self.changed(cx);
     }
 
     /// <https://drafts.csswg.org/geometry/#dom-domrect-y>
@@ -102,8 +133,9 @@ impl DOMRectMethods<crate::DomTypeHolder> for DOMRect {
     }
 
     /// <https://drafts.csswg.org/geometry/#dom-domrect-y>
-    fn SetY(&self, value: f64) {
+    fn SetY(&self, cx: &mut JSContext, value: f64) {
         self.rect.set_y(value);
+        self.changed(cx);
     }
 
     /// <https://drafts.csswg.org/geometry/#dom-domrect-width>
@@ -112,8 +144,9 @@ impl DOMRectMethods<crate::DomTypeHolder> for DOMRect {
     }
 
     /// <https://drafts.csswg.org/geometry/#dom-domrect-width>
-    fn SetWidth(&self, value: f64) {
+    fn SetWidth(&self, cx: &mut JSContext, value: f64) {
         self.rect.set_width(value);
+        self.changed(cx);
     }
 
     /// <https://drafts.csswg.org/geometry/#dom-domrect-height>
@@ -122,8 +155,9 @@ impl DOMRectMethods<crate::DomTypeHolder> for DOMRect {
     }
 
     /// <https://drafts.csswg.org/geometry/#dom-domrect-height>
-    fn SetHeight(&self, value: f64) {
+    fn SetHeight(&self, cx: &mut JSContext, value: f64) {
         self.rect.set_height(value);
+        self.changed(cx);
     }
 }
 

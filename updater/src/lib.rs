@@ -1,10 +1,10 @@
 //! Installs Sanderling and keeps it up to date. See README.md.
 
 pub mod announcement;
-pub mod bundle;
-pub mod install;
 #[cfg(windows)]
 pub mod default_browser;
+pub mod install;
+pub mod whole;
 #[cfg(windows)]
 pub mod windows;
 

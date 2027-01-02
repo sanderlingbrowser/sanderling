@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::Cell;
+
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::rust::HandleObject;
@@ -12,10 +14,13 @@ use stylo_atoms::Atom;
 use crate::dom::bindings::codegen::Bindings::AnimationEventBinding::{
     AnimationEventInit, AnimationEventMethods,
 };
+use crate::dom::cssanimation::CSSAnimation;
 use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
+use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::num::Finite;
-use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::reflector::DomGlobal;
+use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::event::Event;
 use crate::dom::window::Window;
@@ -27,6 +32,10 @@ pub(crate) struct AnimationEvent {
     animation_name: Atom,
     elapsed_time: Finite<f32>,
     pseudo_element: TracedDOMString,
+    animation: MutNullableDom<CSSAnimation>,
+    /// Sanderling: which animation of the stylesheets this is about. Scripts seldom ask for it, so
+    /// the object for it is only made then.
+    id_in_style: Cell<Option<u64>>,
 }
 
 impl AnimationEvent {
@@ -36,6 +45,8 @@ impl AnimationEvent {
             animation_name: Atom::from(init.animationName.clone()),
             elapsed_time: init.elapsedTime,
             pseudo_element: init.pseudoElement.clone().traced(),
+            animation: MutNullableDom::new(init.animation.as_deref()),
+            id_in_style: Default::default(),
         }
     }
 
@@ -46,6 +57,10 @@ impl AnimationEvent {
         init: &AnimationEventInit,
     ) -> DomRoot<AnimationEvent> {
         Self::new_with_proto(cx, window, None, type_, init)
+    }
+
+    pub(crate) fn set_id_in_style(&self, id: u64) {
+        self.id_in_style.set(Some(id));
     }
 
     fn new_with_proto(
@@ -94,6 +109,20 @@ impl AnimationEventMethods<crate::DomTypeHolder> for AnimationEvent {
     /// <https://drafts.csswg.org/css-animations/#interface-animationevent-attributes>
     fn PseudoElement(&self) -> DOMString {
         self.pseudo_element.clone().root()
+    }
+
+    /// <https://drafts.csswg.org/css-animations-2/#dom-animationevent-animation>
+    fn GetAnimation(&self, cx: &mut JSContext) -> Option<DomRoot<CSSAnimation>> {
+        if self.animation.get().is_none() &&
+            let Some(id) = self.id_in_style.get() &&
+            let Some(target) = self.upcast::<Event>().GetTarget()
+        {
+            let document = self.global().as_window().Document();
+            let animation = document.animation_of_event(cx, &target, id);
+            self.animation
+                .set(animation.and_then(DomRoot::downcast).as_deref());
+        }
+        self.animation.get()
     }
 
     /// <https://dom.spec.whatwg.org/#dom-event-istrusted>

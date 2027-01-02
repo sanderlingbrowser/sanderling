@@ -22,6 +22,7 @@ use js::rust::describe_scripted_caller;
 use log::warn;
 use script_bindings::str::DOMString;
 use servo_constellation_traits::{LoadData, LoadOrigin};
+use servo_url::ImmutableOrigin;
 use url::Url;
 
 use super::csppolicyviolationreport::CSPViolationReportBuilder;
@@ -38,6 +39,7 @@ use crate::dom::reporting::reportingobserver::ReportingObserver;
 use crate::dom::security::cspviolationreporttask::CSPViolationReportTask;
 use crate::dom::trustedtypes::trustedscript::TrustedScript;
 use crate::dom::window::Window;
+use crate::dom::workletglobalscope::WorkletGlobalScope;
 use crate::tasks::task::TaskOnce;
 
 /// Whether the directive of this policy that decides about script elements has 'strict-dynamic'.
@@ -137,6 +139,9 @@ impl CspReporting for Option<CspList> {
         let Some(csp_list) = self else {
             return true;
         };
+        if crate::dom::inspector_agent::runs_for_inspector() {
+            return true;
+        }
 
         let source = source.str();
         let (is_js_evaluation_allowed, violations) = csp_list.is_js_evaluation_allowed(&source);
@@ -215,15 +220,7 @@ impl CspReporting for Option<CspList> {
             // Same-origin parents can go via their own script-thread (fast-path)
             if let Some(container_element) = window_proxy.frame_element() {
                 let container_document = container_element.owner_document();
-                let parent_origin = Url::parse(
-                    container_document
-                        .origin()
-                        .immutable()
-                        .ascii_serialization()
-                        .as_ref(),
-                )
-                .expect("Must always be able to parse document origin");
-                parent_navigable_origins.push(parent_origin);
+                parent_navigable_origins.push(origin_as_url(container_document.origin().immutable()));
                 window_proxy = container_document.window().window_proxy();
                 continue;
             }
@@ -234,10 +231,7 @@ impl CspReporting for Option<CspList> {
                 else {
                     break;
                 };
-                let parent_origin = parent_origin.immutable().ascii_serialization();
-                let parent_origin = Url::parse(&parent_origin)
-                    .expect("Must always be able to parse document origin");
-                parent_navigable_origins.push(parent_origin);
+                parent_navigable_origins.push(origin_as_url(parent_origin.immutable()));
                 window_proxy = DomRoot::from_ref(parent_proxy);
                 continue;
             }
@@ -280,6 +274,14 @@ impl CspReporting for Option<CspList> {
             type_,
             InlineCheckType::Style | InlineCheckType::StyleAttribute
         ) && script_bindings::isolated_world::in_world(cx)
+        {
+            return false;
+        }
+        // Sanderling: nor for what the browser itself puts into an element, as the controls of a film
+        // and its subtitles.
+        if el
+            .containing_shadow_root()
+            .is_some_and(|root| root.is_user_agent_widget())
         {
             return false;
         }
@@ -602,6 +604,11 @@ impl GlobalCspReporting for GlobalScope {
         element: Option<&Element>,
         source_position: Option<SourcePosition>,
     ) {
+        // Sanderling: worklets have no events for this.
+        if self.is::<WorkletGlobalScope>() {
+            warn!("Content Security Policy stopped a worklet: {violations:?}");
+            return;
+        }
         // Step 3: Queue a task to run the following steps:
         for task in csp_violation_report_tasks(cx, self, violations, element, source_position) {
             self.task_manager()
@@ -645,4 +652,11 @@ pub(crate) fn parse_csp_list_from_metadata(headers: &Option<Serde<HeaderMap>>) -
             .iter(),
         PolicyDisposition::Report,
     )
+}
+
+/// Added for Sanderling: for comparing a page's origin with sources. That of a sandboxed page is
+/// "null", which is no address and matches no source, not even `*`. Nor does this one.
+fn origin_as_url(origin: &ImmutableOrigin) -> Url {
+    Url::parse(&origin.ascii_serialization())
+        .unwrap_or_else(|_| Url::parse("null:").expect("Is an address"))
 }

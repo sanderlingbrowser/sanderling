@@ -14,9 +14,12 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use script_bindings::cell::DomRefCell;
 use servo_url::ServoUrl;
 
+use crate::dom::navigation::navigation::{NavigateSource, Outcome};
 use crate::dom::activation::Activatable;
+use crate::dom::bindings::codegen::Bindings::ElementBinding::ElementMethods;
 use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
 use crate::dom::bindings::codegen::Bindings::MouseEventBinding::MouseEventMethods;
+use crate::dom::bindings::codegen::UnionTypes::TrustedHTMLOrTrustedScriptOrTrustedScriptURLOrString as TrustedTypeOrString;
 use crate::dom::bindings::conversions::DerivedFrom;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::str::{DOMString, USVString};
@@ -470,22 +473,20 @@ impl<T: HyperlinkElement + DerivedFrom<Element> + Castable + NodeTraits> Hyperli
         // Step 1. Set this element's url to null.
         *self.get_url().safe_borrow_mut(no_gc) = None;
 
-        let attribute = self
-            .upcast::<Element>()
-            .get_attribute_string_ref(&local_name!("href"));
+        // Changed for Sanderling: links in drawings can have `xlink:href`.
+        let attribute = self.upcast::<Element>().link_address();
 
         // Step 2. If this element's href content attribute is absent, then return.
         let Some(attribute) = attribute else {
             return;
         };
-        let attribute = attribute.as_attr_ref();
 
         let document = self.owner_document();
         let global = self.owner_global();
 
         // Step 3. Let url be the result of encoding-parsing a URL given this element's href content
         // attribute's value, relative to this element's node document.
-        let url = document.encoding_parse_a_url(&attribute.value());
+        let url = document.encoding_parse_a_url(&attribute);
 
         // Step 4. If url is not failure, then set this element's url to url.
         if let Ok(url) = url {
@@ -522,7 +523,18 @@ impl<T: HyperlinkElement + DerivedFrom<Element> + Castable + NodeTraits> Hyperli
     fn update_href(&self, cx: &mut JSContext, url: String) {
         // > To update href for an HTMLAnchorElement or HTMLAreaElement element,
         // > set the element's href content attribute's value to the element's url, serialized.
-        self.upcast::<Element>().set_string_attribute(
+        let element = self.upcast::<Element>();
+        if element.is::<SVGAElement>() && !element.has_attribute(&local_name!("href")) {
+            // The name is a valid one, so this cannot fail.
+            _ = element.SetAttributeNS(
+                cx,
+                Some(DOMString::from(&*ns!(xlink))),
+                DOMString::from("xlink:href"),
+                TrustedTypeOrString::String(url.into()),
+            );
+            return;
+        }
+        element.set_string_attribute(
             cx,
             &local_name!("href"),
             DOMString::from(url),
@@ -571,10 +583,10 @@ impl<T: HyperlinkElement + DerivedFrom<Element> + Castable + NodeTraits> Hyperli
     fn full_href_url_for_user_interface(&self) -> Option<ServoUrl> {
         let href = self
             .upcast::<Element>()
-            .get_attribute_string_ref(&local_name!("href"))?;
+            .link_address()?;
         self.owner_document()
             .base_url()
-            .join(href.value().as_ref())
+            .join(&href)
             .ok()
     }
 }
@@ -587,7 +599,7 @@ impl<T: HyperlinkElement + DerivedFrom<Element> + Castable> Activatable for T {
     /// <https://html.spec.whatwg.org/multipage/#links-created-by-a-and-area-elements%3Aactivation-behaviour>
     fn is_instance_activatable(&self) -> bool {
         // Step 1. If element has no href attribute, then return.
-        self.as_element().has_attribute(&local_name!("href"))
+        self.as_element().link_address().is_some()
             // This is not specified, but is what browsers do. They disable any anchor
             // interaction if it is marked as contenteditable
             && !self.as_element().has_attribute(&local_name!("contenteditable"))
@@ -651,13 +663,21 @@ impl<T: HyperlinkElement + DerivedFrom<Element> + Castable> Activatable for T {
         // or if the user has expressed a preference to download the hyperlink,
         // then download the hyperlink created by element with hyperlinkSuffix set
         // to hyperlinkSuffix and userInvolvement set to userInvolvement.
-        if element.has_attribute(&local_name!("download")) && download(self) {
+        if element.has_attribute(&local_name!("download")) &&
+            download(cx, self, event.IsTrusted())
+        {
             return;
         }
 
         // Step 7. Otherwise, follow the hyperlink created by element with hyperlinkSuffix
         // set to hyperlinkSuffix and userInvolvement set to userInvolvement.
-        follow_hyperlink(cx, element, self.relations(), hyperlink_suffix);
+        follow_hyperlink(
+            cx,
+            element,
+            self.relations(),
+            hyperlink_suffix,
+            event.IsTrusted(),
+        );
     }
 }
 
@@ -665,7 +685,11 @@ impl<T: HyperlinkElement + DerivedFrom<Element> + Castable> Activatable for T {
 ///
 /// Returns false for a link to another site, which cannot be told to save something and give it a
 /// name. The link then works like any other.
-fn download<T: HyperlinkElement + DerivedFrom<Element> + Castable>(link: &T) -> bool {
+fn download<T: HyperlinkElement + DerivedFrom<Element> + Castable>(
+    cx: &mut js::context::JSContext,
+    link: &T,
+    is_user: bool,
+) -> bool {
     let element = link.upcast::<Element>();
     let document = element.owner_document();
     if !document.is_fully_active() {
@@ -680,7 +704,7 @@ fn download<T: HyperlinkElement + DerivedFrom<Element> + Castable>(link: &T) -> 
     // As in `reinitialize_url`: the element holds on to a blob, which may have no address any more.
     let kept = link.get_url().borrow().clone();
     let url = kept.filter(|url| url.scheme() == "blob").or_else(|| {
-        let href = element.get_attribute_string_value(&local_name!("href"))?;
+        let href = element.link_address()?;
         let url = document.encoding_parse_a_url(&href).ok()?;
         Some(ensure_blob_referenced_by_url_is_kept_alive(&global, url))
     });
@@ -694,6 +718,20 @@ fn download<T: HyperlinkElement + DerivedFrom<Element> + Castable>(link: &T) -> 
     };
     if !is_own {
         return false;
+    }
+    // Added for Sanderling: the page may want to do something else.
+    if let Some(navigation) = document.window().existing_navigation() {
+        let source = NavigateSource {
+            is_user,
+            element: Some(element),
+            form_data: None,
+        };
+        let filename = element
+            .get_attribute_string_value(&local_name!("download"))
+            .unwrap_or_default();
+        if navigation.fire_for_download(cx, &url.url(), source, filename) != Outcome::GoesOn {
+            return true;
+        }
     }
     // The network part takes the name from here. This part of an address is never sent.
     let name = element

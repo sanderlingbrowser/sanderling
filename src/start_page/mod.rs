@@ -13,6 +13,7 @@ use winit::window::Theme;
 
 use crate::canvas::{Canvas, Color};
 use crate::overlay::Room;
+use crate::parts::{Kind, Part};
 use crate::strip::{self, Colors, rounded, scaled};
 use crate::text::{Fonts, Line};
 
@@ -226,6 +227,26 @@ impl StartPage {
             self.drawn = None;
         }
         is_changed
+    }
+
+    /// The sites come first and then the cards, by their numbers. The line at the end has one that
+    /// no other part gets.
+    pub fn parts(&self) -> Vec<Part> {
+        let part = |id, kind, name: &str, place| {
+            Part::new(id, kind, name, place, self.corner, self.scale)
+        };
+        let mut parts = Vec::new();
+        for (index, (site, place)) in self.sites.iter().zip(&self.layout.sites).enumerate() {
+            parts.push(part(index, Kind::Button, &site.name, *place).with_value(&site.host));
+        }
+        for (index, ((_, heading, lines), place)) in CARDS.iter().zip(&self.layout.cards).enumerate() {
+            let card = part(self.sites.len() + index, Kind::Button, heading, *place);
+            parts.push(card.with_value(&lines.join(" ")));
+        }
+        let top = self.layout.note;
+        let note = Rect::new(MARGIN, top, WIDEST - MARGIN, top + NOTE_HEIGHT);
+        parts.push(part(usize::MAX, Kind::Text, NOTE, note));
+        parts
     }
 
     /// What the mouse is on.
@@ -451,7 +472,7 @@ fn wave(width: f64, top: f64, height: f64, length: f64, start: f64) -> BezPath {
 }
 
 /// The bird of `brand/bird.svg`, 210 wide and 176 high before `place`.
-fn draw_bird(canvas: &mut Canvas, place: Affine, scale: f64, step: usize) {
+pub(crate) fn draw_bird(canvas: &mut Canvas, place: Affine, scale: f64, step: usize) {
     const LEGS: [[&str; 2]; 3] = [
         [
             "M97 118L102 144L128 167L141 167",

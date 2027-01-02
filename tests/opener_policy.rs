@@ -142,11 +142,15 @@ impl Browser {
         loop {
             let now = view.page_title().unwrap_or_default();
             if now == title && view.load_status() == LoadStatus::Complete {
-                return;
+                break;
             }
             assert!(Instant::now() < deadline, "{title:?} expected, but {now:?}");
             self.servo.spin_event_loop();
             thread::sleep(Duration::from_millis(1));
+        }
+        // The page counts as loaded a moment later, once its load event is over.
+        while self.run(view, "String(performance.getEntriesByType('navigation').length > 0)") != "true" {
+            assert!(Instant::now() < deadline, "{title:?} does not finish");
         }
     }
 
@@ -167,13 +171,20 @@ impl Browser {
     }
 }
 
+/// There is also one that talks to servers.
+#[cfg(target_os = "linux")]
+fn is_for_pages(process: &str) -> bool {
+    let arguments = fs::read(format!("/proc/{process}/cmdline")).unwrap_or_default();
+    String::from_utf8_lossy(&arguments).contains("--content-process")
+}
+
 /// How many processes this one has started.
 #[cfg(target_os = "linux")]
 fn page_processes() -> usize {
     fs::read_dir("/proc/self/task")
         .unwrap()
         .filter_map(|thread| fs::read_to_string(thread.ok()?.path().join("children")).ok())
-        .map(|children| children.split_whitespace().count())
+        .map(|children| children.split_whitespace().filter(|one| is_for_pages(one)).count())
         .sum()
 }
 

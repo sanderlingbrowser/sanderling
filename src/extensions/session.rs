@@ -940,6 +940,11 @@ impl Session {
         !matches!(self.background, Background::Asleep)
     }
 
+    /// Whether nothing of the extension runs but its scripts in other pages.
+    pub fn is_idle(&self) -> bool {
+        !self.is_awake() && !self.documents.values().any(|document| document.is_page)
+    }
+
     /// Returns whether the background page is starting.
     fn wake(&mut self, open: Open) -> bool {
         if matches!(self.background, Background::Asleep)

@@ -9,72 +9,51 @@ use js::rust::{CustomAutoRooterGuard, HandleValue};
 use script_bindings::error::ErrorResult;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use script_bindings::root::DomRoot;
-use servo_base::generic_channel::GenericSender;
-use servo_base::id::ServiceWorkerId;
-use servo_constellation_traits::ServiceWorkerMsg;
-use servo_url::ServoUrl;
+use servo_constellation_traits::service_workers::{
+    FromServiceWorker, ServiceWorkerClientInfo, ServiceWorkerClientType, ServiceWorkerFrameType,
+    ServiceWorkerMessage,
+};
 
 use crate::dom::bindings::codegen::Bindings::ClientBinding::{ClientMethods, FrameType};
+use crate::dom::bindings::codegen::Bindings::ClientsBinding::ClientType;
 use crate::dom::bindings::codegen::Bindings::MessagePortBinding::StructuredSerializeOptions;
-use crate::dom::bindings::error::Error;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::bindings::structuredclone;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::windowclient::WindowClient;
 
+/// What a service worker knew of a page when it asked for it.
 #[dom_struct]
 pub(crate) struct Client {
     reflector_: Reflector,
-
-    /// <https://w3c.github.io/ServiceWorker/#dfn-service-worker-client-service-worker-client>
-    /// Note: client concept implemented via messaging with the service worker manager.
     #[no_trace]
-    swmanager_sender: GenericSender<ServiceWorkerMsg>,
-
-    #[no_trace]
-    url: ServoUrl,
-
-    /// <https://w3c.github.io/ServiceWorker/#dfn-service-worker-client-frame-type>
-    frame_type: FrameType,
-
-    #[no_trace]
-    worker_id: ServiceWorkerId,
+    info: ServiceWorkerClientInfo,
 }
 
 impl Client {
-    fn new_inherited(
-        swmanager_sender: GenericSender<ServiceWorkerMsg>,
-        url: ServoUrl,
-        frame_type: FrameType,
-        worker_id: ServiceWorkerId,
-    ) -> Client {
+    pub(crate) fn new_inherited(info: ServiceWorkerClientInfo) -> Client {
         Client {
             reflector_: Reflector::new(),
-            swmanager_sender,
-            url,
-            frame_type,
-            worker_id,
+            info,
         }
     }
 
+    /// <https://w3c.github.io/ServiceWorker/#create-client-algorithm> and
+    /// <https://w3c.github.io/ServiceWorker/#create-window-client-algorithm>
     pub(crate) fn new(
         cx: &mut JSContext,
         global: &GlobalScope,
-        swmanager_sender: GenericSender<ServiceWorkerMsg>,
-        url: ServoUrl,
-        frame_type: FrameType,
-        worker_id: ServiceWorkerId,
+        info: ServiceWorkerClientInfo,
     ) -> DomRoot<Client> {
-        reflect_dom_object(
-            cx,
-            Box::new(Client::new_inherited(
-                swmanager_sender,
-                url,
-                frame_type,
-                worker_id,
-            )),
-            global,
-        )
+        if info.kind == ServiceWorkerClientType::Window {
+            return DomRoot::upcast(WindowClient::new(cx, global, info));
+        }
+        reflect_dom_object(cx, Box::new(Client::new_inherited(info)), global)
+    }
+
+    pub(crate) fn info(&self) -> &ServiceWorkerClientInfo {
+        &self.info
     }
 
     /// <https://w3c.github.io/ServiceWorker/#dom-client-postmessage-message-options>
@@ -84,27 +63,15 @@ impl Client {
         message: HandleValue,
         transfer: CustomAutoRooterGuard<Vec<*mut JSObject>>,
     ) -> ErrorResult {
-        // Step 1: Let contextObject be this.
-        // Note: we're passing the worker id in the message to track contextObject.
-
-        // Step 2: Let sourceSettings be the contextObject’s relevant settings object.
-        let global = self.reflector_.global();
-
-        // Step 4.5.1: Let origin be sourceSettings’s origin.
-        // Note: done here and passing origin along in the message.
-        let origin = global.origin();
-
+        // Step 3. Let serializeWithTransferResult be StructuredSerializeWithTransfer(message,
+        // options["transfer"]). Rethrow any exceptions.
         let data = structuredclone::write(cx, message, Some(transfer))?;
-        self.swmanager_sender
-            .send(ServiceWorkerMsg::ForwardWorkerMessage {
-                data,
-                source: self.worker_id,
-                url: self.url.clone(),
-                origin: origin.immutable().clone(),
-            })
-            .map_err(|_| {
-                Error::Type(c"Failed to send message to service worker manager".to_owned())
-            })
+        // Step 4. The browser finds the client, and the page fires the event.
+        self.global()
+            .send_to_service_workers(ServiceWorkerMessage::FromWorker(
+                FromServiceWorker::PostToClient(self.info.id.clone(), Box::new(data)),
+            ));
+        Ok(())
     }
 }
 
@@ -135,18 +102,33 @@ impl ClientMethods<crate::DomTypeHolder> for Client {
         self.post_message_impl(cx, message, guard)
     }
 
-    /// <https://w3c.github.io/ServiceWorker/#client-url-attribute>
+    /// <https://w3c.github.io/ServiceWorker/#client-url>
     fn Url(&self) -> USVString {
-        USVString(self.url.as_str().to_owned())
+        USVString(self.info.url.as_str().to_owned())
     }
 
     /// <https://w3c.github.io/ServiceWorker/#client-frametype>
     fn FrameType(&self) -> FrameType {
-        self.frame_type
+        match self.info.frame_type {
+            ServiceWorkerFrameType::Auxiliary => FrameType::Auxiliary,
+            ServiceWorkerFrameType::TopLevel => FrameType::Top_level,
+            ServiceWorkerFrameType::Nested => FrameType::Nested,
+            ServiceWorkerFrameType::None => FrameType::None,
+        }
     }
 
     /// <https://w3c.github.io/ServiceWorker/#client-id>
     fn Id(&self) -> DOMString {
-        format!("{}", self.worker_id).into()
+        self.info.id.as_str().into()
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#client-type>
+    fn Type(&self) -> ClientType {
+        match self.info.kind {
+            ServiceWorkerClientType::Window => ClientType::Window,
+            ServiceWorkerClientType::Worker => ClientType::Worker,
+            ServiceWorkerClientType::SharedWorker => ClientType::Sharedworker,
+            ServiceWorkerClientType::All => ClientType::All,
+        }
     }
 }

@@ -28,6 +28,7 @@ use crate::dom::event::Event;
 use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
 use crate::dom::html::form_controls::input_type::{SpecificInputType, ValueChangeEvents};
 use crate::dom::htmlformelement::HTMLFormElement;
+use crate::dom::input_type::step::{StepRounding, is_on_step, round_to_step};
 use crate::dom::input_type::text_input_widget::TextInputWidget;
 use crate::dom::node::{Node, NodeTraits, UnbindContext};
 use crate::dom::pointerevent::PointerEvent;
@@ -202,18 +203,16 @@ impl SpecificInputType for RangeInputType {
                 fval = min;
             }
             // https://html.spec.whatwg.org/multipage/#range-state-(type=range):suffering-from-a-step-mismatch
-            // Spec does not describe this in a way that lends itself to
-            // reproducible handling of floating-point rounding;
-            // Servo may fail a WPT test because .1 * 6 == 6.000000000000001
             if let Some(allowed_value_step) = input.allowed_value_step() {
                 let step_base = input.step_base();
-                let steps_from_base = (fval - step_base) / allowed_value_step;
-                if steps_from_base.fract() != 0.0 {
+                if !is_on_step(fval, step_base, allowed_value_step) {
                     // not an integer number of steps, there's a mismatch
-                    // round the number of steps...
-                    let int_steps = round_halves_positive(steps_from_base);
-                    // and snap the value to that rounded value...
-                    fval = int_steps * allowed_value_step + step_base;
+                    fval = round_to_step(
+                        fval,
+                        step_base,
+                        allowed_value_step,
+                        StepRounding::Nearest,
+                    );
 
                     // but if after snapping we're now outside min..max
                     // we have to adjust! (adjusting to min last because
@@ -303,17 +302,6 @@ impl SpecificInputType for RangeInputType {
         _context: &UnbindContext,
     ) {
         self.dragging_pointer_id.set(None);
-    }
-}
-
-fn round_halves_positive(n: f64) -> f64 {
-    // WHATWG specs about input steps say to round to the nearest step,
-    // rounding halves always to positive infinity.
-    // This differs from Rust's .round() in the case of -X.5.
-    if n.fract() == -0.5 {
-        n.ceil()
-    } else {
-        n.round()
     }
 }
 

@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use html5ever::local_name;
 use js::context::JSContext;
 use script_bindings::codegen::GenericBindings::CharacterDataBinding::CharacterDataMethods;
 use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
@@ -11,13 +12,18 @@ use script_bindings::inheritance::Castable;
 
 use crate::dom::Node;
 use crate::dom::bindings::codegen::Bindings::RangeBinding::RangeMethods;
+use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::characterdata::CharacterData;
 use crate::dom::document::Document;
+use crate::dom::element::Element;
 use crate::dom::execcommand::basecommand::CommandName;
+use crate::dom::execcommand::commands::insertlinebreak::execute_insert_line_break_command;
 use crate::dom::execcommand::commands::insertparagraph::execute_insert_paragraph_command;
 use crate::dom::execcommand::contenteditable::selection::SelectionDeletionStripWrappers;
+use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
 use crate::dom::html::htmlbrelement::HTMLBRElement;
+use crate::dom::iterators::ShadowIncluding;
 use crate::dom::selection::Selection;
 use crate::dom::text::Text;
 
@@ -28,6 +34,15 @@ pub(crate) fn execute_insert_text_command(
     selection: &Selection,
     value: DOMString,
 ) -> bool {
+    let replaced_range = selection
+        .expect_active_range(cx);
+    let link = link_around(&replaced_range.start_container());
+    // Scripts put their text where the selection is.
+    let stays_in_link = link.is_some() &&
+        (!document.is_person_typing() ||
+            document.typing_in_link() ||
+            (!replaced_range.collapsed() && link == link_around(&replaced_range.end_container())));
+
     // Step 1. Delete the selection, with strip wrappers false.
     selection.delete_the_selection(
         cx,
@@ -39,11 +54,13 @@ pub(crate) fn execute_insert_text_command(
 
     // Step 2. If the active range's start node is neither editable nor an editing host, return true.
     let mut active_range = selection
-        .active_range(cx)
-        .expect("Must always have an active range.");
+        .expect_active_range(cx);
     if !active_range.start_container().is_editable_or_editing_host() {
         return true;
     }
+    leave_atom(cx, selection);
+    active_range = selection
+        .expect_active_range(cx);
 
     // Sanderling: A text is inserted at once instead of character by character, which other browsers
     // do too. Only its lines are apart.
@@ -71,7 +88,16 @@ pub(crate) fn execute_insert_text_command(
 
     // Step 5. If value is a newline (U+000A), take the action for the insertParagraph command and return true.
     if value == "\n" {
-        execute_insert_paragraph_command(cx, document, selection);
+        // Sanderling: Plain text has lines only.
+        if active_range
+            .start_container()
+            .editing_host_of()
+            .is_some_and(|host| host.is_in_plaintext_only_state())
+        {
+            execute_insert_line_break_command(cx, document, selection);
+        } else {
+            execute_insert_paragraph_command(cx, document, selection);
+        }
         return true;
     }
 
@@ -80,6 +106,17 @@ pub(crate) fn execute_insert_text_command(
     } else {
         value
     };
+
+    // Step 9. Record current overrides, and let overrides be the result.
+    //
+    // Sanderling: Done here already, as leaving a link moves the caret, which unsets them.
+    let overrides = CommandName::record_current_overrides(document);
+
+    if !stays_in_link {
+        leave_link(cx, selection);
+        active_range = selection
+            .expect_active_range(cx);
+    }
 
     // Step 6. Let node and offset be the active range's start node and offset.
     let mut node = active_range.start_container();
@@ -102,9 +139,6 @@ pub(crate) fn execute_insert_text_command(
         offset = 0;
     }
 
-    // Step 9. Record current overrides, and let overrides be the result.
-    let overrides = CommandName::record_current_overrides(document);
-
     // Step 10. Call collapse(node, offset) on the context object's selection.
     if selection.Collapse(cx, Some(&node), offset).is_err() {
         unreachable!("Must always be able to collapse the selection");
@@ -115,8 +149,7 @@ pub(crate) fn execute_insert_text_command(
 
     // Step 12. Let (node, offset) be the active range's start.
     active_range = selection
-        .active_range(cx)
-        .expect("Must always have an active range.");
+        .expect_active_range(cx);
     node = active_range.start_container();
     offset = active_range.start_offset();
 
@@ -146,8 +179,7 @@ pub(crate) fn execute_insert_text_command(
         }
 
         active_range = selection
-            .active_range(cx)
-            .expect("Must always have an active range.");
+            .expect_active_range(cx);
     }
     // Step 14. Otherwise:
     else {
@@ -193,8 +225,7 @@ pub(crate) fn execute_insert_text_command(
         }
 
         active_range = selection
-            .active_range(cx)
-            .expect("Must always have an active range.");
+            .expect_active_range(cx);
     }
 
     // Step 15. Restore states and values from overrides.
@@ -220,6 +251,130 @@ pub(crate) fn execute_insert_text_command(
         unreachable!("Must always be able to CollapseToEnd here.");
     }
 
+    document.set_typing_in_link(stays_in_link);
+
     // Step 20. Return true.
     true
+}
+
+/// The editable link that `node` is in.
+fn link_around(node: &Node) -> Option<DomRoot<Node>> {
+    node.inclusive_ancestors(ShadowIncluding::No)
+        .take_while(|ancestor| ancestor.is_editable_or_editing_host())
+        .find(|ancestor| {
+            ancestor.is::<HTMLAnchorElement>() &&
+                ancestor
+                    .downcast::<Element>()
+                    .is_some_and(|element| element.has_attribute(&local_name!("href")))
+        })
+}
+
+/// Sanderling: What is typed at the start or the end of a link does not become a part of it, as in
+/// other browsers. Otherwise one could not go on writing after a link at the end of a paragraph.
+/// The specification doesn't treat this.
+fn leave_link(cx: &mut JSContext, selection: &Selection) {
+    let Some(range) = selection.active_range(cx) else {
+        return;
+    };
+    let node = range.start_container();
+    let offset = range.start_offset();
+    let Some(link) = link_around(&node) else {
+        return;
+    };
+    // Of an empty link nothing would be left.
+    if !link.is_editable(cx) || link.GetTextContent().is_none_or(|text| text.is_empty()) {
+        return;
+    }
+    let Some(parent) = link.GetParentNode() else {
+        return;
+    };
+    let mut is_at_start = offset == 0;
+    let mut is_at_end = offset == node.len();
+    let mut elements = vec![];
+    for ancestor in node.inclusive_ancestors(ShadowIncluding::No) {
+        if ancestor == link {
+            break;
+        }
+        is_at_start &= ancestor.GetPreviousSibling().is_none();
+        is_at_end &= ancestor.GetNextSibling().is_none();
+        if ancestor.is::<Element>() {
+            if !ancestor.is_inline_node(cx) {
+                return;
+            }
+            elements.push(ancestor);
+        }
+    }
+    if !is_at_start && !is_at_end {
+        return;
+    }
+    // The formatting inside of the link goes on outside of it.
+    let mut caret_node = parent.clone();
+    let mut caret_offset = link.index() + u32::from(!is_at_start);
+    for element in elements.iter().rev() {
+        let Ok(copy) = element.CloneNode(cx, false) else {
+            return;
+        };
+        if let Some(copy) = copy.downcast::<Element>() {
+            copy.remove_attribute_by_name(cx, &local_name!("id"));
+        }
+        let is_inserted = if caret_node == parent {
+            let before = if is_at_start {
+                Some(link.clone())
+            } else {
+                link.GetNextSibling()
+            };
+            parent.InsertBefore(cx, &copy, before.as_deref()).is_ok()
+        } else {
+            caret_node.AppendChild(cx, &copy).is_ok()
+        };
+        if !is_inserted {
+            break;
+        }
+        caret_node = copy;
+        caret_offset = 0;
+    }
+    let _ = selection.Collapse(cx, Some(&caret_node), caret_offset);
+}
+
+/// Sanderling: Scripts can set the caret into an `<img>` or an `<input>`, where nothing can be
+/// inserted. Other browsers insert it before the element.
+pub(crate) fn leave_atom(cx: &mut JSContext, selection: &Selection) {
+    let Some(range) = selection.active_range(cx) else {
+        return;
+    };
+    let atom = range
+        .start_container()
+        .inclusive_ancestors(ShadowIncluding::No)
+        .take_while(|ancestor| ancestor.is_editable(cx))
+        .filter(|ancestor| {
+            matches!(
+                ancestor.downcast::<Element>().map(|element| &**element.local_name()),
+                Some(
+                    "area" |
+                        "audio" |
+                        "br" |
+                        "canvas" |
+                        "embed" |
+                        "hr" |
+                        "iframe" |
+                        "img" |
+                        "input" |
+                        "meter" |
+                        "object" |
+                        "optgroup" |
+                        "option" |
+                        "progress" |
+                        "select" |
+                        "textarea" |
+                        "video" |
+                        "wbr"
+                )
+            )
+        })
+        .last();
+    if let Some(atom) = atom &&
+        let Some(parent) = atom.GetParentNode()
+    {
+        let _ = selection.Collapse(cx, Some(&parent), atom.index());
+    }
 }

@@ -95,11 +95,6 @@ impl BaseFragment {
     }
 
     #[inline]
-    pub(crate) fn rect_origin(&self) -> PhysicalPoint<Au> {
-        self.rect.origin()
-    }
-
-    #[inline]
     pub(crate) fn set_rect(&self, new_rect: PhysicalRect<Au>) {
         self.rect.set(new_rect);
     }
@@ -255,7 +250,7 @@ impl From<ServoLayoutNode<'_>> for BaseFragmentInfo {
 bitflags! {
     /// Flags used to track various information about a DOM node during layout.
     #[derive(Clone, Copy, Debug)]
-    pub(crate) struct FragmentFlags: u16 {
+    pub(crate) struct FragmentFlags: u32 {
         /// Whether or not the node that created this fragment is a `<body>` element on an HTML document.
         const IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT = 1 << 0;
         /// Whether or not the node that created this Fragment is a `<br>` element, or a `::before`
@@ -304,6 +299,8 @@ bitflags! {
         /// `containertimingignore` attribute, so that it and its descendants do not
         /// contribute to any enclosing container root.
         const IS_CONTAINER_TIMING_IGNORE = 1 << 15;
+        /// Added for Sanderling: whether `position-visibility` hides this and all that is in it.
+        const HIDDEN_FOR_ANCHORS = 1 << 16;
     }
 }
 

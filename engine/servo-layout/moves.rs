@@ -125,7 +125,7 @@ pub(crate) fn find(old: &StackingContextTree, new: &StackingContextTree) -> Opti
         &old.paint_info.scroll_tree.nodes,
         &new.paint_info.scroll_tree.nodes,
     );
-    let (old_clips, new_clips) = (&old.clip_store.0, &new.clip_store.0);
+    let (old_clips, new_clips) = (&old.clip_store.clips, &new.clip_store.clips);
     if old_nodes.len() != new_nodes.len() ||
         old_clips.len() != new_clips.len() ||
         old.hidden_at != new.hidden_at ||

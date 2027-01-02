@@ -12,6 +12,7 @@ use malloc_size_of_derive::MallocSizeOf;
 use serde::{Deserialize, Serialize};
 use servo_base::id::MessagePortId;
 use strum::EnumIter;
+use webrender_api::ImageKey;
 
 use crate::PortMessageTask;
 
@@ -62,6 +63,7 @@ pub struct MessagePortImpl {
     entangled_port: Option<MessagePortId>,
 
     /// <https://html.spec.whatwg.org/multipage/#port-message-queue>
+    #[serde(deserialize_with = "servo_base::nesting::read")]
     message_buffer: Option<VecDeque<PortMessageTask>>,
 
     /// The UUID of this port.
@@ -82,6 +84,11 @@ impl MessagePortImpl {
     /// Get the Id.
     pub fn message_port_id(&self) -> &MessagePortId {
         &self.message_port_id
+    }
+
+    /// Sanderling: what the port has got and not yet handed on.
+    pub(super) fn waiting_messages(&self) -> impl Iterator<Item = &PortMessageTask> {
+        self.message_buffer.iter().flatten()
     }
 
     /// Maybe get the Id of the entangled port.
@@ -195,4 +202,7 @@ impl MessagePortImpl {
 pub struct TransferableOffscreenCanvas {
     pub width: u64,
     pub height: u64,
+    /// Added for Sanderling: what the placeholder canvas element shows, if there is one, and the proof
+    /// with which WebGPU may draw there.
+    pub placeholder_key: Option<(ImageKey, u64)>,
 }

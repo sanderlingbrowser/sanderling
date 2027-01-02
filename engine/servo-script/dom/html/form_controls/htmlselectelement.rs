@@ -14,6 +14,7 @@ use embedder_traits::{SelectElementOption, SelectElementOptionOrOptgroup};
 use html5ever::{local_name, LocalName, Prefix};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
+use layout_api::AccessibilityDamage;
 use script_bindings::cell::{DomRefCell, Ref};
 use script_bindings::dom::UnrootedDom;
 use style::attr::AttrValue;
@@ -33,7 +34,7 @@ use crate::dom::bindings::codegen::GenericBindings::HTMLOptGroupElementBinding::
 use crate::dom::bindings::codegen::UnionTypes::{
     HTMLElementOrLong, HTMLOptionElementOrHTMLOptGroupElement,
 };
-use crate::dom::bindings::error::ErrorResult;
+use crate::dom::bindings::error::{Error, ErrorResult};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
@@ -69,6 +70,7 @@ const SELECT_BOX_STYLE: &str = "
     align-items: center;
     height: 100%;
     gap: 4px;
+    appearance: inherit;
 ";
 
 const TEXT_CONTAINER_STYLE: &str = "flex: 1;";
@@ -84,6 +86,7 @@ const CHEVRON_CONTAINER_STYLE: &str = "
     display: inline-block;
     width: 0.75em;
     height: 0.75em;
+    appearance: inherit;
 ";
 
 #[derive(JSTraceable, MallocSizeOf)]
@@ -166,7 +169,9 @@ impl UAShadowRoot<ShadowTree> for HTMLSelectElement {
             .AppendChild(cx, text.upcast::<Node>())
             .unwrap();
 
-        let chevron_container = self.create_element_in_ua_shadowroot(cx, local_name!("div"));
+        // Changed for Sanderling: a `<span>`, by which the style system knows that it has to go with
+        // `appearance: none` (`adjust_for_arrow_of_select` in `stylo`).
+        let chevron_container = self.create_element_in_ua_shadowroot(cx, local_name!("span"));
         chevron_container.set_string_attribute(
             cx,
             &local_name!("style"),
@@ -441,6 +446,8 @@ impl HTMLSelectElement {
     }
 
     pub(crate) fn update_shadow_tree(&self, cx: &mut JSContext) {
+        self.upcast::<Node>()
+            .note_for_accessibility(AccessibilityDamage::Node);
         let shadow_tree = self.shadow_tree(cx);
 
         let selected_options = self.selected_options(cx.no_gc());
@@ -483,6 +490,11 @@ impl HTMLSelectElement {
         self.list_of_options(no_gc)
             .filter(|opt_elem| opt_elem.Selected())
             .collect()
+    }
+
+    /// Sanderling: whether this shows one option, and the others when it is opened.
+    pub(crate) fn is_menu(&self) -> bool {
+        !self.Multiple() && self.display_size() <= 1
     }
 
     pub(crate) fn show_menu(&self, cx: &mut JSContext) {
@@ -543,9 +555,21 @@ impl HTMLSelectElement {
         self.upcast::<Element>().set_open_state(cx.no_gc(), true);
     }
 
+    /// Sanderling: closes the list again, with nothing chosen from it.
+    pub(crate) fn hide_menu(&self, cx: &mut JSContext) {
+        self.owner_document()
+            .embedder_controls()
+            .hide_embedder_control_for_element(self.upcast());
+        self.upcast::<Element>().set_open_state(cx.no_gc(), false);
+    }
+
     pub(crate) fn handle_embedder_response(&self, cx: &mut JSContext, selected_values: Vec<usize>) {
         self.upcast::<Element>().set_open_state(cx.no_gc(), false);
+        self.choose_options(cx, selected_values);
+    }
 
+    /// Sanderling: what the user has chosen, from the list or with the keys.
+    pub(crate) fn choose_options(&self, cx: &mut JSContext, selected_values: Vec<usize>) {
         let selected_values = if self.Multiple() {
             selected_values
         } else {
@@ -717,6 +741,53 @@ impl HTMLSelectElement {
 }
 
 impl HTMLSelectElementMethods<crate::DomTypeHolder> for HTMLSelectElement {
+    /// <https://html.spec.whatwg.org/multipage/#dom-select-showpicker>
+    fn ShowPicker(&self, cx: &mut JSContext) -> ErrorResult {
+        // Step 1. If this is not mutable, then throw an "InvalidStateError" DOMException.
+        if self
+            .upcast::<HTMLElement>()
+            .is_form_element_disabled(cx.no_gc())
+        {
+            return Err(Error::InvalidState(Some("The list is disabled".into())));
+        }
+
+        // Step 2. If this's relevant settings object's origin is not same origin with this's
+        // relevant settings object's top-level origin, then throw a "SecurityError" DOMException.
+        let document = self.owner_document();
+        if Some(document.origin().immutable()) != document.top_level_origin().as_ref() {
+            return Err(Error::Security(Some(
+                "A frame of another site cannot open a list".into(),
+            )));
+        }
+
+        // Step 3. If this's relevant global object does not have transient activation, then throw
+        // a "NotAllowedError" DOMException.
+        let window = self.owner_window();
+        if !window.has_transient_activation() {
+            return Err(Error::NotAllowed(Some(
+                "Opening a list needs a click or a key".into(),
+            )));
+        }
+
+        // Step 4. If this is not being rendered, then throw a "NotSupportedError" DOMException.
+        if !self.upcast::<Element>().has_css_layout_box_deprecated(cx) {
+            return Err(Error::NotSupported(Some("The list is not shown".into())));
+        }
+
+        // Step 5. Show the picker, if applicable, for this.
+        window.consume_user_activation();
+        self.show_menu(cx);
+        Ok(())
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-fe-autocomplete>
+    fn Autocomplete(&self) -> DOMString {
+        crate::dom::html::typing_hints::autocomplete(self.upcast())
+    }
+
+    // https://html.spec.whatwg.org/multipage/#dom-fe-autocomplete
+    make_setter!(SetAutocomplete, "autocomplete");
+
     /// <https://html.spec.whatwg.org/multipage/#dom-select-add>
     fn Add(
         &self,
@@ -1029,9 +1100,7 @@ impl VirtualMethods for HTMLSelectElement {
             // gave the element the focus.
             *event.upcast::<Event>().type_() == *"blur"
         {
-            self.owner_document()
-                .embedder_controls()
-                .hide_embedder_control_for_element(self.upcast());
+            self.hide_menu(cx);
         }
 
         // https://html.spec.whatwg.org/multipage/#select-open-picker

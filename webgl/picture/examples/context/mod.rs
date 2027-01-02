@@ -1,16 +1,11 @@
 //! What the tests have in common: OpenGL contexts, a drawing thread and a painter that checks
 //! what it gets.
 
-#[cfg_attr(all(unix, not(target_os = "macos")), path = "egl.rs")]
-#[cfg_attr(target_os = "macos", path = "cgl.rs")]
-#[cfg_attr(windows, path = "wgl.rs")]
-mod platform;
-
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use glow::HasContext;
-pub use platform::Context;
+pub use sanderling_picture::surfaceless::Context;
 use sanderling_picture::{BACKEND, Chain, Exporter, Front, Importer, RECTANGLES};
 
 pub struct Gpu {

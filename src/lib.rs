@@ -9,16 +9,21 @@ pub mod ad_block;
 pub mod bench;
 pub mod crashes;
 pub mod downloads;
+pub mod engine;
 pub mod extensions;
+pub mod flatpak;
 pub mod identity;
+pub mod large_model;
 pub mod local_network;
 pub mod measure;
 pub mod memory;
+pub mod resources;
 pub mod other_apps;
 pub mod pop_ups;
 #[cfg(windows)]
 pub mod processes;
 pub mod proxy;
+pub mod spelling;
 pub mod whole_file;
 
 static IS_PRIVATE: AtomicBool = AtomicBool::new(false);

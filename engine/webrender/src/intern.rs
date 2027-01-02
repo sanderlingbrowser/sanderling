@@ -427,6 +427,7 @@ macro_rules! declare_interning_memory_report {
         ///
         #[repr(C)]
         #[derive(AddAssign, Clone, Debug, Default)]
+        #[cfg_attr(feature = "serde", derive(Deserialize, Serialize))]
         pub struct InternerSubReport {
             $(
                 ///
@@ -443,6 +444,7 @@ enumerate_interners!(declare_interning_memory_report);
 /// cbindgen:derive-ostream=false
 #[repr(C)]
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(Deserialize, Serialize))]
 pub struct InterningMemoryReport {
     ///
     pub interners: InternerSubReport,

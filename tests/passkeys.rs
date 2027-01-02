@@ -13,6 +13,8 @@ use servo::{
     JSValue, LoadStatus, PasskeyRequest, Preferences, RenderingContext, Servo, ServoBuilder,
     SoftwareRenderingContext, WebView, WebViewBuilder, WebViewDelegate,
 };
+use tungstenite::accept_hdr;
+use tungstenite::handshake::server::{Request, Response};
 use url::Url;
 use winit::dpi::PhysicalSize;
 
@@ -364,6 +366,7 @@ fn passkeys() {
     browser.fails("use()", "SecurityError");
     // A page of another site in a frame cannot ask. The person would not see who does.
     browser.go(&format!("http://127.0.0.1:{port}/frame/{shop}/quiet"));
+    browser.wait_for("String(frames.length)", "1");
     browser.run(&format!(
         "onmessage = event => window.said = event.data; \
             frames[0].focus(); document.querySelector('iframe').src = '{shop}/asks'; undefined"
@@ -376,4 +379,65 @@ fn passkeys() {
     browser.view.set_focused(false);
     browser.wait_for("String(document.hasFocus())", "false");
     browser.fails("use()", "NotAllowedError");
+
+    // A page there has a cookie, and its own connections carry it.
+    browser.go(&format!("http://127.0.0.1:{port}/cookie"));
+    browser.run("document.cookie = 'who=me'; undefined");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let mut has_cookie = false;
+        let (stream, _) = listener.accept().unwrap();
+        let _ = accept_hdr(stream, |asked: &Request, answer: Response| {
+            has_cookie = asked.headers().contains_key("Cookie");
+            Ok(answer)
+        });
+        has_cookie
+    });
+    browser.run(&format!("new WebSocket('ws://{address}/'); undefined"));
+    browser.wait_until("the page's connection", || server.is_finished());
+    assert!(server.join().unwrap());
+
+    // The browser's own way to the server of a phone, which speaks the right protocol or not.
+    for (spoken, is_right) in [("fido.cable", true), ("other", false)] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("ws://{}/cable/connect/1", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let Ok(mut socket) = accept_hdr(stream, |asked: &Request, mut answer: Response| {
+                // Nobody there learns who is asking.
+                assert!(asked.headers().get("Cookie").is_none());
+                let protocol = spoken.parse().unwrap();
+                answer
+                    .headers_mut()
+                    .insert("Sec-WebSocket-Protocol", protocol);
+                Ok(answer)
+            }) else {
+                return 0;
+            };
+            let mut count = 0;
+            while let Ok(message) = socket.read() {
+                if message.is_binary() {
+                    count += 1;
+                    socket.send(message).unwrap();
+                }
+            }
+            count
+        });
+        let socket = browser.servo.network_manager().downloader().connect(
+            Url::parse(&address).unwrap(),
+            "fido.cable",
+            TIMEOUT,
+        );
+        assert_eq!(socket.is_some(), is_right);
+        if let Some(socket) = socket {
+            assert_eq!(socket.receive(Duration::from_millis(20)).unwrap(), None);
+            for message in [vec![1, 2, 3], vec![4; 5000]] {
+                socket.send(message.clone()).unwrap();
+                assert_eq!(socket.receive(TIMEOUT).unwrap(), Some(message));
+            }
+        }
+        // Dropping it has closed the connection.
+        assert_eq!(server.join().unwrap(), if is_right { 2 } else { 0 });
+    }
 }

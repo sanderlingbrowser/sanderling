@@ -150,10 +150,8 @@ pub(super) fn align_and_position_item(
         if style.box_sizing() == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
 
     let size_style = style.size();
-    let inherent_size = size_style
-        .maybe_resolve(containing_block_size, |val, basis| tree.calc(val, basis))
-        .maybe_apply_aspect_ratio(aspect_ratio)
-        .maybe_add(box_sizing_adjustment);
+    let specified_size = size_style.maybe_resolve(containing_block_size, |val, basis| tree.calc(val, basis));
+    let inherent_size = specified_size.maybe_apply_aspect_ratio(aspect_ratio).maybe_add(box_sizing_adjustment);
     let min_size = style
         .min_size()
         .maybe_resolve(containing_block_size, |val, basis| tree.calc(val, basis))
@@ -211,6 +209,30 @@ pub(super) fn align_and_position_item(
         width: grid_area_size.width.maybe_sub(margin.left).maybe_sub(margin.right).max(0.0),
         height: (grid_area_size.height.maybe_sub(margin.top).maybe_sub(margin.bottom) - baseline_shim).max(0.0),
     };
+
+    // Changed for Sanderling: `stretch` that is asked for, unlike `normal`, wins over the aspect ratio.
+    // The ratio then only decides the other axis if that one is automatic.
+    let mut inherent_size = inherent_size;
+    if aspect_ratio.is_some() && !position.is_out_of_flow() {
+        let stretched_size = Size {
+            width: (size_style.width.is_auto()
+                && justify_self.keyword == AlignItemsKeyword::Stretch
+                && margin.left.is_some()
+                && margin.right.is_some())
+            .then_some(grid_area_minus_item_margins_size.width),
+            height: (size_style.height.is_auto()
+                && align_self.keyword == AlignItemsKeyword::Stretch
+                && margin.top.is_some()
+                && margin.bottom.is_some())
+            .then_some(grid_area_minus_item_margins_size.height),
+        };
+        if stretched_size.width.is_some() || stretched_size.height.is_some() {
+            inherent_size = specified_size
+                .or(stretched_size.maybe_sub(box_sizing_adjustment).maybe_max(Size::<f32>::ZERO))
+                .maybe_apply_aspect_ratio(aspect_ratio)
+                .maybe_add(box_sizing_adjustment);
+        }
+    }
 
     // A size that is a sizing keyword (min-content, max-content, fit-content,
     // fit-content(...), stretch) either resolves to an exact size or is resolved

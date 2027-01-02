@@ -100,10 +100,8 @@ impl FromJSValConvertible for RootedPromise {
         value: HandleValue,
         _option: Self::Config,
     ) -> Result<ConversionResult<Self>, ()> {
-        if value.get().is_null() {
-            return Ok(ConversionResult::Failure(c"null not allowed".into()));
-        }
-
+        // Changed for Sanderling: any value becomes a promise, `null` too, as for
+        // <https://webidl.spec.whatwg.org/#js-promise>. Servo refused what callbacks return then.
         let mut realm = CurrentRealm::assert(cx);
         let global_scope = GlobalScope::from_current_realm(&mut realm);
 
@@ -495,10 +493,10 @@ fn create_native_handler_function(
 }
 
 /// The success steps of <https://webidl.spec.whatwg.org/#wait-for-all>
-type WaitForAllSuccessSteps = Rc<dyn Fn(&mut JSContext, Vec<HandleValue>)>;
+pub(crate) type WaitForAllSuccessSteps = Rc<dyn Fn(&mut JSContext, Vec<HandleValue>)>;
 
 /// The failure steps of <https://webidl.spec.whatwg.org/#wait-for-all>
-type WaitForAllFailureSteps = Rc<dyn Fn(&mut JSContext, HandleValue)>;
+pub(crate) type WaitForAllFailureSteps = Rc<dyn Fn(&mut JSContext, HandleValue)>;
 
 /// The fulfillment handler for the list of promises in
 /// <https://webidl.spec.whatwg.org/#wait-for-all>.
@@ -600,7 +598,7 @@ impl MicrotaskRunnable for WaitForAllSuccessStepsMicrotask {
 
 /// <https://webidl.spec.whatwg.org/#wait-for-all>
 #[cfg_attr(crown, expect(crown::unrooted_must_root))]
-fn wait_for_all(
+pub(crate) fn wait_for_all(
     cx: &mut CurrentRealm,
     global: &GlobalScope,
     promises: Vec<RootedPromise>,

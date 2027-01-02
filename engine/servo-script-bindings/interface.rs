@@ -4,6 +4,7 @@
 
 //! Machinery to initialise interface prototype objects and interface objects.
 
+use std::cell::Cell;
 use std::convert::TryFrom;
 use std::ffi::CStr;
 use std::ptr::{self, NonNull};
@@ -23,7 +24,7 @@ use js::jsapi::{
 use js::jsval::{JSVal, NullValue, PrivateValue};
 use js::realm::AutoRealm;
 use js::rust::wrappers2::{
-    GetWellKnownSymbol, JS_AtomizeAndPinString, JS_DefineProperty3, JS_DefineProperty4,
+    GetWellKnownSymbol, JS_AtomizeAndPinString, JS_DefineProperties, JS_DefineProperty3, JS_DefineProperty4,
     JS_DefineProperty5, JS_DefinePropertyById5, JS_FireOnNewGlobalObject, JS_IterateCompartments,
     JS_LinkConstructorAndPrototype, JS_NewFunction, JS_NewGlobalObject, JS_SetTrustedPrincipals,
     RUST_SYMBOL_TO_JSID,
@@ -443,6 +444,19 @@ pub(crate) fn define_guarded_methods<D: DomTypes>(
     }
 }
 
+thread_local!(static CAN_LOSE_ALL: Cell<bool> = const { Cell::new(false) });
+
+/// Sanderling: runs `make`, which makes a global object. If `can_lose_all`, scripts can take
+/// everything off that object, also what the standard fixes there, such as `window`.
+///
+/// Extensions' service workers run in pages. There, `api.js` takes off what no worker has.
+pub fn with_loose_properties<T>(can_lose_all: bool, make: impl FnOnce() -> T) -> T {
+    let before = CAN_LOSE_ALL.replace(can_lose_all);
+    let made = make();
+    CAN_LOSE_ALL.set(before);
+    made
+}
+
 /// Conditionally define properties on an object.
 pub(crate) fn define_guarded_properties<D: DomTypes>(
     cx: &mut js::context::JSContext,
@@ -452,6 +466,16 @@ pub(crate) fn define_guarded_properties<D: DomTypes>(
 ) {
     for guard in properties {
         if let Some(specs) = guard.expose::<D>(cx, obj, global) {
+            // Only what is on the global object itself.
+            if CAN_LOSE_ALL.get() && obj.get() == global.get() {
+                let mut specs = specs.to_vec();
+                for spec in &mut specs {
+                    spec.attributes_ &= !JSPROP_PERMANENT;
+                }
+                // SAFETY: The list ends as the one that it is a copy of, and is only read here.
+                assert!(unsafe { JS_DefineProperties(cx, obj, specs.as_ptr()) });
+                continue;
+            }
             unsafe {
                 define_properties(cx, obj, specs).unwrap();
             }

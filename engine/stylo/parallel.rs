@@ -38,7 +38,9 @@ pub const STYLE_THREAD_STACK_SIZE_KB: usize = 256;
 /// stack size.
 #[cfg(feature = "servo")]
 pub const STYLE_THREAD_STACK_SIZE_KB: usize = const {
-    let default_stack_size = 512;
+    // Sanderling: layout runs on these threads too. This is as much as a script thread has. Only
+    // what is used takes memory.
+    let default_stack_size = 64 * 1024;
     if let Some(user_def_size) = option_env!("SERVO_STYLE_THREAD_STACK_SIZE_KB") {
         if let Ok(user_def_size) = usize::from_str_radix(user_def_size, 10) {
             user_def_size
@@ -66,7 +68,12 @@ pub const STYLE_THREAD_STACK_SIZE_KB: usize = const {
 ///
 /// [1] https://bugzilla.mozilla.org/show_bug.cgi?id=1395708#c15
 /// [2] See Gecko bug 1376883 for more discussion on the measurements.
+#[cfg(feature = "gecko")]
 pub const STACK_SAFETY_MARGIN_KB: usize = 168;
+
+/// Sanderling: all but what the recursive optimizations had with a stack of 512 KB.
+#[cfg(feature = "servo")]
+pub const STACK_SAFETY_MARGIN_KB: usize = STYLE_THREAD_STACK_SIZE_KB - 344;
 
 /// A callback to create our thread local context.  This needs to be
 /// out of line so we don't allocate stack space for the entire struct
@@ -114,7 +121,7 @@ fn distribute_one_chunk<'a, 'scope, E, D>(
 }
 
 /// Distributes all items into the thread pool, in `work_unit_max` chunks.
-fn distribute_work<'a, 'scope, E, D>(
+pub(crate) fn distribute_work<'a, 'scope, E, D>(
     mut items: impl Iterator<Item = SendNode<E::ConcreteNode>>,
     traversal_root: OpaqueNode,
     work_unit_max: usize,

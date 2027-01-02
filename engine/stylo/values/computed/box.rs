@@ -23,7 +23,7 @@ pub use crate::values::specified::box_::{
     ContainerType, ContentVisibility, DirectionProperty, Display, DominantBaseline, Float,
     ImageOrientation, Isolation, MarginTrim, Orient, Overflow, OverflowAnchor, OverscrollBehavior,
     PositionProperty, ScrollBehavior, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStop,
-    ScrollSnapStrictness, ScrollSnapType, ScrollbarGutter, TextOrientation, TopLayer, TouchAction,
+    NativeWidget, ScrollSnapStrictness, ScrollSnapType, ScrollbarGutter, TextOrientation, TopLayer, TouchAction,
     Visibility, WillChange, WritingModeProperty,
 };
 

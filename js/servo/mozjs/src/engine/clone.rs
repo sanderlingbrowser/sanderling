@@ -221,6 +221,11 @@ impl Writer<'_> {
             let item = ok(self.cx, self.cx.scope().get_index(list, f64::from(i)))?;
             let Some(object) = item.as_object() else { return Err(invalid(self)) };
             let obj = from_object(object);
+            let pinned = matches!(&object.get().borrow().kind, f::ObjectKind::ArrayBuffer(b) if b.is_pinned() && b.bytes().is_some());
+            if pinned {
+                let _ = self.cx.scope().throw(f::ErrorKind::Type, "this ArrayBuffer cannot be transferred");
+                return Err(Failed);
+            }
             let buffer = match &object.get().borrow().kind {
                 // A detached one is refused later, with its own error.
                 f::ObjectKind::ArrayBuffer(b) if !b.shared && b.bytes().is_some() && !b.is_detachable() => {

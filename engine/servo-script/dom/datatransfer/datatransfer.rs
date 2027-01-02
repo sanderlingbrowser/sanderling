@@ -100,6 +100,27 @@ impl DataTransfer {
         transfer
     }
 
+    /// Sanderling: for one event while something from the page is dragged.
+    pub(crate) fn new_for_drag(
+        cx: &mut JSContext,
+        window: &Window,
+        data_store: DragDataStore,
+        drop_effect: &'static str,
+        effect_allowed: &str,
+    ) -> DomRoot<DataTransfer> {
+        let transfer = Self::new(cx, window, Rc::new(RefCell::new(Some(data_store))));
+        *transfer.drop_effect.borrow_mut() = DOMString::from_static(drop_effect).traced();
+        *transfer.effect_allowed.borrow_mut() = DOMString::from(effect_allowed).traced();
+        transfer
+    }
+
+    /// Sanderling: ends an event like `close`, but keeps the data for the next one.
+    pub(crate) fn take_store(&self) -> Option<DragDataStore> {
+        let store = self.data_store.borrow_mut().take();
+        self.items.invalidate_frozen_types();
+        store
+    }
+
     /// Sanderling: an event is over, and the page cannot use this any more.
     pub(crate) fn close(&self) {
         *self.data_store.borrow_mut() = None;
@@ -279,15 +300,6 @@ impl DataTransferMethods<crate::DomTypeHolder> for DataTransfer {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-datatransfer-files>
     fn Files(&self, cx: &mut js::context::JSContext) -> DomRoot<FileList> {
-        // Step 1 Start with an empty list.
-        let mut files = Vec::new();
-
-        // Step 2 If the DataTransfer is not associated with a data store return the empty list.
-        if let Some(data_store) = self.data_store.borrow().as_ref() {
-            data_store.files(cx, &self.global(), &mut files);
-        }
-
-        // Step 5
-        FileList::new(cx, self.global().as_window(), files)
+        self.items.files(cx)
     }
 }

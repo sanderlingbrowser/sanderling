@@ -107,6 +107,14 @@ impl CssUrl {
         self.resolved.as_ref()
     }
 
+    /// The url as it was written. Added for Sanderling, for `CSSImportRule.href`.
+    pub fn original(&self) -> &str {
+        match self.original {
+            Some(ref url) => url,
+            None => self.as_str(),
+        }
+    }
+
     /// Return the resolved url as string, or the empty string if it's invalid.
     ///
     /// TODO(emilio): Should we return the original one if needed?

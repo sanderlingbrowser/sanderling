@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 use accesskit::Role;
 use bitflags::bitflags;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use style::Atom;
 
 bitflags! {
@@ -22,56 +22,6 @@ bitflags! {
 }
 malloc_size_of::malloc_size_of_is_0!(AccessibilityDamage);
 
-/// A safe-list of ARIA role attribute values which we map to AccessKit roles.
-///
-/// This is currently just the roles that don't have any [supported] or [required] properties
-/// and also don't require an [accessible name].
-///
-/// [supported]: https://w3c.github.io/aria/#supportedState
-/// [required]: https://w3c.github.io/aria/#requiredState
-/// [accessible name]: https://w3c.github.io/aria/#namefromauthor
-pub static SUPPORTED_ARIA_ROLES: LazyLock<FxHashSet<Atom>> = LazyLock::new(|| {
-    [
-        Atom::from("alert"),
-        Atom::from("article"),
-        Atom::from("banner"),
-        Atom::from("blockquote"),
-        Atom::from("caption"),
-        Atom::from("code"),
-        Atom::from("complementary"),
-        Atom::from("contentinfo"),
-        Atom::from("definition"),
-        Atom::from("deletion"),
-        Atom::from("directory"),
-        Atom::from("document"),
-        Atom::from("emphasis"),
-        Atom::from("feed"),
-        Atom::from("figure"),
-        Atom::from("generic"),
-        Atom::from("heading"),
-        Atom::from("insertion"),
-        Atom::from("link"),
-        Atom::from("list"),
-        Atom::from("log"),
-        Atom::from("main"),
-        Atom::from("math"),
-        Atom::from("navigation"),
-        Atom::from("none"),
-        Atom::from("note"),
-        Atom::from("paragraph"),
-        Atom::from("presentation"),
-        Atom::from("rowgroup"),
-        Atom::from("search"),
-        Atom::from("status"),
-        Atom::from("strong"),
-        Atom::from("term"),
-        Atom::from("time"),
-        Atom::from("timer"),
-    ]
-    .into_iter()
-    .collect()
-});
-
 /// A map from ARIA role name to the corresponding [`Role`] in AccessKit.
 pub static ARIA_ROLE_TO_ACCESSKIT_ROLE: LazyLock<FxHashMap<Atom, Role>> = LazyLock::new(|| {
     [
@@ -85,12 +35,12 @@ pub static ARIA_ROLE_TO_ACCESSKIT_ROLE: LazyLock<FxHashMap<Atom, Role>> = LazyLo
         (Atom::from("contentinfo"), Role::ContentInfo),
         (Atom::from("definition"), Role::Definition),
         (Atom::from("deletion"), Role::ContentDeletion),
-        (Atom::from("directory"), Role::Unknown),
+        (Atom::from("directory"), Role::List),
         (Atom::from("document"), Role::Document),
         (Atom::from("emphasis"), Role::Emphasis),
         (Atom::from("feed"), Role::Feed),
         (Atom::from("figure"), Role::Figure),
-        (Atom::from("generic"), Role::Section),
+        (Atom::from("generic"), Role::GenericContainer),
         (Atom::from("heading"), Role::Heading),
         (Atom::from("insertion"), Role::ContentInsertion),
         (Atom::from("link"), Role::Link),
@@ -113,6 +63,60 @@ pub static ARIA_ROLE_TO_ACCESSKIT_ROLE: LazyLock<FxHashMap<Atom, Role>> = LazyLo
         (Atom::from("term"), Role::Term),
         (Atom::from("time"), Role::Time),
         (Atom::from("timer"), Role::Timer),
+        // Added for Sanderling.
+        (Atom::from("alertdialog"), Role::AlertDialog),
+        (Atom::from("application"), Role::Application),
+        (Atom::from("button"), Role::Button),
+        (Atom::from("cell"), Role::Cell),
+        (Atom::from("checkbox"), Role::CheckBox),
+        (Atom::from("columnheader"), Role::ColumnHeader),
+        (Atom::from("combobox"), Role::ComboBox),
+        (Atom::from("comment"), Role::Comment),
+        (Atom::from("dialog"), Role::Dialog),
+        (Atom::from("doc-footnote"), Role::DocFootnote),
+        (Atom::from("doc-noteref"), Role::DocNoteRef),
+        (Atom::from("doc-toc"), Role::DocToc),
+        (Atom::from("form"), Role::Form),
+        (Atom::from("grid"), Role::Grid),
+        (Atom::from("gridcell"), Role::GridCell),
+        (Atom::from("group"), Role::Group),
+        (Atom::from("image"), Role::Image),
+        (Atom::from("img"), Role::Image),
+        (Atom::from("listbox"), Role::ListBox),
+        (Atom::from("listitem"), Role::ListItem),
+        (Atom::from("mark"), Role::Mark),
+        (Atom::from("marquee"), Role::Marquee),
+        (Atom::from("menu"), Role::Menu),
+        (Atom::from("menubar"), Role::MenuBar),
+        (Atom::from("menuitem"), Role::MenuItem),
+        (Atom::from("menuitemcheckbox"), Role::MenuItemCheckBox),
+        (Atom::from("menuitemradio"), Role::MenuItemRadio),
+        (Atom::from("meter"), Role::Meter),
+        (Atom::from("option"), Role::ListBoxOption),
+        (Atom::from("progressbar"), Role::ProgressIndicator),
+        (Atom::from("radio"), Role::RadioButton),
+        (Atom::from("radiogroup"), Role::RadioGroup),
+        (Atom::from("region"), Role::Region),
+        (Atom::from("row"), Role::Row),
+        (Atom::from("rowheader"), Role::RowHeader),
+        (Atom::from("scrollbar"), Role::ScrollBar),
+        (Atom::from("searchbox"), Role::SearchInput),
+        (Atom::from("sectionfooter"), Role::SectionFooter),
+        (Atom::from("sectionheader"), Role::SectionHeader),
+        (Atom::from("slider"), Role::Slider),
+        (Atom::from("spinbutton"), Role::SpinButton),
+        (Atom::from("suggestion"), Role::Suggestion),
+        (Atom::from("switch"), Role::Switch),
+        (Atom::from("tab"), Role::Tab),
+        (Atom::from("table"), Role::Table),
+        (Atom::from("tablist"), Role::TabList),
+        (Atom::from("tabpanel"), Role::TabPanel),
+        (Atom::from("textbox"), Role::TextInput),
+        (Atom::from("toolbar"), Role::Toolbar),
+        (Atom::from("tooltip"), Role::Tooltip),
+        (Atom::from("tree"), Role::Tree),
+        (Atom::from("treegrid"), Role::TreeGrid),
+        (Atom::from("treeitem"), Role::TreeItem),
     ]
     .into_iter()
     .collect()
@@ -131,5 +135,27 @@ pub static ACCESSKIT_ROLE_TO_ARIA_ROLE: LazyLock<FxHashMap<Role, Atom>> = LazyLo
     // Note: AccessKit doesn't expose nodes with the `GenericContainer` role by default, so it acts
     // more like ARIA's `none`/`presentation` role.
     accesskit_to_aria.insert(Role::GenericContainer, Atom::from("none"));
+    accesskit_to_aria.insert(Role::Image, Atom::from("img"));
+    accesskit_to_aria.insert(Role::List, Atom::from("list"));
+    // Added for Sanderling: those that only elements have.
+    for (role, name) in [
+        (Role::DateInput, "textbox"),
+        (Role::DateTimeInput, "textbox"),
+        (Role::DescriptionList, "list"),
+        (Role::DisclosureTriangle, "button"),
+        (Role::EditableComboBox, "combobox"),
+        (Role::EmailInput, "textbox"),
+        (Role::FigureCaption, "caption"),
+        (Role::MonthInput, "textbox"),
+        (Role::MultilineTextInput, "textbox"),
+        (Role::PasswordInput, "textbox"),
+        (Role::PhoneNumberInput, "textbox"),
+        (Role::RootWebArea, "document"),
+        (Role::TimeInput, "textbox"),
+        (Role::UrlInput, "textbox"),
+        (Role::WeekInput, "textbox"),
+    ] {
+        accesskit_to_aria.insert(role, Atom::from(name));
+    }
     accesskit_to_aria
 });

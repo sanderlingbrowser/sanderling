@@ -59,7 +59,9 @@ impl CookiePartition {
 }
 
 /// How close to the site a request comes from. The later ones include those before them.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(
+    Clone, Copy, Debug, Deserialize, Eq, MallocSizeOf, Ord, PartialEq, PartialOrd, Serialize,
+)]
 pub enum SameSiteAccess {
     /// Another site asks: only `SameSite=None`.
     CrossSite,
@@ -112,7 +114,7 @@ impl CookieContext {
     pub fn for_request(request: &Request) -> Self {
         let client = request.client.as_ref();
         let origin = client.map_or(&request.origin, |client| &client.origin);
-        Self::new(
+        let mut context = Self::new(
             &request.current_url(),
             origin,
             client.and_then(|client| client.frame_place.as_ref()),
@@ -123,7 +125,11 @@ impl CookieContext {
                     is_from_user: is_from_user(&request.headers),
                     is_safe: request.method.is_safe(),
                 }),
-        )
+        );
+        if let Some(passed_on) = &request.passed_on {
+            context.access = context.access.min(passed_on.most_cookies);
+        }
+        context
     }
 
     /// The same for a request that is not for a page.
@@ -186,6 +192,18 @@ impl CookieContext {
             partition: None,
         }
     }
+}
+
+/// What the server has to know of a request for a page that a service worker passes on with
+/// `fetch(event.request)`. Without it, a form that another site sends would look like one of the
+/// site's own.
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+pub struct PassedOn {
+    /// No more cookies go along than whoever opened the page could send.
+    pub most_cookies: SameSiteAccess,
+    /// The headers `Origin` and `Sec-Fetch-Site` that the request for the page would have had.
+    pub origin: Option<Vec<u8>>,
+    pub site: Option<Vec<u8>>,
 }
 
 struct Navigation {

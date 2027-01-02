@@ -883,6 +883,12 @@ fn prepare_interned_prim_for_render(
                 let prim_rect = prim_info.snapped_local_rect;
                 let color = prim_data.resolve(frame_context.scene_properties);
 
+                // Added for Sanderling: parts of scroll bars wait like this for the mouse. A round
+                // one would need the shader for masks, which can take long to prepare.
+                if color.a == 0.0 {
+                    return;
+                }
+
                 quad::prepare_quad(
                     &color,
                     &prim_rect,

@@ -59,6 +59,24 @@ addEventListener("load", async () => {
   await check("answer", async () => (await runtime.sendMessage({ ping: 1 })).pong === 2);
   await check("slow answer", async () => (await runtime.sendMessage({ type: "slowly" })) === "slow");
   await check("promise as answer", async () => (await runtime.sendMessage({ type: "promise" })) === "promised");
+  await check("messages with an empty id", async () => {
+    for (const id of [null, undefined, "", runtime.id]) {
+      if ((await runtime.sendMessage(id, { ping: 1 }))?.pong !== 2) return `answer for ${id}`;
+      const said = await new Promise((resolve) => {
+        const port = runtime.connect(id, { name: "named" });
+        port.onMessage.addListener((message) => { port.disconnect(); resolve(message); });
+        port.postMessage(1);
+      });
+      if (said[0] !== "named") return `port for ${id}`;
+    }
+    return (await runtime.sendMessage(null)) === undefined;
+  });
+  await check("port to an extension that is not there", () => new Promise((resolve) => {
+    const port = runtime.connect("a".repeat(32), { name: "test" });
+    port.onDisconnect.addListener(() => resolve(true));
+    port.onMessage.addListener(() => resolve("answered"));
+    port.postMessage(1);
+  }));
   await check("failure as answer", () => fails(() => runtime.sendMessage({ type: "failure" }), "on purpose"));
   await check("no answer", async () => (await runtime.sendMessage({ type: "nothing" })) === undefined);
   await check("service worker", async () => {

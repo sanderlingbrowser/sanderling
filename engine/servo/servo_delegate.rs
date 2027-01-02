@@ -1,8 +1,12 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
-use embedder_traits::{ConsoleLogLevel, Notification};
-use servo_base::generic_channel;
+use embedder_traits::{ConsoleLogLevel, Notification, NotificationEvent, NotificationId, PermissionFeature, PushAct, PushAnswer};
+use servo_base::generic_channel::{self, GenericCallback};
+use servo_base::id::WebViewId;
+use servo_url::ImmutableOrigin;
+use url::Url;
+
 
 use crate::webview_delegate::{AllowOrDenyRequest, WebResourceLoad};
 
@@ -36,8 +40,44 @@ pub trait ServoDelegate {
     /// Servo  will call [`crate::WebViewDelegate::load_web_resource`].
     fn load_web_resource(&self, _load: WebResourceLoad) {}
 
-    /// Request to display a notification.
-    fn show_notification(&self, _notification: Notification) {}
+    /// Request to display a notification. Sanderling: this is one of a service worker. Has to answer
+    /// with [`NotificationEvent::Shown`] or [`NotificationEvent::Refused`].
+    fn show_notification(&self, notification: Notification) {
+        let _ = notification.events.send(NotificationEvent::Refused);
+    }
+
+    /// Sanderling: a service worker or its site does not need this notification any longer.
+    fn close_notification(&self, _notification: NotificationId) {}
+
+    /// Sanderling: the user has clicked on a notification of this origin's service worker, which
+    /// wants to open this address. The answer is the new tab. The request for the page has to look
+    /// like one from that origin, see `WebViewBuilder::opened_by`.
+    fn open_window_for_worker(
+        &self,
+        _url: Url,
+        _origin: ImmutableOrigin,
+        answer: GenericCallback<Option<WebViewId>>,
+    ) {
+        let _ = answer.send(None);
+    }
+
+    /// Sanderling: the site of the service worker registration with this scope wants something about
+    /// push messages.
+    fn push(&self, _scope: Url, _act: PushAct, answer: Option<GenericCallback<PushAnswer>>) {
+        if let Some(answer) = answer {
+            let _ = answer.send(PushAnswer::NotAllowed);
+        }
+    }
+
+    /// Sanderling: whether a service worker of this origin may do something. `None` if the user has
+    /// not decided.
+    fn site_permission(
+        &self,
+        _origin: ImmutableOrigin,
+        _feature: PermissionFeature,
+    ) -> Option<bool> {
+        Some(false)
+    }
 
     /// A console message was logged by content not associated with a specific
     /// [`WebView`](crate::WebView).

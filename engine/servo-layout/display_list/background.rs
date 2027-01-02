@@ -18,6 +18,7 @@ use webrender_api::{self as wr, units};
 use wr::ClipChainId;
 
 use crate::display_list::{DisplayListBuilder, TraversalState};
+use crate::fragment_tree::BoxStyleFlags;
 use crate::replaced::NaturalSizes;
 
 pub(super) struct BackgroundLayer {
@@ -60,8 +61,19 @@ impl<'a> BackgroundPainter<'a> {
         if let Some(painting_area_override) = self.painting_area_override.as_ref() {
             return *painting_area_override;
         }
+        // A cell that is painted after the table must not cover the collapsed borders.
+        let border_area = if fb
+            .fragment
+            .ensure_style_flags()
+            .intersects(BoxStyleFlags::ESTABLISHES_SC | BoxStyleFlags::IS_STACKING_CONTAINER) &&
+            fb.fragment.is_table_cell_with_collapsed_borders()
+        {
+            *fb.padding_rect()
+        } else {
+            fb.border_rect
+        };
         if self.positioning_area_override.is_some() {
-            return fb.border_rect;
+            return border_area;
         }
 
         let background = self.style.get_background();
@@ -74,7 +86,7 @@ impl<'a> BackgroundPainter<'a> {
         match get_cyclic(&background.background_clip.0, layer_index) {
             Clip::ContentBox => *fragment_builder.content_rect(),
             Clip::PaddingBox => *fragment_builder.padding_rect(),
-            Clip::BorderBox | Clip::BorderArea | Clip::Text => fragment_builder.border_rect,
+            Clip::BorderBox | Clip::BorderArea | Clip::Text => border_area,
         }
     }
 

@@ -18,8 +18,8 @@ interface SVGLength {
   const unsigned short SVG_LENGTHTYPE_PC = 10;
 
   readonly attribute unsigned short unitType;
-  attribute float value;
-  attribute float valueInSpecifiedUnits;
+  [SetterThrows] attribute float value;
+  [SetterThrows] attribute float valueInSpecifiedUnits;
   [SetterThrows] attribute DOMString valueAsString;
 
   [Throws] undefined newValueSpecifiedUnits(unsigned short unitType, float valueInSpecifiedUnits);

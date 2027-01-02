@@ -10,7 +10,8 @@ use servo::{EventLoopWaker, WebViewId};
 use url::Url;
 
 use super::Browser;
-use crate::overlay::{Overlay, Question};
+use crate::overlay::Overlay;
+use crate::question::{Choice, Question};
 use crate::tabs::{AppLink, is_of_same_site};
 
 /// What another thread has found out, as the system can take its time.
@@ -59,7 +60,8 @@ impl Browser {
                             "The system could not hand the link to it. The link may be too long, \
                                or the app may have to be installed again."
                                 .into(),
-                        app_link: None,
+                        groups: Vec::new(),
+                        choices: vec![("OK", Choice::KeepHere)],
                     };
                     self.show_app_question(page, question);
                 }
@@ -94,7 +96,7 @@ impl Browser {
     fn has_app_question(&self, page: Option<WebViewId>) -> bool {
         self.overlays
             .iter()
-            .any(|overlay| overlay.is_question() && overlay.page == page)
+            .any(|overlay| overlay.is_app_question() && overlay.page == page)
     }
 
     /// A question goes when its page has gone to another site, as in Chrome. Many pages go on to
@@ -111,7 +113,7 @@ impl Browser {
         });
         let count = self.overlays.len();
         self.overlays.retain(|overlay| {
-            !overlay.is_question() || asked_on.iter().any(|(page, _)| *page == overlay.page)
+            !overlay.is_app_question() || asked_on.iter().any(|(page, _)| *page == overlay.page)
         });
         if self.overlays.len() < count {
             self.window.request_redraw();
@@ -172,7 +174,8 @@ fn question(from: &str, is_from_user: bool, url: Url, app: Option<App>) -> Quest
         return Question {
             title: "No app for this link".into(),
             text: format!("{text}\nIf you have the app, open it once or install it again."),
-            app_link: None,
+            groups: Vec::new(),
+            choices: vec![("OK", Choice::KeepHere)],
         };
     };
     let (title, app) = match app.name {
@@ -189,7 +192,8 @@ fn question(from: &str, is_from_user: bool, url: Url, app: Option<App>) -> Quest
     Question {
         title,
         text,
-        app_link: Some((url, "Open")),
+        groups: Vec::new(),
+        choices: vec![("Open", Choice::OpenApp(url)), ("Cancel", Choice::KeepHere)],
     }
 }
 
@@ -210,7 +214,7 @@ mod tests {
         assert!(ask(None).text.contains("\"some-app:\""));
         let url = Url::parse("some-app://sign-in?code=secret").unwrap();
         let none = question("example.com", false, url, None);
-        assert!(none.app_link.is_none());
+        assert!(matches!(none.choices[..], [("OK", Choice::KeepHere)]));
         assert!(none.text.contains("example.com") && !none.text.contains("secret"));
     }
 }

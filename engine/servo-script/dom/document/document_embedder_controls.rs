@@ -17,6 +17,7 @@ use euclid::{Point2D, Rect, Size2D};
 use js::context::JSContext;
 use net_traits::CoreResourceMsg;
 use net_traits::filemanager_thread::FileManagerThreadMsg;
+use layout_api::HitTestFlags;
 use rustc_hash::FxHashMap;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::HTMLAnchorElementBinding::HTMLAnchorElementMethods;
@@ -32,11 +33,13 @@ use style::values::computed::Image;
 use style_traits::CSSPixel;
 
 use crate::dom::activation::Activatable;
+use crate::dom::bindings::codegen::Bindings::HTMLVideoElementBinding::HTMLVideoElementMethods;
 use crate::dom::bindings::trace::NoTrace;
 use crate::dom::inputevent::HitTestResult;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::links::htmlhyperlinkelementutils::HyperlinkElementTraits;
 use crate::dom::node::{Node, NodeTraits};
+use crate::dom::spelling::Misspelling;
 use crate::dom::types::{
     Element, HTMLAnchorElement, HTMLBodyElement, HTMLElement, HTMLHtmlElement, HTMLImageElement,
     HTMLInputElement, HTMLMediaElement, HTMLSelectElement, HTMLTextAreaElement, HTMLVideoElement,
@@ -268,6 +271,14 @@ impl DocumentEmbedderControls {
                 self.hide_tooltip();
                 context_menu_nodes.handle_context_menu_action(action, cx);
             },
+            (
+                ControlElement::ContextMenu(context_menu_nodes),
+                EmbedderControlResponse::CorrectSpelling(word),
+            ) => {
+                if let Some(misspelling) = &context_menu_nodes.misspelling {
+                    misspelling.correct(cx, &word);
+                }
+            },
             (_, _) => unreachable!(
                 "The response to a form control should always match it's originating type."
             ),
@@ -387,9 +398,10 @@ impl DocumentEmbedderControls {
                 .insert(ContextMenuElementInformationFlags::Selection);
         }
 
-        // Sanderling: what extensions want to know. Nobody may read what a password field hides.
+        // Sanderling: what extensions want to know, and what can be read aloud. Nobody may read what
+        // a password field hides.
         if has_selection && editing_context.copying_enabled() {
-            const LONGEST: usize = 10_000;
+            const LONGEST: usize = 200_000;
             info.selection = editing_context
                 .selection_content(cx)
                 .map(|text| text.chars().take(LONGEST).collect());
@@ -399,6 +411,25 @@ impl DocumentEmbedderControls {
             info.page_url = Some(url);
         } else {
             info.frame = Some((WorldDocumentId(self.window.pipeline_id()), url));
+        }
+        let video_element = media_element.as_ref().and_then(|media_element| {
+            let video = media_element.downcast::<HTMLVideoElement>()?;
+            let can_be_small = video.VideoWidth() > 0 && !video.DisablePictureInPicture();
+            can_be_small.then(|| DomRoot::from_ref(video))
+        });
+        if let Some(video_element) = &video_element {
+            let label = match video_element.is_in_small_window() {
+                true => "Close small window",
+                false => "Play in a small window",
+            };
+            items.extend([
+                ContextMenuItem::Item {
+                    label: label.into(),
+                    action: ContextMenuAction::SmallWindow,
+                    enabled: true,
+                },
+                ContextMenuItem::Separator,
+            ]);
         }
         if let Some(media_element) = media_element {
             if media_element.is_stream() {
@@ -412,6 +443,22 @@ impl DocumentEmbedderControls {
                 info.audio_url = url;
             }
         }
+
+        // Sanderling: a right click has not looked for the place in the text yet.
+        let place = hit_test_result
+            .dom_position_for_selection
+            .clone()
+            .or_else(|| {
+                self.window
+                    .hit_test_from_point_in_viewport(
+                        cx,
+                        HitTestFlags::IncludeDomPosition,
+                        hit_test_result.point_in_frame,
+                    )?
+                    .dom_position_for_selection
+            });
+        let misspelling = place.and_then(|place| document.spelling().misspelling_at(&place));
+        info.misspelled = misspelling.as_ref().map(|(_, _, word)| word.clone());
 
         let can_cut = has_selection && editing_context.cutting_enabled();
         let can_copy = has_selection && editing_context.copying_enabled();
@@ -468,6 +515,9 @@ impl DocumentEmbedderControls {
                 node: hit_test_result.node.as_traced(),
                 anchor_element: anchor_element.map(|element| element.as_traced()),
                 image_element: image_element.map(|element| element.as_traced()),
+                misspelling: misspelling
+                    .map(|(text, place, word)| Misspelling::new(&text, place, word)),
+                video_element: video_element.map(|element| element.as_traced()),
             }),
             EmbedderControlRequest::ContextMenu(ContextMenuRequest {
                 element_info: info,
@@ -602,6 +652,10 @@ pub(crate) struct ContextMenuNodes {
     anchor_element: Option<Dom<HTMLAnchorElement>>,
     /// The first inclusive ancestor of this node that is an `<img>` if one exists.
     image_element: Option<Dom<HTMLImageElement>>,
+    /// Sanderling: the misspelled word that the user has clicked on.
+    misspelling: Option<Misspelling>,
+    /// Sanderling: the video that can play in a small window.
+    video_element: Option<Dom<HTMLVideoElement>>,
 }
 
 impl ContextMenuNodes {
@@ -622,6 +676,13 @@ impl ContextMenuNodes {
         match action {
             ContextMenuAction::GoBack => {
                 let _ = window.History(cx).Back();
+            },
+            ContextMenuAction::SmallWindow => match &self.video_element {
+                Some(video) if video.is_in_small_window() => video.leave_small_window(None),
+                Some(video) => {
+                    video.open_small_window(cx);
+                },
+                None => {},
             },
             ContextMenuAction::GoForward => {
                 let _ = window.History(cx).Forward();

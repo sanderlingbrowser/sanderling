@@ -27,6 +27,7 @@ const PAGE: &str = "<!DOCTYPE html><style>
     #alone { left: 300px; opacity: 0 }
     .start { animation: appear 1s linear forwards }
     @keyframes appear { to { opacity: 1 } }
+    @keyframes shine { to { background-color: white } }
     </style><div id=element></div><div id=before class=before></div>
     <div id=far style='top: 3000px'></div>
     <div id=outer style='background: none'><div id=inner></div></div><div id=alone></div>";
@@ -34,6 +35,7 @@ const PAGE: &str = "<!DOCTYPE html><style>
 #[derive(Default)]
 struct Page {
     is_loaded: Cell<bool>,
+    frames: Cell<usize>,
 }
 
 impl WebViewDelegate for Page {
@@ -42,6 +44,7 @@ impl WebViewDelegate for Page {
     }
 
     fn notify_new_frame_ready(&self, webview: WebView) {
+        self.frames.set(self.frames.get() + 1);
         webview.paint();
     }
 }
@@ -173,10 +176,137 @@ fn fading_elements_look_right() {
     );
     browser.check("alone.className = 'start'", [204, 153, 51, 0]);
     browser.check("before.remove()", [204, 255, 51, 0]);
+    // What fades while a transform hides it is right once it can be seen, also if it is made larger
+    // in the same moment, and an element that does not take part in transforms always is.
+    browser.check("element.style.transform = 'scale(0)'", [255, 255, 51, 0]);
+    for opacity in [0.8, 0.6, 0.4] {
+        browser.check(
+            &format!("element.style.opacity = {opacity}"),
+            [255, 255, 51, 0],
+        );
+    }
+    browser.check("element.style.transform = 'scale(0.9)'", [153, 255, 51, 0]);
+    browser.check(
+        "element.style.transform = 'scale(0)'; element.style.opacity = 0.6",
+        [255, 255, 51, 0],
+    );
+    browser.check("element.style.opacity = 1", [255, 255, 51, 0]);
+    browser.check(
+        "element.style.transform = ''; element.style.opacity = 0.8",
+        [51, 255, 51, 0],
+    );
+    browser.check(
+        "element.innerHTML = '<span id=text style=\"font-size: 0; transform: scale(0)\">' +
+            '<b style=\"display: inline-block; width: 100px; height: 100px; background: white\"></b></span>'",
+        [255, 255, 51, 0],
+    );
+    for (opacity, color) in [(0.8, 214), (0.6, 173), (0.4, 133), (0.2, 92)] {
+        browser.check(
+            &format!("text.style.opacity = {opacity}"),
+            [color, 255, 51, 0],
+        );
+    }
+    browser.check(
+        "element.textContent = ''; element.style.opacity = 0.2",
+        [204, 255, 51, 0],
+    );
     // What fades out of sight is right once it is scrolled to.
     for opacity in [0.8, 0.6, 0.4] {
         browser.check(&format!("far.style.opacity = {opacity}"), [204, 255, 51, 0]);
     }
     browser.check("scrollTo(0, 3000)", [153, 255, 255, 255]);
     browser.check("far.style.opacity = 0.2", [204, 255, 255, 255]);
+
+    // Nothing is drawn while something out of sight gets other colours, which are right once it is
+    // scrolled to.
+    browser.check("scrollTo(0, 0)", [204, 255, 51, 0]);
+    browser.check(
+        "far.style.opacity = 1; far.style.animation = 'shine 1s infinite alternate'",
+        [204, 255, 51, 0],
+    );
+    let frames = browser.page.frames.get();
+    for _ in 0..500 {
+        browser.turn();
+    }
+    let frames = browser.page.frames.get() - frames;
+    assert!(frames < 5, "{frames} frames of what cannot be seen");
+    for shade in [50, 100, 150] {
+        browser.check(
+            &format!("far.style.animation = ''; far.style.background = 'rgb({shade}, 0, 0)'"),
+            [204, 255, 51, 0],
+        );
+    }
+    browser.check("scrollTo(0, 3000)", [150, 255, 255, 255]);
+    browser.check(
+        "far.style.background = 'rgb(80, 0, 0)'",
+        [80, 255, 255, 255],
+    );
+    // The same if a script asks for a style in between, which leaves the layout for later: seen,
+    // out of sight and then scrolled to, and scrolled to at once.
+    let ask = "getComputedStyle(far).backgroundColor";
+    browser.check(
+        &format!("far.style.background = 'rgb(140, 0, 0)'; {ask}"),
+        [140, 255, 255, 255],
+    );
+    browser.check("scrollTo(0, 0)", [204, 255, 51, 0]);
+    for shade in [50, 100] {
+        browser.check(
+            &format!("far.style.background = 'rgb({shade}, 0, 0)'; {ask}"),
+            [204, 255, 51, 0],
+        );
+    }
+    browser.check("scrollTo(0, 3000)", [100, 255, 255, 255]);
+    browser.check("scrollTo(0, 0)", [204, 255, 51, 0]);
+    browser.check(
+        &format!("far.style.background = 'rgb(160, 0, 0)'; {ask}; scrollTo(0, 3000)"),
+        [160, 255, 255, 255],
+    );
+    browser.check("scrollTo(0, 0)", [204, 255, 51, 0]);
+    browser.check(
+        &format!("far.style.opacity = 0.5; {ask}; far.style.background = 'rgb(80, 0, 0)'; {ask}"),
+        [204, 255, 51, 0],
+    );
+    browser.check("scrollTo(0, 3000)", [167, 255, 255, 255]);
+    browser.check(
+        &format!("far.style.opacity = 1; {ask}"),
+        [80, 255, 255, 255],
+    );
+    // Something that can be seen changes together with something that cannot.
+    browser.check("scrollTo(0, 0)", [204, 255, 51, 0]);
+    browser.check(
+        &format!(
+            "far.style.background = 'rgb(120, 0, 0)'; {ask}; element.style.background = 'white'"
+        ),
+        [255, 255, 51, 0],
+    );
+    browser.check(
+        &format!("element.style.background = 'black'; {ask}"),
+        [204, 255, 51, 0],
+    );
+    browser.check("scrollTo(0, 3000)", [120, 255, 255, 255]);
+    browser.check(
+        "far.style.background = 'rgb(80, 0, 0)'",
+        [80, 255, 255, 255],
+    );
+    // What is inside can be somewhere else, and fades with it.
+    browser.check(
+        "scrollTo(0, 0); document.body.insertAdjacentHTML('beforeend', \
+         '<div id=group style=\"top: 3000px; left: 300px; opacity: 0.99\">' + \
+         '<div style=\"position: fixed; left: 100px; top: 0\"></div></div>')",
+        [204, 3, 51, 0],
+    );
+    for (opacity, color) in [(0.6, 102), (0.4, 153), (0.2, 204)] {
+        browser.check(
+            &format!("group.style.opacity = {opacity}"),
+            [204, color, 51, 0],
+        );
+    }
+    browser.check("group.remove(); scrollTo(0, 3000)", [80, 255, 255, 255]);
+    // Also if it is not scrolled, but moved.
+    browser.check("scrollTo(0, 0)", [204, 255, 51, 0]);
+    browser.check("far.style.background = 'rgb(200, 0, 0)'", [204, 255, 51, 0]);
+    browser.check(
+        "element.remove(); far.style.transform = 'translateY(-3000px)'",
+        [200, 255, 51, 0],
+    );
 }

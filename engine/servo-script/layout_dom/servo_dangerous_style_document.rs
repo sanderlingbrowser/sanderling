@@ -104,12 +104,14 @@ impl<'dom> ServoDangerousStyleDocument<'dom> {
     }
 
     /// Flush the the stylesheets of all descendant shadow roots.
+    ///
+    /// Changed for Sanderling: tells whether any have changed.
     pub fn flush_shadow_root_stylesheets_if_necessary(
         &self,
         stylist: &mut Stylist,
         guard: &StyleSharedRwLockReadGuard,
-    ) {
+    ) -> bool {
         self.document
-            .flush_shadow_root_stylesheets_if_necessary(stylist, guard);
+            .flush_shadow_root_stylesheets_if_necessary(stylist, guard)
     }
 }

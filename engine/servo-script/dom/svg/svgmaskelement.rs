@@ -9,16 +9,25 @@ use html5ever::{LocalName, Prefix};
 use js::rust::HandleObject;
 use stylo_dom::ElementState;
 
+use crate::dom::bindings::codegen::Bindings::SVGMaskElementBinding::SVGMaskElementMethods;
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::document::Document;
 use crate::dom::node::Node;
 use crate::dom::node::virtualmethods::VirtualMethods;
+use crate::dom::svg::svganimatedenumeration::{SVGAnimatedEnumeration, svg_enumeration_attributes};
+use crate::dom::svg::svganimatedlength::{SVGAnimatedLength, svg_length_attributes};
 use crate::dom::svg::svgelement::SVGElement;
 
 #[dom_struct]
 pub(crate) struct SVGMaskElement {
     svgelement: SVGElement,
+    x: MutNullableDom<SVGAnimatedLength>,
+    y: MutNullableDom<SVGAnimatedLength>,
+    width: MutNullableDom<SVGAnimatedLength>,
+    height: MutNullableDom<SVGAnimatedLength>,
+    mask_units: MutNullableDom<SVGAnimatedEnumeration>,
+    mask_content_units: MutNullableDom<SVGAnimatedEnumeration>,
 }
 
 impl SVGMaskElement {
@@ -34,6 +43,12 @@ impl SVGMaskElement {
                 prefix,
                 document,
             ),
+            x: Default::default(),
+            y: Default::default(),
+            width: Default::default(),
+            height: Default::default(),
+            mask_units: Default::default(),
+            mask_content_units: Default::default(),
         }
     }
 
@@ -50,6 +65,20 @@ impl SVGMaskElement {
             document,
             proto,
         )
+    }
+}
+
+impl SVGMaskElementMethods<crate::DomTypeHolder> for SVGMaskElement {
+    svg_length_attributes! {
+        X => x, Horizontal, "-10%", "x";
+        Y => y, Vertical, "-10%", "y";
+        Width => width, Horizontal, "120%", "width";
+        Height => height, Vertical, "120%", "height";
+    }
+
+    svg_enumeration_attributes! {
+        MaskUnits => mask_units, "maskUnits", UNIT_TYPES, 2;
+        MaskContentUnits => mask_content_units, "maskContentUnits", UNIT_TYPES, 1;
     }
 }
 

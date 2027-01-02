@@ -69,7 +69,9 @@ pub fn is_due(store: &Store, name: &str, path: &Path) -> Result<bool, Error> {
     if before != look {
         return Ok(true);
     }
-    if time != 0 && now().saturating_sub(time) > KEEP.as_secs() {
+    // A version that seals files only follows one that does not need the old ones.
+    let is_of_use = !sanderling_vault::seals();
+    if time != 0 && (!is_of_use || now().saturating_sub(time) > KEEP.as_secs()) {
         delete(path);
     }
     Ok(false)

@@ -90,6 +90,8 @@ pub struct Run {
 /// A line of text that is ready to be drawn.
 #[derive(Default)]
 pub struct Line {
+    /// What it says.
+    pub text: String,
     pub runs: Vec<Run>,
     pub width: f32,
     /// Where each character starts: its position in the text, and on the line.
@@ -167,7 +169,10 @@ impl Fonts {
     }
 
     pub fn line(&mut self, text: &str, size: f32) -> Line {
-        let mut line = Line::default();
+        let mut line = Line {
+            text: text.to_owned(),
+            ..Line::default()
+        };
         for (range, is_rtl) in visual_runs(text) {
             let mut pieces = self.by_face(&text[range.clone()]);
             if is_rtl {

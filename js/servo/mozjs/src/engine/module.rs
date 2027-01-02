@@ -120,7 +120,7 @@ pub(crate) unsafe fn CompileModule1(
     let file = options.filename.to_string_lossy();
     let made = options.cache.module(options.base.lineno, &utf8_text(srcBuf), &file);
     let Some(made) = cx.compiled(made, &file, options.base.lineno) else { return ptr::null_mut() };
-    made_module(cx, &file, made)
+    load_from(options.is_from_a_file(), || made_module(cx, &file, made))
 }
 
 /// The record of a new module of the current realm.
@@ -129,6 +129,7 @@ pub(crate) unsafe fn made_module(cx: &Cx, file: &str, made: Made) -> *mut root::
     let Made { text, info, .. } = made;
     let info = info.expect("compiled as a module");
     let (index, main) = (*cx.executor).create_compiled_module(cx.scope(), file, text, unit, info);
+    cx.note_script(main, debug::ScriptKind::Module);
     let n = cx.scope().modules()[index as usize].info.requests.len();
     new_module(cx, index, Some(cx.add_script(main)), n)
 }

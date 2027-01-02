@@ -10,7 +10,6 @@ use script_bindings::inheritance::Castable;
 use crate::dom::document::Document;
 use crate::dom::html::htmlbrelement::HTMLBRElement;
 use crate::dom::html::htmlhrelement::HTMLHRElement;
-use crate::dom::html::htmlimageelement::HTMLImageElement;
 use crate::dom::html::htmltableelement::HTMLTableElement;
 use crate::dom::selection::Selection;
 use crate::dom::text::Text;
@@ -23,8 +22,7 @@ pub(crate) fn execute_forward_delete_command(
 ) -> bool {
     // Step 1. If the active range is not collapsed, delete the selection and return true.
     let active_range = selection
-        .active_range(cx)
-        .expect("Must always have an active range");
+        .expect_active_range(cx);
     if !active_range.collapsed() {
         selection.delete_the_selection(
             cx,
@@ -83,7 +81,7 @@ pub(crate) fn execute_forward_delete_command(
         if let Some(child) = node.children().nth(offset as usize) &&
             !(child.is_block_node(cx) ||
                 child.is::<HTMLBRElement>() ||
-                child.is::<HTMLImageElement>() ||
+                child.is_atom(cx) ||
                 child.is_collapsed_block_prop(cx))
         {
             node = child;
@@ -129,7 +127,14 @@ pub(crate) fn execute_forward_delete_command(
     }
 
     // Step 6. If node is an inline node, return true.
-    if node.is_inline_node(cx) {
+    //
+    // Sanderling: Not if there is something to delete in it.
+    if node.is_inline_node(cx) &&
+        !node
+            .children()
+            .nth(offset as usize)
+            .is_some_and(|child| child.is::<HTMLBRElement>() || child.is_atom(cx))
+    {
         return true;
     }
 
@@ -137,7 +142,7 @@ pub(crate) fn execute_forward_delete_command(
     if let Some(child) = node.children().nth(offset as usize) &&
         (child.is::<HTMLBRElement>() ||
             child.is::<HTMLHRElement>() ||
-            child.is::<HTMLImageElement>()) &&
+            child.is_atom(cx)) &&
         !child.is_collapsed_block_prop(cx)
     {
         // Step 7.1. Call collapse(node, offset) on the context object's selection.

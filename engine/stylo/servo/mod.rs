@@ -6,6 +6,7 @@
 //!
 //! These get compiled out on a Gecko build.
 
+pub mod anchor_functions;
 pub mod animation;
 pub mod scripted_animation;
 #[allow(missing_docs)] // TODO.

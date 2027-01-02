@@ -962,6 +962,12 @@ impl Renderer {
         self.pipeline_info.epochs.get(&(pipeline_id, document_id)).cloned()
     }
 
+    /// Sanderling: what [`Self::current_epoch`] knows, for one that is in another process.
+    pub fn current_epochs(&self) -> Vec<(PipelineId, DocumentId, Epoch)> {
+        let epochs = self.pipeline_info.epochs.iter();
+        epochs.map(|(&(pipeline_id, document_id), &epoch)| (pipeline_id, document_id, epoch)).collect()
+    }
+
     fn get_next_result_msg(&mut self) -> Option<ResultMsg> {
         if self.pending_result_msg.is_none() {
             if let Ok(msg) = self.result_rx.try_recv() {

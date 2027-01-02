@@ -112,9 +112,13 @@ impl Tasks {
     pub fn rejection(&self, cx: &Cx, promise: Object, handled: bool) -> bool {
         use root::JS::PromiseRejectionHandlingState as S;
         let Some(tracker) = self.tracker.get() else { return false };
+        let is_muted = match Scope::promise_state(promise.into()) {
+            Some(f::Settled::Rejected(reason)) if !handled => cx.is_reason_muted(reason),
+            _ => false,
+        };
         let promise = from_object(promise);
         let state = if handled { S::Handled } else { S::Unhandled };
-        unsafe { tracker(cx.as_raw(), false, handle(&promise), state, self.tracker_data.get()) };
+        unsafe { tracker(cx.as_raw(), is_muted, handle(&promise), state, self.tracker_data.get()) };
         true
     }
 }

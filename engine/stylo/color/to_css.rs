@@ -77,8 +77,12 @@ impl ToCss for AbsoluteColor {
         W: Write,
     {
         match self.color_space {
-            ColorSpace::Srgb if self.flags.contains(ColorFlags::IS_LEGACY_SRGB) => {
-                // The "none" keyword is not supported in the rgb/rgba legacy syntax.
+            // The "none" keyword is not supported in the rgb/rgba legacy syntax. Changed for
+            // Sanderling: colors which contain it are written as color(srgb …).
+            ColorSpace::Srgb
+                if self.flags.contains(ColorFlags::IS_LEGACY_SRGB)
+                    && !self.flags.intersects(ColorFlags::NONE_FLAGS) =>
+            {
                 let has_alpha = self.alpha != OPAQUE;
 
                 dest.write_str(if has_alpha { "rgba(" } else { "rgb(" })?;
@@ -140,7 +144,8 @@ impl ToCss for AbsoluteColor {
                 match self.color_space {
                     ColorSpace::Srgb => {
                         debug_assert!(
-                            !self.flags.contains(ColorFlags::IS_LEGACY_SRGB),
+                            !self.flags.contains(ColorFlags::IS_LEGACY_SRGB)
+                                || self.flags.intersects(ColorFlags::NONE_FLAGS),
                             "legacy srgb is not a color function"
                         );
                     },

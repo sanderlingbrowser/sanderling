@@ -663,6 +663,12 @@ impl CalcLengthPercentage {
         }
     }
 
+    /// Added for Sanderling: for replacing the anchor functions, see `servo::anchor_functions`.
+    #[cfg(feature = "servo")]
+    pub fn node_and_clamping_mode(&self) -> (CalcNode, AllowedNumericType) {
+        (self.node.clone(), self.clamping_mode)
+    }
+
     /// Return a clone of this node with all anchor functions computed and replaced with
     /// corresponding values, returning error if the resolution is invalid.
     #[inline]

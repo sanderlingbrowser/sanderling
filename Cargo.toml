@@ -7,16 +7,25 @@ publish = false
 default-run = "sanderling"
 
 [features]
-default = ["webgl"]
+default = ["webgl", "webgpu"]
 # Maps, games and 3D pages. Costs nothing before a page asks for it.
 webgl = ["servo/webgl"]
+# Off unless the settings switch it on. See engine/README.md.
+webgpu = ["servo/webgpu"]
 # For trying updates with throwaway keys. See updater/README.md.
 test-updates = ["sanderling-updater/test-updates"]
 
 [dependencies]
+# Hands what is in the window to screen readers. Its version has to fit the engine's `accesskit`.
+accesskit_winit = { version = "0.34.3", default-features = false, features = ["accesskit_unix", "rwh_06", "tokio"] }
 arboard = { version = "3", default-features = false }
+# For programs that speak Chrome's protocol. The versions that Servo uses.
+async-tungstenite = { version = "0.35", default-features = false, features = ["tokio-runtime"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 base64 = "0.22"
 bytes = "1"
+crossbeam-channel = "0.5"
 # For dates. The version that Servo uses.
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # Servo's own version, for what it calls when it saves a file.
@@ -37,7 +46,9 @@ harfrust = "0.15"
 http = "1"
 # Reuse Servo's HTTP stack for the optional loopback chat client.
 http-body-util = "0.1"
-hyper = { version = "1", features = ["client", "http1"] }
+# For what the pages of extensions send.
+ipc-channel = "0.23.2"
+hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 # Takes accents off letters. The version that `url` uses.
 icu_normalizer = "2"
@@ -49,16 +60,32 @@ memchr = "2"
 memmap2 = "0.9"
 mime_guess = "2"
 percent-encoding = "2"
+# Locks. The version that Servo uses.
+parking_lot = "0.12"
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 regex = "1"
 # The system's own windows for choosing files.
 rfd = "0.18"
 pollster = "1"
 rustc-hash = "2"
+# Cameras, microphones and screens.
+servo-pixels = "=0.9.0"
+sanderling-notifications = { path = "notifications" }
+sanderling-capture = { path = "capture" }
+# Where the computer is, from the system.
+sanderling-location = { path = "location" }
+# Questions to an online model, with the user's own key.
+sanderling-large-model = { path = "large-model" }
+sanderling-policy = { path = "policy" }
+# Whether a page fits what the user works on.
+sanderling-focus = { path = "focus" }
+sanderling-media = { path = "media" }
+# 3D models for words that are selected on a page.
+sanderling-models = { path = "models" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
-# Only what a page needs. Developer tools, WebGPU and WebXR are left out until they are wanted, to
-# keep memory down. For WebGL see the features.
+# Only what a page needs. Developer tools and WebXR are left out until they are wanted, to
+# keep memory down. For WebGL and WebGPU see the features.
 servo = { version = "=0.9.0", default-features = false, features = [
     "baked-in-resources",
     "clipboard",
@@ -70,26 +97,46 @@ servo = { version = "=0.9.0", default-features = false, features = [
     "multiprocess",
 ] }
 # Servo's global allocator. Our own, in memory/, makes pages load faster than the system's.
+servo-webdriver-server = "=0.9.0"
 servo-allocator = { version = "=0.9.0", features = ["use-sanderling-memory"] }
 # The network part of the engine, so that extension pages can read from other sites.
 servo-net = "=0.9.0"
 servo-net-traits = "=0.9.0"
+servo-base = "=0.9.0"
+servo-embedder-traits = "=0.9.0"
+servo-url = "=0.9.0"
 sanderling-crypto = { path = "crypto" }
 sanderling-passkeys = { path = "passkeys" }
+# Their window, where the system has none.
+sanderling-authenticator = { path = "authenticator" }
+# The codes in it for phones. MIT, without other crates.
+qrcodegen = "1.8"
+sanderling-push = { path = "push" }
 # Files that keep records. Also reads the SQLite files of other browsers.
 sanderling-store = { path = "store" }
 # Their newer versions pack values with Zstandard.
 ruzstd = { version = "0.9", default-features = false, features = ["std"] }
+# Draws the companion.
+sanderling-sculpt = { path = "sculpt" }
 sanderling-updater = { path = "updater" }
+sanderling-vault = { path = "vault" }
+# Reads aloud.
+sanderling-voice = { path = "voice" }
+sanderling-imagine = { path = "imagine" }
+# What the servers with newer versions of extensions answer.
+roxmltree = "0.21"
 sha2 = "0.10"
 # Servo's own version, for what pages draw on and for `declare_surfman!` in main.rs.
 stylo_static_prefs = "0.25"
+# Checks the spelling of what the user writes, with the rules of Hunspell.
+spellbook = "0.4.2"
 surfman = "0.14"
 sys-locale = "0.3"
 tokio = { version = "1", default-features = false, features = ["sync", "time", "net", "rt", "macros"] }
 unicode-bidi = "0.3"
 unicode-segmentation = "1"
 url = "2"
+zeroize = "1"
 # Draws the tabs and the address bar. Servo draws canvases with it too.
 vello_cpu = "0.2"
 winit = "0.30.13"
@@ -100,6 +147,9 @@ libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 sanderling-sandbox = { path = "sandbox" }
+# The desktop keeps the screen on if it is asked, and knows whether the network costs money
+# (src/next_page/means.rs).
+zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
 
 [target.'cfg(windows)'.dependencies]
 sanderling-sandbox = { path = "sandbox" }
@@ -115,28 +165,30 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security",
     "Win32_Security_Cryptography",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Pipes",
+    "Win32_System_Power",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
     "Win32_System_StationsAndDesktops",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_System_Variant",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# Servo's own version. Encrypts cookies.
-aes-gcm = "0.11"
 libc = "0.2"
 # The versions that winit uses.
 block2 = "0.5"
@@ -156,7 +208,6 @@ objc2-app-kit = { version = "0.2", features = [
     "block2",
 ] }
 objc2-foundation = { version = "0.2", features = ["NSArray", "NSGeometry", "NSString", "NSURL"] }
-security-framework = "3"
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 # Finds the fonts for the browser's interface.
@@ -178,36 +229,57 @@ name = "other_apps"
 harness = false
 
 [dev-dependencies]
+# What screen readers see, for src/browser/accessible/tree.rs.
+accesskit_consumer = "0.39"
 # For the ids of tabs.
 servo-base = "=0.9.0"
-# For tests/channels.rs.
-ipc-channel = "0.23.2"
 # For tests/compression.rs.
 futures = { version = "0.3", default-features = false, features = ["std"] }
 mzstd = { version = "0.2.19", default-features = false, features = ["compression", "std"] }
 tokio = { version = "1", default-features = false, features = ["io-util", "macros", "rt", "time"] }
 tokio-util = { version = "0.7", features = ["io"] }
-# For tests/media.rs and tests/drawing_pictures_apart.rs.
+# For tests/drawing_pictures_apart.rs.
 log = "0.4"
-sanderling-media = { path = "media" }
-# For tests/known_code.rs.
+# For tests/known_code.rs and tests/own_client.rs.
 rustls = { version = "0.23", default-features = false, features = ["std"] }
-# For tests/images.rs.
-servo-pixels = "=0.9.0"
 # For tests/crash.rs.
 servo-script-bindings = "=0.9.0"
+# For tests/own_client.rs.
+tokio-rustls = { version = "0.26", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# For tests/capture.rs, which uses the browser as a person does.
+x11rb = { version = "0.13", features = ["xtest"] }
 
 [workspace]
 members = [
+    "authenticator",
+    "capture",
+    "calls",
     "crypto",
     "engine/font-glyphs",
+    "engine/servo-webvtt",
+    "focus",
     "installed-fonts",
+    "large-model",
+    "policy",
+    "location",
     "media",
     "memory",
+    "models",
+    "notifications",
     "passkeys",
+    "pdf",
+    "push",
+    "imagine",
+    "policy",
+    "sculpt",
     "store",
+    "tools/wpt",
     "updater",
     "updater/release",
+    "vault",
+    "voice",
     "webgl",
     "webgl/checker",
     "webgl/picture",
@@ -217,10 +289,21 @@ members = [
 [patch.crates-io]
 # surfman 0.14.0, changed so that it does not flash a window on the main monitor at startup,
 # so that it works with Windows drivers that cannot share textures with Direct3D, so that WebGL
-# works on Windows, and so that it does not write into what macOS keeps about the program.
+# works on Windows, so that it does not write into what macOS keeps about the program, and so that
+# Windows drivers are not asked to switch to the context that is current already.
 surfman = { path = "vendor/surfman" }
+# accesskit_windows 0.35.3, changed so that screen readers on Windows find headings, landmarks and
+# the rows and columns of tables.
+accesskit_windows = { path = "vendor/accesskit_windows" }
 # 0.3.17 without its C code: a function for messages of the Wayland library, now in Rust.
 wayland-backend = { path = "vendor/wayland-backend" }
+# str0m 0.26.0 without its tests, changed so that empty messages of data channels arrive.
+str0m = { path = "vendor/str0m" }
+# The voice that reads aloud, Phonon: ptts 0.10.2 and xn 0.2.17, which does its arithmetic. Only what
+# a processor needs is there. Changed so that it takes its weights from memory, and so that it uses
+# AVX2 where there is one.
+ptts = { path = "vendor/ptts" }
+xn = { path = "vendor/xn" }
 # regalloc2 0.15.4, which Cranelift uses, changed so that large functions compile sooner.
 regalloc2 = { path = "js/vendor/regalloc2" }
 # Servo 0.9.0, changed for extensions and speed. See engine/README.md.
@@ -254,11 +337,16 @@ servo-storage-traits = { path = "engine/servo-storage-traits" }
 # 0.7.0, written again in Rust, with CVE-2026-5732 and CVE-2026-109781 closed.
 fontsan = { path = "engine/fontsan" }
 servo-url = { path = "engine/servo-url" }
+servo-webvtt = { path = "engine/servo-webvtt" }
 # Our own JavaScript engine in place of SpiderMonkey, behind the same programming interface.
 mozjs = { path = "js/servo/mozjs" }
 # The channels between processes, changed so that pages can run in a sandbox on Windows.
 ipc-channel = { path = "engine/ipc-channel" }
+servo-webdriver-server = { path = "engine/servo-webdriver-server" }
 servo-webgl = { path = "engine/servo-webgl" }
+servo-webgpu = { path = "engine/servo-webgpu" }
+servo-webgpu-traits = { path = "engine/servo-webgpu-traits" }
+servo-script-webgpu = { path = "engine/servo-script-webgpu" }
 # The clipboard, changed so that other programs on Windows find the end of copied HTML.
 arboard = { path = "engine/arboard" }
 # The WebP decoder, changed for speed.
@@ -308,6 +396,13 @@ ghash = { opt-level = 3 }
 graviola = { opt-level = 3 }
 harfrust = { opt-level = 3 }
 hashbrown = { opt-level = 3 }
+hayro = { opt-level = 3 }
+hayro-ccitt = { opt-level = 3 }
+hayro-font = { opt-level = 3 }
+hayro-interpret = { opt-level = 3 }
+hayro-jbig2 = { opt-level = 3 }
+hayro-jpeg2000 = { opt-level = 3 }
+hayro-syntax = { opt-level = 3 }
 html5ever = { opt-level = 3 }
 image = { opt-level = 3 }
 image-webp = { opt-level = 3 }
@@ -323,36 +418,49 @@ j8lockfree = { opt-level = 3 }
 j8platform = { opt-level = 3 }
 j8taskqueue = { opt-level = 3 }
 keccak = { opt-level = 3 }
+kurbo = { opt-level = 3 }
 markup5ever = { opt-level = 3 }
+matrixmultiply = { opt-level = 3 }
 memchr = { opt-level = 3 }
 miniz_oxide = { opt-level = 3 }
 ml-kem = { opt-level = 3 }
 moxcms = { opt-level = 3 }
 mozjs = { opt-level = 3 }
 mzstd = { opt-level = 3 }
+opus-pure = { opt-level = 3 }
 oxc_allocator = { opt-level = 3 }
 oxc_parser = { opt-level = 3 }
 p256 = { opt-level = 3 }
 paragc = { opt-level = 3 }
+pic-scale = { opt-level = 3 }
 png = { opt-level = 3 }
 poly1305 = { opt-level = 3 }
 polyval = { opt-level = 3 }
 primefield = { opt-level = 3 }
 primeorder = { opt-level = 3 }
+ptts = { opt-level = 3 }
 read-fonts = { opt-level = 3 }
 regalloc2 = { opt-level = 3 }
 regex-automata = { opt-level = 3 }
 regress = { opt-level = 3 }
+resvg = { opt-level = 3 }
+roxmltree = { opt-level = 3 }
 rustfft = { opt-level = 3 }
 ruzstd = { opt-level = 3 }
+sanderling-calls = { opt-level = 3 }
+sanderling-imagine = { opt-level = 3 }
 sanderling-media = { opt-level = 3 }
 sanderling-memory = { opt-level = 3 }
+sanderling-pdf = { opt-level = 3 }
 sanderling-picture = { opt-level = 3 }
+sanderling-sculpt = { opt-level = 3 }
+sanderling-vault = { opt-level = 3 }
 sanderling-webgl = { opt-level = 3 }
 selectors = { opt-level = 3 }
 servo-canvas = { opt-level = 3 }
 servo-fonts = { opt-level = 3 }
 servo-layout = { opt-level = 3 }
+servo-net = { opt-level = 3 }
 servo-paint = { opt-level = 3 }
 servo-script = { opt-level = 3 }
 servo-script-bindings = { opt-level = 3 }
@@ -361,29 +469,50 @@ servo_arc = { opt-level = 3 }
 "sha2@0.10.9" = { opt-level = 3 }
 "sha2@0.11.3" = { opt-level = 3 }
 simdutf8 = { opt-level = 3 }
+simplecss = { opt-level = 3 }
 skrifa = { opt-level = 3 }
 smallvec = { opt-level = 3 }
+sonora = { opt-level = 3 }
+sonora-aec3 = { opt-level = 3 }
+sonora-agc2 = { opt-level = 3 }
+sonora-common-audio = { opt-level = 3 }
+sonora-fft = { opt-level = 3 }
+sonora-ns = { opt-level = 3 }
+sonora-simd = { opt-level = 3 }
+str0m = { opt-level = 3 }
+str0m-proto = { opt-level = 3 }
 stylo = { opt-level = 3 }
+svgtypes = { opt-level = 3 }
 symphonia-bundle-mp3 = { opt-level = 3 }
 symphonia-codec-vorbis = { opt-level = 3 }
 symphonia-core = { opt-level = 3 }
 taffy = { opt-level = 3 }
 tendril = { opt-level = 3 }
 tiny-skia = { opt-level = 3 }
+tiny-skia-path = { opt-level = 3 }
+usvg = { opt-level = 3 }
 vello_common = { opt-level = 3 }
 vello_cpu = { opt-level = 3 }
+vp8-decoder = { opt-level = 3 }
+vp8-encoder = { opt-level = 3 }
 webrender = { opt-level = 3 }
 webrender_api = { opt-level = 3 }
 wr_glyph_rasterizer = { opt-level = 3 }
 wuff = { opt-level = 3 }
+xn = { opt-level = 3 }
+xn-gemm = { opt-level = 3 }
+xn-gemm-common = { opt-level = 3 }
+xn-gemm-f32 = { opt-level = 3 }
 zune-jpeg = { opt-level = 3 }
 # Seldom runs, or waits for something else.
 arboard = { opt-level = "s" }
 gleam = { opt-level = "s" }
 regex-syntax = { opt-level = "s" }
 rfd = { opt-level = "s" }
+sanderling-authenticator = { opt-level = "s" }
 sanderling-passkeys = { opt-level = "s" }
 sanderling-updater = { opt-level = "s" }
+sanderling-voice = { opt-level = "s" }
 servo-config = { opt-level = "s" }
 servo-constellation = { opt-level = "s" }
 servo-constellation-traits = { opt-level = "s" }
@@ -394,6 +523,10 @@ servo-storage-traits = { opt-level = "s" }
 urlpattern = { opt-level = "s" }
 webdriver = { opt-level = "s" }
 winit = { opt-level = "s" }
+xn-gemm-c32 = { opt-level = "s" }
+xn-gemm-c64 = { opt-level = "s" }
+xn-gemm-f16 = { opt-level = "s" }
+xn-gemm-f64 = { opt-level = "s" }
 
 # Slow to build. For numbers that are meant to be compared with other browsers.
 [profile.dist]

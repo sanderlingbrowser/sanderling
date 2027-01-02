@@ -704,11 +704,21 @@ impl OffscreenRenderingContext {
             "Dimensions must be at least 1x1, got {size:?}",
         );
 
+        // Sanderling: another window may have drawn last. The names of what is made here would then
+        // stand for something else in this window, such as the texture with its glyphs.
+        Self::make_parent_current(&parent_context);
         let framebuffer = RefCell::new(Framebuffer::new(parent_context.gleam_gl_api(), size));
         Self {
             parent_context,
             size: Cell::new(size),
             framebuffer,
+        }
+    }
+
+    /// Added for Sanderling.
+    fn make_parent_current(parent_context: &WindowRenderingContext) {
+        if let Err(error) = parent_context.make_current() {
+            warn!("Failed to make the rendering context current: {error:?}");
         }
     }
 
@@ -775,6 +785,14 @@ impl OffscreenRenderingContext {
     }
 }
 
+/// Added for Sanderling: the framebuffer goes after this, and must not take away what has the same
+/// names in another window.
+impl Drop for OffscreenRenderingContext {
+    fn drop(&mut self) {
+        Self::make_parent_current(&self.parent_context);
+    }
+}
+
 impl RenderingContext for OffscreenRenderingContext {
     fn size(&self) -> PhysicalSize<u32> {
         self.size.get()
@@ -791,6 +809,7 @@ impl RenderingContext for OffscreenRenderingContext {
             return;
         }
 
+        Self::make_parent_current(&self.parent_context);
         let gl = self.parent_context.gleam_gl_api();
         let new_framebuffer = Framebuffer::new(gl.clone(), new_size);
 
@@ -898,14 +917,86 @@ fn print_diagnostics_information_on_context_creation_failure(
 
 #[cfg(test)]
 mod test {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
     use dpi::PhysicalSize;
     use euclid::{Box2D, Point2D, Size2D};
     use gleam::gl;
     use image::Rgba;
-    use surfman::{Connection, ContextAttributeFlags, ContextAttributes, Error, GLApi, GLVersion};
+    use surfman::{
+        Connection, ContextAttributeFlags, ContextAttributes, Error, GLApi, GLVersion, SurfaceType,
+    };
 
-    use super::Framebuffer;
+    use super::{Framebuffer, RenderingContext, SurfmanRenderingContext, WindowRenderingContext};
     use crate::rendering_context::SoftwareRenderingContext;
+
+    const SIZE: PhysicalSize<u32> = PhysicalSize::new(16, 16);
+
+    /// What a window has, without a window.
+    fn window() -> Rc<WindowRenderingContext> {
+        let connection = Connection::new().unwrap();
+        let adapter = connection.create_software_adapter().unwrap();
+        let surfman_context = SurfmanRenderingContext::new(&connection, &adapter, None).unwrap();
+        let size = Size2D::new(SIZE.width as i32, SIZE.height as i32);
+        let surface = surfman_context
+            .create_surface(SurfaceType::Generic { size })
+            .unwrap();
+        surfman_context.bind_surface(surface).unwrap();
+        surfman_context.make_current().unwrap();
+        Rc::new(WindowRenderingContext {
+            size: Cell::new(SIZE),
+            surfman_context,
+        })
+    }
+
+    fn fill(context: &dyn RenderingContext, [red, green, blue]: [u8; 3]) {
+        context.make_current().unwrap();
+        context.prepare_for_rendering();
+        let gl = context.gleam_gl_api();
+        let part = |value: u8| f32::from(value) / 255.0;
+        gl.clear_color(part(red), part(green), part(blue), 1.0);
+        gl.clear(gl::COLOR_BUFFER_BIT);
+    }
+
+    #[track_caller]
+    fn check(context: &dyn RenderingContext, [red, green, blue]: [u8; 3]) {
+        context.make_current().unwrap();
+        let size = context.size();
+        let all = Size2D::new(size.width as i32, size.height as i32);
+        let all = Box2D::from_origin_and_size(Point2D::zero(), all);
+        let image = context.read_to_image(all).unwrap();
+        let wanted = Rgba([red, green, blue, 255]);
+        assert!(image.pixels().all(|pixel| *pixel == wanted));
+    }
+
+    /// Each window has names of its own for textures and framebuffers, and the same ones at that.
+    #[test]
+    fn pictures_stay_in_their_window() {
+        const FIRST: [u8; 3] = [12, 34, 56];
+        const SECOND: [u8; 3] = [78, 90, 123];
+        let (first, second) = (window(), window());
+
+        // The second window has drawn last in each of these cases.
+        let in_second = second.offscreen_context(SIZE);
+        fill(&in_second, SECOND);
+        let in_first = first.offscreen_context(SIZE);
+        let also_in_first = first.offscreen_context(SIZE);
+        fill(&in_first, FIRST);
+        fill(&also_in_first, SECOND);
+        check(&in_first, FIRST);
+
+        check(&in_second, SECOND);
+        in_first.resize(PhysicalSize::new(32, 8));
+        fill(&in_first, FIRST);
+        check(&in_first, FIRST);
+        check(&also_in_first, SECOND);
+
+        check(&in_second, SECOND);
+        drop(in_first);
+        drop(also_in_first);
+        check(&in_second, SECOND);
+    }
 
     #[test]
     #[expect(unsafe_code)]

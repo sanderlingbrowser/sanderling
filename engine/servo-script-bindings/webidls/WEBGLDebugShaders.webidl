@@ -9,7 +9,7 @@
  */
 
 // Added for Sanderling.
-[LegacyNoInterfaceObject, Exposed=Window]
+[LegacyNoInterfaceObject, Exposed=(Window,Worker)]
 interface WEBGLDebugShaders {
     DOMString getTranslatedShaderSource(WebGLShader shader);
 };

@@ -27,3 +27,14 @@ interface HTMLFrameElement : HTMLElement {
   // [CEReactions, LegacyNullToEmptyString]
   // attribute DOMString marginWidth;
 };
+
+// Added for Sanderling: attributes that had been left out.
+partial interface HTMLFrameElement {
+  [CEReactions] attribute DOMString name;
+  [CEReactions] attribute DOMString scrolling;
+  [CEReactions] attribute USVString src;
+  [CEReactions] attribute DOMString frameBorder;
+  [CEReactions] attribute boolean noResize;
+  [CEReactions] attribute [LegacyNullToEmptyString] DOMString marginHeight;
+  [CEReactions] attribute [LegacyNullToEmptyString] DOMString marginWidth;
+};

@@ -4,30 +4,54 @@
 
 // https://w3c.github.io/webrtc-pc/#rtcicecandidate-interface
 
-
 [Exposed=Window, Pref="dom_webrtc_enabled"]
 interface RTCIceCandidate {
     [Throws] constructor(optional RTCIceCandidateInit candidateInitDict = {});
-    readonly attribute DOMString               candidate;
-    readonly attribute DOMString?              sdpMid;
-    readonly attribute unsigned short?         sdpMLineIndex;
-    // readonly attribute DOMString?              foundation;
-    // readonly attribute RTCIceComponent?        component;
-    // readonly attribute unsigned long?          priority;
-    // readonly attribute DOMString?              address;
-    // readonly attribute RTCIceProtocol?         protocol;
-    // readonly attribute unsigned short?         port;
-    // readonly attribute RTCIceCandidateType?    type;
-    // readonly attribute RTCIceTcpCandidateType? tcpType;
-    // readonly attribute DOMString?              relatedAddress;
-    // readonly attribute unsigned short?         relatedPort;
-    readonly attribute DOMString?              usernameFragment;
+    readonly attribute DOMString candidate;
+    readonly attribute DOMString? sdpMid;
+    readonly attribute unsigned short? sdpMLineIndex;
+    readonly attribute DOMString? foundation;
+    readonly attribute RTCIceComponent? component;
+    readonly attribute unsigned long? priority;
+    readonly attribute DOMString? address;
+    readonly attribute RTCIceProtocol? protocol;
+    readonly attribute unsigned short? port;
+    readonly attribute RTCIceCandidateType? type;
+    readonly attribute RTCIceTcpCandidateType? tcpType;
+    readonly attribute DOMString? relatedAddress;
+    readonly attribute unsigned short? relatedPort;
+    readonly attribute DOMString? usernameFragment;
+    readonly attribute DOMString? relayProtocol;
+    readonly attribute DOMString? url;
     RTCIceCandidateInit toJSON();
 };
 
 dictionary RTCIceCandidateInit {
-    DOMString       candidate = "";
-    DOMString?      sdpMid = null;
+    DOMString candidate = "";
+    DOMString? sdpMid = null;
     unsigned short? sdpMLineIndex = null;
-    DOMString       usernameFragment;
+    DOMString? usernameFragment = null;
+};
+
+enum RTCIceComponent {
+    "rtp",
+    "rtcp"
+};
+
+enum RTCIceProtocol {
+    "udp",
+    "tcp"
+};
+
+enum RTCIceTcpCandidateType {
+    "active",
+    "passive",
+    "so"
+};
+
+enum RTCIceCandidateType {
+    "host",
+    "srflx",
+    "prflx",
+    "relay"
 };

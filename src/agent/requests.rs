@@ -27,7 +27,17 @@ const PAGE_LIMIT: Duration = Duration::from_secs(30);
 const FILE_LIMIT: Duration = Duration::from_secs(4);
 const DATA_LIMIT: Duration = Duration::from_millis(2500);
 
+/// What is different for a program that tests web sites.
+#[derive(Clone, Copy, Default)]
+pub struct Rules {
+    /// Pages from files can be opened.
+    pub allows_files: bool,
+    /// Sites on the internet may send a tab to a local page that the program has opened before.
+    pub may_lead_back: bool,
+}
+
 pub struct Requests {
+    rules: Rules,
     blocker: Arc<AdBlocker>,
     running: Mutex<HashMap<RequestId, Running>>,
     /// How asking for the page of a tab went last.
@@ -65,8 +75,9 @@ pub enum Outcome {
 }
 
 impl Requests {
-    pub fn new(blocker: Arc<AdBlocker>) -> Self {
+    pub fn new(blocker: Arc<AdBlocker>, rules: Rules) -> Self {
         Self {
+            rules,
             blocker,
             running: Mutex::default(),
             early: Mutex::default(),
@@ -122,12 +133,16 @@ impl Requests {
         }
     }
 
+    pub fn is_forbidden(&self, url: &Url) -> bool {
+        is_forbidden(url) && !(self.rules.allows_files && url.scheme() == "file")
+    }
+
     /// Whether a page may ask for this address. Sites on the internet must not reach into the local
     /// network, and must not send the agent there either.
     fn may_ask(&self, request: &Request) -> bool {
         let url = request.current_url();
         let url = url.as_url();
-        if is_forbidden(url) {
+        if self.is_forbidden(url) {
             return false;
         }
         if !matches!(url.scheme(), "http" | "https" | "ws" | "wss") {
@@ -158,7 +173,11 @@ impl Requests {
         let standing = names.get(&name_of(host)).copied();
         drop(names);
         // The names of the pages that the agent opens are noted by `choose`.
-        !self.is_local(url) || is_chosen && standing.is_some()
+        // Signing in on another site often ends on the page that is being tested.
+        let leads_back = self.rules.may_lead_back && request.destination == Destination::Document;
+        !self.is_local(url)
+            || is_chosen && standing.is_some()
+            || leads_back && standing == Some(Standing::Open)
     }
 
     pub fn page_closed(&self, webview: WebViewId) {
@@ -315,7 +334,7 @@ mod tests {
 
     #[test]
     fn names_cannot_move_into_the_local_network() {
-        let requests = Requests::new(Arc::default());
+        let requests = Requests::new(Arc::default(), Rules::default());
         let look_up = |host: &str, addresses: &[&str]| {
             let mut addresses: Vec<SocketAddr> = addresses
                 .iter()

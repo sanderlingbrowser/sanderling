@@ -451,6 +451,41 @@ impl OsIpcSender {
         OsIpcSender { port }
     }
 
+    pub(crate) fn from_owned(port: mach_port_t) -> OsIpcSender {
+        OsIpcSender { port }
+    }
+
+    pub(crate) fn from_file(file: std::os::fd::OwnedFd) -> std::io::Result<OsIpcSender> {
+        use std::os::fd::AsRawFd;
+
+        let mut port = 0;
+        // SAFETY: the file is open, and the right to send belongs to nobody else.
+        if unsafe { fileport_makeport(file.as_raw_fd(), &mut port) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(OsIpcSender { port })
+    }
+
+    pub(crate) fn to_file(self) -> Option<std::os::fd::OwnedFd> {
+        use std::os::fd::FromRawFd;
+
+        // SAFETY: the system says if the port stands for no file. A new one is the caller's.
+        unsafe {
+            let file = fileport_makefd(self.port);
+            if file < 0 {
+                return None;
+            }
+            libc::fcntl(file, libc::F_SETFD, libc::FD_CLOEXEC);
+            Some(std::os::fd::OwnedFd::from_raw_fd(file))
+        }
+    }
+
+    pub(crate) fn to_owned_handle(self) -> Option<mach_port_t> {
+        let port = self.port;
+        mem::forget(self);
+        is_port(port).then_some(port)
+    }
+
     pub fn connect(name: String) -> Result<OsIpcSender, MachError> {
         unsafe {
             let mut bootstrap_port = 0;
@@ -1606,4 +1641,9 @@ extern "C" {
         sp: *mut mach_port_t,
     ) -> kern_return_t;
     fn mach_msg_destroy(msg: *mut mach_msg_header_t);
+}
+
+unsafe extern "C" {
+    fn fileport_makeport(file: libc::c_int, port: *mut mach_port_t) -> libc::c_int;
+    fn fileport_makefd(port: mach_port_t) -> libc::c_int;
 }

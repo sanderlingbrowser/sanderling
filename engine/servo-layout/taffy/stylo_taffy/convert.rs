@@ -46,11 +46,18 @@ pub fn dimension(value: &stylo::Size) -> taffy::Dimension {
         stylo::Size::MinContent => taffy::Dimension::min_content(),
         stylo::Size::FitContent => taffy::Dimension::fit_content(),
         stylo::Size::FitContentFunction(limit) => fit_content_function(&limit.0),
+        // TODO: implement this in Taffy
+        stylo::Size::StretchFunction(_) => taffy::Dimension::AUTO,
+        stylo::Size::CalcSize(calc) if calc.basis == stylo::CalcSizeBasis::Any => {
+            length_percentage(&calc.offset).into()
+        },
+        stylo::Size::CalcSize(_) => taffy::Dimension::AUTO,
         stylo::Size::Stretch | stylo::Size::WebkitFillAvailable => taffy::Dimension::stretch(),
 
-        // Anchor positioning will be flagged off for time being
-        stylo::Size::AnchorSizeFunction(_) => unreachable!(),
-        stylo::Size::AnchorContainingCalcFunction(_) => unreachable!(),
+        // Changed for Sanderling: items of a container have no anchors.
+        stylo::Size::AnchorSizeFunction(_) | stylo::Size::AnchorContainingCalcFunction(_) => {
+            taffy::Dimension::AUTO
+        },
     }
 }
 
@@ -60,18 +67,25 @@ pub fn min_size(value: &stylo::Size) -> taffy::LengthPercentageAuto {
         stylo::Size::LengthPercentage(value) => length_percentage(&value.0).into(),
         stylo::Size::Auto => taffy::LengthPercentageAuto::AUTO,
 
+        stylo::Size::CalcSize(calc) if calc.basis == stylo::CalcSizeBasis::Any => {
+            length_percentage(&calc.offset).into()
+        },
+
         // TODO: implement other values in Taffy
+        stylo::Size::CalcSize(_) => taffy::LengthPercentageAuto::AUTO,
         stylo::Size::MaxContent => taffy::LengthPercentageAuto::AUTO,
         stylo::Size::MinContent => taffy::LengthPercentageAuto::AUTO,
         stylo::Size::FitContent => taffy::LengthPercentageAuto::AUTO,
-        stylo::Size::FitContentFunction(_) => taffy::LengthPercentageAuto::AUTO,
+        stylo::Size::FitContentFunction(_) | stylo::Size::StretchFunction(_) => {
+            taffy::LengthPercentageAuto::AUTO
+        },
         stylo::Size::Stretch | stylo::Size::WebkitFillAvailable => {
             taffy::LengthPercentageAuto::AUTO
         },
 
-        // Anchor positioning will be flagged off for time being
+        // Changed for Sanderling: items of a container have no anchors.
         stylo::Size::AnchorSizeFunction(_) | stylo::Size::AnchorContainingCalcFunction(_) => {
-            unreachable!("Anchor positioning is disabled in stylo")
+            taffy::LengthPercentageAuto::AUTO
         },
     }
 }
@@ -82,18 +96,25 @@ pub fn max_size(value: &stylo::MaxSize) -> taffy::LengthPercentageAuto {
         stylo::MaxSize::LengthPercentage(value) => length_percentage(&value.0).into(),
         stylo::MaxSize::None => taffy::LengthPercentageAuto::AUTO,
 
+        stylo::MaxSize::CalcSize(calc) if calc.basis == stylo::CalcSizeBasis::Any => {
+            length_percentage(&calc.offset).into()
+        },
+
         // TODO: implement other values in Taffy
+        stylo::MaxSize::CalcSize(_) => taffy::LengthPercentageAuto::AUTO,
         stylo::MaxSize::MaxContent => taffy::LengthPercentageAuto::AUTO,
         stylo::MaxSize::MinContent => taffy::LengthPercentageAuto::AUTO,
         stylo::MaxSize::FitContent => taffy::LengthPercentageAuto::AUTO,
-        stylo::MaxSize::FitContentFunction(_) => taffy::LengthPercentageAuto::AUTO,
+        stylo::MaxSize::FitContentFunction(_) | stylo::MaxSize::StretchFunction(_) => {
+            taffy::LengthPercentageAuto::AUTO
+        },
         stylo::MaxSize::Stretch | stylo::MaxSize::WebkitFillAvailable => {
             taffy::LengthPercentageAuto::AUTO
         },
 
-        // Anchor positioning will be flagged off for time being
+        // Changed for Sanderling: items of a container have no anchors.
         stylo::MaxSize::AnchorSizeFunction(_) | stylo::MaxSize::AnchorContainingCalcFunction(_) => {
-            unreachable!("Anchor positioning is disabled in stylo")
+            taffy::LengthPercentageAuto::AUTO
         },
     }
 }
@@ -104,10 +125,10 @@ pub fn margin(val: &stylo::MarginVal) -> taffy::LengthPercentageAuto {
         stylo::MarginVal::Auto => taffy::LengthPercentageAuto::AUTO,
         stylo::MarginVal::LengthPercentage(val) => length_percentage(val).into(),
 
-        // Anchor positioning will be flagged off for time being
+        // Changed for Sanderling: items of a container have no anchors.
         stylo::MarginVal::AnchorSizeFunction(_) |
         stylo::MarginVal::AnchorContainingCalcFunction(_) => {
-            unreachable!("Anchor positioning is disabled in stylo")
+            taffy::LengthPercentageAuto::AUTO
         },
     }
 }
@@ -118,11 +139,11 @@ pub fn inset(val: &stylo::InsetVal) -> taffy::LengthPercentageAuto {
         stylo::InsetVal::Auto => taffy::LengthPercentageAuto::AUTO,
         stylo::InsetVal::LengthPercentage(val) => length_percentage(val).into(),
 
-        // Anchor positioning will be flagged off for time being
+        // Changed for Sanderling: items of a container have no anchors.
         stylo::InsetVal::AnchorSizeFunction(_) |
         stylo::InsetVal::AnchorFunction(_) |
         stylo::InsetVal::AnchorContainingCalcFunction(_) => {
-            unreachable!("Anchor positioning is disabled in stylo")
+            taffy::LengthPercentageAuto::AUTO
         },
     }
 }
@@ -149,14 +170,6 @@ pub fn box_sizing(input: stylo::BoxSizing) -> taffy::BoxSizing {
     match input {
         stylo::BoxSizing::BorderBox => taffy::BoxSizing::BorderBox,
         stylo::BoxSizing::ContentBox => taffy::BoxSizing::ContentBox,
-    }
-}
-
-#[inline]
-pub fn direction(input: stylo::Direction) -> taffy::Direction {
-    match input {
-        stylo::Direction::Ltr => taffy::Direction::Ltr,
-        stylo::Direction::Rtl => taffy::Direction::Rtl,
     }
 }
 
@@ -228,11 +241,6 @@ pub fn content_alignment(input: stylo::ContentDistribution) -> taffy::AlignConte
 }
 
 #[inline]
-pub fn items_alignment(input: stylo::AlignFlags) -> taffy::AlignItems {
-    self_alignment(input).unwrap_or(taffy::AlignItems::NORMAL)
-}
-
-#[inline]
 pub fn self_alignment(input: stylo::AlignFlags) -> Option<taffy::AlignSelf> {
     let keyword = match input.value() {
         stylo::AlignFlags::AUTO => return None,
@@ -246,7 +254,9 @@ pub fn self_alignment(input: stylo::AlignFlags) -> Option<taffy::AlignSelf> {
         stylo::AlignFlags::END => taffy::AlignItemsKeyword::End,
         stylo::AlignFlags::LEFT => taffy::AlignItemsKeyword::Start,
         stylo::AlignFlags::RIGHT => taffy::AlignItemsKeyword::End,
-        stylo::AlignFlags::CENTER => taffy::AlignItemsKeyword::Center,
+        stylo::AlignFlags::CENTER | stylo::AlignFlags::ANCHOR_CENTER => {
+            taffy::AlignItemsKeyword::Center
+        },
         stylo::AlignFlags::BASELINE => taffy::AlignItemsKeyword::Baseline,
         // Should never be hit. But no real reason to panic here.
         _ => return None,

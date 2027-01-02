@@ -125,6 +125,15 @@ impl StorageThreads {
         receiver.recv().unwrap_or_default()
     }
 
+    /// Sanderling: deletes only what these sites keep with `caches`. Returns whether it is gone.
+    pub fn forget_caches(&self, sites: &Sites) -> bool {
+        let (sender, receiver) = generic_channel::channel().unwrap();
+        let _ = self
+            .cache_storage_thread
+            .send(CacheStorageThreadMessage::Forget(sender, sites.clone()));
+        receiver.recv().unwrap_or(false)
+    }
+
     /// Sanderling: deletes everything that these sites have stored, except for cookies. Their open
     /// pages lose their databases at once. Returns whether all of it is gone.
     pub fn forget(&self, sites: &Sites) -> bool {
@@ -133,13 +142,12 @@ impl StorageThreads {
             .web_storage_thread
             .send(WebStorageThreadMsg::Forget(sender, sites.clone()));
         let is_forgotten = receiver.recv().unwrap_or(false);
+        self.forget_databases(sites) && is_forgotten
+    }
 
-        let (sender, receiver) = generic_channel::channel().unwrap();
-        let _ = self
-            .cache_storage_thread
-            .send(CacheStorageThreadMessage::Forget(sender, sites.clone()));
-        let _ = receiver.recv();
-
+    /// Sanderling: the same for their databases and caches only.
+    pub fn forget_databases(&self, sites: &Sites) -> bool {
+        let is_forgotten = self.forget_caches(sites);
         // Last, because this also deletes the files of the caches.
         let (sender, receiver) = generic_channel::channel().unwrap();
         let _ = self

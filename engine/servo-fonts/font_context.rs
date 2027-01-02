@@ -194,6 +194,8 @@ pub struct FontContext {
     /// Added for Sanderling: the web fonts that have arrived, but whose message the script thread
     /// has not handled yet.
     arrived_web_fonts: Mutex<ArrivedWebFonts>,
+    /// Added for Sanderling: see [`Self::web_fonts_version`].
+    web_fonts_version: AtomicUsize,
     #[ignore_malloc_size_of = "Does not own memory"]
     web_font_arrived: Condvar,
 }
@@ -287,12 +289,18 @@ impl FontContext {
             font_feature_value_map: Default::default(),
             number_of_loading_web_fonts: Default::default(),
             arrived_web_fonts: Default::default(),
+            web_fonts_version: Default::default(),
             web_font_arrived: Default::default(),
         }
     }
 
     pub(crate) fn system_font_service_proxy(&self) -> &SystemFontServiceProxy {
         &self.system_font_service_proxy
+    }
+
+    /// Added for Sanderling: another number after each change of the fonts that text can use.
+    pub fn web_fonts_version(&self) -> usize {
+        self.web_fonts_version.load(Ordering::Relaxed)
     }
 
     pub fn web_fonts_still_loading(&self) -> usize {
@@ -731,6 +739,7 @@ impl FontContext {
     }
 
     fn invalidate_font_groups_after_web_font_load(&self) {
+        self.web_fonts_version.fetch_add(1, Ordering::Relaxed);
         self.resolved_font_groups.write().clear();
     }
 
@@ -1754,7 +1763,8 @@ impl RemoteWebFontDownloader {
                     self.web_font_family_name, new_bytes
                 );
                 if self.response_valid {
-                    self.response_data.extend(new_bytes)
+                    // Sanderling: copy directly from slice so this works with ResponseChunk's Deref<Target = [u8]>.
+                    self.response_data.extend_from_slice(&new_bytes);
                 }
                 DownloaderResponseResult::InProcess
             },

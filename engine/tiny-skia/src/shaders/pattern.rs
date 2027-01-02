@@ -122,6 +122,12 @@ impl<'a> Pattern<'a> {
             }
         }
 
+        // Changed for Sanderling: pictures that are only mirrored or turned by a quarter have a
+        // pixel for each pixel too, and filters would only blur them.
+        if quality != FilterQuality::Nearest && maps_pixels_to_pixels(&ts) {
+            quality = FilterQuality::Nearest;
+        }
+
         // TODO: minimizing scale via mipmap
 
         match quality {
@@ -185,4 +191,14 @@ impl<'a> Pattern<'a> {
 
         true
     }
+}
+
+/// Whether a transform only mirrors, turns by quarters and moves by whole pixels.
+fn maps_pixels_to_pixels(ts: &Transform) -> bool {
+    let is = |value: f32, wanted: f32| (value - wanted).abs() < 1e-5;
+    let is_unit = |value: f32| is(value.abs(), 1.);
+    let is_whole = |value: f32| (value - value.round()).abs() < 1e-3;
+    let is_straight = is_unit(ts.sx) && is_unit(ts.sy) && is(ts.kx, 0.) && is(ts.ky, 0.);
+    let is_turned = is(ts.sx, 0.) && is(ts.sy, 0.) && is_unit(ts.kx) && is_unit(ts.ky);
+    (is_straight || is_turned) && is_whole(ts.tx) && is_whole(ts.ty)
 }

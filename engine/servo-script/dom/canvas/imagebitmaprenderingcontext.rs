@@ -22,7 +22,6 @@ use crate::dom::bindings::codegen::UnionTypes::HTMLCanvasElementOrOffscreenCanva
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::html::htmlcanvaselement::HTMLCanvasElement;
 use crate::dom::imagebitmap::ImageBitmap;
 use crate::dom::node::node::NodeTraits;
 
@@ -102,8 +101,7 @@ impl ImageBitmapRenderingContext {
         let data = SerializableImageData::Raw(shared.shared_memory());
 
         // Here we get the paint API from the canvas element's window.
-        if let HTMLCanvasElementOrOffscreenCanvas::HTMLCanvasElement(ref canvas) = self.canvas {
-            let canvas: &HTMLCanvasElement = canvas;
+        if let Some(canvas) = self.canvas.canvas() {
             let doc = canvas.owner_document();
             let paint_api = doc.window().paint_api();
             if self.image_added.get() {

@@ -310,6 +310,10 @@ impl WebRequests {
     /// Called on the network's threads.
     pub fn watch(&self, moment: Moment) -> Option<Wait> {
         let request = moment.request;
+        // Chrome hides those as well: they say what is installed, and nobody may hold them back.
+        if request.is_browsers_own {
+            return None;
+        }
         let url = request.current_url();
         let url = web_address(url.as_url())?;
         let initiator = match &request.origin {

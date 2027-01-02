@@ -258,6 +258,9 @@ path = "../../crypto"
 [dependencies.sanderling-store]
 path = "../../store"
 
+[dependencies.sanderling-vault]
+path = "../../vault"
+
 [dependencies.serde]
 version = "1.0.228"
 
@@ -295,6 +298,10 @@ features = [
 
 [dependencies.serde_json]
 version = "1"
+
+# Sanderling: for sockets in another process.
+[target."cfg(windows)".dependencies.sanderling-sandbox]
+path = "../../sandbox"
 
 [dependencies.tempfile]
 version = "3"

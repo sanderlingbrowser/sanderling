@@ -49,11 +49,10 @@ pub fn svg_transform(
     attribute: Option<&str>,
     viewport: (f32, f32),
 ) -> [f64; 6] {
-    match css_transform(style, viewport, Default::default) {
+    let attribute = attribute.map(matrix_of_attribute);
+    match css_transform(style, || attribute, || viewport, |_| Default::default()) {
         Some(matrix) => matrix.map(f64::from),
-        None => attribute
-            .map_or(Affine::IDENTITY, matrix_of_attribute)
-            .as_coeffs(),
+        None => attribute.unwrap_or_default().as_coeffs(),
     }
 }
 

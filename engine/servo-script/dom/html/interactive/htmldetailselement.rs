@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::{Cell, Ref};
+use std::cell::Ref;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::rc::Rc;
@@ -39,7 +39,7 @@ use crate::dom::node::{
 use crate::dom::shadowroot::ShadowRoot;
 use crate::dom::shadowroot::ua_shadowroot::{CreateUAShadowRootForSelf, UAShadowRoot};
 use crate::dom::text::Text;
-use crate::dom::toggleevent::ToggleEvent;
+use crate::dom::toggleevent::{ToggleEvent, ToggleTaskTracker};
 
 /// The summary that should be presented if no `<summary>` element is present
 static DEFAULT_SUMMARY: &str = "Details";
@@ -101,7 +101,7 @@ impl UAShadowRoot<ShadowTree> for HTMLDetailsElement {
 #[dom_struct]
 pub(crate) struct HTMLDetailsElement {
     htmlelement: HTMLElement,
-    toggle_counter: Cell<u32>,
+    toggle_task_tracker: ToggleTaskTracker,
 
     /// Represents the UA widget for the details element
     shadow_tree: DomRefCell<Option<ShadowTree>>,
@@ -180,7 +180,7 @@ impl HTMLDetailsElement {
     ) -> HTMLDetailsElement {
         HTMLDetailsElement {
             htmlelement: HTMLElement::new_inherited(local_name, prefix, document),
-            toggle_counter: Cell::new(0),
+            toggle_task_tracker: Default::default(),
             shadow_tree: Default::default(),
         }
     }
@@ -420,13 +420,12 @@ impl VirtualMethods for HTMLDetailsElement {
         else if attr.local_name() == &local_name!("open") {
             self.update_shadow_tree_styles(cx);
 
-            let counter = self.toggle_counter.get().wrapping_add(1);
-            self.toggle_counter.set(counter);
             let (old_state, new_state) = if self.Open() {
                 ("closed", "open")
             } else {
                 ("open", "closed")
             };
+            let (number, old_state) = self.toggle_task_tracker.track(old_state);
 
             let this = Trusted::new(self);
             self.owner_global()
@@ -434,7 +433,7 @@ impl VirtualMethods for HTMLDetailsElement {
                 .dom_manipulation_task_source()
                 .queue(task!(details_notification_task_steps: move |cx| {
                     let this = this.root();
-                    if counter == this.toggle_counter.get() {
+                    if this.toggle_task_tracker.finish(number) {
                         let event = ToggleEvent::new(
                             cx,
                             this.global().as_window(),

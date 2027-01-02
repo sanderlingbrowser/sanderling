@@ -21,9 +21,12 @@ const CALM: Duration = Duration::from_millis(500);
 /// How much of an address fits.
 const LONGEST: usize = 48;
 
-/// The notice about them, while it shows.
+/// The notice about them, or about protected films, while it shows. It goes by itself.
 pub(super) struct Shown {
-    at: Instant,
+    /// Whether it is about films.
+    is_on_films: bool,
+    /// When it goes.
+    until: Instant,
     /// Since when it has been on the screen without a click that was not meant for it. None while a
     /// page fills the screen.
     calm_since: Option<Instant>,
@@ -52,13 +55,17 @@ impl Browser {
     /// want.
     pub(super) fn update_pop_ups(&mut self, is_switched: bool) {
         // The page can be another one, or the site have been allowed elsewhere.
-        if self.pop_up_notice.is_some()
+        let is_shown = self
+            .pop_up_notice
+            .as_ref()
+            .is_some_and(|shown| !shown.is_on_films);
+        if is_shown
             && (is_switched || self.tabs.blocked_pop_ups().count == 0 || self.allows_pop_ups())
         {
             self.close_pop_up_notice();
         }
         // The other notice stays until it has an answer. The menu of the shield has these too.
-        if self.notice.is_some() && self.pop_up_notice.is_none() || !self.tabs.take_pop_up_news() {
+        if self.notice.is_some() && !is_shown || !self.tabs.take_pop_up_news() {
             return;
         }
         let blocked = self.tabs.blocked_pop_ups();
@@ -76,26 +83,39 @@ impl Browser {
         if buttons.is_empty() {
             return;
         }
-        let (labels, choices): (Vec<_>, Vec<_>) = buttons.into_iter().unzip();
+        let (labels, choices) = buttons.into_iter().unzip();
+        self.show_for(SHOWN_FOR, false, &text, labels, choices);
+    }
+
+    /// Shows a notice that goes by itself. A button without a choice only closes it.
+    pub(super) fn show_for(
+        &mut self,
+        time: Duration,
+        is_on_films: bool,
+        text: &str,
+        labels: Vec<&str>,
+        choices: Vec<Choice>,
+    ) {
         let room = self.room();
-        self.notice = Some(Notice::new(
-            self.context.clone(),
-            &text,
-            &labels,
-            &mut self.fonts,
-            room,
-        ));
+        let (context, fonts) = (self.context.clone(), &mut self.fonts);
+        self.notice = Some(Notice::new(context, text, &labels, fonts, room));
         self.pop_up_notice = Some(Shown {
-            at: Instant::now(),
+            is_on_films,
+            until: Instant::now() + time,
             calm_since: None,
             choices,
         });
         self.window.request_redraw();
     }
 
+    /// Whether the notice about protected films shows.
+    pub(super) fn shows_film_note(&self) -> bool {
+        (self.pop_up_notice.as_ref()).is_some_and(|shown| shown.is_on_films)
+    }
+
     /// Returns when the notice goes.
     pub(super) fn tick_pop_ups(&mut self) -> Option<Instant> {
-        let end = self.pop_up_notice.as_ref()?.at + SHOWN_FOR;
+        let end = self.pop_up_notice.as_ref()?.until;
         if end > Instant::now() {
             return Some(end);
         }
@@ -103,7 +123,7 @@ impl Browser {
         None
     }
 
-    fn close_pop_up_notice(&mut self) {
+    pub(super) fn close_pop_up_notice(&mut self) {
         if self.pop_up_notice.take().is_some() {
             self.notice = None;
             self.window.request_redraw();
@@ -131,9 +151,11 @@ impl Browser {
         match (&self.pop_up_notice, wish) {
             (_, Wish::Nothing) => {}
             (Some(shown), Wish::Button(index)) => {
-                let choice = shown.choices[index].clone();
+                let choice = shown.choices.get(index).cloned();
                 self.close_pop_up_notice();
-                self.choose(choice, false);
+                if let Some(choice) = choice {
+                    self.choose(choice, false);
+                }
             }
             (None, wish) if self.usage_note.is_some() => {
                 self.answer_usage_note(match wish {
@@ -141,9 +163,25 @@ impl Browser {
                     _ => None,
                 });
             }
-            (None, Wish::Button(_)) => self.reopen_session(),
+            (None, wish) if let Some(crash) = self.crash_notice => {
+                self.answer_crash_notice(crash, match wish {
+                    Wish::Button(index) => Some(index),
+                    _ => None,
+                });
+            }
+            (None, wish) if self.store.is_offering() => {
+                self.answer_store_offer(wish == Wish::Button(0));
+            }
+            (None, Wish::Button(_)) if self.is_note_on_key => {
+                self.is_note_on_key = false;
+                self.notice = None;
+            }
+            (None, Wish::Button(0)) => self.reopen_session(false),
+            // It stays, for the tabs.
+            (None, Wish::Button(_)) => self.report_browser_crash(),
             (_, Wish::Close) => {
                 self.pop_up_notice = None;
+                self.is_note_on_key = false;
                 self.notice = None;
             }
         }

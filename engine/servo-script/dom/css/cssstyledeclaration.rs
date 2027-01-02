@@ -19,6 +19,7 @@ use style::properties::{
 };
 use style::selector_parser::PseudoElement;
 use style::shared_lock::Locked;
+use style::stylesheets::function_rule::result_name;
 use style::stylesheets::{CssRuleType, Origin, StylesheetInDocument, UrlExtraData};
 use style_traits::ParsingMode;
 
@@ -34,7 +35,9 @@ use crate::dom::element::Element;
 use crate::dom::htmloptgroupelement::HTMLOptGroupElement;
 use crate::dom::htmloptionelement::HTMLOptionElement;
 use crate::dom::node::{Node, NodeTraits};
-use crate::dom::types::CSSFontFaceDescriptors;
+use crate::dom::types::{
+    CSSFontFaceDescriptors, CSSFunctionDeclarations, CSSPositionTryRule,
+};
 use crate::dom::window::Window;
 
 // http://dev.w3.org/csswg/cssom/#the-cssstyledeclaration-interface
@@ -170,6 +173,31 @@ impl CSSStyleOwner {
         }
     }
 
+    /// Sanderling: `result` is only known in `@function`, where only custom properties are beside it.
+    fn parse_property(&self, name: &str) -> Result<PropertyId, ()> {
+        if self.rule_type() != CssRuleType::Function {
+            return PropertyId::parse_enabled_for_all_content(name);
+        }
+        if name.eq_ignore_ascii_case("result") {
+            return Ok(PropertyId::Custom(result_name().clone()));
+        }
+        PropertyId::parse_enabled_for_all_content(name)
+            .and_then(|id| if matches!(id, PropertyId::Custom(_)) { Ok(id) } else { Err(()) })
+    }
+
+    /// Sanderling: only some properties are valid in `@position-try`.
+    fn rule_type(&self) -> CssRuleType {
+        match self {
+            CSSStyleOwner::CSSRule(rule, _) if rule.is::<CSSPositionTryRule>() => {
+                CssRuleType::PositionTry
+            },
+            CSSStyleOwner::CSSRule(rule, _) if rule.is::<CSSFunctionDeclarations>() => {
+                CssRuleType::Function
+            },
+            _ => CssRuleType::Style,
+        }
+    }
+
     fn window(&self) -> DomRoot<Window> {
         match *self {
             CSSStyleOwner::Null => {
@@ -298,6 +326,18 @@ impl CSSStyleDeclaration {
         }
     }
 
+    /// How many properties are set. This is not for computed styles.
+    pub(crate) fn declared_properties(&self) -> u32 {
+        self.owner.with_block(|pdb| pdb.declarations().len() as u32)
+    }
+
+    pub(crate) fn declared_property(&self, index: u32) -> Option<DOMString> {
+        self.owner.with_block(|pdb| {
+            let declaration = pdb.declarations().get(index as usize)?;
+            Some(DOMString::from(declaration.id().name()))
+        })
+    }
+
     pub(crate) fn update_property_declaration_block(
         &self,
         pdb: &Arc<Locked<PropertyDeclarationBlock>>,
@@ -317,6 +357,17 @@ impl CSSStyleDeclaration {
             CSSStyleOwner::Element(ref element) => {
                 if self.is_empty(no_gc) {
                     return DOMString::new();
+                }
+                // Sanderling: these are elements in a tree of their own.
+                if let Some(part) = self.pseudo.filter(PseudoElement::is_transition_part) &&
+                    let Some(part) = element.transition_part(part)
+                {
+                    let node = part.upcast::<Node>();
+                    return node.owner_window().resolved_style_query(
+                        node.to_trusted_node_address(),
+                        None,
+                        property,
+                    );
                 }
                 let node = element.upcast::<Node>();
                 let addr = node.to_trusted_node_address();
@@ -368,6 +419,13 @@ impl CSSStyleDeclaration {
         value: DOMString,
         priority: DOMString,
     ) -> ErrorResult {
+        if let Some(descriptors) = self.downcast::<CSSFontFaceDescriptors>() {
+            descriptors
+                .rule()
+                .set_descriptors_text(cx.no_gc(), &value.str());
+            return Ok(());
+        }
+
         // Step 1. If the readonly flag is set, then throw a NoModificationAllowedError exception.
         if self.readonly {
             return Err(Error::NoModificationAllowed(Some(
@@ -384,12 +442,20 @@ impl CSSStyleDeclaration {
                 id
             },
             PotentiallyParsedPropertyId::NotParsed(unparsed) => {
-                match PropertyId::parse_enabled_for_all_content(&unparsed.str()) {
+                match self.owner.parse_property(&unparsed.str()) {
                     Ok(id) => id,
                     Err(..) => return Ok(()),
                 }
             },
         };
+        let rule_type = self.owner.rule_type();
+        if !id.allowed_in_rule(rule_type.into()) {
+            return Ok(());
+        }
+        // Sanderling: nothing in a function can be important.
+        if rule_type == CssRuleType::Function && !priority.is_empty() {
+            return Ok(());
+        }
         let base_url = UrlExtraData(self.owner.base_url().get_arc());
         self.owner.mutate_associated_block(cx, |pdb, changed| {
             // Step 3. If value is the empty string, invoke removeProperty()
@@ -423,7 +489,7 @@ impl CSSStyleDeclaration {
                 Some(window.css_error_reporter()),
                 ParsingMode::DEFAULT,
                 quirks_mode,
-                CssRuleType::Style,
+                rule_type,
             );
 
             // Step 6
@@ -485,6 +551,9 @@ enum PotentiallyParsedPropertyId {
 }
 
 impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
+    // https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-_camel_cased_attribute
+    style::css_properties_accessors!(css_properties);
+
     /// <https://dev.w3.org/csswg/cssom/#dom-cssstyledeclaration-length>
     fn Length(&self, no_gc: &NoGC) -> u32 {
         if self.is_empty(no_gc) {
@@ -496,7 +565,7 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
             // TODO: include custom properties whose computed value is not the guaranteed-invalid value.
             return ENABLED_LONGHAND_PROPERTIES.len() as u32;
         }
-        self.owner.with_block(|pdb| pdb.declarations().len() as u32)
+        self.declared_properties()
     }
 
     /// <https://dev.w3.org/csswg/cssom/#dom-cssstyledeclaration-item>
@@ -509,7 +578,7 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
         if let Some(css_font_face_descriptors) = self.downcast::<CSSFontFaceDescriptors>() {
             css_font_face_descriptors.get_property_value(&property.str())
         } else {
-            let Ok(id) = PropertyId::parse_enabled_for_all_content(&property.str()) else {
+            let Ok(id) = self.owner.parse_property(&property.str()) else {
                 return DOMString::new();
             };
             self.get_property_value(no_gc, id)
@@ -528,7 +597,7 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
             // Readonly style declarations are used for getComputedStyle.
             return DOMString::new();
         }
-        let id = match PropertyId::parse_enabled_for_all_content(&property.str()) {
+        let id = match self.owner.parse_property(&property.str()) {
             Ok(id) => id,
             Err(..) => return DOMString::new(),
         };
@@ -551,6 +620,12 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
         value: DOMString,
         priority: DOMString,
     ) -> ErrorResult {
+        if let Some(descriptors) = self.downcast::<CSSFontFaceDescriptors>() {
+            if priority.is_empty() {
+                descriptors.set_property_value(cx.no_gc(), &property.str(), &value.str());
+            }
+            return Ok(());
+        }
         self.set_property_inner(
             cx,
             PotentiallyParsedPropertyId::NotParsed(property),
@@ -561,6 +636,12 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
 
     /// <https://dev.w3.org/csswg/cssom/#dom-cssstyledeclaration-removeproperty>
     fn RemoveProperty(&self, cx: &mut JSContext, property: DOMString) -> Fallible<DOMString> {
+        if let Some(descriptors) = self.downcast::<CSSFontFaceDescriptors>() {
+            let value = descriptors.get_property_value(&property.str());
+            descriptors.set_property_value(cx.no_gc(), &property.str(), "");
+            return Ok(value);
+        }
+
         // Step 1
         if self.readonly {
             return Err(Error::NoModificationAllowed(Some(
@@ -568,7 +649,7 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
             )));
         }
 
-        let id = match PropertyId::parse_enabled_for_all_content(&property.str()) {
+        let id = match self.owner.parse_property(&property.str()) {
             Ok(id) => id,
             Err(..) => return Ok(DOMString::new()),
         };
@@ -585,7 +666,9 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
 
     /// <https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-parentrule>
     fn GetParentRule(&self, _: &NoGC) -> Option<DomRoot<CSSRule>> {
-        if let CSSStyleOwner::CSSRule(rule, _) = &self.owner {
+        if let Some(descriptors) = self.downcast::<CSSFontFaceDescriptors>() {
+            Some(DomRoot::from_ref(descriptors.rule().css_rule()))
+        } else if let CSSStyleOwner::CSSRule(rule, _) = &self.owner {
             Some(rule.as_rooted())
         } else {
             None
@@ -618,14 +701,14 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
             let longhand = ENABLED_LONGHAND_PROPERTIES.get(index as usize)?;
             return Some(DOMString::from(longhand.name()));
         }
-        self.owner.with_block(|pdb| {
-            let declaration = pdb.declarations().get(index as usize)?;
-            Some(DOMString::from(declaration.id().name()))
-        })
+        self.declared_property(index)
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-csstext>
     fn CssText(&self, _: &NoGC) -> DOMString {
+        if let Some(descriptors) = self.downcast::<CSSFontFaceDescriptors>() {
+            return descriptors.rule().descriptors_text();
+        }
         if self.readonly {
             // Readonly style declarations are used for getComputedStyle.
             return DOMString::new();
@@ -649,6 +732,7 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
         let window = self.owner.window();
         let quirks_mode = window.Document().quirks_mode();
         let base_url = UrlExtraData(self.owner.base_url().get_arc());
+        let rule_type = self.owner.rule_type();
         self.owner.mutate_associated_block(cx, |pdb, _changed| {
             // Step 3
             *pdb = parse_style_attribute(
@@ -656,13 +740,10 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
                 &base_url,
                 Some(window.css_error_reporter()),
                 quirks_mode,
-                CssRuleType::Style,
+                rule_type,
             );
         });
 
         Ok(())
     }
-
-    // https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-_camel_cased_attribute
-    style::css_properties_accessors!(css_properties);
 }

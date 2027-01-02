@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use sanderling::pop_ups::is_press;
 use servo::{
-    Code, DeviceIntPoint, DeviceIntRect, DeviceIntSize, DevicePoint, ImeEvent, InputEvent,
+    Code, DevicePoint, ImeEvent, InputEvent,
     JSValue, JavaScriptEvaluationError, Key, KeyState, KeyboardEvent, Location, Modifiers,
     MouseButton, MouseButtonAction, MouseButtonEvent, MouseMoveEvent, NamedKey, RenderingContext,
     WebView, WebViewId, WorldDocumentId,
@@ -22,6 +22,9 @@ use super::pages::Pages;
 use super::requests::{self, Outcome, Requests};
 use super::tools::{self, Call, Direction, How, Target, To};
 
+/// How long the picture of a page is waited for, and how long until a page is asked again.
+const PICTURE_LIMIT: Duration = Duration::from_secs(20);
+const PICTURE_PAUSE: Duration = Duration::from_millis(100);
 /// How long an element with some name is waited for.
 const NAME_LIMIT: Duration = Duration::from_millis(1500);
 /// How many numbers are kept for the elements of a page that has not answered in time.
@@ -39,6 +42,8 @@ const TIMERS: Duration = Duration::from_millis(80);
 const TYPING_TIMERS: Duration = Duration::from_millis(350);
 /// How long a page is waited for that only keeps changing, such as one with a film of pictures.
 const MOVING_LIMIT: Duration = Duration::from_millis(1500);
+/// How long it is waited for once more, if it has asked for something in that time.
+const STILL_MOVING_LIMIT: Duration = Duration::from_millis(200);
 /// How long a page that has all but its pictures is waited for.
 const PICTURES_LIMIT: Duration = Duration::from_secs(1);
 /// How long it can take until the browser hears that a page goes elsewhere.
@@ -299,6 +304,7 @@ impl<'a> Session<'a> {
     fn settle(&self, webview: WebViewId, limit: Duration) -> Result<(), String> {
         let end = Instant::now() + limit;
         let mut restless_end = None;
+        let mut moving = Duration::ZERO;
         let mut complete_since = None;
         let timers = if self.has_typed.take() { TYPING_TIMERS } else { TIMERS };
         while Instant::now() < end {
@@ -326,14 +332,21 @@ impl<'a> Session<'a> {
             };
             let restless_end = *restless_end.get_or_insert_with(|| Instant::now() + RESTLESS_LIMIT);
             let changes = self.requests.changes();
-            let limit = restless_end.saturating_duration_since(Instant::now()).min(MOVING_LIMIT);
+            let limit = MOVING_LIMIT.saturating_sub(moving).max(STILL_MOVING_LIMIT);
+            let limit = restless_end.saturating_duration_since(Instant::now()).min(limit);
             let options = json!({
                 "time": QUIET.as_millis(),
                 "timers": timers.as_millis(),
                 "limit": limit.as_millis(),
             });
+            let asked = Instant::now();
             let answer = self.ask(document, "quiet", options, limit + TIMERS)?;
+            // It has so much to do that it does not get to answer.
+            let is_silent = answer.is_none();
             let answer = answer.unwrap_or_default();
+            if answer["isQuiet"] != true && answer["isLeaving"] != true {
+                moving += asked.elapsed();
+            }
             if answer["isLeaving"] == true && Instant::now() < restless_end {
                 self.wait(DEPARTURE_LIMIT, || {
                     self.requests.is_waiting(webview)
@@ -364,7 +377,8 @@ impl<'a> Session<'a> {
                 self.wait(QUIET, || self.requests.changes() != changes)?;
                 continue;
             }
-            let is_moving = answer["isQuiet"] == false && self.requests.changes() == changes;
+            let is_moving = (answer["isQuiet"] == false || is_silent && is_there && moving >= MOVING_LIMIT)
+                && self.requests.changes() == changes;
             if (is_moving || Instant::now() >= restless_end)
                 && self.pages.is_open(document)
                 && !self.requests.is_waiting_for_page(webview)
@@ -1086,16 +1100,28 @@ impl<'a> Session<'a> {
         if let Some(document) = self.pages.document(page.id()) {
             self.ask(document, "drawn", json!({}), FRAME_LIMIT)?;
         }
-        self.context.make_current().map_err(|error| format!("Nothing can be drawn: {error:?}"))?;
-        self.context.prepare_for_rendering();
-        page.paint();
-        let size = self.context.size();
-        let area = DeviceIntRect::from_origin_and_size(
-            DeviceIntPoint::zero(),
-            DeviceIntSize::new(size.width as i32, size.height as i32),
-        );
-        let picture = self.context.read_to_image(area).ok_or("The picture could not be read.")?;
-        self.pages.is_frame_ready.set(true);
+        // This waits until the painter has drawn all that the page has laid out. Drawing takes long
+        // on a busy machine, and when the programs for it have to be made first.
+        let result = Rc::new(Cell::new(None));
+        let setter = result.clone();
+        page.take_screenshot(None, move |picture| setter.set(Some(picture)));
+        let end = Instant::now() + PICTURE_LIMIT;
+        let mut picture = None;
+        while picture.is_none() && Instant::now() < end && !self.has_crashed(page.id()) {
+            self.wait(PICTURE_PAUSE, || {
+                picture = result.take();
+                picture.is_some()
+            })?;
+            if picture.is_none() {
+                // A page with nothing to do does not notice that it has waited long enough.
+                for document in self.pages.documents(page.id()) {
+                    self.ask(document, "where", json!({}), PICTURE_PAUSE)?;
+                }
+            }
+        }
+        self.page()?;
+        let picture = picture.ok_or("The page was not drawn in time. Try again.")?;
+        let picture = picture.map_err(|error| format!("The picture could not be read: {error:?}"))?;
         let mut file = Vec::new();
         let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, 82);
         // JPEG has no transparency.

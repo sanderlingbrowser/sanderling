@@ -6,14 +6,19 @@ use std::cell::{Cell, Ref};
 use std::cmp::Ordering;
 
 use bitflags::bitflags;
+use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use embedder_traits::{
     EmbedderControlRequest, FocusSequenceNumber, InputMethodRequest, InputMethodType,
 };
 use js::context::{JSContext, NoGC};
 use js::gc::RootedGuard;
 use keyboard_types::{KeyboardEvent as KeyboardTypesEvent, Modifiers};
+use script_bindings::codegen::GenericBindings::HTMLInputElementBinding::HTMLInputElementMethods;
+use script_bindings::codegen::GenericBindings::NodeBinding::NodeMethods;
 use script_bindings::cell::DomRefCell;
+use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
 use script_bindings::codegen::GenericBindings::HTMLIFrameElementBinding::HTMLIFrameElementMethods;
+use script_bindings::codegen::GenericBindings::SelectionBinding::SelectionMethods;
 use script_bindings::codegen::GenericBindings::ShadowRootBinding::ShadowRootMethods;
 use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::inheritance::Castable;
@@ -29,6 +34,7 @@ use crate::dom::focusevent::FocusEventType;
 use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
 use crate::dom::html::htmltextareaelement::HTMLTextAreaElement;
 use crate::dom::input_type::ValueChangeEvents;
+use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::focus::{FocusNavigationScopeOwner, FocusTrigger};
 use crate::dom::types::{Element, EventTarget, FocusEvent, HTMLElement, HTMLIFrameElement, Window};
 use crate::dom::{Document, Event, EventBubbles, EventCancelable, Node, NodeTraits};
@@ -174,7 +180,15 @@ pub(crate) struct DocumentFocusHandler {
     has_focus: Cell<bool>,
     /// <https://html.spec.whatwg.org/multipage/#sequential-focus-navigation-starting-point>
     sequential_focus_navigation_starting_point: MutNullableDom<Node>,
+    /// Added for Sanderling: the starting point is what came before something that had the focus and
+    /// that is no longer on the page.
+    is_starting_point_before_removed_node: Cell<bool>,
     last_user_interaction_was_keyboard: Cell<bool>,
+    /// Added for Sanderling: <https://html.spec.whatwg.org/multipage/#autofocus-candidates>, for
+    /// a page and its frames of the same origin.
+    autofocus_candidates: DomRefCell<Vec<Dom<Element>>>,
+    /// Added for Sanderling: <https://html.spec.whatwg.org/multipage/#autofocus-processed-flag>
+    is_autofocus_processed: Cell<bool>,
 }
 
 impl DocumentFocusHandler {
@@ -185,7 +199,10 @@ impl DocumentFocusHandler {
             focus_sequence: Cell::new(FocusSequenceNumber::default()),
             has_focus: Cell::new(has_focus),
             sequential_focus_navigation_starting_point: Default::default(),
+            is_starting_point_before_removed_node: Default::default(),
             last_user_interaction_was_keyboard: Cell::new(true),
+            autofocus_candidates: Default::default(),
+            is_autofocus_processed: Cell::new(false),
         }
     }
 
@@ -318,6 +335,15 @@ impl DocumentFocusHandler {
         *self.focused_area.borrow_mut() = new_focusable_area;
     }
 
+    /// Show or hide the focus ring of the focused element, whatever moved the focus there.
+    pub(crate) fn indicate_focus(&self, no_gc: &NoGC, visible: bool) {
+        if let Some(element) = self.focused_area.borrow().element() &&
+            !element.is::<HTMLIFrameElement>()
+        {
+            element.set_focusring_state(no_gc, visible);
+        }
+    }
+
     /// Get the last sequence number sent to the constellation.
     ///
     /// Received focus-related messages with sequence numbers less than the one
@@ -423,6 +449,10 @@ impl DocumentFocusHandler {
         new_focus_target: &FocusableArea,
         focus_trigger: FocusTrigger,
     ) {
+        // Added for Sanderling: then the end of a navigation leaves the focus there.
+        if let Some(navigation) = self.window.existing_navigation() {
+            navigation.note_focus_change(true);
+        }
         rooted!(&in(cx) let new_focus_chain = new_focus_target.focus_chain());
         rooted!(&in(cx) let old_focus_chain = self.current_focus_chain());
 
@@ -710,7 +740,34 @@ impl DocumentFocusHandler {
             );
         }
 
+        if !for_system_focus_change && focus_trigger != FocusTrigger::Click {
+            self.put_caret_in_editing_host(cx);
+        }
         self.show_input_method_for_editing_host(cx);
+    }
+
+    /// Sanderling: with the focus from a key or a script, the caret goes to the start of an editable
+    /// element, unless it is in there already. Without it, the keys did nothing.
+    fn put_caret_in_editing_host(&self, cx: &mut JSContext) {
+        self.window.Document().put_caret_in_edited_document(cx);
+        let Some(host) = self
+            .focused_area()
+            .element()
+            .and_then(|element| element.downcast::<HTMLElement>())
+            .filter(|element| element.is_editing_host())
+            .map(|element| DomRoot::from_ref(element.upcast::<Node>()))
+        else {
+            return;
+        };
+        let Some(selection) = self.window.Document().GetSelection(cx) else {
+            return;
+        };
+        let is_inside = selection
+            .composed_focus_position()
+            .is_some_and(|place| host.is_shadow_including_inclusive_ancestor_of(&place.container));
+        if !is_inside {
+            let _ = selection.Collapse(cx, Some(&host), 0);
+        }
     }
 
     /// Sanderling: Tells the embedder that text can be typed now. Text fields do this themselves.
@@ -783,25 +840,225 @@ impl DocumentFocusHandler {
     /// > focus changed during ongoing navigation to false.
     ///
     /// TODO: Handle the "focus changed during ongoing navigation" flag.
-    pub(crate) fn perform_focus_fixup_rule(&self, cx: &mut JSContext) {
-        let focused = self.focused_area.borrow().element().map(DomRoot::from_ref);
-        if focused.is_none_or(|focused| {
-            // Sanderling: scripts can put the focus into frames that nobody could click or reach
-            // with the keyboard.
-            if focused.is::<HTMLIFrameElement>() {
-                focused.frame_can_have_focus(cx)
-            } else {
-                focused.is_focusable_area(cx)
-            }
-        }) {
+    /// Added for Sanderling: an element with the `autofocus` attribute has come into this document.
+    /// Servo only knew the attribute in dialogs and popovers, so that the fields for a name or a
+    /// search had to be clicked first.
+    ///
+    /// <https://html.spec.whatwg.org/multipage/#the-autofocus-attribute>
+    pub(crate) fn add_autofocus_candidate(&self, element: &Element) {
+        let document = self.window.Document();
+        // Step 3. If target is not fully active, then return.
+        // Step 4. If target's active sandboxing flag set has the sandboxed automatic features
+        // browsing context flag, then return.
+        if !document.is_fully_active() ||
+            document.has_active_sandboxing_flag(
+                SandboxingFlagSet::SANDBOXED_AUTOMATIC_FEATURES_BROWSING_CONTEXT_FLAG,
+            )
+        {
             return;
         }
+        // Step 5. For each ancestorNavigable of target's ancestor navigables: if its active
+        // document's origin is not same origin with target's origin, then return.
+        //
+        // Pages of other processes are always of another origin.
+        let Some(top) = self.top_document_of_same_origin() else {
+            return;
+        };
+        // Step 6. Let topDocument be target's node navigable's top-level traversable's active
+        // document.
+        let handler = top.focus_handler();
+        // Step 7. If topDocument's autofocus processed flag is false, then remove the element from
+        // topDocument's autofocus candidates, and append the element to them.
+        if handler.is_autofocus_processed.get() {
+            return;
+        }
+        let mut candidates = handler.autofocus_candidates.borrow_mut();
+        candidates.retain(|candidate| &**candidate != element);
+        candidates.push(Dom::from_ref(element));
+    }
+
+    /// Added for Sanderling: whether an element with `autofocus` waits for the next update of the
+    /// rendering, and nothing keeps it from getting the focus then.
+    pub(crate) fn can_flush_autofocus_candidates(&self) -> bool {
+        let candidates = self.autofocus_candidates.borrow();
+        let Some(first) = candidates.first() else {
+            return false;
+        };
+        // The place that the address names may still come.
+        let top = self.window.Document();
+        !(top.is_loading() && top.url().fragment().is_some()) &&
+            !first.owner_document().has_a_stylesheet_that_is_blocking_scripts()
+    }
+
+    /// Added for Sanderling: <https://html.spec.whatwg.org/multipage/#flush-autofocus-candidates>
+    pub(crate) fn flush_autofocus_candidates(&self, cx: &mut JSContext) {
+        // Step 1. If topDocument's autofocus processed flag is true, then return.
+        // Step 3. If candidates is empty, then return.
+        if !self.can_flush_autofocus_candidates() {
+            return;
+        }
+        // Step 4. If topDocument's focused area is not topDocument itself, or topDocument has
+        // non-null target element, then empty candidates, set the flag to true, and return.
+        let top = self.window.Document();
+        if !matches!(*self.focused_area.borrow(), FocusableArea::Viewport) ||
+            top.has_indicated_element(cx)
+        {
+            return self.finish_autofocus();
+        }
+        // Step 5. While candidates is not empty:
+        loop {
+            // Step 5.1. Let element be candidates[0].
+            let first = self
+                .autofocus_candidates
+                .borrow()
+                .first()
+                .map(|element| element.as_rooted());
+            let Some(element) = first else {
+                return;
+            };
+            // Step 5.2. Let doc be element's node document.
+            let document = element.owner_document();
+            // Step 5.3. If doc is not fully active, then remove element from candidates, and
+            // continue.
+            // Step 5.4. The same, if doc's top-level traversable is not topDocument's.
+            let is_here = element.is_connected() &&
+                document.is_fully_active() &&
+                document.webview_id() == top.webview_id();
+            // Step 5.5. If doc's script-blocking style sheet set is not empty, then return.
+            //
+            // Note: In this case, element is the currently-best candidate, but doc is not ready
+            // for autofocusing. We'll try again next time.
+            if is_here && document.has_a_stylesheet_that_is_blocking_scripts() {
+                return;
+            }
+            // Step 5.6. Remove element from candidates.
+            self.autofocus_candidates.borrow_mut().remove(0);
+            // Steps 5.7 and 5.8. If doc or a document around it has a target element, then
+            // continue. Of the topmost one, step 4 has seen to it.
+            if !is_here || document.has_indicated_element(cx) {
+                continue;
+            }
+            // Step 5.9. Let target be element.
+            // Step 5.10. If target is not a focusable area, then set target to the result of
+            // getting the focusable area for target.
+            rooted!(&in(cx) let target = element
+                .upcast::<Node>()
+                .get_the_focusable_area(cx, FocusTrigger::Script));
+            // Step 5.11. If target is not null, then:
+            if let Some(target) = &*target {
+                // Steps 5.11.1 and 5.11.2. Empty candidates, and set the flag to true.
+                self.finish_autofocus();
+                // Step 5.11.3. Run the focusing steps for target.
+                document
+                    .focus_handler()
+                    .focus(cx, target, FocusTrigger::Script);
+                return;
+            }
+        }
+    }
+
+    /// Added for Sanderling: the topmost document, if all documents around this one are of its origin.
+    fn top_document_of_same_origin(&self) -> Option<DomRoot<Document>> {
+        let mut top = self.window.Document();
+        let window_proxy = self.window.window_proxy();
+        let mut next = window_proxy.parent();
+        while let Some(ancestor) = next {
+            let document = ancestor.document()?;
+            if !document.origin().same_origin(&*top.origin()) {
+                return None;
+            }
+            top = document;
+            next = ancestor.parent();
+        }
+        Some(top)
+    }
+
+    /// Added for Sanderling: a dialog or popover has chosen what gets the focus, so that no element
+    /// with `autofocus` takes it any more. The last steps of
+    /// <https://html.spec.whatwg.org/multipage/#dialog-focusing-steps>
+    pub(crate) fn finish_autofocus_of_page(&self) {
+        if let Some(top) = self.top_document_of_same_origin() {
+            top.focus_handler().finish_autofocus();
+        }
+    }
+
+    fn finish_autofocus(&self) {
+        self.autofocus_candidates.borrow_mut().clear();
+        self.is_autofocus_processed.set(true);
+    }
+
+    pub(crate) fn perform_focus_fixup_rule(&self, cx: &mut JSContext) {
+        let focused = self.focused_area.borrow().element().map(DomRoot::from_ref);
+        let Some(focused) = focused else {
+            return;
+        };
+        // Sanderling: scripts can put the focus into frames that nobody could click or reach
+        // with the keyboard.
+        let can_have_focus = if focused.is::<HTMLIFrameElement>() {
+            focused.frame_can_have_focus(cx)
+        } else {
+            focused.is_focusable_area(cx)
+        };
+        if can_have_focus {
+            return;
+        }
+        // Sanderling: Tab goes on from there. It started again at the top of the page.
+        if focused.is_connected() {
+            self.set_sequential_focus_navigation_starting_point(focused.upcast());
+        }
+        // The page has not asked for this change.
+        let navigation = self.window.existing_navigation();
+        let had_changed = navigation.as_ref().map(|navigation| navigation.note_focus_change(false));
         self.focus(cx, &FocusableArea::Viewport, FocusTrigger::Script);
+        if let (Some(navigation), Some(had_changed)) = (navigation, had_changed) {
+            navigation.note_focus_change(had_changed);
+        }
     }
 
     pub(crate) fn set_sequential_focus_navigation_starting_point(&self, node: &Node) {
         self.sequential_focus_navigation_starting_point
             .set(Some(node));
+        self.is_starting_point_before_removed_node.set(false);
+    }
+
+    /// Sanderling: if `node`, which goes from the page now, has the focus or what has it, Tab goes on
+    /// from its place.
+    pub(crate) fn node_will_be_removed(&self, no_gc: &NoGC, node: &Node) {
+        let is_inside = |inner: &Node| {
+            inner
+                .inclusive_ancestors_unrooted(no_gc, ShadowIncluding::Yes)
+                .any(|ancestor| std::ptr::eq::<Node>(&**ancestor, node))
+        };
+        let is_focus_inside = self
+            .focused_area
+            .borrow()
+            .element()
+            .is_some_and(|focused| is_inside(focused.upcast()));
+        let is_start_inside = || {
+            self.sequential_focus_navigation_starting_point
+                .get()
+                .is_some_and(|start| is_inside(&start))
+        };
+        if !is_focus_inside && !is_start_inside() {
+            return;
+        }
+        // What comes just before it in the order of the page.
+        let mut before = match node.GetPreviousSibling() {
+            Some(sibling) => sibling,
+            None => match node.GetParentNode() {
+                Some(parent) => {
+                    self.set_sequential_focus_navigation_starting_point(&parent);
+                    self.is_starting_point_before_removed_node.set(true);
+                    return;
+                },
+                None => return,
+            },
+        };
+        while let Some(last) = before.GetLastChild() {
+            before = last;
+        }
+        self.set_sequential_focus_navigation_starting_point(&before);
+        self.is_starting_point_before_removed_node.set(true);
     }
 
     fn sequential_focus_navigation_starting_point(&self) -> Option<DomRoot<Node>> {
@@ -810,22 +1067,28 @@ impl DocumentFocusHandler {
             .filter(|node| node.is_connected())
     }
 
+    /// Changed for Sanderling: returns false if there is nothing more in that direction, so that the
+    /// focus goes on outside of the page.
     pub(crate) fn sequential_focus_navigation_via_keyboard_event(
         &self,
         cx: &mut JSContext,
         event: &KeyboardTypesEvent,
-    ) {
+    ) -> bool {
         let direction = if event.modifiers.contains(Modifiers::SHIFT) {
             SequentialFocusDirection::Backward
         } else {
             SequentialFocusDirection::Forward
         };
 
-        self.sequential_focus_navigation(cx, direction);
+        self.sequential_focus_navigation(cx, direction)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#sequential-focus-navigation:currently-focused-area-of-a-top-level-traversable>
-    fn sequential_focus_navigation(&self, cx: &mut JSContext, direction: SequentialFocusDirection) {
+    fn sequential_focus_navigation(
+        &self,
+        cx: &mut JSContext,
+        direction: SequentialFocusDirection,
+    ) -> bool {
         // > When the user requests that focus move from the currently focused area of a top-level
         // > traversable to the next or previous focusable area (e.g., as the default action of
         // > pressing the tab key), or when the user requests that focus sequentially move to a
@@ -852,6 +1115,20 @@ impl DocumentFocusHandler {
                 starting_point.is_ancestor_of(&sequential_focus_navigation_starting_point)
             })
         {
+            // Sanderling: what had the focus was behind the start and is gone, so the start itself
+            // is the next one backwards.
+            if self.is_starting_point_before_removed_node.take() &&
+                direction == SequentialFocusDirection::Backward &&
+                let Some(element) = sequential_focus_navigation_starting_point
+                    .downcast::<Element>()
+                    .filter(|element| element.is_sequentially_focusable(cx))
+            {
+                self.window
+                    .Document()
+                    .event_handler()
+                    .focus_and_scroll_to_element_for_key_event(cx, element);
+                return true;
+            }
             starting_point = Some(sequential_focus_navigation_starting_point);
         }
 
@@ -864,7 +1141,7 @@ impl DocumentFocusHandler {
             starting_point,
             direction,
             false, /* allow_focusing_viewport */
-        );
+        )
     }
 
     /// The inner loop ("Loop") of:
@@ -875,7 +1152,7 @@ impl DocumentFocusHandler {
         starting_point: Option<DomRoot<Node>>,
         direction: SequentialFocusDirection,
         allow_focusing_viewport: bool,
-    ) {
+    ) -> bool {
         // > 4. Loop: Let selection mechanism be "sequential" if starting point is a navigable or if
         // > starting point is in its Document's sequential focus navigation order.
         // > Otherwise, starting point is not in its Document's sequential focus navigation order;
@@ -928,9 +1205,18 @@ impl DocumentFocusHandler {
                     iframe_element,
                     direction,
                 ),
-                None => event_handler.focus_and_scroll_to_element_for_key_event(cx, &candidate),
+                None => {
+                    event_handler.focus_and_scroll_to_element_for_key_event(cx, &candidate);
+                    // Sanderling: as in other browsers, what is typed now replaces the text.
+                    if let Some(input) = candidate.downcast::<HTMLInputElement>() &&
+                        input.is_textual_or_password() &&
+                        self.focused_area().element() == Some(&*candidate)
+                    {
+                        input.Select(cx);
+                    }
+                },
             }
-            return;
+            return true;
         }
 
         // > 7. Otherwise, unset the sequential focus navigation starting point.
@@ -941,20 +1227,24 @@ impl DocumentFocusHandler {
         // when moving into an `<iframe>`, we want to focus the `<iframe>`'s viewport itself.
         if allow_focusing_viewport {
             self.focus(cx, &FocusableArea::Viewport, FocusTrigger::Keyboard);
-            return;
+            return true;
         }
 
         // > 8. If starting point is a top-level traversable, or a focusable area in the top-level
         // > traversable, the user agent should transfer focus to its own controls appropriately (if
         // > any), honouring direction, and then return.
-        // TODO: Implement this.
+        //
+        // Changed for Sanderling: the embedder does that. Until then nothing on the page has the
+        // focus, and the next Tab starts again from the other end.
         if self.window.is_top_level() {
-            return;
+            self.focus(cx, &FocusableArea::Viewport, FocusTrigger::Keyboard);
+            return false;
         }
 
         // > 9. Otherwise, starting point is a focusable area in a child navigable. Set starting
         // > point to that child navigable's parent and return to the step labeled loop.
         self.sequentially_focus_parent_local_or_remote(cx, direction);
+        true
     }
 
     fn sequentially_focus_child_iframe_local_or_remote(

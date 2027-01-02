@@ -10,6 +10,7 @@ use super::{
     AbsoluteColor, ColorFlags, ColorSpace,
     component::ColorComponent,
     convert::normalize_hue,
+    mix::convert_for_mix,
     parsing::{NumberOrAngleComponent, NumberOrPercentageComponent},
 };
 use crate::derives::*;
@@ -200,7 +201,7 @@ impl<Color> ColorFunction<Color> {
         // function's color space) before its channels are read.
         macro_rules! convert {
             ($variant:ident, $space:expr, $c0:expr, $c1:expr, $c2:expr, $alpha:expr) => {{
-                let converted = abs_origin.map(|o| o.to_color_space($space));
+                let converted = abs_origin.map(|o| convert_for_mix(o, $space));
                 ColorFunction::$variant(
                     Optional::from(origin),
                     $c0.to_computed_value(context, converted.as_ref())?,
@@ -216,7 +217,7 @@ impl<Color> ColorFunction<Color> {
                 // rgb(..) channels are in the [0..255] range, so map the origin's
                 // components accordingly.
                 let converted = abs_origin.map(|o| {
-                    let o = o.to_color_space(ColorSpace::Srgb);
+                    let o = convert_for_mix(o, ColorSpace::Srgb);
                     AbsoluteColor::new(
                         ColorSpace::Srgb,
                         o.c0().map(|v| v * 255.0),
@@ -253,7 +254,7 @@ impl<Color> ColorFunction<Color> {
             },
             ColorFunction::Color(_, c0, c1, c2, alpha, color_space) => {
                 let converted = abs_origin.map(|o| {
-                    let mut result = o.to_color_space(*color_space);
+                    let mut result = convert_for_mix(o, *color_space);
                     // Drop the legacy flag so the origin is read as a `color()`.
                     result.flags.set(ColorFlags::IS_LEGACY_SRGB, false);
                     result
@@ -340,7 +341,7 @@ impl ColorFunction<ComputedColor> {
 
                 let mut result = AbsoluteColor::new(
                     ColorSpace::Hsl,
-                    h.resolve()?.map(|angle| normalize_hue(angle.degrees())),
+                    h.resolve()?.map(|angle| normalize(normalize_hue(angle.degrees()))),
                     s.resolve()?.map(|s| {
                         if use_rgb_sytax {
                             s.to_number(SATURATION_RANGE).clamp(0.0, SATURATION_RANGE)
@@ -373,7 +374,7 @@ impl ColorFunction<ComputedColor> {
 
                 let mut result = AbsoluteColor::new(
                     ColorSpace::Hwb,
-                    h.resolve()?.map(|angle| normalize_hue(angle.degrees())),
+                    h.resolve()?.map(|angle| normalize(normalize_hue(angle.degrees()))),
                     w.resolve()?.map(|w| w.to_number(WHITENESS_RANGE)),
                     b.resolve()?.map(|b| b.to_number(BLACKNESS_RANGE)),
                     alpha!(alpha),
@@ -409,7 +410,7 @@ impl ColorFunction<ComputedColor> {
                     ColorSpace::Lch,
                     l.resolve()?.map(|l| l.to_number(LIGHTNESS_RANGE)),
                     c.resolve()?.map(|c| c.to_number(CHROMA_RANGE)),
-                    h.resolve()?.map(|angle| normalize_hue(angle.degrees())),
+                    h.resolve()?.map(|angle| normalize(normalize_hue(angle.degrees()))),
                     alpha!(alpha),
                 )
             },
@@ -437,7 +438,7 @@ impl ColorFunction<ComputedColor> {
                     ColorSpace::Oklch,
                     l.resolve()?.map(|l| l.to_number(LIGHTNESS_RANGE)),
                     c.resolve()?.map(|c| c.to_number(CHROMA_RANGE)),
-                    h.resolve()?.map(|angle| normalize_hue(angle.degrees())),
+                    h.resolve()?.map(|angle| normalize(normalize_hue(angle.degrees()))),
                     alpha!(alpha),
                 )
             },

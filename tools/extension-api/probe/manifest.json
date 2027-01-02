@@ -1,0 +1,24 @@
+{
+    "manifest_version": 3,
+    "name": "API probe",
+    "version": "1.0",
+    "permissions": [
+        "activeTab", "alarms", "bookmarks", "browsingData", "clipboardRead", "clipboardWrite",
+        "contentSettings", "contextMenus", "cookies", "debugger", "declarativeContent",
+        "declarativeNetRequest", "declarativeNetRequestFeedback", "desktopCapture", "downloads",
+        "downloads.open", "downloads.ui", "favicon", "fontSettings", "gcm", "geolocation", "history",
+        "identity", "identity.email", "idle", "management", "nativeMessaging", "notifications",
+        "offscreen", "pageCapture", "power", "printerProvider", "privacy", "processes", "proxy",
+        "readingList", "scripting", "search", "sessions", "sidePanel", "storage", "system.cpu",
+        "system.display", "system.memory", "system.storage", "tabCapture", "tabGroups", "tabs",
+        "topSites", "tts", "ttsEngine", "unlimitedStorage", "userScripts", "webAuthenticationProxy",
+        "webNavigation", "webRequest", "webRequestAuthProvider"
+    ],
+    "host_permissions": ["<all_urls>"],
+    "action": {},
+    "commands": { "go": { "description": "Go", "suggested_key": { "default": "Alt+Shift+G" } } },
+    "omnibox": { "keyword": "probe" },
+    "side_panel": { "default_path": "panel.html" },
+    "options_page": "panel.html",
+    "background": { "service_worker": "worker.js" }
+}

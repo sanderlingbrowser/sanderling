@@ -550,7 +550,7 @@ impl KeyframesAnimation {
         guard: &SharedRwLockReadGuard,
     ) -> Self {
         let mut properties_changed = PropertyDeclarationIdSet::default();
-        let is_complete = keyframes.last().is_some_and(|(offset, _)| *offset == 1.);
+        let is_complete = keyframes.last().is_some_and(|(offset, _)| *offset >= 1.);
         let mut steps: Vec<_> = keyframes
             .into_iter()
             .map(|(offset, block)| {
@@ -562,7 +562,10 @@ impl KeyframesAnimation {
                     }
                 }
                 KeyframesStep::new(
-                    KeyframeSelector::from_percentage(KeyframePercentage::new(offset)),
+                    KeyframeSelector {
+                        range_name: TimelineRangeName::None,
+                        percentage: KeyframePercentage::new(offset),
+                    },
                     KeyframesStepValue::Declarations { block },
                     guard,
                 )
@@ -580,6 +583,42 @@ impl KeyframesAnimation {
             steps_with_range_name: Vec::new(),
             properties_changed,
             vendor_prefix: None,
+        }
+    }
+
+    /// Sanderling: the same with the keyframes that have a range of a timeline in their selector,
+    /// such as `entry 50%`, at the given offsets. They can be before the beginning and after the
+    /// end.
+    #[cfg(feature = "servo")]
+    pub fn with_ranges(&self, offsets: &[f64]) -> Self {
+        let mut steps = self.steps.clone();
+        let is_made_up = |step: &KeyframesStep| {
+            matches!(step.value, KeyframesStepValue::ComputedValues)
+        };
+        for (step, offset) in self.steps_with_range_name.iter().zip(offsets) {
+            let mut step = step.clone();
+            step.start_offset = KeyframeSelector {
+                range_name: TimelineRangeName::None,
+                percentage: KeyframePercentage::new(*offset as f32),
+            };
+            steps.push(step);
+        }
+        let has = |condition: fn(f32) -> bool| {
+            steps
+                .iter()
+                .any(|step| !is_made_up(step) && condition(step.start_offset.percentage.0))
+        };
+        let (has_first, has_last) = (has(|place| place <= 0.), has(|place| place >= 1.));
+        steps.retain(|step| {
+            let is_first = step.start_offset.percentage.0 == 0.;
+            !is_made_up(step) || if is_first { !has_first } else { !has_last }
+        });
+        steps.sort_by_key(|step| step.start_offset.percentage);
+        Self {
+            steps,
+            steps_with_range_name: Vec::new(),
+            properties_changed: self.properties_changed.clone(),
+            vendor_prefix: self.vendor_prefix.clone(),
         }
     }
 

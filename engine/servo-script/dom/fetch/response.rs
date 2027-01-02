@@ -11,6 +11,7 @@ use http::header::HeaderMap as HyperHeaders;
 use hyper_serde::Serde;
 use js::rust::{HandleObject, HandleValue};
 use net_traits::http_status::HttpStatus;
+use net_traits::service_workers::HeldId;
 use script_bindings::cell::DomRefCell;
 use script_bindings::cformat;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
@@ -59,6 +60,9 @@ pub(crate) struct Response {
     fetch_body_stream: MutNullableDom<ReadableStream>,
     /// FIXME: This should be removed.
     redirected: Cell<bool>,
+    /// Sanderling: for an answer that this process may not read, what the browser keeps it as.
+    #[no_trace]
+    held: Cell<Option<HeldId>>,
 }
 
 impl Response {
@@ -73,6 +77,7 @@ impl Response {
             body_stream: MutNullableDom::new(body_stream),
             fetch_body_stream: MutNullableDom::new(body_stream),
             redirected: Cell::new(false),
+            held: Cell::new(None),
         }
     }
 
@@ -354,6 +359,9 @@ impl ResponseMethods<crate::DomTypeHolder> for Response {
             .url_list
             .borrow_mut()
             .clone_from(&self.url_list.borrow());
+        // Sanderling: these two were forgotten or are new.
+        new_response.redirected.set(self.redirected.get());
+        new_response.held.set(self.held.get());
 
         // Step 3. Return the result of creating a Response object,
         // given clonedResponse, this’s headers’s guard, and this’s relevant realm.
@@ -513,6 +521,26 @@ impl Response {
 
     pub(crate) fn set_redirected(&self, is_redirected: bool) {
         self.redirected.set(is_redirected);
+    }
+
+    /// Sanderling: the final address, if there is one that scripts may see.
+    pub(crate) fn final_url(&self) -> Option<ServoUrl> {
+        self.url.borrow().clone()
+    }
+
+    pub(crate) fn held(&self) -> Option<HeldId> {
+        self.held.get()
+    }
+
+    pub(crate) fn set_held(&self, held: Option<HeldId>) {
+        self.held.set(held);
+    }
+
+    /// Sanderling: for answers that are complete already, such as those from a cache.
+    pub(crate) fn set_body_stream(&self, stream: Option<&ReadableStream>) {
+        self.body_stream.set(stream);
+        // Nothing more comes from the network.
+        self.fetch_body_stream.set(None);
     }
 
     fn set_response_members_by_type(

@@ -2,9 +2,11 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::collections::VecDeque;
 use std::mem;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use app_units::Au;
 use malloc_size_of_derive::MallocSizeOf;
@@ -19,6 +21,9 @@ use style::values::computed::LengthPercentage;
 use style::values::specified::align::AlignFlags;
 
 use crate::PropagatedBoxTreeData;
+use crate::anchor_positioning::{
+    AnchorIndex, Attempt, BoxToPlace, OriginalContainingBlock, Scroller, uses_anchors,
+};
 use crate::cell::{ArcRefCell, RefOrAtomicRef};
 use crate::containing_block::{
     ConstraintSpace, ContainingBlock, ContainingBlockSize, DefiniteContainingBlock,
@@ -28,13 +33,14 @@ use crate::dom_traversal::{Contents, NodeAndStyleInfo};
 use crate::formatting_contexts::IndependentFormattingContext;
 use crate::fragment_tree::{
     BoxFragment, Fragment, FragmentFlags, HoistedSharedFragment, LayoutRootFragment,
-    PhysicalBoxSides, WithLogicalRect,
+    PhysicalBoxSides, Tag, WithLogicalRect, reachable_overflow,
 };
 use crate::geom::{
     AuOrAuto, LengthPercentageOrAuto, LogicalRect, LogicalSides, LogicalSides1D, LogicalVec2,
-    PhysicalPoint, PhysicalRect, PhysicalSize, PhysicalVec,
+    PhysicalPoint, PhysicalRect, PhysicalSize, PhysicalVec, starts_at_same_side,
 };
 use crate::layout_box_base::{IndependentFormattingContextLayoutResult, LayoutBoxBase};
+use crate::layout_root::LayoutRootInputs;
 use crate::sizing::{
     ContentSizes, LazySize, Size, SizeConstraint, Sizes, TransferredInlineSize,
     compute_ratio_dependent_block_size,
@@ -241,6 +247,20 @@ impl PositioningContext {
         )
     }
 
+    /// Added for Sanderling: tells where the boxes from `index` on would be now that what is around
+    /// them has been put into columns.
+    pub(crate) fn move_static_positions(
+        &mut self,
+        index: PositioningContextLength,
+        moved: impl Fn(LogicalVec2<Au>) -> LogicalVec2<Au>,
+    ) {
+        for hoisted_box in &mut self.absolutes[index.0..] {
+            let mut rect = hoisted_box.static_position_rect();
+            rect.rect.start_corner = moved(rect.rect.start_corner);
+            hoisted_box.adjusted_static_position_rect = Some(rect);
+        }
+    }
+
     /// See documentation for [PositioningContext::adjust_static_position_of_hoisted_fragments].
     pub(crate) fn adjust_static_position_of_hoisted_fragments_in_range(
         &mut self,
@@ -312,14 +332,12 @@ impl PositioningContext {
 
     fn take_boxes_for_fragment(
         &mut self,
-        new_fragment: &BoxFragment,
+        style: &ComputedValues,
+        flags: FragmentFlags,
         boxes_to_layout_out: &mut Vec<HoistedAbsolutelyPositionedBox>,
         boxes_to_continue_hoisting_out: &mut Vec<HoistedAbsolutelyPositionedBox>,
     ) {
-        let style = new_fragment.style();
-        debug_assert!(
-            style.establishes_containing_block_for_absolute_descendants(new_fragment.base.flags)
-        );
+        debug_assert!(style.establishes_containing_block_for_absolute_descendants(flags));
 
         // Hoist top layer boxes, so they do not get laid out right here.
         let (mut boxes_to_continue_hoisting, mut absolutes) = self
@@ -328,7 +346,7 @@ impl PositioningContext {
             .partition(|hoisted_box| hoisted_box.in_top_layer());
         boxes_to_continue_hoisting_out.append(&mut boxes_to_continue_hoisting);
 
-        if style.establishes_containing_block_for_all_descendants(new_fragment.base.flags) {
+        if style.establishes_containing_block_for_all_descendants(flags) {
             boxes_to_layout_out.append(&mut absolutes);
             return;
         }
@@ -365,17 +383,62 @@ impl PositioningContext {
             return;
         }
 
-        let mut fixed_position_boxes_to_hoist = Vec::new();
-        let mut boxes_to_layout = Vec::new();
-        self.take_boxes_for_fragment(
-            new_fragment,
-            &mut boxes_to_layout,
-            &mut fixed_position_boxes_to_hoist,
-        );
-
         // The children are moved out and then replaced later so that it can be borrowed mutably
         // while a reference to the fragment is passed to `layout_many`.
         let mut children = std::mem::take(&mut new_fragment.children);
+        self.layout_collected_children_in(
+            layout_context,
+            &style,
+            new_fragment.base.flags,
+            &AbsoluteContainingBlock::Fragment(new_fragment),
+            &mut children,
+        );
+        // Replace the children as they were temporarily removed to satisfy the borrow checker.
+        new_fragment.children = children;
+    }
+
+    /// Added for Sanderling: like [`Self::layout_collected_children`], for an inline box that has
+    /// several fragments. `rect` is its containing block, `content_box_size` the size of the
+    /// fragment that these boxes are in, and both `rect` and the results are relative to the content
+    /// box of that fragment.
+    pub(crate) fn layout_collected_children_of_inline_box(
+        &mut self,
+        layout_context: &LayoutContext,
+        base: &LayoutBoxBase,
+        rect: PhysicalRect<Au>,
+        content_box_size: PhysicalSize<Au>,
+    ) -> Vec<Fragment> {
+        let mut children = Vec::new();
+        self.layout_collected_children_in(
+            layout_context,
+            &base.style,
+            base.base_fragment_info.flags,
+            &AbsoluteContainingBlock::InlineBox {
+                rect,
+                content_box_size,
+                style: &base.style,
+            },
+            &mut children,
+        );
+        children
+    }
+
+    fn layout_collected_children_in(
+        &mut self,
+        layout_context: &LayoutContext,
+        style: &ComputedValues,
+        flags: FragmentFlags,
+        containing_block: &AbsoluteContainingBlock,
+        children: &mut Vec<Fragment>,
+    ) {
+        let mut fixed_position_boxes_to_hoist = Vec::new();
+        let mut boxes_to_layout = Vec::new();
+        self.take_boxes_for_fragment(
+            style,
+            flags,
+            &mut boxes_to_layout,
+            &mut fixed_position_boxes_to_hoist,
+        );
 
         // Laying out a `position: absolute` child (which only establishes a containing block for
         // `position: absolute` descendants) can result in more `position: fixed` descendants
@@ -386,20 +449,18 @@ impl PositioningContext {
             HoistedAbsolutelyPositionedBox::layout_many(
                 layout_context,
                 std::mem::take(&mut boxes_to_layout),
-                &mut children,
+                children,
                 &mut self.absolutes,
-                &AbsoluteContainingBlock::Fragment(new_fragment),
+                containing_block,
             );
 
             self.take_boxes_for_fragment(
-                new_fragment,
+                style,
+                flags,
                 &mut boxes_to_layout,
                 &mut fixed_position_boxes_to_hoist,
             );
         }
-
-        // Replace the children as they were temporarily removed to satisfy the borrow checker.
-        new_fragment.children = children;
 
         // We replace here instead of simply preserving these in `take_boxes_for_fragment`
         // so that we don't have to continually re-iterate over them when laying out in the
@@ -504,6 +565,17 @@ impl HoistedAbsolutelyPositionedBox {
         for_nearest_containing_block_for_all_descendants: &mut Vec<HoistedAbsolutelyPositionedBox>,
         absolute_containing_block: &AbsoluteContainingBlock,
     ) {
+        // Added for Sanderling.
+        if boxes.iter().any(Self::uses_anchors) {
+            return Self::layout_many_with_anchors(
+                layout_context,
+                boxes,
+                fragments,
+                for_nearest_containing_block_for_all_descendants,
+                absolute_containing_block,
+            );
+        }
+
         let job_sizes = boxes.iter().map(|hoisted_box| {
             hoisted_box
                 .absolutely_positioned_box
@@ -542,17 +614,202 @@ impl HoistedAbsolutelyPositionedBox {
         }
     }
 
+    /// Added for Sanderling, see [`uses_anchors`].
+    fn uses_anchors(&self) -> bool {
+        uses_anchors(self.absolutely_positioned_box.borrow().context.style())
+    }
+
+    fn tag(&self) -> Option<Tag> {
+        self.absolutely_positioned_box
+            .borrow()
+            .context
+            .base
+            .base_fragment_info
+            .tag
+    }
+
+    /// Added for Sanderling: like [`Self::layout_many`], but one after another in the order of the
+    /// tree, as boxes can be anchored to those before them. What is in the top layer comes last.
+    fn layout_many_with_anchors(
+        layout_context: &LayoutContext,
+        mut boxes: Vec<Self>,
+        fragments: &mut Vec<Fragment>,
+        hoisted_absolutes_from_children: &mut Vec<HoistedAbsolutelyPositionedBox>,
+        absolute_containing_block: &AbsoluteContainingBlock,
+    ) {
+        boxes.sort_by_cached_key(|hoisted_box| {
+            hoisted_box.in_top_layer().then(|| {
+                layout_context
+                    .anchoring
+                    .place_in_top_layer(hoisted_box.tag())
+            })
+        });
+        let window = match absolute_containing_block {
+            AbsoluteContainingBlock::InitialContainingBlock(size, _) => Some(*size),
+            _ => None,
+        };
+        let scroller = match absolute_containing_block {
+            AbsoluteContainingBlock::Fragment(fragment)
+                if fragment
+                    .style()
+                    .establishes_scroll_container(fragment.base.flags) =>
+            {
+                let padding_rect = fragment
+                    .padding_rect()
+                    .translate(-fragment.content_rect().origin.to_vector());
+                fragment.base.tag.map(|tag| Scroller {
+                    tag,
+                    padding_rect,
+                    scrollable_rect: absolute_containing_block
+                        .scrollable_rect(padding_rect, fragments),
+                })
+            },
+            _ => None,
+        };
+        let mut index = AnchorIndex::new(
+            &layout_context.anchoring,
+            window,
+            scroller,
+            boxes
+                .iter()
+                .filter(|hoisted_box| hoisted_box.uses_anchors())
+                .filter_map(Self::tag),
+        );
+        let mut indexed = 0;
+        let mut boxes = VecDeque::from(boxes);
+        while let Some(mut hoisted_box) = boxes.pop_front() {
+            let hoisted_before = hoisted_absolutes_from_children.len();
+            let tag = hoisted_box.tag().filter(|_| hoisted_box.uses_anchors());
+            let fragment = if let Some(tag) = tag {
+                for fragment in &fragments[indexed..] {
+                    index.add(fragment);
+                }
+                indexed = fragments.len();
+                hoisted_box.layout_with_anchors(
+                    layout_context,
+                    hoisted_absolutes_from_children,
+                    absolute_containing_block,
+                    fragments,
+                    &index,
+                    tag,
+                )
+            } else {
+                hoisted_box.layout(
+                    layout_context,
+                    hoisted_absolutes_from_children,
+                    absolute_containing_block,
+                )
+            };
+            fragments.push(fragment);
+
+            // What is fixed inside of a box comes next, as boxes after it can be anchored to that.
+            if window.is_some() {
+                let (at_once, later): (Vec<_>, Vec<_>) = hoisted_absolutes_from_children
+                    .drain(hoisted_before..)
+                    .partition(|inner| !inner.in_top_layer() && !inner.uses_anchors());
+                hoisted_absolutes_from_children.extend(later);
+                for inner in at_once.into_iter().rev() {
+                    boxes.push_front(inner);
+                }
+            }
+        }
+    }
+
+    /// Added for Sanderling: finds the position for a box that is anchored to others.
+    fn layout_with_anchors(
+        &mut self,
+        layout_context: &LayoutContext,
+        hoisted_absolutes_from_children: &mut Vec<HoistedAbsolutelyPositionedBox>,
+        absolute_containing_block: &AbsoluteContainingBlock,
+        fragments: &[Fragment],
+        index: &AnchorIndex,
+        tag: Tag,
+    ) -> Fragment {
+        let absolutely_positioned_box = self.absolutely_positioned_box.clone();
+        let (base_style, state) = {
+            let absolutely_positioned_box = absolutely_positioned_box.borrow();
+            let context = &absolutely_positioned_box.context;
+            (
+                context.base.style.clone(),
+                context.anchoring.borrow_mut().take(),
+            )
+        };
+        let mut state = state.unwrap_or_default();
+        let rect = absolute_containing_block.rect_for_item(&base_style);
+        let place = BoxToPlace::new(
+            layout_context,
+            index,
+            tag,
+            base_style.clone(),
+            OriginalContainingBlock {
+                rect,
+                scrollable_rect: absolute_containing_block.scrollable_rect(rect, fragments),
+                limits: match absolute_containing_block {
+                    AbsoluteContainingBlock::Fragment(fragment) => fragment
+                        .padding_rect()
+                        .translate(-fragment.content_rect().origin.to_vector()),
+                    _ => rect,
+                },
+                writing_mode: absolute_containing_block.style().writing_mode,
+            },
+        );
+        let (fragment, hoisted) = place.place(&mut state, |attempt| {
+            absolutely_positioned_box
+                .borrow_mut()
+                .context
+                .swap_style(attempt.style.clone());
+            let mut hoisted = Vec::new();
+            let fragment = self.layout_in(
+                layout_context,
+                &mut hoisted,
+                absolute_containing_block,
+                attempt.containing_block,
+                Some(attempt),
+            );
+            (fragment, hoisted)
+        });
+        hoisted_absolutes_from_children.extend(hoisted);
+
+        let context = &mut absolutely_positioned_box.borrow_mut().context;
+        context.swap_style(base_style);
+        *context.anchoring.borrow_mut() = Some(state);
+        fragment
+    }
+
     fn layout(
         &mut self,
         layout_context: &LayoutContext,
         hoisted_absolutes_from_children: &mut Vec<HoistedAbsolutelyPositionedBox>,
         absolute_containing_block: &AbsoluteContainingBlock,
     ) -> Fragment {
+        let containing_block_rect = {
+            let absolutely_positioned_box = self.absolutely_positioned_box.borrow();
+            let context = &absolutely_positioned_box.context;
+            *context.anchoring.borrow_mut() = None;
+            absolute_containing_block.rect_for_item(context.style())
+        };
+        self.layout_in(
+            layout_context,
+            hoisted_absolutes_from_children,
+            absolute_containing_block,
+            containing_block_rect,
+            None,
+        )
+    }
+
+    /// Changed for Sanderling: `containing_block_rect` can also be only a part of the containing
+    /// block, next to an anchor.
+    fn layout_in(
+        &mut self,
+        layout_context: &LayoutContext,
+        hoisted_absolutes_from_children: &mut Vec<HoistedAbsolutelyPositionedBox>,
+        absolute_containing_block: &AbsoluteContainingBlock,
+        containing_block_rect: PhysicalRect<Au>,
+        attempt: Option<&Attempt>,
+    ) -> Fragment {
         let absolutely_positioned_box = self.absolutely_positioned_box.borrow();
         let independent_formatting_context = &absolutely_positioned_box.context;
 
-        let containing_block_rect =
-            absolute_containing_block.rect_for_item(independent_formatting_context.style());
         let containing_block_style = absolute_containing_block.style();
         let containing_block = DefiniteContainingBlock {
             size: LogicalVec2::from_physical_size(
@@ -600,13 +857,16 @@ impl HoistedAbsolutelyPositionedBox {
                 containing_block_origin,
                 self.resolved_alignment,
                 self.original_parent_writing_mode,
+                attempt,
             );
 
         // An absolutely-positioned box can be a layout root if it does not hoist any
         // fixed positioned boxes out of it. This condition ensures isolation from parent
         // layout meaning that laying out the absolutely positioned box again, will not
         // affect ancestor layout.
-        let is_layout_root = positioning_context.is_empty();
+        //
+        // Sanderling: one that is anchored to something needs to have that at hand.
+        let is_layout_root = positioning_context.is_empty() && attempt.is_none();
 
         // Any hoisted boxes that remain in this positioning context are going to be hoisted
         // up above this absolutely positioned box. These will necessarily be fixed position
@@ -639,14 +899,15 @@ impl HoistedAbsolutelyPositionedBox {
         *independent_formatting_context
             .layout_root_layout_inputs
             .borrow_mut() = is_layout_root.then(|| {
-            Box::new(LayoutRootLayoutInputs {
+            Box::new(LayoutRootInputs::AbsPos(LayoutRootLayoutInputs {
                 fully_adjusted_static_position_rect,
                 resolved_alignment: self.resolved_alignment,
                 containing_block_size: containing_block.size,
                 containing_block_style: containing_block.style.clone(),
                 containing_block_origin,
                 original_parent_writing_mode: self.original_parent_writing_mode,
-            })
+                style: independent_formatting_context.style().clone(),
+            }))
         });
 
         fragment
@@ -678,6 +939,7 @@ impl IndependentFormattingContext {
         containing_block_origin: PhysicalVec<Au>,
         resolved_alignment: LogicalVec2<AlignFlags>,
         original_parent_writing_mode: WritingMode,
+        attempt: Option<&Attempt>,
     ) -> (Arc<BoxFragment>, LogicalRect<Au>, PositioningContext) {
         let cbis = containing_block.size.inline;
         let cbbs = containing_block.size.block;
@@ -691,6 +953,12 @@ impl IndependentFormattingContext {
         } = layout_style.content_box_sizes_and_padding_border_margin(&containing_block.into());
         let is_table = layout_style.is_table();
         let is_table_or_replaced = is_table || self.is_replaced();
+        // Sanderling: the parent can have other axes than the containing block.
+        let parent_axes_are_parallel =
+            original_parent_writing_mode.is_vertical() == containing_block_writing_mode.is_vertical();
+        self.base
+            .is_container_turned
+            .store(!parent_axes_are_parallel, Ordering::Relaxed);
         let preferred_aspect_ratio = self.preferred_aspect_ratio(&pbm.padding_border_sums);
 
         let box_offset = style.box_offsets(containing_block.style.writing_mode);
@@ -708,12 +976,74 @@ impl IndependentFormattingContext {
             cbbs,
         );
 
+        // Sanderling: what is known about the anchor, in both axes.
+        let anchoring = attempt.map(|attempt| {
+            let size = containing_block.size;
+            let to_logical = |rect: PhysicalRect<Au>| {
+                LogicalRect::from_physical(
+                    rect.translate(-containing_block_origin),
+                    containing_block_writing_mode,
+                    size,
+                )
+            };
+            let limits = to_logical(attempt.limits);
+            let center = to_logical(PhysicalRect::new(
+                PhysicalPoint::new(
+                    attempt.center[0].unwrap_or_default(),
+                    attempt.center[1].unwrap_or_default(),
+                ),
+                PhysicalSize::zero(),
+            ));
+            let has_center = match containing_block_writing_mode.is_horizontal() {
+                true => [attempt.center[0].is_some(), attempt.center[1].is_some()],
+                false => [attempt.center[1].is_some(), attempt.center[0].is_some()],
+            };
+            LogicalVec2 {
+                inline: AxisAnchoring {
+                    limits: limits.get_axis(LogicalAxis::Inline),
+                    center: has_center[0].then_some(center.start_corner.inline),
+                },
+                block: AxisAnchoring {
+                    limits: limits.get_axis(LogicalAxis::Block),
+                    center: has_center[1].then_some(center.start_corner.block),
+                },
+            }
+        });
+
         // When the "static-position rect" doesn't come into play, we do not do any alignment
         // in the inline axis.
+        // Sanderling: the parent that the static position comes from can have other axes, which also
+        // can start at other sides.
+        let (static_alignment, static_axes) = match parent_axes_are_parallel {
+            true => (
+                resolved_alignment,
+                LogicalVec2 {
+                    inline: LogicalAxis::Inline,
+                    block: LogicalAxis::Block,
+                },
+            ),
+            false => (
+                LogicalVec2 {
+                    inline: resolved_alignment.block,
+                    block: resolved_alignment.inline,
+                },
+                LogicalVec2 {
+                    inline: LogicalAxis::Block,
+                    block: LogicalAxis::Inline,
+                },
+            ),
+        };
+        let flip_anchor = |axis| {
+            !starts_at_same_side(
+                original_parent_writing_mode,
+                containing_block_writing_mode,
+                axis,
+            )
+        };
         let inline_box_offsets = box_offset.inline_sides().percentages_relative_to(cbis);
         let inline_alignment = match inline_box_offsets.either_specified() {
             true => style.get_justify_self().0,
-            false => resolved_alignment.inline,
+            false => static_alignment.inline,
         };
 
         let inline_axis_solver = AbsoluteAxisSolver {
@@ -727,9 +1057,10 @@ impl IndependentFormattingContext {
             box_offsets: inline_box_offsets,
             static_position_rect_axis: static_position_rect.get_axis(LogicalAxis::Inline),
             alignment: inline_alignment,
-            flip_anchor: original_parent_writing_mode.is_bidi_ltr() !=
-                containing_block_writing_mode.is_bidi_ltr(),
+            static_axis: static_axes.inline,
+            flip_anchor: flip_anchor(LogicalAxis::Inline),
             is_table_or_replaced,
+            anchoring: anchoring.as_ref().map(|anchoring| anchoring.inline),
         };
 
         // When the "static-position rect" doesn't come into play, we re-resolve "align-self"
@@ -737,7 +1068,7 @@ impl IndependentFormattingContext {
         let block_box_offsets = box_offset.block_sides().percentages_relative_to(cbbs);
         let block_alignment = match block_box_offsets.either_specified() {
             true => style.get_align_self().0,
-            false => resolved_alignment.block,
+            false => static_alignment.block,
         };
         let block_axis_solver = AbsoluteAxisSolver {
             axis: LogicalAxis::Block,
@@ -750,8 +1081,10 @@ impl IndependentFormattingContext {
             box_offsets: block_box_offsets,
             static_position_rect_axis: static_position_rect.get_axis(LogicalAxis::Block),
             alignment: block_alignment,
-            flip_anchor: false,
+            static_axis: static_axes.block,
+            flip_anchor: flip_anchor(LogicalAxis::Block),
             is_table_or_replaced,
+            anchoring: anchoring.as_ref().map(|anchoring| anchoring.block),
         };
 
         // The block size can depend on layout results, so we only solve it tentatively,
@@ -784,24 +1117,24 @@ impl IndependentFormattingContext {
         let mut inline_stretch_size = Some(inline_axis_solver.stretch_size());
         let tentative_block_content_size =
             self.tentative_block_content_size(preferred_aspect_ratio, inline_stretch_size);
-        let mut tentative_block_size = if let Some(block_content_size) = tentative_block_content_size
-        {
-            SizeConstraint::Definite(block_axis_solver.computed_sizes.resolve(
-                LogicalAxis::Block,
-                block_automatic_size,
-                Au::zero,
-                block_stretch_size,
-                || block_content_size,
-                is_table,
-                || None, /* ratio_dependent_block_size */
-            ))
-        } else {
-            block_axis_solver.computed_sizes.resolve_extrinsic(
-                block_automatic_size,
-                Au::zero(),
-                block_stretch_size,
-            )
-        };
+        let mut tentative_block_size =
+            if let Some(block_content_size) = tentative_block_content_size {
+                SizeConstraint::Definite(block_axis_solver.computed_sizes.resolve(
+                    LogicalAxis::Block,
+                    block_automatic_size,
+                    Au::zero,
+                    block_stretch_size,
+                    || block_content_size,
+                    is_table,
+                    || None, /* ratio_dependent_block_size */
+                ))
+            } else {
+                block_axis_solver.computed_sizes.resolve_extrinsic(
+                    block_automatic_size,
+                    Au::zero(),
+                    block_stretch_size,
+                )
+            };
 
         if inline_automatic_size == Size::Stretch &&
             inline_axis_solver.computed_sizes.preferred.is_initial() &&
@@ -816,7 +1149,8 @@ impl IndependentFormattingContext {
         // extrinsic block size.
         let get_inline_content_size = || {
             let constraint_space =
-                ConstraintSpace::new(tentative_block_size, &style, preferred_aspect_ratio);
+                ConstraintSpace::new(tentative_block_size, &style, preferred_aspect_ratio)
+                    .with_available_block_size(block_stretch_size.into());
             self.inline_content_sizes(layout_context, &constraint_space)
                 .sizes
         };
@@ -864,7 +1198,16 @@ impl IndependentFormattingContext {
             ratio_dependent_block_size,
         );
 
-        let containing_block = &containing_block.into();
+        let mut containing_block = ContainingBlock::from(containing_block);
+        // Sanderling: lines that are perpendicular to the container are as long as the space between
+        // the offsets.
+        if self.is_orthogonal_to_parent() {
+            let edges = pbm.padding_border_sums.block +
+                pbm.margin.map(|margin| margin.auto_is(Au::zero)).block_sum();
+            containing_block.size.maybe_quirky_block_size =
+                SizeConstraint::Definite(block_axis_solver.stretch_size() + edges);
+        }
+        let containing_block = &containing_block;
         let (layout, is_cached) = self.layout_and_is_cached(
             layout_context,
             &mut positioning_context,
@@ -921,10 +1264,28 @@ impl IndependentFormattingContext {
         };
 
         let physical_adjusted_content_rect = content_rect
-            .as_physical_deprecated(containing_block)
+            .as_physical(
+                containing_block_writing_mode,
+                LogicalVec2 {
+                    inline: cbis,
+                    block: cbbs,
+                },
+            )
             .translate(containing_block_origin);
 
+        let mut base_fragment_info = self.base_fragment_info();
+        if let Some(attempt) = attempt {
+            let fits = inline_axis_solver.fits(inline_origin, margin_rect_size.inline) &&
+                block_axis_solver.fits(block_origin, margin_rect_size.block);
+            attempt.fits.set(fits);
+            base_fragment_info.flags.set(
+                FragmentFlags::HIDDEN_FOR_ANCHORS,
+                attempt.is_hidden || (attempt.is_hidden_without_space && !fits),
+            );
+        }
+
         if is_cached &&
+            attempt.is_none() &&
             let Some(old_fragment) = self.base.fragments().first() &&
             let Some(old_box_fragment) = old_fragment
                 .retrieve_box_fragment()
@@ -938,7 +1299,7 @@ impl IndependentFormattingContext {
         }
 
         let mut new_box_fragment = BoxFragment::new(
-            self.base_fragment_info(),
+            base_fragment_info,
             style,
             fragments,
             physical_adjusted_content_rect,
@@ -950,7 +1311,7 @@ impl IndependentFormattingContext {
         // containing block for absolutes. We lay out any absolutely positioned children
         // here and pass the rest to `hoisted_absolutes_from_children.`
         positioning_context.layout_collected_children(layout_context, &mut new_box_fragment);
-        (new_box_fragment.into(), content_rect, positioning_context)
+        (new_box_fragment.into_arc(), content_rect, positioning_context)
     }
 }
 
@@ -1008,8 +1369,21 @@ struct AbsoluteAxisSolver {
     box_offsets: LogicalSides1D<AuOrAuto>,
     static_position_rect_axis: RectAxis,
     alignment: AlignFlags,
+    /// Sanderling: the axis of the original parent that is parallel to this one.
+    static_axis: LogicalAxis,
     flip_anchor: bool,
     is_table_or_replaced: bool,
+    anchoring: Option<AxisAnchoring>,
+}
+
+/// Added for Sanderling: what matters for one axis of a box that has an anchor. This is relative to
+/// the start of its containing block.
+#[derive(Clone, Copy)]
+struct AxisAnchoring {
+    /// See [`Attempt::limits`].
+    limits: RectAxis,
+    /// The centre of the anchor, for `anchor-center`.
+    center: Option<Au>,
 }
 
 impl AbsoluteAxisSolver {
@@ -1035,6 +1409,22 @@ impl AbsoluteAxisSolver {
             (None, Some(end)) => end,
             (Some(start), Some(end)) => start + end,
         }
+    }
+
+    /// Added for Sanderling: whether a margin box is in its inset-modified containing block.
+    fn fits(&self, origin: Au, size: Au) -> bool {
+        // Lengths were rounded on the way to here.
+        const TOLERANCE: Au = Au(2);
+        let (start, end) = (
+            self.box_offsets.start.non_auto(),
+            self.box_offsets.end.non_auto(),
+        );
+        let start = match (start, end) {
+            (None, None) if !self.flip_anchor => self.static_position_rect_axis.origin,
+            (start, _) => start.unwrap_or_default(),
+        };
+        origin >= start - TOLERANCE &&
+            origin + size <= self.containing_size - end.unwrap_or_default() + TOLERANCE
     }
 
     /// Returns the size of the inset-modified containing block.
@@ -1101,43 +1491,42 @@ impl AbsoluteAxisSolver {
         original_parent_writing_mode: WritingMode,
         containing_block_writing_mode: WritingMode,
     ) -> Au {
-        let (alignment_container, alignment_container_writing_mode, flip_anchor, offsets) = match (
-            self.box_offsets.start.non_auto(),
-            self.box_offsets.end.non_auto(),
-        ) {
-            (None, None) => (
-                self.static_position_rect_axis,
-                original_parent_writing_mode,
-                self.flip_anchor,
-                None,
-            ),
-            (Some(start), Some(end)) => {
-                let alignment_container = RectAxis {
-                    origin: start,
-                    length: self.available_space(),
-                };
-                (
-                    alignment_container,
-                    containing_block_writing_mode,
-                    false,
-                    Some(LogicalSides1D { start, end }),
-                )
-            },
-            // If a single offset is auto, for alignment purposes it resolves to the amount
-            // that makes the inset-modified containing block be exactly as big as the abspos.
-            // Therefore the free space is zero and the alignment value is irrelevant.
-            (Some(start), None) => return start,
-            (None, Some(end)) => {
-                return self.containing_size - size - end;
-            },
-        };
+        let (alignment_container, alignment_container_writing_mode, axis, flip_anchor, offsets) =
+            match (
+                self.box_offsets.start.non_auto(),
+                self.box_offsets.end.non_auto(),
+            ) {
+                (None, None) => (
+                    self.static_position_rect_axis,
+                    original_parent_writing_mode,
+                    self.static_axis,
+                    self.flip_anchor,
+                    None,
+                ),
+                (Some(start), Some(end)) => {
+                    let alignment_container = RectAxis {
+                        origin: start,
+                        length: self.available_space(),
+                    };
+                    (
+                        alignment_container,
+                        containing_block_writing_mode,
+                        self.axis,
+                        false,
+                        Some(LogicalSides1D { start, end }),
+                    )
+                },
+                // If a single offset is auto, for alignment purposes it resolves to the amount
+                // that makes the inset-modified containing block be exactly as big as the abspos.
+                // Therefore the free space is zero and the alignment value is irrelevant.
+                (Some(start), None) => return start,
+                (None, Some(end)) => {
+                    return self.containing_size - size - end;
+                },
+            };
 
-        // TODO: https://drafts.csswg.org/css-writing-modes/#orthogonal-flows
-
-        let self_value_matches_container = || {
-            self.axis == LogicalAxis::Block ||
-                self_writing_mode.is_bidi_ltr() == alignment_container_writing_mode.is_bidi_ltr()
-        };
+        let self_value_matches_container =
+            || starts_at_same_side(self_writing_mode, alignment_container_writing_mode, axis);
 
         // Here we resolve the alignment to either start, center, or end.
         // Note we need to handle both self-alignment values (when some inset isn't auto)
@@ -1147,9 +1536,10 @@ impl AbsoluteAxisSolver {
             // https://drafts.csswg.org/css-align/#valdef-self-position-center
             // https://drafts.csswg.org/css-align/#valdef-align-content-space-around
             // https://drafts.csswg.org/css-align/#valdef-align-content-space-evenly
-            AlignFlags::CENTER | AlignFlags::SPACE_AROUND | AlignFlags::SPACE_EVENLY => {
-                AlignFlags::CENTER
-            },
+            AlignFlags::CENTER |
+            AlignFlags::SPACE_AROUND |
+            AlignFlags::SPACE_EVENLY |
+            AlignFlags::ANCHOR_CENTER => AlignFlags::CENTER,
             // https://drafts.csswg.org/css-align/#valdef-self-position-self-start
             AlignFlags::SELF_START if self_value_matches_container() => AlignFlags::START,
             AlignFlags::SELF_START => AlignFlags::END,
@@ -1162,7 +1552,7 @@ impl AbsoluteAxisSolver {
             //   physical edge. `left` is the block-start edge in `vertical-lr`
             //   and the block-end edge in `vertical-rl`; `right` is the reverse.
             // https://drafts.csswg.org/css-align/#valdef-justify-content-left
-            AlignFlags::LEFT if self.axis == LogicalAxis::Block => {
+            AlignFlags::LEFT if axis == LogicalAxis::Block => {
                 if alignment_container_writing_mode.is_horizontal() ||
                     alignment_container_writing_mode.block_start_physical_side() ==
                         PhysicalSide::Left
@@ -1173,7 +1563,7 @@ impl AbsoluteAxisSolver {
                 }
             },
             // https://drafts.csswg.org/css-align/#valdef-justify-content-right
-            AlignFlags::RIGHT if self.axis == LogicalAxis::Block => {
+            AlignFlags::RIGHT if axis == LogicalAxis::Block => {
                 if alignment_container_writing_mode.is_horizontal() ||
                     alignment_container_writing_mode.block_start_physical_side() ==
                         PhysicalSide::Right
@@ -1216,8 +1606,17 @@ impl AbsoluteAxisSolver {
             alignment
         };
 
+        let anchor_center = self.anchoring.and_then(|anchoring| anchoring.center);
         let origin = match alignment {
             AlignFlags::START => alignment_container.origin,
+            AlignFlags::CENTER if let Some(center) = anchor_center => {
+                let origin = center - size / 2;
+                if free_space >= Au::zero() && flags != AlignFlags::UNSAFE {
+                    let start = alignment_container.origin;
+                    return origin.clamp(start, start + free_space);
+                }
+                origin
+            },
             AlignFlags::CENTER => alignment_container.origin + free_space / 2,
             AlignFlags::END => alignment_container.origin + free_space,
             _ => unreachable!(),
@@ -1236,8 +1635,15 @@ impl AbsoluteAxisSolver {
 
         // Handle default overflow alignment.
         // https://drafts.csswg.org/css-align/#auto-safety-position
-        let min = Au::zero().min(offsets.start);
-        let max = self.containing_size - Au::zero().min(offsets.end) - size;
+        let limits = self.anchoring.map_or(
+            RectAxis {
+                origin: Au::zero(),
+                length: self.containing_size,
+            },
+            |anchoring| anchoring.limits,
+        );
+        let min = limits.origin.min(offsets.start);
+        let max = (limits.origin + limits.length).max(self.containing_size - offsets.end) - size;
         origin.clamp_between_extremums(min, Some(max))
     }
 }
@@ -1303,6 +1709,9 @@ pub(crate) struct LayoutRootLayoutInputs {
     containing_block_style: ServoArc<ComputedValues>,
     /// This is the writing mode of the absolute's tree parent.
     original_parent_writing_mode: WritingMode,
+    /// Sanderling: the style of the absolute itself, when all of the above was found.
+    #[conditional_malloc_size_of]
+    style: ServoArc<ComputedValues>,
 }
 
 impl std::fmt::Debug for LayoutRootLayoutInputs {
@@ -1322,6 +1731,22 @@ impl LayoutRootLayoutInputs {
         context: &IndependentFormattingContext,
         shared_fragment: &ArcRefCell<HoistedSharedFragment>,
     ) -> Result<(), ()> {
+        let style = context.style();
+        if style.in_top_layer() || !style.get_box().position.is_absolutely_positioned() {
+            return Err(());
+        }
+        // Sanderling: a flexbox or a grid has worked out the alignment and the cells from these.
+        let old_position = self.style.get_position();
+        let new_position = style.get_position();
+        if old_position.align_self != new_position.align_self ||
+            old_position.justify_self != new_position.justify_self ||
+            old_position.grid_row_start != new_position.grid_row_start ||
+            old_position.grid_row_end != new_position.grid_row_end ||
+            old_position.grid_column_start != new_position.grid_column_start ||
+            old_position.grid_column_end != new_position.grid_column_end
+        {
+            return Err(());
+        }
         let containing_block = DefiniteContainingBlock {
             size: self.containing_block_size,
             style: &self.containing_block_style,
@@ -1333,13 +1758,18 @@ impl LayoutRootLayoutInputs {
             self.containing_block_origin,
             self.resolved_alignment,
             self.original_parent_writing_mode,
+            None,
         );
 
         if !positioning_context.is_empty() {
             return Err(());
         }
 
-        shared_fragment.borrow_mut().fragment = Some(Fragment::Box(box_fragment));
+        let mut shared = shared_fragment.borrow_mut();
+        if let Some(Fragment::Box(old_box)) = shared.fragment.as_ref() {
+            box_fragment.set_parent(old_box.parent());
+        }
+        shared.fragment = Some(Fragment::Box(box_fragment));
         Ok(())
     }
 }
@@ -1347,6 +1777,12 @@ impl LayoutRootLayoutInputs {
 enum AbsoluteContainingBlock<'a> {
     Fragment(&'a BoxFragment),
     InitialContainingBlock(PhysicalSize<Au>, &'a ServoArc<ComputedValues>),
+    /// Sanderling: see [`PositioningContext::layout_collected_children_of_inline_box`].
+    InlineBox {
+        rect: PhysicalRect<Au>,
+        content_box_size: PhysicalSize<Au>,
+        style: &'a ServoArc<ComputedValues>,
+    },
 }
 
 impl<'a> AbsoluteContainingBlock<'a> {
@@ -1358,6 +1794,66 @@ impl<'a> AbsoluteContainingBlock<'a> {
             AbsoluteContainingBlock::InitialContainingBlock(size, _) => {
                 PhysicalRect::new(PhysicalPoint::zero(), *size)
             },
+            AbsoluteContainingBlock::InlineBox { rect, .. } => *rect,
+        }
+    }
+
+    /// Added for Sanderling, see [`OriginalContainingBlock::scrollable_rect`]. `fragments` is what is
+    /// in the containing block already.
+    fn scrollable_rect(&self, rect: PhysicalRect<Au>, fragments: &[Fragment]) -> PhysicalRect<Au> {
+        // Only what is in the flow counts, and where it is without relative positioning.
+        let in_flow = |containing_block: Option<&ContainingBlock>| {
+            fragments
+                .iter()
+                .filter_map(|fragment| {
+                    let Some(fragment) = fragment.retrieve_box_fragment() else {
+                        return Some(fragment.base()?.rect());
+                    };
+                    let style = fragment.style();
+                    let rect = fragment.margin_rect();
+                    match (style.get_box().position, containing_block) {
+                        (Position::Absolute | Position::Fixed, _) => None,
+                        (Position::Relative, Some(containing_block)) => {
+                            let shift = relative_adjustement(&style, containing_block)
+                                .to_physical_offset(containing_block.style.writing_mode);
+                            Some(rect.translate(-shift))
+                        },
+                        _ => Some(rect),
+                    }
+                })
+                .reduce(|all, rect| all.union(&rect))
+        };
+        match self {
+            AbsoluteContainingBlock::Fragment(fragment) => {
+                let style = fragment.style();
+                // In a grid, it can also be only some of its cells.
+                if !style.establishes_scroll_container(fragment.base.flags) ||
+                    rect.size != fragment.padding_rect().size
+                {
+                    return rect;
+                }
+                let containing_block = DefiniteContainingBlock {
+                    size: LogicalVec2::from_physical_size(
+                        &fragment.content_rect().size,
+                        style.writing_mode,
+                    ),
+                    style: &style,
+                };
+                in_flow(Some(&(&containing_block).into())).map_or(rect, |bounds| {
+                    let bounds = bounds.outer_rect(fragment.padding());
+                    rect.union(&reachable_overflow(&style, bounds, rect))
+                })
+            },
+            AbsoluteContainingBlock::InitialContainingBlock(..) => {
+                let root = fragments
+                    .iter()
+                    .find_map(|fragment| fragment.retrieve_box_fragment());
+                let (Some(root), Some(bounds)) = (root, in_flow(None)) else {
+                    return rect;
+                };
+                rect.union(&reachable_overflow(&root.style(), bounds, rect))
+            },
+            AbsoluteContainingBlock::InlineBox { .. } => rect,
         }
     }
 
@@ -1365,6 +1861,9 @@ impl<'a> AbsoluteContainingBlock<'a> {
         match self {
             AbsoluteContainingBlock::Fragment(box_fragment) => box_fragment.content_rect().size,
             AbsoluteContainingBlock::InitialContainingBlock(size, ..) => *size,
+            AbsoluteContainingBlock::InlineBox {
+                content_box_size, ..
+            } => *content_box_size,
         }
     }
 
@@ -1373,9 +1872,8 @@ impl<'a> AbsoluteContainingBlock<'a> {
             AbsoluteContainingBlock::Fragment(box_fragment) => {
                 RefOrAtomicRef::AtomicRef(box_fragment.style())
             },
-            AbsoluteContainingBlock::InitialContainingBlock(_, style) => {
-                RefOrAtomicRef::Ref(*style)
-            },
+            AbsoluteContainingBlock::InitialContainingBlock(_, style) |
+            AbsoluteContainingBlock::InlineBox { style, .. } => RefOrAtomicRef::Ref(*style),
         }
     }
 }

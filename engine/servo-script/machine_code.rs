@@ -5,17 +5,25 @@
 //! Sanderling: hands the machine code of a site's scripts on to the next process that has pages of
 //! it, by way of the browser (`code_store.rs` in the constellation).
 
+use std::io::Write;
 use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use js::{give_machine_code, take_machine_code_later};
+use http::header::{self, HeaderMap};
+use js::{
+    LastingMachineCode, give_machine_code, never_keep_machine_code, report_machine_code,
+    take_machine_code_later,
+};
 use servo_base::generic_channel::{self, GenericSharedMemory};
 use servo_base::id::{PipelineId, WebViewId};
 use servo_config::opts;
-use servo_constellation_traits::{ScriptToConstellationMessage, ScriptToConstellationSender};
+use servo_constellation_traits::{
+    NewMachineCode, ScriptToConstellationMessage, ScriptToConstellationSender, StoredMachineCode,
+};
 use servo_url::ServoUrl;
 
 /// How much the browser takes.
-const MOST: usize = 4 << 20;
+const MOST: usize = 16 << 20;
 
 /// To be called for each page before it loads. The first one asks the browser what there is, so that
 /// the answer is there when the first script comes.
@@ -30,8 +38,7 @@ pub(crate) fn ask(
         return;
     }
     ASKED.call_once(|| {
-        let Some((sender, receiver)) = generic_channel::channel::<Option<GenericSharedMemory>>()
-        else {
+        let Some((sender, receiver)) = generic_channel::channel::<StoredMachineCode>() else {
             return;
         };
         let question = ScriptToConstellationMessage::GetMachineCode(sender);
@@ -42,8 +49,14 @@ pub(crate) fn ask(
         // nobody else has this copy.
         unsafe {
             take_machine_code_later(Box::new(move || {
-                let code = receiver.recv().ok()??;
-                Some(Box::new(Code(code)))
+                let answer = receiver.recv().unwrap_or_default();
+                COUNTS.store(answer.counts, Ordering::Relaxed);
+                let lasting = LastingMachineCode {
+                    is_on: answer.lasts,
+                    is_choosy: answer.is_choosy,
+                    scheme: "https://",
+                };
+                (answer.code.map(|code| Box::new(Code(code)) as _), lasting)
             }))
         };
     });
@@ -54,12 +67,47 @@ pub(crate) fn store(browser: &ScriptToConstellationSender, webview: WebViewId, p
     if !opts::get().multiprocess {
         return;
     }
-    if let Some(code) = give_machine_code(MOST) {
-        let code = GenericSharedMemory::from_vec(code);
+    if let Some(gift) = give_machine_code(MOST) {
+        let code = NewMachineCode {
+            all: GenericSharedMemory::from_vec(gift.all),
+            lasting: gift.lasting.map(GenericSharedMemory::from_vec),
+            cost: gift.cost.as_micros().try_into().unwrap_or(u64::MAX),
+        };
         let message = ScriptToConstellationMessage::StoreMachineCode(code);
         _ = browser.send((webview, page, message));
     }
+    if COUNTS.load(Ordering::Relaxed) {
+        // The error output of a page process goes where the user of the measurements said. Other
+        // processes write there too, so this has to be a single write.
+        let line = format!(
+            "machine code counts: {{\"pid\":{},\"counts\":{}}}\n",
+            std::process::id(),
+            report_machine_code()
+        );
+        _ = std::io::stderr().write_all(line.as_bytes());
+    }
 }
+
+/// To be called with the headers of the answer that a script came with. If the site wants no copies
+/// of it, nothing that is made of it is kept either.
+pub(crate) fn note_headers(url: &ServoUrl, headers: Option<&HeaderMap>) {
+    // Files of extensions come without any.
+    let is_unwanted = headers.map_or(url.scheme() != "chrome-extension", |headers| {
+        headers
+            .get_all(header::CACHE_CONTROL)
+            .iter()
+            .any(|value| {
+                value.as_bytes().split(|&b| b == b',').any(|part| {
+                    part.trim_ascii().eq_ignore_ascii_case(b"no-store")
+                })
+            })
+    });
+    if is_unwanted {
+        never_keep_machine_code(url.as_str());
+    }
+}
+
+static COUNTS: AtomicBool = AtomicBool::new(false);
 
 struct Code(GenericSharedMemory);
 

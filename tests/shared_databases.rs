@@ -133,7 +133,15 @@ fn page_processes() -> Vec<String> {
     let children = threads
         .filter_map(|thread| fs::read_to_string(thread.ok()?.path().join("children")).ok())
         .collect::<String>();
-    children.split_whitespace().map(str::to_owned).collect()
+    children
+        .split_whitespace()
+        // There is also one that talks to servers.
+        .filter(|process| {
+            let arguments = fs::read(format!("/proc/{process}/cmdline")).unwrap_or_default();
+            String::from_utf8_lossy(&arguments).contains("--content-process")
+        })
+        .map(str::to_owned)
+        .collect()
 }
 
 #[test]

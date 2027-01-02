@@ -15,3 +15,8 @@ partial interface HTMLDListElement {
   // [CEReactions]
   //         attribute boolean compact;
 };
+
+// Added for Sanderling: attributes that had been left out.
+partial interface HTMLDListElement {
+  [CEReactions] attribute boolean compact;
+};

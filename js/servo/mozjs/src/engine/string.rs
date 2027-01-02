@@ -160,6 +160,11 @@ pub(crate) unsafe fn JS_GetLatin1StringCharsAndLength(
     s.as_ptr()
 }
 
+/// The text of a string, which must stay alive meanwhile.
+pub(crate) unsafe fn text_of<'a>(str_: *mut root::JSString) -> &'a str {
+    &*std::ptr::from_ref(to_str(str_).get().as_str())
+}
+
 pub(crate) unsafe fn JS_GetTwoByteStringCharsAndLength(
     _: *mut root::JSContext,
     _: *const root::JS::AutoRequireNoGC,

@@ -6,6 +6,7 @@ use bytes::Bytes;
 
 use super::{Pending, Piece};
 use crate::format::{Codec, Invalid, Kind, Micros, Parsed, Reader, SECOND, Sample, Track};
+use crate::protection::PROTECTED;
 
 /// No box that has to be read at once is larger than this. `mdat` can be, in a file.
 const LARGEST_BOX: u64 = 512 << 20;
@@ -129,6 +130,9 @@ pub fn movie(moov: &[u8]) -> Parsed<Movie> {
         let (timescale, duration) = times(mdhd)?;
         let stbl = find(trak, &[b"mdia", b"minf", b"stbl"]).ok_or(Invalid("no stbl"))?;
         let stsd = find(stbl, &[b"stsd"]).ok_or(Invalid("no stsd"))?;
+        if is_protected(stsd) {
+            return Err(Invalid(PROTECTED));
+        }
         let Some(track) = description(id, stsd) else {
             // Text, or a codec that is not known. The other tracks may be fine.
             continue;
@@ -194,6 +198,28 @@ fn edit_shift(elst: &[u8], movie_scale: u64, timescale: u64) -> Parsed<i64> {
     Ok(shift)
 }
 
+/// Whether this describes pictures or sound that need a key.
+fn is_protected(stsd: &[u8]) -> bool {
+    boxes(stsd.get(8..).unwrap_or_default()).any(|(kind, _)| matches!(&kind, b"encv" | b"enca"))
+}
+
+/// The boxes with which a page can ask for the key, one after the other. None if none is needed.
+pub fn protection(data: &[u8]) -> Option<Vec<u8>> {
+    let moov = find(data, &[b"moov"])?;
+    let needs_key = boxes(moov).filter(|(kind, _)| kind == b"trak").any(|(_, trak)| {
+        find(trak, &[b"mdia", b"minf", b"stbl", b"stsd"]).is_some_and(is_protected)
+    });
+    needs_key.then(|| {
+        let mut all = Vec::new();
+        for (kind, content) in boxes(moov).filter(|(kind, _)| kind == b"pssh") {
+            all.extend((content.len() as u32 + 8).to_be_bytes());
+            all.extend(kind);
+            all.extend(content);
+        }
+        all
+    })
+}
+
 fn description(id: u32, stsd: &[u8]) -> Option<Track> {
     let mut track = Track {
         id,
@@ -204,12 +230,13 @@ fn description(id: u32, stsd: &[u8]) -> Option<Track> {
         sample_rate: 0,
         channels: 0,
         alpha: false,
+        live: false,
     };
     for (kind, entry) in boxes(stsd.get(8..)?) {
         let mut reader = Reader(entry);
         reader.take(8).ok()?;
         match &kind {
-            b"avc1" | b"avc3" | b"vp08" | b"vp09" | b"av01" => {
+            b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"vp08" | b"vp09" | b"av01" => {
                 reader.take(16).ok()?;
                 track.width = reader.u16().ok()?.into();
                 track.height = reader.u16().ok()?.into();
@@ -218,6 +245,7 @@ fn description(id: u32, stsd: &[u8]) -> Option<Track> {
                     b"vp08" => (Codec::Vp8, &[][..]),
                     b"vp09" => (Codec::Vp9, &[][..]),
                     b"av01" => (Codec::Av1, find(inner, &[b"av1C"])?),
+                    b"hvc1" | b"hev1" => (Codec::Hevc, find(inner, &[b"hvcC"])?),
                     _ => (Codec::H264, find(inner, &[b"avcC"])?),
                 };
                 track.codec = codec;

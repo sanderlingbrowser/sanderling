@@ -20,6 +20,8 @@ enum PredefinedColorSpace { "srgb", "srgb-linear", "display-p3", "display-p3-lin
 
 enum CanvasColorType { "unorm8", "float16" };
 
+enum ImageSmoothingQuality { "low", "medium", "high" };
+
 enum CanvasFillRule { "nonzero", "evenodd" };
 
 dictionary CanvasRenderingContext2DSettings {
@@ -62,6 +64,7 @@ interface mixin CanvasState {
   undefined save(); // push state on state stack
   undefined restore(); // pop state stack and restore state
   undefined reset();
+  boolean isContextLost();
 };
 
 interface mixin CanvasTransform {
@@ -99,7 +102,7 @@ interface mixin CanvasCompositing {
 interface mixin CanvasImageSmoothing {
   // image smoothing
   attribute boolean imageSmoothingEnabled; // (default true)
-  // attribute ImageSmoothingQuality imageSmoothingQuality; // (default low)
+  attribute ImageSmoothingQuality imageSmoothingQuality; // (default low)
 };
 
 interface mixin CanvasFillStrokeStyles {
@@ -109,6 +112,7 @@ interface mixin CanvasFillStrokeStyles {
   CanvasGradient createLinearGradient(double x0, double y0, double x1, double y1);
   [Throws]
   CanvasGradient createRadialGradient(double x0, double y0, double r0, double x1, double y1, double r1);
+  CanvasGradient createConicGradient(double startAngle, double x, double y);
   [Throws]
   CanvasPattern? createPattern(CanvasImageSource image, [LegacyNullToEmptyString] DOMString repetition);
 };
@@ -123,7 +127,7 @@ interface mixin CanvasShadowStyles {
 
 interface mixin CanvasFilters {
   // filters
-  //attribute DOMString filter; // (default "none")
+  attribute DOMString filter; // (default "none")
 };
 
 interface mixin CanvasRect {
@@ -146,8 +150,8 @@ interface mixin CanvasDrawPath {
                         optional CanvasFillRule fillRule = "nonzero");
   boolean isPointInPath(Path2D path, unrestricted double x, unrestricted double y,
                         optional CanvasFillRule fillRule = "nonzero");
-  //boolean isPointInStroke(unrestricted double x, unrestricted double y);
-  //boolean isPointInStroke(Path2D path, unrestricted double x, unrestricted double y);
+  boolean isPointInStroke(unrestricted double x, unrestricted double y);
+  boolean isPointInStroke(Path2D path, unrestricted double x, unrestricted double y);
 };
 
 interface mixin CanvasUserInterface {
@@ -186,12 +190,14 @@ interface mixin CanvasDrawImage {
 interface mixin CanvasImageData {
   // pixel manipulation
   [Throws]
-  ImageData createImageData([EnforceRange] long sw, [EnforceRange] long sh);
+  ImageData createImageData([EnforceRange] long sw, [EnforceRange] long sh,
+                            optional ImageDataSettings settings = {});
   [Throws]
   ImageData createImageData(ImageData imagedata);
   [Throws]
   ImageData getImageData([EnforceRange] long sx, [EnforceRange] long sy,
-                         [EnforceRange] long sw, [EnforceRange] long sh);
+                         [EnforceRange] long sw, [EnforceRange] long sh,
+                         optional ImageDataSettings settings = {});
   undefined putImageData(ImageData imagedata, [EnforceRange] long dx, [EnforceRange] long dy);
   undefined putImageData(ImageData imagedata, [EnforceRange] long dx, [EnforceRange] long dy,
                          [EnforceRange] long dirtyX, [EnforceRange] long dirtyY,
@@ -203,6 +209,10 @@ enum CanvasLineJoin { "round", "bevel", "miter"};
 enum CanvasTextAlign { "start", "end", "left", "right", "center" };
 enum CanvasTextBaseline { "top", "hanging", "middle", "alphabetic", "ideographic", "bottom" };
 enum CanvasDirection { "ltr", "rtl", "inherit" };
+enum CanvasFontKerning { "auto", "normal", "none" };
+enum CanvasFontStretch { "ultra-condensed", "extra-condensed", "condensed", "semi-condensed", "normal", "semi-expanded", "expanded", "extra-expanded", "ultra-expanded" };
+enum CanvasFontVariantCaps { "normal", "small-caps", "all-small-caps", "petite-caps", "all-petite-caps", "unicase", "titling-caps" };
+enum CanvasTextRendering { "auto", "optimizeSpeed", "optimizeLegibility", "geometricPrecision" };
 
 interface mixin CanvasPathDrawingStyles {
   // line caps/joins
@@ -224,6 +234,13 @@ interface mixin CanvasTextDrawingStyles {
   attribute CanvasTextBaseline textBaseline; // "top", "hanging", "middle", "alphabetic",
                                       // "ideographic", "bottom" (default: "alphabetic")
   attribute CanvasDirection direction; // "ltr", "rtl", "inherit" (default: "inherit")
+  attribute DOMString letterSpacing; // (default: "0px")
+  attribute DOMString wordSpacing; // (default: "0px")
+  attribute CanvasFontKerning fontKerning; // "auto", "normal", "none" (default: "auto")
+  attribute CanvasFontStretch fontStretch; // (default: "normal")
+  attribute CanvasFontVariantCaps fontVariantCaps; // (default: "normal")
+  attribute CanvasTextRendering textRendering; // (default: "auto")
+  attribute DOMString lang; // (default: "inherit")
 };
 
 interface mixin CanvasPath {

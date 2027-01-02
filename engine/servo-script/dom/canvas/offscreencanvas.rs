@@ -6,7 +6,7 @@ use std::cell::Cell;
 
 use dom_struct::dom_struct;
 use euclid::default::Size2D;
-use js::error::throw_type_error;
+use js::context::NoGC;
 use js::realm::CurrentRealm;
 use js::rust::{HandleObject, HandleValue};
 use pixels::{EncodedImageType, Snapshot};
@@ -20,23 +20,20 @@ use script_bindings::reflector::reflect_dom_object_with_proto;
 use script_bindings::structuredclone::StructuredData;
 use script_bindings::weakref::WeakRef;
 use servo_base::id::{OffscreenCanvasId, OffscreenCanvasIndex};
+use servo_canvas_traits::canvas::CanvasCommand;
 #[cfg(feature = "webgl")]
 use servo_canvas_traits::webgl::{GLContextAttributes, WebGLVersion};
 use servo_constellation_traits::{BlobImpl, TransferableOffscreenCanvas};
+use webrender_api::ImageKey;
 
-use crate::canvas_context::{CanvasContext, OffscreenRenderingContext};
-#[cfg(feature = "webgl")]
-use crate::conversions::Convert;
+use crate::canvas_context::{CanvasContext, ContextOptions, OffscreenRenderingContext};
 use crate::dom::RootedPromise;
 use crate::dom::bindings::codegen::Bindings::CanvasRenderingContext2DBinding::CanvasRenderingContext2DSettings;
 use crate::dom::bindings::codegen::Bindings::OffscreenCanvasBinding::{
     ImageEncodeOptions, OffscreenCanvasMethods,
     OffscreenRenderingContext as RootedOffscreenRenderingContext, OffscreenRenderingContextId,
 };
-#[cfg(feature = "webgl")]
-use crate::dom::bindings::codegen::Bindings::WebGLRenderingContextBinding::WebGLContextAttributes;
 use crate::dom::bindings::codegen::UnionTypes::HTMLCanvasElementOrOffscreenCanvas as RootedHTMLCanvasElementOrOffscreenCanvas;
-use crate::dom::bindings::conversions::ConversionResult;
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
 use crate::dom::bindings::reflector::DomGlobal;
@@ -48,10 +45,13 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmlcanvaselement::HTMLCanvasElement;
 use crate::dom::imagebitmap::ImageBitmap;
 use crate::dom::imagebitmaprenderingcontext::ImageBitmapRenderingContext;
+use crate::dom::node::NodeTraits;
 use crate::dom::offscreencanvasrenderingcontext2d::OffscreenCanvasRenderingContext2D;
 use crate::dom::promise::Promise;
 #[cfg(feature = "webgl")]
-use crate::dom::types::{WebGLRenderingContext, Window};
+use crate::dom::types::WebGLRenderingContext;
+#[cfg(feature = "webgpu")]
+use crate::dom::webgpu::gpucanvascontext::GPUCanvasContext;
 #[cfg(feature = "webgl")]
 use crate::dom::webgl::webgl2renderingcontext::WebGL2RenderingContext;
 
@@ -70,6 +70,14 @@ pub(crate) struct OffscreenCanvas {
 
     /// <https://html.spec.whatwg.org/multipage/#offscreencanvas-placeholder>
     placeholder: Option<WeakRef<HTMLCanvasElement>>,
+
+    /// Added for Sanderling: the image that the placeholder shows, if this canvas was transferred,
+    /// mostly to a worker. The canvas element owns it.
+    #[no_trace]
+    placeholder_key: Cell<Option<(ImageKey, u64)>>,
+
+    /// Added for Sanderling: a task is on its way that shows what was drawn.
+    will_present: Cell<bool>,
 }
 
 impl OffscreenCanvas {
@@ -84,6 +92,62 @@ impl OffscreenCanvas {
             height: Cell::new(height),
             context: DomRefCell::new(None),
             placeholder,
+            placeholder_key: Default::default(),
+            will_present: Default::default(),
+        }
+    }
+
+    /// Added for Sanderling: something was drawn that the placeholder has to show.
+    pub(crate) fn mark_placeholder_as_dirty(&self) {
+        if self.placeholder_key.get().is_some() {
+            if self.will_present.replace(true) {
+                return;
+            }
+            // All that is drawn until the current task ends comes in one piece.
+            let this = Trusted::new(self);
+            self.global()
+                .task_manager()
+                .canvas_blob_task_source()
+                .queue(task!(present_offscreen_canvas: move |_cx| {
+                    this.root().present();
+                }));
+        } else if let Some(canvas) = self.placeholder() {
+            canvas
+                .owner_document()
+                .mark_canvas_as_dirty(&canvas.as_traced());
+        }
+    }
+
+    fn present(&self) {
+        self.will_present.set(false);
+        let Some((image_key, proof)) = self.placeholder_key.get() else {
+            return;
+        };
+        // TODO: `bitmaprenderer`.
+        match &*self.context.borrow() {
+            Some(OffscreenRenderingContext::Context2d(context)) => {
+                context.send_canvas_command_immediate(CanvasCommand::Present(image_key, proof));
+            },
+            #[cfg(feature = "webgl")]
+            Some(OffscreenRenderingContext::WebGL(context)) => {
+                context.present_in_image(image_key, proof)
+            },
+            #[cfg(feature = "webgl")]
+            Some(OffscreenRenderingContext::WebGL2(context)) => {
+                context.base_context().present_in_image(image_key, proof)
+            },
+            #[cfg(feature = "webgpu")]
+            Some(OffscreenRenderingContext::WebGPU(context)) => {
+                context.present_in_image(image_key, proof)
+            },
+            _ => {},
+        }
+    }
+
+    /// Added for Sanderling: the placeholder shows the context from now on.
+    fn connect_context_to_placeholder(&self, no_gc: &NoGC) {
+        if let Some(canvas) = self.placeholder() {
+            canvas.show_offscreen_context(no_gc);
         }
     }
 
@@ -108,24 +172,6 @@ impl OffscreenCanvas {
             self.Width().try_into().unwrap_or(u32::MAX),
             self.Height().try_into().unwrap_or(u32::MAX),
         )
-    }
-
-    #[cfg(feature = "webgl")]
-    fn get_gl_attributes(
-        cx: &mut js::context::JSContext,
-        options: HandleValue,
-    ) -> Option<GLContextAttributes> {
-        match WebGLContextAttributes::new(cx, options) {
-            Ok(ConversionResult::Success(attrs)) => Some(attrs.convert()),
-            Ok(ConversionResult::Failure(error)) => {
-                throw_type_error(cx, &error);
-                None
-            },
-            _ => {
-                debug!("Unexpected error on conversion of WebGLContextAttributes");
-                None
-            },
-        }
     }
 
     pub(crate) fn origin_is_clean(&self) -> bool {
@@ -163,7 +209,7 @@ impl OffscreenCanvas {
     pub(crate) fn get_or_init_2d_context(
         &self,
         cx: &mut js::context::JSContext,
-        options: HandleValue,
+        settings: &CanvasRenderingContext2DSettings,
     ) -> Option<DomRoot<OffscreenCanvasRenderingContext2D>> {
         if let Some(ctx) = self.context() {
             return match *ctx {
@@ -172,26 +218,17 @@ impl OffscreenCanvas {
             };
         }
 
-        // Step 2. Let settings be the result of converting arg to the dictionary type
-        // CanvasRenderingContext2DSettings. (This can throw an exception.)
-        let settings = match CanvasRenderingContext2DSettings::new(cx, options) {
-            Ok(ConversionResult::Success(settings)) => settings,
-            Ok(ConversionResult::Failure(error)) => {
-                throw_type_error(cx, &error);
-                return None;
-            },
-            Err(()) => return None,
-        };
         let context = OffscreenCanvasRenderingContext2D::new(
             cx,
             &self.global(),
             self,
             self.get_size(),
-            &settings,
+            settings,
         )?;
         *self.context.safe_borrow_mut(cx.no_gc()) = Some(OffscreenRenderingContext::Context2d(
             Dom::from_ref(&*context),
         ));
+        self.connect_context_to_placeholder(cx.no_gc());
         Some(context)
     }
 
@@ -221,6 +258,7 @@ impl OffscreenCanvas {
         *self.context.safe_borrow_mut(cx.no_gc()) = Some(
             OffscreenRenderingContext::BitmapRenderer(Dom::from_ref(&*context)),
         );
+        self.connect_context_to_placeholder(cx.no_gc());
 
         // Step 3. Return context.
         Some(context)
@@ -231,7 +269,7 @@ impl OffscreenCanvas {
     pub(crate) fn get_or_init_webgl_context(
         &self,
         cx: &mut js::context::JSContext,
-        options: HandleValue,
+        attrs: GLContextAttributes,
     ) -> Option<DomRoot<WebGLRenderingContext>> {
         if let Some(ctx) = self.context() {
             return match *ctx {
@@ -245,17 +283,13 @@ impl OffscreenCanvas {
         let canvas =
             RootedHTMLCanvasElementOrOffscreenCanvas::OffscreenCanvas(DomRoot::from_ref(self));
         let size = self.get_size();
-        let attrs = Self::get_gl_attributes(cx, options)?;
-        self.global()
-            .downcast::<Window>()
-            .and_then(|window| {
-                WebGLRenderingContext::new(cx, window, &canvas, WebGLVersion::WebGL1, size, attrs)
-            })
+        WebGLRenderingContext::new(cx, &self.global(), &canvas, WebGLVersion::WebGL1, size, attrs)
             .map(|context| {
                 // Step 2. If context is null, then return null;
                 // otherwise set this's context mode to webgl or webgl2.
                 *self.context.safe_borrow_mut(cx.no_gc()) =
                     Some(OffscreenRenderingContext::WebGL(Dom::from_ref(&*context)));
+                self.connect_context_to_placeholder(cx.no_gc());
 
                 // Step 3. Return context.
                 context
@@ -267,7 +301,7 @@ impl OffscreenCanvas {
     fn get_or_init_webgl2_context(
         &self,
         cx: &mut js::context::JSContext,
-        options: HandleValue,
+        attrs: GLContextAttributes,
     ) -> Option<DomRoot<WebGL2RenderingContext>> {
         if !WebGL2RenderingContext::is_webgl2_enabled(cx, self.global().reflector().get_jsobject())
         {
@@ -285,19 +319,40 @@ impl OffscreenCanvas {
         let canvas =
             RootedHTMLCanvasElementOrOffscreenCanvas::OffscreenCanvas(DomRoot::from_ref(self));
         let size = self.get_size();
-        let attrs = Self::get_gl_attributes(cx, options)?;
-        self.global()
-            .downcast::<Window>()
-            .and_then(|window| WebGL2RenderingContext::new(cx, window, &canvas, size, attrs))
+        WebGL2RenderingContext::new(cx, &self.global(), &canvas, size, attrs)
             .map(|context| {
                 // Step 2. If context is null, then return null;
                 // otherwise set this's context mode to webgl or webgl2.
                 *self.context.safe_borrow_mut(cx.no_gc()) =
                     Some(OffscreenRenderingContext::WebGL2(Dom::from_ref(&*context)));
+                self.connect_context_to_placeholder(cx.no_gc());
 
                 // Step 3. Return context.
                 context
             })
+    }
+
+    /// <https://gpuweb.github.io/gpuweb/#canvas-rendering>
+    #[cfg(feature = "webgpu")]
+    fn get_or_init_webgpu_context(
+        &self,
+        cx: &mut js::context::JSContext,
+    ) -> Option<DomRoot<GPUCanvasContext>> {
+        if let Some(ctx) = self.context() {
+            return match *ctx {
+                OffscreenRenderingContext::WebGPU(ref ctx) => Some(DomRoot::from_ref(ctx)),
+                _ => None,
+            };
+        }
+        let global = self.global();
+        let channel = GPUCanvasContext::request_channel(&global)?;
+        let canvas =
+            RootedHTMLCanvasElementOrOffscreenCanvas::OffscreenCanvas(DomRoot::from_ref(self));
+        let context = GPUCanvasContext::new(cx, &global, &canvas, channel);
+        *self.context.safe_borrow_mut(cx.no_gc()) =
+            Some(OffscreenRenderingContext::WebGPU(Dom::from_ref(&*context)));
+        self.connect_context_to_placeholder(cx.no_gc());
+        Some(context)
     }
 
     pub(crate) fn placeholder(&self) -> Option<DomRoot<HTMLCanvasElement>> {
@@ -330,11 +385,6 @@ impl Transferable for OffscreenCanvas {
             return Err(Error::InvalidState(None));
         }
 
-        // TODO(#37882): Allow to transfer with a placeholder canvas element.
-        if self.placeholder.is_some() {
-            return Err(Error::InvalidState(None));
-        }
-
         // Step 2. Set value's context mode to detached.
         *self.context.safe_borrow_mut(cx.no_gc()) = Some(OffscreenRenderingContext::Detached);
 
@@ -352,10 +402,20 @@ impl Transferable for OffscreenCanvas {
         // TODO(#37918) Step 7. Set dataHolder.[[Language]] to language and
         // dataHolder.[[Direction]] to direction.
 
-        // TODO(#37882) Step 8. Set dataHolder.[[PlaceholderCanvas]] to be a
+        // Step 8. Set dataHolder.[[PlaceholderCanvas]] to be a
         // weak reference to value's placeholder canvas element, if value has
         // one, or null if it does not.
-        let transferred = TransferableOffscreenCanvas { width, height };
+        // Sanderling: the receiver can be in another thread. It gets the image that the element
+        // shows from now on, not the element.
+        let placeholder_key = self.placeholder_key.take().or_else(|| {
+            self.placeholder()
+                .and_then(|canvas| canvas.image_for_transferred_canvas(cx.no_gc()))
+        });
+        let transferred = TransferableOffscreenCanvas {
+            width,
+            height,
+            placeholder_key,
+        };
 
         Ok((OffscreenCanvasId::new(), transferred))
     }
@@ -375,18 +435,14 @@ impl Transferable for OffscreenCanvas {
         // dataHolder.[[Language]] and its inherited direction to
         // dataHolder.[[Direction]].
 
-        // TODO(#37882) Step 3. If dataHolder.[[PlaceholderCanvas]] is not null,
+        // Step 3. If dataHolder.[[PlaceholderCanvas]] is not null,
         // set value's placeholder canvas element to
         // dataHolder.[[PlaceholderCanvas]] (while maintaining the weak
         // reference semantics).
-        Ok(OffscreenCanvas::new(
-            cx,
-            owner,
-            None,
-            transferred.width,
-            transferred.height,
-            None,
-        ))
+        let canvas =
+            OffscreenCanvas::new(cx, owner, None, transferred.width, transferred.height, None);
+        canvas.placeholder_key.set(transferred.placeholder_key);
+        Ok(canvas)
     }
 
     fn serialized_storage<'a>(
@@ -425,36 +481,53 @@ impl OffscreenCanvasMethods<crate::DomTypeHolder> for OffscreenCanvas {
             HandleValue::null()
         };
 
+        // Step 2. Set options to the result of converting options to a JavaScript value.
+        // Sanderling: this can run scripts, which can give this canvas a context.
+        let id = match id {
+            OffscreenRenderingContextId::_2d => "2d",
+            OffscreenRenderingContextId::Bitmaprenderer => "bitmaprenderer",
+            #[cfg(feature = "webgl")]
+            OffscreenRenderingContextId::Webgl |
+            OffscreenRenderingContextId::Experimental_webgl => "webgl",
+            #[cfg(feature = "webgl")]
+            OffscreenRenderingContextId::Webgl2 |
+            OffscreenRenderingContextId::Experimental_webgl2 => "webgl2",
+            #[cfg(feature = "webgpu")]
+            OffscreenRenderingContextId::Webgpu => "webgpu",
+        };
+        let options = ContextOptions::new(cx, id, options)?;
+
         // Step 3. Throw an "InvalidStateError" DOMException if the
         // OffscreenCanvas object's context mode is detached.
         if let Some(OffscreenRenderingContext::Detached) = *self.context.borrow() {
             return Err(Error::InvalidState(None));
         }
 
-        match id {
-            OffscreenRenderingContextId::_2d => Ok(self
-                .get_or_init_2d_context(cx, options)
-                .map(RootedOffscreenRenderingContext::OffscreenCanvasRenderingContext2D)),
-            OffscreenRenderingContextId::Bitmaprenderer => Ok(self
+        let Some(options) = options else {
+            // Only WebGPU has no options.
+            #[cfg(feature = "webgpu")]
+            return Ok(self
+                .get_or_init_webgpu_context(cx)
+                .map(RootedOffscreenRenderingContext::GPUCanvasContext));
+            #[cfg(not(feature = "webgpu"))]
+            return Ok(None);
+        };
+        Ok(match options {
+            ContextOptions::Context2d(settings) => self
+                .get_or_init_2d_context(cx, &settings)
+                .map(RootedOffscreenRenderingContext::OffscreenCanvasRenderingContext2D),
+            ContextOptions::BitmapRenderer => self
                 .get_or_init_bitmaprenderer_context(cx)
-                .map(RootedOffscreenRenderingContext::ImageBitmapRenderingContext)),
+                .map(RootedOffscreenRenderingContext::ImageBitmapRenderingContext),
             #[cfg(feature = "webgl")]
-            OffscreenRenderingContextId::Webgl => Ok(self
-                .get_or_init_webgl_context(cx, options)
-                .map(RootedOffscreenRenderingContext::WebGLRenderingContext)),
+            ContextOptions::WebGL(attributes) => self
+                .get_or_init_webgl_context(cx, attributes)
+                .map(RootedOffscreenRenderingContext::WebGLRenderingContext),
             #[cfg(feature = "webgl")]
-            OffscreenRenderingContextId::Experimental_webgl => Ok(self
-                .get_or_init_webgl_context(cx, options)
-                .map(RootedOffscreenRenderingContext::WebGLRenderingContext)),
-            #[cfg(feature = "webgl")]
-            OffscreenRenderingContextId::Webgl2 => Ok(self
-                .get_or_init_webgl2_context(cx, options)
-                .map(RootedOffscreenRenderingContext::WebGL2RenderingContext)),
-            #[cfg(feature = "webgl")]
-            OffscreenRenderingContextId::Experimental_webgl2 => Ok(self
-                .get_or_init_webgl2_context(cx, options)
-                .map(RootedOffscreenRenderingContext::WebGL2RenderingContext)),
-        }
+            ContextOptions::WebGL2(attributes) => self
+                .get_or_init_webgl2_context(cx, attributes)
+                .map(RootedOffscreenRenderingContext::WebGL2RenderingContext),
+        })
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-offscreencanvas-width>
@@ -469,6 +542,7 @@ impl OffscreenCanvasMethods<crate::DomTypeHolder> for OffscreenCanvas {
         if let Some(canvas_context) = self.context() {
             canvas_context.resize();
         }
+        self.mark_placeholder_as_dirty();
 
         if let Some(canvas) = self.placeholder() {
             canvas.set_natural_width(cx, value as _)
@@ -487,6 +561,7 @@ impl OffscreenCanvasMethods<crate::DomTypeHolder> for OffscreenCanvas {
         if let Some(canvas_context) = self.context() {
             canvas_context.resize();
         }
+        self.mark_placeholder_as_dirty();
 
         if let Some(canvas) = self.placeholder() {
             canvas.set_natural_height(cx, value as _)
@@ -528,6 +603,7 @@ impl OffscreenCanvasMethods<crate::DomTypeHolder> for OffscreenCanvas {
         if let Some(canvas_context) = self.context() {
             canvas_context.reset_bitmap();
         }
+        self.mark_placeholder_as_dirty();
 
         // Step 5. Return image.
         Ok(image_bitmap)

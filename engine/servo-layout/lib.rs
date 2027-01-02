@@ -8,6 +8,7 @@
 //! painted.
 
 mod accessibility;
+mod anchor_positioning;
 mod cell;
 mod container_queries;
 mod containing_block;
@@ -17,6 +18,7 @@ mod disposal;
 mod dom;
 mod dom_traversal;
 mod fades;
+mod motion;
 mod moves;
 mod flexbox;
 pub mod flow;
@@ -38,11 +40,14 @@ mod positioned;
 mod query;
 mod quotes;
 mod replaced;
+mod scroll_anchoring;
 mod selection;
+mod shapes;
 mod sizing;
 mod style_ext;
 pub mod table;
 mod traversal;
+mod view_transitions;
 
 pub use cell::ArcRefCell;
 pub(crate) use flow::BoxTree;

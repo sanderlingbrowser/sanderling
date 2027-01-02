@@ -1,0 +1,40 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>replace</title>
+<script>
+  // The fourth and the last two are in the same character: a half of one is a unit of its own.
+  const PARTS = ["a", "b", "{{x}}", "é", "漢", "😀", "😁", "\ud83d", "\ude00"];
+  let seed = 7;
+  const below = (n) => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;
+  const text = (most, kinds) => Array.from({ length: below(most + 1) }, () => PARTS[below(kinds)]).join("");
+  const units = (s) => Array.from({ length: s.length }, (_, i) => s.charCodeAt(i).toString(16)).join(" ");
+  const byHand = (s, old, by, all) => {
+    let made = "", from = 0;
+    for (let at = s.indexOf(old); at >= 0; at = all ? s.indexOf(old, Math.max(from, at + 1)) : -1) {
+      made += s.slice(from, at) + by;
+      from = at + old.length;
+      if (!old.length && at >= s.length) break;
+    }
+    return made + s.slice(from);
+  };
+  const problems = [];
+  for (let i = 0; i < 30000 && problems.length < 5; i++) {
+    const kinds = [3, 7, 9][i % 3];
+    const s = text(12, kinds), old = text(2, kinds) || "a", by = text(3, kinds);
+    for (const all of [false, true]) {
+      const made = all ? s.replaceAll(old, by) : s.replace(old, by);
+      const filled = all ? s.replaceAll(old, () => by) : s.replace(old, () => by);
+      const right = byHand(s, old, by, all);
+      if (units(made) !== units(right) || units(filled) !== units(right) || made !== right || made.length !== right.length ||
+          encodeURI(made.toWellFormed()) !== encodeURI(right.toWellFormed())) {
+        problems.push(`${units(s)} / ${units(old)} / ${units(by)}: ${units(made)}`);
+      }
+    }
+  }
+  // Many matches in a long text: what one costs must not grow with the letters before it.
+  const long = "a,".repeat(200000), started = performance.now();
+  if (long.replaceAll(",", "é") !== "aé".repeat(200000)) problems.push("the long text is wrong");
+  const took = performance.now() - started;
+  if (took > 1000) problems.push(`the long text took ${Math.round(took)} ms`);
+  document.title = problems.length ? `failed: ${problems.join("; ")}` : "replace ready";
+</script>

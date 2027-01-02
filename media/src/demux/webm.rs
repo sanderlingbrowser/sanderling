@@ -4,6 +4,7 @@ use bytes::Bytes;
 
 use super::{Pending, Piece};
 use crate::format::{Codec, Invalid, Kind, Micros, Parsed, Reader, Sample, Track};
+use crate::protection::PROTECTED;
 
 const EBML: u32 = 0x1a45_dfa3;
 const SEGMENT: u32 = 0x1853_8067;
@@ -208,6 +209,9 @@ impl Stream {
                         .then(|| (duration * self.timescale as f64 / 1000.0) as Micros);
                 },
                 TRACKS => {
+                    if elements(&content).any(|(id, entry)| id == 0xae && key(entry).is_some()) {
+                        return Err(Invalid(PROTECTED));
+                    }
                     self.tracks = elements(&content)
                         .filter(|(id, _)| *id == 0xae)
                         .filter_map(|(_, entry)| track(entry))
@@ -350,6 +354,28 @@ fn opacity(additions: &[u8]) -> Option<&[u8]> {
     })
 }
 
+/// The key that a track needs, by its id.
+fn key(entry: &[u8]) -> Option<&[u8]> {
+    let find = |data, wanted| elements(data).find(|(id, _)| *id == wanted).map(|(_, inner)| inner);
+    let encryption = find(find(find(entry, 0x6d80)?, 0x6240)?, 0x5035)?;
+    Some(find(encryption, 0x47e2).unwrap_or_default())
+}
+
+/// The id of the key that a page has to ask for. None if none is needed.
+pub fn protection(data: &[u8]) -> Option<Vec<u8>> {
+    let (EBML, Some(size), length) = header(data).ok()?? else {
+        return None;
+    };
+    let rest = data.get(length.checked_add(usize::try_from(size).ok()?)?..)?;
+    let (SEGMENT, _, length) = header(rest).ok()?? else {
+        return None;
+    };
+    // Most of the segment has not arrived yet.
+    let (_, tracks) = elements(&rest[length..]).find(|(id, _)| *id == TRACKS)?;
+    let mut entries = elements(tracks).filter(|(id, _)| *id == 0xae);
+    entries.find_map(|(_, entry)| key(entry)).map(<[u8]>::to_vec)
+}
+
 fn track(entry: &[u8]) -> Option<WebmTrack> {
     let mut track = Track {
         id: 0,
@@ -360,6 +386,7 @@ fn track(entry: &[u8]) -> Option<WebmTrack> {
         sample_rate: 48_000,
         channels: 2,
         alpha: false,
+        live: false,
     };
     let mut known = false;
     let mut duration = None;
@@ -399,7 +426,7 @@ fn track(entry: &[u8]) -> Option<WebmTrack> {
                     }
                 }
             },
-            // Encrypted or packed.
+            // Packed.
             0x6d80 => return None,
             _ => {},
         }

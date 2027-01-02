@@ -143,6 +143,13 @@ bitflags! {
 
         /// Whether this style uses an element-scoped `random()`.
         const USES_ELEMENT_SCOPED_RANDOM = 1 << 29;
+
+        /// Added for Sanderling: the lines of the element are perpendicular to those of its layout
+        /// parent, because of `writing-mode`.
+        const IS_ORTHOGONAL_TO_PARENT = 1 << 30;
+
+        /// Added for Sanderling: `writing-mode` is not that of the layout parent.
+        const HAS_OTHER_WRITING_MODE_THAN_PARENT = 1 << 31;
     }
 }
 

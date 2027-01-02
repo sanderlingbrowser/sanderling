@@ -34,6 +34,11 @@ use crate::platform::font_list::{
     default_system_generic_font_family, for_each_available_family, for_each_variation,
 };
 
+const FREE_FONT_KEYS_BATCH_SIZE: usize = 40;
+const FREE_FONT_INSTANCE_KEYS_BATCH_SIZE: usize = 40;
+/// Sanderling: upper bound on families fetched in a single [`SystemFontServiceMessage::GetFontTemplatesBatch`].
+const MAX_FONT_TEMPLATES_BATCH_SIZE: usize = 64;
+
 #[derive(Default, MallocSizeOf)]
 struct ResolvedGenericFontFamilies {
     default: OnceCell<LowercaseFontFamilyName>,
@@ -141,6 +146,14 @@ impl SystemFontService {
                     let _ =
                         result_sender.send(self.get_font_templates(font_descriptor, font_family));
                 },
+                SystemFontServiceMessage::GetFontTemplatesBatch(font_families, result_sender) => {
+                    let templates = font_families
+                        .into_iter()
+                        .take(MAX_FONT_TEMPLATES_BATCH_SIZE)
+                        .map(|font_family| self.get_font_templates(None, font_family))
+                        .collect();
+                    let _ = result_sender.send(templates);
+                },
                 SystemFontServiceMessage::GetFontInstance(
                     painter_id,
                     identifier,
@@ -174,6 +187,23 @@ impl SystemFontService {
                             .pop()
                             .unwrap(),
                     );
+                },
+                SystemFontServiceMessage::GetFontKeysBatch(
+                    painter_id,
+                    font_key_count,
+                    font_instance_key_count,
+                    result_sender,
+                ) => {
+                    // Sanderling: cap batch sizes so an untrusted process cannot force unbounded allocations.
+                    let font_key_count = font_key_count.min(FREE_FONT_KEYS_BATCH_SIZE);
+                    let font_instance_key_count =
+                        font_instance_key_count.min(FREE_FONT_INSTANCE_KEYS_BATCH_SIZE);
+                    let keys = self.take_font_keys_batch(
+                        painter_id,
+                        font_key_count,
+                        font_instance_key_count,
+                    );
+                    let _ = result_sender.send(keys);
                 },
                 SystemFontServiceMessage::GetFontData(identifier, result_sender) => {
                     let _ = result_sender.send(self.get_font_data(identifier));
@@ -222,16 +252,58 @@ impl SystemFontService {
             return;
         }
 
-        const FREE_FONT_KEYS_BATCH_SIZE: usize = 40;
-        const FREE_FONT_INSTANCE_KEYS_BATCH_SIZE: usize = 40;
         let (mut new_font_keys, mut new_font_instance_keys) = self.paint_api.fetch_font_keys(
-            FREE_FONT_KEYS_BATCH_SIZE - free_font_keys.len(),
-            FREE_FONT_INSTANCE_KEYS_BATCH_SIZE - free_font_instance_keys.len(),
+            FREE_FONT_KEYS_BATCH_SIZE.saturating_sub(free_font_keys.len()),
+            FREE_FONT_INSTANCE_KEYS_BATCH_SIZE.saturating_sub(free_font_instance_keys.len()),
             painter_id,
         );
 
         free_font_keys.append(&mut new_font_keys);
         free_font_instance_keys.append(&mut new_font_instance_keys);
+    }
+
+    /// Sanderling: hands out a batch of WebRender font and font instance keys to a content-process
+    /// proxy, refilling from Paint only when our local pool cannot cover the request.
+    #[servo_tracing::instrument(skip_all)]
+    fn take_font_keys_batch(
+        &mut self,
+        painter_id: PainterId,
+        font_key_count: usize,
+        font_instance_key_count: usize,
+    ) -> (Vec<FontKey>, Vec<FontInstanceKey>) {
+        let free_font_keys = self.free_font_keys.entry(painter_id).or_default();
+        let free_font_instance_keys = self.free_font_instance_keys.entry(painter_id).or_default();
+
+        let missing_font_keys = font_key_count.saturating_sub(free_font_keys.len());
+        let missing_instance_keys =
+            font_instance_key_count.saturating_sub(free_font_instance_keys.len());
+        if missing_font_keys > 0 || missing_instance_keys > 0 {
+            let fetch_font_keys = if missing_font_keys > 0 {
+                missing_font_keys + FREE_FONT_KEYS_BATCH_SIZE
+            } else {
+                0
+            };
+            let fetch_instance_keys = if missing_instance_keys > 0 {
+                missing_instance_keys + FREE_FONT_INSTANCE_KEYS_BATCH_SIZE
+            } else {
+                0
+            };
+            let (mut new_font_keys, mut new_font_instance_keys) = self
+                .paint_api
+                .fetch_font_keys(fetch_font_keys, fetch_instance_keys, painter_id);
+            free_font_keys.append(&mut new_font_keys);
+            free_font_instance_keys.append(&mut new_font_instance_keys);
+        }
+
+        let font_keys_start = free_font_keys.len().saturating_sub(font_key_count);
+        let font_keys = free_font_keys.drain(font_keys_start..).collect();
+        let instance_keys_start = free_font_instance_keys
+            .len()
+            .saturating_sub(font_instance_key_count);
+        let font_instance_keys = free_font_instance_keys
+            .drain(instance_keys_start..)
+            .collect();
+        (font_keys, font_instance_keys)
     }
 
     #[servo_tracing::instrument(skip_all)]
@@ -363,10 +435,11 @@ impl SystemFontService {
                     .expect("We just filled the keys")
                     .pop()
                     .unwrap();
-                let FontIdentifier::Local(local_font_identifier) = identifier else {
-                    unreachable!("Should never have a web font in the system font service");
-                };
-                paint_api.add_system_font(font_key, local_font_identifier.native_font_handle());
+                // Changed for Sanderling: the fonts of pages are not here. Nobody should ask for
+                // one, but that must not end the browser. It has no letters then.
+                if let FontIdentifier::Local(font) = identifier {
+                    paint_api.add_system_font(font_key, font.native_font_handle());
+                }
                 font_key
             });
 

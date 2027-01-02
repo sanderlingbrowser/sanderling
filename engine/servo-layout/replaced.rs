@@ -11,6 +11,7 @@ use embedder_traits::ViewportDetails;
 use euclid::{Scale, Size2D};
 use layout_api::{
     IFrameSize, LayoutElement, LayoutImageDestination, LayoutNode, MediaFrameColor, SVGElementData,
+    TransitionPicture,
 };
 use malloc_size_of_derive::MallocSizeOf;
 use net_traits::image_cache::{Image, ImageOrMetadataAvailable, InlineSvgBox};
@@ -96,12 +97,27 @@ pub(crate) struct NaturalSizes {
 }
 
 impl NaturalSizes {
+    /// Added for Sanderling: with the CSS `zoom` of the element.
+    fn zoomed(self, node: ServoLayoutNode<'_>, context: &LayoutContext) -> Self {
+        let zoom = node.style(&context.style_context).effective_zoom;
+        if zoom.is_one() {
+            return self;
+        }
+        let zoomed = |length: Au| Au::from_f32_px(zoom.zoom(length.to_f32_px()));
+        Self {
+            width: self.width.map(zoomed),
+            height: self.height.map(zoomed),
+            ratio: self.ratio,
+        }
+    }
+
     /// Sanderling: the sizes of an image in a stylesheet. An SVG file may only have a ratio.
     pub(crate) fn of_image(image: &Image, width: f32, height: f32) -> Self {
         let mut sizes = Self::from_width_and_height(width, height);
         if let Image::Vector(image) = image {
             sizes.width = sizes.width.filter(|_| image.has_width);
             sizes.height = sizes.height.filter(|_| image.has_height);
+            sizes.ratio = image.ratio;
         }
         sizes
     }
@@ -180,6 +196,8 @@ pub(crate) enum ReplacedContentKind {
         id: Uuid,
     },
     Audio,
+    /// Sanderling: an old or a new picture of a view transition.
+    Transition(TransitionPicture),
 }
 
 impl ReplacedContentKind {
@@ -187,6 +205,7 @@ impl ReplacedContentKind {
         !matches!(
             self,
             ReplacedContentKind::Audio |
+                ReplacedContentKind::Transition(..) |
                 ReplacedContentKind::IFrame(..) |
                 ReplacedContentKind::Canvas(..)
         )
@@ -210,10 +229,15 @@ impl ReplacedContents {
                 if let Some(content_image) = Self::from_content_property(node, context) {
                     return Some(content_image);
                 }
-                (
-                    ReplacedContentKind::Image(image_info),
-                    NaturalSizes::from_natural_size_in_dots(natural_size_in_dots),
-                )
+                let natural_size = match &image_info.image {
+                    Some(image) => NaturalSizes::of_image(
+                        image,
+                        natural_size_in_dots.width as f32,
+                        natural_size_in_dots.height as f32,
+                    ),
+                    None => NaturalSizes::from_natural_size_in_dots(natural_size_in_dots),
+                };
+                (ReplacedContentKind::Image(image_info), natural_size)
             } else if let Some((canvas_info, natural_size_in_dots)) = node.as_canvas() {
                 (
                     ReplacedContentKind::Canvas(canvas_info),
@@ -244,11 +268,17 @@ impl ReplacedContents {
                     ratio: None,
                 };
                 (ReplacedContentKind::Audio, natural_size)
+            } else if let Some(picture) = node.transition_picture() {
+                (
+                    ReplacedContentKind::Transition(picture),
+                    NaturalSizes::from_width_and_height(picture.size.width, picture.size.height),
+                )
             } else {
                 return Self::from_content_property(node, context);
             }
         };
 
+        let natural_size = natural_size.zoomed(node, context);
         if let ReplacedContentKind::Image(ImageInfo {
             image: Some(Image::Raster(ref image)),
             ..
@@ -328,9 +358,9 @@ impl ReplacedContents {
     fn from_content_property(node: ServoLayoutNode<'_>, context: &LayoutContext) -> Option<Self> {
         // If the `content` property is a single image URL, non-replaced boxes
         // and images get replaced with the given image.
-        if let Content::Items(GenericContentItems { items, .. }) =
+        if let Content::Items(GenericContentItems { items, alt_start }) =
             node.style(&context.style_context).get_content() &&
-            let [GenericContentItem::Image(image)] = items.as_slice()
+            let [GenericContentItem::Image(image)] = &items[..*alt_start]
         {
             // Invalid images are treated as zero-sized.
             let mut replaced_contents = Self::from_image(node, context, image)
@@ -384,7 +414,7 @@ impl ReplacedContents {
             is_content_replacement: false,
             selected: Arc::new(AtomicBool::new(node.replaced_is_selected())),
             selected_style: SharedStyle::new(node.selected_style(&context.style_context)),
-            natural_size: NaturalSizes::from_width_and_height(width, height),
+            natural_size: NaturalSizes::from_width_and_height(width, height).zoomed(node, context),
             foreign_objects: None,
         })
     }
@@ -688,6 +718,46 @@ impl ReplacedContents {
                 )]
             },
             ReplacedContentKind::Audio => vec![],
+            ReplacedContentKind::Transition(picture) => {
+                if picture.size.is_empty() && picture.area.is_empty() {
+                    return vec![];
+                }
+                let scale = |drawn: Au, natural: f32| match natural {
+                    0. => 1.,
+                    _ => drawn.to_f32_px() / natural,
+                };
+                let x = scale(rect.size.width, picture.size.width);
+                let y = scale(rect.size.height, picture.size.height);
+                let area = picture.area.scale(x, y);
+                let drawn_area = PhysicalRect::new(
+                    PhysicalPoint::new(
+                        rect.origin.x + Au::from_f32_px(area.origin.x),
+                        rect.origin.y + Au::from_f32_px(area.origin.y),
+                    ),
+                    PhysicalSize::new(
+                        Au::from_f32_px(area.size.width),
+                        Au::from_f32_px(area.size.height),
+                    ),
+                );
+                vec![FragmentAndLogicalRect::new(
+                    Fragment::Image(Arc::new(ImageFragment {
+                        base,
+                        style: style.clone().into(),
+                        selected_style: self.selected_style.clone(),
+                        clip,
+                        drawn_area: Some(drawn_area),
+                        image_key: Some(picture.key),
+                        color: None,
+                        showing_broken_image_icon: false,
+                        url: None,
+                        load_time: None,
+                        natural_width: self.natural_size.width,
+                        natural_height: self.natural_size.height,
+                        selected: self.selected.clone(),
+                    })),
+                    logical_rect(rect),
+                )]
+            },
         }
     }
 
@@ -769,7 +839,7 @@ impl ReplacedContents {
         base: &LayoutBoxBase,
         lazy_block_size: &LazySize,
     ) -> IndependentFormattingContextLayoutResult {
-        let writing_mode = base.style.writing_mode;
+        let writing_mode = base.writing_mode_of_sizes();
         let inline_size = containing_block_for_children.inline_size();
         let content_block_size = self.content_size(
             LogicalAxis::Block,
@@ -820,7 +890,14 @@ impl ComputeInlineContentSizes for ReplacedContents {
             LogicalAxis::Inline,
             constraint_space.preferred_aspect_ratio,
             &|| constraint_space.maybe_quirky_block_size,
-            &|| self.fallback_inline_size(constraint_space.style.writing_mode),
+            &|| {
+                let writing_mode = constraint_space.style.writing_mode_of_sizes();
+                // Sanderling
+                match writing_mode.is_horizontal() != constraint_space.is_container_turned {
+                    true => self.fallback_inline_size(WritingMode::horizontal_tb()),
+                    false => self.fallback_inline_size(WritingMode::WRITING_MODE_VERTICAL_RL),
+                }
+            },
         );
         InlineContentSizesResult {
             sizes: inline_content_size.into(),

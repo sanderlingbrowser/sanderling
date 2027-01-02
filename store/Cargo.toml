@@ -9,3 +9,4 @@ description = "Files that keep records: redb, and a reader for the SQLite files 
 [dependencies]
 log = "0.4"
 redb = "5.0.1"
+sanderling-vault = { path = "../vault" }

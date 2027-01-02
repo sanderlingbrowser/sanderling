@@ -15,7 +15,7 @@ use webrender_api::units::DevicePixel;
 
 use super::canvas_state::CanvasState;
 use crate::dom::bindings::codegen::Bindings::CanvasRenderingContext2DBinding::{
-    CanvasFillRule, CanvasImageSource, CanvasLineCap, CanvasLineJoin,
+    CanvasFillRule, CanvasImageSource, CanvasLineCap, CanvasLineJoin, ImageSmoothingQuality,
 };
 use crate::dom::bindings::codegen::Bindings::DOMMatrixBinding::DOMMatrix2DInit;
 use crate::dom::bindings::codegen::Bindings::PaintRenderingContext2DBinding::PaintRenderingContext2DMethods;
@@ -107,6 +107,43 @@ impl PaintRenderingContext2D {
 }
 
 impl PaintRenderingContext2DMethods<crate::DomTypeHolder> for PaintRenderingContext2D {
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-imagesmoothingquality>
+    fn ImageSmoothingQuality(&self) -> ImageSmoothingQuality {
+        self.canvas_state.image_smoothing_quality()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-imagesmoothingquality>
+    fn SetImageSmoothingQuality(&self, value: ImageSmoothingQuality) {
+        self.canvas_state.set_image_smoothing_quality(value)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-iscontextlost>
+    fn IsContextLost(&self) -> bool {
+        false
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-createconicgradient>
+    fn CreateConicGradient(
+        &self,
+        cx: &mut JSContext,
+        angle: Finite<f64>,
+        x: Finite<f64>,
+        y: Finite<f64>,
+    ) -> DomRoot<CanvasGradient> {
+        self.canvas_state
+            .create_conic_gradient(&self.global(), cx, angle, x, y)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-ispointinstroke>
+    fn IsPointInStroke(&self, x: f64, y: f64) -> bool {
+        self.canvas_state.is_point_in_stroke(x, y)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-ispointinstroke>
+    fn IsPointInStroke_(&self, path: &Path2D, x: f64, y: f64) -> bool {
+        self.canvas_state.is_point_in_stroke_(path.segments(), x, y)
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-save>
     fn Save(&self) {
         self.canvas_state.save()

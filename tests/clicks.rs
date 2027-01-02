@@ -189,6 +189,13 @@ fn clicks() {
         "pointerdown  0,mousedown  1,click item 1"
     );
 
+    // The box around it is no longer pressed, and once the mouse has gone, it is not below it either.
+    assert_eq!(browser.text("item.matches(':active')"), "false");
+    browser.move_to(300.0, 300.0);
+    browser.wait_until(|| browser.text("item.matches(':hover')") == "false");
+    browser.move_to(x, y);
+    browser.wait_until(|| browser.text("item.matches(':hover')") == "true");
+
     // Alt goes down here and comes up in another window.
     browser.servo.set_held_modifiers(Modifiers::ALT);
     browser.button(MouseButtonAction::Down, x, y);

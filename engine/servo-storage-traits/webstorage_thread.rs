@@ -98,6 +98,9 @@ pub enum WebStorageThreadMsg {
         dest: WebViewId,
     },
 
+    /// Added for Sanderling: for a page that is loaded before anybody has opened it.
+    Prepared(WebViewId, PreparedStorage),
+
     /// gets the list of origin descriptors for given storage type
     ///
     /// TODO: Consider returning `Vec<SiteDescriptor>`
@@ -114,4 +117,16 @@ pub enum WebStorageThreadMsg {
 
     /// Measure memory used by this thread and send the report over the provided channel.
     CollectMemoryReport(ReportsChan),
+}
+
+/// Added for Sanderling: what becomes of a page that is loaded before anybody has opened it.
+#[derive(Debug, Deserialize, Serialize)]
+pub enum PreparedStorage {
+    /// It begins with the `sessionStorage` of the page with the link to it. What it writes to
+    /// `localStorage` is only for itself.
+    Begin { from: WebViewId },
+    /// It is opened, and what it wrote is for all.
+    Open,
+    /// Nobody has opened it, and nothing is left of it.
+    GiveUp,
 }

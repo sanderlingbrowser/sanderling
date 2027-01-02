@@ -13,11 +13,14 @@ flowchart TB
   end
   subgraph main["Engine, in the browser's process"]
     con["Constellation"]
-    net["servo-net<br>network, cookies, cache"]
+    net["servo-net<br>requests, cookies, cache"]
     storage["servo-storage<br>localStorage, IndexedDB"]
     paint["servo-paint, WebRender"]
+  end
+  subgraph help["Helpers, locked in"]
+    read["servo-net<br>TLS, HTTP, unpacking"]
     gl["servo-webgl, wgpu"]
-    media["media/<br>decoders, sound"]
+    media["media/<br>decoders"]
   end
   subgraph page["A page's process, locked in"]
     script["servo-script: DOM, events"]
@@ -30,6 +33,7 @@ flowchart TB
   script <--> layout
   script -- requests --> net
   script --> storage
+  net <-- sockets --> read
   net --- ads
   net --- ext
   layout -- display list --> paint
@@ -42,7 +46,7 @@ flowchart TB
 
 1. The **shell** hands an address to the engine, by way of a `WebView`.
 2. The **constellation** decides which process the page belongs to. It knows all tabs, frames and histories, and is the only one that does.
-3. **Network** threads ask the ad blocker and the extensions, look into the cache, and connect. The first bytes go to the page's process.
+3. **Network** threads ask the ad blocker and the extensions, look into the cache, and connect. [A helper](Processes-and-Sandbox.md#helpers-that-know-one-thing) reads what comes back, and the first bytes go to the page's process.
 4. The page's **script thread** builds the DOM from HTML, and runs scripts in our JavaScript engine.
 5. **Layout** computes styles with Stylo and then boxes, on several threads, and describes the result in a display list.
 6. The **painter** draws that list with WebRender, on the graphics card, straight into the window.
@@ -53,20 +57,31 @@ Then everything repeats, for each change, at best within a few milliseconds.
 
 | Folder | Lines of Rust, roughly | What it is |
 |---|---|---|
-| `engine/` | 903,000 | Changed crates of Servo, Stylo, WebRender and others |
-| `js/` | 268,000 | The JavaScript engine, grown from j8, and its connection to Servo |
-| `src/` | 66,000 | The browser |
-| `webgl/` | 34,000 | WebGL on wgpu, with checker and translator |
-| `media/` | 12,000 | Player, files, decoders, sound |
-| `sandbox/` | 2,900 | The walls around a page's process |
-| `store/` | 2,300 | Databases: redb, and readers for SQLite and LevelDB |
+| `engine/` | 974,000 | Changed crates of Servo, Stylo, WebRender and others |
+| `js/` | 271,000 | The JavaScript engine, grown from j8, and its connection to Servo |
+| `src/` | 101,000 | The browser |
+| `webgl/` | 35,000 | WebGL on wgpu, with checker and translator |
+| `media/` | 24,000 | Player, files, decoders, sound, recording |
+| `calls/` | 13,000 | Video and voice calls (WebRTC) |
+| `capture/` | 9,200 | Cameras, microphones, screens |
+| `sandbox/` | 3,900 | The walls around a page's process |
+| `store/` | 2,700 | Databases: redb, and readers for SQLite and LevelDB |
 | `memory/` | 2,600 | The allocator |
 | `crypto/` | 1,400 | Connects rustls with Graviola and RustCrypto |
 | `installed-fonts/` | 3,800 | Finds the system's fonts |
-| `updater/` | 2,500 | Installer, updates, signatures |
+| `vault/` | 1,900 | Encrypts what is kept on disk |
+| `updater/` | 3,300 | Installer, updates, signatures |
 | `passkeys/` | 1,000 | Windows' passkeys |
+| `authenticator/` | 5,000 | Passkeys on Linux and macOS |
+| `pdf/` | 2,400 | Reads PDF files for the viewer, and fills in forms |
+| `voice/` | 2,000 | Reads aloud |
+| `focus/` | 1,000 | Judges pages for the homework mode |
+| `imagine/`, `policy/` | 3,300 | Avatars from words, and what they don't show |
+| `notifications/` | 1,200 | Notifications through each system |
+| `push/`, `push-relay/` | 1,000 | Messages from sites, and the server for them |
+| `location/` | 600 | Asks the system where the computer is |
 
-Counted with `wc -l`, tests and generated code included, at preview.24. Most of `engine/` was written by the Servo project and Mozilla.
+Counted with `wc -l`, tests and generated code included, at preview.28, and the last ones, from `authenticator/` on, at preview.33. Most of `engine/` was written by the Servo project and Mozilla.
 
 Not in the table: some hundreds of crates from crates.io, among them the parts of Servo that we don't change.
 
@@ -78,8 +93,9 @@ In the browser's process:
 - **The constellation thread** handles messages and does nothing slow.
 - **Network threads**, as many as tokio likes.
 - **WebRender's threads**: one makes frames from scenes, one builds scenes, and some draw glyphs.
-- **The WebGL thread**, one for all pages, plus one that waits for the card.
-- **One thread for each database**, and some for each film.
+- **One thread for each database.**
+
+In the helpers: the WebGL thread, one for all pages, plus one that waits for the card, and a thread for each decoder.
 
 In a page's process:
 

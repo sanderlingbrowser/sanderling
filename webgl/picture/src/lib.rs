@@ -12,12 +12,16 @@
 
 use std::sync::atomic::AtomicUsize;
 
+mod canvas;
 mod chain;
+mod elsewhere;
 mod importer;
+mod relay;
 #[cfg(target_os = "macos")]
 mod io_surface;
 #[cfg(not(target_os = "macos"))]
 mod memory_object;
+pub mod surfaceless;
 #[cfg(not(target_os = "macos"))]
 mod vulkan;
 
@@ -29,7 +33,10 @@ mod system {
     pub use crate::{memory_object::*, vulkan::*};
 }
 
-pub use chain::{Chain, Exporter, Finishing, Front};
+pub use canvas::Canvas;
+pub use chain::{Chain, Exporter, Finishing, Front, Look};
+pub use elsewhere::{Copied, Memory, Passport, Reply, Sent};
+pub use relay::Relay;
 pub use importer::{Importer, RECTANGLES};
 
 /// How many pictures there are, and how many of them OpenGL has open. If these numbers grow while

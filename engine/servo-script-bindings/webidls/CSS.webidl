@@ -34,3 +34,9 @@ dictionary PropertyDefinition {
 partial namespace CSS {
   [Throws] undefined registerProperty(PropertyDefinition definition);
 };
+
+// https://drafts.css-houdini.org/css-typed-om-1/#numeric-factory
+partial namespace CSS {
+  CSSUnitValue percent(double value);
+  CSSUnitValue px(double value);
+};

@@ -93,6 +93,33 @@ impl TextTrackCueList {
         }
     }
 
+    /// Sanderling: adds new cues, which are in no list yet.
+    pub(crate) fn add_all(&self, cx: &mut JSContext, cues: &[DomRoot<TextTrackCue>]) {
+        let Some(first) = cues.first() else {
+            return;
+        };
+        {
+            let mut dom_cues = self.dom_cues.safe_borrow_mut(cx.no_gc());
+            for cue in cues {
+                dom_cues.push(Dom::from_ref(cue));
+                cue.set_initial_index_in_list(dom_cues.len());
+            }
+        }
+        self.sort();
+        let text_track = self.text_track.get();
+        if text_track
+            .rules_for_updating_the_text_track_rendering()
+            .is_none()
+        {
+            text_track.set_rules_for_updating_the_text_track_rendering(
+                first.rules_for_updating_the_text_track_rendering(),
+            );
+        }
+        if let Some(track_list) = text_track.track_list() {
+            track_list.notify_media_element_for_added_cues(cx, cues);
+        }
+    }
+
     pub(crate) fn refresh_active_cues<'no_gc>(
         &self,
         no_gc: &'no_gc NoGC,

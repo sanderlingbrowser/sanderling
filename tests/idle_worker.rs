@@ -1,4 +1,5 @@
-//! Checks that a worker which waits for its page does not keep its garbage.
+//! Checks that a worker which waits for its page does not keep its garbage, and neither does one that
+//! always has a little to do.
 
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Write};
@@ -14,10 +15,13 @@ use servo::{
 use url::Url;
 use winit::dpi::PhysicalSize;
 
-const TIMEOUT: Duration = Duration::from_secs(20);
+const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The worker makes garbage and keeps one array. The page asks for both after a few seconds,
 /// because asking a `WeakRef` too often could keep what it refers to.
+///
+/// The other worker is never idle for long, and has too little garbage for the JavaScript engine to
+/// collect it by itself.
 const PAGE: &str = r#"<!DOCTYPE html><title>started</title><script>
 const source = `
     let garbage, kept;
@@ -25,14 +29,26 @@ const source = `
         if (event.data == "work") {
             kept = new Uint8Array(1000);
             garbage = [new WeakRef(new Uint8Array(1000)), new WeakRef(kept)];
+        } else if (event.data == "stay busy") {
+            const some = count => Array.from({ length: count }, (_, index) => ({ index }));
+            kept = some(200_000);
+            garbage = [new WeakRef(some(250_000)), new WeakRef(kept)];
+            setInterval(() => {}, 100);
         } else {
             postMessage(garbage.map(ref => ref.deref() ? "there" : "gone").join(", "));
         }
     };`;
-const worker = new Worker(URL.createObjectURL(new Blob([source])));
-worker.onmessage = event => { document.title = event.data; };
-worker.postMessage("work");
-setTimeout(() => worker.postMessage("ask"), 4000);
+const url = URL.createObjectURL(new Blob([source]));
+const answers = [];
+for (const [index, task, time] of [[0, "work", 4000], [1, "stay busy", 15000]]) {
+    const worker = new Worker(url);
+    worker.onmessage = event => {
+        answers[index] = event.data;
+        if (index == 1) document.title = answers.join("; ");
+    };
+    worker.postMessage(task);
+    setTimeout(() => worker.postMessage("ask"), time);
+}
 </script>"#;
 
 #[derive(Default)]
@@ -78,7 +94,7 @@ fn answer(mut stream: TcpStream) -> std::io::Result<()> {
 }
 
 #[test]
-fn an_idle_worker_frees_garbage() {
+fn workers_free_garbage() {
     let context: Rc<dyn RenderingContext> =
         Rc::new(SoftwareRenderingContext::new(PhysicalSize::new(800, 600)).unwrap());
     let servo = ServoBuilder::default()
@@ -96,5 +112,8 @@ fn an_idle_worker_frees_garbage() {
         servo.spin_event_loop();
         thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(page.title.borrow().as_deref(), Some("gone, there"));
+    assert_eq!(
+        page.title.borrow().as_deref(),
+        Some("gone, there; gone, there")
+    );
 }

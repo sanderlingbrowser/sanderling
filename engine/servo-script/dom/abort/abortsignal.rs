@@ -19,6 +19,7 @@ use script_bindings::inheritance::Castable;
 use script_bindings::js::JS_SetPendingException;
 use script_bindings::reflector::reflect_weak_referenceable_dom_object_with_proto;
 use script_bindings::weakref::WeakRef;
+use servo_constellation_traits::web_locks::WebLockNumber;
 
 use crate::dom::bindings::codegen::Bindings::AbortSignalBinding::AbortSignalMethods;
 use crate::dom::bindings::codegen::Bindings::EventListenerBinding::EventListener;
@@ -35,6 +36,7 @@ use crate::dom::passkeys;
 use crate::dom::promise::TracedPromise;
 use crate::dom::readablestream::PipeTo;
 use crate::dom::request::Request;
+use crate::dom::lockmanager::LockManager;
 use crate::fetch::fetch::DeferredFetchRecordId;
 use crate::realms::enter_auto_realm;
 
@@ -58,6 +60,8 @@ pub(crate) enum AbortAlgorithm {
     CloseWatcher(#[conditional_malloc_size_of] Rc<InternalCloseWatcher>),
     /// Added for Sanderling: <https://www.w3.org/TR/webauthn-3/#sctn-abortoperation>
     Passkey(TracedPromise),
+    /// Added for Sanderling: <https://w3c.github.io/web-locks/#signal-to-abort-the-request>
+    WebLock(Dom<LockManager>, WebLockNumber),
 }
 
 #[derive(Clone, JSTraceable, MallocSizeOf)]
@@ -212,6 +216,11 @@ impl AbortSignal {
             },
             AbortAlgorithm::CloseWatcher(close_watcher) => {
                 close_watcher.destroy(cx.no_gc());
+            },
+            AbortAlgorithm::WebLock(manager, number) => {
+                rooted!(&in(cx) let mut reason = UndefinedValue());
+                reason.set(self.abort_reason.get());
+                manager.abort(cx, *number, reason.handle());
             },
             AbortAlgorithm::Passkey(promise) => {
                 let promise = promise.root(cx);

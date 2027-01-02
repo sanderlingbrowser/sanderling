@@ -27,7 +27,7 @@ use crate::values::specified::align::AlignFlags;
 use crate::values::specified::percentage::NoCalcPercentage;
 use crate::values::specified::{AllowQuirks, Integer, LengthPercentage, NonNegativeNumber};
 use crate::values::{AtomIdent, DashedIdent};
-use cssparser::Parser;
+use cssparser::{Parser, match_ignore_ascii_case};
 use hashbrown::hash_map::Entry;
 use num_traits::FromPrimitive;
 use servo_arc::Arc;
@@ -437,6 +437,11 @@ impl ScopedNameList {
         self.0.is_empty()
     }
 
+    /// Added for Sanderling: whether a name is in the list, or all are.
+    pub fn contains(&self, name: &Atom) -> bool {
+        self.0.iter().any(|scoped| scoped.0 == *name || scoped.0 == atom!("all"))
+    }
+
     /// Return the `all` value.
     pub fn all() -> Self {
         static ALL: std::sync::LazyLock<ScopedNameList> = std::sync::LazyLock::new(|| {
@@ -817,7 +822,6 @@ impl PositionTryOrder {
     Debug,
     Eq,
     MallocSizeOf,
-    Parse,
     PartialEq,
     Serialize,
     SpecifiedValueInfo,
@@ -827,7 +831,7 @@ impl PositionTryOrder {
     ToShmem,
     ToTyped,
 )]
-#[css(bitflags(single = "always", mixed = "anchors-valid,anchors-visible,no-overflow"))]
+#[css(bitflags(single = "always", mixed = "anchor-valid,anchor-visible,no-overflow"))]
 #[repr(C)]
 /// Specified keyword values for the position-visibility property.
 pub struct PositionVisibility(u8);
@@ -835,12 +839,37 @@ bitflags! {
     impl PositionVisibility: u8 {
         /// Element is displayed without regard for its anchors or its overflowing status.
         const ALWAYS = 0;
-        /// anchors-valid
-        const ANCHORS_VALID = 1 << 0;
-        /// anchors-visible
-        const ANCHORS_VISIBLE = 1 << 1;
+        /// anchor-valid
+        const ANCHOR_VALID = 1 << 0;
+        /// anchor-visible
+        const ANCHOR_VISIBLE = 1 << 1;
         /// no-overflow
         const NO_OVERFLOW = 1 << 2;
+    }
+}
+
+// Changed for Sanderling: the keywords have their new names. The old name of the default stays valid,
+// as in Chromium.
+impl Parse for PositionVisibility {
+    fn parse(_context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+        let mut result = Self::ALWAYS;
+        while let Ok(keyword) = input.try_parse(|input| input.expect_ident_cloned()) {
+            let flag = match_ignore_ascii_case! { &keyword,
+                "always" if result.is_empty() => return Ok(Self::ALWAYS),
+                "anchor-valid" => Self::ANCHOR_VALID,
+                "anchor-visible" | "anchors-visible" => Self::ANCHOR_VISIBLE,
+                "no-overflow" => Self::NO_OVERFLOW,
+                _ => return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError)),
+            };
+            if result.contains(flag) {
+                return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+            }
+            result.insert(flag);
+        }
+        if result.is_empty() {
+            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+        }
+        Ok(result)
     }
 }
 

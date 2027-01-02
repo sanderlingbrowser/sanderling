@@ -5,8 +5,6 @@
 
 //! Flow layout, also known as block-and-inline layout.
 
-use std::sync::Arc;
-
 use app_units::{Au, MAX_AU};
 use inline::InlineFormattingContext;
 use layout_api::{LayoutNode, TextAreaSize};
@@ -32,6 +30,7 @@ use crate::containing_block::{
 };
 use crate::context::LayoutContext;
 use crate::dom::WeakLayoutBox;
+use crate::flow::columns::{BlockContents, Columns};
 use crate::flow::float::{Clear, FloatBox, FloatSide, PlacementAmongFloats, SequentialLayoutState};
 use crate::flow::inline::ellipsis::{LineClamp, Shortening};
 use crate::flow::inline::text_run::get_font_for_first_font_for_style;
@@ -40,13 +39,15 @@ use crate::flow::same_formatting_context_block::SameFormattingContextBlock;
 use crate::formatting_contexts::{Baselines, IndependentFormattingContext};
 use crate::fragment_tree::{
     BaseFragmentInfo, BlockLevelLayoutInfo, BoxFragment, CollapsedBlockMargins, CollapsedMargin,
-    Fragment, FragmentAndLogicalRect, FragmentChildren, FragmentFlags, PhysicalBoxSides,
-    PositioningFragment, WithLogicalRect,
+    Fragment, FragmentAndLogicalRect, FragmentChildren, FragmentFlags, LayoutRootFragment,
+    PhysicalBoxSides, PositioningFragment, WithLogicalRect,
 };
 use crate::geom::{
     AuOrAuto, LogicalRect, LogicalSides, LogicalSides1D, LogicalVec2, PhysicalPoint, PhysicalRect,
+    starts_at_same_side,
 };
 use crate::layout_box_base::{IndependentFormattingContextLayoutResult, LayoutBoxBase};
+use crate::layout_root::{InFlowBlockSizePolicy, InFlowLayoutRootInputs, LayoutRootInputs};
 use crate::positioned::{
     AbsolutelyPositionedBox, PositioningContext, PositioningContextLength, StaticPositionRect,
 };
@@ -57,6 +58,7 @@ use crate::sizing::{
 use crate::style_ext::{
     AspectRatio, ComputedValuesExt, ContentBoxSizesAndPBM, LayoutStyle, PaddingBorderMargin,
 };
+pub mod columns;
 mod construct;
 pub mod float;
 pub mod inline;
@@ -451,7 +453,7 @@ impl OutsideMarker {
                 PhysicalBoxSides::zero(),
                 layout.specific_layout_info,
             )
-            .into(),
+            .into_arc(),
         );
         WithLogicalRect::new(fragment, content_rect)
     }
@@ -504,6 +506,20 @@ impl BlockFormattingContext {
         lazy_block_size: &LazySize,
         base: Option<&LayoutBoxBase>,
     ) -> IndependentFormattingContextLayoutResult {
+        // Sanderling
+        if let Some(base) = base &&
+            let Some(columns) = Columns::new(&base.style, containing_block.inline_size())
+        {
+            return self.layout_in_columns(
+                layout_context,
+                positioning_context,
+                containing_block,
+                lazy_block_size,
+                base,
+                columns,
+            );
+        }
+
         // Sanderling: the lines of all blocks count for `line-clamp`, one block after the other.
         // Without blocks and floats, the inline formatting context does that alone.
         let is_sequential = self.contains_floats || !layout_context.allow_parallel_layout;
@@ -585,6 +601,7 @@ impl BlockFormattingContext {
                 // > of a scrollbar in CSS pixels.
                 //
                 // TODO(mttr): This should take scrollbar size into consideration.
+                let rows = i32::try_from(textarea_size.rows?).unwrap_or(i32::MAX);
                 let style = &base?.style;
                 let font_ref =
                     get_font_for_first_font_for_style(style, &layout_context.font_context)?;
@@ -593,7 +610,6 @@ impl BlockFormattingContext {
                     font_ref.metrics(),
                     &InlineContainerStateFlags::empty(),
                 );
-                let rows = i32::try_from(textarea_size.rows).unwrap_or(i32::MAX);
                 Some(line_height * rows)
             })
             .unwrap_or(content_block_size);
@@ -671,6 +687,132 @@ impl BlockFormattingContext {
             specific_layout_info: None,
             collapsible_margins_in_children: CollapsedBlockMargins::zero(),
         }
+    }
+
+    /// Added for Sanderling: see `columns.rs`.
+    fn layout_in_columns(
+        &self,
+        layout_context: &LayoutContext,
+        positioning_context: &mut PositioningContext,
+        containing_block: &ContainingBlock,
+        lazy_block_size: &LazySize,
+        base: &LayoutBoxBase,
+        columns: Columns,
+    ) -> IndependentFormattingContextLayoutResult {
+        let in_column = ContainingBlock {
+            size: ContainingBlockSize {
+                inline_size: columns.width(),
+                ..containing_block.size.clone()
+            },
+            style: containing_block.style,
+        };
+        let mut result = IndependentFormattingContextLayoutResult {
+            fragments: FragmentChildren::default(),
+            content_block_size: Au::zero(),
+            content_inline_size_for_table: None,
+            baselines: Baselines::default(),
+            depends_on_block_constraints: false,
+            specific_layout_info: None,
+            collapsible_margins_in_children: CollapsedBlockMargins::zero(),
+        };
+        let mut fragments = Vec::new();
+
+        let mut lay_out = |contents: BlockContents, crosses_columns: bool, is_all: bool| {
+            let containing_block = if crosses_columns {
+                containing_block
+            } else {
+                &in_column
+            };
+            let index = positioning_context.len();
+            let mut state = (self.contains_floats || !layout_context.allow_parallel_layout)
+                .then(|| SequentialLayoutState::new(containing_block.inline_size()));
+            let ignored_margins = LogicalSides1D::new(false, false);
+            let flow = match contents {
+                BlockContents::All(contents) => contents.layout(
+                    layout_context,
+                    positioning_context,
+                    containing_block,
+                    state.as_mut(),
+                    CollapsibleWithParentStartMargin(false),
+                    ignored_margins,
+                    None, /* anonymous_block_parent */
+                ),
+                BlockContents::Part(blocks) => layout_block_level_children(
+                    layout_context,
+                    positioning_context,
+                    blocks,
+                    containing_block,
+                    state.as_mut(),
+                    CollapsibleWithParentStartMargin(false),
+                    ignored_margins,
+                ),
+            };
+            let clearance = state.and_then(|state| {
+                state.calculate_clearance(Clear::Both, &CollapsedMargin::zero())
+            });
+            let length = flow.content_block_size +
+                flow.collapsible_margins_in_children.end.solve() +
+                clearance.unwrap_or_default();
+            result.depends_on_block_constraints |= flow.depends_on_block_constraints;
+
+            let FragmentChildren::Logical(children) = flow.fragments;
+            let before = result.content_block_size;
+            let first_baseline = flow.baselines.first.map(|baseline| before + baseline);
+            result.baselines.first = result.baselines.first.or(first_baseline);
+            result.baselines.last = first_baseline.or(result.baselines.last);
+
+            let (children, block_size) = if crosses_columns {
+                positioning_context.move_static_positions(index, |place| LogicalVec2 {
+                    inline: place.inline,
+                    block: place.block + before,
+                });
+                (children, length)
+            } else {
+                // What goes across all columns may leave less room than this says.
+                let constraint = match is_all {
+                    true => containing_block.size.maybe_quirky_block_size,
+                    false => SizeConstraint::default(),
+                };
+                let placed = columns.place(&contents, children, length, constraint, |block_size| {
+                    if !is_all {
+                        return block_size;
+                    }
+                    result.depends_on_block_constraints = true;
+                    lazy_block_size.resolve(|| block_size)
+                });
+                positioning_context.move_static_positions(index, |place| {
+                    let mut place = placed.moved(place);
+                    place.block += before;
+                    place
+                });
+                let mut children = columns.rules(layout_context, &base.style, &placed);
+                children.extend(columns.overflowing(&base.style, &placed, containing_block));
+                children.extend(placed.fragments);
+                (children, placed.block_size)
+            };
+            fragments.extend(children.into_iter().map(|mut child| {
+                child.logical_rect.start_corner.block += before;
+                child
+            }));
+            result.content_block_size += block_size;
+        };
+
+        match &self.contents {
+            BlockContainer::BlockLevelBoxes(boxes)
+                if columns::has_spanning_children(&self.contents) =>
+            {
+                for part in boxes.chunk_by(|one, other| {
+                    columns::spans_columns(&one.borrow()) ==
+                        columns::spans_columns(&other.borrow())
+                }) {
+                    let crosses_columns = columns::spans_columns(&part[0].borrow());
+                    lay_out(BlockContents::Part(part), crosses_columns, false);
+                }
+            },
+            contents => lay_out(BlockContents::All(contents), false, true),
+        }
+        result.fragments = FragmentChildren::Logical(fragments);
+        result
     }
 
     pub(crate) fn content_alignment(&self, base: &LayoutBoxBase) -> ContentAlignment {
@@ -1260,23 +1402,45 @@ impl BlockLevelBox {
                     )
                     .map_fragment(Fragment::Box)
             },
-            BlockLevelBox::Independent(independent) => positioning_context
-                .layout_maybe_position_relative_fragment(
+            BlockLevelBox::Independent(independent) => {
+                let pc_len_before = positioning_context.len();
+                let mut in_flow_root_inputs = None;
+                let fragment = positioning_context.layout_maybe_position_relative_fragment(
                     layout_context,
                     containing_block,
                     &independent.base,
                     |positioning_context| {
-                        independent.layout_in_flow_block_level(
-                            layout_context,
-                            positioning_context,
-                            containing_block,
-                            sequential_layout_state,
-                            ignore_block_margins_for_stretch,
-                            has_inline_parent,
-                        )
+                        let (fragment, root_inputs) = independent
+                            .layout_in_flow_block_level_with_root_inputs(
+                                layout_context,
+                                positioning_context,
+                                containing_block,
+                                sequential_layout_state,
+                                ignore_block_margins_for_stretch,
+                                has_inline_parent,
+                            );
+                        in_flow_root_inputs = root_inputs;
+                        fragment
                     },
-                )
-                .map_fragment(|fragment| Fragment::Box(Arc::new(fragment))),
+                );
+                // Sanderling: wrap eligible in-flow block-level IFCs (with no escaping
+                // abspos/fixed descendants) as `Fragment::LayoutRoot`.
+                let is_in_flow_layout_root =
+                    in_flow_root_inputs.is_some() && positioning_context.len() == pc_len_before;
+                *independent.layout_root_layout_inputs.borrow_mut() = if is_in_flow_layout_root {
+                    in_flow_root_inputs.map(|inputs| Box::new(LayoutRootInputs::InFlow(inputs)))
+                } else {
+                    None
+                };
+                fragment.map_fragment(|fragment| {
+                    let box_fragment = fragment.into_arc();
+                    if is_in_flow_layout_root {
+                        Fragment::LayoutRoot(LayoutRootFragment::new_in_flow(box_fragment))
+                    } else {
+                        Fragment::Box(box_fragment)
+                    }
+                })
+            },
             BlockLevelBox::OutOfFlowAbsolutelyPositionedBox(box_) => {
                 // The static position of zero here is incorrect, however we do not know
                 // the correct positioning until later, in place_block_level_fragment, and
@@ -1307,7 +1471,7 @@ impl BlockLevelBox {
             },
             BlockLevelBox::OutOfFlowFloatBox(float_box) => float_box
                 .layout(layout_context, positioning_context, containing_block)
-                .map_fragment(|fragment| Fragment::Float(Arc::new(fragment))),
+                .map_fragment(|fragment| Fragment::Float(fragment.into_arc())),
             BlockLevelBox::OutsideMarker(outside_marker) => {
                 outside_marker.layout(layout_context, containing_block, positioning_context)
             },
@@ -1354,15 +1518,39 @@ impl IndependentFormattingContext {
         ignore_block_margins_for_stretch: LogicalSides1D<bool>,
         has_inline_parent: bool,
     ) -> WithLogicalRect<BoxFragment> {
+        *self.layout_root_layout_inputs.borrow_mut() = None;
+        self.layout_in_flow_block_level_with_root_inputs(
+            layout_context,
+            positioning_context,
+            containing_block,
+            sequential_layout_state,
+            ignore_block_margins_for_stretch,
+            has_inline_parent,
+        )
+        .0
+    }
+
+    fn layout_in_flow_block_level_with_root_inputs(
+        &self,
+        layout_context: &LayoutContext,
+        positioning_context: &mut PositioningContext,
+        containing_block: &ContainingBlock,
+        sequential_layout_state: Option<&mut SequentialLayoutState>,
+        ignore_block_margins_for_stretch: LogicalSides1D<bool>,
+        has_inline_parent: bool,
+    ) -> (WithLogicalRect<BoxFragment>, Option<InFlowLayoutRootInputs>) {
         if let Some(sequential_layout_state) = sequential_layout_state {
-            return self.layout_in_flow_block_level_sequentially(
-                layout_context,
-                positioning_context,
-                containing_block,
-                sequential_layout_state,
-                ignore_block_margins_for_stretch,
-                has_inline_parent,
-                self,
+            return (
+                self.layout_in_flow_block_level_sequentially(
+                    layout_context,
+                    positioning_context,
+                    containing_block,
+                    sequential_layout_state,
+                    ignore_block_margins_for_stretch,
+                    has_inline_parent,
+                    self,
+                ),
+                None,
             );
         }
 
@@ -1392,6 +1580,10 @@ impl IndependentFormattingContext {
             has_inline_parent,
         );
 
+        let ratio_dependent_block_size = compute_ratio_dependent_block_size(
+            preferred_aspect_ratio,
+            containing_block_for_children.inline_size(),
+        );
         let lazy_block_size = LazySize::new(
             &block_sizes,
             LogicalAxis::Block,
@@ -1399,10 +1591,7 @@ impl IndependentFormattingContext {
             Au::zero,
             block_stretch_size,
             layout_style.is_table(),
-            compute_ratio_dependent_block_size(
-                preferred_aspect_ratio,
-                containing_block_for_children.inline_size(),
-            ),
+            ratio_dependent_block_size,
         );
 
         let layout = self.layout(
@@ -1418,6 +1607,7 @@ impl IndependentFormattingContext {
             .content_inline_size_for_table
             .unwrap_or(containing_block_for_children.inline_size());
         let block_size = lazy_block_size.resolve(|| layout.content_block_size);
+        drop(lazy_block_size);
 
         let ResolvedMargins {
             margin,
@@ -1446,6 +1636,10 @@ impl IndependentFormattingContext {
                 FragmentFlags::SIZE_DEPENDS_ON_BLOCK_CONSTRAINTS_AND_CAN_BE_CHILD_OF_FLEX_ITEM,
             );
         }
+        let flags = base_fragment_info.flags;
+        let layout_baselines = layout.baselines;
+        let layout_content_block_size = layout.content_block_size;
+        let layout_depends_on_block_constraints = layout.depends_on_block_constraints;
         let fragment = BoxFragment::new(
             base_fragment_info,
             self.base.style.clone(),
@@ -1454,9 +1648,44 @@ impl IndependentFormattingContext {
             PhysicalBoxSides::from_pbm(&pbm, margin, containing_block_writing_mode),
             layout.specific_layout_info,
         )
-        .with_baselines(layout.baselines)
+        .with_baselines(layout_baselines)
         .with_block_level_layout_info(block_margins_collapsed_with_children, None);
-        WithLogicalRect::new(fragment, content_rect)
+
+        let root_inputs = (!has_inline_parent && self.can_be_in_flow_layout_root()).then(|| {
+            let style = &self.base.style;
+            InFlowLayoutRootInputs {
+                containing_block_for_children_size: containing_block_for_children.size,
+                containing_block_size: containing_block.size.clone(),
+                containing_block_style: self
+                    .is_grid()
+                    .then(|| ServoArc::new(containing_block.style.clone())),
+                preferred_aspect_ratio,
+                block_size_policy: InFlowBlockSizePolicy::Deferred {
+                    sizes: block_sizes,
+                    automatic_size: automatic_block_size,
+                    stretch_size: block_stretch_size,
+                    ratio_dependent_block_size,
+                    old_content_block_size: layout_content_block_size,
+                    must_match_raw_content_block_size: false,
+                },
+                establishes_cb_for_abs: style
+                    .establishes_containing_block_for_absolute_descendants(flags),
+                establishes_cb_for_all: style
+                    .establishes_containing_block_for_all_descendants(flags),
+                establishes_scroll_container: style.establishes_scroll_container(flags),
+                writing_mode: style.writing_mode,
+                store_baselines_on_fragment: true,
+                old_content_size: LogicalVec2 {
+                    inline: inline_size,
+                    block: block_size,
+                },
+                old_baselines: layout_baselines,
+                old_depends_on_block_constraints: layout_depends_on_block_constraints,
+                old_cached_inline_content_size: None,
+            }
+        });
+
+        (WithLogicalRect::new(fragment, content_rect), root_inputs)
     }
 
     /// Lay out a normal in flow non-replaced block that establishes an independent
@@ -1581,6 +1810,9 @@ impl IndependentFormattingContext {
                 )
             } else {
                 ConstraintSpace::new(cache.tentative_block_size, style, preferred_aspect_ratio)
+                    .with_available_block_size(
+                        containing_block.available_block_size(pbm_sums.block),
+                    )
             };
             self.inline_content_sizes(layout_context, &constraint_space)
                 .sizes
@@ -1974,6 +2206,7 @@ fn solve_containing_block_padding_and_border_for_in_flow_box<'a>(
             ConstraintSpace::new_quirky(block_size_for_children, style, preferred_aspect_ratio)
         } else {
             ConstraintSpace::new(block_size_for_children, style, preferred_aspect_ratio)
+                .with_available_block_size(containing_block.available_block_size(pbm_sums.block))
         })
     };
     let justify_self = resolve_justify_self(style, containing_block.style, has_inline_parent);
@@ -2091,16 +2324,19 @@ fn resolve_justify_self(
         alignment => alignment,
     };
     let is_ltr = |style: &ComputedValues| style.writing_mode.line_left_is_inline_start();
+    let starts_at_same_side = starts_at_same_side(
+        style.writing_mode,
+        containing_block_style.writing_mode,
+        LogicalAxis::Inline,
+    );
     let alignment_value = match alignment.value() {
         AlignFlags::LEFT if is_ltr(containing_block_style) => AlignFlags::START,
         AlignFlags::LEFT => AlignFlags::END,
         AlignFlags::RIGHT if is_ltr(containing_block_style) => AlignFlags::END,
         AlignFlags::RIGHT => AlignFlags::START,
-        AlignFlags::SELF_START if is_ltr(containing_block_style) == is_ltr(style) => {
-            AlignFlags::START
-        },
+        AlignFlags::SELF_START if starts_at_same_side => AlignFlags::START,
         AlignFlags::SELF_START => AlignFlags::END,
-        AlignFlags::SELF_END if is_ltr(containing_block_style) == is_ltr(style) => AlignFlags::END,
+        AlignFlags::SELF_END if starts_at_same_side => AlignFlags::END,
         AlignFlags::SELF_END => AlignFlags::START,
         alignment_value => alignment_value,
     };
@@ -2128,7 +2364,9 @@ fn automatic_inline_size(
                 .base_fragment_info
                 .flags
                 .intersects(FragmentFlags::IS_REPLACED | FragmentFlags::IS_WIDGET) ||
-                context.is_table()
+                context.is_table() ||
+                // Sanderling: its width is the height of its lines together.
+                context.is_orthogonal_to_parent()
         })
     };
     match justify_self {
@@ -2193,7 +2431,7 @@ fn justify_self_alignment(
     }
     match alignment {
         AlignFlags::NORMAL => {},
-        AlignFlags::CENTER => return free_space / 2,
+        AlignFlags::CENTER | AlignFlags::ANCHOR_CENTER => return free_space / 2,
         AlignFlags::END => return free_space,
         _ => return Au::zero(),
     }
@@ -2616,6 +2854,9 @@ impl IndependentFormattingContext {
                 ConstraintSpace::new_quirky(tentative_block_size, style, preferred_aspect_ratio)
             } else {
                 ConstraintSpace::new(tentative_block_size, style, preferred_aspect_ratio)
+                    .with_available_block_size(
+                        containing_block.available_block_size(pbm_sums.block_sum()),
+                    )
             };
             self.inline_content_sizes(layout_context, &constraint_space)
                 .sizes

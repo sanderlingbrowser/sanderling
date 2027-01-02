@@ -25,3 +25,11 @@ partial interface HTMLTableColElement {
   //          attribute DOMString vAlign;
   [CEReactions] attribute DOMString width;
 };
+
+// Added for Sanderling: attributes that had been left out.
+partial interface HTMLTableColElement {
+  [CEReactions] attribute DOMString align;
+  [CEReactions] attribute DOMString ch;
+  [CEReactions] attribute DOMString chOff;
+  [CEReactions] attribute DOMString vAlign;
+};

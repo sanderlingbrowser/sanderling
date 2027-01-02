@@ -108,13 +108,25 @@ const SCRIPT: &str = r#"
             await load("content.js"), await inWorker, attempt(() => String(new WebAssembly.Module(empty))),
         ].join();
     };
+    // The same in the older way, which some libraries still use.
+    const asked = (path) => new Promise((done) => {
+        const request = new XMLHttpRequest();
+        request.onloadend = () => done(`${request.status},${request.responseURL.replace(site, "")},${request.responseText}`);
+        request.open("POST", site + path);
+        request.setRequestHeader("content-type", "application/json");
+        request.send("{}");
+    });
+    // What a site answers that the extension has no permission for.
+    const elsewhere = async (path) =>
+        (await fetch(site.replace("127.0.0.1", "localhost") + path)).text().catch((error) => error.name);
     const redirected = async (path) => {
         const response = await fetch(site + path);
         return [response.url.replace(site, ""), response.redirected, await response.text()].join();
     };
 "#;
 
-/// Gives the address of a site. It answers each request with its path, and sends `/from` on.
+/// Gives the address of a site. It answers each request with its path, and sends `/from` on. Pages
+/// of `/alone` want nothing to do with the windows that open them.
 fn serve() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
@@ -123,18 +135,43 @@ fn serve() -> String {
             let mut stream = stream.unwrap();
             thread::spawn(move || {
                 let mut request = [0; 4096];
-                let length = stream.read(&mut request).unwrap_or(0);
+                let mut length = 0;
+                // What a request sends can come after its head. If that is not read, the system
+                // resets the connection when it closes, and the answer can get lost.
+                loop {
+                    let more = stream.read(&mut request[length..]).unwrap_or(0);
+                    length += more;
+                    let is_whole = if request.starts_with(b"POST") {
+                        b"\r\n\r\n{}".as_slice()
+                    } else {
+                        b"\r\n\r\n"
+                    };
+                    if more == 0 || request[..length].ends_with(is_whole) {
+                        break;
+                    }
+                }
                 let request = String::from_utf8_lossy(&request[..length]).into_owned();
                 let path = request.split(' ').nth(1).unwrap_or("/");
                 let first = match path {
                     "/from" => "302 Found\r\nLocation: /to",
+                    // What a site asks for its own pages.
+                    "/alone" => "200 OK\r\nCross-Origin-Opener-Policy: same-origin",
                     _ => "200 OK",
+                };
+                let origin = request.lines().find_map(|line| line.strip_prefix("Origin: "));
+                // This one tells whoever asks who that is, and lets them read it.
+                let (access, body) = match origin {
+                    Some(origin) if path == "/open" => (
+                        format!("Access-Control-Allow-Origin: {origin}\r\n"),
+                        origin,
+                    ),
+                    _ => (String::new(), path),
                 };
                 let _ = write!(
                     stream,
                     "HTTP/1.1 {first}\r\nContent-Type: text/html\r\nCache-Control: no-store\r\n\
-                     Content-Length: {}\r\nConnection: close\r\n\r\n{path}",
-                    path.len()
+                     {access}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
                 );
             });
         }
@@ -432,6 +469,16 @@ fn what_a_permission_gave_ends_with_it() {
     // The address that an answer came from.
     assert_eq!(browser.text(&own, "redirected('from')"), "to,true,/to");
     assert_eq!(browser.text(&own, "redirected('to')"), "to,false,/to");
+    // That is about pages. It once ended this request and all later ones of the extension's page.
+    assert_eq!(browser.text(&own, "redirected('alone')"), "alone,false,/alone");
+    assert_eq!(browser.text(&own, "redirected('to')"), "to,false,/to");
+    assert_eq!(browser.text(&own, "asked('to')"), "200,to,/to");
+
+    // Other sites decide themselves, and hear which extension asks.
+    let address = format!("chrome-extension://{id}");
+    assert_eq!(browser.text(&own, "elsewhere('open')"), address);
+    let refused = browser.text(&own, "elsewhere('to')");
+    assert!(refused.contains("CORS"), "{refused}");
 
     extensions.stop();
     drop(browser);

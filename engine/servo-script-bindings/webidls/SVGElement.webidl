@@ -6,7 +6,8 @@
 [Exposed=Window]
 interface SVGElement : Element {
 
-  //[SameObject] readonly attribute SVGAnimatedString className;
+  // Not the same as `className` of `Element`, which is a string.
+  [SameObject] readonly attribute SVGAnimatedString className;
 
   readonly attribute SVGSVGElement? ownerSVGElement;
   readonly attribute SVGElement? viewportElement;

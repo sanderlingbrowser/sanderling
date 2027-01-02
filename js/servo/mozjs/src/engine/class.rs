@@ -9,7 +9,8 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 
 use super::*;
-use crate::sys::jsval::UNDEFINED_VALUE;
+use crate::consts::{JSCLASS_IS_DOMJSCLASS, JSCLASS_IS_GLOBAL};
+use crate::sys::jsval::{PrivateValue, UNDEFINED_VALUE};
 
 /// What the engine keeps for an object of a `JSClass`, if it has no `Shell`.
 pub(crate) struct ClassObject {
@@ -173,11 +174,18 @@ impl<const SLOTS: usize> Shell<SLOTS> {
     ) -> *mut root::JSObject {
         let clasp = clasp as usize;
         assert!(clasp >> OWNER_SHIFT == 0 && clasp & (IS_SHELL | HAS_OBJECT) == 0, "a class");
+        // Filled in where it is. Made elsewhere and copied, its words would be written one by one
+        // and read two at once, and for that the processor waits until all that was written
+        // before has reached the cache, also the new page object, whose memory is mostly not in it.
+        // No collection can come in between: allocating never collects, and with the feature `whole`
+        // nothing marks beside the page. Without it, look at this again, as 0 is no class.
         let shell = a.mc.alloc(Self {
-            head: Cell::new(clasp | IS_SHELL | usize::from(a.mc.owner()) << OWNER_SHIFT),
-            object: Cell::new(proto.map_or(ptr::null_mut(), from_object)),
+            head: Cell::new(0),
+            object: Cell::new(ptr::null_mut()),
             slots: [const { Cell::new(UNDEFINED_VALUE) }; SLOTS],
         });
+        shell.head.set(clasp | IS_SHELL | usize::from(a.mc.owner()) << OWNER_SHIFT);
+        shell.object.set(proto.map_or(ptr::null_mut(), from_object));
         shell.as_ptr().cast_mut().cast()
     }
 
@@ -210,6 +218,19 @@ unsafe impl<const SLOTS: usize> f::Trace for Shell<SLOTS> {
     fn relocate(&mut self, t: &mut f::Tracer<'_>) {
         if !t.leave_to_caller() {
             Tracer::with(t, true, |trc| unsafe { self.each(trc) });
+        }
+    }
+
+    /// The first slot of a page's object holds the address of what it stands for, which `finalize`
+    /// frees. If it holds something else, this asks for some memory in vain.
+    ///
+    /// Keep it so that the slot never holds a number that a script chose: it could time then which memory was fetched.
+    fn ahead_of_drop(&self) {
+        if let Some(slot) = self.slots.first() {
+            let native = ptr::with_exposed_provenance::<u8>(slot.get().asBits_ as usize);
+            for line in 0..6 {
+                f::fetch_ahead(native.wrapping_add(64 * line));
+            }
         }
     }
 }
@@ -279,6 +300,20 @@ impl AnyShell {
         shell.head.set(self.head() | HAS_OBJECT);
         object
     }
+}
+
+/// What the page has behind `obj` if it is an object of a shell made in the realm `owner` and has the interface that
+/// `info` is of a member of. Null if not, and for windows, which others may see from elsewhere.
+#[inline]
+pub(super) unsafe fn behind(obj: *mut root::JSObject, owner: u16, info: &root::JSJitInfo) -> *mut c_void {
+    let Some(shell) = AnyShell::of(obj).filter(|shell| shell.owner() == owner) else { return ptr::null_mut() };
+    let class = shell.class();
+    let flags = (*class).flags;
+    if flags & JSCLASS_IS_DOMJSCLASS == 0 || flags & JSCLASS_IS_GLOBAL != 0 || !misc::has_interface_of(class, info) {
+        return ptr::null_mut();
+    }
+    let behind = shell.slots()[0].get();
+    if behind.is_undefined() { ptr::null_mut() } else { behind.to_private().cast_mut() }
 }
 
 /// What the object that came out of a shell keeps: the way back.
@@ -446,6 +481,43 @@ unsafe fn new_object(
         },
     };
     from_object(f::ObjectData { kind, proto, ..Default::default() }.alloc(a.mc))
+}
+
+/// An object of the class `clasp` that stands for `native`, whose address is in its first reserved slot: as
+/// `JS_NewObjectWithGivenProto` and `JS_SetReservedSlot` in the realm of `global`, for the elements and texts of a
+/// page, of which there are very many. Null, and nothing has happened, if another realm is running or if the class
+/// needs more than a shell.
+pub(crate) unsafe fn new_for_page(
+    cx: *mut root::JSContext,
+    clasp: *const root::JSClass,
+    global: *mut root::JSObject,
+    proto: *mut root::JSObject,
+    native: *const c_void,
+) -> *mut root::JSObject {
+    let cx = Cx::from_raw(cx);
+    let a = cx.scope();
+    if !cx.runs_in_realm_of(global) {
+        return ptr::null_mut();
+    }
+    if (*clasp).cOps.as_ref().is_some_and(|ops| ops.call.is_some() || ops.construct.is_some())
+        || makes_on_demand(clasp)
+    {
+        return ptr::null_mut();
+    }
+    let proto = to_object(proto);
+    let shell = match slot_count(clasp) {
+        1 => {
+            proto.get().settle(a.mc);
+            Shell::<1>::alloc(a, clasp, Some(proto))
+        },
+        2 => {
+            proto.get().settle(a.mc);
+            Shell::<2>::alloc(a, clasp, Some(proto))
+        },
+        _ => return ptr::null_mut(),
+    };
+    AnyShell(shell).slots()[0].set(PrivateValue(native));
+    shell
 }
 
 /// An object of a class of the shim's own, with as many slots as given and no prototype.

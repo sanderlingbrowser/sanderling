@@ -43,6 +43,7 @@ use crate::dom::html::htmlscriptelement::HTMLScriptElement;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::selection::{Selection, SelectionLiveRangeNotification};
+use crate::dom::svg::svgscriptelement::SVGScriptElement;
 use crate::dom::text::Text;
 use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
 use crate::dom::window::Window;
@@ -236,6 +237,276 @@ impl Range {
             last_partially_contained_child,
             contained_children,
         })
+    }
+
+    /// Sanderling: copying or taking out what is in a range uses recursion for the levels between its
+    /// ends and what they have in common. Refuses to do that where the stack would not last.
+    fn check_depth(&self) -> ErrorResult {
+        const MAX_LEVELS: usize = 4096;
+        let common = self.CommonAncestorContainer();
+        let is_too_deep = [self.start_container(), self.end_container()].iter().any(|node| {
+            (node.inclusive_ancestors(ShadowIncluding::No))
+                .take_while(|node| *node != common)
+                .nth(MAX_LEVELS)
+                .is_some()
+        });
+        if is_too_deep {
+            return Err(Error::HierarchyRequest(Some(
+                "The ends of the range are too deep".into(),
+            )));
+        }
+        Ok(())
+    }
+
+    /// The steps of `CloneContents`, which call themselves for each level.
+    fn clone_contents(&self, cx: &mut JSContext) -> Fallible<DomRoot<DocumentFragment>> {
+        // Step 3.
+        let start_node = self.start_container();
+        let start_offset = self.start_offset();
+        let end_node = self.end_container();
+        let end_offset = self.end_offset();
+
+        // Step 1.
+        let fragment = DocumentFragment::new(cx, &start_node.owner_doc());
+
+        // Step 2.
+        if self.start() == self.end() {
+            return Ok(fragment);
+        }
+
+        if end_node == start_node &&
+            let Some(cdata) = start_node.downcast::<CharacterData>()
+        {
+            // Steps 4.1-2.
+            let data = cdata
+                .SubstringData(start_offset, end_offset - start_offset)
+                .unwrap();
+            let clone = cdata.clone_with_data(cx, data, &start_node.owner_doc());
+            // Step 4.3.
+            fragment.upcast::<Node>().AppendChild(cx, &clone)?;
+            // Step 4.4
+            return Ok(fragment);
+        }
+
+        // Steps 5-12.
+        let ContainedChildren {
+            first_partially_contained_child,
+            last_partially_contained_child,
+            contained_children,
+        } = self.contained_children(cx.no_gc())?;
+
+        if let Some(child) = first_partially_contained_child {
+            // Step 13.
+            if let Some(cdata) = child.downcast::<CharacterData>() {
+                assert!(child == start_node);
+                // Steps 13.1-2.
+                let data = cdata
+                    .SubstringData(start_offset, start_node.len() - start_offset)
+                    .unwrap();
+                let clone = cdata.clone_with_data(cx, data, &start_node.owner_doc());
+                // Step 13.3.
+                fragment.upcast::<Node>().AppendChild(cx, &clone)?;
+            } else {
+                // Step 14.1.
+                let clone = child.CloneNode(cx, /* deep */ false)?;
+                // Step 14.2.
+                fragment.upcast::<Node>().AppendChild(cx, &clone)?;
+                // Step 14.3.
+                let subrange = Range::new(
+                    cx,
+                    &clone.owner_doc(),
+                    &start_node,
+                    start_offset,
+                    &child,
+                    child.len(),
+                );
+                // Step 14.4.
+                let subfragment = subrange.clone_contents(cx)?;
+                // Step 14.5.
+                clone.AppendChild(cx, subfragment.upcast())?;
+            }
+        }
+
+        // Step 15.
+        for child in contained_children {
+            // Step 15.1.
+            let clone = child.CloneNode(cx, /* deep */ true)?;
+            // Step 15.2.
+            fragment.upcast::<Node>().AppendChild(cx, &clone)?;
+        }
+
+        if let Some(child) = last_partially_contained_child {
+            // Step 16.
+            if let Some(cdata) = child.downcast::<CharacterData>() {
+                assert!(child == end_node);
+                // Steps 16.1-2.
+                let data = cdata.SubstringData(0, end_offset).unwrap();
+                let clone = cdata.clone_with_data(cx, data, &start_node.owner_doc());
+                // Step 16.3.
+                fragment.upcast::<Node>().AppendChild(cx, &clone)?;
+            } else {
+                // Step 17.1.
+                let clone = child.CloneNode(cx, /* deep */ false)?;
+                // Step 17.2.
+                fragment.upcast::<Node>().AppendChild(cx, &clone)?;
+                // Step 17.3.
+                let subrange = Range::new(cx, &clone.owner_doc(), &child, 0, &end_node, end_offset);
+                // Step 17.4.
+                let subfragment = subrange.clone_contents(cx)?;
+                // Step 17.5.
+                clone.AppendChild(cx, subfragment.upcast())?;
+            }
+        }
+
+        // Step 18.
+        Ok(fragment)
+    }
+
+    /// The steps of `ExtractContents`, which call themselves for each level.
+    fn extract_contents(&self, cx: &mut JSContext) -> Fallible<DomRoot<DocumentFragment>> {
+        // Step 3.
+        let start_node = self.start_container();
+        let start_offset = self.start_offset();
+        let end_node = self.end_container();
+        let end_offset = self.end_offset();
+
+        // Step 1.
+        let fragment = DocumentFragment::new(cx, &start_node.owner_doc());
+
+        // Step 2.
+        if self.collapsed() {
+            return Ok(fragment);
+        }
+
+        if end_node == start_node &&
+            let Some(end_data) = end_node.downcast::<CharacterData>()
+        {
+            // Step 4.1.
+            let clone = end_node.CloneNode(cx, /* deep */ true)?;
+            // Step 4.2.
+            let text = end_data.SubstringData(start_offset, end_offset - start_offset);
+            clone
+                .downcast::<CharacterData>()
+                .unwrap()
+                .SetData(cx, text.unwrap());
+            // Step 4.3.
+            fragment.upcast::<Node>().AppendChild(cx, &clone)?;
+            // Step 4.4.
+            end_data.ReplaceData(
+                cx,
+                start_offset,
+                end_offset - start_offset,
+                DOMString::new(),
+            )?;
+            // Step 4.5.
+            return Ok(fragment);
+        }
+
+        // Steps 5-12.
+        let ContainedChildren {
+            first_partially_contained_child,
+            last_partially_contained_child,
+            contained_children,
+        } = self.contained_children(cx.no_gc())?;
+
+        let (new_node, new_offset) = if start_node.is_inclusive_ancestor_of(&end_node) {
+            // Step 13.
+            (DomRoot::from_ref(&*start_node), start_offset)
+        } else {
+            // Step 14.1-2.
+            let reference_node = start_node
+                .ancestors()
+                .take_while(|n| !n.is_inclusive_ancestor_of(&end_node))
+                .last()
+                .unwrap_or(DomRoot::from_ref(&start_node));
+            // Step 14.3.
+            (
+                reference_node.GetParentNode().unwrap(),
+                reference_node.index() + 1,
+            )
+        };
+
+        if let Some(child) = first_partially_contained_child {
+            if let Some(start_data) = child.downcast::<CharacterData>() {
+                assert!(child == start_node);
+                // Step 15.1.
+                let clone = start_node.CloneNode(cx, /* deep */ true)?;
+                // Step 15.2.
+                let text = start_data.SubstringData(start_offset, start_node.len() - start_offset);
+                clone
+                    .downcast::<CharacterData>()
+                    .unwrap()
+                    .SetData(cx, text.unwrap());
+                // Step 15.3.
+                fragment.upcast::<Node>().AppendChild(cx, &clone)?;
+                // Step 15.4.
+                start_data.ReplaceData(
+                    cx,
+                    start_offset,
+                    start_node.len() - start_offset,
+                    DOMString::new(),
+                )?;
+            } else {
+                // Step 16.1.
+                let clone = child.CloneNode(cx, /* deep */ false)?;
+                // Step 16.2.
+                fragment.upcast::<Node>().AppendChild(cx, &clone)?;
+                // Step 16.3.
+                let subrange = Range::new(
+                    cx,
+                    &clone.owner_doc(),
+                    &start_node,
+                    start_offset,
+                    &child,
+                    child.len(),
+                );
+                // Step 16.4.
+                let subfragment = subrange.extract_contents(cx)?;
+                // Step 16.5.
+                clone.AppendChild(cx, subfragment.upcast())?;
+            }
+        }
+
+        // Step 17.
+        for child in contained_children {
+            fragment.upcast::<Node>().AppendChild(cx, &child)?;
+        }
+
+        if let Some(child) = last_partially_contained_child {
+            if let Some(end_data) = child.downcast::<CharacterData>() {
+                assert!(child == end_node);
+                // Step 18.1.
+                let clone = end_node.CloneNode(cx, /* deep */ true)?;
+                // Step 18.2.
+                let text = end_data.SubstringData(0, end_offset);
+                clone
+                    .downcast::<CharacterData>()
+                    .unwrap()
+                    .SetData(cx, text.unwrap());
+                // Step 18.3.
+                fragment.upcast::<Node>().AppendChild(cx, &clone)?;
+                // Step 18.4.
+                end_data.ReplaceData(cx, 0, end_offset, DOMString::new())?;
+            } else {
+                // Step 19.1.
+                let clone = child.CloneNode(cx, /* deep */ false)?;
+                // Step 19.2.
+                fragment.upcast::<Node>().AppendChild(cx, &clone)?;
+                // Step 19.3.
+                let subrange = Range::new(cx, &clone.owner_doc(), &child, 0, &end_node, end_offset);
+                // Step 19.4.
+                let subfragment = subrange.extract_contents(cx)?;
+                // Step 19.5.
+                clone.AppendChild(cx, subfragment.upcast())?;
+            }
+        }
+
+        // Step 20.
+        self.SetStart(cx.no_gc(), &new_node, new_offset)?;
+        self.SetEnd(cx.no_gc(), &new_node, new_offset)?;
+
+        // Step 21.
+        Ok(fragment)
     }
 
     /// <https://dom.spec.whatwg.org/#concept-range-bp-set>
@@ -799,254 +1070,15 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
     /// <https://dom.spec.whatwg.org/#dom-range-clonecontents>
     /// <https://dom.spec.whatwg.org/#concept-range-clone>
     fn CloneContents(&self, cx: &mut JSContext) -> Fallible<DomRoot<DocumentFragment>> {
-        // Step 3.
-        let start_node = self.start_container();
-        let start_offset = self.start_offset();
-        let end_node = self.end_container();
-        let end_offset = self.end_offset();
-
-        // Step 1.
-        let fragment = DocumentFragment::new(cx, &start_node.owner_doc());
-
-        // Step 2.
-        if self.start() == self.end() {
-            return Ok(fragment);
-        }
-
-        if end_node == start_node &&
-            let Some(cdata) = start_node.downcast::<CharacterData>()
-        {
-            // Steps 4.1-2.
-            let data = cdata
-                .SubstringData(start_offset, end_offset - start_offset)
-                .unwrap();
-            let clone = cdata.clone_with_data(cx, data, &start_node.owner_doc());
-            // Step 4.3.
-            fragment.upcast::<Node>().AppendChild(cx, &clone)?;
-            // Step 4.4
-            return Ok(fragment);
-        }
-
-        // Steps 5-12.
-        let ContainedChildren {
-            first_partially_contained_child,
-            last_partially_contained_child,
-            contained_children,
-        } = self.contained_children(cx.no_gc())?;
-
-        if let Some(child) = first_partially_contained_child {
-            // Step 13.
-            if let Some(cdata) = child.downcast::<CharacterData>() {
-                assert!(child == start_node);
-                // Steps 13.1-2.
-                let data = cdata
-                    .SubstringData(start_offset, start_node.len() - start_offset)
-                    .unwrap();
-                let clone = cdata.clone_with_data(cx, data, &start_node.owner_doc());
-                // Step 13.3.
-                fragment.upcast::<Node>().AppendChild(cx, &clone)?;
-            } else {
-                // Step 14.1.
-                let clone = child.CloneNode(cx, /* deep */ false)?;
-                // Step 14.2.
-                fragment.upcast::<Node>().AppendChild(cx, &clone)?;
-                // Step 14.3.
-                let subrange = Range::new(
-                    cx,
-                    &clone.owner_doc(),
-                    &start_node,
-                    start_offset,
-                    &child,
-                    child.len(),
-                );
-                // Step 14.4.
-                let subfragment = subrange.CloneContents(cx)?;
-                // Step 14.5.
-                clone.AppendChild(cx, subfragment.upcast())?;
-            }
-        }
-
-        // Step 15.
-        for child in contained_children {
-            // Step 15.1.
-            let clone = child.CloneNode(cx, /* deep */ true)?;
-            // Step 15.2.
-            fragment.upcast::<Node>().AppendChild(cx, &clone)?;
-        }
-
-        if let Some(child) = last_partially_contained_child {
-            // Step 16.
-            if let Some(cdata) = child.downcast::<CharacterData>() {
-                assert!(child == end_node);
-                // Steps 16.1-2.
-                let data = cdata.SubstringData(0, end_offset).unwrap();
-                let clone = cdata.clone_with_data(cx, data, &start_node.owner_doc());
-                // Step 16.3.
-                fragment.upcast::<Node>().AppendChild(cx, &clone)?;
-            } else {
-                // Step 17.1.
-                let clone = child.CloneNode(cx, /* deep */ false)?;
-                // Step 17.2.
-                fragment.upcast::<Node>().AppendChild(cx, &clone)?;
-                // Step 17.3.
-                let subrange = Range::new(cx, &clone.owner_doc(), &child, 0, &end_node, end_offset);
-                // Step 17.4.
-                let subfragment = subrange.CloneContents(cx)?;
-                // Step 17.5.
-                clone.AppendChild(cx, subfragment.upcast())?;
-            }
-        }
-
-        // Step 18.
-        Ok(fragment)
+        self.check_depth()?;
+        self.clone_contents(cx)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-range-extractcontents>
     /// <https://dom.spec.whatwg.org/#concept-range-extract>
     fn ExtractContents(&self, cx: &mut JSContext) -> Fallible<DomRoot<DocumentFragment>> {
-        // Step 3.
-        let start_node = self.start_container();
-        let start_offset = self.start_offset();
-        let end_node = self.end_container();
-        let end_offset = self.end_offset();
-
-        // Step 1.
-        let fragment = DocumentFragment::new(cx, &start_node.owner_doc());
-
-        // Step 2.
-        if self.collapsed() {
-            return Ok(fragment);
-        }
-
-        if end_node == start_node &&
-            let Some(end_data) = end_node.downcast::<CharacterData>()
-        {
-            // Step 4.1.
-            let clone = end_node.CloneNode(cx, /* deep */ true)?;
-            // Step 4.2.
-            let text = end_data.SubstringData(start_offset, end_offset - start_offset);
-            clone
-                .downcast::<CharacterData>()
-                .unwrap()
-                .SetData(cx, text.unwrap());
-            // Step 4.3.
-            fragment.upcast::<Node>().AppendChild(cx, &clone)?;
-            // Step 4.4.
-            end_data.ReplaceData(
-                cx,
-                start_offset,
-                end_offset - start_offset,
-                DOMString::new(),
-            )?;
-            // Step 4.5.
-            return Ok(fragment);
-        }
-
-        // Steps 5-12.
-        let ContainedChildren {
-            first_partially_contained_child,
-            last_partially_contained_child,
-            contained_children,
-        } = self.contained_children(cx.no_gc())?;
-
-        let (new_node, new_offset) = if start_node.is_inclusive_ancestor_of(&end_node) {
-            // Step 13.
-            (DomRoot::from_ref(&*start_node), start_offset)
-        } else {
-            // Step 14.1-2.
-            let reference_node = start_node
-                .ancestors()
-                .take_while(|n| !n.is_inclusive_ancestor_of(&end_node))
-                .last()
-                .unwrap_or(DomRoot::from_ref(&start_node));
-            // Step 14.3.
-            (
-                reference_node.GetParentNode().unwrap(),
-                reference_node.index() + 1,
-            )
-        };
-
-        if let Some(child) = first_partially_contained_child {
-            if let Some(start_data) = child.downcast::<CharacterData>() {
-                assert!(child == start_node);
-                // Step 15.1.
-                let clone = start_node.CloneNode(cx, /* deep */ true)?;
-                // Step 15.2.
-                let text = start_data.SubstringData(start_offset, start_node.len() - start_offset);
-                clone
-                    .downcast::<CharacterData>()
-                    .unwrap()
-                    .SetData(cx, text.unwrap());
-                // Step 15.3.
-                fragment.upcast::<Node>().AppendChild(cx, &clone)?;
-                // Step 15.4.
-                start_data.ReplaceData(
-                    cx,
-                    start_offset,
-                    start_node.len() - start_offset,
-                    DOMString::new(),
-                )?;
-            } else {
-                // Step 16.1.
-                let clone = child.CloneNode(cx, /* deep */ false)?;
-                // Step 16.2.
-                fragment.upcast::<Node>().AppendChild(cx, &clone)?;
-                // Step 16.3.
-                let subrange = Range::new(
-                    cx,
-                    &clone.owner_doc(),
-                    &start_node,
-                    start_offset,
-                    &child,
-                    child.len(),
-                );
-                // Step 16.4.
-                let subfragment = subrange.ExtractContents(cx)?;
-                // Step 16.5.
-                clone.AppendChild(cx, subfragment.upcast())?;
-            }
-        }
-
-        // Step 17.
-        for child in contained_children {
-            fragment.upcast::<Node>().AppendChild(cx, &child)?;
-        }
-
-        if let Some(child) = last_partially_contained_child {
-            if let Some(end_data) = child.downcast::<CharacterData>() {
-                assert!(child == end_node);
-                // Step 18.1.
-                let clone = end_node.CloneNode(cx, /* deep */ true)?;
-                // Step 18.2.
-                let text = end_data.SubstringData(0, end_offset);
-                clone
-                    .downcast::<CharacterData>()
-                    .unwrap()
-                    .SetData(cx, text.unwrap());
-                // Step 18.3.
-                fragment.upcast::<Node>().AppendChild(cx, &clone)?;
-                // Step 18.4.
-                end_data.ReplaceData(cx, 0, end_offset, DOMString::new())?;
-            } else {
-                // Step 19.1.
-                let clone = child.CloneNode(cx, /* deep */ false)?;
-                // Step 19.2.
-                fragment.upcast::<Node>().AppendChild(cx, &clone)?;
-                // Step 19.3.
-                let subrange = Range::new(cx, &clone.owner_doc(), &child, 0, &end_node, end_offset);
-                // Step 19.4.
-                let subfragment = subrange.ExtractContents(cx)?;
-                // Step 19.5.
-                clone.AppendChild(cx, subfragment.upcast())?;
-            }
-        }
-
-        // Step 20.
-        self.SetStart(cx.no_gc(), &new_node, new_offset)?;
-        self.SetEnd(cx.no_gc(), &new_node, new_offset)?;
-
-        // Step 21.
-        Ok(fragment)
+        self.check_depth()?;
+        self.extract_contents(cx)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-range-detach>
@@ -1412,6 +1444,8 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
                 script.set_already_started(false);
                 // Step 8.2. Set script's parser document to null.
                 script.set_parser_inserted(false);
+            } else if let Some(script) = node.downcast::<SVGScriptElement>() {
+                script.may_run_again(cx);
             }
         }
 
@@ -1453,9 +1487,13 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
         // Step 3. If all rectangles in list have zero width or height, return the first rectangle in list.
         // Step 4. Otherwise, return a DOMRect object describing the smallest rectangle that includes all
         // of the rectangles in list of which the height or width is not zero.
+        // Sanderling: Servo had nothing for step 3, so the place of the text cursor was lost.
+        let first = list.first().copied().unwrap_or_default();
         let bounding_rect = list
             .into_iter()
-            .fold(euclid::Rect::zero(), |acc, rect| acc.union(&rect));
+            .filter(|rect| !rect.is_empty())
+            .reduce(|all, rect| all.union(&rect))
+            .unwrap_or(first);
 
         DOMRect::new(
             cx,

@@ -22,6 +22,14 @@ impl Browser {
         self.focus_address(false);
     }
 
+    /// The mouse was pressed on the dialog or next to it.
+    pub(super) fn click_import(&mut self) {
+        if let Some(dialog) = &mut self.import {
+            let wish = dialog.click(self.cursor, &mut self.fonts);
+            self.use_import(wish);
+        }
+    }
+
     pub(super) fn use_import(&mut self, wish: Wish) {
         self.window.request_redraw();
         let Some(dialog) = &self.import else { return };

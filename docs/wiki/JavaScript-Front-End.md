@@ -1,6 +1,6 @@
 # JavaScript front end: from text to bytecode
 
-Our engine began as [j8](https://github.com/0x00-Community/j8), an open source JavaScript engine in Rust. This page covers what happens between a script arriving from the network and its first instruction running. Machine code comes later, in [the compiler](JavaScript-Compiler.md).
+Our engine began as [j8](https://github.com/0x00-Community/j8), an open source JavaScript engine in Rust. This page covers what happens between a script arriving from the network and its first instruction running. Machine code comes later, in [the compiler](JavaScript-Compiler.md). For a shorter telling of the same, there is [a post on the blog](https://github.com/sanderlingbrowser/sanderling/blob/main/docs/blog/02-from-text-to-running-code.md).
 
 The one fact that shapes this whole part is that most of the JavaScript on the web never runs. A news site or a single page app ships megabytes of bundled code and calls a small share of the functions while it loads. An engine that does honest work for every function is slow for no benefit, and an engine that skips work has to be able to do it later without the page noticing.
 

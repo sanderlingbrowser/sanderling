@@ -2,19 +2,26 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use cssparser::Parser;
 use js::context::JSContext;
 use script_bindings::inheritance::Castable;
 use style::attr::parse_legacy_color;
-use style::color::ColorFlags;
+use style::color::{AbsoluteColor, ColorFlags, ColorSpace};
 use style::properties::PropertyDeclarationId;
 use style::properties::generated::{LonghandId, ShorthandId};
+use style::stylesheets::CssRuleType;
+use style::values::computed::color::Color as ComputedColor;
+use style::values::specified::color::Color;
 use style::values::specified::text::TextDecorationLine;
-use style_traits::ToCss;
+use style_traits::{ParsingMode, ToCss};
 
+use crate::css::css::{ANONYMOUS_CONTENT_URL_DATA, parser_context_for_anonymous_content};
 use crate::dom::bindings::codegen::Bindings::CSSStyleDeclarationBinding::CSSStyleDeclarationMethods;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLElementBinding::HTMLElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLFontElementBinding::HTMLFontElementMethods;
+use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
+use crate::dom::bindings::codegen::Bindings::SelectionBinding::SelectionMethods;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::document::Document;
 use crate::dom::element::Element;
@@ -28,6 +35,9 @@ use crate::dom::execcommand::commands::fontsize::{
     execute_fontsize_command, font_size_loosely_equivalent, value_for_fontsize_command,
 };
 use crate::dom::execcommand::commands::forecolor::execute_forecolor_command;
+use crate::dom::execcommand::commands::formatblock::{
+    execute_format_block_command, is_format_block_indeterminate, value_for_format_block_command,
+};
 use crate::dom::execcommand::commands::forwarddelete::execute_forward_delete_command;
 use crate::dom::execcommand::commands::hilitecolor::execute_hilitecolor_command;
 use crate::dom::execcommand::commands::indent::execute_indent_command;
@@ -38,20 +48,29 @@ use crate::dom::execcommand::commands::insertlinebreak::execute_insert_line_brea
 use crate::dom::execcommand::commands::insertparagraph::execute_insert_paragraph_command;
 use crate::dom::execcommand::commands::inserttext::execute_insert_text_command;
 use crate::dom::execcommand::commands::italic::execute_italic_command;
+use crate::dom::execcommand::commands::justify::{
+    execute_justify_command, is_justify_indeterminate, state_for_justify_command,
+    value_for_justify_command,
+};
 use crate::dom::execcommand::commands::outdent::execute_outdent_command;
 use crate::dom::execcommand::commands::removeformat::execute_removeformat_command;
 use crate::dom::execcommand::commands::strikethrough::execute_strikethrough_command;
 use crate::dom::execcommand::commands::stylewithcss::execute_style_with_css_command;
 use crate::dom::execcommand::commands::subscript::execute_subscript_command;
 use crate::dom::execcommand::commands::superscript::execute_superscript_command;
+use crate::dom::execcommand::commands::togglelists::{
+    ListKind, execute_toggle_lists_command, list_state,
+};
 use crate::dom::execcommand::commands::underline::execute_underline_command;
 use crate::dom::execcommand::commands::unlink::execute_unlink_command;
+use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlfontelement::HTMLFontElement;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::range::Range;
 use crate::dom::selection::Selection;
+use crate::dom::text::Text;
 
 #[derive(Default, Clone, Copy, MallocSizeOf)]
 pub(crate) enum DefaultSingleLineContainerName {
@@ -143,6 +162,34 @@ impl RecordedStateOfCommand {
     }
 }
 
+/// Sanderling: A color as style sheets write it. `None` for anything else, also for `currentcolor`,
+/// which commands do not take.
+pub(crate) fn parse_css_color(value: &DOMString) -> Option<AbsoluteColor> {
+    let value = value.str();
+    let mut input = Parser::new(&value);
+    let context = parser_context_for_anonymous_content(
+        CssRuleType::Style,
+        ParsingMode::DEFAULT,
+        &ANONYMOUS_CONTENT_URL_DATA,
+    );
+    match Color::parse_and_compute(&context, &mut input, None) {
+        Ok(ComputedColor::Absolute(color)) => {
+            // All of `#00f`, `blue` and `rgb(0, 0, 255)` are the same color.
+            Some(color.to_color_space(ColorSpace::Srgb))
+        },
+        _ => None,
+    }
+}
+
+/// Sanderling: The value of a command for a color, with the "#" in front that may be missing.
+pub(crate) fn color_for_command(value: DOMString) -> Option<DOMString> {
+    if parse_css_color(&value).is_some() {
+        return Some(value);
+    }
+    let value = DOMString::from(format!("#{}", &*value.str()));
+    parse_css_color(&value).is_some().then_some(value)
+}
+
 /// <https://w3c.github.io/editing/docs/execCommand/#relevant-css-property>
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum CssPropertyName {
@@ -190,10 +237,15 @@ impl CssPropertyName {
                     // value" for these elements, we need to special case this. Otherwise, we
                     // would add both a `color` attribute and `color` style declaration
                     // to a parent font element.
-                    if let Some(ancestor_font) = element.downcast::<HTMLFontElement>() {
+                    if !element.is_connected() &&
+                        let Some(ancestor_font) = element.downcast::<HTMLFontElement>()
+                    {
                         let color = ancestor_font.Color();
                         if !color.is_empty() {
-                            return Some(color);
+                            return Some(match parse_legacy_color(&color.str()) {
+                                Ok(color) => color.to_css_string().into(),
+                                Err(_) => color.clone(),
+                            });
                         }
                     }
                     style.get_color().to_css_string()
@@ -371,44 +423,78 @@ pub(crate) enum CommandName {
 impl CommandName {
     /// <https://w3c.github.io/editing/docs/execCommand/#indeterminate>
     pub(crate) fn is_indeterminate(&self, cx: &mut JSContext, document: &Document) -> bool {
-        if !self.is_standard_inline_value_command() {
-            return false;
-        }
-        // https://w3c.github.io/editing/docs/execCommand/#standard-inline-value-command
-        // > it is indeterminate if among formattable nodes that are effectively contained in the active range,
-        // > there are two that have distinct effective command values.
         let Some(selection) = document.GetSelection(cx) else {
             return false;
         };
+        // Sanderling: Servo only knew the commands with values, such as the colors.
+        match self {
+            CommandName::FormatBlock => {
+                return is_format_block_indeterminate(cx, document, &selection);
+            },
+            CommandName::InsertOrderedList => {
+                return list_state(cx, document, &selection).is_mixed(ListKind::Ordered);
+            },
+            CommandName::InsertUnorderedList => {
+                return list_state(cx, document, &selection).is_mixed(ListKind::Unordered);
+            },
+            _ => {},
+        }
+        if let Some(alignment) = self.alignment() {
+            return is_justify_indeterminate(cx, document, &selection, alignment);
+        }
+        let activated_values = self.inline_command_activated_values();
+        if activated_values.is_empty() && !self.is_standard_inline_value_command() {
+            return false;
+        }
         let Some(active_range) = selection.active_range(cx) else {
             return false;
         };
-        let mut at_least_two_different_effective_values = false;
-        let mut previous_effective_value: Option<DOMString> = None;
+        let mut is_indeterminate = false;
+        let mut first_value: Option<Option<DOMString>> = None;
         active_range.for_each_effectively_contained_child(cx, |cx, node| {
-            if at_least_two_different_effective_values || !node.is_formattable(cx) {
+            if is_indeterminate || !node.is_formattable(cx) {
                 return;
             }
-            if let Some(effective_command_value) = node.effective_command_value(cx, self) {
-                // https://w3c.github.io/editing/docs/execCommand/#the-subscript-command
-                // https://w3c.github.io/editing/docs/execCommand/#the-superscript-command
-                // > or if there is some formattable node effectively contained in
-                // > the active range with effective command value "mixed".
-                if matches!(self, CommandName::Subscript | CommandName::Superscript) &&
-                    effective_command_value == "mixed"
-                {
-                    at_least_two_different_effective_values = true;
-                }
-                if let Some(previous_effective_value) = &previous_effective_value {
-                    if &effective_command_value != previous_effective_value {
-                        at_least_two_different_effective_values = true;
-                    }
-                } else {
-                    previous_effective_value = Some(effective_command_value);
-                }
+            let mut value = node.effective_command_value(cx, self);
+            // https://w3c.github.io/editing/docs/execCommand/#the-subscript-command
+            // https://w3c.github.io/editing/docs/execCommand/#the-superscript-command
+            // > or if there is some formattable node effectively contained in
+            // > the active range with effective command value "mixed".
+            if matches!(self, CommandName::Subscript | CommandName::Superscript) &&
+                value.as_ref().is_some_and(|value| *value == "mixed")
+            {
+                is_indeterminate = true;
+                return;
+            }
+            // > If a command has inline command activated values defined but nothing else defines when
+            // > it is indeterminate, it is indeterminate if among formattable nodes effectively
+            // > contained in the active range, there is at least one whose effective command value is
+            // > one of the given values and at least one whose effective command value is not.
+            if !activated_values.is_empty() {
+                value = value
+                    .filter(|value| activated_values.contains(&&*value.str()))
+                    .map(|_| DOMString::new());
+            }
+            // https://w3c.github.io/editing/docs/execCommand/#standard-inline-value-command
+            // > it is indeterminate if among formattable nodes that are effectively contained in the
+            // > active range, there are two that have distinct effective command values.
+            match &first_value {
+                Some(first_value) => is_indeterminate = *first_value != value,
+                None => first_value = Some(value),
             }
         });
-        at_least_two_different_effective_values
+        is_indeterminate
+    }
+
+    /// Sanderling: How the command aligns lines, if it does.
+    fn alignment(&self) -> Option<&'static str> {
+        Some(match self {
+            CommandName::JustifyCenter => "center",
+            CommandName::JustifyFull => "justify",
+            CommandName::JustifyLeft => "left",
+            CommandName::JustifyRight => "right",
+            _ => return None,
+        })
     }
 
     /// <https://w3c.github.io/editing/docs/execCommand/#state>
@@ -418,6 +504,19 @@ impl CommandName {
                 // https://w3c.github.io/editing/docs/execCommand/#the-stylewithcss-command
                 // > True if the CSS styling flag is true, otherwise false.
                 document.css_styling_flag()
+            },
+            CommandName::InsertOrderedList | CommandName::InsertUnorderedList => {
+                let kind = if *self == CommandName::InsertOrderedList {
+                    ListKind::Ordered
+                } else {
+                    ListKind::Unordered
+                };
+                let selection = document.GetSelection(cx)?;
+                list_state(cx, document, &selection).is(kind)
+            },
+            _ if let Some(alignment) = self.alignment() => {
+                let selection = document.GetSelection(cx)?;
+                state_for_justify_command(cx, document, &selection, alignment)
             },
             _ => {
                 // https://w3c.github.io/editing/docs/execCommand/#inline-formatting-command-definitions
@@ -472,6 +571,14 @@ impl CommandName {
                 document.default_single_line_container_name().into()
             },
             CommandName::FontSize => value_for_fontsize_command(cx, document)?,
+            CommandName::FormatBlock => {
+                let selection = document.GetSelection(cx)?;
+                value_for_format_block_command(cx, document, &selection)
+            },
+            _ if self.alignment().is_some() => {
+                let selection = document.GetSelection(cx)?;
+                value_for_justify_command(cx, document, &selection)
+            },
             _ if self.is_standard_inline_value_command() => {
                 // https://w3c.github.io/editing/docs/execCommand/#standard-inline-value-command
                 // > Its value is the effective command value of the first formattable node that
@@ -522,16 +629,16 @@ impl CommandName {
                         // https://w3c.github.io/editing/docs/execCommand/#the-hilitecolor-command
                         // > Either both strings are valid CSS colors and have the same red, green, blue, and alpha components,
                         // > or neither string is a valid CSS color.
-                        match (
-                            parse_legacy_color(&first_str.str()),
-                            parse_legacy_color(&second_str.str()),
-                        ) {
-                            (Ok(first_legacy_color), Ok(second_legacy_color)) => {
-                                first_legacy_color == second_legacy_color
-                            },
-                            (Err(_), Err(_)) => true,
-                            _ => false,
-                        }
+                        // Sanderling: Servo took them for the colors of old attributes, where
+                        // "rgb(0, 0, 255)" is another color than "blue".
+                        first_str == second_str ||
+                            match (parse_css_color(first_str), parse_css_color(second_str)) {
+                                (Some(first), Some(second)) => {
+                                    first.raw_components() == second.raw_components()
+                                },
+                                (None, None) => true,
+                                _ => false,
+                            }
                     },
                     // > or both are strings and they're equal and the command does not define any equivalent values,
                     _ => first_str == second_str,
@@ -598,6 +705,7 @@ impl CommandName {
             CommandName::FontSize,
             CommandName::ForeColor,
             CommandName::HiliteColor,
+            CommandName::BackColor,
         ] {
             if let Some(value_override) =
                 RecordedStateOfCommand::for_command_value_override(command, document)
@@ -692,7 +800,6 @@ impl CommandName {
             CommandName::Copy |
                 CommandName::Cut |
                 CommandName::DefaultParagraphSeparator |
-                CommandName::FormatBlock |
                 CommandName::ForwardDelete |
                 CommandName::InsertHtml |
                 CommandName::InsertLineBreak |
@@ -753,11 +860,22 @@ impl CommandName {
             CommandName::DefaultParagraphSeparator => {
                 execute_default_paragraph_separator_command(document, value)
             },
-            CommandName::Delete => execute_delete_command(cx, document, selection),
+            CommandName::Delete => {
+                let result = execute_delete_command(cx, document, selection);
+                move_caret_into_text(cx, document, selection);
+                result
+            },
             CommandName::FontName => execute_fontname_command(cx, document, selection, value),
             CommandName::FontSize => execute_fontsize_command(cx, document, selection, value),
             CommandName::ForeColor => execute_forecolor_command(cx, document, selection, value),
-            CommandName::ForwardDelete => execute_forward_delete_command(cx, document, selection),
+            CommandName::FormatBlock => {
+                execute_format_block_command(cx, document, selection, value)
+            },
+            CommandName::ForwardDelete => {
+                let result = execute_forward_delete_command(cx, document, selection);
+                move_caret_into_text(cx, document, selection);
+                result
+            },
             CommandName::HiliteColor => execute_hilitecolor_command(cx, document, selection, value),
             CommandName::Indent => execute_indent_command(cx, document, selection),
             CommandName::InsertHorizontalRule => {
@@ -770,6 +888,21 @@ impl CommandName {
             CommandName::InsertLineBreak => {
                 execute_insert_line_break_command(cx, document, selection)
             },
+            CommandName::InsertOrderedList => {
+                execute_toggle_lists_command(cx, document, selection, ListKind::Ordered)
+            },
+            CommandName::InsertUnorderedList => {
+                execute_toggle_lists_command(cx, document, selection, ListKind::Unordered)
+            },
+            CommandName::JustifyCenter |
+            CommandName::JustifyFull |
+            CommandName::JustifyLeft |
+            CommandName::JustifyRight => execute_justify_command(
+                cx,
+                document,
+                selection,
+                self.alignment().unwrap_or("left"),
+            ),
             CommandName::InsertParagraph => {
                 execute_insert_paragraph_command(cx, document, selection)
             },
@@ -816,5 +949,49 @@ impl CommandName {
             CommandName::Underline => vec!["underline"],
             _ => vec![],
         }
+    }
+}
+
+/// Sanderling: Deleting at the start of a text leaves the caret before it. Other browsers put it
+/// into the text, where pages expect it.
+fn move_caret_into_text(cx: &mut JSContext, document: &Document, selection: &Selection) {
+    let Some(range) = selection.active_range(cx) else {
+        return;
+    };
+    if !range.collapsed() {
+        return;
+    }
+    let offset = range.start_offset();
+    if offset != 0 {
+        // Between two elements, such as after two lines were joined: what is typed looks like the
+        // text before. But what replaces deleted text looks like that, which is noted for the caret
+        // where it is.
+        if document.has_overrides() {
+            return;
+        }
+        let mut node = range.start_container().children().nth(offset as usize - 1);
+        while let Some(element) = node.take_if(|node| node.is::<Element>()) {
+            if element.is_editable(cx) &&
+                element.is_inline_node(cx) &&
+                !element.is_atom(cx) &&
+                !element.is::<HTMLAnchorElement>()
+            {
+                node = element.GetLastChild();
+            }
+        }
+        if let Some(text) = node &&
+            text.is::<Text>() &&
+            text.len() != 0 &&
+            text.is_editable(cx)
+        {
+            let _ = selection.Collapse(cx, Some(&text), text.len());
+        }
+        return;
+    }
+    if let Some(child) = range.start_container().GetFirstChild() &&
+        child.is::<Text>() &&
+        child.is_editable(cx)
+    {
+        let _ = selection.Collapse(cx, Some(&child), 0);
     }
 }

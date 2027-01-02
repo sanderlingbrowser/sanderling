@@ -20,11 +20,11 @@ use objc2_metal::{
 use wgpu::hal;
 use wgpu::hal::api::Metal;
 
-use crate::chain::{Exporter, Picture};
-use crate::importer::{check, forget_errors, with_texture};
+use crate::chain::Picture;
+use crate::importer::{check, forget_errors, show_as, with_texture};
 
 /// `BGRA`, the one format of four bytes that OpenGL is sure to open. Metal writes red first all
-/// the same, and the texture of OpenGL swaps the two back.
+/// the same if the picture is like that, and the texture of OpenGL swaps the two back.
 const FORMAT: i32 = i32::from_be_bytes(*b"BGRA");
 
 const UNSIGNED_INT_8_8_8_8_REV: u32 = 0x8367;
@@ -37,6 +37,32 @@ pub struct Export(CFRetained<IOSurfaceRef>);
 unsafe impl Send for Export {}
 // SAFETY: as above.
 unsafe impl Sync for Export {}
+
+unsafe extern "C" {
+    static mach_task_self_: u32;
+    fn mach_port_deallocate(task: u32, port: u32) -> i32;
+}
+
+/// A surface on its way to another process: the right to send to a port that stands for it. The
+/// system checks what arrives.
+pub struct Passport {
+    pub port: u32,
+}
+
+impl Passport {
+    /// The right belongs to whoever takes the port out of this.
+    pub fn new(export: &Export, _: Identity) -> Option<Self> {
+        let port = export.0.create_mach_port();
+        (port != 0).then_some(Self { port })
+    }
+
+    pub fn open(self) -> Option<(Export, Identity)> {
+        let surface = IOSurfaceRef::lookup_from_mach_port(self.port);
+        // SAFETY: the right to send came with this, and nothing else uses it.
+        unsafe { mach_port_deallocate(mach_task_self_, self.port) };
+        surface.map(|surface| (Export(surface), Identity))
+    }
+}
 
 /// The system moves surfaces between graphics cards, so it does not matter which one this is.
 #[derive(Clone, Copy)]
@@ -54,7 +80,7 @@ pub fn is_out_of_memory(_: &String) -> bool {
 }
 
 /// Makes a texture that can be opened elsewhere. `descriptor` has to describe a plain picture in
-/// `Rgba8Unorm` with [`crate::chain::USAGES`].
+/// `Rgba8Unorm` or `Bgra8Unorm` with [`crate::chain::USAGES`].
 pub fn create(
     device: &wgpu::Device,
     descriptor: &wgpu::TextureDescriptor,
@@ -68,7 +94,10 @@ pub fn create(
         let raw = unsafe {
             let wanted = MTLTextureDescriptor::new();
             wanted.setTextureType(MTLTextureType::Type2D);
-            wanted.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+            wanted.setPixelFormat(match descriptor.format {
+                wgpu::TextureFormat::Bgra8Unorm => MTLPixelFormat::BGRA8Unorm,
+                _ => MTLPixelFormat::RGBA8Unorm,
+            });
             wanted.setWidth(width as usize);
             wanted.setHeight(height as usize);
             wanted.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
@@ -161,9 +190,8 @@ impl Sharing {
         }
     }
 
-    pub fn check_identity(&self, exporter: &Exporter) -> Result<(), String> {
-        exporter
-            .identity()
+    pub fn check_identity(&self, identity: Option<Identity>) -> Result<(), String> {
+        identity
             .map(|Identity| ())
             .ok_or_else(|| "The pictures are not drawn with Metal".into())
     }
@@ -191,12 +219,7 @@ impl Sharing {
                 NonNull::from(&*export.0).as_ptr().cast(),
                 0,
             );
-            for (parameter, value) in [
-                (glow::TEXTURE_SWIZZLE_R, glow::BLUE),
-                (glow::TEXTURE_SWIZZLE_B, glow::RED),
-            ] {
-                gl.tex_parameter_i32(glow::TEXTURE_RECTANGLE, parameter, value as i32);
-            }
+            show_as(gl, !picture.look.blue_first, picture.look.opaque);
         })?;
         let result = if error == kCGLNoError {
             check(gl, "opening a surface")

@@ -7,9 +7,14 @@
 //! - A job. It cannot start programs, and ends with the browser.
 //! - Mitigation policies. Among others, the part of the Windows kernel that draws windows, which
 //!   most sandbox escapes went through, is switched off.
+//!
+//! Films and sound are decoded in other such processes, which have the decoders of the system and
+//! need a little more for them.
 
 #![cfg(any(windows, target_os = "linux", target_os = "macos"))]
 
+#[cfg(windows)]
+mod drivers;
 #[cfg(windows)]
 mod launch;
 #[cfg(target_os = "linux")]
@@ -18,15 +23,21 @@ mod linux;
 mod macos;
 #[cfg(windows)]
 mod outside;
+#[cfg(windows)]
+mod socket;
 
+#[cfg(windows)]
+pub use drivers::open_vulkan_drivers;
 #[cfg(windows)]
 pub use launch::{Child, Policy, spawn};
 #[cfg(target_os = "linux")]
-pub use linux::{close_inherited, confine};
+pub use linux::{Kind, close_inherited, confine, confine_to_drivers};
 #[cfg(target_os = "macos")]
-pub use macos::{Child, confine, spawn};
+pub use macos::{Child, Kind, confine, spawn};
 #[cfg(windows)]
 pub use outside::{Outside, spawn_outside};
+#[cfg(windows)]
+pub use socket::{give_socket, take_socket};
 
 use std::fs::File;
 use std::io::{PipeWriter, Read, Write};
@@ -121,6 +132,19 @@ fn copy_text(mut from: impl Read, mut to: impl Write) {
         }
         // Goes on reading if nobody listens any more, or the pages would have to wait.
         let _ = to.write_all(text);
+    }
+}
+
+/// Whether a process that this one has started is over. It stays as it is for who waits for it, so
+/// the number is still its own.
+#[cfg(unix)]
+pub fn has_ended(process: u32) -> bool {
+    // SAFETY: plain numbers, for which zero is fine, and the call may write them.
+    unsafe {
+        let mut news: libc::siginfo_t = std::mem::zeroed();
+        let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        libc::waitid(libc::P_PID, process as libc::id_t, &mut news, options) == 0
+            && news.si_pid() != 0
     }
 }
 

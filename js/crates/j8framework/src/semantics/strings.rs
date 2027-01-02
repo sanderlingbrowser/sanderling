@@ -18,9 +18,15 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     /// Host APIs often return the same short text repeatedly. Reuse the realm's
-    /// existing ASCII entries, which are invalidated on a collection.
+    /// existing entries, which are invalidated on a collection.
     pub fn string(&self, s: &str) -> JsString<'scope> {
-        if s.is_ascii() { self.known_text(s) } else { crate::JsStr::alloc_known(self.mc, s, false) }
+        if s.is_ascii() {
+            self.known_text(s)
+        } else if s.len() <= crate::JsStr::SHORT {
+            self.context.known_shapes.text(self.mc, s)
+        } else {
+            crate::JsStr::alloc_known(self.mc, s, false)
+        }
     }
 
     /// A string from text a program built (it may be arbitrarily long): a RangeError past [`crate::MAX_STRING_LENGTH`] code units or when the heap
@@ -50,6 +56,12 @@ impl<'scope> Scope<'scope, '_> {
     /// The `texts` one after another with `between` between them: a RangeError as for [`Scope::try_string`].
     pub fn join_strings(&self, texts: &[crate::JoinPart<'_, 'scope>], between: JsString<'scope>) -> Result<JsString<'scope>, Error> {
         crate::JsStr::try_join(self.mc, texts, &between).map_err(|crate::StringTooLong| self.string_too_long())
+    }
+
+    /// `text` with `with` in place of `old` at each of the byte positions `places`, which are in order and where `old` is. None of the three has lone
+    /// surrogates. A RangeError as for [`Scope::try_string`].
+    pub fn replace_places(&self, text: &crate::JsStr<'scope>, places: &[usize], old: &crate::JsStr<'scope>, with: &crate::JsStr<'scope>) -> Result<JsString<'scope>, Error> {
+        crate::JsStr::try_replace(self.mc, text, places, old, with).map_err(|crate::StringTooLong| self.string_too_long())
     }
 
     /// The RangeError for a string that cannot be made.

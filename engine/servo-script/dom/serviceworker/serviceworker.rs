@@ -8,132 +8,89 @@ use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::jsapi::JSObject;
 use js::rust::{CustomAutoRooterGuard, HandleValue};
-use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::reflect_dom_object;
 use servo_base::id::ServiceWorkerId;
-use servo_constellation_traits::{
-    DOMMessage, ScriptToConstellationMessage, ServiceWorkerState as ConstellationServiceWorkerState,
+use servo_constellation_traits::service_workers::{
+    ServiceWorkerInfo, ServiceWorkerMessage, ServiceWorkerState as BrowserServiceWorkerState,
 };
 use servo_url::ServoUrl;
 
-use crate::dom::abstractworker::SimpleWorkerErrorHandler;
 use crate::dom::bindings::codegen::Bindings::MessagePortBinding::StructuredSerializeOptions;
 use crate::dom::bindings::codegen::Bindings::ServiceWorkerBinding::{
     ServiceWorkerMethods, ServiceWorkerState,
 };
-use crate::dom::bindings::error::{Error, ErrorResult};
-use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::refcounted::Trusted;
+use crate::dom::bindings::error::ErrorResult;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::USVString;
 use crate::dom::bindings::structuredclone;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
-use crate::tasks::task::TaskOnce;
 
-pub(crate) type TrustedServiceWorkerAddress = Trusted<ServiceWorker>;
-
+/// What scripts see of a service worker. [`GlobalScope::service_worker`] makes sure that there is
+/// only one for each worker.
 #[dom_struct]
 pub(crate) struct ServiceWorker {
     eventtarget: EventTarget,
-    script_url: DomRefCell<String>,
     #[no_trace]
-    scope_url: ServoUrl,
+    script_url: ServoUrl,
     state: Cell<ServiceWorkerState>,
     #[no_trace]
     worker_id: ServiceWorkerId,
 }
 
 impl ServiceWorker {
-    fn new_inherited(
-        script_url: &str,
-        scope_url: ServoUrl,
-        worker_id: ServiceWorkerId,
-    ) -> ServiceWorker {
+    fn new_inherited(info: &ServiceWorkerInfo) -> ServiceWorker {
         ServiceWorker {
             eventtarget: EventTarget::new_inherited(),
-            script_url: DomRefCell::new(String::from(script_url)),
-            state: Cell::new(ServiceWorkerState::Installing),
-            scope_url,
-            worker_id,
+            script_url: info.script_url.clone(),
+            state: Cell::new(to_script_state(info.state)),
+            worker_id: info.id,
         }
     }
 
     pub(crate) fn new(
-        cx: &mut js::context::JSContext,
+        cx: &mut JSContext,
         global: &GlobalScope,
-        script_url: ServoUrl,
-        scope_url: ServoUrl,
-        worker_id: ServiceWorkerId,
+        info: &ServiceWorkerInfo,
     ) -> DomRoot<ServiceWorker> {
-        reflect_dom_object(
-            cx,
-            Box::new(ServiceWorker::new_inherited(
-                script_url.as_str(),
-                scope_url,
-                worker_id,
-            )),
-            global,
-        )
+        reflect_dom_object(cx, Box::new(ServiceWorker::new_inherited(info)), global)
     }
 
-    pub(crate) fn dispatch_simple_error(cx: &mut JSContext, address: TrustedServiceWorkerAddress) {
-        let service_worker = address.root();
-        service_worker.upcast().fire_event(cx, atom!("error"));
+    pub(crate) fn set_state(&self, state: BrowserServiceWorkerState) {
+        self.state.set(to_script_state(state));
     }
 
-    pub(crate) fn get_script_url(&self) -> ServoUrl {
-        ServoUrl::parse(&self.script_url.borrow().clone()).unwrap()
-    }
-
-    pub(crate) fn set_state(&self, state: ConstellationServiceWorkerState) {
-        match state {
-            ConstellationServiceWorkerState::Parsed => {
-                debug_assert!(false, "An update is never for the parsed state.")
-            },
-            ConstellationServiceWorkerState::Installing => {
-                self.state.set(ServiceWorkerState::Installing);
-            },
-            ConstellationServiceWorkerState::Installed => {
-                self.state.set(ServiceWorkerState::Installed);
-            },
-            ConstellationServiceWorkerState::Activating => {
-                self.state.set(ServiceWorkerState::Activating);
-            },
-            ConstellationServiceWorkerState::Activated => {
-                self.state.set(ServiceWorkerState::Activated);
-            },
-            ConstellationServiceWorkerState::Redundant => {
-                self.state.set(ServiceWorkerState::Redundant);
-            },
-        }
-    }
-
-    /// <https://w3c.github.io/ServiceWorker/#service-worker-postmessage>
+    /// <https://w3c.github.io/ServiceWorker/#dom-serviceworker-postmessage-message-options>
     fn post_message_impl(
         &self,
         cx: &mut JSContext,
         message: HandleValue,
         transfer: CustomAutoRooterGuard<Vec<*mut JSObject>>,
     ) -> ErrorResult {
-        // Step 1
-        if let ServiceWorkerState::Redundant = self.state.get() {
-            return Err(Error::InvalidState(None));
-        }
-        // Step 7
+        // Step 4. Let serializeWithTransferResult be StructuredSerializeWithTransfer(message,
+        // options["transfer"]). Rethrow any exceptions.
+        // A redundant worker is no reason for an exception any longer.
         let data = structuredclone::write(cx, message, Some(transfer))?;
-        let incumbent = GlobalScope::incumbent().expect("no incumbent global?");
-        let pipeline_id = incumbent.pipeline_id();
-        let msg_vec = DOMMessage {
-            origin: incumbent.origin().immutable().clone(),
-            pipeline_id,
-            data,
-        };
-        let _ = self.global().script_to_constellation_chan().send(
-            ScriptToConstellationMessage::ForwardDOMMessage(msg_vec, self.scope_url.clone()),
-        );
+        // Step 5 and 6. The browser starts the worker if it does not run, and adds who has sent it.
+        self.global()
+            .send_to_service_workers(ServiceWorkerMessage::PostToWorker(
+                self.worker_id,
+                Box::new(data),
+            ));
         Ok(())
+    }
+}
+
+fn to_script_state(state: BrowserServiceWorkerState) -> ServiceWorkerState {
+    match state {
+        BrowserServiceWorkerState::Parsed | BrowserServiceWorkerState::Installing => {
+            ServiceWorkerState::Installing
+        },
+        BrowserServiceWorkerState::Installed => ServiceWorkerState::Installed,
+        BrowserServiceWorkerState::Activating => ServiceWorkerState::Activating,
+        BrowserServiceWorkerState::Activated => ServiceWorkerState::Activated,
+        BrowserServiceWorkerState::Redundant => ServiceWorkerState::Redundant,
     }
 }
 
@@ -145,7 +102,7 @@ impl ServiceWorkerMethods<crate::DomTypeHolder> for ServiceWorker {
 
     /// <https://w3c.github.io/ServiceWorker/#service-worker-url-attribute>
     fn ScriptURL(&self) -> USVString {
-        USVString(self.script_url.borrow().clone())
+        USVString(self.script_url.as_str().to_owned())
     }
 
     /// <https://w3c.github.io/ServiceWorker/#service-worker-postmessage>
@@ -179,11 +136,4 @@ impl ServiceWorkerMethods<crate::DomTypeHolder> for ServiceWorker {
 
     // https://w3c.github.io/ServiceWorker/#ref-for-service-worker-onstatechange-attribute-1
     event_handler!(statechange, GetOnstatechange, SetOnstatechange);
-}
-
-impl TaskOnce for SimpleWorkerErrorHandler<ServiceWorker> {
-    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
-    fn run_once(self, cx: &mut JSContext) {
-        ServiceWorker::dispatch_simple_error(cx, self.addr);
-    }
 }

@@ -254,6 +254,33 @@ where
                 );
             },
 
+            // Sanderling: in Servo, only elements with a direction of their own have it in their
+            // state, and all others have that of their parent.
+            #[cfg(feature = "servo")]
+            NonTSPseudoClass::Dir(ref direction) => {
+                let flag = direction.element_state();
+                if flag.is_empty() {
+                    return false;
+                }
+                let mut current = *self;
+                loop {
+                    let state = current
+                        .snapshot()
+                        .and_then(|s| s.state())
+                        .unwrap_or_else(|| current.element.state());
+                    if state.intersects(ElementState::DIR_STATES) {
+                        return state.intersects(flag);
+                    }
+                    match current
+                        .parent_element()
+                        .or_else(|| current.containing_shadow_host())
+                    {
+                        Some(parent) => current = parent,
+                        None => return flag == ElementState::LTR,
+                    }
+                }
+            },
+
             // CustomStateSet should match against the snapshot before element
             NonTSPseudoClass::CustomState(ref state) => return self.has_custom_state(&state.0),
 

@@ -1,0 +1,736 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>What pages expect of a browser</title>
+<style>
+    body { margin: 0 }
+    #tall { height: 3000px; position: relative }
+    #mark { position: absolute; top: 1000px; height: 20px; width: 20px; scroll-margin-top: 30px }
+    #row { width: 100px; height: 40px; overflow: auto; display: flex; scroll-snap-type: x mandatory }
+    #row div { flex: none; width: 100px; height: 20px; scroll-snap-align: start }
+</style>
+<div id="place"></div>
+<div id="row"><div></div><div></div><div></div></div>
+<div id="tall"><div id="mark"></div></div>
+<svg id="svg" viewBox="1 2 30 40" width="60" height="80"><g id="g" class="a" transform="translate(1 2) rotate(90 5 5)"><polygon id="shape" points="0,0 10,0 10,10"/></g></svg>
+<script>
+    // Chromium answers the same, but for the sign of wheelDelta, for matrices of SVG, for the commas
+    // in lists of points, and for a pixel where lines and shadows are rounded.
+    const wrong = [];
+    const once = async (name, ask, right) => {
+        let found;
+        try { found = await ask(); } catch (error) { found = `E ${error}`; }
+        found = JSON.stringify(found);
+        right = JSON.stringify(right);
+        if (found != right) wrong.push(`${name}: ${found} instead of ${right}`);
+    };
+    const make = (html) => {
+        place.innerHTML = html;
+        return place.firstElementChild;
+    };
+    const event = (target, name) => new Promise((resolve, reject) => {
+        target.addEventListener(name, resolve, { once: true });
+        setTimeout(reject, 5000, `no ${name}`);
+    });
+    const picture = (draw) => {
+        const canvas = document.createElement("canvas");
+        canvas.width = canvas.height = 40;
+        const context = canvas.getContext("2d");
+        draw(context);
+        return (x, y) => [...context.getImageData(x, y, 1, 1).data];
+    };
+
+    const run = async () => {
+        await once("draggable", () => ["<img>", "<a href=x>", "<a>", "<div draggable=true>"].map(html => make(html).draggable), [true, true, false, true]);
+        await once("spellcheck", () => { const outer = make("<div spellcheck=false><p><b spellcheck>"); return [outer.spellcheck, outer.firstChild.spellcheck, outer.querySelector("b").spellcheck, document.body.spellcheck]; }, [false, false, true, true]);
+        await once("autocapitalize", () => { const form = make("<form autocapitalize=words><input><p autocapitalize=off></p></form>"); return [form.firstChild.autocapitalize, form.lastChild.autocapitalize, document.body.autocapitalize]; }, ["words", "none", ""]);
+        await once("enterKeyHint", () => { const input = make("<input enterkeyhint=Go>"); const first = input.enterKeyHint; input.enterKeyHint = "x"; return [first, input.enterKeyHint, input.getAttribute("enterkeyhint")]; }, ["go", "", "x"]);
+        await once("autocomplete", () => ["EMAIL", "home  tel", "nonsense", "off"].map(value => make(`<input autocomplete="${value}">`).autocomplete), ["email", "home tel", "", "off"]);
+        await once("lists", () => { const list = make("<ol reversed start=5 type=a><li type=i>"); return [list.reversed, list.start, list.type, list.firstChild.type, make("<ol>").start]; }, [true, 5, "a", "i", 1]);
+        await once("links", () => { const link = make("<a download=name ping=/x>"); return [link.download, link.ping]; }, ["name", "/x"]);
+        await once("pictures", () => { const image = make("<img decoding=ASYNC fetchpriority=high style='display:block;width:5px;height:5px;margin:7px'>"); return [image.decoding, image.fetchPriority, image.x, new Image().decoding, new Image().x]; }, ["async", "high", 7, "auto", 0]);
+        await once("frames", () => { const frame = make("<iframe allow=fullscreen scrolling=no marginwidth=1>"); return [frame.allow, frame.scrolling, frame.marginWidth]; }, ["fullscreen", "no", "1"]);
+        await once("cells", () => { const cell = make("<table><th scope=COL headers=a abbr=b>").querySelector("th"); return [cell.scope, cell.headers, cell.abbr]; }, ["col", "a", "b"]);
+        await once("video", () => { const video = document.createElement("video"); video.playsInline = true; return video.outerHTML; }, '<video playsinline=""></video>');
+        await once("wheel", () => { const wheel = new WheelEvent("wheel", { deltaY: 5 }); return [wheel.wheelDelta, wheel.wheelDeltaY, wheel.wheelDeltaX]; }, [-5, -5, 0]);
+        await once("empty addresses in the history", () => { const before = location.href; history.replaceState(null, "", "#x"); history.replaceState(null, "", ""); const kept = location.hash; history.replaceState(null, "", before); return kept; }, "#x");
+        await once("names", () => { const frame = make("<embed>"); frame.name = "n"; frame.setAttribute("name", "m"); return [frame.name, document.getElementsByName("m").length]; }, ["m", 1]);
+        await once("place of a click in text", () => { make("<p style='margin:0;font:20px monospace'>abcdef"); const found = document.caretPositionFromPoint(26, 10); return [found.offsetNode.data, found.offset, found.getClientRect().height > 10]; }, ["abcdef", 2, true]);
+        await once("capture handlers", () => ["ongotpointercapture" in place, "onlostpointercapture" in place], [true, true]);
+
+        await once("import into a document without a window", () => { const other = document.implementation.createHTMLDocument(); try { other.importNode(place, { customElementRegistry: customElements }); } catch (error) { return error.name; } }, "NotSupportedError");
+
+        await once("class of a drawing", () => { const before = g.className.baseVal; g.className.baseVal = "b c"; return [before, g.getAttribute("class"), g.classList.contains("c")]; }, ["a", "b c", true]);
+        await once("viewBox", () => { const box = svg.viewBox.baseVal; const before = [box.x, box.y, box.width, box.height]; box.x = 9; return [before, svg.getAttribute("viewBox"), svg.viewBox.baseVal === box]; }, [[1, 2, 30, 40], "9 2 30 40", true]);
+        await once("transforms", () => {
+            const list = g.transform.baseVal;
+            const found = [list.numberOfItems, list.getItem(0).type, list.getItem(1).type, list.getItem(1).angle, list.getItem(0) === list.getItem(0)];
+            list.getItem(0).setTranslate(7, 8);
+            found.push(g.getAttribute("transform"));
+            const added = svg.createSVGTransform();
+            added.setScale(2, 3);
+            list.insertItemBefore(added, 0);
+            list.removeItem(2);
+            found.push(g.getAttribute("transform"));
+            g.setAttribute("transform", "scale(4)");
+            found.push(list.length, list.getItem(0).matrix.a, added.type);
+            list.initialize(svg.createSVGTransformFromMatrix(new DOMMatrix([1, 0, 0, 1, 5, 6])));
+            found.push(g.getAttribute("transform"), list.consolidate().matrix.e);
+            return found;
+        }, [2, 2, 4, 90, true, "translate(7 8) rotate(90 5 5)", "scale(2 3) translate(7 8)", 1, 4, 3, "matrix(1 0 0 1 5 6)", 5]);
+        await once("points", () => { const point = svg.createSVGPoint(); point.x = 3; point.y = 4; shape.points.appendItem(point); shape.points.removeItem(0); return [shape.points.numberOfItems, shape.points.getItem(0).x, shape.getAttribute("points")]; }, [3, 10, "10,0 10,10 3,4"]);
+        await once("element in a drawing", () => [svg.getElementById("shape") === shape, svg.getElementById("place")], [true, null]);
+
+        const red = [255, 0, 0, 255], green = [0, 128, 0, 255], nothing = [0, 0, 0, 0];
+        await once("shadow of a rectangle", () => { const at = picture(c => { c.shadowColor = "red"; c.shadowOffsetX = 20; c.fillStyle = "green"; c.fillRect(0, 0, 10, 10); }); return [at(5, 5), at(25, 5), at(15, 5)]; }, [green, red, nothing]);
+        await once("shadow of a path", () => { const at = picture(c => { c.shadowColor = "red"; c.shadowOffsetY = 20; c.fillStyle = "green"; c.scale(2, 2); c.beginPath(); c.arc(5, 5, 4, 0, 7); c.fill(); }); return [at(10, 10), at(10, 30)]; }, [green, red]);
+        await once("blurred shadow", () => { const at = picture(c => { c.shadowColor = "red"; c.shadowBlur = 8; c.fillStyle = "green"; c.fillRect(10, 10, 20, 20); }); const [r, , , a] = at(8, 20); return [at(20, 20), r > 100, a > 40 && a < 140, at(20, 8)[3] == a, at(31, 20)[3] == a, at(0, 0)]; }, [green, true, true, true, true, nothing]);
+        await once("shadow of a picture", () => { const at = picture(c => { const other = document.createElement("canvas"); other.width = other.height = 10; const o = other.getContext("2d"); o.fillStyle = "green"; o.fillRect(0, 0, 10, 10); c.shadowColor = "red"; c.shadowOffsetX = 20; c.drawImage(other, 0, 0); }); return [at(5, 5), at(25, 5)]; }, [green, red]);
+        await once("shadow outside of the picture", () => { const at = picture(c => { c.shadowColor = "red"; c.shadowOffsetX = 100; c.fillStyle = "green"; c.fillRect(-90, 0, 10, 10); }); return at(15, 5); }, red);
+        await once("gradient around a point", () => { const at = picture(c => { const gradient = c.createConicGradient(0, 20, 20); gradient.addColorStop(0, "red"); gradient.addColorStop(0.5, "red"); gradient.addColorStop(0.5, "green"); gradient.addColorStop(1, "green"); c.fillStyle = gradient; c.fillRect(0, 0, 40, 40); }); return [at(20, 30), at(20, 10)]; }, [red, green]);
+        await once("spacing of text", () => { const c = document.createElement("canvas").getContext("2d"); const width = c.measureText("abcd").width; c.letterSpacing = "5px"; const spaced = c.measureText("abcd").width; c.letterSpacing = "nonsense"; return [Math.round(spaced - width), c.letterSpacing, c.wordSpacing, c.fontKerning]; }, [20, "5px", "0px", "auto"]);
+        await once("points on a line", () => { const c = document.createElement("canvas").getContext("2d"); c.lineWidth = 4; c.moveTo(0, 10); c.lineTo(50, 10); return [c.isPointInStroke(20, 11), c.isPointInStroke(20, 13)]; }, [true, false]);
+
+        await once("scrollTo keeps the other direction", () => { scrollTo({ top: 50, behavior: "instant" }); scrollTo({ left: 0, behavior: "instant" }); return scrollY; }, 50);
+        await once("space above", () => { mark.scrollIntoView(); return Math.round(mark.getBoundingClientRect().top); }, 30);
+        await once("smooth", async () => { scrollTo({ top: 0, behavior: "instant" }); await event(document, "scrollend"); const end = event(document, "scrollend"); scrollTo({ top: 600, behavior: "smooth" }); const start = scrollY; await end; return [start < 600, scrollY]; }, [true, 600]);
+        await once("snapping", () => { row.scrollTo({ left: 130, behavior: "instant" }); const near = row.scrollLeft; row.scrollTo({ left: 160, behavior: "instant" }); return [near, row.scrollLeft]; }, [100, 200]);
+        const inColumns = (style, html) => { const box = make(`<div style="position:relative;width:320px;column-gap:10px;font:10px/10px sans-serif;${style}">${html.replaceAll("<b>", "<b style='display:inline-block;height:10px;vertical-align:top'>")}</div>`); return [box, ...[...box.querySelectorAll("b")].map(at => { const place = at.getBoundingClientRect(), from = box.getBoundingClientRect(); return [Math.round(place.x - from.x), Math.round(place.y - from.y)].join(" "); })]; };
+        const lines = count => Array(count).fill("<b>x</b>").join("<br>");
+        await once("lines in columns", () => { const [box, ...at] = inColumns("column-count:3", lines(6)); return [at, box.offsetHeight]; }, [["0 0", "0 10", "110 0", "110 10", "220 0", "220 10"], 20]);
+        await once("as many columns as fit", () => { const [box, ...at] = inColumns("column-width:150px", "<p style='margin:0'><b>x</b><p style='margin:0'><b>x</b><p style='margin:0'><b>x</b>"); return [at, box.offsetHeight]; }, [["0 0", "0 10", "165 0"], 20]);
+        await once("a block in two columns", () => { const [box, ...at] = inColumns("column-count:2", `<div style="padding:5px;border:1px solid">${lines(8)}</div>`); const parts = [...box.firstElementChild.getClientRects()].map(part => [part.width, part.height]); return [at[0], at[4], box.offsetHeight, parts]; }, ["6 6", "171 0", 46, [[155, 46], [155, 46]]]);
+        await once("blocks in one piece", () => { const [box, ...at] = inColumns("column-count:2", `<div style="break-inside:avoid">${lines(3)}</div><div style="break-inside:avoid">${lines(4)}</div>`); return [at[0], at[3], box.offsetHeight]; }, ["0 0", "165 0", 40]);
+        await once("across all columns", () => { const [box, ...at] = inColumns("column-count:2", `<div>${lines(4)}</div><h2 style="column-span:all;margin:0;font:inherit"><b>x</b></h2><div>${lines(4)}</div>`); return [at[2], at[4], at[5], at[7], box.offsetHeight, box.children[1].offsetWidth]; }, ["165 0", "0 20", "0 30", "165 30", 50, 320]);
+        await once("more columns than there is room for", () => { const [box, ...at] = inColumns("column-count:2;height:20px;column-fill:auto", lines(6)); return [at[4], box.offsetHeight, box.scrollWidth]; }, ["330 0", 20, 485]);
+        await once("a break that was asked for", () => { const [box, ...at] = inColumns("column-count:3", "<div><b>x</b></div><div style='break-before:column'><b>x</b></div><div><b>x</b></div>"); return at; }, ["0 0", "110 0", "220 0"]);
+        await once("columns laid out again", () => { const [box] = inColumns("column-count:2", `<div>${lines(4)}</div>`); const last = [...box.querySelectorAll("b")].pop(); const height = box.offsetHeight; box.style.columnCount = 1; const alone = box.offsetHeight; box.style.columnCount = 2; const two = box.offsetHeight; box.firstElementChild.append(document.createElement("br"), "y", document.createElement("br"), "y"); return [height, alone, two, box.offsetHeight]; }, [20, 40, 20, 30]);
+        await once("zoom", () => { const box = make("<div style='zoom:2;width:50px;height:20px;padding:5px;font:10px/10px sans-serif;overflow:auto'><canvas width=30 height=40 style='display:block'></canvas></div>"); box.scrollTop = 5; const { width } = box.getBoundingClientRect(); return [width, box.offsetWidth, box.clientHeight, box.scrollHeight, box.scrollTop, getComputedStyle(box).width, getComputedStyle(box).lineHeight, box.firstChild.getBoundingClientRect().width, box.currentCSSZoom]; }, [120, 60, 30, 50, 5, "50px", "10px", 60, 2]);
+        const settled = () => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+        await once("a snapped item that moves", async () => { row.scrollTo({ left: 100, behavior: "instant" }); await settled(); row.firstElementChild.style.width = "150px"; await settled(); const moved = row.scrollLeft; row.firstElementChild.style.width = ""; await settled(); return [moved, row.scrollLeft]; }, [150, 100]);
+        await once("the same smooth scroll again and again", async () => { scrollTo({ top: 0, behavior: "instant" }); const end = event(document, "scrollend"); const timer = setInterval(() => scrollTo({ top: 700, behavior: "smooth" }), 5); await new Promise(done => setTimeout(done, 1500)); clearInterval(timer); return scrollY; }, 700);
+        await once("from right to left", () => { const box = make("<div dir=rtl style='margin:8px;width:100px;height:50px;overflow:auto'><div style='width:300px;height:10px'>"); box.scrollTo(-1000, 0); const far = box.scrollLeft; box.scrollTo(1000, 0); return [far, box.scrollLeft]; }, [-200, 0]);
+        await once("smooth in a box in a box", async () => {
+            const outer = make("<div style='height:100px;overflow:auto;position:relative'><div style='height:300px'></div><div style='height:100px;overflow:auto;position:relative'><div style='height:400px'></div><p style='height:20px;margin:0'></p><div style='height:400px'></div></div><div style='height:400px'></div></div>");
+            const inner = outer.children[1];
+            inner.children[1].scrollIntoView({ behavior: "smooth" });
+            await new Promise(done => setTimeout(done, 1000));
+            return [inner.scrollTop, outer.scrollTop];
+        }, [400, 300]);
+        await once("links into the page", () => { const events = []; history.replaceState("before", ""); const note = found => events.push(found.type, found.state); addEventListener("popstate", note); location.hash = "nowhere"; removeEventListener("popstate", note); return [events, history.state]; }, [["popstate", null], null]);
+        await once("links in drawings", async () => { const drawing = document.createElement("div"); drawing.innerHTML = `<svg xmlns:xlink="http://www.w3.org/1999/xlink"><a href="#in-drawing"><path d="M0 0h9v9z"/></a><a><path d="M0 0h9v9z"/></a></svg>`; document.body.append(drawing); const [first, second] = drawing.querySelectorAll("a"); second.setAttributeNS("http://www.w3.org/1999/xlink", "xlink:href", "#older"); const found = []; for (const link of [first, second]) { link.firstChild.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })); found.push(location.hash); } drawing.remove(); history.replaceState(null, "", location.pathname); return [...found, first.target.baseVal, first.download]; }, ["#in-drawing", "#older", "", ""]);
+        await once("scrollRestoration", () => { const before = history.scrollRestoration; history.scrollRestoration = "manual"; const after = history.scrollRestoration; history.scrollRestoration = "auto"; return [before, after]; }, ["auto", "manual"]);
+        await once("back to where it was", async () => {
+            scrollTo({ top: 300, behavior: "instant" });
+            history.pushState(1, "", "#one");
+            scrollTo({ top: 900, behavior: "instant" });
+            const back = event(window, "popstate");
+            history.back();
+            await back;
+            await new Promise(requestAnimationFrame);
+            return scrollY;
+        }, 300);
+        await once("a picture in the state of an entry", () => { history.pushState({ picture: new ImageData(2, 1), name: "one" }, ""); const { picture, name } = history.state; history.replaceState(null, ""); return [name, picture.width]; }, ["one", 2]);
+        await once("boxes on a path", () => {
+            const around = style => { const box = make(`<div style="position:relative;width:200px;height:100px;border:10px solid"><div style="width:20px;height:10px;${style}"></div></div>`); const outer = box.getBoundingClientRect(), { left, top, width, height } = box.firstElementChild.getBoundingClientRect(); return [left - outer.left, top - outer.top, width, height].map(Math.round).join(" "); };
+            return [
+                around("offset-path:path('M0 0H100');offset-distance:50%"),
+                around("offset-path:path('M0 0V100');offset-distance:50px"),
+                around("offset-path:padding-box;offset-distance:100px;offset-rotate:0deg"),
+                around("offset-path:circle(40px);offset-distance:25%;offset-rotate:0deg"),
+                around("offset-path:ray(90deg closest-side);offset-distance:100%;offset-anchor:0 0"),
+                around("rotate:90deg;scale:2 1"),
+            ];
+        }, ["50 5 20 10", "5 50 10 20", "100 5 20 10", "100 95 20 10", "170 60 20 10", "15 -5 10 40"]);
+        await once("boxes with an aspect ratio have room for their contents", () => [
+            "width:100px;aspect-ratio:2/1", "width:100px;aspect-ratio:2/1;min-height:0", "width:100px;aspect-ratio:2/1;overflow:hidden", "width:100px;aspect-ratio:2/1;max-height:70px", "width:100px;aspect-ratio:1/2", "width:100px;aspect-ratio:2/1;position:absolute",
+        ].map(style => make(`<div><div style="${style}"><p style="margin:0;height:90px"></p></div></div>`).firstElementChild.offsetHeight), [90, 50, 50, 70, 200, 90]);
+        await once("cells that are moved", () => { const cell = make("<table style='border-spacing:0'><tr><td>a<td style='position:relative;left:30px;top:-7px;padding:0'>b</table>").querySelectorAll("td")[1], at = cell.getBoundingClientRect(); cell.style.position = "static"; const before = cell.getBoundingClientRect(); return [at.left - before.left, at.top - before.top]; }, [30, -7]);
+        await once("first letters", () => {
+            const style = document.createElement("style");
+            style.textContent = ".first::first-letter{font-size:80px;line-height:80px}.quoted::before{content:open-quote}";
+            document.head.append(style);
+            const is_large = html => { const box = make(`<div style="font:10px/10px sans-serif">${html}</div>`); return box.firstElementChild.offsetHeight >= 60; };
+            const width = html => { const box = make(html); return box.getBoundingClientRect().width; };
+            const seen = [is_large("<div class=first>One</div>"), is_large("<div class=first> <p>One</p><p>Two</p></div>"), is_large("<div class=first><br></div>"), is_large("<div class=first><img><p>One</p></div>"),
+                width("<span class=quoted style='display:inline-block;quotes:\"((\" \"))\"'></span>") > 0, width("<span class='first quoted' style='display:inline-block;quotes:\"((\" \"))\"'></span>") > 0];
+            style.remove();
+            return seen;
+        }, [true, true, false, false, true, true]);
+        await once("checkboxes, radio buttons and arrows that pages draw themselves", () => {
+            const box = make("<div><style>.own{appearance:none;width:40px;height:20px;margin:0}.own::before{content:'';display:block;width:16px;height:16px}</style><input type=checkbox><input type=radio><input type=checkbox class=own checked><input type=radio class=own><select><option>One</select><select style='appearance:none'><option>One</select></div>");
+            const [check, radio, own_check, own_radio] = [...box.querySelectorAll("input")].map(input => [input.offsetWidth, input.offsetHeight].join("x"));
+            const [plain, bare] = [...box.querySelectorAll("select")].map(select => select.offsetWidth);
+            return [check, radio, own_check, own_radio, plain > bare + 5, CSS.supports("accent-color", "red"), CSS.supports("-servo-native-widget", "radio")];
+        }, ["13x13", "13x13", "40x20", "40x20", true, true, false]);
+        await once("fields that know what they accept", () => {
+            const valid = html => make(html).checkValidity();
+            return [valid("<input pattern='[a-z]+' value=abc>"), valid("<input pattern='[a-z]+' value=123>"), valid("<input type=number min=0 step=0.1 value=0.3>"), valid("<input type=number min=0 step=0.1 value=0.35>")];
+        }, [true, false, true, false]);
+        await once("forms that close their dialog", async () => {
+            const dialog = make("<dialog><form method=dialog><button value=yes>Yes</button></form></dialog>"), toggles = [];
+            dialog.addEventListener("toggle", event => toggles.push(event.oldState + ">" + event.newState));
+            dialog.showModal();
+            dialog.querySelector("button").click();
+            await new Promise(done => setTimeout(done, 50));
+            return [dialog.open, dialog.returnValue, toggles.join()];
+        }, [false, "yes", "closed>closed"]);
+        await once("scripts in drawings", () => {
+            window.drawn = [];
+            const box = make("<svg><script>drawn.push('inert')</" + "script></svg>");
+            const script = document.createElementNS("http://www.w3.org/2000/svg", "script");
+            script.textContent = "drawn.push(document.currentScript === null ? 'none' : document.currentScript.localName)";
+            box.append(script);
+            return drawn;
+        }, ["script"]);
+        await once("lists in drawings", () => {
+            const shape = make("<svg viewBox='0 0 10 10'><polygon points='0,0 5,0 5,5'/><a href='/there'></a><text x='1 2 3'></text></svg>");
+            const polygon = shape.firstElementChild, point = polygon.points[1];
+            point.x = 9;
+            return [polygon.getAttribute("points").replace(/,/g, " "), polygon.points.length, shape.children[1].href.baseVal, shape.children[2].x.baseVal[2].value, shape.preserveAspectRatio.baseVal.meetOrSlice];
+        }, ["0 0 9 0 5 5", 3, "/there", 3, 1]);
+        await once("fields as wide as their column", () => { const box = make("<div style='display:flex;flex-direction:column;width:300px'><input style='margin:0'><input size=10 style='margin:0;align-self:start'></div>"); return [box.children[0].offsetWidth, box.children[1].offsetWidth < 200]; }, [300, true]);
+        await once("no gaps with small letters", () => make("<div style='font-size:0;width:200px'><i style='display:inline-block;width:100px;height:9px'></i> <i style='display:inline-block;width:100px;height:9px'></i></div>").offsetHeight, 9);
+        await once("words above words", () => { const ruby = make("<p style='font:40px/2 sans-serif'><ruby>AAAA<rt>b</rt></ruby></p>").firstElementChild, above = ruby.querySelector("rt").getBoundingClientRect(), all = document.createRange(); all.selectNodeContents(ruby.firstChild); const base = all.getBoundingClientRect(); return [above.top < base.top, Math.abs(above.left + above.right - base.left - base.right) < 4]; }, [true, true]);
+        await once("inline boxes over several lines that hold others", () => { const box = make("<div style='width:60px;font:20px/20px monospace'>aa <span style='position:relative'>bbbb cccc<b style='position:absolute;bottom:0;height:5px;width:5px'></b></span></div>"); const at = box.querySelector("b").getBoundingClientRect(); return at.bottom > box.getBoundingClientRect().top + 30; }, true);
+        await once("clicks beside a shape", () => { const box = make("<div style='position:fixed;z-index:1;left:0;top:0;width:100px;height:100px;clip-path:polygon(0 0,100% 0,0 100%)'></div>"); return [[20, 20], [80, 80]].map(place => document.elementFromPoint(...place) === box); }, [true, false]);
+        await once("a slot moved out of its component", () => {
+            const host = make("<div><p>Shown in the slot</p></div>");
+            host.attachShadow({ mode: "open" }).innerHTML = "<section><slot></slot></section>";
+            const inside = host.offsetHeight > 0;
+            place.moveBefore(host.shadowRoot.firstElementChild, null);
+            return [inside, host.offsetHeight, host.firstElementChild.assignedSlot];
+        }, [true, 0, null]);
+        await once("offsets of keyframes", () => {
+            const box = make("<div></div>"), read = frames => box.animate(frames, 1000).effect.getKeyframes().map(frame => [frame.offset, frame.cssOffset ?? null]);
+            const both = box.animate({ offset: [0, 1], cssOffset: ["path(\"M0 0H9\") 0%", "path(\"M0 0H9\") 100%"], cssFloat: ["left", "right"] }, 1000).effect.getKeyframes();
+            return [read([{ offset: 0, opacity: 0 }, { offset: .5, opacity: 1 }, { offset: 1, opacity: 0 }]), read({ opacity: [0, 1], offset: [0, .8] }), both.map(frame => [frame.offset, frame.cssOffset.startsWith("path("), frame.cssFloat])];
+        }, [[[0, null], [.5, null], [1, null]], [[0, null], [.8, null]], [[0, true, "left"], [1, true, "right"]]]);
+        await once("a slot moved within its component", () => {
+            const host = make("<div><p>Shown in the first slot</p></div>");
+            host.attachShadow({ mode: "open" }).innerHTML = "<section><slot id=a></slot></section><slot id=b></slot>";
+            const root = host.shadowRoot, seen = [host.firstElementChild.assignedSlot.id];
+            root.moveBefore(root.getElementById("b"), root.firstChild);
+            seen.push(host.firstElementChild.assignedSlot.id, root.getElementById("a").assignedNodes().length);
+            root.moveBefore(root.getElementById("b"), null);
+            seen.push(host.firstElementChild.assignedSlot.id, root.getElementById("b").assignedNodes().length);
+            return seen;
+        }, ["a", "b", 0, "a", 0]);
+        await once("the rules of a replaced stylesheet", () => { const sheet = new CSSStyleSheet(); sheet.replaceSync(".a {} .b {}"); const { cssRules } = sheet; const rule = cssRules[0]; sheet.replaceSync(".c {}"); return [cssRules === sheet.cssRules, cssRules.length, cssRules[0].selectorText, rule.parentStyleSheet]; }, [true, 1, ".c", null]);
+        await once("the last picture of a sheet on a canvas", () => {
+            const canvas = (size) => Object.assign(document.createElement("canvas"), { width: size, height: size }).getContext("2d");
+            const sheet = canvas(50), shown = canvas(100);
+            sheet.fillStyle = "#00f"; sheet.fillRect(25, 25, 25, 25);
+            shown.drawImage(sheet.canvas, 25, 25, 25, 25, 10, 10, 25, 25);
+            shown.drawImage(sheet.canvas, 24.5, 24.5, 25.5, 25.5, 50, 50, 25.5, 25.5);
+            return [[10, 10], [34, 34], [36, 36], [60, 60], [80, 80]].map(([x, y]) => shown.getImageData(x, y, 1, 1).data[2]);
+        }, [255, 255, 0, 255, 0]);
+        await once("clip-rule as an attribute", () => getComputedStyle(make("<svg width=0 height=0><path clip-rule=evenodd d='M0 0H9V9Z'/></svg>").querySelector("path")).clipRule, "evenodd");
+        await once("boxes cut to shapes drawn in the page", async () => {
+            const box = make("<svg width=0 height=0><clipPath id=cut-in-pixels><path d='M0 0H50V100H0Z'/></clipPath><clipPath id=cut-by-size clipPathUnits=objectBoundingBox><circle cx=.5 cy=.5 r=.5 /></clipPath></svg><div style='position:fixed;z-index:1;left:0;top:0;width:100px;height:100px;clip-path:url(#cut-in-pixels)'></div>").parentNode.lastElementChild;
+            const hits = async () => { for (let frame = 0; frame < 3; frame++) await new Promise(requestAnimationFrame); return [[2, 2], [40, 50], [60, 50]].map(place => +(document.elementFromPoint(...place) === box)).join(""); };
+            const seen = [await hits()];
+            document.querySelector("#cut-in-pixels path").setAttribute("d", "M50 0H100V100H50Z");
+            seen.push(await hits());
+            box.style.clipPath = "url(#cut-by-size)";
+            seen.push(await hits());
+            box.style.clipPath = "url(#missing)";
+            seen.push(await hits());
+            return seen;
+        }, ["110", "001", "011", "111"]);
+        await once("text along shapes", () => {
+            const start = float => { const box = make(`<div style='width:200px;font:10px/20px monospace;margin:0'><div style='width:100px;height:100px;${float}'></div>${"<b>x</b> ".repeat(60)}`); const { left, right, top } = box.getBoundingClientRect(); const rows = {}; for (const word of box.querySelectorAll("b")) { const place = word.getBoundingClientRect(); const row = rows[Math.floor((place.top - top) / 20)] ??= [Infinity, 0]; row[0] = Math.min(row[0], place.left - left); row[1] = Math.max(row[1], place.right - left); } return [0, 2, 4, 5].map(row => rows[row].map(Math.round)); };
+            const first = start("float:left;shape-outside:polygon(0 0,100% 0,0 100%)").map(([left]) => left);
+            const wide = start("float:left;shape-outside:polygon(0 0,100% 0,0 100%);shape-margin:10px").map(([left]) => left);
+            const round = start("float:left;border-radius:50%;shape-outside:border-box").map(([left]) => left);
+            const other = start("float:right;shape-outside:polygon(100% 0,100% 100%,0 100%)").map(([, right]) => right <= 200);
+            return [first, wide.map((left, row) => row < 3 ? left > first[row] || left === 100 : left), round[1], round[0] < 100 && round[0] > 80, other];
+        }, [[100, 60, 20, 0], [true, true, true, 0], 100, true, [true, true, true, true]]);
+        await once("the place of the text cursor", () => { const text = make("<p style='margin:0;font:20px monospace'>abc").firstChild; const range = document.createRange(); range.setStart(text, 2); const place = range.getBoundingClientRect(); return [place.width, place.height > 10, place.left > 20]; }, [0, true, true]);
+        await once("animations of stylesheets", async () => {
+            const style = document.createElement("style");
+            style.textContent = "@keyframes one { from { opacity: 0 } 50% { opacity: .25; width: 40px } to { opacity: 1 } } @keyframes two { to { height: 9px } } #moves { width: 20px; height: 5px } #moves.on { animation: one 10s 2s both, two 80ms } #moves.wide { width: 60px; transition: width 1s linear }";
+            document.head.append(style);
+            const box = make("<div id=moves>");
+            const none = box.getAnimations().length;
+            box.className = "on";
+            const [one, two, more] = box.getAnimations();
+            const names = [one.animationName, two.animationName, more, one instanceof CSSAnimation, one === document.getAnimations()[0], one.effect.target === box];
+            const { delay, duration, fill } = one.effect.getTiming();
+            const frames = one.effect.getKeyframes().map(frame => [frame.offset, frame.opacity]);
+            const ended = await two.finished === two;
+            const left = box.getAnimations().length;
+            one.pause();
+            one.currentTime = 7000;
+            const half = getComputedStyle(box).opacity;
+            const ends = event(box, "animationend");
+            one.finish();
+            await ends;
+            const { playState } = one;
+            const cancelled = [];
+            one.currentTime = 100;
+            one.finished.catch(error => cancelled.push(error.name));
+            const cancels = event(one, "cancel");
+            box.className = "";
+            box.getAnimations();
+            await cancels;
+            cancelled.push(one.playState);
+            box.className = "wide";
+            const [wide] = box.getAnimations();
+            wide.pause();
+            wide.currentTime = 500;
+            const middle = getComputedStyle(box).width;
+            wide.finish();
+            await wide.finished;
+            const last = [wide.transitionProperty, wide instanceof CSSTransition, middle, getComputedStyle(box).width, box.getAnimations().length];
+            style.remove();
+            return [none, names, [delay, duration, fill], frames, ended, left, half, playState, cancelled, last];
+        }, [0, ["one", "two", null, true, true, true], [2000, 10000, "both"], [[0, "0"], [0.5, "0.25"], [1, "1"]], true, 1, "0.25", "finished", ["AbortError", "idle"], ["width", true, "40px", "60px", 0]]);
+        await once("list styles of the page", () => {
+            const style = document.createElement("style");
+            style.textContent = `@counter-style thumbs { system: cyclic; symbols: "ab" "cde"; suffix: "" }
+                @counter-style steps { system: fixed 3; symbols: x yy zzz }
+                @counter-style wide { system: extends decimal; pad: 5 "0"; negative: "(" ")"; range: -9 99 }
+                @counter-style dice { system: additive; additive-symbols: 6 "six", 1 "i"; fallback: steps }
+                @counter-style loop { system: extends pool; prefix: "-" } @counter-style pool { system: extends loop }
+                #said b::before { content: counter(n, var(--style)); font: 20px monospace }`;
+            document.head.append(style);
+            const box = make("<div id=said><b></b><br><i style='font:20px monospace'></i></div>");
+            const says = (name, value, text) => {
+                box.firstChild.style.cssText = `counter-reset: n ${value}`;
+                style.sheet.cssRules[6].style.setProperty("content", `counter(n, ${name})`);
+                box.lastChild.textContent = text;
+                return Math.abs(box.firstChild.getBoundingClientRect().width - box.lastChild.getBoundingClientRect().width) < .1 || `${name} ${value}`;
+            };
+            const found = [says("thumbs", 2, "cde"), says("thumbs", 0, "cde"), says("steps", 5, "zzz"), says("steps", 6, "6"), says("wide", 7, "00007"), says("wide", -7, "(007)"), says("wide", 100, "100"), says("dice", 8, "sixii"), says("loop", 12, "12"), says("decimal-leading-zero", 5, "05")];
+            const rule = style.sheet.cssRules[0];
+            const before = [rule instanceof CSSCounterStyleRule, rule.name, rule.system, rule.symbols];
+            rule.symbols = '"abcdef"';
+            rule.system = "fixed";
+            const changed = says("thumbs", 2, "abcdef");
+            style.remove();
+            return [found.filter(right => right !== true), before, rule.system, changed];
+        }, [[], [true, "thumbs", "cyclic", '"ab" "cde"'], "cyclic", true]);
+        await once("lines from right to left", () => {
+            const places = (style, html) => { const box = make(`<p style="width:200px;margin:0;font:10px/20px sans-serif;${style}">${html.replaceAll("<i", "<i style='display:inline-block;width:10px'")}</p>`), from = box.getBoundingClientRect(); return [...box.querySelectorAll("i,span")].flatMap(at => { const { left, right } = at.getBoundingClientRect(); return [left - from.left, right - from.left].map(Math.round); }); };
+            return [
+                places("direction:rtl", "<span style='padding-right:30px'><i></i><i></i></span><i></i>"),
+                places("direction:rtl", "<i></i><span style='padding-right:30px'><i></i><b style='border-left:5px solid'><i></i></b></span>"),
+                places("direction:rtl;unicode-bidi:bidi-override", "<i></i>ab<i></i>").slice(0, 2),
+                places("direction:rtl;unicode-bidi:plaintext", "<i></i>ab").slice(0, 2),
+                places("unicode-bidi:plaintext", "<i></i>\u05d0").slice(0, 2),
+            ];
+        }, [[150, 200, 160, 170, 150, 160, 140, 150], [190, 200, 135, 190, 150, 160, 140, 150], [190, 200], [0, 10], [190, 200]]);
+        await once("SVG files without a size", async () => {
+            const file = attributes => `<img src="data:image/svg+xml,${encodeURIComponent(`<svg xmlns='http://www.w3.org/2000/svg' ${attributes}><rect width='100%' height='100%' fill='lime'/><rect x='50%' y='50%' width='10' height='10' fill='blue'/></svg>`)}">`;
+            const box = make(`<div style="width:500px;line-height:0">${["viewBox='0 0 24 24'", "", "width='40'", "height='40'", "width='100%' height='100%' viewBox='0 0 24 12'"].map(file).join("")}</div>`);
+            const images = [...box.children];
+            await Promise.all(images.map(image => image.decode()));
+            return images.map(image => [image.offsetWidth, image.offsetHeight, image.naturalWidth, image.naturalHeight].join());
+        }, ["500,500,150,150", "300,150,300,150", "40,150,40,150", "300,40,300,40", "500,250,300,150"]);
+        await once("files of a DataTransfer", () => { const data = new DataTransfer(); const { files, items } = data; items.add(new File(["a"], "a.txt")); items.add(new File(["b"], "b.txt")); const before = files.length; items.remove(0); const name = files[0].name; items.clear(); return [before, name, files.length, data.files === files]; }, [2, "b.txt", 0, true]);
+        await once("the animation of an event", async () => { const box = make("<div style='opacity:0;transition:opacity 5s'></div>"); getComputedStyle(box).opacity; const run = event(box, "transitionrun"); box.style.opacity = 1; const { animation } = await run; const own = new AnimationEvent("x", { animation: null }); return [animation === box.getAnimations()[0], animation?.transitionProperty, own.animation]; }, [true, "opacity", null]);
+        await once("text and shapes in drawings", () => {
+            const box = make(`<svg width=100 height=100 transform="translate(10 20)" style="margin:0"><text y=50 font-size=20 font-family="No Such Font">abc</text><path d="M20 60H60V80 Z L 5" fill=none stroke=red stroke-width=10 /></svg>`);
+            const [text, path] = box.children;
+            box.scrollIntoView({ block: "center", behavior: "instant" });
+            const place = box.getBoundingClientRect();
+            const hit = (x, y) => document.elementFromPoint(place.x + x, place.y + y)?.localName;
+            return [text.getBBox().width > 15, hit(5, 45), getComputedStyle(box).transform, path.getTotalLength() > 100, hit(63, 57), hit(68, 60),
+                ["No Such Font", "serif", "sans-serif", "monospace"].filter(family => { text.setAttribute("font-family", family); return !(text.getBBox().width > 15); })];
+        }, [true, "text", "matrix(1, 0, 0, 1, 10, 20)", true, "path", "svg", []]);
+        await once("zoomed borders", () => { const box = make("<div style='zoom:2;border:solid;width:10px'></div>"); return [getComputedStyle(box).borderLeftWidth, box.getBoundingClientRect().width]; }, ["3px", 32]);
+        await once("styles right after a change", () => {
+            const box = make("<div style='position:relative;display:grid;width:300px;height:100px'><i style='position:absolute;width:100px;height:20px'></i></div>"), item = box.firstChild;
+            const before = [getComputedStyle(item).transformOrigin, item.offsetLeft, item.offsetTop];
+            item.style.width = "60px";
+            const origin = [getComputedStyle(item).transformOrigin, getComputedStyle(item).perspectiveOrigin];
+            item.style.alignSelf = item.style.justifySelf = "center";
+            const found = [before.join(), ...origin, item.offsetLeft, item.offsetTop];
+            box.style.gridTemplateColumns = "100px 200px"; item.style.justifySelf = "start"; item.offsetLeft;
+            item.style.gridColumn = "2 / 3"; found.push(item.offsetLeft);
+            box.style.display = "flex"; item.style.alignSelf = "start"; found.push(item.offsetTop);
+            item.style.alignSelf = "end"; found.push(item.offsetTop);
+            return found;
+        }, ["50px 10px,0,0", "30px 10px", "30px 10px", 120, 40, 100, 0, 80]);
+        await once(":has() with cousins", () => {
+            const box = make("<div><style>.has-cousin:has(~ div .wanted) + p { width: 7px }</style><div class=has-cousin></div><p></p><div><div></div></div></div>");
+            const width = () => getComputedStyle(box.querySelector("p")).width === "7px";
+            const seen = [width()], tree = document.createElement("div"), child = document.createElement("div");
+            child.className = "wanted"; tree.append(child); box.lastChild.append(tree); seen.push(width());
+            child.className = ""; seen.push(width());
+            child.className = "wanted"; seen.push(width());
+            return seen;
+        }, [false, true, false, true]);
+        await once("focus scrolls at once", () => { const box = make("<div style='width:50px;height:50px;overflow:auto'><div style='height:900px'></div><button>x</button></div>"); box.lastChild.focus(); return box.scrollTop > 500; }, true);
+        const direction = (element) => [element.matches(":dir(rtl)") ? "rtl" : "", element.matches(":dir(ltr)") ? "ltr" : "", getComputedStyle(element).direction].join(" ").trim();
+        await once("directions from the parent", () => {
+            const box = make("<div dir=rtl><p><b></b></p><p dir=LTR><i></i></p><input type=tel><input></div>");
+            const found = [...box.querySelectorAll("*")].map(direction);
+            box.dir = "ltr";
+            found.push(box.querySelectorAll(":dir(rtl)").length, direction(box.querySelector("b")), box.matches(":dir(up)"));
+            const style = document.createElement("style");
+            style.textContent = "b:DIR( RTL ) { color: rgb(1, 2, 3) }";
+            box.append(style);
+            const color = () => getComputedStyle(box.querySelector("b")).color;
+            found.push(style.sheet.cssRules[0].selectorText, color());
+            box.dir = "rtl";
+            found.push(color());
+            return found;
+        }, ["rtl  rtl", "rtl  rtl", "ltr ltr", "ltr ltr", "ltr ltr", "rtl  rtl", 0, "ltr ltr", false, "b:dir(rtl)", "rgb(0, 0, 0)", "rgb(1, 2, 3)"]);
+        await once("directions from the text", () => {
+            const box = make("<div dir=auto><script>a<\/script><bdi>a</bdi><p dir=ltr>a</p><b>1 \u05d0 a</b></div>");
+            const found = [direction(box), direction(box.lastChild), direction(box.children[1])];
+            box.lastChild.firstChild.data = "a \u05d0";
+            found.push(direction(box), direction(box.lastChild));
+            box.children[2].removeAttribute("dir");
+            box.children[2].textContent = "\u0627";
+            found.push(direction(box), box.querySelectorAll(":dir(rtl)").length);
+            box.textContent = "";
+            found.push(direction(box));
+            for (let i = 0; i < 3; i++) box.append(document.createElement("p"));
+            box.lastChild.append("\u05d0");
+            found.push(direction(box));
+            const alone = document.createElement("bdi");
+            found.push(alone.matches(":dir(ltr)"));
+            alone.textContent = "\u05d0";
+            found.push(alone.matches(":dir(rtl)"));
+            return found;
+        }, ["rtl  rtl", "rtl  rtl", "ltr ltr", "ltr ltr", "ltr ltr", "rtl  rtl", 3, "ltr ltr", "rtl  rtl", true, true]);
+        await once("direction of bdi", () => {
+            const box = make("<div dir=rtl><bdi></bdi><bdi>\u05d0</bdi><bdi dir=ltr>\u05d0</bdi></div>");
+            const found = [...box.children].map(direction);
+            box.firstChild.textContent = "\u05d0";
+            found.push(direction(box.firstChild));
+            return found;
+        }, ["ltr ltr", "rtl  rtl", "ltr ltr", "rtl  rtl"]);
+        await once("directions of fields and slots", () => {
+            const form = make("<form><input name=a dirname=b dir=auto><textarea dir=auto></textarea></form>");
+            const found = [direction(form.firstChild)];
+            form.firstChild.value = form.lastChild.value = "\u05d0";
+            found.push(direction(form.firstChild), direction(form.lastChild), new FormData(form).get("b"));
+            form.firstChild.type = "number";
+            found.push(direction(form.firstChild));
+            const host = make("<div><p>\u05d0</p></div>");
+            host.attachShadow({ mode: "open" }).innerHTML = "<slot dir=auto></slot><div dir=auto><slot name=x></slot></div>";
+            const [slot, inner] = host.shadowRoot.children;
+            found.push(direction(slot), direction(inner));
+            host.dir = "rtl";
+            host.firstChild.firstChild.data = "a";
+            found.push(direction(slot), direction(inner));
+            return found;
+        }, ["ltr ltr", "rtl  rtl", "rtl  rtl", "rtl", "ltr ltr", "rtl  rtl", "ltr ltr", "ltr ltr", "rtl  rtl"]);
+        await once("labels in a summary", () => { const box = make("<details><summary><label>label</label><span>text</span></summary></details>"); const open = []; for (const name of ["label", "span"]) { box.querySelector(name).click(); open.push(box.open); } return open; }, [false, true]);
+        await once("moving parts of drawings", async () => {
+            const box = make(`<svg width=200 height=100 viewBox="0 0 200 100">
+                <circle id=ball cx=10 cy=10 r=4 fill=red><animate id=first attributeName=cx values="10;30;50" dur=2s fill=freeze />
+                    <animate attributeName=r by=2 begin="first.end+0.5s" dur=1s fill=freeze />
+                    <animate attributeName=fill to=blue dur=2s /></circle>
+                <rect id=plate width=10 height=10><animateTransform attributeName=transform type=rotate values="0 5 5;360 5 5" dur=4s repeatCount=indefinite />
+                    <animateTransform attributeName=transform type=translate by=20 dur=4s additive=sum />
+                    <set attributeName=opacity to=.5 begin=1s dur=1s /></rect>
+                <g id=rider><rect width=2 height=2 /><animateMotion path="M0 0H40V40" rotate=auto dur=2s /></g>
+                <path id=line d="M0 0L10 10"><animate attributeName=stroke-width values="1;9" keySplines=".5 0 .5 1" calcMode=spline dur=2s />
+                    <animate attributeName=display begin=late.click to=none dur=1s /></path><g id=late />
+                <rect id=called width=5 height=5><animate attributeName=width begin=indefinite from=5 to=25 dur=1s fill=freeze /></rect></svg>`);
+            const svg = box;
+            const get = id => box.querySelector("#" + id);
+            const round = value => Math.round(value * 100) / 100;
+            const matrix = element => { const m = element.getCTM(); return [m.a, m.b, m.e, m.f].map(round).join(" "); };
+            const style = (id, name) => getComputedStyle(get(id))[name];
+            svg.pauseAnimations();
+            const seen = [];
+            for (const time of [0, 0.5, 1, 1.5, 3, 5]) {
+                svg.setCurrentTime(time);
+                const ball = get("ball").getBBox();
+                seen.push([round(ball.x + ball.width / 2), round(ball.width / 2), style("ball", "fill"), matrix(get("plate")), style("plate", "opacity"), matrix(get("rider")), round(parseFloat(style("line", "strokeWidth")))]);
+            }
+            const paused = [svg.animationsPaused(), svg.getCurrentTime(), get("ball").cx.baseVal.value, get("ball").cx.animVal.value];
+            const calls = [];
+            const called = get("called").firstChild;
+            for (const name of ["beginEvent", "endEvent"]) called.addEventListener(name, () => calls.push(name));
+            const ended = new Promise(resolve => called.onend = resolve);
+            svg.unpauseAnimations();
+            called.beginElement();
+            await ended;
+            return [seen, paused, calls, get("called").getBBox().width, called.targetElement === get("called"), called instanceof SVGAnimationElement, called.getSimpleDuration()];
+        }, [[[10, 4, "rgb(255, 0, 0)", "1 0 0 0", "1", "1 0 0 0", 1], [20, 4, "rgb(191, 0, 64)", "0.71 0.71 6.77 -0.3", "1", "1 0 20 0", 1.85], [30, 4, "rgb(128, 0, 128)", "0 1 10 5", "0.5", "1 0 40 0", 5], [40, 4, "rgb(64, 0, 191)", "-0.71 0.71 6.77 10.3", "0.5", "0 1 40 20", 8.15], [50, 5, "rgb(255, 0, 0)", "0 -1 0 -5", "1", "1 0 0 0", 1], [50, 6, "rgb(255, 0, 0)", "0 1 10 0", "1", "1 0 0 0", 1]], [true, 5, 10, 50], ["beginEvent", "endEvent"], 25, true, true, 1]);
+        await once("menus and tooltips next to a button", async () => {
+            const box = make(`<div style="position:fixed;left:0;top:0;width:400px;height:300px;transform:translate(0,0);font:10px/10px monospace">
+                <style>.a{position:absolute;width:60px;height:20px} .t{position:absolute;box-sizing:border-box;width:40px;height:30px;margin:0;border:0;padding:0;overflow:hidden}
+                    .row{anchor-scope:--row;height:20px} .row i{display:block;anchor-name:--row;width:50px;height:20px} .late{left:anchor(--one right);top:anchor(--one top)}
+                    @position-try --under{position-area:bottom;margin-top:3px}</style>
+                <div class=a style="left:100px;top:50px;anchor-name:--one"></div><div class=a style="left:330px;top:270px;anchor-name:--two"></div>
+                <div class=t id=tip style="position-anchor:--one;bottom:anchor(top);justify-self:anchor-center;margin-bottom:5px"></div>
+                <div class=t id=side style="position-anchor:--one;position-area:right center"></div>
+                <div class=t id=list style="position-anchor:--one;top:anchor(bottom);left:anchor(left);width:anchor-size(width);display:flex"></div>
+                <div class=t id=flipped style="position-anchor:--two;position-area:bottom span-right;width:100px;position-try-fallbacks:flip-block,flip-inline,flip-block flip-inline"></div>
+                <div class=t id=ruled style="position-anchor:--one;position-area:top;height:60px;position-try-fallbacks:--under"></div>
+                <div class=t id=late style="left:0;top:0"></div>
+                <div style="position:absolute;left:0;top:100px"><div class=row><i></i><div class=t id=first style="position-anchor:--row;position-area:right"></div></div>
+                    <div class=row><i></i><div class=t id=second style="position-anchor:--row;position-area:right"></div></div></div>
+                <div id=scroller style="position:absolute;left:0;top:200px;width:90px;height:50px;overflow:auto;scrollbar-width:none"><div style="height:200px;padding-top:20px"><i style="display:block;width:30px;height:10px;anchor-name:--in"></i></div></div>
+                <div class=t id=along style="position-anchor:--in;position-area:right;width:10px;height:10px;position-visibility:always"></div>
+                <button id=button popovertarget=menu style="position:absolute;left:200px;top:100px;width:50px;height:20px;padding:0;border:0"></button>
+                <div popover id=menu class=t style="inset:auto;position-area:bottom span-right;width:80px"></div></div>`);
+            const get = id => box.querySelector("#" + id);
+            const frame = () => new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 20)));
+            const rect = id => { const r = get(id).getBoundingClientRect(); return [r.x, r.y, r.width, r.height].map(Math.round).join(" "); };
+            const seen = ["tip", "side", "list", "flipped", "ruled", "first", "second", "along"].map(rect);
+            seen.push(getComputedStyle(get("list")).left, getComputedStyle(get("flipped")).positionArea);
+            get("late").removeAttribute("style");
+            get("late").classList.add("late");
+            seen.push(rect("late"));
+            const rule = [...box.querySelector("style").sheet.cssRules].at(-1);
+            rule.style.marginTop = "8px";
+            seen.push(rule.name, rule instanceof CSSPositionTryRule, rect("ruled"));
+            get("scroller").scrollTop = 15;
+            get("button").click();
+            await frame();
+            seen.push(rect("along"), rect("menu"), get("menu").offsetParent);
+            return [seen, CSS.supports("anchor-name: --a"), CSS.supports("width: anchor-size(width)"), CSS.supports("position-try-fallbacks: flip-block")];
+        }, [["110 15 40 30", "160 45 40 30", "100 70 60 30", "290 240 100 30", "110 73 40 60", "10 100 40 30", "10 110 40 30", "30 220 10 10", "100px", "span-left top", "160 50 40 30", "--under", true, "110 78 40 60", "30 205 10 10", "200 120 80 30", null], true, true, true]);
+        await once("vertical lines, from right to left and from left to right", async () => {
+            const box = make(`<div style="position:fixed;left:0;top:0;width:400px;height:300px;transform:translate(0,0);font:10px/20px monospace">
+                <style>#v *{margin:0;padding:0;box-sizing:border-box} #v i{display:inline-block;width:30px;height:40px} .r{writing-mode:vertical-rl} .l{writing-mode:vertical-lr} .s{writing-mode:sideways-lr} .h{writing-mode:horizontal-tb}</style>
+                <div id=v>
+                <div class=r style="position:absolute;left:0;top:0;width:100px;height:100px"><i id=a></i><i id=b></i><i id=c></i></div>
+                <div class=l style="position:absolute;left:100px;top:0;width:100px;height:100px"><i id=d></i><i id=e></i><i id=f></i></div>
+                <div class=s style="position:absolute;left:200px;top:0;width:100px;height:100px"><i id=g></i><i id=h></i><i id=i></i></div>
+                <div class=r style="position:absolute;left:300px;top:0;width:100px;height:100px"><p id=j style="block-size:20px;margin-block-start:5px"></p><p id=k style="block-size:20px;margin-inline-start:10px"></p></div>
+                <div style="position:absolute;left:0;top:100px;width:200px"><div id=l class=r style="padding:5px"><i></i><i></i></div><div id=m style="height:10px"></div></div>
+                <div class=r style="position:absolute;left:200px;top:100px;height:80px;display:grid;grid-template-columns:30px 1fr;grid-auto-rows:25px"><b id=n></b><b id=o></b><b id=p></b></div>
+                <div class=r style="position:absolute;left:300px;top:100px;width:100px;height:80px;display:flex;justify-content:space-between;align-items:end"><b id=q style="width:20px;height:20px"></b><b id=r style="width:30px;height:20px"></b></div>
+                <table class=r style="position:absolute;left:0;top:200px;border-spacing:0"><tr><td id=s><i></i><td id=t><i></i><tr><td id=u><i></i></table>
+                <div class=r style="position:absolute;left:100px;top:200px;width:100px;height:100px"><b class=h id=x style="position:absolute;width:20px;height:10px"></b><b id=w style="position:absolute;inset-block-start:10px;inset-inline-end:10px;width:20px;height:10px"></b></div>
+                <div id=y class=r style="position:absolute;left:200px;top:200px;width:50px;height:50px;overflow:auto;scrollbar-width:none"><div style="block-size:200px"></div></div>
+                </div></div>`);
+            const get = id => box.querySelector("#" + id);
+            const rect = id => { const r = get(id).getBoundingClientRect(); return [r.x, r.y, r.width, r.height].map(Math.round).join(" "); };
+            get("y").scrollLeft = -500;
+            return ["abcdefghi", "jklm", "nopqr", "stu", "xw"].map(ids => [...ids].map(rect)).concat([get("y").scrollLeft, getComputedStyle(get("j")).marginRight, CSS.supports("writing-mode", "sideways-lr")]);
+        }, [["70 0 30 40", "70 40 30 40", "40 0 30 40", "100 0 30 40", "100 40 30 40", "130 0 30 40", "200 60 30 40", "200 20 30 40", "237 60 30 40"], ["375 0 20 100", "355 10 20 90", "0 100 40 90", "0 190 200 10"], ["225 100 25 30", "225 130 25 50", "200 100 25 30", "300 100 20 20", "300 160 30 20"], ["30 200 30 40", "30 240 30 40", "0 200 30 40"], ["180 200 20 10", "170 280 20 10"], -150, "5px", true]);
+        await once("a list that starts at the bottom scrolls upwards", async () => {
+            const box = make(`<div style="position:fixed;left:0;top:0;width:100px;height:100px;overflow:auto;scrollbar-width:none;display:flex;flex-direction:column-reverse">
+                <b style="flex:none;height:20px;position:sticky;bottom:0"></b><i style="flex:none;height:400px"></i></div>`);
+            const list = box.querySelector("div") || box, top = tag => list.querySelector(tag).getBoundingClientRect().y;
+            const before = [list.scrollTop, list.scrollHeight, top("i"), top("b")];
+            list.scrollTop = -1000;
+            const above = [list.scrollTop, top("i"), top("b")];
+            list.scrollTop = 1000;
+            return [before, above, list.scrollTop];
+        }, [[0, 420, -320, 80], [-320, 0, 80], 0]);
+        await once("view transitions", async () => {
+            const box = make(`<div><style>::view-transition-group(*){animation-duration:30s;animation-timing-function:linear} ::view-transition-group(vt-one.wide){z-index:3} :root:active-view-transition-type(vt-type) #vt{color:rgb(1, 2, 3)}</style>
+                <div id=vt style="position:fixed;left:10px;top:20px;width:40px;height:30px;view-transition-name:vt-one;view-transition-class:wide">a</div></div>`);
+            const element = box.querySelector("#vt"), root = document.documentElement, log = [];
+            const first = document.startViewTransition(() => log.push("first"));
+            const transition = document.startViewTransition({ update() { log.push("second"); Object.assign(element.style, { left: "110px", width: "80px" }); }, types: ["vt-type"] });
+            await first.ready.catch(error => log.push(error.name));
+            await transition.ready;
+            const group = name => getComputedStyle(root, `::view-transition-group(${name})`);
+            log.push(group("vt-one").width, group("vt-one").transform, group("vt-one").zIndex, getComputedStyle(element).color);
+            const animations = document.getAnimations().filter(animation => (animation.effect.pseudoElement || "").includes("vt-one"));
+            log.push(animations.map(animation => animation.effect.pseudoElement).join(), animations.every(animation => animation.effect.target === root), root.matches(":active-view-transition"));
+            for (const animation of document.getAnimations()) if ((animation.effect.pseudoElement || "").startsWith("::view-transition")) animation.finish();
+            await transition.finished;
+            log.push(root.matches(":active-view-transition"), getComputedStyle(element).color === "rgb(1, 2, 3)", document.activeViewTransition);
+            getSelection().selectAllChildren(box);
+            log.push(getSelection().toString().trim());
+            getSelection().removeAllRanges();
+            return log;
+        }, ["AbortError", "first", "second", "40px", "matrix(1, 0, 0, 1, 10, 20)", "3", "rgb(1, 2, 3)", "::view-transition-group(vt-one),::view-transition-old(vt-one),::view-transition-old(vt-one),::view-transition-new(vt-one),::view-transition-new(vt-one)", true, true, false, false, null, "a"]);
+        await once("what is shown stays in its place when something above it changes", async () => {
+            const frames = async number => { while (number--) await new Promise(requestAnimationFrame); };
+            const list = (style = "", inner = "") => {
+                const box = make(`<div style="height:200px;width:200px;overflow-y:auto;${style}"><section style="${inner}">${"<p style='height:50px;margin:0'>x</p>".repeat(30)}</section></div>`);
+                return [box, box.firstChild];
+            };
+            const add = (section, number) => {
+                for (; number; number--) section.insertAdjacentHTML("afterbegin", "<p style='height:50px;margin:0'>new</p>");
+            };
+            const found = {};
+            {
+                const [box, section] = list();
+                let events = 0;
+                box.scrollTop = 100;
+                await frames(3);
+                box.onscroll = () => events++;
+                add(section, 4);
+                const at = box.scrollTop, top = section.children[6].getBoundingClientRect().y - box.getBoundingClientRect().y;
+                await frames(3);
+                found.above = [at, top, box.scrollTop, events];
+                add(section, 1); box.scrollHeight; add(section, 2);
+                found.twice = box.scrollTop;
+                const before = box.scrollHeight;
+                add(section, 1);
+                box.scrollTop = 450 + box.scrollHeight - before;
+                await frames(2);
+                found.byScript = box.scrollTop;
+                for (let number = 0; number < 4; number++) section.firstChild.remove();
+                await frames(2);
+                found.removed = box.scrollTop;
+                add(section, 2);
+                // The first one that shows goes away at the same time.
+                section.children[8].remove();
+                await frames(2);
+                found.firstRemoved = box.scrollTop;
+                section.style.paddingTop = "70px";
+                await frames(2);
+                found.movedByPage = box.scrollTop;
+                box.scrollTop = 0;
+                add(section, 2);
+                await frames(2);
+                found.atTheTop = box.scrollTop;
+            }
+            for (const [name, ...styles] of [["none", "overflow-anchor:none"], ["noneInside", "", "overflow-anchor:none"]]) {
+                const [box, section] = list(...styles);
+                box.scrollTop = 100;
+                await frames(2);
+                add(section, 4);
+                await frames(2);
+                found[name] = box.scrollTop;
+            }
+            {
+                const [box, section] = list("display:flex;flex-direction:column-reverse", "flex:none");
+                box.scrollTop = -300;
+                await frames(2);
+                add(section, 4);
+                await frames(2);
+                const above = box.scrollTop;
+                section.insertAdjacentHTML("beforeend", "<p style='height:50px;margin:0'>new</p>");
+                await frames(2);
+                found.reversed = [above, box.scrollTop];
+            }
+            {
+                // A conversation that loads what is older once its start is near.
+                const [box, section] = list();
+                let loads = 0;
+                box.scrollTop = 1e6;
+                await frames(3);
+                const mark = document.createElement("div");
+                mark.style.height = "1px";
+                box.prepend(mark);
+                const observer = new IntersectionObserver(entries => {
+                    if (!entries.at(-1).isIntersecting || loads == 20) return;
+                    loads++;
+                    add(section, 20);
+                    observer.unobserve(mark);
+                    observer.observe(mark);
+                }, { root: box, rootMargin: "100px 0px 0px" });
+                observer.observe(mark);
+                await frames(5);
+                const before = loads;
+                box.scrollTop = 50;
+                await frames(20);
+                observer.disconnect();
+                found.conversation = [before, loads, box.scrollTop];
+            }
+            place.innerHTML = "";
+            {
+                const first = make("<div style='height:10px'></div>");
+                scrollTo(0, 1000);
+                await frames(3);
+                let events = 0;
+                const count = () => events++;
+                addEventListener("scroll", count);
+                first.style.height = "310px";
+                const at = scrollY;
+                await frames(3);
+                removeEventListener("scroll", count);
+                found.page = [at, scrollY, events];
+                scrollTo(0, 0);
+                place.innerHTML = "";
+                await frames(2);
+            }
+            {
+                // A bar at the top that gets lower once one scrolls. Chromium goes back to 0 from 60.
+                make(`<div><header style="position:sticky;top:0;height:200px"></header>${"<p style='height:60px;margin:0'>x</p>".repeat(20)}</div>`);
+                const bar = place.querySelector("header");
+                const at = [];
+                const shrink = () => { at.push(scrollY); bar.style.height = scrollY > 50 ? "60px" : "200px"; };
+                for (const y of [60, 300]) {
+                    scrollTo(0, 0);
+                    bar.style.height = "200px";
+                    await frames(3);
+                    addEventListener("scroll", shrink);
+                    scrollTo(0, y);
+                    await frames(6);
+                    removeEventListener("scroll", shrink);
+                    at.push(scrollY);
+                }
+                found.bar = at;
+                scrollTo(0, 0);
+                place.innerHTML = "";
+                await frames(2);
+            }
+            return found;
+        }, { above: [300, 0, 300, 1], twice: 450, byScript: 500, removed: 300, firstRemoved: 350, movedByPage: 350, atTheTop: 0, none: 100, noneInside: 100, reversed: [-300, -350], conversation: [0, 1, 1050], page: [1300, 1300, 1], bar: [60, 60, 300, 160, 160] });
+        await once("animations that follow scrolling", async () => {
+            const box = make(`<div style="position:fixed;left:0;top:0;width:200px;height:200px">
+                <style>@keyframes sf-show{from{opacity:0}to{opacity:1}} @keyframes sf-grow{from{width:0}to{width:100px}} @keyframes sf-both{entry 0%{opacity:0}entry 100%{opacity:1}exit 0%{opacity:1}exit 100%{opacity:0}}
+                .s{position:absolute;width:100px;height:100px;overflow:auto;scrollbar-width:none} .e{height:20px}</style>
+                <div style="timeline-scope:--sf">
+                <div class=s id=s style="scroll-timeline:--sf"><div style="height:180px"></div><div class=e id=in style="animation:sf-show linear both;animation-timeline:view();animation-range:entry"></div>
+                    <div class=e id=both style="animation:sf-both linear both;animation-timeline:view()"></div><div style="height:280px"></div></div>
+                <div id=bar style="height:5px;animation:sf-grow auto linear;animation-timeline:--sf"></div></div>
+                <div class=s id=short style="left:100px"><div class=e id=near style="animation:sf-show linear both;animation-timeline:view();animation-range:entry"></div></div>
+                <div id=lost style="animation:sf-show linear both;animation-timeline:--nothing"></div></div>`);
+            const get = id => box.querySelector("#" + id);
+            const frames = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 0))));
+            const see = (id, name = "opacity") => Math.round(parseFloat(getComputedStyle(get(id))[name]) * 100) / 100;
+            const events = [];
+            get("bar").onanimationstart = get("bar").onanimationend = event => events.push(event.type);
+            const followed = get("lost").animate({ marginLeft: ["0px", "50px"] }, { timeline: new ScrollTimeline({ source: get("s") }), rangeStart: "50%" });
+            const seen = [];
+            for (const place of [0, 90, 100, 110, 200, 210, 400, 200]) {
+                get("s").scrollTop = place;
+                await frames();
+                seen.push([see("in"), see("both"), see("bar", "width"), see("lost", "marginLeft")].join(" "));
+            }
+            const timeline = get("bar").getAnimations()[0].timeline;
+            return [seen, events[0], see("near"), see("lost"), timeline.source === get("s"), timeline.currentTime.toString(), followed.playState];
+        }, [["0 0 0 0", "0.5 0 22.5 0", "1 0 25 0", "1 0.5 27.5 0", "1 1 50 0", "1 0.5 52.5 2.5", "1 0 100 50", "1 1 50 0"], "animationstart", 1, 1, true, "50%", "running"]);
+        await once("scrolling: promises, snap events, sticky boxes that are moved", async () => {
+            const box = make(`<div style="position:fixed;left:0;top:0;width:200px;height:200px">
+                <div id=snap style="width:100px;height:100px;overflow:auto;scroll-snap-type:y mandatory">${"<p style='height:100px;margin:0;scroll-snap-align:start'></p>".repeat(3)}</div>
+                <div id=around style="width:100px;height:100px;overflow:auto"><div style="height:300px;padding-top:50px">
+                    <div id=bar style="position:sticky;top:10px;height:20px;transform:translateY(-5px)"></div></div></div></div>`);
+            const get = id => box.querySelector("#" + id);
+            const snap = get("snap"), around = get("around");
+            const changed = new Promise(resolve => snap.addEventListener("scrollsnapchange", event => resolve(event.snapTargetBlock === snap.children[1]), { once: true }));
+            const atOnce = await snap.scrollTo(0, 90);
+            around.scrollTop = 200;
+            const top = get("bar").getBoundingClientRect().top - around.getBoundingClientRect().top;
+            return [atOnce.interrupted, snap.scrollTop, await changed, top, get("bar").offsetTop];
+        }, [false, 100, true, 5, 310]);
+        await once("boxes whose contents grow", async () => {
+            const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            const seen = [];
+            for (const style of ["min-height:0", "overflow:hidden", ""]) {
+                const box = make(`<div style="display:flex;flex-direction:column;width:100px"><div style="display:flex;flex-direction:column;${style}"><p style="height:140px;margin:0"></p></div></div>`);
+                await frame();
+                box.firstChild.insertAdjacentHTML("afterbegin", "<p style='height:200px;margin:0'></p>");
+                seen.push(box.offsetHeight);
+                box.firstChild.firstChild.style.height = "20px";
+                seen.push(box.offsetHeight);
+            }
+            // What moves as a whole is not scrollable any further than before.
+            const box = make(`<div style="width:100px"><p style="height:10px;margin:0"></p><div><div><p style="height:20px;margin:0"></p></div></div></div>`);
+            seen.push(box.lastChild.scrollHeight);
+            box.firstChild.style.height = "30px";
+            seen.push(box.lastChild.scrollHeight, box.lastChild.firstChild.scrollHeight);
+            // Boxes in columns that could wrap keep their places.
+            const wrapped = make(`<div style="display:flex;flex-direction:column;align-items:center;width:200px"><div style="display:flex;flex-flow:column wrap">some text<div><p style="height:20px;margin:0">more</p></div></div></div>`);
+            await frame();
+            seen.push(wrapped.querySelector("p").getBoundingClientRect().height);
+            return seen;
+        }, [340, 160, 340, 160, 340, 160, 20, 20, 20, 20]);
+        await once("rows of columns", () => {
+            const box = make(`<div style="width:100px;columns:2/20px;gap:10px 0;line-height:10px">${"<p style='height:10px;margin:0'></p>".repeat(7)}</div>`);
+            const at = box.getBoundingClientRect();
+            return [box.offsetHeight, ...Array.from(box.children, child => { const r = child.getBoundingClientRect(); return `${r.left - at.left} ${r.top - at.top}`; })];
+        }, [50, "0 0", "0 10", "50 0", "50 10", "0 30", "0 40", "50 30"]);
+        window.answer = wrong.join("\n") || "ok";
+    };
+    window.onload = run;
+</script>

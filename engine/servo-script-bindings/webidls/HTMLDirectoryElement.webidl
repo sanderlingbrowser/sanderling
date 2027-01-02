@@ -10,3 +10,8 @@ interface HTMLDirectoryElement : HTMLElement {
   // [CEReactions]
   //         attribute boolean compact;
 };
+
+// Added for Sanderling: attributes that had been left out.
+partial interface HTMLDirectoryElement {
+  [CEReactions] attribute boolean compact;
+};

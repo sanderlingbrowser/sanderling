@@ -155,7 +155,8 @@ impl Tab<'_> {
             .unwrap()
     }
 
-    /// The picture, once it stays the same for a while.
+    /// The picture, once it shows something and stays the same for a while. The first one can take
+    /// long when the graphics driver has yet to compile its programs.
     fn settled(&self) -> RgbaImage {
         let deadline = Instant::now() + TIMEOUT;
         let mut image = self.image();
@@ -165,10 +166,11 @@ impl Tab<'_> {
                 self.turn();
             }
             let next = self.image();
-            if next == image {
+            let is_empty = next.pixels().all(|pixel| pixel == next.get_pixel(0, 0));
+            if next == image && !is_empty {
                 return image;
             }
-            assert!(Instant::now() < deadline, "the page goes on changing");
+            assert!(Instant::now() < deadline, "the page stays empty or goes on changing");
             image = next;
         }
     }

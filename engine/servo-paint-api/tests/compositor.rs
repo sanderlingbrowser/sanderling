@@ -36,7 +36,9 @@ fn add_mock_scroll_node(tree: &mut ScrollTree) -> (ScrollTreeNodeId, ExternalScr
                 y: ScrollType::Script | ScrollType::InputEvents,
             },
             touch_action: TouchAction::Auto,
+            keeps_scrolling: (false, false),
             offset: LayoutVector2D::zero(),
+            adjusted: 0.,
             offset_changed: Cell::new(false),
         }),
     );
@@ -86,6 +88,42 @@ fn test_scroll_tree_simple_scroll() {
 }
 
 #[test]
+fn scrolling_stays_with_a_node_that_keeps_it() {
+    let mut scroll_tree = ScrollTree::default();
+    let (parent_id, parent_external_id) = add_mock_scroll_node(&mut scroll_tree);
+    let external_id = ExternalScrollId(1, PipelineId(0, 0));
+    scroll_tree.add_scroll_tree_node(
+        Some(parent_id),
+        SpatialTreeNodeInfo::Scroll(ScrollableNodeInfo {
+            external_id,
+            content_rect: Size2D::new(100.0, 100.0).into(),
+            clip_rect: Size2D::new(100.0, 100.0).into(),
+            scroll_sensitivity: AxesScrollSensitivity {
+                x: ScrollType::Script | ScrollType::InputEvents,
+                y: ScrollType::Script | ScrollType::InputEvents,
+            },
+            touch_action: TouchAction::Auto,
+            keeps_scrolling: (false, true),
+            offset: LayoutVector2D::zero(),
+            adjusted: 0.,
+            offset_changed: Default::default(),
+        }),
+    );
+    let mut scroll = |x, y| {
+        scroll_tree.scroll_node_or_ancestor(
+            external_id,
+            ScrollLocation::Delta(LayoutVector2D::new(x, y)),
+            ScrollType::InputEvents,
+        )
+    };
+    assert!(scroll(0.0, 40.0).is_none());
+    assert_eq!(
+        scroll(20.0, 40.0),
+        Some((parent_external_id, LayoutVector2D::new(20.0, 0.0)))
+    );
+}
+
+#[test]
 fn test_scroll_tree_simple_scroll_chaining() {
     let mut scroll_tree = ScrollTree::default();
 
@@ -104,7 +142,9 @@ fn test_scroll_tree_simple_scroll_chaining() {
                 y: ScrollType::Script | ScrollType::InputEvents,
             },
             touch_action: TouchAction::Auto,
+            keeps_scrolling: (false, false),
             offset: LayoutVector2D::zero(),
+            adjusted: 0.,
             offset_changed: Cell::new(false),
         }),
     );
@@ -239,4 +279,39 @@ fn test_scroll_chains_from_fixed_box_to_viewport() {
     assert_eq!(scroll(), Some(fixed_external));
     assert_eq!(scroll(), Some(viewport));
     assert_eq!(scroll(), None);
+}
+
+/// Sanderling: the painter and layout go on from different layouts for a while.
+#[test]
+fn offsets_from_before_an_adjustment_are_read_right() {
+    let mut old = ScrollTree::default();
+    let (id, external_id) = add_mock_scroll_node(&mut old);
+    let scroll = |tree: &mut ScrollTree, y| {
+        tree.set_scroll_offset_for_node_with_external_scroll_id(
+            external_id,
+            LayoutVector2D::new(0., y),
+            ScrollType::Script,
+        )
+    };
+    let offset = |tree: &ScrollTree| tree.get_node(id).offset().unwrap().y;
+    scroll(&mut old, 10.);
+
+    // Something above has grown by 50.
+    let mut new = ScrollTree::default();
+    add_mock_scroll_node(&mut new);
+    new.set_adjustments(&old.scroll_positions(), &[(external_id, 50.)]);
+    new.set_all_scroll_offsets(&old.scroll_positions());
+    assert_eq!(offset(&new), 60.);
+
+    // The user scrolls on in what the painter still has.
+    scroll(&mut old, 15.);
+    new.set_all_scroll_offsets(&old.scroll_positions());
+    assert_eq!(offset(&new), 65.);
+
+    // The next layout moves nothing, and the painter gets it at once.
+    let mut newest = ScrollTree::default();
+    add_mock_scroll_node(&mut newest);
+    newest.set_adjustments(&new.scroll_positions(), &[]);
+    newest.set_all_scroll_offsets(&old.scroll_positions());
+    assert_eq!(offset(&newest), 65.);
 }

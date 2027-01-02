@@ -338,6 +338,11 @@ impl CascadeLevel {
 pub struct ShadowCascadeOrder(i8);
 
 impl ShadowCascadeOrder {
+    /// Sanderling: how many trees further out the rule is, or negative for one further in.
+    pub fn number_of_trees(self) -> i8 {
+        self.0
+    }
+
     /// We keep a maximum of 3 bits of order as a limit so that we can pack CascadeLevel in 1 byte.
     const MAX: i8 = 0b111;
     const MIN: i8 = -Self::MAX;

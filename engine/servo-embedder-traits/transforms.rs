@@ -47,6 +47,13 @@ pub fn key(page: PipelineId, node: usize, is_simple: bool) -> Option<u64> {
     Some(OURS | simple | namespace << (PAGE_BITS + NODE_BITS) | index << NODE_BITS | node)
 }
 
+/// The name for something of a scroll bar of the page. These count down from the last node, and no
+/// page has that many of both.
+pub fn scroll_bar_key(page: PipelineId, index: usize) -> Option<u64> {
+    let node = ((1_usize << NODE_BITS) - 1).checked_sub(index)?;
+    key(page, node, true)
+}
+
 /// Whether the transform only moves and scales in the plane. Stricter than what the painter asks for.
 pub fn is_plain(value: &LayoutTransform) -> bool {
     let plain = LayoutTransform::scale(value.m11, value.m22, 1.0)

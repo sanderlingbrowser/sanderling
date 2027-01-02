@@ -3,10 +3,12 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use crate::browser::accessible;
 use crate::on_screen;
 use crate::window::Window;
 use euclid::{Point2D, Rect, Scale, Size2D};
 use sanderling::extensions::Extensions;
+use servo::accesskit::TreeUpdate;
 use servo::{
     ConsoleLogLevel, DevicePoint, InputEvent, JSValue, LoadStatus, OffscreenRenderingContext,
     RenderingContext, ScreenGeometry, Servo, StringRequest, UserContentManager, WebView,
@@ -18,20 +20,24 @@ use winit::dpi::PhysicalSize;
 /// The same limits as in Chrome, in the page's pixels.
 const SMALLEST: f64 = 25.0;
 const LARGEST: (f64, f64) = (800.0, 600.0);
+/// See [`Page::shrinks_left`].
+const SHRINKS: u32 = 20;
 /// The distance to the window's edges.
 const MARGIN: u32 = 8;
 
-/// Makes the page as wide as its content once, with a thin line around it, and says how large it
-/// is.
+/// Makes the page as narrow as its content allows once, as Chrome does, with a thin line around
+/// it, and says how large it is, and how high with what sticks out of it if the view is too small
+/// for that.
 const MEASURE: &str = "(() => {
     const page = document.documentElement;
     if (!page.style.width) {
-        page.style.width = 'max-content';
+        page.style.width = 'min-content';
         page.style.outline = '1px solid #8888';
         page.style.outlineOffset = '-1px';
     }
     const { width, height } = page.getBoundingClientRect();
-    return [width, height];
+    const { scrollHeight } = page;
+    return [width, height, scrollHeight > innerHeight ? scrollHeight : 0];
 })()";
 
 pub struct Popup {
@@ -52,9 +58,19 @@ struct Page {
     is_closed: Cell<bool>,
     /// In the page's pixels.
     content_size: Rc<Cell<Option<(f64, f64)>>>,
+    /// The height of the page, and the one with what sticks out of it, from when that did not fit.
+    /// Once it does, nothing tells of it any more.
+    overflow: Rc<Cell<(f64, f64)>>,
+    /// How often it may still get smaller before the user does something. The sizes of some pages
+    /// depend on that of the view, and might never settle.
+    shrinks_left: Rc<Cell<u32>>,
 }
 
 impl WebViewDelegate for Page {
+    fn notify_accessibility_tree_update(&self, webview: WebView, update: TreeUpdate) {
+        accessible::pages::note(&webview, update);
+    }
+
     fn screen_geometry(&self, _: WebView) -> Option<ScreenGeometry> {
         on_screen::geometry(&self.window)
     }
@@ -103,13 +119,41 @@ impl Page {
     fn measure(&self, webview: &WebView) {
         let window = self.window.clone();
         let content_size = self.content_size.clone();
+        let overflow = self.overflow.clone();
+        let shrinks_left = self.shrinks_left.clone();
         webview.evaluate_javascript(MEASURE, move |result| {
-            if let Ok(JSValue::Array(size)) = result
-                && let [JSValue::Number(width), JSValue::Number(height)] = size[..]
-                && content_size.replace(Some((width, height))) != Some((width, height))
-            {
-                window.request_redraw();
+            let Ok(JSValue::Array(size)) = result else {
+                return;
+            };
+            let [
+                JSValue::Number(width),
+                JSValue::Number(own_height),
+                JSValue::Number(whole),
+            ] = size[..]
+            else {
+                return;
+            };
+            if whole > 0. {
+                overflow.set((own_height, whole));
             }
+            let height = match overflow.get() {
+                (own, whole) if own == own_height => whole.max(own),
+                _ => own_height,
+            };
+            let size = (width, height);
+            let before = content_size.get();
+            if before == Some(size) {
+                return;
+            }
+            if before.is_some_and(|(width, height)| size.0 < width || size.1 < height) {
+                let left = shrinks_left.get();
+                if left == 0 {
+                    return;
+                }
+                shrinks_left.set(left - 1);
+            }
+            content_size.set(Some(size));
+            window.request_redraw();
         });
     }
 }
@@ -125,7 +169,9 @@ impl Popup {
         (right, top): (i32, i32),
     ) -> Self {
         let scale = window.page_scale();
-        let size = physical(LARGEST, scale, room(&window, top));
+        // It grows to its content, so that nothing is as wide as the largest popup only because
+        // it follows the size of the view.
+        let size = physical((SMALLEST, SMALLEST), scale, room(&window, top));
         let context = Rc::new(window_context.offscreen_context(size));
         let page = Rc::new(Page {
             window,
@@ -133,6 +179,8 @@ impl Popup {
             is_loaded: Cell::new(false),
             is_closed: Cell::new(false),
             content_size: Rc::default(),
+            overflow: Rc::default(),
+            shrinks_left: Rc::new(Cell::new(SHRINKS)),
         });
         let webview = WebViewBuilder::new(servo, context.clone())
             .user_content_manager(content)
@@ -152,6 +200,12 @@ impl Popup {
 
     pub fn set_theme(&self, theme: servo::Theme) {
         self.webview.notify_theme_change(theme);
+    }
+
+    /// The page and the place of its top left on the window, once it shows.
+    pub fn place(&self) -> Option<(WebView, (i32, i32))> {
+        let corner = self.corner();
+        self.is_visible().then(|| (self.webview.clone(), (corner.x, corner.y)))
     }
 
     pub fn is_closed(&self) -> bool {
@@ -212,6 +266,7 @@ impl Popup {
     }
 
     pub fn notify_input_event(&self, event: InputEvent) {
+        self.page.shrinks_left.set(SHRINKS);
         self.webview.notify_input_event(event);
     }
 }

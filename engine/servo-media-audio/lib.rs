@@ -46,9 +46,11 @@ pub mod panner_node;
 pub mod param;
 pub mod periodic_wave;
 pub mod render_thread;
+pub mod script_processor_node;
 pub mod sink;
 pub mod stereo_panner;
 pub mod wave_shaper_node;
+pub mod worklet_node;
 
 pub trait AudioBackend {
     type Sink: sink::AudioSink + 'static;
@@ -58,6 +60,8 @@ pub trait AudioBackend {
         id: servo_media_streams::MediaStreamId,
         sample_rate: f32,
     ) -> Result<Box<dyn AudioStreamReader + Send>, sink::AudioSinkError>;
+    /// Sanderling: called first on each thread that will use this.
+    fn thread_started(_: &servo_media_traits::ClientContextId) {}
 }
 
 pub trait AudioStreamReader {

@@ -19,9 +19,12 @@ use style::data::{ElementDataMut, ElementDataRef};
 use style::properties::ComputedValues;
 use style::selector_parser::{PseudoElement, PseudoElementCascadeType};
 use style::stylist::RuleInclusion;
+use stylo_dom::ElementState;
 
 use crate::dom::bindings::root::LayoutDom;
 use crate::dom::element::Element;
+use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
+use crate::dom::html::form_controls::htmltextareaelement::HTMLTextAreaElement;
 use crate::dom::node::{Node, NodeFlags};
 use crate::layout_dom::{
     ServoDangerousStyleElement, ServoDangerousStyleShadowRoot, ServoLayoutDomTypeBundle,
@@ -60,6 +63,55 @@ impl<'dom> ServoLayoutElement<'dom> {
     /// Note: This should *not* be exposed to layout as it allows access to an ancestor element.
     pub(super) fn shadow_root(&self) -> Option<ServoDangerousStyleShadowRoot<'dom>> {
         self.element.get_shadow_root_for_layout().map(Into::into)
+    }
+}
+
+/// Added for Sanderling: what assistive technology is told about an element and no attribute says.
+pub struct AccessibilityFacts {
+    /// Whether it is checked, disabled and so on, also by scripts and by a `<fieldset>` around it.
+    pub state: ElementState,
+    /// Whether it is an element of HTML, and not one of SVG with the same name.
+    pub is_html: bool,
+    /// What a form field contains. Passwords come as dots.
+    pub value: Option<String>,
+    /// What is selected of that, in characters. None without the focus.
+    pub selection: Option<(usize, usize)>,
+}
+
+impl<'dom> ServoLayoutElement<'dom> {
+    /// Added for Sanderling, see [`AccessibilityFacts`].
+    pub fn accessibility_facts(&self) -> AccessibilityFacts {
+        let mut value = None;
+        let mut selection = None;
+        if let Some(input) = self.element.downcast::<HTMLInputElement>() {
+            value = Some(input.value_for_accessibility());
+            selection = input.selection_for_layout();
+        } else if let Some(area) = self.element.downcast::<HTMLTextAreaElement>() {
+            value = Some(area.value_for_accessibility());
+            selection = area.selection_for_layout();
+        }
+        AccessibilityFacts {
+            state: self.element.get_state_for_layout(),
+            is_html: self.is_html_element(),
+            value,
+            selection: selection
+                .and_then(|range| Some((range.start()?.0 as usize, range.end()?.0 as usize))),
+        }
+    }
+
+    /// Added for Sanderling: tells the shadow trees of a page apart, as each has ids of its own.
+    pub fn scope_of_ids(&self) -> usize {
+        self.element
+            .upcast::<Node>()
+            .containing_shadow_root_for_layout()
+            .map_or(0, |root| root.upcast::<Node>().opaque().0)
+    }
+
+    /// Added for Sanderling: what opened this popover. That is what it is anchored to.
+    pub fn popover_trigger(&self) -> Option<ServoLayoutNode<'dom>> {
+        self.element
+            .popover_trigger_for_layout()
+            .map(|trigger| trigger.upcast::<Node>().into())
     }
 }
 

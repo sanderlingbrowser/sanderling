@@ -3,76 +3,100 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
+use html5ever::LocalName;
 use js::context::JSContext;
-use kurbo::Affine;
+use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 
-use crate::dom::bindings::codegen::Bindings::SVGTransformBinding::SVGTransformConstants;
+use kurbo::Affine;
+
+use crate::dom::bindings::codegen::Bindings::DOMMatrixBinding::DOMMatrix2DInit;
 use crate::dom::bindings::codegen::Bindings::SVGTransformListBinding::SVGTransformListMethods;
-use crate::dom::bindings::error::{Error, Fallible};
+use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::node::NodeTraits;
-use crate::dom::svg::geometry::transform_attribute;
+use crate::dom::svg::geometry::{TransformFunction, transform_functions, transform_name};
 use crate::dom::svg::svgelement::SVGElement;
-use crate::dom::svg::svgtransform::SVGTransform;
+use crate::dom::svg::svglist::{svg_list, svg_list_methods};
+use crate::dom::svg::svgtransform::{SVGTransform, matrix_function};
 
-/// <https://svgwg.org/svg2-draft/coords.html#InterfaceSVGTransformList>
-///
-/// This only knows which element it belongs to, and reads its attribute `transform`.
+/// <https://svgwg.org/svg2-draft/coords.html#InterfaceSVGTransformList>, see `svglist.rs`.
 #[dom_struct]
 pub(crate) struct SVGTransformList {
     reflector_: Reflector,
     element: Dom<SVGElement>,
+    items: DomRefCell<Vec<Dom<SVGTransform>>>,
+    /// The value of the attribute that `items` stands for.
+    value: DomRefCell<Option<String>>,
+    /// Whether this is what animations make of the attribute. That cannot be written.
+    is_animated: bool,
 }
 
+svg_list!(SVGTransformList, SVGTransform);
+
 impl SVGTransformList {
-    pub(crate) fn new(cx: &mut JSContext, element: &SVGElement) -> DomRoot<SVGTransformList> {
+    pub(crate) fn new(
+        cx: &mut JSContext,
+        element: &SVGElement,
+        is_animated: bool,
+    ) -> DomRoot<SVGTransformList> {
         reflect_dom_object(
             cx,
             Box::new(SVGTransformList {
                 reflector_: Reflector::new(),
                 element: Dom::from_ref(element),
+                items: Default::default(),
+                value: Default::default(),
+                is_animated,
             }),
             &*element.owner_window(),
         )
     }
+
+    fn name(&self) -> LocalName {
+        transform_name(self.element.upcast())
+    }
+
+    fn parse(&self, value: &str) -> Vec<TransformFunction> {
+        transform_functions(value)
+    }
+
+    fn text(&self) -> String {
+        let functions: Vec<_> = (self.items.borrow().iter())
+            .map(|item| item.contents().text)
+            .collect();
+        functions.join(" ")
+    }
+
+    fn new_item(&self, cx: &mut JSContext, function: TransformFunction) -> DomRoot<SVGTransform> {
+        SVGTransform::new(cx, &self.element.owner_window(), function)
+    }
 }
 
 impl SVGTransformListMethods<crate::DomTypeHolder> for SVGTransformList {
-    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGNameList__length>
-    fn Length(&self) -> u32 {
-        transform_attribute(self.element.upcast()).len() as u32
-    }
+    svg_list_methods!(SVGTransform);
 
-    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGNameList__numberOfItems>
-    fn NumberOfItems(&self) -> u32 {
-        self.Length()
-    }
-
-    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGNameList__getItem>
-    fn GetItem(&self, cx: &mut JSContext, index: u32) -> Fallible<DomRoot<SVGTransform>> {
-        let items = transform_attribute(self.element.upcast());
-        let Some(item) = items.get(index as usize) else {
-            return Err(Error::IndexSize(None));
-        };
-        let (kind, angle) = item.kind_and_angle();
+    /// <https://svgwg.org/svg2-draft/coords.html#__svg__SVGTransformList__createSVGTransformFromMatrix>
+    fn CreateSVGTransformFromMatrix(
+        &self,
+        cx: &mut JSContext,
+        matrix: &DOMMatrix2DInit,
+    ) -> Fallible<DomRoot<SVGTransform>> {
         let window = self.element.owner_window();
-        Ok(SVGTransform::new(cx, &window, kind, angle, item.matrix()))
+        Ok(SVGTransform::new(cx, &window, matrix_function(matrix)?))
     }
 
     /// <https://svgwg.org/svg2-draft/coords.html#__svg__SVGTransformList__consolidate>
-    // TODO: The list should have only the one matrix after this.
-    fn Consolidate(&self, cx: &mut JSContext) -> Option<DomRoot<SVGTransform>> {
-        let items = transform_attribute(self.element.upcast());
-        if items.is_empty() {
-            return None;
+    fn Consolidate(&self, cx: &mut JSContext) -> Fallible<Option<DomRoot<SVGTransform>>> {
+        self.check_writable()?;
+        self.read(cx);
+        if self.len() == 0 {
+            return Ok(None);
         }
-        let matrix = items
-            .iter()
-            .fold(Affine::IDENTITY, |all, item| all * item.matrix());
-        let window = self.element.owner_window();
-        let kind = SVGTransformConstants::SVG_TRANSFORM_MATRIX;
-        Some(SVGTransform::new(cx, &window, kind, 0., matrix))
+        let matrix = (self.items.borrow().iter())
+            .fold(Affine::IDENTITY, |all, item| all * item.contents().matrix);
+        let item = self.new_item(cx, TransformFunction::from_matrix(matrix));
+        self.Initialize(cx, &item).map(Some)
     }
 }

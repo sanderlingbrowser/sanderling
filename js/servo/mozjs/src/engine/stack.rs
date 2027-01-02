@@ -3,6 +3,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 //! Stacks: of errors, of the running code, and SpiderMonkey's `SavedFrame` objects.
 
+use std::collections::BTreeSet;
 use std::ffi::CString;
 
 use super::*;
@@ -19,6 +20,8 @@ pub(crate) struct Reports {
     pub syntax: RefCell<Site>,
     /// The executions that `HideScriptedCaller` hides. Scripts that start later are not hidden.
     hidden: RefCell<Vec<usize>>,
+    /// The scripts with muted errors.
+    pub muted: RefCell<BTreeSet<u32>>,
 }
 
 struct Report {
@@ -67,6 +70,34 @@ impl Cx {
             None
         };
         Some((text("message").unwrap_or_default(), site))
+    }
+
+    /// Whether a script has muted errors, or was made by one that has by `eval` or `Function`.
+    fn is_muted(&self, script: Option<u32>) -> bool {
+        let muted = self.reports.muted.borrow();
+        !muted.is_empty() && script.is_some_and(|s| muted.contains(&unsafe { &*self.executor }.origin(s)))
+    }
+
+    /// Whether the running script has muted errors.
+    pub fn is_caller_muted(&self) -> bool {
+        self.is_muted(unsafe { &*self.executor }.running_script())
+    }
+
+    /// Whether a promise was rejected with something of a script that has muted errors: an error that was made there, another value that was thrown there, or
+    /// one it gives itself.
+    pub fn is_reason_muted(&self, reason: Value) -> bool {
+        if self.reports.muted.borrow().is_empty() {
+            return false;
+        }
+        let executor = unsafe { &*self.executor };
+        let made = reason.as_object().and_then(|o| match &o.get().borrow().kind {
+            f::ObjectKind::Error(frames) => frames.first().map(|c| executor.script_of(c)),
+            _ => None,
+        });
+        match made {
+            Some(_) => self.is_muted(made),
+            None => self.is_muted(executor.running_script()) || self.is_muted(executor.thrower_of(reason)),
+        }
     }
 
     /// Whether `HideScriptedCaller` hides the running script.
@@ -124,7 +155,18 @@ pub(crate) unsafe fn PendingExceptionStackInfo(
     dest: root::JS::MutableHandleValue,
 ) -> bool {
     let cx = Cx::from_raw(cx);
+    // What a script threw has gone through its frames: only then is there one to ask about.
+    let is_muted = cx.scope().mc.rethrown() && cx.is_muted((*cx.executor).thrower());
     let Some(exception) = cx.scope().mc.take_exception() else { return false };
+    let give = callback.expect("a callback");
+    if is_muted {
+        // https://html.spec.whatwg.org/multipage/#report-an-exception, step 4
+        *dest.ptr = NullValue();
+        let message = "Script error.";
+        give(message.as_ptr().cast(), message.len(), message_target);
+        (*line, *col) = (0, 0);
+        return true;
+    }
     // `dest` keeps the exception from here on, as making its text can run code.
     *dest.ptr = from_value(exception);
     let (message, site) = cx.error_info(exception).unwrap_or_else(|| {
@@ -139,7 +181,6 @@ pub(crate) unsafe fn PendingExceptionStackInfo(
         let site = cx.caller().map(Site::from).unwrap_or_default();
         (format!("uncaught exception: {text}"), site)
     });
-    let give = callback.expect("a callback");
     give(message.as_ptr().cast(), message.len(), message_target);
     if !site.file.is_empty() {
         give(site.file.as_ptr().cast(), site.file.len(), filename_target);

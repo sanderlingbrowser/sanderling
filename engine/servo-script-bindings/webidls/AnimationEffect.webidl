@@ -17,7 +17,7 @@ dictionary EffectTiming {
   FillMode                           fill = "auto";
   double                             iterationStart = 0.0;
   unrestricted double                iterations = 1.0;
-  (unrestricted double or DOMString) duration = "auto";
+  (unrestricted double or CSSNumericValue or DOMString) duration = "auto";
   PlaybackDirection                  direction = "normal";
   DOMString                          easing = "linear";
 };
@@ -41,9 +41,9 @@ enum PlaybackDirection { "normal", "reverse", "alternate", "alternate-reverse" }
 
 // https://drafts.csswg.org/web-animations-1/#the-computedeffecttiming-dictionary
 dictionary ComputedEffectTiming : EffectTiming {
-  unrestricted double  endTime;
-  unrestricted double  activeDuration;
-  double?              localTime;
+  (unrestricted double or CSSNumericValue) endTime;
+  (unrestricted double or CSSNumericValue) activeDuration;
+  (unrestricted double or CSSNumericValue)? localTime;
   double?              progress;
   unrestricted double? currentIteration;
 };

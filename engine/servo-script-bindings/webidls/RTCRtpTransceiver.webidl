@@ -4,21 +4,21 @@
 
 // https://w3c.github.io/webrtc-pc/#rtcrtptransceiver-interface
 
-[Exposed=Window, Pref="dom_webrtc_transceiver_enabled"]
+[Exposed=Window, Pref="dom_webrtc_enabled"]
 interface RTCRtpTransceiver {
-  //readonly attribute DOMString? mid;
-  [SameObject] readonly attribute RTCRtpSender sender;
-  //[SameObject] readonly attribute RTCRtpReceiver receiver;
-  attribute RTCRtpTransceiverDirection direction;
-  //readonly attribute RTCRtpTransceiverDirection? currentDirection;
-  //void stop();
-  //void setCodecPreferences(sequence<RTCRtpCodecCapability> codecs);
+    readonly attribute DOMString? mid;
+    [SameObject] readonly attribute RTCRtpSender sender;
+    [SameObject] readonly attribute RTCRtpReceiver receiver;
+    [SetterThrows] attribute RTCRtpTransceiverDirection direction;
+    readonly attribute RTCRtpTransceiverDirection? currentDirection;
+    [Throws] undefined stop();
+    [Throws] undefined setCodecPreferences(sequence<RTCRtpCodec> codecs);
 };
 
 enum RTCRtpTransceiverDirection {
-  "sendrecv",
-  "sendonly",
-  "recvonly",
-  "inactive",
-  "stopped"
+    "sendrecv",
+    "sendonly",
+    "recvonly",
+    "inactive",
+    "stopped"
 };

@@ -22,6 +22,21 @@ impl TabColor {
         (usize::from(self.0) < COUNT).then_some(self)
     }
 
+    /// The one that is closest to a colour of Chrome's tab groups.
+    pub fn named(name: &str) -> Option<Self> {
+        Some(Self(match name {
+            "red" => 0,
+            "orange" => 1,
+            "yellow" => 2,
+            "green" => 3,
+            "cyan" => 5,
+            "blue" => 6,
+            "purple" => 7,
+            "pink" => 8,
+            _ => return None,
+        }))
+    }
+
     pub fn of(self, palette: &[Color; COUNT]) -> Color {
         palette[usize::from(self.0) % COUNT]
     }
@@ -68,6 +83,9 @@ mod tests {
         }
         assert_eq!(TabColor::after(color), None);
         assert_eq!(TabColor(200).known(), None);
+        for name in sanderling::extensions::GROUP_COLORS {
+            assert_eq!(TabColor::named(name).is_none(), name == "grey", "{name}");
+        }
         assert_eq!(TabColor::after(Some(TabColor(255))), None);
     }
 }

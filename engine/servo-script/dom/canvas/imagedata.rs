@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::vec::Vec;
 
 use dom_struct::dom_struct;
-use euclid::default::{Rect, Size2D};
+use euclid::default::{Point2D, Rect, Size2D};
 use js::context::{JSContext, NoGC};
 use js::gc::CustomAutoRooterGuard;
 use js::jsapi::JSObject;
@@ -29,7 +29,7 @@ use crate::dom::bindings::buffer_source::{
 use crate::dom::bindings::codegen::Bindings::CanvasRenderingContext2DBinding::{
     ImageDataMethods, ImageDataPixelFormat, ImageDataSettings, PredefinedColorSpace,
 };
-use crate::dom::bindings::error::{Error, Fallible};
+use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::globalscope::GlobalScope;
 
@@ -79,27 +79,52 @@ impl ImageData {
         }
     }
 
-    /// Added for Sanderling: writes the pixels into the page's array, with no copy in between.
-    pub(crate) fn new_from_snapshot(
+    pub(crate) fn new_blank(
         cx: &mut JSContext,
         global: &GlobalScope,
-        snapshot: &Snapshot,
+        width: u32,
+        height: u32,
+        color_space: PredefinedColorSpace,
     ) -> Fallible<DomRoot<ImageData>> {
-        let size = snapshot.size();
-        let image_data = Self::new(cx, global, size.width, size.height, None)?;
-        let mut array = image_data
-            .data
-            .get_typed_array()
-            .map_err(|_| Error::JSFailed)?;
-        let target = array.as_mut_slice_safe(cx.no_gc()).ok_or(Error::JSFailed)?;
-        snapshot.transform_into(
-            SnapshotAlphaMode::Transparent {
-                premultiplied: false,
-            },
-            SnapshotPixelFormat::RGBA,
-            target,
-        );
-        Ok(image_data)
+        pixels::compute_rgba8_byte_length_if_within_limit(width as usize, height as usize).ok_or(
+            Error::Range(c"The requested image size exceeds the supported range".to_owned()),
+        )?;
+        let settings = ImageDataSettings {
+            colorSpace: Some(color_space),
+            pixelFormat: ImageDataPixelFormat::Rgba_unorm8,
+        };
+        Self::Constructor(cx, global, None, width, height, &settings)
+    }
+
+    /// Added for Sanderling: writes the pixels into the page's array, with no copy in between. The
+    /// first one goes to `at`, and there has to be room for all of them.
+    pub(crate) fn write_pixels(
+        &self,
+        no_gc: &NoGC,
+        snapshot: &Snapshot,
+        at: Point2D<usize>,
+    ) -> ErrorResult {
+        let alpha_mode = SnapshotAlphaMode::Transparent {
+            premultiplied: false,
+        };
+        let mut array = self.data.get_typed_array().map_err(|_| Error::JSFailed)?;
+        let target = array.as_mut_slice_safe(no_gc).ok_or(Error::JSFailed)?;
+        if snapshot.size() == self.get_size() {
+            snapshot.transform_into(alpha_mode, SnapshotPixelFormat::RGBA, target);
+        } else {
+            let mut snapshot = snapshot.clone();
+            snapshot.transform(alpha_mode, SnapshotPixelFormat::RGBA);
+            let row_length = snapshot.size().width as usize * 4;
+            for (row, target) in snapshot
+                .as_raw_bytes()
+                .chunks_exact(row_length)
+                .zip(target.chunks_exact_mut(self.width as usize * 4).skip(at.y))
+            {
+                target[at.x * 4..][..row_length].copy_from_slice(row);
+            }
+        }
+        convert_colors(target, PredefinedColorSpace::Srgb, self.color_space);
+        Ok(())
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -208,7 +233,7 @@ impl ImageData {
             SnapshotAlphaMode::Transparent {
                 premultiplied: false,
             },
-            self.get_rect(no_gc, rect).into_owned(),
+            self.in_srgb(self.get_rect(no_gc, rect).into_owned()),
         )
     }
 
@@ -219,8 +244,14 @@ impl ImageData {
             SnapshotAlphaMode::Transparent {
                 premultiplied: false,
             },
-            self.as_slice(no_gc).to_vec(),
+            self.in_srgb(self.as_slice(no_gc).to_vec()),
         )
+    }
+
+    /// Canvases only have the colors of sRGB.
+    fn in_srgb(&self, mut pixels: Vec<u8>) -> Vec<u8> {
+        convert_colors(&mut pixels, self.color_space, PredefinedColorSpace::Srgb);
+        pixels
     }
 
     #[cfg(feature = "webgl")]
@@ -232,6 +263,69 @@ impl ImageData {
     pub(crate) fn to_vec(&self, no_gc: &NoGC) -> Vec<u8> {
         // This is safe because we copy the slice content
         self.as_slice(no_gc).to_vec()
+    }
+}
+
+/// Added for Sanderling: takes pixels, which are not premultiplied, to another color space.
+/// <https://drafts.csswg.org/css-color-4/#color-conversion-code>
+fn convert_colors(pixels: &mut [u8], from: PredefinedColorSpace, to: PredefinedColorSpace) {
+    use PredefinedColorSpace::{Display_p3, Display_p3_linear, Srgb_linear};
+
+    if from == to {
+        return;
+    }
+    let is_wide = |space| matches!(space, Display_p3 | Display_p3_linear);
+    let is_linear = |space| matches!(space, Srgb_linear | Display_p3_linear);
+    let matrix: Option<[[f32; 3]; 3]> = match (is_wide(from), is_wide(to)) {
+        (false, true) => Some([
+            [0.822_462, 0.177_538, 0.],
+            [0.033_194, 0.966_806, 0.],
+            [0.017_083, 0.072_397, 0.910_52],
+        ]),
+        (true, false) => Some([
+            [1.224_94, -0.224_94, 0.],
+            [-0.042_057, 1.042_057, 0.],
+            [-0.019_638, -0.078_636, 1.098_274],
+        ]),
+        _ => None,
+    };
+    let to_linear: [f32; 256] = std::array::from_fn(|value| {
+        let value = value as f32 / 255.;
+        if is_linear(from) {
+            value
+        } else if value <= 0.040_45 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    let encode = |value: f32| {
+        let value = value.clamp(0., 1.);
+        let value = if is_linear(to) {
+            value
+        } else if value <= 0.003_130_8 {
+            value * 12.92
+        } else {
+            1.055 * value.powf(1. / 2.4) - 0.055
+        };
+        (value * 255.).round() as u8
+    };
+    // Neighbors often have the same color.
+    let mut last = None;
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        let color = [pixel[0], pixel[1], pixel[2]];
+        let result = match last {
+            Some((known, result)) if known == color => result,
+            _ => {
+                let linear = color.map(|value| to_linear[value as usize]);
+                let linear = matrix.map_or(linear, |matrix| {
+                    matrix.map(|row| row[0] * linear[0] + row[1] * linear[1] + row[2] * linear[2])
+                });
+                linear.map(encode)
+            },
+        };
+        last = Some((color, result));
+        pixel[..3].copy_from_slice(&result);
     }
 }
 

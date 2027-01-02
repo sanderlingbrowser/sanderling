@@ -22,6 +22,8 @@ use style::stylesheets::{
     StylesheetInDocument, UrlExtraData,
 };
 
+use super::cssimportrule::CSSImportRule;
+use super::cssrule::CSSRule;
 use super::cssrulelist::{CSSRuleList, RulesSource};
 use super::stylesheet::StyleSheet;
 use super::stylesheetlist::StyleSheetListOwner;
@@ -50,6 +52,10 @@ pub(crate) struct CSSStyleSheet {
 
     /// <https://drafts.csswg.org/cssom/#concept-css-style-sheet-owner-node>
     owner_node: MutNullableDom<Element>,
+
+    /// Added for Sanderling: the `@import` rule that loads this sheet.
+    /// <https://drafts.csswg.org/cssom/#concept-css-style-sheet-owner-css-rule>
+    owner_rule: MutNullableDom<CSSImportRule>,
 
     /// <https://drafts.csswg.org/cssom/#ref-for-concept-css-style-sheet-css-rules>
     rule_list: MutNullableDom<CSSRuleList>,
@@ -95,6 +101,7 @@ impl CSSStyleSheet {
         CSSStyleSheet {
             stylesheet: StyleSheet::new_inherited(type_, href),
             owner_node: MutNullableDom::new(owner),
+            owner_rule: Default::default(),
             rule_list: MutNullableDom::new(None),
             style_shared_lock: stylesheet.shared_lock.clone(),
             style_stylesheet: DomRefCell::new(stylesheet),
@@ -151,6 +158,32 @@ impl CSSStyleSheet {
             window,
             proto,
         )
+    }
+
+    /// Added for Sanderling: the sheet that an `@import` rule loads.
+    pub(crate) fn new_imported(
+        cx: &mut JSContext,
+        rule: &CSSImportRule,
+        href: DOMString,
+        stylesheet: Arc<StyleStyleSheet>,
+        origin_clean: bool,
+    ) -> DomRoot<CSSStyleSheet> {
+        let sheet = Self::new(
+            cx,
+            rule.global().as_window(),
+            None,
+            DOMString::from_static("text/css"),
+            Some(href),
+            stylesheet,
+            None,
+        );
+        sheet.owner_rule.set(Some(rule));
+        sheet.set_origin_clean(origin_clean);
+        sheet
+    }
+
+    pub(crate) fn owner_rule(&self) -> Option<DomRoot<CSSImportRule>> {
+        self.owner_rule.get()
     }
 
     pub(crate) fn rulelist(&self, cx: &mut JSContext) -> DomRoot<CSSRuleList> {
@@ -260,6 +293,12 @@ impl CSSStyleSheet {
     }
 
     pub(crate) fn will_modify(&self, no_gc: &NoGC) {
+        if let Some(rule) = self.owner_rule() {
+            return rule
+                .upcast::<CSSRule>()
+                .parent_stylesheet()
+                .will_modify(no_gc);
+        }
         let Some(node) = self.owner_node.get() else {
             return;
         };
@@ -303,6 +342,9 @@ impl CSSStyleSheet {
         if !is_known {
             return self.notify_invalidations(no_gc);
         }
+        if self.owner_rule().is_some() {
+            return self.notify_invalidations(no_gc);
+        }
         let owner = self.owner_node().map(|node| node.stylesheet_list_owner());
         for owner in owner.iter().chain(self.adopters.borrow().iter()) {
             match owner {
@@ -316,6 +358,11 @@ impl CSSStyleSheet {
 
     /// Invalidate all stylesheet set this stylesheet is a part on.
     pub(crate) fn notify_invalidations(&self, no_gc: &NoGC) {
+        if let Some(rule) = self.owner_rule() {
+            rule.upcast::<CSSRule>()
+                .parent_stylesheet()
+                .notify_invalidations(no_gc);
+        }
         if let Some(owner) = self.owner_node() {
             owner.stylesheet_list_owner().invalidate_stylesheets(no_gc);
         }
@@ -363,9 +410,12 @@ impl CSSStyleSheet {
         }
 
         // Step 4. Set sheet’s CSS rules to rules.
-        // We reset our rule list, which will be initialized properly
-        // at the next getter access.
-        self.rule_list.set(None);
+        // Changed for Sanderling: the list stays the same object.
+        if let Some(rule_list) = self.rule_list.get() {
+            let guard = self.style_shared_lock.read();
+            let rules = sheet.contents(&guard).rules.clone();
+            rule_list.replace_rules(no_gc, rules, &guard);
+        }
 
         // Notify invalidation to update the styles immediately.
         self.notify_invalidations(no_gc);
@@ -373,6 +423,11 @@ impl CSSStyleSheet {
 }
 
 impl CSSStyleSheetMethods<crate::DomTypeHolder> for CSSStyleSheet {
+    /// <https://drafts.csswg.org/cssom/#dom-cssstylesheet-ownerrule>
+    fn GetOwnerRule(&self) -> Option<DomRoot<CSSRule>> {
+        self.owner_rule().map(DomRoot::upcast)
+    }
+
     /// <https://drafts.csswg.org/cssom/#dom-cssstylesheet-cssstylesheet>
     fn Constructor(
         cx: &mut JSContext,

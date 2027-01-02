@@ -334,10 +334,23 @@ pub(crate) use self::trustedtypes::*;
 pub(crate) mod url;
 pub(crate) use self::url::*;
 pub(crate) mod hiding;
+pub(crate) mod inspecting;
+pub(crate) mod inspector_agent;
 pub(crate) mod userscripts;
 pub(crate) mod values;
 pub(crate) mod visualviewport;
 pub(crate) mod wakelock;
+pub(crate) mod navigation;
+pub(crate) use self::navigation::{
+    navigateevent, navigationactivation, navigationcurrententrychangeevent, navigationdestination,
+    navigationhistoryentry, navigationprecommitcontroller, navigationtransition,
+};
+pub(crate) mod pdf;
+pub(crate) use self::pdf::*;
+pub(crate) mod viewtransitions;
+pub(crate) use self::viewtransitions::*;
+pub(crate) mod weblocks;
+pub(crate) use self::weblocks::*;
 pub(crate) use self::wakelock::*;
 #[cfg(feature = "webgl")]
 pub(crate) mod webgl;

@@ -21,10 +21,13 @@ An object takes 112 bytes. On one large video site, there were 443,000 of them a
 A pulsing dot wakes the script thread 60 times a second. The compositor of other browsers knows the animation's curve and runs it alone. WebRender can animate properties by a key, which we [use from the page's side](Painting-and-Frame-Pacing.md#what-must-not-depend-on-the-page) already. What is missing is to hand over the whole curve and to get back the current value when a script asks.
 
 ### Fewer layouts
-Web apps ask for sizes in the middle of changing things, and each question means a layout. In Speedometer's news site tests, there are about 150 in each round. Layout is already limited to what has changed. But "what has changed" is coarse: a changed text invalidates the sizes of all its ancestors, although a box with fixed size could stop that.
+Web apps ask for sizes in the middle of changing things, and each question means a layout. In Speedometer's news site tests, there are about 150 in each round. preview.27 made each of them [cheaper](JavaScript-Performance.md#speed-that-isnt-in-the-engine), not fewer. Layout is already limited to what has changed. But "what has changed" is coarse: a changed text invalidates the sizes of all its ancestors, although a box with fixed size could stop that.
 
 ### Moving to a newer Servo
-About twenty-five crates, with changes in the most active files. The project hasn't done it yet. A tool that shows which of our changes touches which upstream change would help more than muscle. [The plan](Working-on-the-Servo-Fork.md)
+Twenty-six crates, with changes in the most active files. The project hasn't done it yet. A tool that shows which of our changes touches which upstream change would help more than muscle. We have [counted](Working-on-the-Servo-Fork.md#a-rehearsal) how often both sides change the same file: about half of ours. [The plan](Working-on-the-Servo-Fork.md#moving-to-a-newer-servo)
+
+### Drawing in a process of its own
+[It is written](Processes-and-Sandbox.md#helpers-that-know-one-thing) and off. Try it with `SANDERLING_DRAW_APART=1`. What it costs per frame on real graphics cards is the question to begin with.
 
 ## Medium
 
@@ -50,19 +53,15 @@ Ours got [11 of 48](WebGL-on-wgpu.md#pipelines-and-why-games-stutter). Rememberi
 The text of a script is in the network cache, in the engine and in the source of each function. Bodies of answers wait in buffers. A shared, immutable text across the three would save megabytes on each large site.
 
 ### Real printing
-Pages are printed [as pictures](Browser-Shell.md#printing-and-pdf). Layout in Servo knows fragments, since columns need them too. Pages of paper are another kind of column.
+Pages are printed [as pictures](Browser-Shell.md#printing-and-pdf). Layout in Servo knows fragments, and [columns](Web-Compatibility.md#columns) show how to cut them after layout. Pages of paper are another kind of column.
 
 ## Small, with a clear end
 
-- `:nth-child(… of …)`. Stylo can match it, as Firefox uses it. What is missing is the invalidation.
-- `@counter-style`.
-- `getAllRecords()` in IndexedDB, and `getAll()` with options.
 - `deleteDatabase()` should wait for other pages to close the database, and tell them.
 - Methods of SVG text beyond `getNumberOfChars`, `getComputedTextLength` and `getSubStringLength`.
-- `transform.baseVal` that can be changed.
 - Clips and masks in finding what is under the mouse in an inline SVG.
 - Fonts that were removed from `document.fonts` are still used.
-- `AudioWorklet` and `ScriptProcessorNode`. Without them, sound tools don't start.
+- `AudioWorklet`. The older `ScriptProcessorNode` is there.
 - An analyser that gets the sound of a media element. Visualizers show a flat line.
 - Pasting with formatting into rich text boxes.
 - Undo in plain text fields.
@@ -74,5 +73,5 @@ Pages are printed [as pictures](Browser-Shell.md#printing-and-pdf). Layout in Se
 
 - **Why do two boxes of text with round corners get coloured edges?** We believe that WebRender draws text with subpixels only where it is sure of an opaque background, and that round corners make it unsure in one place and not in the other. Nobody has checked.
 - **How much does the sandbox cost on slow computers?** On ours it is lost in the noise.
-- **What does it take to get good on a real Mac?** All we know comes from virtual ones without a graphics card.
+- **What does it take to get as good on the Mac as on Windows?** That version is newer and less tested.
 - **Which of our limits are wrong?** Many caches have sizes from measuring a few sites. [The table](Memory-Across-the-Browser.md#caches-with-limits)

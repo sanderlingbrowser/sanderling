@@ -288,8 +288,17 @@
         else end();
         return;
       }
+      // The text of a PDF file lies transparent over the picture of its page, and says what comes after
+      // each piece. Only our own viewer has this type.
+      if (element.dataset?.end !== undefined && document.contentType === "application/pdf") {
+        line += clean(element.textContent).replace(/\s+/g, " ");
+        if (element.dataset.end.includes("\n")) end();
+        else line += element.dataset.end;
+        return;
+      }
       const style = styleOf(element);
-      if (style.display === "none") return;
+      // Pages of a PDF file that are far away have their text, but do not show it.
+      if (style.display === "none" && !(element.className === "over" && document.contentType === "application/pdf")) return;
       const isInput = tag === "INPUT";
       if (style.opacity < 0.05 && !isInput) {
         if (element.textContent.trim()) hidden++;

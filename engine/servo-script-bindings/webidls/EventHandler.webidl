@@ -86,6 +86,8 @@ interface mixin GlobalEventHandlers {
            attribute EventHandler onresize;
            attribute EventHandler onscroll;
            attribute EventHandler onscrollend;
+           attribute EventHandler onscrollsnapchange;
+           attribute EventHandler onscrollsnapchanging;
            attribute EventHandler onsecuritypolicyviolation;
            attribute EventHandler onseeked;
            attribute EventHandler onseeking;
@@ -160,6 +162,8 @@ partial interface mixin GlobalEventHandlers {
            attribute EventHandler onpointercancel;
            attribute EventHandler onpointerout;
            attribute EventHandler onpointerleave;
+           attribute EventHandler ongotpointercapture;
+           attribute EventHandler onlostpointercapture;
 };
 
 // https://w3c.github.io/touch-events/#extensions-to-the-globaleventhandlers-mixin

@@ -3,7 +3,12 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 // Added for Sanderling. https://svgwg.org/svg2-draft/interact.html#InterfaceSVGScriptElement
-// Scripts in drawings are not run. Pages ask for the interface to tell scripts from other elements.
 [Exposed=Window]
 interface SVGScriptElement : SVGElement {
+  attribute DOMString type;
+  attribute DOMString? crossOrigin;
+  attribute DOMString referrerPolicy;
+
+  // From SVGURIReference.
+  [SameObject] readonly attribute SVGAnimatedString href;
 };

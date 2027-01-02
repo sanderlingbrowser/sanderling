@@ -41,9 +41,10 @@ use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::fetch::headers::get_value_from_header_list;
 use net_traits::http_status::HttpStatus;
+use net_traits::page_policies;
 use net_traits::page_redirects::{self, PageRedirect};
 use net_traits::policy_container::{EmbedderPolicyValue, RequestPolicyContainer};
-use net_traits::cookie_context::CookieContext;
+use net_traits::cookie_context::{CookieContext, PassedOn};
 use net_traits::pub_domains::{is_same_site, reg_suffix};
 use net_traits::request::{
     BodyChunkRequest, BodyChunkResponse, CacheMode, CredentialsMode, Destination, Initiator,
@@ -84,7 +85,7 @@ use uuid::Uuid;
 
 use crate::async_runtime::spawn_task;
 use crate::connector::{
-    CertificateErrorOverrideManager, Clients, ServoClient, TlsHandshakeInfo, create_tls_config,
+    CertificateErrorOverrideManager, Network, TlsHandshakeInfo, create_tls_config,
 };
 use crate::cookie::ServoCookie;
 use crate::cookie_storage::CookieStorage;
@@ -108,7 +109,10 @@ use crate::http_cache::{
     invalidate_cached_resources, is_early_page, refresh,
 };
 use crate::page_order::wait_for_more_important_files;
-use crate::proxy::{self, Server};
+use crate::prepared;
+use crate::service_workers;
+use crate::proxy::{self, Routes, Server};
+use crate::inspector::{self, Meter};
 use crate::request_filter::{self, Action, Stage};
 use crate::resource_thread::{AuthCache, AuthCacheEntry};
 use crate::websocket_loader::start_websocket;
@@ -138,7 +142,7 @@ pub struct HttpState {
     pub cors_cache: RwLock<CorsCache>,
     pub history_states: RwLock<FxHashMap<HistoryStateId, Vec<u8>>>,
     /// Changed for Sanderling: one for each proxy.
-    pub client: StdArc<Clients>,
+    pub client: StdArc<Network>,
     pub override_manager: CertificateErrorOverrideManager,
     pub embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
     /// Sanderling: whether this state belongs to private (incognito) windows. Used to clear only
@@ -423,10 +427,9 @@ pub fn determine_requests_referrer(
 fn set_request_cookies(
     url: &ServoUrl,
     headers: &mut HeaderMap,
-    cookie_jar: &RwLock<CookieStorage>,
+    cookie_jar: &mut CookieStorage,
     context: &CookieContext,
 ) {
-    let mut cookie_jar = cookie_jar.write();
     cookie_jar.remove_expired_cookies_for_url(url);
     if let Some(cookie_list) = cookie_jar.cookies_for_url(url, CookieSource::HTTP, context) &&
         let Ok(cookie_list_header_value) = HeaderValue::from_bytes(cookie_list.as_bytes())
@@ -436,25 +439,24 @@ fn set_request_cookies(
 }
 
 fn set_cookie_for_url(
-    cookie_jar: &RwLock<CookieStorage>,
+    store: impl FnOnce(ServoCookie, &ServoUrl, CookieSource),
     request: &ServoUrl,
     cookie_val: &str,
     context: &CookieContext,
 ) {
-    let mut cookie_jar = cookie_jar.write();
     let source = CookieSource::HTTP;
 
     if let Some(cookie) = ServoCookie::from_cookie_string(cookie_val, request, source) &&
         let Some(cookie) = cookie.allowed_in(context)
     {
-        cookie_jar.push(cookie, request, source);
+        store(cookie, request, source);
     }
 }
 
 fn set_cookies_from_headers(
     url: &ServoUrl,
     headers: &HeaderMap,
-    cookie_jar: &RwLock<CookieStorage>,
+    mut store: impl FnMut(ServoCookie, &ServoUrl, CookieSource),
     context: &CookieContext,
 ) {
     for cookie in headers.get_all(header::SET_COOKIE) {
@@ -463,7 +465,7 @@ fn set_cookies_from_headers(
             continue;
         }
         if let Ok(cookie_str) = std::str::from_utf8(cookie_bytes) {
-            set_cookie_for_url(cookie_jar, url, cookie_str, context);
+            set_cookie_for_url(&mut store, url, cookie_str, context);
         }
     }
 }
@@ -501,6 +503,9 @@ fn parse_clear_site_data(headers: &HeaderMap) -> ClearSiteData {
     }
     result
 }
+
+/// How long a response with `Clear-Site-Data: "storage"` waits until the storage is cleared.
+const LONGEST_WAIT_FOR_CLEARING: Duration = Duration::from_secs(10);
 
 /// Processes the `cookies` part of the `Clear-Site-Data` response header.
 ///
@@ -654,13 +659,16 @@ const FRAGMENT: &AsciiSet = &CONTROLS.add(b'|').add(b'{').add(b'}');
 async fn obtain_response(
     fetch_params: &mut FetchParams,
     // Changed for Sanderling: with what a proxy wants to know.
-    (client, proxy_authorization): (&ServoClient, Option<HeaderValue>),
+    (client, routes, proxy_authorization): (&Network, &Routes, Option<HeaderValue>),
     url: &ServoUrl,
     body_sender: Option<StdArc<Mutex<Option<IpcSender<BodyChunkRequest>>>>>,
     request_id: Option<&Uuid>,
     context: &FetchContext,
     fetch_terminated: UnboundedSender<bool>,
 ) -> Result<(HyperResponse<Decoder>, DevtoolsResponse), NetworkError> {
+    let post = inspector::post(&fetch_params.request);
+    // Pages can ask for the size too.
+    let meter = Some(inspector::meter(fetch_params.request.id).unwrap_or_default());
     #[cfg(feature = "devtools")]
     let (destination, pipeline_id, browsing_context_id) = {
         let request = &fetch_params.request;
@@ -708,13 +716,14 @@ async fn obtain_response(
         #[cfg(feature = "devtools")]
         obtain_response_setup_router_callback(
             Some(devtools_bytes.clone()),
+            post,
             chunk_requester,
             sink,
             fetch_terminated,
         )?;
 
         #[cfg(not(feature = "devtools"))]
-        obtain_response_setup_router_callback(None, chunk_requester, sink, fetch_terminated)?;
+        obtain_response_setup_router_callback(None, post, chunk_requester, sink, fetch_terminated)?;
 
         let body = match stream {
             BodyStream::Chunked(receiver) => {
@@ -778,6 +787,9 @@ async fn obtain_response(
     if let Some(value) = proxy_authorization {
         request.headers_mut().insert(header::PROXY_AUTHORIZATION, value);
     }
+    if let Some(meter) = meter {
+        request.extensions_mut().insert(meter);
+    }
 
     let connect_end = CrossProcessInstant::now();
     fetch_params
@@ -805,8 +817,10 @@ async fn obtain_response(
         .set_attribute(ResourceAttribute::RequestStart);
 
     let client_future = client
-        .request(request)
-        .and_then(move |res| {
+        .request(routes, request, is_secure_scheme, move || {
+            override_manager.remove_certificate_failing_verification(host.as_str())
+        })
+        .map_ok(move |res| {
             // TODO(#21271) response_start: immediately after receiving first byte of response
             #[cfg(feature = "devtools")]
             let msg = if let Some(request_id) = request_id {
@@ -849,27 +863,12 @@ async fn obtain_response(
                 None
             };
 
-            future::ready(Ok((
-                Decoder::detect(res.map(|r| r.boxed()), is_secure_scheme),
+            (
+                res,
                 #[cfg(feature = "devtools")]
                 msg,
                 #[cfg(not(feature = "devtools"))]
                 None,
-            )))
-        })
-        .map_err(move |error| {
-            warn!("network error: {error:?}");
-            if let Some(failure) = proxy::failure_in(&error) {
-                return match failure.reason {
-                    proxy::Reason::NeedsSignIn(ref words) => NetworkError::ResourceLoadError(
-                        format!("{PROXY_CHALLENGE}{}\n{words}", failure.server),
-                    ),
-                    _ => NetworkError::HttpError(failure.to_string()),
-                };
-            }
-            NetworkError::from_hyper_error(
-                &error,
-                override_manager.remove_certificate_failing_verification(host.as_str()),
             )
         });
 
@@ -884,9 +883,20 @@ async fn obtain_response(
     }
 }
 
+/// The words of a proxy that wants a name and a password come back as an error with them in it.
+pub(crate) fn describe_proxy_failure(failure: &proxy::Failure) -> NetworkError {
+    match failure.reason {
+        proxy::Reason::NeedsSignIn(ref words) => {
+            NetworkError::ResourceLoadError(format!("{PROXY_CHALLENGE}{}\n{words}", failure.server))
+        },
+        _ => NetworkError::HttpError(failure.to_string()),
+    }
+}
+
 /// Setup the callback mechanism to forward chunks from the request received to the `chunk_requester`.
 fn obtain_response_setup_router_callback(
     devtools_bytes: Option<StdArc<Mutex<Vec<u8>>>>,
+    post: Option<inspector::Post>,
     chunk_requester: StdArc<Mutex<Option<IpcSender<BodyChunkRequest>>>>,
     sink: BodySink,
     fetch_terminated: UnboundedSender<bool>,
@@ -973,6 +983,10 @@ fn obtain_response_setup_router_callback(
                 devtools_bytes.lock().extend_from_slice(&bytes);
             }
 
+            if let Some(post) = &post {
+                post.add(&bytes);
+            }
+
             // Step 5.1.2.2, transmit chunk over the network,
             // currently implemented by sending the bytes to the fetch worker.
             {
@@ -1033,58 +1047,19 @@ pub(crate) async fn http_fetch(
     // This is a new async fetch, reset the channel we are waiting on
     *done_chan = None;
     // Step 1. Let request be fetchParams’s request.
-    let request = &mut fetch_params.request;
 
     // Step 2. Let response and internalResponse be null.
     let mut response: Option<Response> = None;
 
-    // Step 3. If request’s service-workers mode is "all", then
-    if request.service_workers_mode == ServiceWorkersMode::All {
-        // Note: Most of these steps can't be implemented and don't make sense to
-        // implement until we have and implementation of "handle fetch" that is called
-        // below.
-        //
-        // Step 3.1. Let requestForServiceWorker be a clone of request.
-        // Step 3.2. If requestForServiceWorker’s body is non-null, then:
-        // Step 3.2.1. Let transformStream be a new TransformStream.
-        // Step 3.2.2. Let transformAlgorithm given chunk be these steps:
-        // Step 3.2.2.1. If fetchParams is canceled, then abort these steps.
-        // Step 3.2.2.2. If chunk is not a Uint8Array object, then terminate fetchParams’s
-        // controller.
-        // Step 3.2.2.3. Otherwise, enqueue chunk in transformStream. The user agent may
-        // split the chunk into implementation-defined practical sizes and enqueue each of
-        // them. The user agent also may concatenate the chunks into an
-        // implementation-defined practical size and enqueue it.
-        // Step 3.2.3. Set up transformStream with transformAlgorithm set to transformAlgorithm.
-        // Step 3.2.4. Set requestForServiceWorker’s body’s stream to the result of
-        // requestForServiceWorker’s body’s stream piped through transformStream.
-        // Step 3.3. Let serviceWorkerStartTime be the coarsened shared current time given
-        // fetchParams’s cross-origin isolated capability.
-        // Step 3.4. Let fetchResponse be the result of invoking handle fetch for
-        // requestForServiceWorker, with fetchParams’s controller and fetchParams’s
-        // cross-origin isolated capability. [HTML] [SW]
-        // Step 3.5. If fetchResponse is a response:
-        // Step 3.5.1. Set response to fetchResponse.
-        // Step 3.5.2. Set fetchParams’s timing info’s final service worker start time
-        // to serviceWorkerStartTime.
-        // Step 3.5.3. Set fetchParams’s timing info’s service worker timing info to
-        // response’s service worker timing info.
-        // Step 3.5.4. If request’s body is non-null, then cancel request’s body with undefined.
-        // Step 3.5.5. Set internalResponse to response, if response is not a filtered
-        // response; otherwise to response’s internal response.
-        // Step 3.5.6. Run the WebDriver BiDi response started steps with request and
-        // response.
-        // Step 3.5.7. If one of the following is true
-        //  - response’s type is "error"
-        //  - request’s mode is "same-origin" and response’s type is "cors"
-        //  - request’s mode is not "no-cors" and response’s type is "opaque"
-        //  - request’s redirect mode is not "manual" and response’s type is "opaqueredirect"
-        //  - request’s redirect mode is not "follow" and response’s URL list has more than one item
-        // then return a network error.
-        // Step 3.6. Otherwise, if fetchResponse is a service worker timing info, then
-        // set fetchParams’s timing info’s service worker timing info to
-        // fetchResponse.
+    // Step 3. If request’s service-workers mode is "all", then ask the worker that controls the
+    // page. Also for the scripts of workers themselves, which are stored.
+    if let Some(answer) = service_workers::handle(fetch_params, done_chan, context).await {
+        if answer.is_network_error() {
+            return answer;
+        }
+        response = Some(answer);
     }
+    let request = &mut fetch_params.request;
 
     // Step 4. If response is null, then:
     if response.is_none() {
@@ -1137,6 +1112,12 @@ pub(crate) async fn http_fetch(
             context,
         )
         .await;
+        if matches!(fetch_result.cache_state, CacheState::Local) {
+            // Sanderling: nobody had to be asked.
+            fetch_params
+                .timing_info
+                .set_attributes(&[ResourceAttribute::RequestStart, ResourceAttribute::ResponseStart]);
+        }
 
         // Step 4.4. If request’s response tainting is "cors" and a CORS check for request
         // and response returns failure, then return a network error.
@@ -1150,6 +1131,7 @@ pub(crate) async fn http_fetch(
             fetch_params.timing_info.inner().mark_timing_check_failed();
         }
         fetch_result.return_internal = false;
+        service_workers::look_at_page(&fetch_params.request, &fetch_result);
         response = Some(fetch_result);
     }
 
@@ -1167,7 +1149,8 @@ pub(crate) async fn http_fetch(
             cross_origin_resource_policy_check(
                 &request.origin,
                 client.policy_container.embedder_policy.value,
-                &response,
+                // Sanderling: one from a service worker hides its headers and address.
+                response.actual_response(),
                 ForNavigation::No,
             ) == CrossOriginResourcePolicy::Blocked
         })
@@ -1498,6 +1481,7 @@ pub async fn http_redirect_fetch(
         describe(&response, moment);
         moment.redirect_url = Some(&location_url);
     });
+    inspector::redirected(request, &response, &location_url);
 
     // Step 7: If request’s redirect count is 20, then return a network error.
     if request.redirect_count >= 20 {
@@ -1833,30 +1817,21 @@ async fn http_network_or_cache_fetch_once(
         // Step 8.10.2. Let group be httpRequest’s client’s fetch group.
         // Step 8.10.3. Let inflightRecords be the set of fetch records
         // in group whose request’s keepalive is true and done flag is unset.
-        let in_flight_keep_alive_bytes: u64 = context
-            .in_flight_keep_alive_records
-            .lock()
-            .get(
-                &http_request
-                    .pipeline_id
-                    .expect("Must always set a pipeline ID for keep-alive requests"),
-            )
-            .map(|records| {
-                // Step 8.10.4. For each fetchRecord of inflightRecords:
-                // Step 8.10.4.1. Let inflightRequest be fetchRecord’s request.
-                // Step 8.10.4.2. Increment inflightKeepaliveBytes by inflightRequest’s body’s length.
-                records
+        // Step 8.10.4. For each fetchRecord of inflightRecords:
+        // Step 8.10.4.1. Let inflightRequest be fetchRecord’s request.
+        // Step 8.10.4.2. Increment inflightKeepaliveBytes by inflightRequest’s body’s length.
+        //
+        // Changed for Sanderling: only what the page has sent before this one. Later ones must not
+        // keep it from going out.
+        let in_flight_keep_alive_bytes: u64 = http_request
+            .pipeline_id
+            .and_then(|page| {
+                let records = context.in_flight_keep_alive_records.lock();
+                let earlier = records
+                    .get(&page)?
                     .iter()
-                    .map(|record| {
-                        if record.request_id == http_request.id {
-                            // Don't double count for this request. We have already added it in
-                            // `fetch::methods::fetch`
-                            0
-                        } else {
-                            record.keep_alive_body_length
-                        }
-                    })
-                    .sum()
+                    .take_while(|record| record.request_id != http_request.id);
+                Some(earlier.map(|record| record.keep_alive_body_length).sum())
             })
             .unwrap_or_default();
         // Step 8.10.5. If the sum of contentLength and inflightKeepaliveBytes is greater than 64 kibibytes, then return a network error.
@@ -1897,6 +1872,12 @@ async fn http_network_or_cache_fetch_once(
     {
         http_request.headers.insert("Sec-Purpose", value);
     }
+    // Added for Sanderling: a page that nobody has opened yet may not do everything.
+    if let Some(page) = prepared::of(http_request.target_webview_id) &&
+        !page.may_send(http_request)
+    {
+        return Response::network_error(NetworkError::LoadCancelled);
+    }
 
     // Step 8.15: If httpRequest’s header list does not contain `User-Agent`, then user agents
     // should append (`User-Agent`, default `User-Agent` value) to httpRequest’s header list.
@@ -1904,6 +1885,11 @@ async fn http_network_or_cache_fetch_once(
         http_request
             .headers
             .typed_insert::<UserAgent>(context.user_agent.parse().unwrap());
+    }
+
+    // Added for Sanderling: <https://w3c.github.io/gpc/#the-sec-gpc-header-field-for-http-requests>
+    if page_policies::sends_privacy_control(http_request.pipeline_id) {
+        http_request.headers.insert("Sec-GPC", HeaderValue::from_static("1"));
     }
 
     // Steps 8.16 to 8.18
@@ -1934,12 +1920,16 @@ async fn http_network_or_cache_fetch_once(
         // TODO http://mxr.mozilla.org/servo/source/components/net/http_loader.rs#504
         // XXXManishearth http_loader has block_cookies: support content blocking here too
         let cookie_context = CookieContext::for_request(http_request);
-        set_request_cookies(
-            &current_url,
-            &mut http_request.headers,
-            &context.state.cookie_jar,
-            &cookie_context,
-        );
+        // Changed for Sanderling.
+        let headers = &mut http_request.headers;
+        if let Some(page) = prepared::of(http_request.target_webview_id) {
+            page.with_cookies(&context.state, |jar| {
+                set_request_cookies(&current_url, headers, jar, &cookie_context)
+            });
+        } else {
+            let mut jar = context.state.cookie_jar.write();
+            set_request_cookies(&current_url, headers, &mut jar, &cookie_context);
+        }
         // Substep 2
         if !http_request.headers.contains_key(header::AUTHORIZATION) {
             // Substep 3
@@ -2070,7 +2060,10 @@ async fn http_network_or_cache_fetch_once(
 
                 // Per https://httpwg.org/specs/rfc9111.html#response.cacheability we must not cache responses
                 // if the No-Store directive is present
-                if http_request.cache_mode != CacheMode::NoStore {
+                // Changed for Sanderling: nor for a page that nobody has opened yet.
+                if http_request.cache_mode != CacheMode::NoStore &&
+                    prepared::of(http_request.target_webview_id).is_none()
+                {
                     // Step 10.5.2 Store httpRequest and forwardResponse in httpCache, as per the
                     //             "Storing Responses in Caches" chapter of HTTP Caching.
                     cache_guard.insert(http_request, forward_response);
@@ -2118,6 +2111,15 @@ async fn http_network_or_cache_fetch_once(
 
     let http_request = &mut http_fetch_params.request;
     let mut response = response.unwrap();
+
+    // Added for Sanderling.
+    if let Some(page) = prepared::of(http_request.target_webview_id) {
+        page.look_at(http_request, response.status.raw_code(), &response.headers);
+        if response.status.try_code() == Some(StatusCode::UNAUTHORIZED) {
+            // Nobody may be asked for a password.
+            return response;
+        }
+    }
 
     // Step 11. Set response’s URL list to a clone of httpRequest’s URL list.
     response.url_list = http_request
@@ -2342,6 +2344,8 @@ fn spawn_stale_while_revalidate(
     // By setting `CacheMode::NoCache` to the cloned request,
     // we ensure that the background revalidation fetch will always go to the network, and preventing an inifinite loop.
     let mut revalidation_request = http_request.clone();
+    // Sanderling: it is a request of its own, and can take longer than this one.
+    revalidation_request.id = Default::default();
     revalidation_request.cache_mode = CacheMode::NoCache;
 
     // A background revalidation must not itself spin up service workers
@@ -2628,6 +2632,7 @@ async fn http_network_fetch(
         request_filter::notify(Stage::SendHeaders, request, |moment| {
             moment.headers = Some(&moment.request.headers);
         });
+        inspector::sent(request);
     }
 
     // The receiver will receive true if there has been an error streaming the request body.
@@ -2703,10 +2708,13 @@ async fn http_network_fetch(
                 Ok(routes) => routes,
                 Err(reason) => return Response::network_error(NetworkError::HttpError(reason)),
             };
-            let client = context.state.client.client(&routes);
             let response_future = obtain_response(
                 fetch_params,
-                (&client, proxy::authorization(url.as_url(), &routes)),
+                (
+                    &context.state.client,
+                    &routes,
+                    proxy::authorization(url.as_url(), &routes),
+                ),
                 &url,
                 body,
                 Some(&request_id),
@@ -2787,8 +2795,12 @@ async fn http_network_fetch(
         _ => warn!("Failed to receive confirmation request was streamed without error."),
     }
 
+    fetch_params
+        .timing_info
+        .set_attribute(ResourceAttribute::ResponseStart);
     let timing = fetch_params.timing_info.inner().clone();
     let mut response = Response::new(url.clone(), timing);
+    response.encoded_size = response_stream.extensions().get::<Meter>().map(Meter::count);
 
     if let Some(handshake_info) = response_stream.extensions().get::<TlsHandshakeInfo>() {
         let mut hsts_enabled = url
@@ -2833,6 +2845,7 @@ async fn http_network_fetch(
     response.headers.remove(EXTENSION_REDIRECT);
     response.headers.remove(PROXY_CHALLENGE);
     if !is_preflight {
+        inspector::received(request, response_stream.version(), &response.headers);
         let reply = request_filter::tell(Stage::HeadersReceived, request, |moment| {
             describe(&response, moment)
         })
@@ -3043,35 +3056,49 @@ async fn http_network_fetch(
 
     // TODO this step isn't possible yet
     // Step 15
+    // Changed for Sanderling: a page that nobody has opened yet keeps its cookies for itself and
+    // clears nothing.
+    let prepared = prepared::of(request.target_webview_id);
     if credentials_flag {
-        set_cookies_from_headers(
-            &url,
-            &response.headers,
-            &context.state.cookie_jar,
-            &CookieContext::for_request(request),
-        );
+        let store = |cookie, url: &ServoUrl, source| match &prepared {
+            Some(page) => page.set_cookie(&context.state, cookie, url, source),
+            None => context.state.cookie_jar.write().push(cookie, url, source),
+        };
+        let cookie_context = CookieContext::for_request(request);
+        set_cookies_from_headers(&url, &response.headers, store, &cookie_context);
     }
-    context
-        .state
-        .hsts_list
-        .write()
-        .update_hsts_list_from_response(&url, &response.headers);
-    clear_site_data(&url, &response.headers, &context.state.cookie_jar);
-    if url.is_potentially_trustworthy() {
+    if prepared.is_none() {
+        context
+            .state
+            .hsts_list
+            .write()
+            .update_hsts_list_from_response(&url, &response.headers);
+        clear_site_data(&url, &response.headers, &context.state.cookie_jar);
+    }
+    if prepared.is_none() && url.is_potentially_trustworthy() {
         let directives = parse_clear_site_data(&response.headers);
         if directives.cache {
             context.state.http_cache.clear_for_origin(&url).await;
         }
+        if (directives.cache || directives.storage) && !context.state.is_private {
+            let message = NetToEmbedderMsg::ForgetCompiledScripts(url.clone());
+            context.state.embedder_proxy.send(message);
+        }
         if directives.storage {
             // The embedder derives the site from this net-authenticated URL and clears the
             // site's web/session/IndexedDB/Cache storage; the page cannot name another site.
+            let (done, is_done) = tokio::sync::oneshot::channel();
             context
                 .state
                 .embedder_proxy
                 .send(NetToEmbedderMsg::ClearStorageForOrigin(
                     url.clone(),
                     context.state.is_private,
+                    done,
                 ));
+            // The page of this response must not find what was there. A browser that is busy for
+            // very long does not stop the page for good.
+            let _ = timeout(LONGEST_WAIT_FOR_CLEARING, is_done).await;
         }
     }
 
@@ -3353,7 +3380,7 @@ fn is_no_store_cache(headers: &HeaderMap) -> bool {
 }
 
 /// <https://fetch.spec.whatwg.org/#redirect-status>
-fn is_redirect_status(status: StatusCode) -> bool {
+pub(crate) fn is_redirect_status(status: StatusCode) -> bool {
     matches!(
         status,
         StatusCode::MOVED_PERMANENTLY |
@@ -3389,6 +3416,8 @@ pub fn serialize_origin(origin: &ImmutableOrigin) -> headers::Origin {
             // use the port number when a default port is used.
             let port = match (scheme.as_ref(), port) {
                 ("http" | "ws", 80) | ("https" | "wss", 443) | ("ftp", 21) => None,
+                // Sanderling: extensions have none. Servers look for the address of theirs.
+                ("chrome-extension", _) => None,
                 _ => Some(*port),
             };
 
@@ -3404,7 +3433,7 @@ pub fn serialize_origin(origin: &ImmutableOrigin) -> headers::Origin {
     clippy::collapsible_match,
     reason = "The current way follows the spec more closely"
 )]
-fn append_a_request_origin_header(request: &mut Request) {
+pub(crate) fn append_a_request_origin_header(request: &mut Request) {
     // Step 1. Assert: request’s origin is not "client".
     let Origin::Origin(request_origin) = &request.origin else {
         panic!("origin cannot be \"client\" at this point in time");
@@ -3456,7 +3485,24 @@ fn append_a_request_origin_header(request: &mut Request) {
 
         // Step 4.2. Append (`Origin`, serializedOrigin) to request’s header list.
         request.headers.typed_insert(serialized_origin);
+        // Sanderling: the one that has opened the page, not the worker.
+        if let Some(passed_on) = passed_on(request) &&
+            let Some(origin) = &passed_on.origin
+        {
+            let origin = HeaderValue::from_bytes(origin);
+            let origin = origin.unwrap_or(HeaderValue::from_static("null"));
+            request.headers.insert(header::ORIGIN, origin);
+        }
     }
+}
+
+/// Added for Sanderling: what is known of the page whose request a service worker passes on. A page's
+/// process could make it up, so it only counts for the server of its own origin.
+fn passed_on(request: &Request) -> Option<PassedOn> {
+    let is_own = matches!(&request.origin, Origin::Origin(own) if
+        request.url_list.iter().all(|url| url.origin() == *own));
+    let passed_on = request.passed_on.as_ref()?;
+    (is_own && request.mode == RequestMode::SameOrigin).then(|| (**passed_on).clone())
 }
 
 /// <https://w3c.github.io/webappsec-fetch-metadata/#abstract-opdef-append-the-fetch-metadata-headers-for-a-request>
@@ -3546,14 +3592,17 @@ fn set_the_sec_fetch_mode_header(r: &mut Request) {
 
     // Step 2. Let header be a Structured Header whose value is a token.
     // Step 3. Set header’s value to r’s mode.
-    let header = &r.mode;
+    let header = match passed_on(r) {
+        Some(_) => &RequestMode::Navigate,
+        None => &r.mode,
+    };
 
     // Step 4. Set a structured field value `Sec-Fetch-Mode`/header in r’s header list.
     r.headers.typed_insert(SecFetchMode::from(header));
 }
 
 /// <https://w3c.github.io/webappsec-fetch-metadata/#abstract-opdef-set-site>
-fn set_the_sec_fetch_site_header(r: &mut Request) {
+pub(crate) fn set_the_sec_fetch_site_header(r: &mut Request) {
     // The webappsec spec seems to have a similar issue as
     // https://github.com/whatwg/fetch/issues/1773
     let Origin::Origin(request_origin) = &r.origin else {
@@ -3602,6 +3651,11 @@ fn set_the_sec_fetch_site_header(r: &mut Request) {
 
     // Step 6. Set a structured field value `Sec-Fetch-Site`/header in r’s header list.
     r.headers.typed_insert(header);
+    if let Some(site) = passed_on(r).and_then(|passed_on| passed_on.site) &&
+        let Ok(site) = HeaderValue::from_bytes(&site)
+    {
+        r.headers.insert("sec-fetch-site", site);
+    }
 }
 
 /// <https://w3c.github.io/webappsec-fetch-metadata/#abstract-opdef-set-user>

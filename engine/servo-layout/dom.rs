@@ -4,6 +4,8 @@
 
 use std::cell::OnceCell;
 use std::marker::PhantomData;
+use std::ops::Range;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
@@ -57,7 +59,7 @@ pub struct InnerDOMLayoutData {
 }
 
 impl InnerDOMLayoutData {
-    fn pseudo_layout_data(
+    pub(crate) fn pseudo_layout_data(
         &self,
         pseudo_element: PseudoElement,
     ) -> Option<ArcRefCell<InnerDOMLayoutData>> {
@@ -277,7 +279,7 @@ impl LayoutBox {
         }
     }
 
-    fn with_independent_formatting_context<T>(
+    pub(crate) fn with_independent_formatting_context<T>(
         &self,
         callback: impl FnOnce(&IndependentFormattingContext) -> Option<T>,
     ) -> Option<T> {
@@ -441,16 +443,25 @@ impl GenericLayoutDataTrait for DOMLayoutData {
             return false;
         }
         if let Some(LayoutBox::Text(text_run)) = &*inner.self_box.borrow() {
-            *text_run.borrow().run_data.selection.borrow_mut() = new_range;
-            text_run
-                .borrow()
-                .run_data
+            let run = text_run.borrow();
+            run.run_data.set_selection(new_range);
+            run.run_data
                 .paints_caret
                 .store(new_paints_caret, Ordering::Relaxed);
             true
         } else {
             false
         }
+    }
+
+    fn set_misspellings(&self, misspellings: Option<Arc<[Range<u32>]>>) -> bool {
+        let inner = self.0.borrow();
+        let self_box = inner.self_box.borrow();
+        let Some(LayoutBox::Text(text_run)) = &*self_box else {
+            return false;
+        };
+        text_run.borrow().run_data.set_misspellings(misspellings);
+        true
     }
 
     fn set_element_selection(&self, selected: bool) -> bool {
@@ -1077,7 +1088,33 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
                 },
                 _ => false,
             },
-            LayoutBox::TaffyItemBox(..) => false,
+            // Sanderling: incrementally rebuild grid items instead of rebuilding the whole grid
+            // container whenever a descendant inside a grid item has box damage.
+            LayoutBox::TaffyItemBox(taffy_item_box) => {
+                let mut taffy_item_box = taffy_item_box.borrow_mut();
+                let taffy_item_box = &mut *taffy_item_box;
+                match &mut taffy_item_box.taffy_level_box {
+                    TaffyItemBoxInner::InFlowBox(independent_formatting_context) => {
+                        if info.style.get_box().position.is_absolutely_positioned() ||
+                            !taffy_item_box.style.order_equals(&info.style)
+                        {
+                            return false;
+                        }
+                        independent_formatting_context.rebuild(layout_context, &info);
+                    },
+                    TaffyItemBoxInner::OutOfFlowAbsolutelyPositionedBox(positioned_box) => {
+                        if !info.style.get_box().position.is_absolutely_positioned() {
+                            return false;
+                        }
+                        positioned_box
+                            .borrow_mut()
+                            .context
+                            .rebuild(layout_context, &info);
+                    },
+                }
+                taffy_item_box.style = info.style.clone();
+                true
+            },
             LayoutBox::Text(..) => unreachable!("An element should never be a text node"),
             // Sanderling: a `<foreignObject>`. It is built together with the `<svg>`.
             LayoutBox::Widget(..) => false,

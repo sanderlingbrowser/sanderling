@@ -7,16 +7,42 @@ use script_bindings::codegen::GenericBindings::ElementBinding::ElementMethods;
 use script_bindings::codegen::GenericBindings::ShadowRootBinding::ShadowRootMethods;
 use script_bindings::codegen::InheritTypes::{ElementTypeId, HTMLElementTypeId, NodeTypeId};
 use script_bindings::inheritance::Castable;
+use script_bindings::root::DomRoot;
 use style::computed_values::visibility::T as Visibility;
 use style::values::computed::Overflow;
+use script_bindings::str::DOMString;
 use xml5ever::local_name;
 
 use crate::dom::Node;
 use crate::dom::bindings::root::UnrootedDom;
+use crate::dom::document::control_keys::is_radio_group_stop;
 use crate::dom::document::focus::FocusableAreaKind;
-use crate::dom::types::{Element, HTMLElement};
+use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
+use crate::dom::html::form_controls::input_type::InputType;
+use crate::dom::iterators::ShadowIncluding;
+use crate::dom::node::NodeTraits;
+use crate::dom::types::{Element, HTMLAreaElement, HTMLElement, HTMLImageElement};
 
 impl Element {
+    /// Sanderling: whether an image with the map of this `<area>` is on the page.
+    fn has_map_on_page(&self, cx: &mut JSContext) -> bool {
+        self.image_of_map()
+            .is_some_and(|image| image.upcast::<Element>().has_css_layout_box_deprecated(cx))
+    }
+
+    /// Sanderling: the image that has this `<area>`.
+    pub(crate) fn image_of_map(&self) -> Option<DomRoot<HTMLImageElement>> {
+        self.owner_document()
+            .upcast::<Node>()
+            .traverse_preorder(ShadowIncluding::No)
+            .filter_map(DomRoot::downcast::<HTMLImageElement>)
+            .find(|image| {
+                image.areas().is_some_and(|areas| {
+                    areas.iter().any(|area| area.upcast::<Element>() == self)
+                })
+            })
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#focusable-area>
     ///
     /// The list of focusable areas at this point in the specification is both incomplete and leaves
@@ -30,8 +56,11 @@ impl Element {
     pub(crate) fn focusable_area_kind(&self, cx: &mut JSContext) -> FocusableAreaKind {
         // Do not allow unrendered, disconnected, disabled or inert nodes to be focusable areas ever.
         let node: &Node = self.upcast();
+        // Changed for Sanderling: an area of an image map has no box of its own. It is there if its
+        // image is.
+        let is_area = self.is::<HTMLAreaElement>();
         if !node.is_connected() ||
-            !self.has_css_layout_box_deprecated(cx) ||
+            !(self.has_css_layout_box_deprecated(cx) || (is_area && self.has_map_on_page(cx))) ||
             self.is_actually_disabled() ||
             node.is_inert(cx)
         {
@@ -93,6 +122,17 @@ impl Element {
                 HTMLElementTypeId::HTMLAnchorElement,
             )) => self.has_attribute(&local_name!("href")),
 
+            // Added for Sanderling, as in other browsers.
+            NodeTypeId::Element(ElementTypeId::HTMLElement(
+                HTMLElementTypeId::HTMLAreaElement,
+            )) => self.has_attribute(&local_name!("href")),
+            NodeTypeId::Element(ElementTypeId::SVGElement(..))
+                if *self.local_name() == local_name!("a") =>
+            {
+                self.has_attribute(&local_name!("href")) ||
+                    self.HasAttribute(DOMString::from("xlink:href"))
+            },
+
             // >  - input elements whose type attribute are not in the Hidden state
             // >  - button elements
             // >  - select elements
@@ -136,7 +176,10 @@ impl Element {
                     self.ScrollWidth(cx) > self.ClientWidth(cx)) ||
                     (matches!(axes_overflow.y, Overflow::Auto | Overflow::Scroll) &&
                         self.ScrollHeight(cx) > self.ClientHeight(cx))
-            })
+            }) &&
+            // Changed for Sanderling: as in Chromium, an area with something to focus in it can be
+            // scrolled from there, and is no stop of its own.
+            !self.has_sequentially_focusable_descendant(cx)
         {
             return FocusableAreaKind::Sequential;
         }
@@ -153,8 +196,26 @@ impl Element {
 
     /// <https://html.spec.whatwg.org/multipage/#sequentially-focusable>.
     pub(crate) fn is_sequentially_focusable(&self, cx: &mut JSContext) -> bool {
+        // Changed for Sanderling: Tab stops once in a group of radio buttons.
         self.focusable_area_kind(cx)
-            .contains(FocusableAreaKind::Sequential)
+            .contains(FocusableAreaKind::Sequential) &&
+            self.downcast::<HTMLInputElement>().is_none_or(|input| {
+                !matches!(*input.input_type(), InputType::Radio(_)) ||
+                    is_radio_group_stop(cx, input)
+            })
+    }
+
+    /// Sanderling: whether Tab stops at anything inside of this.
+    fn has_sequentially_focusable_descendant(&self, cx: &mut JSContext) -> bool {
+        self.upcast::<Node>()
+            .traverse_preorder(ShadowIncluding::Yes)
+            .skip(1)
+            .filter_map(DomRoot::downcast::<Element>)
+            .any(|element| {
+                element
+                    .focusable_area_kind(cx)
+                    .contains(FocusableAreaKind::Sequential)
+            })
     }
 
     /// Sanderling: whether the focus can be in the document of this `<iframe>`. As in Chromium, a

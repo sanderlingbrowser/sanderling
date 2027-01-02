@@ -13,8 +13,8 @@ use sanderling_store::{Store, earlier as earlier_files};
 use servo_base::threadpool::ThreadPool;
 use storage_traits::indexeddb::{
     AsyncOperation, AsyncReadOnlyOperation, AsyncReadWriteOperation, AsyncSchemaOperation,
-    BackendError, BackendResult, CreateObjectResult, IndexKeys, IndexedDBIndex, IndexedDBKeyRange,
-    IndexedDBKeyType, IndexedDBRecord, IndexedDBTxnMode, KeyPath, PutItemResult,
+    BackendError, BackendResult, CreateObjectResult, CursorDirection, CursorStep, IndexKeys,
+    IndexedDBIndex, IndexedDBKeyRange, IndexedDBKeyType, IndexedDBRecord, IndexedDBTxnMode, KeyPath, PutItemResult,
 };
 
 use crate::indexeddb::engines::{KvsEngine, KvsOperation, KvsTransaction};
@@ -516,10 +516,26 @@ impl RedbEngine {
                 None => Source::Store(store.id),
             })
         };
-        let find = |index: Option<String>, range: &IndexedDBKeyRange, count, with_data| {
+        let find_all = |index: Option<String>,
+                        range: &IndexedDBKeyRange,
+                        count: Option<u32>,
+                        direction,
+                        with_data| {
+            let from = CursorStep::from_the_end(direction);
+            let count = count.unwrap_or(0);
             source(index.as_deref())
-                .and_then(|source| select(tables, source, range, None, count, with_data))
+                .and_then(|source| select(tables, source, range, Some(&from), count, with_data))
                 .map_err(backend_error_from_store_error)
+        };
+        let find = |index, range: &IndexedDBKeyRange, with_data| {
+            find_all(index, range, Some(1), CursorDirection::Next, with_data)
+        };
+        let to_record = |found: Found| {
+            Ok(IndexedDBRecord {
+                key: decode_key(&found.key)?,
+                primary_key: decode_key(&found.primary_key)?,
+                value: found.data,
+            })
         };
         match operation {
             AsyncReadOnlyOperation::GetItem {
@@ -528,7 +544,7 @@ impl RedbEngine {
                 key_range,
             } => {
                 let _ = callback.send(
-                    find(index, &key_range, 1, true)
+                    find(index, &key_range, true)
                         .map(|found| found.into_iter().next().map(|found| found.data)),
                 );
             },
@@ -537,7 +553,7 @@ impl RedbEngine {
                 index,
                 key_range,
             } => {
-                let _ = callback.send(find(index, &key_range, 1, false).and_then(|found| {
+                let _ = callback.send(find(index, &key_range, false).and_then(|found| {
                     found
                         .first()
                         .map(|found| decode_key(&found.primary_key))
@@ -549,26 +565,38 @@ impl RedbEngine {
                 index,
                 key_range,
                 count,
+                direction,
             } => {
-                let _ = callback.send(find(index, &key_range, count.unwrap_or(0), false).and_then(
-                    |found| {
-                        found
-                            .iter()
-                            .map(|found| decode_key(&found.primary_key))
-                            .collect()
-                    },
-                ));
+                let found = find_all(index, &key_range, count, direction, false);
+                let _ = callback.send(found.and_then(|found| {
+                    found
+                        .iter()
+                        .map(|found| decode_key(&found.primary_key))
+                        .collect()
+                }));
             },
             AsyncReadOnlyOperation::GetAllItems {
                 callback,
                 index,
                 key_range,
                 count,
+                direction,
             } => {
                 let _ = callback.send(
-                    find(index, &key_range, count.unwrap_or(0), true)
+                    find_all(index, &key_range, count, direction, true)
                         .map(|found| found.into_iter().map(|found| found.data).collect()),
                 );
+            },
+            AsyncReadOnlyOperation::GetAllRecords {
+                callback,
+                index,
+                key_range,
+                count,
+                direction,
+            } => {
+                let found = find_all(index, &key_range, count, direction, true);
+                let _ = callback
+                    .send(found.and_then(|found| found.into_iter().map(to_record).collect()));
             },
             AsyncReadOnlyOperation::Count {
                 callback,
@@ -599,13 +627,6 @@ impl RedbEngine {
                         )
                     })
                     .map_err(backend_error_from_store_error);
-                let to_record = |found: Found| {
-                    Ok(IndexedDBRecord {
-                        key: decode_key(&found.key)?,
-                        primary_key: decode_key(&found.primary_key)?,
-                        value: found.data,
-                    })
-                };
                 let _ = callback
                     .send(found.and_then(|found| found.into_iter().map(to_record).collect()));
             },
@@ -1592,6 +1613,7 @@ mod tests {
                                 false,
                             ),
                             count: None,
+                            direction: storage_traits::indexeddb::CursorDirection::Next,
                         }),
                     },
                     KvsOperation {

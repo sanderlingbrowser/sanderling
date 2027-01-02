@@ -94,7 +94,7 @@ impl FetchResponseListener for FaviconFetchContext {
     ) {
         self.image_cache.notify_pending_response(
             self.id,
-            FetchResponseMsg::ProcessResponseChunk(request_id, chunk),
+            FetchResponseMsg::ProcessResponseChunk(request_id, chunk.into()),
         );
     }
 
@@ -149,7 +149,10 @@ impl ResourceTimingListener for FaviconFetchContext {
 impl Document {
     /// Added for Sanderling: fetches only the icon that suits a tab best, the last of equals.
     pub(crate) fn fetch_best_favicon(&self) {
-        if !self.window().is_top_level() || !self.ever_had_favicon_link() {
+        if !self.has_browsing_context() ||
+            !self.window().is_top_level() ||
+            !self.ever_had_favicon_link()
+        {
             return;
         }
         let best = self
@@ -203,7 +206,7 @@ impl Document {
                 let size = DeviceIntSize::new(250, 250);
 
                 let image_cache = window.image_cache();
-                match image_cache.rasterize_vector_image(vector_image.id, size, None) {
+                match image_cache.rasterize_vector_image(vector_image.id, size, 1., None) {
                     RasterizationResult::Image(raster_image) => {
                         send_rasterized_favicon_to_embedder(&raster_image);
                     },

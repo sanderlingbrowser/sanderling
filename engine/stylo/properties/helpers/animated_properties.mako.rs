@@ -29,7 +29,7 @@ use crate::FxHashMap;
 use super::ComputedValues;
 #[cfg(feature = "servo")] use crate::context::SharedStyleContext;
 use crate::derives::*;
-use crate::properties::OwnedPropertyDeclarationId;
+use crate::properties::{LonghandIdSet, OwnedPropertyDeclarationId};
 use crate::dom::AttributeTracker;
 use crate::values::animated::{Animate, Procedure, ToAnimatedValue, ToAnimatedZero};
 use crate::values::animated::effects::AnimatedFilter;
@@ -439,6 +439,25 @@ impl AnimationValue {
             % endfor
             _ => false,
         }
+    }
+
+    /// Sanderling: all the longhands for which [`Self::is_different_for`] says so. Two styles share
+    /// most of their structs, and what is in a shared one needs no comparing.
+    pub fn different_longhands(before: &ComputedValues, after: &ComputedValues) -> LonghandIdSet {
+        let mut different = LonghandIdSet::new();
+        % for style_struct in data.active_style_structs():
+        <% compared_here = [p for p in style_struct.longhands if p.animatable and not p.logical] %>
+        % if compared_here:
+        if !std::ptr::eq(before.get_${style_struct.name_lower}(), after.get_${style_struct.name_lower}()) {
+            % for prop in compared_here:
+            if !before.${prop.ident}_equals(after) {
+                different.insert(LonghandId::${prop.camel_case});
+            }
+            % endfor
+        }
+        % endif
+        % endfor
+        different
     }
 
     /// Get an AnimationValue for an declaration id from a given computed values.

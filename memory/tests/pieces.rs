@@ -9,7 +9,10 @@ use sanderling_memory::{Allocator, collect};
 #[global_allocator]
 static ALLOCATOR: Allocator = Allocator;
 
-const PAGE: usize = 4 << 10;
+/// How large the system's pages are. On ARM, that is not the same everywhere.
+fn page() -> usize {
+    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
+}
 
 fn make(layout: Layout, mark: u8) -> *mut u8 {
     let block = unsafe { ALLOCATOR.alloc(layout) };
@@ -23,13 +26,14 @@ fn check(block: *mut u8, size: usize, mark: u8) {
 }
 
 fn resident(pages: &[usize]) -> usize {
-    let is_there = |page: &&usize| {
+    let page = page();
+    let is_there = |index: &&usize| {
         let mut state = 0;
-        let start = std::ptr::without_provenance_mut(**page * PAGE);
-        assert_eq!(unsafe { libc::mincore(start, PAGE, &mut state) }, 0);
+        let start = std::ptr::without_provenance_mut(**index * page);
+        assert_eq!(unsafe { libc::mincore(start, page, &mut state) }, 0);
         state & 1 != 0
     };
-    pages.iter().filter(is_there).count() * PAGE
+    pages.iter().filter(is_there).count() * page
 }
 
 #[test]
@@ -42,7 +46,7 @@ fn what_lies_between_blocks_goes_back() {
         let every = (256 << 10) / size + 1;
         let mut blocks: Vec<_> = (0..count).map(|_| make(layout, 1)).collect();
         let mut kept = Vec::with_capacity(count / every + 1);
-        let reached = |block: &*mut u8| block.addr() / PAGE..=(block.addr() + size - 1) / PAGE;
+        let reached = |block: &*mut u8| block.addr() / page()..=(block.addr() + size - 1) / page();
         let mut pages: Vec<_> = blocks.iter().flat_map(reached).collect();
         pages.sort_unstable();
         pages.dedup();
@@ -57,8 +61,9 @@ fn what_lies_between_blocks_goes_back() {
         for _ in 0..2 {
             collect();
             let left = resident(&pages);
-            // Each keeps the pieces that it lies in, of up to 16 KiB.
-            let most = kept.len() * (size + (32 << 10)) + (256 << 10);
+            // Each keeps the pieces that it lies in, of up to 16 KiB, or more if pages are larger.
+            let around = 2 * page().max(16 << 10);
+            let most = kept.len() * (size + around) + (256 << 10);
             assert!(left < most, "{left} bytes stay for blocks of {size}");
         }
         // All of it can be used again, and nothing lies on what was kept.

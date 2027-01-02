@@ -25,7 +25,7 @@ use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use servo_arc::Arc;
 use std::fmt::{self, Write};
 use style_traits::{
-    CssStringWriter, CssWriter, ParseError, PropertyInheritsParseError, PropertySyntaxParseError,
+    CssStringWriter, CssWriter, ParseError, PropertyInheritsParseError,
     StyleParseErrorKind, ToCss,
 };
 use to_shmem::{SharedMemoryBuilder, ToShmem};
@@ -49,8 +49,6 @@ pub fn parse_property_block(
         descriptors: &mut descriptors,
     };
     let iter = RuleBodyParser::new(input, &mut parser);
-    let mut syntax_err = None;
-    let mut inherits_err = None;
     for declaration in iter {
         if !context.error_reporting_enabled() {
             continue;
@@ -61,14 +59,12 @@ pub fn parse_property_block(
                 // returns failure when consume a syntax definition is called on
                 // it), the descriptor is invalid and must be ignored.
                 ParseErrorKind::Custom(StyleParseErrorKind::PropertySyntaxField(_)) => {
-                    syntax_err = Some(error.clone());
                     ContextualParseError::UnsupportedValue(slice, error)
                 },
 
                 // If the provided string is not a valid inherits string,
                 // the descriptor is invalid and must be ignored.
                 ParseErrorKind::Custom(StyleParseErrorKind::PropertyInheritsField(_)) => {
-                    inherits_err = Some(error.clone());
                     ContextualParseError::UnsupportedValue(slice, error)
                 },
 
@@ -80,50 +76,23 @@ pub fn parse_property_block(
         }
     }
 
-    // https://drafts.css-houdini.org/css-properties-values-api-1/#the-syntax-descriptor:
-    //
-    //     The syntax descriptor is required for the @property rule to be valid; if it’s
-    //     missing, the @property rule is invalid.
-    let Some(ref syntax) = descriptors.syntax else {
-        return Err(if let Some(err) = syntax_err {
-            err
-        } else {
-            let err = ParseError::custom(StyleParseErrorKind::PropertySyntaxField(
-                PropertySyntaxParseError::NoSyntax,
-            ));
-            context.log_css_error(
-                source_location,
-                ContextualParseError::UnsupportedValue("", err.clone()),
-            );
-            err
-        });
-    };
+    // Sanderling: as in the newest specification, `syntax` is `*` and `inherits` is `true` if they
+    // are missing or not valid.
+    // https://drafts.css-houdini.org/css-properties-values-api-1/#the-syntax-descriptor
+    let syntax = descriptors
+        .syntax
+        .get_or_insert_with(SyntaxDescriptor::universal)
+        .clone();
+    descriptors.inherits.get_or_insert(Inherits::True);
 
-    // https://drafts.css-houdini.org/css-properties-values-api-1/#inherits-descriptor:
-    //
-    //     The inherits descriptor is required for the @property rule to be valid; if it’s
-    //     missing, the @property rule is invalid.
-    if descriptors.inherits.is_none() {
-        return Err(if let Some(err) = inherits_err {
-            err
-        } else {
-            let err = ParseError::custom(StyleParseErrorKind::PropertyInheritsField(
-                PropertyInheritsParseError::NoInherits,
-            ));
-            context.log_css_error(
-                source_location,
-                ContextualParseError::UnsupportedValue("", err.clone()),
-            );
-            err
-        });
-    };
-
-    if PropertyRegistration::validate_initial_value(
-        PropertyIdRef::from(&name.0),
-        syntax,
-        descriptors.initial_value.as_deref(),
-    )
-    .is_err()
+    // Without an initial value, the property has the guaranteed-invalid value.
+    if descriptors.initial_value.is_some()
+        && PropertyRegistration::validate_initial_value(
+            PropertyIdRef::from(&name.0),
+            &syntax,
+            descriptors.initial_value.as_deref(),
+        )
+        .is_err()
     {
         return Err(ParseError::from_basic_kind(
             BasicParseErrorKind::AtRuleBodyInvalid,

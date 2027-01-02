@@ -9,16 +9,25 @@ use html5ever::{LocalName, Prefix};
 use js::rust::HandleObject;
 use stylo_dom::ElementState;
 
+use crate::dom::bindings::codegen::Bindings::SVGFilterElementBinding::SVGFilterElementMethods;
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::document::Document;
 use crate::dom::node::Node;
 use crate::dom::node::virtualmethods::VirtualMethods;
+use crate::dom::svg::svganimatedenumeration::{SVGAnimatedEnumeration, svg_enumeration_attributes};
+use crate::dom::svg::svganimatedlength::{SVGAnimatedLength, svg_length_attributes};
 use crate::dom::svg::svgelement::SVGElement;
 
 #[dom_struct]
 pub(crate) struct SVGFilterElement {
     svgelement: SVGElement,
+    x: MutNullableDom<SVGAnimatedLength>,
+    y: MutNullableDom<SVGAnimatedLength>,
+    width: MutNullableDom<SVGAnimatedLength>,
+    height: MutNullableDom<SVGAnimatedLength>,
+    filter_units: MutNullableDom<SVGAnimatedEnumeration>,
+    primitive_units: MutNullableDom<SVGAnimatedEnumeration>,
 }
 
 impl SVGFilterElement {
@@ -34,6 +43,12 @@ impl SVGFilterElement {
                 prefix,
                 document,
             ),
+            x: Default::default(),
+            y: Default::default(),
+            width: Default::default(),
+            height: Default::default(),
+            filter_units: Default::default(),
+            primitive_units: Default::default(),
         }
     }
 
@@ -50,6 +65,20 @@ impl SVGFilterElement {
             document,
             proto,
         )
+    }
+}
+
+impl SVGFilterElementMethods<crate::DomTypeHolder> for SVGFilterElement {
+    svg_length_attributes! {
+        X => x, Horizontal, "-10%", "x";
+        Y => y, Vertical, "-10%", "y";
+        Width => width, Horizontal, "120%", "width";
+        Height => height, Vertical, "120%", "height";
+    }
+
+    svg_enumeration_attributes! {
+        FilterUnits => filter_units, "filterUnits", UNIT_TYPES, 2;
+        PrimitiveUnits => primitive_units, "primitiveUnits", UNIT_TYPES, 1;
     }
 }
 

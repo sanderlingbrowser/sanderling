@@ -2,28 +2,47 @@
 
 use std::ops::Range;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex, MutexGuard, Once};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use sanderling_media::{Host, MediaPlayer, MediaSource, Type, parser, use_host};
-use servo_base::generic_channel::GenericCallback;
+use sanderling_media::encode::{
+    AudioSettings, Layout, RawPicture, VideoSettings, audio_encoder, can_encode, video_encoder,
+};
+use sanderling_media::{
+    Codec, Host, LiveAudio, LiveVideo, MediaPlayer, MediaSource, Sound, StartDecoders, Type, parser,
+    use_host,
+};
+use servo_base::generic_channel::{GenericCallback, GenericSharedMemory};
 use servo_config::opts;
 use servo_malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use servo_media_player::metadata::Metadata;
 use servo_media_player::video::{VideoFrame, VideoFrameRenderer};
 use servo_media_player::{PlaybackState, Player, PlayerError, PlayerEvent};
 
+#[path = "start/mod.rs"]
+mod start;
+
+fn use_channels_between_processes() {
+    opts::initialize_options(opts::Opts { force_ipc: true, ..Default::default() });
+}
+
 /// The same tests also run with the decoders where pages in processes of their own have them, see
-/// `host.rs`.
+/// `host.rs` and `apart.rs`.
 fn prepare() {
     static HOST: Once = Once::new();
     HOST.call_once(|| {
-        if module_path!().starts_with("host") {
-            opts::initialize_options(opts::Opts { force_ipc: true, ..Default::default() });
-            use_host(Host::new().unwrap());
-        }
+        start::show_warnings();
+        let start: Option<StartDecoders> = match module_path!().split("::").next() {
+            Some("host") => None,
+            Some("apart") => Some(Box::new(start::start)),
+            _ => return,
+        };
+        use_channels_between_processes();
+        use_host(Host::new(start, sanderling_media::capture::Pages::default()).unwrap());
     });
 }
 
@@ -33,29 +52,54 @@ fn alone() -> MutexGuard<'static, ()> {
     RUNNING.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-/// The virtual Macs of GitHub wake programs late, whatever they ask for: 10 ms take about 30.
-/// Pictures cannot be in time there. Everywhere else they have to be.
-fn waits_end_late() -> bool {
-    if !cfg!(target_os = "macos") {
-        return false;
+/// The virtual Macs of GitHub wake programs late, whatever they ask for: 10 ms take about 30, and
+/// 40 ms up to 200. Pictures cannot be in time there. Everywhere else they have to be.
+///
+/// That comes and goes from one second to the next, so this looks while a film plays.
+struct Waits(Arc<AtomicBool>, Option<JoinHandle<Vec<Duration>>>);
+
+impl Waits {
+    fn watch() -> Self {
+        let ended = Arc::new(AtomicBool::new(false));
+        let watcher = cfg!(target_os = "macos").then(|| {
+            let ended = ended.clone();
+            std::thread::spawn(move || {
+                let mut times = Vec::new();
+                while !ended.load(Ordering::Relaxed) {
+                    let start = Instant::now();
+                    std::thread::sleep(Duration::from_millis(10));
+                    times.push(start.elapsed());
+                }
+                times
+            })
+        });
+        Self(ended, watcher)
     }
-    let mut times: Vec<_> = (0..15)
-        .map(|_| {
-            let start = Instant::now();
-            std::thread::sleep(Duration::from_millis(10));
-            start.elapsed()
-        })
-        .collect();
-    times.sort();
-    let late = times[7] > Duration::from_millis(20);
-    if late {
-        println!("This Mac waits {:?} instead of 10 ms: no limits on lateness", times[7]);
+
+    /// Whether more than one wait in ten took twice as long as it should.
+    fn end_late(self) -> bool {
+        self.0.store(true, Ordering::Relaxed);
+        let times = self.1.map_or(Vec::new(), |watcher| watcher.join().unwrap());
+        let late = times
+            .iter()
+            .filter(|time| **time > Duration::from_millis(20))
+            .count();
+        if late * 10 <= times.len() {
+            return false;
+        }
+        println!(
+            "{late} of {} waits ended late: no limits on lateness",
+            times.len()
+        );
+        true
     }
-    late
 }
 
 fn read(name: &str) -> Vec<u8> {
-    std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/files").join(name)).unwrap()
+    // The program can also be tried on another computer, with the files beside it.
+    let beside = std::env::current_exe().unwrap().with_file_name("files").join(name);
+    let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/files").join(name);
+    std::fs::read(beside).or_else(|_| std::fs::read(here)).unwrap()
 }
 
 /// Everywhere but on some Macs.
@@ -63,6 +107,26 @@ fn has_vp9() -> bool {
     let has = Type::parse("video/webm; codecs=vp9").can_append();
     assert!(has || cfg!(target_os = "macos"), "no decoder for VP9");
     has
+}
+
+#[test]
+pub fn newer_kinds_of_video() {
+    let _alone = alone();
+    // Without sound, for computers that somebody is using.
+    for (name, kind) in [("vp9.webm", "vp9"), ("av1.mp4", "av01.0.00M.08")] {
+        let container = if name.ends_with("mp4") { "video/mp4" } else { "video/webm" };
+        if !Type::parse(&format!("{container}; codecs=\"{kind}\"")).can_append() {
+            println!("NO DECODER for {kind}");
+            continue;
+        }
+        let mut element = Element::new(None, read(name), true);
+        element.until("being ready", |element| element.ready);
+        element.player.play().unwrap();
+        element.until("the end", |element| element.ended);
+        let (frames, late) = element.player.frame_counts();
+        println!("{kind}: {frames} pictures, {late} late, {} shown", element.frames());
+        assert!(frames > 30, "{frames} pictures of {name}");
+    }
 }
 
 /// The size of each frame, and how bright it is on average.
@@ -113,7 +177,7 @@ impl Element {
         .unwrap();
         let screen = Screen::default();
         let renderer = Arc::new(Mutex::new(screen.clone()));
-        let player = MediaPlayer::new(source, events_to, Some(renderer));
+        let player = MediaPlayer::new(None, source, events_to, Some(renderer));
         player.set_seekable(ranges).unwrap();
         player.set_input_size(data.len() as u64).unwrap();
         Self {
@@ -201,7 +265,6 @@ impl Element {
 #[test]
 fn files() {
     let _alone = alone();
-    let waits_late = waits_end_late();
     for (name, ranges) in [("index-first.mp4", true), ("index-last.mp4", false), ("absolute.mp4", true)] {
         let mut element = Element::new(None, read(name), ranges);
         element.until("being ready", |element| element.ready);
@@ -211,11 +274,14 @@ fn files() {
         assert!(name == "absolute.mp4" || (element.duration() - 6.0).abs() < 0.1);
         assert_eq!(element.frames(), 1, "the first picture shows before playing");
 
+        let waits = Waits::watch();
         let start = Instant::now();
         element.player.play().unwrap();
         element.until("a second", |element| element.position >= 1.0);
         let time = start.elapsed().as_secs_f64();
-        assert!((0.8..1.6).contains(&time), "a second took {time}");
+        let waits_late = waits.end_late();
+        let longest = if waits_late { 3.0 } else { 1.6 };
+        assert!((0.8..longest).contains(&time), "a second took {time}");
         let (frames, late) = element.player.frame_counts();
         assert!((20..32).contains(&frames), "{frames} pictures, {late} late");
         let shown = element.frames();
@@ -289,12 +355,13 @@ fn after_waiting() {
     wait(&mut element, 1300);
     assert_eq!(element.frames(), 1);
     element.player.set_playback_rate(3.0).unwrap();
+    let waits = Waits::watch();
     element.player.play().unwrap();
     element.until("the end", |element| element.ended);
     element.until("the last picture", |element| element.player.frame_counts().0 >= 148);
     let (frames, late) = element.player.frame_counts();
     assert!((148..=150).contains(&frames), "{frames} pictures, {late} late");
-    assert!(late < 40 || waits_end_late(), "{late} late");
+    assert!(late < 40 || waits.end_late(), "{late} late");
 
     wait(&mut element, 2300);
     element.seek(5.9);
@@ -480,11 +547,130 @@ fn kinds() {
     assert_eq!(probably("video/webm; codecs=vp9"), has_vp9());
     assert!(probably("audio/webm;codecs=\"opus\""));
     assert!(!probably("video/mp4"));
-    assert!(!probably("video/mp4; codecs=\"hvc1.1.6.L93.B0\""));
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
+        assert!(probably("video/mp4; codecs=\"hvc1.1.6.L93.B0\""));
+    }
+    assert!(!probably("video/mp4; codecs=\"hvc1.2.4.L93.B0\""));
+    assert!(!probably("video/webm; codecs=\"hvc1.1.6.L93.B0\""));
     // More than eight bits, which would have to be drawn in another way.
     assert!(!probably("video/webm; codecs=\"vp09.02.51.10.01.09.16.09.00\""));
     assert!(!probably("audio/mp4; codecs=\"avc1.4d401f\""));
     let long = Type::parse("video/webm; codecs=\"vp09.00.51.08.01.01.01.01.00\"; width=99");
     assert_eq!(long.can_append(), has_vp9());
     assert!(!Type::parse("audio/mpeg").can_append());
+}
+
+/// Nobody notices that a graphics card fails in the middle of a film.
+#[test]
+#[cfg(target_os = "linux")]
+fn on_a_card() {
+    let _alone = alone();
+    let (_, module) = module_path!().split_once("::").unwrap_or_default();
+    let test = [module, "film_on_a_card"].join("::");
+    for fault in ["", "60"] {
+        start::card::run(test.trim_start_matches(':'), fault);
+    }
+}
+
+/// Does nothing unless it was started by [`on_a_card`].
+#[test]
+#[cfg(target_os = "linux")]
+fn film_on_a_card() {
+    let Some(fault) = start::card::fault() else {
+        return;
+    };
+    let mut element = Element::file("large.frag.mp4");
+    element.until("being ready", |element| element.ready);
+    element.player.set_playback_rate(2.0).unwrap();
+    element.player.play().unwrap();
+    element.until("the end", |element| element.ended);
+    element.until("the last picture", |element| element.player.frame_counts().0 >= 149);
+    // All of them, and no more: the ones around the failure come once.
+    assert!((149..=150).contains(&element.player.frame_counts().0));
+
+    // The card paints everything in the same brightness.
+    let screen = element.screen.0.lock().unwrap();
+    let painted: Vec<bool> = screen.iter().map(|(.., bright)| *bright == 150.0).collect();
+    let mut changes = painted.clone();
+    changes.dedup();
+    let video = Type::parse("video/mp4; codecs=\"avc1.4d401f\"");
+    let stream = sanderling_media::Stream { width: 1920, height: 1080, bitrate: 5_000_000, rate: 60.0 };
+    let playing = video.playing(Some(stream), true);
+    assert!(playing.supported && playing.smooth && playing.power_efficient);
+    match fault.as_str() {
+        "" => assert_eq!(changes, [true]),
+        _ => {
+            assert_eq!(changes, [true, false]);
+            let count = painted.iter().filter(|painted| **painted).count();
+            assert!((30..=61).contains(&count), "{count}");
+        },
+    }
+    drop(screen);
+
+    // The settings count from the next film on, also when another process decodes.
+    sanderling_media::set_hardware_decoding(false);
+    let mut element = Element::file("large.frag.mp4");
+    element.until("a picture", |element| element.frames() > 0);
+    assert_ne!(element.screen.0.lock().unwrap()[0].2, 150.0);
+    println!("saw it all");
+}
+
+/// Both ends of a call: what the page's side of it sends and gets.
+#[test]
+fn a_call() {
+    prepare();
+    let _alone = alone();
+    assert!(can_encode(Codec::Vp8) && can_encode(Codec::Opus) && !can_encode(Codec::Vp9));
+    for codec in [Codec::Vp8, Codec::H264] {
+        if !can_encode(codec) {
+            println!("No encoder for {codec:?} here");
+            continue;
+        }
+        let mut settings =
+            VideoSettings { codec, bitrate: 400_000, frame_rate: 30, scale_down: 1.0, by_processor: false };
+        let mut encoder = video_encoder(&settings).unwrap();
+        let mut decoder = LiveVideo::new(codec, false).unwrap();
+        for at in 0..60 {
+            if at == 30 {
+                (settings.scale_down, settings.bitrate) = (2.0, 100_000);
+                encoder.set(&settings).unwrap();
+            }
+            let mut pixels = vec![128; Layout::Nv12.size(320, 240)];
+            pixels[..320 * 240].fill(60 + at as u8 * 2);
+            let pixels = GenericSharedMemory::from_vec(pixels);
+            let picture = RawPicture { pts: at * 33_333, width: 320, height: 240, layout: Layout::Nv12, pixels };
+            let (mut encoded, mut decoded) = (Vec::new(), Vec::new());
+            encoder.encode(&picture, false, &mut encoded).unwrap();
+            assert_eq!(encoded.len(), 1);
+            assert_eq!(encoded[0].key, at % 30 == 0);
+            decoder.decode(&encoded[0].data, encoded[0].pts, &mut decoded).unwrap();
+            assert_eq!(decoded.len(), 1, "{codec:?} at {at} came late");
+            let size = if at < 30 { (320, 240) } else { (160, 120) };
+            assert_eq!((decoded[0].width, decoded[0].height), size);
+            assert_eq!(decoded[0].pts, at * 33_333);
+            let bright = decoded[0].pixels[size.0 as usize * 50 + 70];
+            assert!(bright.abs_diff(60 + at as u8 * 2) <= 3, "{bright} at {at}");
+        }
+        let small = GenericSharedMemory::from_vec(vec![0; 10]);
+        let bad = RawPicture { pts: 0, width: 320, height: 240, layout: Layout::Bgra, pixels: small };
+        assert!(encoder.encode(&bad, false, &mut Vec::new()).is_err());
+    }
+    let settings =
+        AudioSettings { channels: 2, bitrate: 64_000, speech: false, fec: false, loss: 0, dtx: false };
+    let mut encoder = audio_encoder(&settings).unwrap();
+    let mut decoder = LiveAudio::new(2).unwrap();
+    let mut sound = Sound::default();
+    for at in 0..50 {
+        let wave = |at: usize| (at as f32 * 0.06).sin() * 0.5;
+        let samples: Vec<f32> = (at * 960..(at + 1) * 960).flat_map(|at| [wave(at); 2]).collect();
+        let packet = encoder.encode(&samples).unwrap().unwrap();
+        match at % 10 {
+            9 => decoder.conceal(20_000, None, &mut sound).unwrap(),
+            _ => decoder.decode(&packet, &mut sound).unwrap(),
+        }
+        assert_eq!((sound.samples.len(), sound.rate, sound.channels), (1920, 48_000, 2));
+        let power = sound.samples.iter().map(|value| value * value).sum::<f32>() / 1920.0;
+        assert!(at == 0 || (0.08..0.16).contains(&power), "{power} at {at}");
+    }
+    assert!(encoder.encode(&[0.0; 3]).is_err());
 }

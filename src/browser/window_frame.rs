@@ -8,6 +8,7 @@ use winit::dpi::PhysicalPosition;
 use winit::event::{ElementState, MouseButton};
 use winit::window::ResizeDirection;
 
+use super::leaving::Leaving;
 use super::{Browser, DOUBLE_CLICK};
 use crate::strip::{self, Target};
 
@@ -80,11 +81,11 @@ impl Browser {
         }
     }
 
-    fn use_window_button(&mut self, target: Target) {
+    pub(super) fn use_window_button(&mut self, target: Target) {
         match target {
             Target::Minimize => self.window.set_minimized(true),
             Target::Maximize => self.toggle_maximized(),
-            Target::CloseWindow => self.is_closing = true,
+            Target::CloseWindow => self.leave(Leaving::Window),
             _ => {}
         }
     }
@@ -212,7 +213,7 @@ impl Browser {
     }
 }
 
-fn is_window_button(target: Target) -> bool {
+pub(super) fn is_window_button(target: Target) -> bool {
     matches!(
         target,
         Target::Minimize | Target::Maximize | Target::CloseWindow

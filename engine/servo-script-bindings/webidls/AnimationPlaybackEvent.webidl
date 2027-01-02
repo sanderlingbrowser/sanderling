@@ -7,11 +7,11 @@
 [Exposed=Window, Pref="dom_web_animations_enabled"]
 interface AnimationPlaybackEvent : Event {
   constructor(DOMString type, optional AnimationPlaybackEventInit eventInitDict = {});
-  readonly attribute double? currentTime;
-  readonly attribute double? timelineTime;
+  readonly attribute CSSNumberish? currentTime;
+  readonly attribute CSSNumberish? timelineTime;
 };
 
 dictionary AnimationPlaybackEventInit : EventInit {
-  double? currentTime = null;
-  double? timelineTime = null;
+  CSSNumberish? currentTime = null;
+  CSSNumberish? timelineTime = null;
 };

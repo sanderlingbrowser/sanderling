@@ -26,7 +26,7 @@ use tower::Service;
 use url::{Position, Url};
 
 use crate::async_runtime::{spawn_task, spawn_task_with_handle};
-use crate::connector::{Clients, InstrumentedConnector, InstrumentedStream, ProxyConnector};
+use crate::connector::{InstrumentedConnector, InstrumentedStream, Network, ProxyConnector};
 use crate::proxy::{self, Choice, Routes};
 
 type HttpsConnector = InstrumentedConnector<ProxyConnector>;
@@ -51,9 +51,9 @@ const IDLE: Duration = Duration::from_secs(90);
 const COMPANIONS: [(&str, &str); 1] = [("fonts.googleapis.com", "https://fonts.gstatic.com")];
 
 /// The connections for everything but private pages.
-static PUBLIC: OnceLock<Arc<Clients>> = OnceLock::new();
+static PUBLIC: OnceLock<Arc<Network>> = OnceLock::new();
 
-pub(crate) fn make_public(clients: &Arc<Clients>) {
+pub(crate) fn make_public(clients: &Arc<Network>) {
     let _ = PUBLIC.set(clients.clone());
 }
 
@@ -62,6 +62,7 @@ pub(crate) fn make_public(clients: &Arc<Clients>) {
 pub struct EarlyConnector {
     inner: HttpsConnector,
     routes: Routes,
+    is_apart: bool,
     early: Arc<Mutex<HashMap<Site, (Instant, Connecting)>>>,
     servers: Arc<Mutex<HashMap<Site, Server>>>,
 }
@@ -130,10 +131,11 @@ impl std::fmt::Display for NotNeeded {
 impl std::error::Error for NotNeeded {}
 
 impl EarlyConnector {
-    pub(crate) fn new(inner: HttpsConnector, routes: Routes) -> Self {
+    pub(crate) fn new(inner: HttpsConnector, routes: Routes, is_apart: bool) -> Self {
         Self {
             inner,
             routes,
+            is_apart,
             early: Arc::default(),
             servers: Arc::default(),
         }
@@ -192,20 +194,11 @@ impl EarlyConnector {
         })
     }
 
-    /// Connects to the server that comes after this one, unless that was done before.
-    fn prepare_companion(&self, uri: &Uri) {
-        let companion = COMPANIONS
-            .iter()
-            .find(|(host, _)| uri.host() == Some(host))
-            .and_then(|(_, companion)| Url::parse(companion).ok());
-        if let Some(url) = companion &&
-            // It may have another proxy.
-            matches!(proxy::choose(&url), Choice::Now(routes) if routes == self.routes) &&
-            let Ok(companion) = url[..Position::BeforePath].parse::<Uri>() &&
-            let Some(site) = site(&companion) &&
-            !self.is_connected(&site)
-        {
-            self.prepare(companion);
+    /// With `unless_connected` it does nothing if there likely is a connection.
+    pub(crate) fn prepare_if(&self, uri: Uri, unless_connected: bool) {
+        let is_connected = || site(&uri).is_some_and(|site| self.is_connected(&site));
+        if !unless_connected || !is_connected() {
+            self.prepare(uri);
         }
     }
 
@@ -238,7 +231,12 @@ impl Service<Uri> for EarlyConnector {
     }
 
     fn call(&mut self, uri: Uri) -> Self::Future {
-        self.prepare_companion(&uri);
+        // In another process, there is nobody to ask for the way. The browser sees to it there.
+        if !self.is_apart &&
+            let Some(companion) = companion(&uri, &self.routes)
+        {
+            self.prepare_if(companion, true);
+        }
         let mut this = self.clone();
         Box::pin(async move {
             let site = site(&uri);
@@ -264,6 +262,16 @@ impl Service<Uri> for EarlyConnector {
     }
 }
 
+/// The server that is needed after this one, if the same way leads there.
+pub(crate) fn companion(uri: &Uri, routes: &Routes) -> Option<Uri> {
+    let (_, companion) = COMPANIONS
+        .iter()
+        .find(|(host, _)| uri.host() == Some(host))?;
+    let url = Url::parse(companion).ok()?;
+    let is_same_way = matches!(proxy::choose(&url), Choice::Now(ref other) if other == routes);
+    is_same_way.then(|| url[..Position::BeforePath].parse().ok())?
+}
+
 fn site(uri: &Uri) -> Option<Site> {
     Some((uri.scheme()?.clone(), uri.authority()?.clone()))
 }
@@ -281,11 +289,11 @@ pub fn preconnect(url: &Url) {
         return;
     };
     match proxy::choose(url) {
-        Choice::Now(routes) => clients.connector(&routes).prepare(uri),
+        Choice::Now(routes) => clients.prepare(&routes, uri, false),
         // It may take a script to say which proxy.
         Choice::Later(routes) => spawn_task(async move {
             if let Ok(routes) = routes.await {
-                clients.connector(&routes).prepare(uri);
+                clients.prepare(&routes, uri, false);
             }
         }),
     }

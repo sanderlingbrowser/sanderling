@@ -11,6 +11,7 @@ use winit::window::Theme;
 use crate::canvas::Canvas;
 use crate::files;
 use crate::overlay::Room;
+use crate::parts::{Kind, Part};
 use crate::strip::{self, CROSS, draw_lines, rounded, scaled};
 use crate::text::Fonts;
 
@@ -80,6 +81,44 @@ impl DownloadList {
     pub fn contains(&self, point: DevicePoint) -> bool {
         self.place
             .contains((f64::from(point.x), f64::from(point.y)))
+    }
+
+    pub fn area(&self) -> Rect {
+        self.place
+    }
+
+    /// Clearing the list is 0. Every download has two numbers of its own, for itself and for
+    /// stopping it.
+    pub fn parts(&self) -> Vec<Part> {
+        let (corner, scale) = (self.place.origin(), self.scale);
+        let mut parts = Vec::new();
+        for (index, item) in self.items.iter().enumerate() {
+            let id = item.id as usize * 2 + 2;
+            let row = row(index);
+            let part = |id, kind, name: &str, place| Part::new(id, kind, name, place, corner, scale);
+            let kind = match item.state {
+                State::Running => {
+                    let length = item.length.filter(|length| *length > 0);
+                    Kind::Progress(length.map(|length| item.received as f64 / length as f64))
+                }
+                State::Done => Kind::Button,
+                _ => Kind::Text,
+            };
+            parts.push(part(id, kind, &item.name, row).with_value(&status(item, false)));
+            if item.state == State::Running {
+                let name = format!("Stop {}", item.name);
+                parts.push(part(id + 1, Kind::Button, &name, stop_button(row)));
+            }
+        }
+        let foot = self.place.height() / scale - FOOT - PADDING;
+        if self.items.is_empty() {
+            parts.push(Part::new(1, Kind::Text, "No downloads", row(0), corner, scale));
+        }
+        if self.can_clear() {
+            let place = Rect::new(PADDING, foot + 3.0, WIDTH - PADDING, foot + FOOT);
+            parts.push(Part::new(0, Kind::Button, "Clear list", place, corner, scale));
+        }
+        parts
     }
 
     fn at(&self, point: DevicePoint) -> Option<Target> {
@@ -178,7 +217,12 @@ impl DownloadList {
             };
             text(&item.name, large, 21.0, color);
             let status = status(item, self.hovered == Some(Target::Item(index)));
-            text(&status, small, 38.0, colors.faint);
+            // Fainter ones are hard to read with the mouse there.
+            let color = match self.hovered == Some(Target::Item(index)) {
+                true => colors.text,
+                false => colors.faint,
+            };
+            text(&status, small, 38.0, color);
             if !is_running {
                 continue;
             }

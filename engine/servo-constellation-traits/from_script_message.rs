@@ -11,14 +11,14 @@ use std::sync::Arc;
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 #[cfg(feature = "devtools")]
 use devtools_traits::{DevtoolScriptControlMsg, ScriptToDevtoolsControlMsg};
+use embedder_traits::frame_features::FrameFeatures;
 use embedder_traits::user_contents::UserContentManagerId;
 use embedder_traits::{
     AnimationState, FocusSequenceNumber, InputEventOutcome, JSValue, JavaScriptEvaluationError,
-    JavaScriptEvaluationId, MediaSessionEvent, ScriptToEmbedderChan, ViewportDetails, WakeLockType,
+    JavaScriptEvaluationId, MediaSessionEvent, ScriptToEmbedderChan, ViewportDetails,
 };
 use encoding_rs::Encoding;
 use euclid::default::Size2D as UntypedSize2D;
-use fonts_traits::SystemFontServiceProxySender;
 use http::{HeaderMap, Method};
 use malloc_size_of_derive::MallocSizeOf;
 use net_traits::cookie_context::FramePlace;
@@ -27,19 +27,17 @@ use net_traits::request::{
     Destination, InsecureRequestsPolicy, Referrer, RequestBody, UpgradeInsecureNavigations,
 };
 use net_traits::{ReferrerPolicy, ResourceThreads};
-use paint_api::CrossProcessPaintApi;
 use profile_traits::mem::MemoryReportResult;
 use profile_traits::{mem, time as profile_time};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use servo_base::Epoch;
 use servo_base::generic_channel::{
-    GenericCallback, GenericReceiver, GenericSender, GenericSharedMemory, SendResult,
+    GenericCallback, GenericSender, GenericSharedMemory, SendResult,
 };
 use servo_base::id::{
     BroadcastChannelRouterId, BrowsingContextId, HistoryStateId, MessagePortId,
-    MessagePortRouterId, PipelineId, ScriptEventLoopId, ServiceWorkerId,
-    ServiceWorkerRegistrationId, WebViewId, WorkerId,
+    MessagePortRouterId, PipelineId, ScriptEventLoopId, WebViewId, WorkerId,
 };
 use servo_canvas_traits::canvas::{CanvasId, CanvasMsg};
 #[cfg(feature = "webgl")]
@@ -51,7 +49,12 @@ use strum::IntoStaticStr;
 #[cfg(feature = "webgpu")]
 use webgpu_traits::{WebGPU, WebGPUAdapterResponse};
 
+use uuid::Uuid;
+
+use crate::navigation_entries::{NavigationEntries, NavigationEntryId, NavigationState};
+use crate::service_workers::ServiceWorkerMessage;
 use crate::structured_data::{BroadcastChannelMsg, StructuredSerializedData};
+use crate::web_locks::{WebLockClient, WebLocksMessage};
 use crate::{
     LogEntry, MessagePortMsg, PortMessageTask, PortTransferInfo, SessionHistoryTraversalRequest,
     WindowSizeType,
@@ -88,39 +91,6 @@ pub enum LoadOrigin {
     WebDriver,
     /// A load originating in script.
     Script(OriginSnapshot),
-}
-
-/// Messages sent from the service worker manager to the constellation.
-#[derive(Debug, Deserialize, Serialize)]
-pub enum ServiceWorkerManagerMsg {
-    /// <https://w3c.github.io/ServiceWorker/#update-worker-state>
-    UpdateWorkerState {
-        /// The identity of the service worker.
-        worker_id: ServiceWorkerId,
-        /// The new state of the service worker.
-        state: ServiceWorkerState,
-        /// The script url origin.
-        origin: ImmutableOrigin,
-    },
-}
-
-/// <https://w3c.github.io/ServiceWorker/#dfn-state>
-/// A service worker has an associated state, which is one of:
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub enum ServiceWorkerState {
-    /// "parsed".
-    /// It is initially "parsed".
-    Parsed,
-    /// "installing".
-    Installing,
-    /// "installed".
-    Installed,
-    /// "activating".
-    Activating,
-    /// "activated".
-    Activated,
-    /// "redundant".
-    Redundant,
 }
 
 /// can be passed to `LoadUrl` to load a page with GET/POST
@@ -191,9 +161,23 @@ pub struct LoadData {
     /// Added for Sanderling: where the page around this one is, if this is for a frame. The
     /// constellation fills it in.
     pub parent_place: Option<FramePlace>,
+    /// Added for Sanderling: whether it may use cameras and the like, if this is for a frame. The page
+    /// around it says so, as far as the constellation agrees.
+    pub frame_features: Option<FrameFeatures>,
+    /// Added for Sanderling: how many bytes the page around it leaves to `fetchLater` in the frame.
+    /// <https://fetch.spec.whatwg.org/#reserved-deferred-fetch-quota>
+    pub reserved_deferred_fetch: u32,
+    /// Added for Sanderling: whether the page sends Global Privacy Control. The constellation fills it
+    /// in.
+    pub privacy_control: bool,
     /// Added for Sanderling: how far the page was scrolled when it was left, if this brings back
     /// one that has not been kept.
     pub scroll_to: Option<(f32, f32)>,
+    /// Added for Sanderling: what the page before keeps with the new entry of the history.
+    pub navigation_state: NavigationState,
+    /// Added for Sanderling: whether the page takes the place of the one before in the history. The
+    /// constellation fills it in.
+    pub replaces_entry: bool,
 }
 
 impl LoadData {
@@ -253,7 +237,12 @@ impl LoadData {
             is_initial_about_blank: false,
             has_transient_activation: false,
             parent_place: None,
+            frame_features: None,
+            reserved_deferred_fetch: 0,
+            privacy_control: false,
             scroll_to: None,
+            navigation_state: None,
+            replaces_entry: false,
         }
     }
 
@@ -289,235 +278,6 @@ pub enum NavigationHistoryBehavior {
     Push,
     /// A navigation that will replace the active session history entry.
     Replace,
-}
-
-/// Entities required to spawn service workers
-#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
-pub struct ScopeThings {
-    /// script resource url
-    pub script_url: ServoUrl,
-    /// network load origin of the resource
-    pub worker_load_origin: WorkerScriptLoadOrigin,
-    /// base resources required to create worker global scopes
-    pub init: WorkerGlobalScopeInit,
-    /// the port to receive devtools message from
-    #[cfg(feature = "devtools")]
-    pub devtools_chan: Option<GenericCallback<ScriptToDevtoolsControlMsg>>,
-    /// service worker id
-    #[cfg(feature = "devtools")]
-    pub worker_id: WorkerId,
-    /// the browsing context id of the page that registered the service worker
-    pub browsing_context_id: BrowsingContextId,
-    /// the webview id of the page that registered the service worker
-    pub webview_id: WebViewId,
-}
-
-/// Message that gets passed to service worker scope on postMessage
-#[derive(Debug, Deserialize, Serialize)]
-pub struct DOMMessage {
-    /// The origin of the message
-    pub origin: ImmutableOrigin,
-    pub pipeline_id: PipelineId,
-    /// The payload of the message
-    pub data: StructuredSerializedData,
-}
-
-/// Channels to allow service worker manager to communicate with constellation and resource thread
-#[derive(Deserialize, Serialize)]
-pub struct SWManagerSenders {
-    /// Sender of messages to the constellation.
-    pub constellation_sender: GenericSender<ServiceWorkerManagerMsg>,
-    /// [`ResourceThreads`] for initating fetches or using i/o.
-    pub resource_threads: ResourceThreads,
-    /// [`CrossProcessPaintApi`] for communicating with `Paint`.
-    pub paint_api: CrossProcessPaintApi,
-    /// The [`SystemFontServiceProxy`] used to communicate with the `SystemFontService`.
-    pub system_font_service_sender: SystemFontServiceProxySender,
-    /// Sender of messages to the manager.
-    pub own_sender: GenericSender<ServiceWorkerMsg>,
-    /// Receiver of messages from the constellation.
-    pub receiver: GenericReceiver<ServiceWorkerMsg>,
-}
-
-/// Messages sent to Service Worker Manager thread
-#[derive(Debug, Deserialize, Serialize)]
-pub enum ServiceWorkerMsg {
-    /// Timeout message sent by active service workers
-    Timeout(ServoUrl),
-    /// Message sent by constellation to forward to a running service worker
-    ForwardDOMMessage(DOMMessage, ServoUrl),
-    ForwardWorkerMessage {
-        data: StructuredSerializedData,
-        url: ServoUrl,
-        source: ServiceWorkerId,
-        origin: ImmutableOrigin,
-    },
-    /// <https://w3c.github.io/ServiceWorker/#algorithms>
-    HandleAlgorithm(ServiceWorkerAlgorithm),
-    FinishInstall(ServiceWorkerId),
-    SetNetworkOnlineState(bool),
-    /// Exit the service worker manager
-    Exit,
-}
-
-#[derive(Clone, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
-/// <https://w3c.github.io/ServiceWorker/#dfn-job-type>
-pub enum JobType {
-    /// <https://w3c.github.io/ServiceWorker/#register>
-    Register,
-    /// <https://w3c.github.io/ServiceWorker/#unregister-algorithm>
-    Unregister,
-    /// <https://w3c.github.io/ServiceWorker/#update-algorithm>
-    Update,
-}
-
-#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
-/// The kind of error the job promise should be rejected with.
-pub enum JobError {
-    /// <https://w3c.github.io/ServiceWorker/#reject-job-promise>
-    TypeError,
-    /// <https://w3c.github.io/ServiceWorker/#reject-job-promise>
-    SecurityError,
-}
-
-#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
-/// Messages sent from Job algorithms steps running in the SW manager,
-/// in order to resolve or reject the job promise.
-pub enum JobResult {
-    /// <https://w3c.github.io/ServiceWorker/#reject-job-promise>
-    RejectPromise(JobError),
-    /// <https://w3c.github.io/ServiceWorker/#resolve-job-promise>
-    ResolvePromise(JobResultValue),
-}
-
-#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
-/// Jobs are resolved with the help of various values.
-pub enum JobResultValue {
-    Register(ServiceWorkerRegistrationInfo),
-    Unregister(bool),
-}
-
-/// <https://w3c.github.io/ServiceWorker/#dfn-service-worker-registration>
-#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
-pub struct ServiceWorkerRegistrationInfo {
-    /// The Id of the registration.
-    pub id: ServiceWorkerRegistrationId,
-    /// <https://w3c.github.io/ServiceWorker/#dfn-installing-worker>
-    pub installing_worker: Option<ServiceWorkerId>,
-    /// <https://w3c.github.io/ServiceWorker/#dfn-waiting-worker>
-    pub waiting_worker: Option<ServiceWorkerId>,
-    /// <https://w3c.github.io/ServiceWorker/#dfn-active-worker>
-    pub active_worker: Option<ServiceWorkerId>,
-    /// <https://w3c.github.io/ServiceWorker/#service-worker-registration-storage-key>
-    pub storage_key: ImmutableOrigin,
-    /// <https://w3c.github.io/ServiceWorker/#dfn-scope-url>
-    pub scope_url: ServoUrl,
-    /// <https://w3c.github.io/ServiceWorker/#dfn-job-script-url>
-    pub script_url: ServoUrl,
-}
-
-/// <https://w3c.github.io/ServiceWorker/#algorithms>
-#[derive(Debug, Deserialize, Serialize)]
-pub enum ServiceWorkerAlgorithm {
-    /// <https://w3c.github.io/ServiceWorker/#start-register>
-    StartRegister(Job),
-    /// <https://w3c.github.io/ServiceWorker/#unregister>
-    Unregister(Job),
-    /// <https://w3c.github.io/ServiceWorker/#match-service-worker-registration>
-    MatchServiceWorkerRegistration {
-        storage_key: ImmutableOrigin,
-        client_url: ServoUrl,
-        result_handler: GenericCallback<ServiceWorkerAlgorithmResult>,
-    },
-}
-
-/// <https://w3c.github.io/ServiceWorker/#algorithms>
-#[allow(clippy::large_enum_variant)]
-#[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
-pub enum ServiceWorkerAlgorithmResult {
-    /// <https://w3c.github.io/ServiceWorker/#resolve-job-promise-algorithm>
-    /// <https://w3c.github.io/ServiceWorker/#reject-job-promise-algorithm>
-    Job(JobResult),
-
-    /// <https://w3c.github.io/ServiceWorker/#match-service-worker-registration>
-    MatchServiceWorkerRegistration(Option<ServiceWorkerRegistrationInfo>),
-
-    /// <https://w3c.github.io/ServiceWorker/#dom-client-postmessage-message-options>
-    /// Note: this is not algorithm; re-using algo channel for convenience.
-    MessageFromWorker {
-        message: StructuredSerializedData,
-        source: ServiceWorkerId,
-        scope_url: ServoUrl,
-        script_url: ServoUrl,
-        origin: ImmutableOrigin,
-    },
-}
-
-#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
-/// <https://w3c.github.io/ServiceWorker/#dfn-job>
-pub struct Job {
-    /// <https://w3c.github.io/ServiceWorker/#dfn-job-type>
-    pub job_type: JobType,
-    /// <https://w3c.github.io/ServiceWorker/#dfn-job-scope-url>
-    pub scope_url: ServoUrl,
-    /// <https://w3c.github.io/ServiceWorker/#dfn-job-script-url>
-    pub script_url: ServoUrl,
-    /// <https://w3c.github.io/ServiceWorker/#dfn-job-client>
-    pub client: GenericCallback<ServiceWorkerAlgorithmResult>,
-    /// <https://w3c.github.io/ServiceWorker/#job-referrer>
-    pub referrer: ServoUrl,
-    /// Various data needed to process job.
-    pub scope_things: Option<ScopeThings>,
-    /// <https://w3c.github.io/ServiceWorker/#job-storage-key>
-    pub storage_key: ImmutableOrigin,
-}
-
-impl Job {
-    /// <https://w3c.github.io/ServiceWorker/#create-job-algorithm>
-    pub fn create_job(
-        job_type: JobType,
-        scope_url: ServoUrl,
-        script_url: ServoUrl,
-        client: GenericCallback<ServiceWorkerAlgorithmResult>,
-        referrer: ServoUrl,
-        scope_things: Option<ScopeThings>,
-        storage_key: ImmutableOrigin,
-    ) -> Job {
-        Job {
-            job_type,
-            scope_url,
-            script_url,
-            client,
-            referrer,
-            scope_things,
-            storage_key,
-        }
-    }
-}
-
-impl PartialEq for Job {
-    /// Equality criteria as described in <https://w3c.github.io/ServiceWorker/#dfn-job-equivalent>
-    fn eq(&self, other: &Self) -> bool {
-        // TODO: match on job type, take worker type and `update_via_cache_mode` into account.
-        let same_job = self.job_type == other.job_type;
-        if same_job {
-            match self.job_type {
-                JobType::Register | JobType::Update => {
-                    self.scope_url == other.scope_url && self.script_url == other.script_url
-                },
-                JobType::Unregister => self.scope_url == other.scope_url,
-            }
-        } else {
-            false
-        }
-    }
-}
-
-/// This trait allows creating a `ServiceWorkerManager` without depending on the `script`
-/// crate.
-pub trait ServiceWorkerManagerFactory {
-    /// Create a `ServiceWorkerManager`.
-    fn create(sw_senders: SWManagerSenders, origin: ImmutableOrigin);
 }
 
 /// Specifies the information required to load an auxiliary browsing context.
@@ -616,6 +376,8 @@ pub struct WorkerGlobalScopeInit {
     pub origin: ImmutableOrigin,
     /// Added for Sanderling: where the page of the worker is, for its cookies.
     pub frame_place: Option<FramePlace>,
+    /// Added for Sanderling: whether the page of the worker sends Global Privacy Control.
+    pub privacy_control: bool,
     /// True if secure context
     pub inherited_secure_context: Option<bool>,
     /// <https://w3c.github.io/webappsec-upgrade-insecure-requests/#upgrade-insecure-navigations-set>
@@ -696,16 +458,39 @@ pub enum ConstellationInterest {
     StorageEvent,
 }
 
+/// Sanderling: machine code that a process made, see `ScriptToConstellationMessage::StoreMachineCode`.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct NewMachineCode {
+    /// For processes while the browser runs.
+    pub all: GenericSharedMemory,
+    /// For the next runs of the browser too, if it keeps any.
+    pub lasting: Option<GenericSharedMemory>,
+    /// How many microseconds it took to compile what is in `lasting`, says the process.
+    pub cost: u64,
+}
+
+/// Sanderling: the answer to `ScriptToConstellationMessage::GetMachineCode`.
+#[derive(Debug, Default, Deserialize, Serialize)]
+pub struct StoredMachineCode {
+    pub code: Option<GenericSharedMemory>,
+    /// Whether the browser keeps some of this process on the disk.
+    pub lasts: bool,
+    /// Whether that is only to be what is worth its room.
+    pub is_choosy: bool,
+    /// Whether the process is to write its counts to its error output, for measurements.
+    pub counts: bool,
+}
+
 /// Messages from the script to the constellation.
 #[derive(Deserialize, IntoStaticStr, Serialize)]
 pub enum ScriptToConstellationMessage {
     /// Sanderling: the machine code of the scripts that this process has loaded, for the next
     /// process of the same site. The browser knows which site that is.
-    StoreMachineCode(GenericSharedMemory),
+    StoreMachineCode(NewMachineCode),
     /// Sanderling: asks for what an earlier process of the same site has stored.
-    GetMachineCode(GenericSender<Option<GenericSharedMemory>>),
-    ServiceWorkerStateUpdateDone(ServiceWorkerId, PipelineId),
-    ServiceWorkerAlgorithm(ServiceWorkerAlgorithm),
+    GetMachineCode(GenericSender<StoredMachineCode>),
+    /// Sanderling: with the origin and the place of the page or worker.
+    ServiceWorker(ImmutableOrigin, FramePlace, Box<ServiceWorkerMessage>),
     /// Request to complete the transfer of a set of ports to a router.
     CompleteMessagePortTransfer(MessagePortRouterId, Vec<MessagePortId>),
     /// The results of attempting to complete the transfer of a batch of ports.
@@ -838,6 +623,8 @@ pub enum ScriptToConstellationMessage {
         PipelineId,
         GenericSender<Option<(OriginSnapshot, Vec<ImmutableOrigin>)>>,
     ),
+    /// Added for Sanderling: what `GetDocumentOriginDetails` answers about this page from now on.
+    DocumentOriginDetails(OriginSnapshot, Vec<ImmutableOrigin>),
     /// Inform the constellation that this pipeline's pending loads are finished, either because
     /// they were completed or because the load has been aborted. In the case it has not been
     /// aborted this indicates that the pipeline's `load` event has already been dispatched.
@@ -848,6 +635,12 @@ pub enum ScriptToConstellationMessage {
     /// A new load has been requested, with an option to replace the current entry once loaded
     /// instead of adding a new entry.
     LoadUrl(LoadData, NavigationHistoryBehavior, TargetSnapshotParams),
+    /// Added for Sanderling: this page wants a window of another process to go somewhere. The last
+    /// value is whether somebody has ever clicked or typed in this page.
+    NavigateWindow(BrowsingContextId, LoadData, NavigationHistoryBehavior, bool),
+    /// Added for Sanderling: this page leaves for where a page of another process sends it, see
+    /// `ScriptThreadMessage::LeaveForOther`.
+    LeavesForOther(NavigationHistoryBehavior, LeavingWindow),
     /// Abort loading after sending a LoadUrl message.
     AbortLoadUrl,
     /// Post a message to the currently active window of a given browsing context.
@@ -865,13 +658,26 @@ pub enum ScriptToConstellationMessage {
         data: StructuredSerializedData,
     },
     /// Inform the constellation that a fragment was navigated to and whether or not it was a replacement navigation.
-    NavigatedToFragment(ServoUrl, NavigationHistoryBehavior),
+    /// Changed for Sanderling: it says which entry of the history this is, as the next two.
+    NavigatedToFragment(
+        HistoryStateId,
+        ServoUrl,
+        NavigationHistoryBehavior,
+        NavigationEntryId,
+        NavigationState,
+    ),
     /// HTMLIFrameElement Forward or Back traversal.
     TraverseHistory(SessionHistoryTraversalRequest),
     /// Inform the constellation of a pushed history state.
-    PushHistoryState(HistoryStateId, ServoUrl),
+    PushHistoryState(HistoryStateId, ServoUrl, NavigationEntryId, NavigationState),
     /// Inform the constellation of a replaced history state.
-    ReplaceHistoryState(HistoryStateId, ServoUrl),
+    ReplaceHistoryState(HistoryStateId, ServoUrl, NavigationEntryId, NavigationState),
+    /// Added for Sanderling: asks for the entries of the history that this page may know of.
+    GetNavigationEntries(GenericSender<Option<NavigationEntries>>),
+    /// Added for Sanderling: the page keeps something else with the entry that it is at.
+    SetNavigationState(NavigationEntryId, NavigationState),
+    /// Added for Sanderling: goes to the entry with this key. The answer is whether there is one.
+    TraverseToNavigationEntry(Uuid, GenericSender<bool>),
     /// Gets the length of the joint session history from the constellation.
     JointSessionHistoryLength(GenericSender<u32>),
     /// Notification that this iframe should be removed.
@@ -899,9 +705,6 @@ pub enum ScriptToConstellationMessage {
     DiscardTopLevelBrowsingContext,
     /// Notifies the constellation that this pipeline has exited.
     PipelineExited,
-    /// Send messages from postMessage calls from serviceworker
-    /// to constellation for storing in service worker manager
-    ForwardDOMMessage(DOMMessage, ServoUrl),
     /// Notifies the constellation about media session events
     /// (i.e. when there is metadata for the active media session, playback state changes...).
     MediaSessionEvent(PipelineId, MediaSessionEvent),
@@ -909,14 +712,14 @@ pub enum ScriptToConstellationMessage {
     /// Create a WebGPU Adapter instance
     RequestAdapter(
         GenericCallback<WebGPUAdapterResponse>,
-        wgpu_core::instance::RequestAdapterOptions,
-        wgpu_core::id::AdapterId,
+        webgpu_traits::RequestAdapterOptions,
+        webgpu_traits::id::AdapterId,
     ),
     #[cfg(feature = "webgpu")]
     /// Get WebGPU channel
     GetWebGPUChan(GenericSender<Option<WebGPU>>),
     /// Notify the constellation of a pipeline's document's title.
-    TitleChanged(PipelineId, String),
+    TitleChanged(PipelineId, Option<String>),
     /// Notify the constellation that the size of some `<iframe>`s has changed.
     IFrameSizes(Vec<IFrameSizeMsg>),
     /// Request results from the memory reporter.
@@ -932,14 +735,11 @@ pub enum ScriptToConstellationMessage {
     RespondToScreenshotReadinessRequest(ScreenshotReadinessResponse),
     /// Request the constellation to force garbage collection in all `ScriptThread`'s.
     TriggerGarbageCollection,
-    /// Request to acquire a wake lock of the given type. The constellation will track the
-    /// aggregate lock count and notify the provider only when the count transitions from 0 to 1.
-    /// <https://w3c.github.io/screen-wake-lock/#dfn-acquire-wake-lock>
-    AcquireWakeLock(WakeLockType),
-    /// Request to release a wake lock of the given type. The constellation will track the
-    /// aggregate lock count and notify the provider only when the count transitions from N to 0.
-    /// <https://w3c.github.io/screen-wake-lock/#dfn-release-wake-lock>
-    ReleaseWakeLock(WakeLockType),
+    /// Added for Sanderling: whether the screen has to stay on for the page, because it has a lock
+    /// or plays a film. In Servo locks were counted, so one of a page that had crashed stayed.
+    KeepScreenOn(bool),
+    /// Added for Sanderling: about the locks that the pages of an origin share.
+    WebLocks(ImmutableOrigin, WebLockClient, WebLocksMessage),
     /// Add tuple to upgrade insecure navigations set to keep in sync with global scope.
     AddTupleToUpgradeInsecureNavigationsSet(UpgradeInsecureNavigations),
 }
@@ -949,6 +749,20 @@ impl fmt::Debug for ScriptToConstellationMessage {
         let variant_string: &'static str = self.into();
         write!(formatter, "ScriptMsg::{variant_string}")
     }
+}
+
+/// Added for Sanderling: what the next page in a window takes over from it, if a page of another
+/// process sends it there. That one cannot know.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct LeavingWindow {
+    /// What is said about its frame, if it is in one.
+    pub target_snapshot_params: TargetSnapshotParams,
+    /// See [`LoadData::creation_sandboxing_flag_set`].
+    pub creation_sandboxing_flag_set: SandboxingFlagSet,
+    /// See [`LoadData::inherited_secure_context`].
+    pub inherited_secure_context: Option<bool>,
+    /// See [`LoadData::has_trustworthy_ancestor_origin`].
+    pub has_trustworthy_ancestor_origin: bool,
 }
 
 /// <https://html.spec.whatwg.org/multipage/#target-snapshot-params>

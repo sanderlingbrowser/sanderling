@@ -6,13 +6,20 @@ use std::cell::Cell;
 use std::cmp::Ordering;
 
 use dom_struct::dom_struct;
+use js::context::JSContext;
 use script_bindings::cell::DomRefCell;
 use script_bindings::domstring::TracedDOMString;
+use script_bindings::inheritance::Castable;
 
+use crate::dom::bindings::codegen::Bindings::ElementBinding::ElementMethods;
+use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::TextTrackCueBinding::TextTrackCueMethods;
 use crate::dom::bindings::num::Finite;
+use crate::dom::bindings::refcounted::Trusted;
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::element::Element;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::node::Node;
 use crate::dom::texttrack::TextTrack;
@@ -116,6 +123,60 @@ impl TextTrackCue {
     pub(crate) fn set_display_state(&self, display_state: Option<&Node>) {
         self.display_state.set(display_state)
     }
+
+    /// Sanderling: takes its boxes off the video, and its region if nothing else is in there.
+    pub(crate) fn hide(&self, cx: &mut JSContext) {
+        let Some(shown) = self.display_state.take() else {
+            return;
+        };
+        let parent = shown.GetParentNode();
+        shown.remove_self(cx);
+        if let Some(parent) = parent &&
+            parent.GetFirstChild().is_none() &&
+            parent
+                .downcast::<Element>()
+                .is_some_and(|parent| *parent.ClassName().str() == *"cue-region")
+        {
+            parent.remove_self(cx);
+        }
+    }
+
+    /// Sanderling: shows it anew if it is on the video, once the script that changed it is done.
+    pub(crate) fn changed(&self) {
+        if self.display_state.get().is_none() {
+            return;
+        }
+        let this = Trusted::new(self);
+        self.global()
+            .task_manager()
+            .media_element_task_source()
+            .queue(task!(cue_changed: move |cx| {
+                let this = this.root();
+                let list = this.get_text_track().and_then(|track| track.track_list());
+                if this.display_state.get().is_some() && let Some(list) = list {
+                    this.hide(cx);
+                    list.update_rendering(cx);
+                }
+            }));
+    }
+
+    /// Sanderling: its times have changed, so it may have to come or go.
+    fn times_changed(&self) {
+        let Some(text_track) = self.text_track.get() else {
+            return;
+        };
+        text_track.sort_cue_list();
+        let this = Trusted::new(self);
+        self.global()
+            .task_manager()
+            .media_element_task_source()
+            .queue(task!(cue_times_changed: move |cx| {
+                let track = this.root().get_text_track();
+                if let Some(list) = track.and_then(|track| track.track_list()) {
+                    list.cue_times_changed(cx);
+                }
+            }));
+    }
 }
 
 impl TextTrackCueMethods<crate::DomTypeHolder> for TextTrackCue {
@@ -142,9 +203,7 @@ impl TextTrackCueMethods<crate::DomTypeHolder> for TextTrackCue {
     /// <https://html.spec.whatwg.org/multipage/#dom-texttrackcue-starttime>
     fn SetStartTime(&self, value: Finite<f64>) {
         self.start_time.set(*value);
-        if let Some(text_track) = self.text_track.get() {
-            text_track.sort_cue_list();
-        }
+        self.times_changed();
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-texttrackcue-endtime>
@@ -155,9 +214,7 @@ impl TextTrackCueMethods<crate::DomTypeHolder> for TextTrackCue {
     /// <https://html.spec.whatwg.org/multipage/#dom-texttrackcue-endtime>
     fn SetEndTime(&self, value: Finite<f64>) {
         self.end_time.set(*value);
-        if let Some(text_track) = self.text_track.get() {
-            text_track.sort_cue_list();
-        }
+        self.times_changed();
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-texttrackcue-pauseonexit>

@@ -136,7 +136,7 @@ impl SameFormattingContextBlock {
                     )
                 },
             )
-            .map_fragment(Arc::new);
+            .map_fragment(BoxFragment::into_arc);
 
         // We currently do not allow caching `SameFormattingContextBlock` box layout results if they
         // contain absolutely positioned children.

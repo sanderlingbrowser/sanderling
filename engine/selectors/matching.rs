@@ -475,7 +475,14 @@ where
             },
         }
 
-        if !iter.matches_for_stateless_pseudo_element() {
+        let matches_state = match context.pseudo_element_state_fn {
+            Some(is_in_state) => iter.all(|component| match component {
+                Component::NonTSPseudoClass(class) => is_in_state(class),
+                _ => false,
+            }),
+            None => iter.matches_for_stateless_pseudo_element(),
+        };
+        if !matches_state {
             return KleeneValue::False;
         }
 

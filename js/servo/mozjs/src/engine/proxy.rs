@@ -18,6 +18,7 @@ use crate::sys::jsval::{ObjectValue, UndefinedValue};
 type HandleObject = root::JS::HandleObject;
 type HandleId = root::JS::HandleId;
 type HandleValue = root::JS::HandleValue;
+type HasOwn = unsafe extern "C" fn(*mut root::JSContext, HandleObject, HandleId, *mut bool) -> bool;
 
 pub(crate) fn handle<T>(p: &T) -> root::JS::Handle<T> {
     unsafe { root::JS::Handle::from_marked_location(p) }
@@ -516,16 +517,20 @@ impl Trap<'_> {
         if let Some(target) = self.target() {
             return self.cx.scope().has_key(target, key);
         }
-        if let Some(trap) = self.handler.traps.hasOwn {
-            let id = self.id(key);
-            let ok = unsafe { trap(self.raw, handle(&self.proxy), handle(&id), &mut found) };
-            self.done(ok, ())?;
-        } else {
-            found = self.get_own_property(key)?.is_some();
-        }
-        if found {
-            return Ok(true);
-        }
+        found = match self.handler.traps.hasOwn {
+            Some(trap) => self.has_own(trap, self.id(key))?,
+            None => self.get_own_property(key)?.is_some(),
+        };
+        if found { Ok(true) } else { self.prototype_has(key) }
+    }
+
+    fn has_own(&self, trap: HasOwn, id: root::jsid) -> Result<bool, f::Error> {
+        let mut found = false;
+        let ok = unsafe { trap(self.raw, handle(&self.proxy), handle(&id), &mut found) };
+        self.done(ok, found)
+    }
+
+    fn prototype_has(&self, key: f::Key<'_, 'static>) -> Result<bool, f::Error> {
         match self.get_prototype_of()? {
             Some(proto) => self.cx.scope().has_key(proto, key),
             None => Ok(false),
@@ -697,6 +702,23 @@ impl f::Exotic for RustProxy {
         };
         let v = unsafe { std::mem::transmute::<Value, f::Value<'scope>>(to_value(v)) };
         Some(t.done(ok, v))
+    }
+
+    fn has_index<'scope>(
+        &self,
+        _: &mut f::Scope<'scope, '_>,
+        o: f::JsObject<'scope>,
+        i: u32,
+    ) -> Option<Result<bool, f::Error>> {
+        let (i, t) = (i32::try_from(i).ok()?, Trap::new(object(o)));
+        if t.handler.traps.has.is_some() || t.target().is_some() {
+            return None;
+        }
+        let trap = t.handler.traps.hasOwn?;
+        Some(match t.has_own(trap, crate::sys::jsid::IntId(i)) {
+            Ok(false) => t.prototype_has(f::Key::Str(&i.to_string())),
+            own => own,
+        })
     }
 
     fn get_own_property<'scope>(

@@ -1,0 +1,10 @@
+[package]
+name = "sanderling-policy"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Says which wishes for pictures and figures are fine"
+
+# On purpose without dependencies, so that everything that draws can use it.
+[dependencies]

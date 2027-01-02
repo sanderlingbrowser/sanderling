@@ -5,10 +5,11 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt;
+use std::hash::{BuildHasher, RandomState};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use euclid::default::{Rect, Size2D};
@@ -85,13 +86,13 @@ impl WebGLThreads {
 
     /// Sanderling: gives back what a page had that is gone.
     pub fn remove_contexts_of(&self, page: PipelineId) {
-        let _ = self.0.send(WebGLMsg::RemoveContextsOf(page));
+        let _ = self.0.send(WebGLMsg::RemoveContextsOf(page, browsers_word()));
     }
 
     /// Sends an exit message to close the WebGLThreads and release all WebGLContexts.
     pub fn exit(&self) {
         MAY_EXIT.store(true, Ordering::Release);
-        if self.0.send(WebGLMsg::Exit).is_err() {
+        if self.0.send(WebGLMsg::Exit).is_err() && !servo_base::generic_channel::is_ending() {
             warn!("Could not exit WebGLThread.");
         }
     }
@@ -100,6 +101,19 @@ impl WebGLThreads {
 /// Sanderling: whether [`WebGLMsg::Exit`] comes from the browser, not from a page process, which
 /// can send any message.
 pub static MAY_EXIT: AtomicBool = AtomicBool::new(false);
+
+static BROWSERS_WORD: OnceLock<u64> = OnceLock::new();
+
+/// Sanderling: what only the browser and the process with WebGL know. Messages of the browser say
+/// it, as pages have the same channel.
+pub fn browsers_word() -> u64 {
+    *BROWSERS_WORD.get_or_init(|| RandomState::new().hash_one("WebGL"))
+}
+
+/// Sanderling: for the process with WebGL, before it gets any messages.
+pub fn set_browsers_word(word: u64) {
+    let _ = BROWSERS_WORD.set(word);
+}
 
 /// WebGL Message API
 #[derive(Debug, Deserialize, Serialize)]
@@ -115,7 +129,9 @@ pub enum WebGLMsg {
         GenericSender<Result<WebGLCreateContextResult, String>>,
     ),
     /// Set an [`ImageKey`] on a `WebGLContext`.
-    SetImageKey(WebGLContextId, ImageKey),
+    ///
+    /// Sanderling: with the proof that the painter gave with it.
+    SetImageKey(WebGLContextId, ImageKey, u64),
     /// Resizes a WebGLContext. Sanderling: the answer is the size that it has then.
     ResizeContext(
         WebGLContextId,
@@ -126,7 +142,7 @@ pub enum WebGLMsg {
     RemoveContext(WebGLContextId),
     /// Sanderling: drops all of a page that is gone. Its own [`WebGLMsg::RemoveContext`] comes only
     /// when the garbage is collected, or never if its process ends first.
-    RemoveContextsOf(PipelineId),
+    RemoveContextsOf(PipelineId, u64),
     /// Runs a WebGLCommand in a specific WebGLContext.
     WebGLCommand(WebGLContextId, WebGLCommand, WebGLCommandBacktrace),
     /// Sanderling: runs several WebGLCommands, in order.
@@ -347,10 +363,10 @@ impl WebGLMsgSender {
 
     /// Set an [`ImageKey`] on this WebGL context.
     #[inline]
-    pub fn set_image_key(&self, image_key: ImageKey) {
+    pub fn set_image_key(&self, image_key: ImageKey, proof: u64) {
         let _ = self
             .sender
-            .send(WebGLMsg::SetImageKey(self.ctx_id, image_key));
+            .send(WebGLMsg::SetImageKey(self.ctx_id, image_key, proof));
     }
 
     /// Send a resize message
@@ -363,6 +379,14 @@ impl WebGLMsgSender {
         self.flush();
         self.sender
             .send(WebGLMsg::ResizeContext(self.ctx_id, size, sender))
+    }
+
+    /// Sanderling: hands what was drawn to the painter. It goes the way of the commands, as they may
+    /// not be drawn where contexts are made.
+    pub fn send_swap(&self, canvas_epoch: Option<Epoch>) -> WebGLSendResult {
+        self.flush();
+        self.sender
+            .send(WebGLMsg::SwapBuffers(vec![self.ctx_id], canvas_epoch, 0))
     }
 
     #[inline]

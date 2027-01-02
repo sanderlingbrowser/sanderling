@@ -4,6 +4,9 @@
 
 #![deny(unsafe_code)]
 
+/// Sanderling: WebGL in a process of its own.
+pub mod apart;
+
 pub use webgl_mode::WebGLComm;
 
 mod webgl_limits;

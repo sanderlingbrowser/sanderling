@@ -9,7 +9,7 @@ https://html.spec.whatwg.org/multipage/#flow-content-3
 @namespace url(http://www.w3.org/1999/xhtml);
 
 
-form { margin-bottom: 1em; }
+form { margin-block-end: 1em; }
 
 
 table {

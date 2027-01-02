@@ -194,6 +194,9 @@ impl Painter {
         let id = self
             .external_image_id_manager
             .next_id(WebRenderImageHandlerType::Shared);
+        if let Some(link) = self.webrender_api.link() {
+            link.add_image(id, &pixels);
+        }
         self.shared_images.insert(id, pixels);
         self.shared_image_ids.insert(key, id);
         ImageData::External(ExternalImageData {

@@ -306,6 +306,12 @@ fn wait_until(servo: &Servo, what: &str, done: impl Fn() -> bool) {
     }
 }
 
+/// There is also one that talks to servers.
+fn is_for_pages(process: &str) -> bool {
+    let arguments = fs::read(format!("/proc/{process}/cmdline")).unwrap_or_default();
+    String::from_utf8_lossy(&arguments).contains("--content-process")
+}
+
 /// The processes that this one has started, the oldest first.
 #[cfg(target_os = "linux")]
 fn page_processes() -> Vec<String> {
@@ -315,6 +321,7 @@ fn page_processes() -> Vec<String> {
         .flat_map(|children| {
             children
                 .split_whitespace()
+                .filter(|process| is_for_pages(process))
                 .map(str::to_owned)
                 .collect::<Vec<_>>()
         })

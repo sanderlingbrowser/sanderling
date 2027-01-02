@@ -16,23 +16,24 @@ use cssparser::color::clamp_unit_f32;
 use euclid::default::{Point2D, Rect, Size2D, Transform2D};
 use euclid::{Vector2D, vec2};
 use fonts::{
-    FontBaseline, FontContext, FontGroup, FontIdentifier, FontMetrics, FontRef, ShapingFlags,
+    FontBaseline, FontContext, FontGroup, FontIdentifier, FontRef, ShapingFlags,
     ShapingOptions,
 };
 use icu_locale_core::LanguageIdentifier;
 use js::context::{JSContext, NoGC};
-use net_traits::image_cache::{ImageCache, ImageResponse};
+use net_traits::image_cache::{Image, ImageCache, ImageResponse};
 use net_traits::request::CorsSettings;
-use pixels::{Snapshot, SnapshotAlphaMode, SnapshotPixelFormat};
+use pixels::Snapshot;
 use script_bindings::cell::DomRefCell;
 use servo_arc::Arc as ServoArc;
 use servo_base::generic_channel::GenericBufferedSender;
 use servo_base::{Epoch, generic_channel};
 use servo_canvas_traits::canvas::{
     CanvasCommand, CanvasFont, CanvasId, CanvasMsg, CompositionOptions, CompositionOrBlending,
+    ConicGradientStyle,
     FillOrStrokeStyle, FillRule, GlyphAndPosition, LineCapStyle, LineJoinStyle, LineOptions,
     LinearGradientStyle, Path, RadialGradientStyle, RangeError, RepetitionStyle, RoundRectRadius,
-    ShadowOptions, TextRun,
+    CanvasFilter, ShadowOptions, TextRun,
 };
 use servo_config::pref;
 use servo_constellation_traits::ScriptToConstellationMessage;
@@ -40,6 +41,7 @@ use servo_url::{ImmutableOrigin, ServoUrl};
 use style::color::{AbsoluteColor, ColorFlags, ColorSpace};
 use style::computed_values::font_variant_position::T as FontVariantPosition;
 use style::context::QuirksMode;
+use style::properties::longhands::filter;
 use style::properties::longhands::font_variant_caps::computed_value::T as FontVariantCaps;
 use style::properties::shorthands::font;
 use style::properties::style_structs::Font;
@@ -47,7 +49,7 @@ use style::stylesheets::CssRuleType;
 use style::values::computed::color::Color as ComputedColor;
 use style::values::computed::font::{FontStyle, GenericFontFamily};
 use style::values::computed::{
-    CSSPixelLength, FontFeatureSettings, FontVariantEastAsian, FontVariantLigatures,
+    CSSPixelLength, Filter, FontFeatureSettings, FontVariantEastAsian, FontVariantLigatures,
     FontVariantNumeric, NonNegativeLength, font as computed_font,
 };
 use style::values::specified::color::Color;
@@ -56,6 +58,7 @@ use style::values::specified::{LengthPercentage, LengthUnit};
 use style::{Atom, Zero};
 use style_traits::values::ToCss;
 use style_traits::{CssWriter, ParsingMode};
+use unicode_bidi::{BidiInfo, Level};
 use unicode_script::Script;
 use webrender_api::ImageKey;
 
@@ -63,8 +66,9 @@ use crate::canvas_context::{CanvasContext, OffscreenRenderingContext, RenderingC
 use crate::conversions::Convert;
 use crate::css::css::{ANONYMOUS_CONTENT_URL_DATA, parser_context_for_anonymous_content};
 use crate::dom::bindings::codegen::Bindings::CanvasRenderingContext2DBinding::{
-    CanvasDirection, CanvasFillRule, CanvasImageSource, CanvasLineCap, CanvasLineJoin,
-    CanvasTextAlign, CanvasTextBaseline, ImageDataMethods,
+    CanvasDirection, CanvasFillRule, CanvasFontKerning, CanvasImageSource, CanvasLineCap, CanvasLineJoin,
+    CanvasFontStretch, CanvasFontVariantCaps, CanvasTextAlign, CanvasTextBaseline,
+    CanvasTextRendering, ImageDataMethods, ImageSmoothingQuality, PredefinedColorSpace,
 };
 use crate::dom::bindings::codegen::Bindings::DOMMatrixBinding::DOMMatrix2DInit;
 use crate::dom::bindings::codegen::UnionTypes::{
@@ -83,7 +87,7 @@ use crate::dom::dommatrixreadonly::dommatrix2dinit_to_matrix;
 use crate::dom::element::Element;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmlcanvaselement::HTMLCanvasElement;
-use crate::dom::html::htmlimageelement::HTMLImageElement;
+use crate::dom::html::htmlimageelement::{HTMLImageElement, concrete_vector_size};
 use crate::dom::html::htmlvideoelement::HTMLVideoElement;
 use crate::dom::imagebitmap::ImageBitmap;
 use crate::dom::imagedata::ImageData;
@@ -120,6 +124,8 @@ pub(super) struct CanvasContextState {
     #[no_trace]
     global_composition: CompositionOrBlending,
     image_smoothing_enabled: bool,
+    /// Only kept for scripts.
+    image_smoothing_quality: ImageSmoothingQuality,
     fill_style: CanvasFillOrStrokeStyle,
     stroke_style: CanvasFillOrStrokeStyle,
     line_width: f64,
@@ -137,12 +143,24 @@ pub(super) struct CanvasContextState {
     shadow_blur: f64,
     #[no_trace]
     shadow_color: AbsoluteColor,
+    /// Added for Sanderling: what `filter` says, as the page wrote it.
+    filter: DOMString,
+    #[no_trace]
+    filters: Vec<CanvasFilter>,
     #[no_trace]
     #[conditional_malloc_size_of]
     font_style: Option<ServoArc<Font>>,
     text_align: CanvasTextAlign,
     text_baseline: CanvasTextBaseline,
     direction: CanvasDirection,
+    letter_spacing: TextSpacing,
+    word_spacing: TextSpacing,
+    font_kerning: CanvasFontKerning,
+    font_stretch: CanvasFontStretch,
+    font_variant_caps: CanvasFontVariantCaps,
+    /// Only kept for scripts.
+    text_rendering: CanvasTextRendering,
+    lang: DOMString,
     /// The number of clips pushed onto the context while in this state.
     /// When restoring old state, same number of clips will be popped to restore state.
     clips_pushed: usize,
@@ -158,6 +176,7 @@ impl CanvasContextState {
             global_alpha: 1.0,
             global_composition: CompositionOrBlending::default(),
             image_smoothing_enabled: true,
+            image_smoothing_quality: ImageSmoothingQuality::Low,
             fill_style: CanvasFillOrStrokeStyle::Color(AbsoluteColor::BLACK),
             stroke_style: CanvasFillOrStrokeStyle::Color(AbsoluteColor::BLACK),
             line_width: 1.0,
@@ -169,10 +188,19 @@ impl CanvasContextState {
             shadow_offset_y: 0.0,
             shadow_blur: 0.0,
             shadow_color: AbsoluteColor::TRANSPARENT_BLACK,
+            filter: "none".into(),
+            filters: Vec::new(),
             font_style: None,
             text_align: CanvasTextAlign::Start,
             text_baseline: CanvasTextBaseline::Alphabetic,
             direction: CanvasDirection::Inherit,
+            letter_spacing: Default::default(),
+            word_spacing: Default::default(),
+            font_kerning: CanvasFontKerning::Auto,
+            font_stretch: CanvasFontStretch::Normal,
+            font_variant_caps: CanvasFontVariantCaps::Normal,
+            text_rendering: CanvasTextRendering::Auto,
+            lang: "inherit".into(),
             line_dash: Vec::new(),
             line_dash_offset: 0.0,
             clips_pushed: 0,
@@ -192,6 +220,7 @@ impl CanvasContextState {
             offset_y: self.shadow_offset_y,
             blur: self.shadow_blur,
             color: self.shadow_color,
+            filters: self.filters.clone(),
         }
     }
 
@@ -207,6 +236,70 @@ impl CanvasContextState {
     }
 }
 
+/// Added for Sanderling: what `letterSpacing` or `wordSpacing` says.
+#[derive(Clone, Copy, Debug, Default, JSTraceable, MallocSizeOf, PartialEq)]
+struct TextSpacing {
+    number: f32,
+    unit: SpacingUnit,
+}
+
+/// The units that a page can use without a style around it.
+#[derive(Clone, Copy, Debug, Default, JSTraceable, MallocSizeOf, PartialEq)]
+enum SpacingUnit {
+    #[default]
+    Px,
+    Pt,
+    Em,
+    Rem,
+}
+
+impl TextSpacing {
+    const UNITS: [(&'static str, SpacingUnit); 4] = [
+        ("px", SpacingUnit::Px),
+        ("pt", SpacingUnit::Pt),
+        ("rem", SpacingUnit::Rem),
+        ("em", SpacingUnit::Em),
+    ];
+
+    fn parse(text: &str) -> Option<TextSpacing> {
+        let text = text
+            .trim_matches(|c: char| c.is_ascii_whitespace())
+            .to_ascii_lowercase();
+        let (number, unit) = Self::UNITS
+            .iter()
+            .find_map(|(name, unit)| Some((text.strip_suffix(name)?, *unit)))
+            .or((text.trim_start_matches(['+', '-']) == "0").then_some(("0", SpacingUnit::Px)))?;
+        // Rust would also take words such as `inf`.
+        if !number.ends_with(|c: char| c.is_ascii_digit()) {
+            return None;
+        }
+        let number = number.parse::<f32>().ok().filter(|n| n.is_finite())?;
+        Some(TextSpacing { number, unit })
+    }
+
+    fn write(&self) -> String {
+        let unit = Self::UNITS.iter().find(|(_, unit)| *unit == self.unit);
+        format!("{}{}", self.number, unit.map_or("px", |(name, _)| name))
+    }
+
+    fn to_au(self, font_size: Au) -> Au {
+        Au::from_f32_px(match self.unit {
+            SpacingUnit::Px => self.number,
+            SpacingUnit::Pt => self.number * 96. / 72.,
+            SpacingUnit::Em => self.number * font_size.to_f32_px(),
+            SpacingUnit::Rem => self.number * 16.,
+        })
+    }
+}
+
+/// What a canvas says about the distances in its text.
+#[derive(Clone, Copy)]
+struct TextSpacings {
+    letters: Au,
+    words: Au,
+    has_kerning: bool,
+}
+
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 #[derive(JSTraceable, MallocSizeOf)]
 pub(super) struct CanvasState {
@@ -216,6 +309,8 @@ pub(super) struct CanvasState {
     size: Cell<Size2D<u64>>,
     state: DomRefCell<CanvasContextState>,
     origin_clean: Cell<bool>,
+    /// Added for Sanderling: a context without alpha, whose bitmap is black to begin with.
+    is_opaque: Cell<bool>,
     #[ignore_malloc_size_of = "ImageCache"]
     #[no_trace]
     image_cache: Arc<dyn ImageCache>,
@@ -315,6 +410,7 @@ impl CanvasState {
             size: Cell::new(size),
             state: DomRefCell::new(CanvasContextState::new()),
             origin_clean: Cell::new(true),
+            is_opaque: Cell::new(false),
             image_cache: global.image_cache(),
             base_url: global.api_base_url(),
             missing_image_urls: DomRefCell::new(Vec::new()),
@@ -328,6 +424,26 @@ impl CanvasState {
                 servo_config::pref!(dom_canvas_msg_buffer_size) as usize,
             ),
         })
+    }
+
+    pub(super) fn make_opaque(&self) {
+        self.is_opaque.set(true);
+        self.blacken(self.size.get().to_f32().into(), Transform2D::identity());
+    }
+
+    /// Paints what was just cleared black if this canvas is opaque.
+    fn blacken(&self, rect: Rect<f32>, transform: Transform2D<f64>) {
+        if !self.is_opaque.get() {
+            return;
+        }
+        let state = CanvasContextState::new();
+        self.send_canvas_command(CanvasCommand::FillRect(
+            rect,
+            FillOrStrokeStyle::Color(AbsoluteColor::BLACK),
+            state.shadow_options(),
+            state.composition_options(),
+            transform,
+        ));
     }
 
     pub(super) fn set_image_key(&self, image_key: ImageKey) {
@@ -391,6 +507,7 @@ impl CanvasState {
         self.buffered_sender.discard();
         // Flushing is not required for correctness, but optimization heuristics for heavy command.
         self.send_canvas_command_immediate(CanvasCommand::Recreate(Some(self.size.get())));
+        self.blacken(self.size.get().to_f32().into(), Transform2D::identity());
     }
 
     /// <https://html.spec.whatwg.org/multipage/#reset-the-rendering-context-to-its-default-state>
@@ -406,6 +523,7 @@ impl CanvasState {
         self.buffered_sender.discard();
         // Flushing is not required for correctness, but optimization heuristics for heavy command.
         self.send_canvas_command_immediate(CanvasCommand::Recreate(None));
+        self.blacken(self.size.get().to_f32().into(), Transform2D::identity());
     }
 
     /// <https://html.spec.whatwg.org/multipage/#reset-the-rendering-context-to-its-default-state>
@@ -436,6 +554,7 @@ impl CanvasState {
             self.size.get().to_f32().into(),
             Transform2D::identity(),
         ));
+        self.blacken(self.size.get().to_f32().into(), Transform2D::identity());
     }
 
     fn create_drawable_rect(&self, x: f64, y: f64, w: f64, h: f64) -> Option<Rect<f32>> {
@@ -636,19 +755,65 @@ impl CanvasState {
         dw: Option<f64>,
         dh: Option<f64>,
     ) {
-        let Some(snapshot) = image.get_raster_image_data() else {
-            return;
+        let (snapshot, image_size, scale) = match image.image_data() {
+            Some(Image::Vector(vector_image)) => {
+                // Sanderling: an SVG file is drawn in as many pixels as it covers.
+                let size = concrete_vector_size(&vector_image, self.size.get().to_f64());
+                let transform = self.state.borrow().transform;
+                let ratio = |to: Option<f64>, from: Option<f64>, natural: f64| {
+                    to.unwrap_or(natural) / from.unwrap_or(natural)
+                };
+                let shown = Size2D::new(
+                    size.width *
+                        ratio(dw, sw, size.width).abs() *
+                        transform.m11.hypot(transform.m12),
+                    size.height *
+                        ratio(dh, sh, size.height).abs() *
+                        transform.m21.hypot(transform.m22),
+                );
+                /// Larger ones are drawn with fewer pixels than they cover.
+                const MOST: f64 = 4096.;
+                if !(shown.width.is_finite() && shown.height.is_finite()) {
+                    return;
+                }
+                let pixels = Size2D::new(
+                    shown.width.ceil().clamp(1., MOST),
+                    shown.height.ceil().clamp(1., MOST),
+                );
+                let Some(snapshot) =
+                    image.draw_vector_image(&vector_image, size, pixels.to_u32())
+                else {
+                    return;
+                };
+                let scale = (pixels.width / size.width, pixels.height / size.height);
+                (snapshot, size, scale)
+            },
+            _ => {
+                let Some(snapshot) = image.get_raster_image_data() else {
+                    return;
+                };
+                let size = snapshot.size().to_f64();
+                (snapshot, size, (1., 1.))
+            },
         };
 
         // Step 4. Establish the source and destination rectangles.
-        let image_size = snapshot.size();
-        let dw = dw.unwrap_or(image_size.width as f64);
-        let dh = dh.unwrap_or(image_size.height as f64);
-        let sw = sw.unwrap_or(image_size.width as f64);
-        let sh = sh.unwrap_or(image_size.height as f64);
+        let dw = dw.unwrap_or(image_size.width);
+        let dh = dh.unwrap_or(image_size.height);
+        let sw = sw.unwrap_or(image_size.width);
+        let sh = sh.unwrap_or(image_size.height);
 
-        let (source_rect, dest_rect) =
-            self.adjust_source_dest_rects(image_size, sx, sy, sw, sh, dx, dy, dw, dh);
+        let (source_rect, dest_rect) = self.adjust_source_dest_rects(
+            snapshot.size(),
+            sx * scale.0,
+            sy * scale.1,
+            sw * scale.0,
+            sh * scale.1,
+            dx,
+            dy,
+            dw,
+            dh,
+        );
 
         // Step 5. If one of the sw or sh arguments is zero, then return. Nothing is painted.
         if !is_rect_valid(source_rect) || !is_rect_valid(dest_rect) {
@@ -814,6 +979,22 @@ impl CanvasState {
                         self.state.borrow().transform,
                     ));
                 },
+                #[cfg(feature = "webgpu")]
+                OffscreenRenderingContext::WebGPU(ref context) => {
+                    let Some(snapshot) = context.get_image_data() else {
+                        return Ok(());
+                    };
+
+                    self.send_canvas_command(CanvasCommand::DrawImage(
+                        snapshot.into_shared(),
+                        dest_rect,
+                        source_rect,
+                        smoothing_enabled,
+                        self.state.borrow().shadow_options(),
+                        self.state.borrow().composition_options(),
+                        self.state.borrow().transform,
+                    ));
+                },
                 OffscreenRenderingContext::Detached => return Err(Error::InvalidState(None)),
             }
         } else {
@@ -880,8 +1061,9 @@ impl CanvasState {
                     ));
                 },
                 RenderingContext::Placeholder(ref context) => {
+                    // Nothing was drawn yet.
                     let Some(context) = context.context() else {
-                        return Err(Error::InvalidState(None));
+                        return Ok(());
                     };
                     match *context {
                         OffscreenRenderingContext::Context2d(ref context) => {
@@ -944,9 +1126,24 @@ impl CanvasState {
                                 self.state.borrow().transform,
                             ));
                         },
-                        OffscreenRenderingContext::Detached => {
-                            return Err(Error::InvalidState(None));
+                        #[cfg(feature = "webgpu")]
+                        OffscreenRenderingContext::WebGPU(ref context) => {
+                            let Some(snapshot) = context.get_image_data() else {
+                                return Ok(());
+                            };
+
+                            self.send_canvas_command(CanvasCommand::DrawImage(
+                                snapshot.into_shared(),
+                                dest_rect,
+                                source_rect,
+                                smoothing_enabled,
+                                self.state.borrow().shadow_options(),
+                                self.state.borrow().composition_options(),
+                                self.state.borrow().transform,
+                            ));
                         },
+                        // Someone else draws into it. What that is stays unknown here.
+                        OffscreenRenderingContext::Detached => return Ok(()),
                     }
                 },
                 // Sanderling: WebGL as well. Servo threw an error.
@@ -1134,17 +1331,15 @@ impl CanvasState {
 
         // When the source rectangle is outside the source image,
         // the destination rectangle must be clipped in the same proportion.
-        let dest_rect_width_scaled: f64 = dw * width_ratio;
-        let dest_rect_height_scaled: f64 = dh * height_ratio;
-
         // The destination rectangle is the rectangle whose corners are the four points (dx, dy),
         // (dx+dw, dy), (dx+dw, dy+dh), (dx, dy+dh).
+        let cut_off = source_rect_clipped.origin - source_rect.origin;
         let dest_rect = Rect::new(
             Point2D::new(
-                dx.min(dx + dest_rect_width_scaled),
-                dy.min(dy + dest_rect_height_scaled),
+                dx.min(dx + dw) + dw.abs() * (cut_off.x / source_rect.size.width),
+                dy.min(dy + dh) + dh.abs() * (cut_off.y / source_rect.size.height),
             ),
-            Size2D::new(dest_rect_width_scaled.abs(), dest_rect_height_scaled.abs()),
+            Size2D::new(dw.abs() * width_ratio, dh.abs() * height_ratio),
         );
 
         let source_rect = Rect::new(
@@ -1169,7 +1364,8 @@ impl CanvasState {
 
         let state = self.state.borrow();
         let is_simple = state.global_composition == CompositionOrBlending::default() &&
-            !state.shadow_options().need_to_draw_shadow();
+            !state.shadow_options().need_to_draw_shadow() &&
+            state.filters.is_empty();
         // The picture is cut between whole pixels, or it would be drawn a little differently.
         if !is_simple || source != source.round_out() || source.area() < MIN_AREA {
             return None;
@@ -1232,10 +1428,9 @@ impl CanvasState {
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-clearrect>
     pub(super) fn clear_rect(&self, x: f64, y: f64, width: f64, height: f64) {
         if let Some(rect) = self.create_drawable_rect(x, y, width, height) {
-            self.send_canvas_command(CanvasCommand::ClearRect(
-                rect,
-                self.state.borrow().transform,
-            ));
+            let transform = self.state.borrow().transform;
+            self.send_canvas_command(CanvasCommand::ClearRect(rect, transform));
+            self.blacken(rect, transform);
         }
     }
 
@@ -1479,6 +1674,24 @@ impl CanvasState {
         ))
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-createconicgradient>
+    pub(super) fn create_conic_gradient(
+        &self,
+        global: &GlobalScope,
+        cx: &mut JSContext,
+        angle: Finite<f64>,
+        x: Finite<f64>,
+        y: Finite<f64>,
+    ) -> DomRoot<CanvasGradient> {
+        let style = ConicGradientStyle {
+            x: *x,
+            y: *y,
+            angle: *angle,
+            stops: Vec::new(),
+        };
+        CanvasGradient::new(global, cx, CanvasGradientStyle::Conic(style))
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-createpattern>
     pub(super) fn create_pattern(
         &self,
@@ -1622,6 +1835,126 @@ impl CanvasState {
         self.state.borrow_mut().image_smoothing_enabled = value;
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-imagesmoothingquality>
+    pub(super) fn image_smoothing_quality(&self) -> ImageSmoothingQuality {
+        self.state.borrow().image_smoothing_quality
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-imagesmoothingquality>
+    pub(super) fn set_image_smoothing_quality(&self, value: ImageSmoothingQuality) {
+        self.state.borrow_mut().image_smoothing_quality = value;
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-filter>
+    pub(super) fn filter(&self) -> DOMString {
+        self.state.borrow().filter.clone()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-filter>
+    pub(super) fn set_filter(&self, value: DOMString) {
+        let filters = parse_filters(&value.str());
+        if let Some(filters) = filters {
+            let mut state = self.state.borrow_mut();
+            state.filters = filters;
+            state.filter = value;
+        }
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-letterspacing>
+    pub(super) fn letter_spacing(&self) -> DOMString {
+        self.state.borrow().letter_spacing.write().into()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-letterspacing>
+    pub(super) fn set_letter_spacing(&self, value: DOMString) {
+        if let Some(spacing) = TextSpacing::parse(&value.str()) {
+            self.state.borrow_mut().letter_spacing = spacing;
+        }
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-wordspacing>
+    pub(super) fn word_spacing(&self) -> DOMString {
+        self.state.borrow().word_spacing.write().into()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-wordspacing>
+    pub(super) fn set_word_spacing(&self, value: DOMString) {
+        if let Some(spacing) = TextSpacing::parse(&value.str()) {
+            self.state.borrow_mut().word_spacing = spacing;
+        }
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fontkerning>
+    pub(super) fn font_kerning(&self) -> CanvasFontKerning {
+        self.state.borrow().font_kerning
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fontkerning>
+    pub(super) fn set_font_kerning(&self, value: CanvasFontKerning) {
+        self.state.borrow_mut().font_kerning = value;
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fontstretch>
+    pub(super) fn font_stretch(&self) -> CanvasFontStretch {
+        self.state.borrow().font_stretch
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fontstretch>
+    pub(super) fn set_font_stretch(&self, value: CanvasFontStretch) {
+        self.state.borrow_mut().font_stretch = value;
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fontvariantcaps>
+    pub(super) fn font_variant_caps(&self) -> CanvasFontVariantCaps {
+        self.state.borrow().font_variant_caps
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fontvariantcaps>
+    pub(super) fn set_font_variant_caps(&self, value: CanvasFontVariantCaps) {
+        self.state.borrow_mut().font_variant_caps = value;
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-textrendering>
+    pub(super) fn text_rendering(&self) -> CanvasTextRendering {
+        self.state.borrow().text_rendering
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-textrendering>
+    pub(super) fn set_text_rendering(&self, value: CanvasTextRendering) {
+        self.state.borrow_mut().text_rendering = value;
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-lang>
+    pub(super) fn lang(&self) -> DOMString {
+        self.state.borrow().lang.clone()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-lang>
+    pub(super) fn set_lang(&self, value: DOMString) {
+        self.state.borrow_mut().lang = value;
+    }
+
+    /// Added for Sanderling: whether text runs from right to left. What scripts have changed since the
+    /// last layout is not known here, as text must not wait for another one.
+    fn is_rtl(&self, canvas: Option<&HTMLCanvasElement>) -> bool {
+        match self.state.borrow().direction {
+            CanvasDirection::Ltr => false,
+            CanvasDirection::Rtl => true,
+            CanvasDirection::Inherit => canvas
+                .and_then(|canvas| canvas.upcast::<Element>().style_without_reflow())
+                .is_some_and(|style| !style.writing_mode.is_bidi_ltr()),
+        }
+    }
+
+    fn text_spacings(&self, font_size: Au) -> TextSpacings {
+        let state = self.state.borrow();
+        TextSpacings {
+            letters: state.letter_spacing.to_au(font_size),
+            words: state.word_spacing.to_au(font_size),
+            has_kerning: state.font_kerning != CanvasFontKerning::None,
+        }
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-filltext>
     #[expect(clippy::too_many_arguments)]
     pub(super) fn fill_text(
@@ -1658,6 +1991,7 @@ impl CanvasState {
             Point2D::new(x, y),
             size,
             max_width,
+            self.is_rtl(canvas),
         ) else {
             return;
         };
@@ -1707,6 +2041,7 @@ impl CanvasState {
             Point2D::new(x, y),
             size,
             max_width,
+            self.is_rtl(canvas),
         ) else {
             return;
         };
@@ -1750,6 +2085,8 @@ impl CanvasState {
 
         let font_context = &global.font_context();
         let font_style = self.font_style();
+        let font_size = font_style.font_size.computed_size().px();
+        let spacings = self.text_spacings(Au::from_f32_px(font_size));
         let font_group = font_context.font_group(font_style);
         let Some(font) = font_group.first(font_context) else {
             warn!("Could not measure canvas text, because there was no first font.");
@@ -1757,13 +2094,14 @@ impl CanvasState {
         };
         let ascent = font.metrics().ascent.to_f64_px();
         let descent = font.metrics().descent.to_f64_px();
-        let runs = self.build_unshaped_text_runs(font_context, &text, &font_group);
+        let is_rtl = self.is_rtl(canvas);
+        let runs = self.build_unshaped_text_runs(font_context, &text, &font_group, is_rtl);
 
         let mut total_advance = 0.0;
         let shaped_runs: Vec<_> = runs
             .into_iter()
             .filter_map(|unshaped_text_run| {
-                let text_run = unshaped_text_run.into_shaped_text_run(total_advance)?;
+                let text_run = unshaped_text_run.into_shaped_text_run(total_advance, spacings)?;
                 total_advance += text_run.advance;
                 Some(text_run)
             })
@@ -1775,18 +2113,15 @@ impl CanvasState {
             .reduce(|a, b| a.union(&b))
             .unwrap_or_default();
 
-        let baseline = font.baseline().unwrap_or_else(|| FontBaseline {
-            hanging_baseline: (ascent * HANGING_BASELINE_DEFAULT) as f32,
-            ideographic_baseline: (-descent * IDEOGRAPHIC_BASELINE_DEFAULT) as f32,
-            alphabetic_baseline: 0.,
-        });
+        let baseline = baselines_of(&font);
         let ideographic_baseline = baseline.ideographic_baseline as f64;
         let alphabetic_baseline = baseline.alphabetic_baseline as f64;
         let hanging_baseline = baseline.hanging_baseline as f64;
 
         let state = self.state.borrow();
         let anchor_x = match state.text_align {
-            CanvasTextAlign::End => total_advance,
+            CanvasTextAlign::Start if is_rtl => total_advance,
+            CanvasTextAlign::End if !is_rtl => total_advance,
             CanvasTextAlign::Center => total_advance / 2.,
             CanvasTextAlign::Right => total_advance,
             _ => 0.,
@@ -1800,6 +2135,10 @@ impl CanvasState {
             CanvasTextBaseline::Bottom => -descent,
         };
 
+        let em_scale = match ascent + descent {
+            height if height > 0. => font_size as f64 / height,
+            _ => 1.,
+        };
         TextMetrics::new(
             global,
             cx,
@@ -1811,8 +2150,9 @@ impl CanvasState {
             descent + anchor_y,
             bounding_box.max_y() - anchor_y,
             anchor_y - bounding_box.min_y(),
-            ascent - anchor_y,
-            descent + anchor_y,
+            // The ascent and descent of the font, scaled to add up to its size.
+            ascent * em_scale - anchor_y,
+            descent * em_scale + anchor_y,
             hanging_baseline - anchor_y,
             alphabetic_baseline - anchor_y,
             ideographic_baseline - anchor_y,
@@ -1845,11 +2185,49 @@ impl CanvasState {
     }
 
     fn font_style(&self) -> ServoArc<Font> {
-        self.state
-            .borrow()
+        let state = self.state.borrow();
+        let style = state
             .font_style
             .clone()
-            .unwrap_or_else(|| ServoArc::new(Font::initial_values()))
+            .unwrap_or_else(|| ServoArc::new(Font::initial_values()));
+        // Sanderling: what the page has set besides the font.
+        let is_plain = state.font_stretch == CanvasFontStretch::Normal &&
+            state.font_variant_caps == CanvasFontVariantCaps::Normal &&
+            state.lang == "inherit";
+        if is_plain {
+            return style;
+        }
+        let mut style = (*style).clone();
+        let width = match state.font_stretch {
+            CanvasFontStretch::Normal => None,
+            CanvasFontStretch::Ultra_condensed => Some(50.),
+            CanvasFontStretch::Extra_condensed => Some(62.5),
+            CanvasFontStretch::Condensed => Some(75.),
+            CanvasFontStretch::Semi_condensed => Some(87.5),
+            CanvasFontStretch::Semi_expanded => Some(112.5),
+            CanvasFontStretch::Expanded => Some(125.),
+            CanvasFontStretch::Extra_expanded => Some(150.),
+            CanvasFontStretch::Ultra_expanded => Some(200.),
+        };
+        if let Some(width) = width {
+            style.set_font_width(computed_font::FontWidth::from_percentage(width / 100.));
+        }
+        let caps = match state.font_variant_caps {
+            CanvasFontVariantCaps::Normal => None,
+            CanvasFontVariantCaps::Small_caps => Some(FontVariantCaps::SmallCaps),
+            CanvasFontVariantCaps::All_small_caps => Some(FontVariantCaps::AllSmallCaps),
+            CanvasFontVariantCaps::Petite_caps => Some(FontVariantCaps::PetiteCaps),
+            CanvasFontVariantCaps::All_petite_caps => Some(FontVariantCaps::AllPetiteCaps),
+            CanvasFontVariantCaps::Unicase => Some(FontVariantCaps::Unicase),
+            CanvasFontVariantCaps::Titling_caps => Some(FontVariantCaps::TitlingCaps),
+        };
+        if let Some(caps) = caps {
+            style.set_font_variant_caps(caps);
+        }
+        if state.lang != "inherit" {
+            style._x_lang = computed_font::XLang(Atom::from(&*state.lang.str()));
+        }
+        ServoArc::new(style)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-font>
@@ -2014,11 +2392,12 @@ impl CanvasState {
         global: &GlobalScope,
         sw: i32,
         sh: i32,
+        color_space: PredefinedColorSpace,
     ) -> Fallible<DomRoot<ImageData>> {
         if sw == 0 || sh == 0 {
             return Err(Error::IndexSize(None));
         }
-        ImageData::new(cx, global, sw.unsigned_abs(), sh.unsigned_abs(), None)
+        ImageData::new_blank(cx, global, sw.unsigned_abs(), sh.unsigned_abs(), color_space)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-createimagedata>
@@ -2028,7 +2407,13 @@ impl CanvasState {
         global: &GlobalScope,
         imagedata: &ImageData,
     ) -> Fallible<DomRoot<ImageData>> {
-        ImageData::new(cx, global, imagedata.Width(), imagedata.Height(), None)
+        ImageData::new_blank(
+            cx,
+            global,
+            imagedata.Width(),
+            imagedata.Height(),
+            imagedata.ColorSpace(),
+        )
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-getimagedata>
@@ -2042,6 +2427,7 @@ impl CanvasState {
         sy: i32,
         sw: i32,
         sh: i32,
+        color_space: PredefinedColorSpace,
     ) -> Fallible<DomRoot<ImageData>> {
         // FIXME(nox): There are many arithmetic operations here that can
         // overflow or underflow, this should probably be audited.
@@ -2055,39 +2441,24 @@ impl CanvasState {
         }
 
         let (origin, size) = adjust_size_sign(Point2D::new(sx, sy), Size2D::new(sw, sh));
-        let read_rect = match pixels::clip(origin, size.to_u32(), canvas_size) {
-            Some(rect) => rect,
-            None => {
-                // All the pixels are outside the canvas surface.
-                return ImageData::new(cx, global, size.width, size.height, None);
-            },
-        };
-
-        let data = if self.is_paintable() {
+        let image_data = ImageData::new_blank(cx, global, size.width, size.height, color_space)?;
+        // Nothing to copy if all the pixels are outside the canvas surface.
+        if let Some(read_rect) = pixels::clip(origin, size, canvas_size) &&
+            self.is_paintable()
+        {
             let (sender, receiver) = generic_channel::channel().unwrap();
             self.send_canvas_command_immediate(CanvasCommand::GetImageData(
                 Some(read_rect),
                 sender,
             ));
 
-            let mut snapshot = receiver.recv().unwrap().to_owned();
+            let snapshot = receiver.recv().unwrap().to_owned();
             // Sanderling: straight into the page's array. The snapshot may be shared with an
             // image bitmap, and changing it or making a vector of it would copy it.
-            if snapshot.size() == size {
-                return ImageData::new_from_snapshot(cx, global, &snapshot);
-            }
-            snapshot.transform(
-                SnapshotAlphaMode::Transparent {
-                    premultiplied: false,
-                },
-                SnapshotPixelFormat::RGBA,
-            );
-            Some(snapshot.into())
-        } else {
-            None
-        };
-
-        ImageData::new(cx, global, size.width, size.height, data)
+            let at = read_rect.origin.to_i64() - origin.to_i64();
+            image_data.write_pixels(cx.no_gc(), &snapshot, at.to_point().to_usize())?;
+        }
+        Ok(image_data)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-putimagedata>
@@ -2153,20 +2524,22 @@ impl CanvasState {
             Some(rect) => rect,
             None => return,
         };
-        let (dst_origin, _) = adjust_size_sign(
-            Point2D::new(dirty_x.saturating_add(dx), dirty_y.saturating_add(dy)),
-            Size2D::new(dirty_width, dirty_height),
-        );
         // By clipping to the canvas surface, we avoid sending any pixel
         // that would fall outside it.
-        let dst_rect = match pixels::clip(dst_origin, src_rect.size, canvas_size) {
-            Some(rect) => rect,
-            None => return,
+        let offset = Vector2D::new(dx as i64, dy as i64);
+        let Some(dst_rect) = src_rect
+            .to_i64()
+            .translate(offset)
+            .intersection(&Rect::from_size(canvas_size.to_i64()))
+        else {
+            return;
         };
+        let src_origin = (dst_rect.origin - offset).to_u32();
+        let dst_rect = dst_rect.to_u32();
 
         // Step 7.
         let snapshot =
-            imagedata.get_snapshot_rect(no_gc, Rect::new(src_rect.origin, dst_rect.size));
+            imagedata.get_snapshot_rect(no_gc, Rect::new(src_origin, dst_rect.size));
         // Flushing is not required for correctness, but optimization heuristics for heavy command.
         self.send_canvas_command_immediate(CanvasCommand::PutImageData(
             dst_rect,
@@ -2289,6 +2662,9 @@ impl CanvasState {
     }
 
     pub(super) fn stroke_(&self, path: Path) {
+        let Some(path) = path.without_dots() else {
+            return;
+        };
         let style = self.state.borrow().stroke_style.to_fill_or_stroke_style();
         self.send_canvas_command(CanvasCommand::StrokePath(
             path,
@@ -2343,6 +2719,23 @@ impl CanvasState {
             CanvasFillRule::Evenodd => FillRule::Evenodd,
         };
         path.is_point_in_path(x, y, fill_rule)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-ispointinstroke>
+    pub(super) fn is_point_in_stroke(&self, x: f64, y: f64) -> bool {
+        let path = self.current_default_path.borrow().clone();
+        self.is_point_in_stroke_(path, x, y)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-ispointinstroke>
+    pub(super) fn is_point_in_stroke_(&self, path: Path, x: f64, y: f64) -> bool {
+        let state = self.state.borrow();
+        // The transformation also changes the shape of the line, but not where the point is.
+        let Some(inverse) = state.transform.inverse() else {
+            return false;
+        };
+        let point = inverse.transform_point(Point2D::new(x, y));
+        path.is_point_in_stroke(point.x, point.y, &state.line_options())
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-scale>
@@ -2558,6 +2951,7 @@ impl CanvasState {
         origin: Point2D<f64>,
         size: f64,
         max_width: Option<f64>,
+        is_rtl: bool,
     ) -> Option<(Rect<f64>, Vec<TextRun>)> {
         let font_context = &global_scope.font_context();
 
@@ -2572,21 +2966,22 @@ impl CanvasState {
         // > Step 3: Let font be the current font of target, as given by that object's font
         // > attribute.
         let font_style = self.font_style();
+        let spacings = self.text_spacings(Au::from_f64_px(size));
         let font_group = font_context.font_group_with_size(font_style, Au::from_f64_px(size));
         let Some(first_font) = font_group.first(font_context) else {
             warn!("Could not render canvas text, because there was no first font.");
             return None;
         };
 
-        let runs = self.build_unshaped_text_runs(font_context, &text, &font_group);
+        let runs = self.build_unshaped_text_runs(font_context, &text, &font_group, is_rtl);
 
         // TODO: This doesn't do any kind of line layout at all. In particular, there needs
-        // to be some alignment along a baseline and also support for bidi text.
+        // to be some alignment along a baseline.
         let mut total_advance = 0.0;
         let mut shaped_runs: Vec<_> = runs
             .into_iter()
             .filter_map(|unshaped_text_run| {
-                let text_run = unshaped_text_run.into_shaped_text_run(total_advance)?;
+                let text_run = unshaped_text_run.into_shaped_text_run(total_advance, spacings)?;
                 total_advance += text_run.advance;
                 Some(text_run)
             })
@@ -2605,27 +3000,29 @@ impl CanvasState {
         if let Some(max_width) = max_width {
             let new_size = (max_width / total_advance * size).floor().max(5.);
             if total_advance > max_width && new_size != size {
-                return self.text_with_size(global_scope, &text, origin, new_size, Some(max_width));
+                return self.text_with_size(global_scope, &text, origin, new_size, Some(max_width), is_rtl);
             }
         }
 
         // > Step 7: Find the anchor point for the line of text.
         let start =
-            self.find_anchor_point_for_line_of_text(origin, first_font.metrics(), total_advance);
+            self.find_anchor_point_for_line_of_text(origin, &first_font, total_advance, is_rtl);
 
         // > Step 8: Let result be an array constructed by iterating over each glyph in the inline box
         // > from left to right (if any), adding to the array, for each glyph, the shape of the glyph
         // > as it is in the inline box, positioned on a coordinate space using CSS pixels with its
         // > origin is at the anchor point.
-        let mut bounds = None;
+        let mut bounds: Option<Rect<f64>> = None;
         for text_run in shaped_runs.iter_mut() {
             for glyph_and_position in text_run.glyphs_and_positions.iter_mut() {
                 glyph_and_position.point += Vector2D::new(start.x as f32, start.y as f32);
             }
-            bounds
-                .get_or_insert(text_run.bounds)
-                .union(&text_run.bounds);
+            bounds = Some(bounds.map_or(text_run.bounds, |all| all.union(&text_run.bounds)));
         }
+        // Sanderling: in fonts, larger numbers are further up.
+        let bounds = bounds.map(|bounds| {
+            Rect::new(Point2D::new(bounds.origin.x, -bounds.max_y()), bounds.size)
+        });
 
         Some((
             bounds
@@ -2640,15 +3037,53 @@ impl CanvasState {
         font_context: &FontContext,
         text: &'text str,
         font_group: &FontGroup,
+        is_rtl: bool,
+    ) -> Vec<UnshapedTextRun<'text>> {
+        // Sanderling: Servo drew Hebrew and Arabic text from left to right.
+        let is_plain = !is_rtl && text.chars().all(|character| character < '\u{590}');
+        if is_plain {
+            return self.build_unshaped_text_runs_of_one_direction(
+                font_context,
+                text,
+                font_group,
+                false,
+            );
+        }
+        let level = if is_rtl { Level::rtl() } else { Level::ltr() };
+        let info = BidiInfo::new(text, Some(level));
+        let mut runs = Vec::new();
+        for paragraph in &info.paragraphs {
+            let (levels, ranges) = info.visual_runs(paragraph, paragraph.range.clone());
+            for range in ranges {
+                let is_rtl = levels[range.start].is_rtl();
+                let mut part = self.build_unshaped_text_runs_of_one_direction(
+                    font_context,
+                    &text[range],
+                    font_group,
+                    is_rtl,
+                );
+                if is_rtl {
+                    part.reverse();
+                }
+                runs.append(&mut part);
+            }
+        }
+        runs
+    }
+
+    fn build_unshaped_text_runs_of_one_direction<'text>(
+        &self,
+        font_context: &FontContext,
+        text: &'text str,
+        font_group: &FontGroup,
+        is_rtl: bool,
     ) -> Vec<UnshapedTextRun<'text>> {
         let mut runs = Vec::new();
-        // TODO: canvas also has experimental `lang` attribute (https://developer.mozilla.org/en-US/docs/Web/API/CanvasRenderingContext2D/lang),
-        // which Servo doesn't support yet. When this attribute is supported, some changes may be needed here.
         let language = self.font_style()._x_lang.0.clone();
         let language_for_fallback = LanguageIdentifier::try_from_locale_bytes(language.as_bytes())
             .unwrap_or(LanguageIdentifier::UNKNOWN)
             .language;
-        let mut current_text_run = UnshapedTextRun::new(language.clone());
+        let mut current_text_run = UnshapedTextRun::new(language.clone(), is_rtl);
         let mut current_text_run_start_index = 0;
 
         // Variation Selectors (U+FE00–U+FE0F) and Variation Selectors Supplement (U+E0100–U+E01EF)
@@ -2679,6 +3114,7 @@ impl CanvasState {
                         script,
                         string: Default::default(),
                         language: language.clone(),
+                        is_rtl,
                     },
                 );
                 current_text_run_start_index = index;
@@ -2702,16 +3138,11 @@ impl CanvasState {
     fn find_anchor_point_for_line_of_text(
         &self,
         origin: Point2D<f64>,
-        metrics: &FontMetrics,
+        font: &FontRef,
         width: f64,
+        is_rtl: bool,
     ) -> Point2D<f64> {
-        let state = self.state.borrow();
-        let is_rtl = match state.direction {
-            CanvasDirection::Ltr => false,
-            CanvasDirection::Rtl => true,
-            CanvasDirection::Inherit => false, // TODO: resolve direction wrt to canvas element
-        };
-
+        let metrics = font.metrics();
         let text_align = match self.text_align() {
             CanvasTextAlign::Start if is_rtl => CanvasTextAlign::Right,
             CanvasTextAlign::Start => CanvasTextAlign::Left,
@@ -2729,8 +3160,8 @@ impl CanvasState {
         let descent = metrics.descent.to_f64_px();
         let anchor_y = match self.text_baseline() {
             CanvasTextBaseline::Top => ascent,
-            CanvasTextBaseline::Hanging => ascent * HANGING_BASELINE_DEFAULT,
-            CanvasTextBaseline::Ideographic => -descent * IDEOGRAPHIC_BASELINE_DEFAULT,
+            CanvasTextBaseline::Hanging => baselines_of(font).hanging_baseline as f64,
+            CanvasTextBaseline::Ideographic => baselines_of(font).ideographic_baseline as f64,
             CanvasTextBaseline::Middle => (ascent - descent) / 2.,
             CanvasTextBaseline::Alphabetic => 0.,
             CanvasTextBaseline::Bottom => -descent,
@@ -2738,6 +3169,18 @@ impl CanvasState {
 
         origin + Vector2D::new(anchor_x, anchor_y)
     }
+}
+
+fn baselines_of(font: &FontRef) -> FontBaseline {
+    font.baseline().unwrap_or_else(|| {
+        let metrics = font.metrics();
+        FontBaseline {
+            hanging_baseline: (metrics.ascent.to_f64_px() * HANGING_BASELINE_DEFAULT) as f32,
+            ideographic_baseline: (-metrics.descent.to_f64_px() * IDEOGRAPHIC_BASELINE_DEFAULT)
+                as f32,
+            alphabetic_baseline: 0.,
+        }
+    })
 }
 
 impl Drop for CanvasState {
@@ -2755,15 +3198,17 @@ struct UnshapedTextRun<'a> {
     script: Script,
     string: &'a str,
     language: Atom,
+    is_rtl: bool,
 }
 
 impl UnshapedTextRun<'_> {
-    fn new(language: Atom) -> Self {
+    fn new(language: Atom, is_rtl: bool) -> Self {
         Self {
             font: Default::default(),
             script: Default::default(),
             string: Default::default(),
             language,
+            is_rtl,
         }
     }
 
@@ -2779,17 +3224,27 @@ impl UnshapedTextRun<'_> {
         }
     }
 
-    fn into_shaped_text_run(self, previous_advance: f32) -> Option<TextRun> {
+    fn into_shaped_text_run(
+        self,
+        previous_advance: f32,
+        spacings: TextSpacings,
+    ) -> Option<TextRun> {
         debug_assert!(!self.string.is_empty() && self.font.is_some());
         let font = self.font?;
 
+        let mut flags = ShapingFlags::empty();
+        flags.set(
+            ShapingFlags::DISABLE_KERNING_SHAPING_FLAG,
+            !spacings.has_kerning,
+        );
+        flags.set(ShapingFlags::RTL_FLAG, self.is_rtl);
         let options = ShapingOptions {
-            letter_spacing: Au::zero(),
-            word_spacing: Au::zero(),
+            letter_spacing: spacings.letters,
+            word_spacing: spacings.words,
             script: self.script,
             language: self.language,
             language_override: None,
-            flags: ShapingFlags::empty(),
+            flags,
             ligatures: FontVariantLigatures::NORMAL,
             numeric: FontVariantNumeric::NORMAL,
             east_asian: FontVariantEastAsian::NORMAL,
@@ -2808,12 +3263,18 @@ impl UnshapedTextRun<'_> {
                 let glyph_offset = glyph.offset().unwrap_or(Point2D::zero());
                 let glyph_and_position = GlyphAndPosition {
                     id: glyph.id(),
-                    point: Point2D::new(previous_advance + advance, glyph_offset.y.to_f32_px()),
+                    point: Point2D::new(
+                        previous_advance + advance + glyph_offset.x.to_f32_px(),
+                        glyph_offset.y.to_f32_px(),
+                    ),
                 };
 
                 let glyph_bounds = font
                     .typographic_bounds(glyph.id())
-                    .translate(Vector2D::new(advance + previous_advance, 0.0));
+                    .translate(Vector2D::new(
+                        advance + previous_advance + glyph_offset.x.to_f32_px(),
+                        -glyph_offset.y.to_f32_px(),
+                    ));
                 bounds = Some(bounds.get_or_insert(glyph_bounds).union(&glyph_bounds));
 
                 advance += glyph.advance().to_f32_px();
@@ -2956,7 +3417,7 @@ where
     if style.font_style == FontStyle::ITALIC {
         write!(dest, "{} ", style.font_style.to_css_string())?;
     }
-    if style.font_weight.is_bold() {
+    if style.font_weight != computed_font::FontWeight::NORMAL {
         write!(dest, "{} ", style.font_weight.to_css_string())?;
     }
     if style.font_variant_caps == FontVariantCaps::SmallCaps {
@@ -3001,11 +3462,117 @@ impl Convert<FillRule> for CanvasFillRule {
 
 fn replace_ascii_whitespace(text: &str) -> String {
     text.chars()
+        // It takes no space.
+        .filter(|c| *c != '\0')
         .map(|c| match c {
             ' ' | '\t' | '\n' | '\r' | '\x0C' => '\x20',
             _ => c,
         })
         .collect()
+}
+
+/// Added for Sanderling: reads a value of the property `filter`. Lengths have no style to refer to.
+fn parse_filters(text: &str) -> Option<Vec<CanvasFilter>> {
+    let context = parser_context_for_anonymous_content(
+        CssRuleType::Style,
+        ParsingMode::DEFAULT,
+        &ANONYMOUS_CONTENT_URL_DATA,
+    );
+    let filters = Parser::new(text)
+        .parse_entirely(|parser| filter::parse(&context, parser))
+        .ok()?;
+    let mut result = Vec::new();
+    for filter in filters.0.iter() {
+        let matrix = match filter.to_computed_value_without_context().ok()? {
+            Filter::Blur(radius) => {
+                result.push(CanvasFilter::Blur(radius.px() as f64));
+                continue;
+            },
+            Filter::DropShadow(shadow) => {
+                result.push(CanvasFilter::DropShadow {
+                    offset_x: shadow.horizontal.px() as f64,
+                    offset_y: shadow.vertical.px() as f64,
+                    deviation: shadow.blur.px() as f64,
+                    color: shadow.color.resolve_to_absolute(&AbsoluteColor::BLACK),
+                });
+                continue;
+            },
+            // TODO: Support the filters of SVG.
+            Filter::Url(_) => continue,
+            Filter::Brightness(amount) => scale_colors(amount.0, 0.),
+            Filter::Contrast(amount) => scale_colors(amount.0, 0.5 - 0.5 * amount.0),
+            Filter::Invert(amount) => scale_colors(1. - 2. * amount.0, amount.0),
+            Filter::Opacity(amount) => {
+                let mut matrix = scale_colors(1., 0.);
+                matrix[18] = amount.0;
+                matrix
+            },
+            Filter::Grayscale(amount) => {
+                let rest = 1. - amount.0;
+                mix_colors([
+                    [0.2126 + 0.7874 * rest, 0.7152 - 0.7152 * rest, 0.0722 - 0.0722 * rest],
+                    [0.2126 - 0.2126 * rest, 0.7152 + 0.2848 * rest, 0.0722 - 0.0722 * rest],
+                    [0.2126 - 0.2126 * rest, 0.7152 - 0.7152 * rest, 0.0722 + 0.9278 * rest],
+                ])
+            },
+            Filter::Sepia(amount) => {
+                let rest = 1. - amount.0;
+                mix_colors([
+                    [0.393 + 0.607 * rest, 0.769 - 0.769 * rest, 0.189 - 0.189 * rest],
+                    [0.349 - 0.349 * rest, 0.686 + 0.314 * rest, 0.168 - 0.168 * rest],
+                    [0.272 - 0.272 * rest, 0.534 - 0.534 * rest, 0.131 + 0.869 * rest],
+                ])
+            },
+            Filter::Saturate(amount) => {
+                let amount = amount.0;
+                mix_colors([
+                    [0.213 + 0.787 * amount, 0.715 - 0.715 * amount, 0.072 - 0.072 * amount],
+                    [0.213 - 0.213 * amount, 0.715 + 0.285 * amount, 0.072 - 0.072 * amount],
+                    [0.213 - 0.213 * amount, 0.715 - 0.715 * amount, 0.072 + 0.928 * amount],
+                ])
+            },
+            Filter::HueRotate(angle) => {
+                let (sin, cos) = angle.radians().sin_cos();
+                mix_colors([
+                    [
+                        0.213 + cos * 0.787 - sin * 0.213,
+                        0.715 - cos * 0.715 - sin * 0.715,
+                        0.072 - cos * 0.072 + sin * 0.928,
+                    ],
+                    [
+                        0.213 - cos * 0.213 + sin * 0.143,
+                        0.715 + cos * 0.285 + sin * 0.140,
+                        0.072 - cos * 0.072 - sin * 0.283,
+                    ],
+                    [
+                        0.213 - cos * 0.213 - sin * 0.787,
+                        0.715 - cos * 0.715 + sin * 0.715,
+                        0.072 + cos * 0.928 + sin * 0.072,
+                    ],
+                ])
+            },
+        };
+        result.push(CanvasFilter::Colors(matrix));
+    }
+    Some(result)
+}
+
+/// The matrix that multiplies each color with a number and adds another.
+fn scale_colors(factor: f32, added: f32) -> [f32; 20] {
+    let mut matrix = mix_colors([[factor, 0., 0.], [0., factor, 0.], [0., 0., factor]]);
+    matrix[4] = added;
+    matrix[9] = added;
+    matrix[14] = added;
+    matrix
+}
+
+fn mix_colors(rows: [[f32; 3]; 3]) -> [f32; 20] {
+    let mut matrix = [0.; 20];
+    for (index, row) in rows.iter().enumerate() {
+        matrix[index * 5..index * 5 + 3].copy_from_slice(row);
+    }
+    matrix[18] = 1.;
+    matrix
 }
 
 /// Same as stylo's private LARGER_FONT_SIZE_RATIO (style/values/specified/font.rs),
@@ -3155,4 +3722,29 @@ fn calculate_derived_offscreen_font_size(
         used_size: size,
         keyword_info: keyword_info.unwrap_or_else(KeywordInfo::none),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use app_units::Au;
+
+    use super::TextSpacing;
+
+    #[test]
+    fn spacing_is_read_and_written() {
+        for (text, written, pixels) in [
+            ("3px", "3px", 3.),
+            ("-1.5PX", "-1.5px", -1.5),
+            (" 0.5em ", "0.5em", 10.),
+            ("2rem", "2rem", 32.),
+            ("0", "0px", 0.),
+        ] {
+            let spacing = TextSpacing::parse(text).unwrap();
+            assert_eq!(spacing.write(), written);
+            assert_eq!(spacing.to_au(Au::from_px(20)), Au::from_f32_px(pixels));
+        }
+        for wrong in ["", "3", "px", "infpx", "1px 2px", "10%"] {
+            assert_eq!(TextSpacing::parse(wrong), None, "{wrong}");
+        }
+    }
 }

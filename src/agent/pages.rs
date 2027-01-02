@@ -5,20 +5,24 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
+use embedder_traits::capture::{CaptureKind, CaptureWish};
 use euclid::Scale;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sanderling::pop_ups::Gate;
 use servo::user_contents::UserScriptWorld;
 use servo::{
-    ClipboardDelegate, CreateNewWebViewRequest, EmbedderControl, InputEventId, InputEventResult,
+    CaptureDevicesRequest, CaptureRequest, ClipboardDelegate, CreateNewWebViewRequest, EmbedderControl, GenericCallback, InputEventId, InputEventResult,
     LoadStatus, NavigationRequest, OutsideLink, PermissionRequest, RenderingContext, Servo, SimpleDialog,
     StringRequest, UserContentManager, UserScript, WebView, WebViewBuilder, WebViewDelegate,
     WebViewId, WorldDocumentId, WorldMessage,
 };
+use servo_url::ImmutableOrigin;
 use url::Url;
 
 use super::requests::{self, Requests};
+use crate::capture::{self, Captures};
+use super::window::Shown;
 
 /// The name of the world that `page.js` runs in.
 const WORLD: &str = "agent";
@@ -31,6 +35,8 @@ pub struct Tab {
     pub is_loading: bool,
     /// Why there is no page, if it has crashed.
     pub crash: Option<String>,
+    /// Only made up cameras and such, in tests.
+    captures: Captures,
 }
 
 /// A page or a frame with `page.js` in it.
@@ -170,6 +176,7 @@ impl Pages {
             webview,
             is_loading: true,
             crash: None,
+            captures: Captures::default(),
         });
         self.show(before, index);
     }
@@ -202,6 +209,7 @@ impl Pages {
         let id = webview.id();
         webview.hide();
         self.requests.page_closed(id);
+        capture::forget_watchers(id);
         self.documents
             .borrow_mut()
             .retain(|_, document| document.webview != id);
@@ -353,6 +361,30 @@ impl Document {
     }
 }
 
+impl Shown for Pages {
+    const WHO: &str = "an AI agent";
+
+    fn page(&self) -> Option<WebView> {
+        self.page()
+    }
+
+    fn is_frame_ready(&self) -> &Cell<bool> {
+        &self.is_frame_ready
+    }
+
+    fn scale(&self) -> f32 {
+        self.scale()
+    }
+
+    fn set_scale(&self, scale: f32) {
+        self.set_scale(scale);
+    }
+
+    fn note_input(&self, id: InputEventId, is_down: bool) {
+        self.note_input(id, is_down);
+    }
+}
+
 impl WebViewDelegate for Pages {
     fn handle_world_message(
         &self,
@@ -419,6 +451,8 @@ impl WebViewDelegate for Pages {
         if self.is_active(&webview) {
             self.gate.borrow_mut().clear();
         }
+        capture::forget_watchers(webview.id());
+        self.update(webview.id(), |tab| tab.captures = Captures::default());
     }
 
     fn notify_input_event_handled(&self, _: WebView, id: InputEventId, _: InputEventResult) {
@@ -438,6 +472,7 @@ impl WebViewDelegate for Pages {
         self.update(webview.id(), |tab| {
             tab.is_loading = false;
             tab.crash = Some(reason);
+            tab.captures = Captures::default();
         });
     }
 
@@ -489,6 +524,37 @@ impl WebViewDelegate for Pages {
 
     fn request_permission(&self, _: WebView, request: PermissionRequest) {
         request.deny();
+    }
+
+    /// There is nobody to ask. Tests have cameras that are made up.
+    fn request_capture(&self, webview: WebView, request: CaptureRequest) {
+        if !capture::answers_itself() {
+            return self.note("The page asked for a camera, a microphone or the screen. Agents have none.".into());
+        }
+        if matches!(request.wish, CaptureWish::Devices { .. }) {
+            // Until the tab closes, which is enough for tests.
+            self.servo.set_capturing(webview.id(), &request.origin, true);
+        }
+        let url = webview.url();
+        self.update(webview.id(), |tab| {
+            capture::answer_alone(&mut tab.captures, url.as_ref(), request);
+        });
+    }
+
+    fn request_capture_devices(&self, webview: WebView, request: CaptureDevicesRequest) {
+        if capture::answers_itself() {
+            capture::list_devices(webview.id(), request, |_| true);
+        }
+    }
+
+    fn watch_capture_devices(&self, webview: WebView, on_change: GenericCallback<()>) {
+        if capture::answers_itself() && self.index(webview.id()).is_some() {
+            capture::watch(webview.id(), on_change);
+        }
+    }
+
+    fn capture_permission(&self, _: WebView, origin: ImmutableOrigin, _: CaptureKind) -> Option<bool> {
+        Some(capture::answers_itself() && origin.is_potentially_trustworthy())
     }
 
     fn show_embedder_control(&self, _: WebView, control: EmbedderControl) {
@@ -543,7 +609,7 @@ impl Pages {
 
 /// What pages copy, which stays among them. The real one holds what the person has copied.
 #[derive(Default)]
-struct Clipboard {
+pub struct Clipboard {
     text: RefCell<String>,
 }
 

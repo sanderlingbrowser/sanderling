@@ -58,6 +58,18 @@ impl HTMLBodyElement {
 }
 
 impl HTMLBodyElementMethods<crate::DomTypeHolder> for HTMLBodyElement {
+    // https://html.spec.whatwg.org/multipage/#dom-body-link
+    make_getter!(Link, "link");
+    make_setter!(SetLink, "link");
+
+    // https://html.spec.whatwg.org/multipage/#dom-body-vlink
+    make_getter!(VLink, "vlink");
+    make_setter!(SetVLink, "vlink");
+
+    // https://html.spec.whatwg.org/multipage/#dom-body-alink
+    make_getter!(ALink, "alink");
+    make_setter!(SetALink, "alink");
+
     // https://html.spec.whatwg.org/multipage/#dom-body-bgcolor
     make_getter!(BgColor, "bgcolor");
 

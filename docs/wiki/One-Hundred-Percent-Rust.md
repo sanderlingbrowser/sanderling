@@ -81,8 +81,12 @@ People asked why the program is so large. The last thorough look, on the Windows
 - Optimizing everything for size would save the most. With `opt-level = "s"` for the script crate alone, the program was 118 MB, and pages full of DOM calls were 6 to 11 % slower. We didn't take that.
 - What we took is a mix: level 2 by default, level 3 for the crates that pages wait for, and "s" for code that seldom runs. That gave 126.4 MB instead of 132.1 on Linux at the same speed. The list is in [Cargo.toml](https://github.com/sanderlingbrowser/sanderling/blob/main/Cargo.toml).
 
+## Calls
+
+[Calls](Media.md#calls) came last, with preview.28, and were a test of whether the rule holds for new things too. WebRTC usually means a large C++ library, OpenSSL or BoringSSL, libvpx and libopus. Here it is [str0m](https://github.com/algesten/str0m) for the connection, RustCrypto for its keys, and crates in Rust for VP8 and Opus. Our copy of str0m leaves out its own connections to cryptography, since [most of them bring C](https://github.com/sanderlingbrowser/sanderling/blob/main/vendor/str0m/Cargo.toml).
+
 ## What is left
 
 - **Linux video.** H.264, VP9 and AV1 are decoded by an installed FFmpeg. Rust decoders exist for some of these, none of which we have tested, and H.264 and AAC come with patents, so shipping a decoder isn't only a technical question.
-- **Windows' fonts** are read by DirectWrite, a system library.
+- **Windows' fonts** are found by DirectWrite, a system library. Since preview.27 we read the files [ourselves](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-fonts/platform/windows/design.rs), for speed: in the sandbox DirectWrite needs up to 0.4 seconds to open one, again in each process. [A tool](https://github.com/sanderlingbrowser/sanderling/blob/main/tools/fonts/src/main.rs) compares our numbers with its for all fonts of a computer.
 - **`unsafe` in the crates we took over** has never been counted or reviewed as a whole.

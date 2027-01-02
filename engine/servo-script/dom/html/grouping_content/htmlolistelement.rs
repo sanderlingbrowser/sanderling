@@ -8,6 +8,8 @@ use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix};
 use js::rust::HandleObject;
 
+use crate::dom::bindings::str::DOMString;
+use crate::dom::bindings::codegen::Bindings::HTMLOListElementBinding::HTMLOListElementMethods;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::document::Document;
 use crate::dom::html::htmlelement::HTMLElement;
@@ -45,4 +47,22 @@ impl HTMLOListElement {
             proto,
         )
     }
+}
+
+impl HTMLOListElementMethods<crate::DomTypeHolder> for HTMLOListElement {
+    // https://html.spec.whatwg.org/multipage/#dom-olist-reversed
+    make_bool_getter!(Reversed, "reversed");
+    make_bool_setter!(SetReversed, "reversed");
+
+    // https://html.spec.whatwg.org/multipage/#dom-olist-start
+    make_int_getter!(Start, "start", 1);
+    make_int_setter!(SetStart, "start");
+
+    // https://html.spec.whatwg.org/multipage/#dom-olist-type
+    make_getter!(Type, "type");
+    make_setter!(SetType, "type");
+
+    // https://html.spec.whatwg.org/multipage/#dom-olist-compact
+    make_bool_getter!(Compact, "compact");
+    make_bool_setter!(SetCompact, "compact");
 }

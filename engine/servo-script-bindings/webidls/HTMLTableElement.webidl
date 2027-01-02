@@ -48,3 +48,11 @@ partial interface HTMLTableElement {
   [CEReactions] attribute [LegacyNullToEmptyString] DOMString cellPadding;
   [CEReactions] attribute [LegacyNullToEmptyString] DOMString cellSpacing;
 };
+
+// Added for Sanderling: attributes that had been left out.
+partial interface HTMLTableElement {
+  [CEReactions] attribute DOMString border;
+  [CEReactions] attribute DOMString frame;
+  [CEReactions] attribute DOMString rules;
+  [CEReactions] attribute DOMString summary;
+};

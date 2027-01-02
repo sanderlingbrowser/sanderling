@@ -15,6 +15,8 @@ use sanderling_store::redb::{
 use sanderling_store::{Store as Tables, earlier, sqlite};
 use url::Url;
 
+use sanderling::extensions::{PastQuery, Visited};
+
 use super::index::{Index, Page, add_ranks, hash, host, rank};
 use super::{LINK, TYPED, keepable, now};
 
@@ -59,6 +61,9 @@ pub enum Task {
         icon: String,
     },
     FindIcons(Vec<String>),
+    ClearBetween(i64, i64),
+    Find(PastQuery, Sender<Vec<Visited>>),
+    FindVisits(String, Sender<Vec<i64>>),
 }
 
 impl Task {
@@ -70,8 +75,10 @@ impl Task {
             | Self::Choose { .. }
             | Self::Forget(_)
             | Self::Clear(_)
+            | Self::ClearBetween(..)
             | Self::KeepIcon { .. } => true,
             Self::Reload(_) | Self::Refresh(_) | Self::Import(..) | Self::FindIcons(_) => false,
+            Self::Find(..) | Self::FindVisits(..) => false,
         }
     }
 }
@@ -213,6 +220,18 @@ pub fn run(path: PathBuf, tasks: Receiver<Task>, answers: Sender<Answer>, wake: 
                 answer(store.load(number));
             }
             Task::FindIcons(hosts) => answer(store.icons(hosts)),
+            Task::Find(query, to) => {
+                // An extension that has gone does not wait any more.
+                let _ = to.send(store.find(&query).unwrap_or_else(|error| {
+                    eprintln!("sanderling: could not read the history: {error}");
+                    Vec::new()
+                }));
+                wake();
+            }
+            Task::FindVisits(url, to) => {
+                let _ = to.send(store.visits(&url).unwrap_or_default());
+                wake();
+            }
             task => {
                 // All that is waiting is written at once. Each time costs a wait for the disk, and
                 // keeps other windows from writing.
@@ -342,6 +361,10 @@ impl Open {
     /// Writes everything into a new file. redb leaves what was deleted in the old one until
     /// something else needs the place.
     fn rewrite(self) -> Result<()> {
+        if self.tables.is_in_memory() {
+            // The key for the file is locked.
+            return Ok(());
+        }
         // It is no longer needed, and it has what was deleted too.
         earlier::delete(&self.earlier_file());
         let new = self.path.with_extension("new.redb");
@@ -468,6 +491,12 @@ impl Store {
 
     /// Writes all of them or none.
     fn write(&mut self, tasks: &[Task]) -> Result<()> {
+        let clears_all = tasks.iter().any(|task| matches!(task, Task::Clear(None)));
+        if clears_all && sanderling_vault::is_locked(&self.path) {
+            // What cannot be read can still be deleted.
+            let _ = std::fs::remove_file(&self.path);
+            sanderling_store::were_deleted(&self.path);
+        }
         let open = Open::new(&self.path)?;
         let before = open.changes()?;
         open.change(|history| tasks.iter().try_for_each(|task| history.apply(task)))?;
@@ -477,11 +506,66 @@ impl Store {
         }
         if tasks
             .iter()
-            .any(|task| matches!(task, Task::Forget(_) | Task::Clear(_)))
+            .any(|task| matches!(task, Task::Forget(_) | Task::Clear(_) | Task::ClearBetween(..)))
         {
             open.rewrite()?;
         }
         Ok(())
+    }
+
+    /// The pages that were visited between two times, the last one first.
+    fn find(&self, query: &PastQuery) -> Result<Vec<Visited>> {
+        let open = Open::new(&self.path)?;
+        let read = open.tables.read()?;
+        // The last visit in that time and of all, how many there are, and how many were typed.
+        let mut found: HashMap<u64, (Option<i64>, i64, usize, usize)> = HashMap::new();
+        for visit in read.open_table(VISITS)?.iter()? {
+            let (key, weight) = visit?;
+            let (page, time) = key.value();
+            let (within, last, visits, typed) = found.entry(page).or_default();
+            if (query.from..query.to).contains(&time) {
+                *within = (*within).max(Some(time));
+            }
+            *last = (*last).max(time);
+            *visits += 1;
+            *typed += usize::from(weight.value() >= TYPED);
+        }
+        let mut found: Vec<_> = found.into_iter().filter(|(_, it)| it.0.is_some()).collect();
+        found.sort_by_key(|(_, (within, ..))| std::cmp::Reverse(*within));
+        let words = query.text.to_lowercase();
+        let words: Vec<_> = words.split_whitespace().collect();
+        let table = read.open_table(PAGES)?;
+        let mut pages = Vec::new();
+        for (id, (_, last, visits, typed)) in found {
+            if pages.len() >= query.most {
+                break;
+            }
+            let Some(page) = table.get(id)? else { continue };
+            let (url, title, _) = page.value();
+            let text = format!("{url} {title}").to_lowercase();
+            if words.iter().all(|word| text.contains(word)) {
+                pages.push(Visited {
+                    url: url.to_owned(),
+                    title: title.to_owned(),
+                    last,
+                    visits,
+                    typed,
+                });
+            }
+        }
+        Ok(pages)
+    }
+
+    /// When the user was on a page.
+    fn visits(&self, url: &str) -> Result<Vec<i64>> {
+        let open = Open::new(&self.path)?;
+        let read = open.tables.read()?;
+        let Some(id) = read.open_table(IDS)?.get(url)?.map(|id| id.value()) else {
+            return Ok(Vec::new());
+        };
+        let table = read.open_table(VISITS)?;
+        let visits = table.range((id, i64::MIN)..=(id, i64::MAX))?;
+        visits.map(|visit| Ok(visit?.0.value().1)).collect()
     }
 
     fn icons(&self, hosts: Vec<String>) -> Result<Answer> {
@@ -643,23 +727,30 @@ impl<'a> History<'a> {
                 self.delete_lost_icons()?;
             }
             Task::Clear(since) => {
-                let since = since.unwrap_or(i64::MIN);
-                self.visits.retain(|(_, time), _| time < since)?;
-                self.choices.retain(|(_, time, _), ()| time < since)?;
-                let mut left = HashSet::new();
-                for visit in self.visits.iter()? {
-                    left.insert(visit?.0.value().0);
-                }
-                self.pages.retain(|id, _| left.contains(&id))?;
-                self.ids.retain(|_, id| left.contains(&id))?;
-                self.choices.retain(|(id, ..), ()| left.contains(&id))?;
-                self.delete_lost_icons()?;
+                self.clear(since.unwrap_or(i64::MIN)..=i64::MAX)?;
             }
+            Task::ClearBetween(from, to) => self.clear(*from..=*to)?,
             Task::KeepIcon { host, icon } => {
                 self.icons.insert(&**host, &**icon)?;
             }
             Task::Reload(_) | Task::Refresh(_) | Task::Import(..) | Task::FindIcons(_) => {}
+            Task::Find(..) | Task::FindVisits(..) => {}
         }
+        Ok(())
+    }
+
+    /// Deletes what was visited in this time.
+    fn clear(&mut self, times: std::ops::RangeInclusive<i64>) -> Result<()> {
+        self.visits.retain(|(_, time), _| !times.contains(&time))?;
+        self.choices.retain(|(_, time, _), ()| !times.contains(&time))?;
+        let mut left = HashSet::new();
+        for visit in self.visits.iter()? {
+            left.insert(visit?.0.value().0);
+        }
+        self.pages.retain(|id, _| left.contains(&id))?;
+        self.ids.retain(|_, id| left.contains(&id))?;
+        self.choices.retain(|(id, ..), ()| left.contains(&id))?;
+        self.delete_lost_icons()?;
         Ok(())
     }
 

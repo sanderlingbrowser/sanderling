@@ -9,13 +9,17 @@
 //!
 //! [`AnimationManager`]: crate::dom::document::animation_manager::AnimationManager
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use app_units::Au;
+use cssparser::Parser;
 use dom_struct::dom_struct;
 use js::context::{JSContext, NoGC};
-use js::rust::HandleObject;
+use js::conversions::{ConversionResult, FromJSValConvertible, ToJSValConvertible};
+use js::rust::{HandleObject, HandleValue, MutableHandleValue};
+use layout_api::QueryMsg;
 use parking_lot::RwLock;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::CSSStyleDeclarationBinding::CSSStyleDeclarationMethods;
@@ -28,29 +32,50 @@ use script_bindings::num::Finite;
 use script_bindings::reflector::{DomObject, reflect_dom_object_with_proto};
 use script_bindings::root::DomRoot;
 use script_bindings::str::DOMString;
-use style::computed_values::animation_direction::single_value::T as AnimationDirection;
-use style::computed_values::animation_fill_mode::single_value::T as AnimationFillMode;
-use style::servo::scripted_animation::{ScriptedAnimation, ScriptedTiming, SharedTiming};
-use style::values::computed::TimingFunction;
-use style::values::generics::easing::TimingKeyword;
+use style::animation::ProgressStyle;
+use style::servo::scripted_animation::{
+    GivenTimes, ScriptedAnimation, ScriptedTiming, SharedTiming, TimelineTime,
+};
+use style::stylesheets::CssRuleType;
+use style::values::computed::animation::{
+    AnimationRangeEnd, AnimationRangeStart, AnimationTimeline as ComputedTimeline,
+};
+use style::values::computed::{Context, LengthPercentage, ToComputedValue};
+use style::values::generics::animation::{
+    AnimationRangeValue, GenericAnimationRangeEnd, GenericAnimationRangeStart,
+};
+use style::values::specified::LengthPercentage as SpecifiedLengthPercentage;
+use style::values::specified::animation::{TimelineRangeName, parse_animation_range};
+use style_traits::{ParsingMode, ToCss};
 use stylo_atoms::Atom;
 
+use crate::css::css::parser_context_for_document;
 use crate::dom::animationeffect::AnimationEffect;
 use crate::dom::animationplaybackevent::AnimationPlaybackEvent;
+use crate::dom::animationtimeline::percent;
 use crate::dom::bindings::codegen::Bindings::AnimationBinding::{
-    AnimationMethods, AnimationPlayState, AnimationReplaceState,
+    AnimationMethods, AnimationPlayState, AnimationReplaceState, TimelineRangeOffset,
 };
 use crate::dom::bindings::codegen::Bindings::AnimationPlaybackEventBinding::AnimationPlaybackEventInit;
+use crate::dom::bindings::codegen::Bindings::CSSStyleValueBinding::CSSStyleValueMethods;
 use crate::dom::bindings::codegen::Bindings::EventBinding::EventInit;
 use crate::dom::bindings::codegen::Bindings::HTMLElementBinding::HTMLElementMethods;
 use crate::dom::bindings::codegen::Bindings::SVGElementBinding::SVGElementMethods;
+use crate::dom::bindings::codegen::UnionTypes::DoubleOrCSSNumericValue;
+use crate::dom::bindings::conversions::{StringificationBehavior, root_from_handleobject};
 use crate::dom::bindings::root::{Dom, MutNullableDom};
+use crate::dom::bindings::trace::RootedTraceableBox;
+use crate::dom::cssstylevalue::CSSStyleValue;
+use crate::dom::cssunitvalue::CSSUnitValue;
+use crate::dom::document::RenderingUpdateReason;
 use crate::dom::event::Event;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::html::htmlelement::HTMLElement;
+use crate::dom::progress::{ProgressGeometry, ProgressResolver};
 use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
+use crate::dom::scrolltimeline::ScrollTimeline;
 use crate::dom::svg::svgelement::SVGElement;
-use crate::dom::types::{AnimationTimeline, KeyframeEffect};
+use crate::dom::types::{AnimationTimeline, CSSAnimation, CSSTransition, KeyframeEffect};
 use crate::dom::window::Window;
 
 /// <https://drafts.csswg.org/web-animations-1/#animation>
@@ -84,6 +109,25 @@ pub(crate) struct Animation {
 
     /// Whether scripts have been told, or are about to be, that the animation has ended.
     is_end_known: Cell<bool>,
+
+    /// For an animation or a transition of a stylesheet, what it is called in the style threads.
+    /// They have it until its element loses it.
+    id_in_style: Option<u64>,
+
+    /// Whether such an animation has got other keyframes than those of its stylesheet.
+    has_other_keyframes: Cell<bool>,
+
+    /// Whether a change of the styles has cancelled it, and promises have to be rejected.
+    is_cancelled_by_style: Cell<bool>,
+
+    /// Whether a script has given it a timeline. `timeline` is made from the styles otherwise, if
+    /// it comes from a stylesheet.
+    has_other_timeline: Cell<bool>,
+
+    /// The part of a timeline that follows scrolling in which it runs, if a script has set it.
+    #[no_trace]
+    #[ignore_malloc_size_of = "Small"]
+    range: RefCell<(Option<AnimationRangeStart>, Option<AnimationRangeEnd>)>,
 }
 
 fn milliseconds(seconds: Option<f64>) -> Option<Finite<f64>> {
@@ -96,40 +140,347 @@ impl Animation {
         window: &Window,
         proto: Option<HandleObject>,
     ) -> DomRoot<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let timing = Arc::new(RwLock::new(ScriptedTiming::idle()));
         reflect_dom_object_with_proto(
             cx,
-            Box::new(Self {
-                event_target: EventTarget::new_inherited(),
-                window: Dom::from_ref(window),
-                timeline: Default::default(),
-                associated_effect: Default::default(),
-                id: Default::default(),
-                number: NEXT.fetch_add(1, Ordering::Relaxed),
-                timing: Arc::new(RwLock::new(Self::idle_timing())),
-                ready: Default::default(),
-                finished: Default::default(),
-                is_end_known: Cell::new(false),
-            }),
+            Box::new(Self::new_inherited(window, timing, None)),
             window,
             proto,
         )
     }
 
-    pub(crate) fn idle_timing() -> ScriptedTiming {
-        ScriptedTiming {
-            start_time: None,
-            hold_time: None,
-            playback_rate: 1.,
-            is_play_pending: false,
-            delay: 0.,
-            end_delay: 0.,
-            duration: 0.,
-            iterations: 1.,
-            iteration_start: 0.,
-            direction: AnimationDirection::Normal,
-            fill_mode: AnimationFillMode::None,
-            easing: TimingFunction::Keyword(TimingKeyword::Linear),
+    pub(crate) fn new_inherited(
+        window: &Window,
+        timing: SharedTiming,
+        id_in_style: Option<u64>,
+    ) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            event_target: EventTarget::new_inherited(),
+            window: Dom::from_ref(window),
+            timeline: Default::default(),
+            associated_effect: Default::default(),
+            id: Default::default(),
+            number: NEXT.fetch_add(1, Ordering::Relaxed),
+            timing,
+            ready: Default::default(),
+            finished: Default::default(),
+            is_end_known: Cell::new(false),
+            id_in_style,
+            has_other_keyframes: Cell::new(false),
+            is_cancelled_by_style: Cell::new(false),
+            has_other_timeline: Cell::new(false),
+            range: Default::default(),
+        }
+    }
+
+    /// The object for an animation or a transition of a stylesheet.
+    pub(crate) fn of_stylesheet(
+        cx: &mut JSContext,
+        window: &Window,
+        effect: &KeyframeEffect,
+        id: u64,
+        name: DOMString,
+        is_transition: bool,
+        timing: SharedTiming,
+    ) -> DomRoot<Self> {
+        let animation: DomRoot<Self> = if is_transition {
+            DomRoot::upcast(CSSTransition::new(cx, window, name, timing, id))
+        } else {
+            DomRoot::upcast(CSSAnimation::new(cx, window, name, timing, id))
+        };
+        let document = window.document_unrooted(cx.no_gc());
+        animation.timeline.set(Some(document.Timeline().upcast()));
+        effect.upcast::<AnimationEffect>().set_animation(Some(&animation));
+        animation.associated_effect.set(Some(effect.upcast()));
+        animation
+    }
+
+    /// The timeline that follows scrolling, if a script has given it one.
+    pub(crate) fn scroll_timeline(&self) -> Option<DomRoot<ScrollTimeline>> {
+        if self.id_in_style.is_some() && !self.has_other_timeline.get() {
+            return None;
+        }
+        self.timeline.get().and_then(DomRoot::downcast)
+    }
+
+    /// The timeline that scripts have got for it last.
+    pub(crate) fn last_timeline(&self) -> Option<DomRoot<ScrollTimeline>> {
+        self.timeline.get().and_then(DomRoot::downcast)
+    }
+
+    /// Lets scripts hear of its end again, if it has been scrolled back from there.
+    pub(crate) fn forget_end_if_moved_back(&self, now: f64) {
+        if self.is_end_known.get() && !self.timing.read().has_ended(now) {
+            self.is_end_known.set(false);
+        }
+    }
+
+    /// The part of its timeline in which it runs: what scripts have set, and else what the styles
+    /// say.
+    pub(crate) fn range(
+        &self,
+        style: Option<&ProgressStyle>,
+    ) -> (AnimationRangeStart, AnimationRangeEnd) {
+        let (start, end) = self.range.borrow().clone();
+        let start = start.or_else(|| style.map(|style| style.range_start.clone()));
+        let end = end.or_else(|| style.map(|style| style.range_end.clone()));
+        (
+            start.unwrap_or_else(AnimationRangeStart::normal),
+            end.unwrap_or_else(AnimationRangeEnd::normal),
+        )
+    }
+
+    /// Looks where the timeline is if the next frame does not do that, or has not done it yet.
+    fn look_at_timeline(&self, cx: &mut JSContext) {
+        let is_waiting = self.is_idle() || self.timing.read().is_play_pending;
+        if !is_waiting || !self.timing.read().follows_progress() {
+            return;
+        }
+        let Some(timeline) = self.scroll_timeline() else {
+            return;
+        };
+        let geometry = timeline.geometry(cx);
+        let (start, end) = self.range(None);
+        let mut timing = self.timing.write();
+        match geometry {
+            Some(geometry) => timing.look(
+                Some(geometry.time()),
+                geometry.times(&start, &end),
+                geometry.is_at_edge(),
+            ),
+            None => {
+                let range = timing.range;
+                timing.look(None, range, false);
+            },
+        }
+    }
+
+    /// Works out where the keyframes in ranges of the timeline are, for scripts.
+    pub(crate) fn place_named_keyframes(&self, cx: &mut JSContext, effect: &KeyframeEffect) {
+        let geometry = self
+            .scroll_timeline()
+            .and_then(|timeline| timeline.geometry(cx));
+        self.place_keyframes(effect, geometry.as_ref());
+    }
+
+    /// Returns whether keyframes have moved.
+    pub(crate) fn place_keyframes(
+        &self,
+        effect: &KeyframeEffect,
+        geometry: Option<&ProgressGeometry>,
+    ) -> bool {
+        let Some(geometry) = geometry else {
+            return effect.place_named_keyframes(None);
+        };
+        let (start, end) = self.range(None);
+        let times = geometry.times(&start, &end);
+        effect.place_named_keyframes(Some(&|selector| geometry.keyframe_offset(selector, times)))
+    }
+
+    /// Lets styles that have been set take effect on an animation of a stylesheet.
+    fn update_styles(&self, cx: &mut JSContext) {
+        if self.id_in_style.is_some() {
+            self.window
+                .layout_reflow(cx, QueryMsg::ResolvedFontStyleQuery);
+        }
+    }
+
+    fn kind_of(timeline: Option<&AnimationTimeline>) -> TimelineTime {
+        match timeline {
+            None => TimelineTime::Never,
+            Some(timeline) if timeline.is::<ScrollTimeline>() => TimelineTime::Progress(None),
+            Some(_) => TimelineTime::Document,
+        }
+    }
+
+    /// A time of this animation, for scripts.
+    fn time_for_script(
+        &self,
+        cx: &mut JSContext,
+        seconds: Option<f64>,
+    ) -> Option<DoubleOrCSSNumericValue> {
+        let seconds = seconds?;
+        if self.timing.read().follows_progress() {
+            Some(percent(cx, &self.window, seconds))
+        } else {
+            milliseconds(Some(seconds)).map(DoubleOrCSSNumericValue::Double)
+        }
+    }
+
+    /// <https://drafts.csswg.org/web-animations-2/#validating-a-css-numberish-time>
+    fn time_from_script(&self, time: &DoubleOrCSSNumericValue) -> Fallible<f64> {
+        let follows_progress = self.timing.read().follows_progress();
+        let (value, unit) = match time {
+            DoubleOrCSSNumericValue::Double(time) => (**time, "ms"),
+            DoubleOrCSSNumericValue::CSSNumericValue(value) => value
+                .as_unit_value()
+                .map_or((0., ""), |value| (value.value(), value.unit())),
+        };
+        match unit {
+            "percent" if follows_progress => Ok(value),
+            "number" | "ms" if !follows_progress => Ok(value / 1000.),
+            "s" if !follows_progress => Ok(value),
+            _ => Err(Error::Type(c"This is not a time of this animation".to_owned())),
+        }
+    }
+
+    /// What the styles say about scrolling, if they still decide.
+    fn progress_style(&self) -> Option<Box<ProgressStyle>> {
+        let id = self.id_in_style.filter(|_| !self.has_other_timeline.get())?;
+        self.window
+            .Document()
+            .animation_manager()
+            .progress_style(id)
+    }
+
+    /// The range that applies, from the script or from the styles.
+    fn used_range(&self) -> (AnimationRangeStart, AnimationRangeEnd) {
+        self.range(self.progress_style().as_deref())
+    }
+
+    fn range_for_script(
+        &self,
+        cx: &mut JSContext,
+        value: &AnimationRangeValue<LengthPercentage>,
+        mut result: MutableHandleValue,
+    ) {
+        if value.name == TimelineRangeName::Normal {
+            DOMString::from_static("normal").to_jsval(cx, result);
+            return;
+        }
+        let (number, unit) = match value.lp.to_percentage() {
+            Some(percentage) => (percentage.0 * 100., "percent"),
+            None if !value.lp.has_percentage() => {
+                (value.lp.to_used_value(Au(0)).to_f32_px(), "px")
+            },
+            None => {
+                // There is no object for sums yet.
+                DOMString::from(value.lp.to_css_string()).to_jsval(cx, result);
+                return;
+            },
+        };
+        // The shortest way to write the number.
+        let number = number.to_string().parse().unwrap_or(number as f64);
+        let offset = CSSUnitValue::new(cx, &self.window, None, number, unit);
+        let name = match value.name {
+            TimelineRangeName::None => None,
+            name => Some(DOMString::from(name.to_css_string())),
+        };
+        let dictionary = RootedTraceableBox::new(TimelineRangeOffset {
+            offset: Some(Dom::from_ref(offset.upcast())),
+            rangeName: Some(name),
+        });
+        dictionary.to_jsval(cx, result.reborrow());
+    }
+
+    /// <https://drafts.csswg.org/scroll-animations-1/#dom-animation-rangestart>
+    fn range_from_script(
+        &self,
+        cx: &mut JSContext,
+        value: HandleValue,
+        is_start: bool,
+    ) -> Fallible<AnimationRangeValue<LengthPercentage>> {
+        let invalid = || Error::Type(c"Not a part of a timeline".to_owned());
+        let mut text = None;
+        if value.is_object() {
+            rooted!(&in(cx) let object = value.to_object());
+            if let Ok(value) = root_from_handleobject::<CSSStyleValue>(cx, object.handle()) {
+                text = Some(value.Stringifier().to_string());
+            } else {
+                let offset = match TimelineRangeOffset::new(cx, value) {
+                    Ok(ConversionResult::Success(offset)) => offset,
+                    Ok(ConversionResult::Failure(_)) => return Err(invalid()),
+                    Err(()) => return Err(Error::JSFailed),
+                };
+                let name = offset.rangeName.clone().flatten();
+                let name = name.map_or(String::new(), |name| name.to_string());
+                let place = match &offset.offset {
+                    Some(offset) => offset.upcast::<CSSStyleValue>().Stringifier().to_string(),
+                    None => String::new(),
+                };
+                text = Some(format!("{name} {place}"));
+            }
+        }
+        let text = match text {
+            Some(text) => text,
+            None => match DOMString::from_jsval(cx, value, StringificationBehavior::Default) {
+                Ok(ConversionResult::Success(text)) => text.to_string(),
+                _ => return Err(Error::JSFailed),
+            },
+        };
+        let document = self.window.Document();
+        let url = document.url().into_url().into();
+        let context =
+            parser_context_for_document(&document, CssRuleType::Style, ParsingMode::DEFAULT, &url);
+        let default = if is_start {
+            SpecifiedLengthPercentage::zero_percent()
+        } else {
+            SpecifiedLengthPercentage::hundred_percent()
+        };
+        let mut input = Parser::new(&text);
+        let value = input
+            .parse_entirely(|input| parse_animation_range(&context, input, default.clone()))
+            .map_err(|_| invalid())?;
+        // There is no element whose font or container such a unit could refer to.
+        if matches!(&value.lp, SpecifiedLengthPercentage::Length(length)
+            if !length.is_absolute())
+        {
+            return Err(invalid());
+        }
+        Ok(Context::for_media_query_evaluation(
+            self.window.layout().device(),
+            document.quirks_mode(),
+            |context| value.to_computed_value(context),
+        ))
+    }
+
+    fn range_changed(&self, cx: &mut JSContext) {
+        self.look_at_timeline(cx);
+        if !self.is_idle() {
+            self.show(cx.no_gc(), false);
+        }
+    }
+
+    pub(crate) fn id_in_style(&self) -> Option<u64> {
+        self.id_in_style
+    }
+
+    pub(crate) fn has_other_keyframes(&self) -> bool {
+        self.has_other_keyframes.get()
+    }
+
+    /// Brings it to its idle state after the style has lost it. Returns whether it was not idle.
+    pub(crate) fn cancel_by_style(&self) -> bool {
+        if self.is_idle() {
+            return false;
+        }
+        self.make_idle();
+        self.is_cancelled_by_style.set(true);
+        true
+    }
+
+    fn make_idle(&self) {
+        {
+            let mut timing = self.timing.write();
+            timing.start_time = None;
+            timing.hold_time = None;
+            timing.is_play_pending = false;
+            timing.is_pause_pending = false;
+            timing.pending_rate = None;
+        }
+        self.is_end_known.set(false);
+    }
+
+    /// Those that wait for this animation will not get what they wait for.
+    fn reject_promises(&self, cx: &mut JSContext) {
+        for place in [&self.ready, &self.finished] {
+            let promise = place.borrow().as_ref().map(|promise| promise.root(cx));
+            if let Some(promise) = promise.filter(|promise| promise.is_pending()) {
+                promise.set_promise_is_handled(cx);
+                promise.reject_error(cx, Error::Abort(None));
+                *place.safe_borrow_mut(cx.no_gc()) = None;
+            }
         }
     }
 
@@ -158,10 +509,18 @@ impl Animation {
         if !self.timing.read().has_ended(self.now()) {
             self.is_end_known.set(false);
         }
-        self.window
-            .Document()
-            .animation_manager()
-            .add_scripted_animation(no_gc, &self.window, self, has_new_keyframes);
+        if has_new_keyframes {
+            self.has_other_keyframes.set(true);
+        }
+        let document = self.window.Document();
+        document.animation_manager().add_scripted_animation(
+            no_gc,
+            &self.window,
+            self,
+            has_new_keyframes,
+        );
+        // Without this, nothing would start one that changes no picture.
+        document.add_rendering_update_reason(RenderingUpdateReason::AnimationsChanged);
     }
 
     /// What the style threads need to know, if there is an effect on an element.
@@ -180,10 +539,10 @@ impl Animation {
     pub(crate) fn effect_changed(&self, cx: &mut JSContext, has_new_keyframes: bool) {
         match self.associated_effect.get() {
             Some(effect) => effect.write_timing(&mut self.timing.write()),
-            None => {
-                let mut timing = self.timing.write();
-                (timing.duration, timing.delay, timing.end_delay) = (0., 0., 0.);
-            },
+            None => self.timing.write().set_given(GivenTimes {
+                duration: Some(0.),
+                ..GivenTimes::default()
+            }),
         }
         if !self.is_idle() {
             self.show(cx.no_gc(), has_new_keyframes);
@@ -198,16 +557,11 @@ impl Animation {
     /// Starts the animation if it waits for the next frame. Returns whether it did.
     pub(crate) fn start_if_pending(&self, now: f64) -> bool {
         let mut timing = self.timing.write();
-        if !timing.is_play_pending {
+        // Scrolling starts those that follow it.
+        if !timing.is_play_pending || timing.timeline != TimelineTime::Document {
             return false;
         }
-        timing.is_play_pending = false;
-        if timing.playback_rate == 0. {
-            timing.start_time = Some(now);
-        } else {
-            let hold = timing.hold_time.take().unwrap_or_default();
-            timing.start_time = Some(now - hold / timing.playback_rate);
-        }
+        timing.start(now);
         true
     }
 
@@ -238,19 +592,23 @@ impl Animation {
     }
 
     pub(crate) fn tell_about_cancel(&self, cx: &mut JSContext) {
+        if self.is_cancelled_by_style.replace(false) {
+            self.reject_promises(cx);
+        }
         self.fire(cx, "cancel", false);
     }
 
     fn fire(&self, cx: &mut JSContext, name: &str, has_time: bool) {
         let now = self.now();
         let current_time = has_time
-            .then(|| milliseconds(self.current_time_in_seconds(now)))
+            .then(|| self.current_time_in_seconds(now))
             .flatten();
-        let init = AnimationPlaybackEventInit {
+        let timeline_time = self.timing.read().timeline_time(now);
+        let init = RootedTraceableBox::new(AnimationPlaybackEventInit {
             parent: EventInit::empty(),
-            currentTime: current_time,
-            timelineTime: milliseconds(Some(now)),
-        };
+            currentTime: self.time_for_script(cx, current_time),
+            timelineTime: self.time_for_script(cx, timeline_time),
+        });
         let window = DomRoot::from_ref(&*self.window);
         AnimationPlaybackEvent::new(cx, &window, None, Atom::from(name), &init)
             .upcast::<Event>()
@@ -294,15 +652,33 @@ impl Animation {
 
     /// <https://drafts.csswg.org/web-animations-1/#playing-an-animation-section>
     fn play(&self, cx: &mut JSContext, auto_rewind: bool) -> ErrorResult {
+        self.look_at_timeline(cx);
         let now = self.now();
         {
             let mut timing = self.timing.write();
             let time = timing.current_time(now);
             let end = timing.end_time();
+            let rate = timing.effective_rate();
+            if timing.follows_progress() {
+                // Where it begins depends on how far something is scrolled at the next frame.
+                timing.is_aligned |= auto_rewind || time.is_none();
+                if timing.hold_time.is_some() {
+                    timing.start_time = None;
+                }
+                if timing.is_aligned && timing.has_ended(now) {
+                    timing.hold_time = None;
+                    timing.start_time = None;
+                }
+                timing.is_play_pending = true;
+                timing.is_pause_pending = false;
+                drop(timing);
+                self.show(cx.no_gc(), false);
+                return Ok(());
+            }
             let was_running =
                 timing.is_play_pending || timing.start_time.is_some() && timing.hold_time.is_none();
             let mut hold = None;
-            if timing.playback_rate >= 0. {
+            if rate >= 0. {
                 if time.is_none_or(|time| auto_rewind && (time < 0. || time >= end)) {
                     hold = Some(0.);
                 }
@@ -313,10 +689,14 @@ impl Animation {
                 hold = Some(end);
             }
             if hold.is_none() && was_running {
-                return Ok(());
+                if timing.pending_rate.is_none() {
+                    return Ok(());
+                }
+                // It goes on as before until the next frame.
+            } else {
+                timing.hold_time = hold.or(time);
+                timing.start_time = None;
             }
-            timing.hold_time = hold.or(time);
-            timing.start_time = None;
             timing.is_play_pending = true;
         }
         self.show(cx.no_gc(), false);
@@ -339,8 +719,9 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         // Step 2. Run the procedure to set the timeline of an animation on animation passing timeline
         // as the new timeline; or, if the timeline argument is missing, passing the default document
         // timeline of the Document associated with the Window that is the current global object.
-        if let Some(timeline) = timeline.flatten() {
-            animation.timeline.set(Some(timeline));
+        if let Some(timeline) = timeline {
+            animation.timeline.set(timeline);
+            animation.timing.write().timeline = Self::kind_of(timeline);
         } else {
             let document = window.document_unrooted(cx.no_gc());
             let timeline = document.Timeline();
@@ -392,44 +773,115 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-timeline>
-    fn GetTimeline(&self) -> Option<DomRoot<AnimationTimeline>> {
-        self.timeline.get()
+    fn GetTimeline(&self, cx: &mut JSContext) -> Option<DomRoot<AnimationTimeline>> {
+        if self.id_in_style.is_none() || self.has_other_timeline.get() {
+            return self.timeline.get();
+        }
+        // The styles may have given it another one since somebody asked.
+        self.window
+            .layout_reflow(cx, QueryMsg::ScrollingAreaOrOffsetQuery);
+        let Some(progress) = self.progress_style() else {
+            let document = self.window.Document();
+            self.timeline.set(Some(document.Timeline().upcast()));
+            return self.timeline.get();
+        };
+        let effect = self.keyframe_effect()?;
+        let target = effect.target()?;
+        let source = ProgressResolver::new(&self.window, cx.no_gc()).resolve(
+            &progress.timeline,
+            &target,
+            effect.pseudo_element().is_some(),
+        )?;
+        let is_named = matches!(progress.timeline, ComputedTimeline::Timeline(_));
+        let timeline = self
+            .window
+            .Document()
+            .animation_manager()
+            .timeline_of_style(cx, &self.window, &source, self, is_named);
+        self.timeline.set(Some(timeline.upcast()));
+        Some(DomRoot::upcast(timeline))
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-timeline>
-    fn SetTimeline(&self, timeline: Option<&AnimationTimeline>) {
-        // All timelines are those of documents.
-        self.timeline.set(timeline);
-    }
-
-    /// <https://drafts.csswg.org/web-animations-1/#dom-animation-starttime>
-    fn GetStartTime(&self) -> Option<Finite<f64>> {
-        milliseconds(self.timing.read().start_time)
-    }
-
-    /// <https://drafts.csswg.org/web-animations-1/#dom-animation-starttime>
-    fn SetStartTime(&self, cx: &mut JSContext, time: Option<Finite<f64>>) {
+    fn SetTimeline(&self, cx: &mut JSContext, timeline: Option<&AnimationTimeline>) {
+        if self.GetTimeline(cx).as_deref().map(std::ptr::from_ref) == timeline.map(std::ptr::from_ref)
+        {
+            return;
+        }
         let now = self.now();
+        self.timeline.set(timeline);
+        self.has_other_timeline.set(true);
+        self.timing
+            .write()
+            .set_timeline(Self::kind_of(timeline), now);
+        self.window
+            .Document()
+            .animation_manager()
+            .note_other_timeline(self);
+        let has_moved_keyframes = self
+            .keyframe_effect()
+            .is_some_and(|effect| effect.place_named_keyframes(None));
+        if !self.is_idle() {
+            self.show(cx.no_gc(), has_moved_keyframes);
+        }
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#dom-animation-starttime>
+    fn GetStartTime(&self, cx: &mut JSContext) -> Option<DoubleOrCSSNumericValue> {
+        self.update_styles(cx);
+        let time = self.timing.read().start_time;
+        self.time_for_script(cx, time)
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#dom-animation-starttime>
+    fn SetStartTime(
+        &self,
+        cx: &mut JSContext,
+        time: Option<DoubleOrCSSNumericValue>,
+    ) -> ErrorResult {
+        self.look_at_timeline(cx);
+        let now = self.now();
+        let time = time.map(|time| self.time_from_script(&time)).transpose()?;
         {
             let mut timing = self.timing.write();
+            timing.playback_rate = timing.effective_rate();
+            timing.pending_rate = None;
             timing.hold_time = match time {
                 Some(_) if timing.playback_rate != 0. => None,
                 _ => timing.current_time(now),
             };
-            timing.start_time = time.map(|time| *time / 1000.);
             timing.is_play_pending = false;
+            timing.start_time = time;
+            if timing.follows_progress() &&
+                let Some(time) = timing.current_time(now) &&
+                (time > timing.end_time() || time < 0.) &&
+                timing.has_ended(now)
+            {
+                timing.hold_time = Some(time);
+            }
+            timing.is_pause_pending = false;
+            timing.is_aligned = false;
         }
         self.tell_about_start(cx);
         self.show(cx.no_gc(), false);
+        Ok(())
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-currenttime>
-    fn GetCurrentTime(&self) -> Option<Finite<f64>> {
-        milliseconds(self.current_time_in_seconds(self.now()))
+    fn GetCurrentTime(&self, cx: &mut JSContext) -> Option<DoubleOrCSSNumericValue> {
+        self.update_styles(cx);
+        self.look_at_timeline(cx);
+        let time = self.current_time_in_seconds(self.now());
+        self.time_for_script(cx, time)
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-currenttime>
-    fn SetCurrentTime(&self, cx: &mut JSContext, time: Option<Finite<f64>>) -> ErrorResult {
+    fn SetCurrentTime(
+        &self,
+        cx: &mut JSContext,
+        time: Option<DoubleOrCSSNumericValue>,
+    ) -> ErrorResult {
+        self.look_at_timeline(cx);
         let now = self.now();
         let Some(time) = time else {
             if self.timing.read().current_time(now).is_some() {
@@ -437,19 +889,77 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
             }
             return Ok(());
         };
-        let time = *time / 1000.;
+        let time = self.time_from_script(&time)?;
         {
             let mut timing = self.timing.write();
-            if timing.start_time.is_some() &&
-                timing.hold_time.is_none() &&
-                timing.playback_rate != 0.
-            {
-                timing.start_time = Some(now - time / timing.playback_rate);
-            } else {
-                timing.hold_time = Some(time);
+            timing.is_aligned = false;
+            let is_progress = timing.follows_progress();
+            match timing.timeline_time(now) {
+                Some(now)
+                    if timing.start_time.is_some() &&
+                        !timing.is_pause_pending &&
+                        (is_progress || timing.hold_time.is_none()) &&
+                        timing.playback_rate != 0. =>
+                {
+                    timing.start_time = Some(now - time / timing.playback_rate);
+                    // Beyond its end, it stays there.
+                    let is_beyond = time > timing.end_time() || time < 0.;
+                    timing.hold_time = Some(time)
+                        .filter(|_| is_progress && is_beyond && timing.has_ended(now));
+                },
+                _ => {
+                    timing.hold_time = Some(time);
+                    if is_progress {
+                        timing.start_time = None;
+                    }
+                },
+            }
+            if is_progress && std::mem::take(&mut timing.is_pause_pending) {
+                timing.is_play_pending = false;
+                timing.playback_rate = timing.effective_rate();
+                timing.pending_rate = None;
             }
         }
         self.show(cx.no_gc(), false);
+        Ok(())
+    }
+
+    /// <https://drafts.csswg.org/web-animations-2/#dom-animation-overallprogress>
+    fn GetOverallProgress(&self) -> Option<Finite<f64>> {
+        let time = self.current_time_in_seconds(self.now())?;
+        let end = self.timing.read().end_time();
+        Finite::new(if end == 0. {
+            if time < 0. { 0. } else { 1. }
+        } else if end.is_infinite() {
+            0.
+        } else {
+            (time / end).clamp(0., 1.)
+        })
+    }
+
+    /// <https://drafts.csswg.org/scroll-animations-1/#dom-animation-rangestart>
+    fn RangeStart(&self, cx: &mut JSContext, result: MutableHandleValue) {
+        self.range_for_script(cx, &self.used_range().0.0, result);
+    }
+
+    /// <https://drafts.csswg.org/scroll-animations-1/#dom-animation-rangestart>
+    fn SetRangeStart(&self, cx: &mut JSContext, value: HandleValue) -> ErrorResult {
+        let start = self.range_from_script(cx, value, true)?;
+        self.range.borrow_mut().0 = Some(GenericAnimationRangeStart(start));
+        self.range_changed(cx);
+        Ok(())
+    }
+
+    /// <https://drafts.csswg.org/scroll-animations-1/#dom-animation-rangeend>
+    fn RangeEnd(&self, cx: &mut JSContext, result: MutableHandleValue) {
+        self.range_for_script(cx, &self.used_range().1.0, result);
+    }
+
+    /// <https://drafts.csswg.org/scroll-animations-1/#dom-animation-rangeend>
+    fn SetRangeEnd(&self, cx: &mut JSContext, value: HandleValue) -> ErrorResult {
+        let end = self.range_from_script(cx, value, false)?;
+        self.range.borrow_mut().1 = Some(GenericAnimationRangeEnd(end));
+        self.range_changed(cx);
         Ok(())
     }
 
@@ -464,13 +974,21 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         let time = self.current_time_in_seconds(now);
         {
             let mut timing = self.timing.write();
-            timing.playback_rate = *rate;
-            if timing.start_time.is_some() &&
+            let old_rate = std::mem::replace(&mut timing.playback_rate, *rate);
+            timing.pending_rate = None;
+            if timing.follows_progress() {
+                // It begins at the other end if it runs backwards.
+                if (old_rate < 0.) != (*rate < 0.) &&
+                    let Some(start) = timing.start_time
+                {
+                    timing.start_time = Some(timing.range.0 + timing.range.1 - start);
+                }
+            } else if timing.start_time.is_some() &&
                 let Some(time) = time
             {
                 if *rate == 0. {
                     timing.hold_time = Some(time);
-                } else {
+                } else if let Some(now) = timing.timeline_time(now) {
                     timing.hold_time = None;
                     timing.start_time = Some(now - time / *rate);
                 }
@@ -482,13 +1000,19 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-playstate>
-    fn PlayState(&self) -> AnimationPlayState {
+    fn PlayState(&self, cx: &mut JSContext) -> AnimationPlayState {
+        self.update_styles(cx);
         let now = self.now();
+        let is_idle = self.is_idle();
         let timing = self.timing.read();
-        if timing.is_play_pending {
-            AnimationPlayState::Running
-        } else if timing.current_time(now).is_none() {
+        if timing.is_pause_pending {
+            AnimationPlayState::Paused
+        } else if is_idle {
             AnimationPlayState::Idle
+        } else if timing.has_ended(now) && timing.is_play_pending {
+            AnimationPlayState::Finished
+        } else if timing.is_play_pending {
+            AnimationPlayState::Running
         } else if timing.start_time.is_none() {
             AnimationPlayState::Paused
         } else if timing.has_ended(now) {
@@ -504,12 +1028,14 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-pending>
-    fn Pending(&self) -> bool {
+    fn Pending(&self, cx: &mut JSContext) -> bool {
+        self.update_styles(cx);
         self.timing.read().is_play_pending
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-ready>
     fn Ready(&self, cx: &mut JSContext) -> RootedPromise {
+        self.update_styles(cx);
         let is_ready = !self.timing.read().is_play_pending;
         self.promise(cx, &self.ready, is_ready)
     }
@@ -534,45 +1060,44 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         if self.is_idle() {
             return;
         }
-        {
-            let mut timing = self.timing.write();
-            timing.start_time = None;
-            timing.hold_time = None;
-            timing.is_play_pending = false;
-        }
-        self.is_end_known.set(false);
-        for place in [&self.ready, &self.finished] {
-            let promise = place.borrow().as_ref().map(|promise| promise.root(cx));
-            if let Some(promise) = promise.filter(|promise| promise.is_pending()) {
-                promise.set_promise_is_handled(cx);
-                promise.reject_error(cx, Error::Abort(None));
-                *place.safe_borrow_mut(cx.no_gc()) = None;
-            }
-        }
-        self.window
-            .Document()
+        self.make_idle();
+        self.reject_promises(cx);
+        let document = self.window.Document();
+        document
             .animation_manager()
             .cancel_scripted_animation(cx.no_gc(), &self.window, self);
+        document.add_rendering_update_reason(RenderingUpdateReason::AnimationsChanged);
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-finish>
     fn Finish(&self, cx: &mut JSContext) -> ErrorResult {
+        self.look_at_timeline(cx);
         let now = self.now();
         {
             let mut timing = self.timing.write();
             let end = timing.end_time();
-            let rate = timing.playback_rate;
+            let rate = timing.effective_rate();
             if rate == 0. || rate > 0. && end.is_infinite() {
                 return Err(Error::InvalidState(None));
             }
             let limit = if rate > 0. { end } else { 0. };
-            timing.hold_time = None;
-            timing.start_time = Some(now - limit / rate);
-            // Rounding must not leave it just before its end.
-            if !timing.has_ended(now) {
-                timing.start_time = Some(now - limit / rate - 1e-6);
+            timing.playback_rate = rate;
+            timing.pending_rate = None;
+            timing.is_pause_pending = false;
+            timing.is_aligned = false;
+            // Only once its timeline says where it is can it start.
+            timing.is_play_pending &=
+                timing.follows_progress() && timing.timeline_time(now).is_none();
+            if let Some(time) = timing.timeline_time(now) {
+                timing.hold_time = None;
+                timing.start_time = Some(time - limit / rate);
+                // Rounding must not leave it just before its end.
+                if !timing.has_ended(now) {
+                    timing.start_time = Some(time - limit / rate - 1e-6);
+                }
+            } else {
+                timing.hold_time = Some(limit);
             }
-            timing.is_play_pending = false;
         }
         self.show(cx.no_gc(), false);
         Ok(())
@@ -586,6 +1111,22 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-pause>
     fn Pause(&self, cx: &mut JSContext) {
         let time = self.current_time_in_seconds(self.now());
+        if self.timing.read().follows_progress() {
+            let mut timing = self.timing.write();
+            if timing.timeline_time(self.now()).is_none() && timing.hold_time.is_some() {
+                timing.start_time = None;
+            }
+            let is_nowhere = timing.start_time.is_none() && timing.hold_time.is_none();
+            if timing.hold_time.is_some() && !timing.is_play_pending {
+                return;
+            }
+            timing.is_aligned |= is_nowhere;
+            timing.is_play_pending = true;
+            timing.is_pause_pending = true;
+            drop(timing);
+            self.show(cx.no_gc(), false);
+            return;
+        }
         {
             let mut timing = self.timing.write();
             let first = if timing.playback_rate < 0. && timing.end_time().is_finite() {
@@ -602,17 +1143,66 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-updateplaybackrate>
-    fn UpdatePlaybackRate(&self, cx: &mut JSContext, rate: Finite<f64>) {
-        self.SetPlaybackRate(cx, rate);
+    fn UpdatePlaybackRate(&self, cx: &mut JSContext, rate: Finite<f64>) -> ErrorResult {
+        self.look_at_timeline(cx);
+        let state = self.PlayState(cx);
+        let now = self.now();
+        {
+            let mut timing = self.timing.write();
+            timing.pending_rate = Some(*rate);
+            if timing.is_play_pending {
+                return Ok(());
+            }
+            match state {
+                AnimationPlayState::Idle | AnimationPlayState::Paused => {
+                    timing.playback_rate = *rate;
+                    timing.pending_rate = None;
+                    return Ok(());
+                },
+                AnimationPlayState::Finished => {
+                    let time = match (timing.timeline_time(now), timing.start_time) {
+                        (Some(now), Some(start)) => Some((now - start) * timing.playback_rate),
+                        _ => None,
+                    };
+                    timing.playback_rate = *rate;
+                    timing.pending_rate = None;
+                    timing.hold_time = None;
+                    timing.start_time = match (timing.timeline_time(now), time) {
+                        (Some(now), _) if *rate == 0. => Some(now),
+                        (Some(now), Some(time)) => Some(now - time / *rate),
+                        _ => None,
+                    };
+                    if *rate == 0. {
+                        timing.hold_time = time;
+                    }
+                },
+                AnimationPlayState::Running => {
+                    drop(timing);
+                    return self.play(cx, false);
+                },
+            }
+        }
+        self.show(cx.no_gc(), false);
+        Ok(())
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-reverse>
     fn Reverse(&self, cx: &mut JSContext) -> ErrorResult {
-        let rate = self.PlaybackRate();
-        self.SetPlaybackRate(cx, Finite::wrap(-*rate));
+        self.look_at_timeline(cx);
+        let now = self.now();
+        let old = {
+            let mut timing = self.timing.write();
+            if timing.timeline_time(now).is_none() {
+                return Err(Error::InvalidState(None));
+            }
+            let rate = timing.effective_rate();
+            // Not the negative zero, which scripts can tell from the other.
+            let other = if rate == 0. { 0. } else { -rate };
+            timing.pending_rate.replace(other)
+        };
         let result = self.play(cx, true);
         if result.is_err() {
-            self.SetPlaybackRate(cx, rate);
+            self.timing.write().pending_rate = old;
         }
         result
     }

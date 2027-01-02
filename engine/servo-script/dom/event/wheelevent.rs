@@ -35,6 +35,8 @@ pub(crate) struct WheelEvent {
     delta_y: Cell<Finite<f64>>,
     delta_z: Cell<Finite<f64>>,
     delta_mode: Cell<u32>,
+    /// The deltas for `wheelDeltaX` and `wheelDeltaY`, if they are not just the others turned around.
+    legacy_delta: Cell<Option<(i32, i32)>>,
 }
 
 impl WheelEvent {
@@ -45,7 +47,13 @@ impl WheelEvent {
             delta_y: Cell::new(Finite::wrap(0.0)),
             delta_z: Cell::new(Finite::wrap(0.0)),
             delta_mode: Cell::new(0),
+            legacy_delta: Cell::new(None),
         }
+    }
+
+    /// Up and left are positive here, and one notch of a wheel is 120.
+    pub(crate) fn set_legacy_delta(&self, x: f64, y: f64) {
+        self.legacy_delta.set(Some((x.round() as i32, y.round() as i32)));
     }
 
     fn new_unintialized(
@@ -258,6 +266,28 @@ impl WheelEventMethods<crate::DomTypeHolder> for WheelEvent {
     /// <https://w3c.github.io/uievents/#widl-WheelEvent-deltaMode>
     fn DeltaMode(&self) -> u32 {
         self.delta_mode.get()
+    }
+
+    /// <https://w3c.github.io/pointerevents/#dom-wheelevent-wheeldelta>
+    fn WheelDelta(&self) -> i32 {
+        match self.WheelDeltaY() {
+            0 => self.WheelDeltaX(),
+            y => y,
+        }
+    }
+
+    /// <https://w3c.github.io/pointerevents/#dom-wheelevent-wheeldeltax>
+    fn WheelDeltaX(&self) -> i32 {
+        self.legacy_delta
+            .get()
+            .map_or(-*self.delta_x.get() as i32, |(x, _)| x)
+    }
+
+    /// <https://w3c.github.io/pointerevents/#dom-wheelevent-wheeldeltay>
+    fn WheelDeltaY(&self) -> i32 {
+        self.legacy_delta
+            .get()
+            .map_or(-*self.delta_y.get() as i32, |(_, y)| y)
     }
 
     /// <https://w3c.github.io/uievents/#widl-WheelEvent-initWheelEvent>

@@ -20,15 +20,15 @@ mod pseudo_element_chain;
 mod writing_mode_ext;
 
 use std::any::Any;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::AtomicIsize;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 pub use accessibility::{
     ACCESSKIT_ROLE_TO_ARIA_ROLE, ARIA_ROLE_TO_ACCESSKIT_ROLE, AccessibilityDamage,
-    SUPPORTED_ARIA_ROLES,
 };
 use accesskit::{Action, ActionData, ActionRequest};
 use app_units::Au;
@@ -53,7 +53,7 @@ use malloc_size_of_derive::MallocSizeOf;
 use net_traits::image_cache::{ImageCache, ImageCacheFactory, PendingImageId};
 use net_traits::request::InternalRequest;
 use paint_api::CrossProcessPaintApi;
-use paint_api::display_list::PaintTimingInfo;
+use paint_api::display_list::{PaintTimingInfo, ScrollPosition};
 use parking_lot::RwLock;
 use pixels::{RasterImage, Repeat};
 use profile_traits::mem::Report;
@@ -87,6 +87,7 @@ use style::stylist::Stylist;
 #[cfg(debug_assertions)]
 use style::thread_state::{self, ThreadState};
 use style::values::computed::Overflow;
+use style::values::specified::color::ColorSchemeFlags;
 use style_traits::CSSPixel;
 use uuid::Uuid;
 use webrender_api::units::{DeviceIntSize, LayoutPoint, LayoutVector2D};
@@ -103,6 +104,10 @@ pub trait GenericLayoutDataTrait: Any + MallocSizeOfTrait + Send + Sync + 'stati
         new_range: Option<RangeAny<Utf32CodeUnits>>,
         new_paints_caret: bool,
     ) -> bool;
+
+    /// Added for Sanderling: says which parts of the text are misspelled, in characters. Returns
+    /// false if there is no text run.
+    fn set_misspellings(&self, misspellings: Option<Arc<[Range<u32>]>>) -> bool;
 
     /// Set whether or not this node is selected when it is an element. Returns `true`
     /// if anything changed that requires a new display list.
@@ -129,6 +134,32 @@ pub struct StyleData {
 
     /// Sanderling: what container queries need.
     pub container_query: ContainerQueryData,
+
+    /// Sanderling: whether a descendant has deferred layout damage from a style-only flush.
+    /// Fits in existing struct alignment padding next to `ContainerQueryData`.
+    pub has_dirty_layout_descendants: AtomicBool,
+}
+
+impl StyleData {
+    /// Sanderling: mark this element as having a descendant with deferred layout damage.
+    #[inline]
+    pub fn set_dirty_layout_descendants(&self) {
+        self.has_dirty_layout_descendants
+            .store(true, Ordering::Relaxed);
+    }
+
+    /// Sanderling: check and clear whether this element has a descendant with deferred layout
+    /// damage.
+    #[inline]
+    pub fn take_dirty_layout_descendants(&self) -> bool {
+        if self.has_dirty_layout_descendants.load(Ordering::Relaxed) {
+            self.has_dirty_layout_descendants
+                .store(false, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Information that we need stored in each DOM node.
@@ -340,6 +371,10 @@ pub trait Layout {
     /// [`Theme`] actually changed or `false` otherwise.
     fn set_theme(&mut self, theme: Theme) -> bool;
 
+    /// Added for Sanderling: like [`Self::set_theme`], for the color schemes that the page says it
+    /// supports.
+    fn set_page_color_schemes(&mut self, color_schemes: ColorSchemeFlags) -> bool;
+
     /// Set the [`ViewportDetails`] on this [`Layout`]'s [`Device`]. The caller should also
     /// trigger a new layout when this happens, though it can happen later. Returns `true`
     /// if the [`ViewportDetails`] actually changed or `false` otherwise.
@@ -399,7 +434,7 @@ pub trait Layout {
     /// Set the scroll states of this layout after a `Paint` scroll.
     fn set_scroll_offsets_from_renderer(
         &mut self,
-        scroll_states: &FxHashMap<ExternalScrollId, LayoutVector2D>,
+        scroll_states: &FxHashMap<ExternalScrollId, ScrollPosition>,
     );
 
     /// Get the scroll offset of the given scroll node with id of [`ExternalScrollId`] or `None` if it does
@@ -416,6 +451,9 @@ pub trait Layout {
 
     /// Marks that this layout needs to produce a new display list for rendering updates.
     fn set_needs_new_display_list(&self);
+
+    /// Sanderling: returns true if a style-only flush deferred box/fragment tree layout.
+    fn has_pending_layout_damage(&self) -> bool;
 
     /// Sanderling: finds the elements whose style may change because of a `:has()` when `node` is
     /// removed, and gives them a restyle hint. It has to be called right before. `changes` are
@@ -448,6 +486,13 @@ pub trait Layout {
         node: TrustedNodeAddress,
         area: BoxAreaType,
         exclude_transform_and_inline: bool,
+    ) -> Option<Rect<Au, CSSPixel>>;
+    /// Added for Sanderling: where the border box of a node, or its padding box, is in the page when
+    /// nothing is scrolled and without transforms. It is only approximate for what sticks.
+    fn query_box_area_at_rest(
+        &self,
+        node: TrustedNodeAddress,
+        area: BoxAreaType,
     ) -> Option<Rect<Au, CSSPixel>>;
     fn query_box_areas(&self, node: TrustedNodeAddress, area: BoxAreaType) -> CSSPixelRectVec;
     fn query_client_rect(&self, node: TrustedNodeAddress) -> Rect<i32, CSSPixel>;
@@ -516,8 +561,27 @@ pub trait Layout {
     ) -> CSSPixelRectVec;
     /// Sanderling: Where to paint a caret that is not in a text, see [`CaretPlace`].
     fn set_caret_place(&self, place: Option<CaretPlace>);
+
+    /// Sanderling: the ids of the `<clipPath>` elements that boxes of the last layout ask for.
+    fn wanted_clip_paths(&self) -> Vec<String>;
+
+    /// Sanderling: what these elements look like. Only to be called if something has changed.
+    fn set_clip_paths(&self, clip_paths: ClipPaths);
+
+    /// Sanderling: the ids of the `<filter>` elements that boxes of the last layout ask for.
+    fn wanted_filters(&self) -> Vec<String>;
+
+    /// Sanderling: what these elements are. Only to be called if something has changed.
+    fn set_filters(&self, filters: SvgFilters);
     fn hit_test(&self, flags: HitTestFlags, point: LayoutPoint) -> HitTestResult;
     fn query_effective_overflow(&self, node: TrustedNodeAddress) -> Option<AxesOverflow>;
+    /// Sanderling: the elements with a `view-transition-name`, in the order in which they are painted.
+    fn query_transition_candidates(&self) -> Vec<TransitionCandidate>;
+    /// Sanderling: the types that `@view-transition` gives, if it says `navigation: auto`. As of the
+    /// last time the styles were brought up to date.
+    fn query_transition_between_pages(&self) -> Option<Vec<Atom>>;
+    /// Sanderling: what to paint into pictures from now on.
+    fn set_transition_captures(&self, captures: Option<TransitionCaptures>);
     fn stylist_mut(&mut self) -> &mut Stylist;
 
     /// Set whether the accessibility tree should be constructed for this Layout.
@@ -684,6 +748,9 @@ pub enum ScrollContainerResponse {
 pub enum QueryMsg {
     BoxArea,
     BoxAreas,
+    /// Sanderling: a query that inspects layout boxes or rendered text (needs box tree
+    /// construction, unlike `StyleQuery` which only needs computed styles).
+    BoxTreeQuery,
     ClientRectQuery,
     CurrentCSSZoomQuery,
     EffectiveOverflow,
@@ -788,6 +855,10 @@ pub struct ReflowResult {
     pub pending_accessibility_actions: Vec<AccessibilityActionRequest>,
     /// The containers whose painted area grew during this layout pass, if any.
     pub container_timing_records: Vec<ContainerTimingRecord>,
+    /// Sanderling: what layout has scrolled to keep what is shown in its place.
+    pub adjusted_scrolls: Vec<ExternalScrollId>,
+    /// Sanderling: what has got a `scroll-snap-type`, or another one, since the last reflow.
+    pub new_snap_containers: Vec<ExternalScrollId>,
 }
 
 bitflags! {
@@ -795,6 +866,8 @@ bitflags! {
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub struct ReflowPhasesRun: u8 {
         const RanLayout = 1 << 0;
+        /// Sanderling: computed styles were updated, while box/fragment tree layout was deferred.
+        const DeferredLayout = 1 << 1;
         const BuiltStackingContextTree = 1 << 2;
         const BuiltDisplayList = 1 << 3;
         const UpdatedScrollNodeOffset = 1 << 4;
@@ -869,6 +942,86 @@ pub struct ReflowRequestAccessibility {
     /// [`AccessibilityData`]. Only set if [`pref::expensive_accessibility_test_assertions_enabled`]
     /// is set.
     pub rooted_nodes_for_integrity_check: Option<FxHashSet<OpaqueNode>>,
+}
+
+/// Sanderling: what a `<clipPath>` leaves of a box.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DrawnClipPath {
+    pub outline: kurbo::BezPath,
+    pub is_even_odd: bool,
+    /// Whether 1 stands for the width and height of the box, and not for a pixel.
+    pub is_relative: bool,
+}
+
+/// By the ids of the elements, as they are written in addresses. Those that cannot be used are left out.
+pub type ClipPaths = Arc<FxHashMap<String, DrawnClipPath>>;
+
+/// Sanderling: a `<filter>` element.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WrittenFilter {
+    /// The id, as it is in `source`.
+    pub id: String,
+    /// The element, and what it refers to, as SVG.
+    pub source: String,
+}
+
+/// By the ids of the elements, as they are written in addresses.
+pub type SvgFilters = Arc<FxHashMap<String, WrittenFilter>>;
+
+/// Sanderling: an element that can take part in a view transition, as it is now.
+#[derive(Clone, Debug, MallocSizeOf)]
+pub struct TransitionCandidate {
+    pub node: OpaqueNode,
+    pub name: Atom,
+    pub classes: Vec<Atom>,
+    /// How many shadow trees are around the one that the element is in and has its name from.
+    /// Negative for names from shadow trees inside of it.
+    pub scope: i8,
+    /// Whether this is the root element, which stands for all that is not captured by itself.
+    pub is_root: bool,
+    /// The size of the border box.
+    pub size: euclid::Size2D<f32, CSSPixel>,
+    /// From the border box to the window.
+    #[ignore_malloc_size_of = "Has nothing on the heap"]
+    pub transform: webrender_api::units::LayoutTransform,
+    /// What the element paints to, seen from its border box.
+    pub area: Rect<f32, CSSPixel>,
+    /// The declarations that the group takes from the element.
+    pub styles: String,
+}
+
+/// Sanderling: a part of the page that is painted into a picture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransitionCapture {
+    pub key: ImageKey,
+    /// As in [`TransitionCandidate::area`].
+    pub area: Rect<f32, CSSPixel>,
+}
+
+/// Sanderling: all that is painted into pictures for a view transition.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TransitionCaptures {
+    pub elements: FxHashMap<OpaqueNode, TransitionCapture>,
+    /// The page without the others.
+    pub root: Option<TransitionCapture>,
+    /// The element of `::view-transition`, once there is one.
+    pub overlay: Option<OpaqueNode>,
+    /// Whether the pictures take the places of what they show. That is for the frame in which the old
+    /// pictures are made. Later the pseudo-elements show them.
+    pub shows_pictures: bool,
+    /// Whether the page is that of the tab, so that it is white where it paints nothing.
+    pub is_page_of_tab: bool,
+}
+
+/// Sanderling: what `::view-transition-old()` and `::view-transition-new()` show.
+#[derive(Clone, Copy, Debug, MallocSizeOf, PartialEq)]
+pub struct TransitionPicture {
+    #[ignore_malloc_size_of = "Has nothing on the heap"]
+    pub key: ImageKey,
+    /// The natural size, which is that of the border box.
+    pub size: euclid::Size2D<f32, CSSPixel>,
+    /// As in [`TransitionCandidate::area`].
+    pub area: Rect<f32, CSSPixel>,
 }
 
 /// Information needed for a script-initiated reflow.
@@ -1204,9 +1357,10 @@ pub struct TextAreaSize {
     /// The number of rows in this `<textarea>`, which is used to determine
     /// its intrinsic block size.
     /// <https://html.spec.whatwg.org/multipage/#textarea-effective-height>
-    pub rows: u32,
+    /// Sanderling: `None` for an `<input>` with text, which is as high as its contents.
+    pub rows: Option<u32>,
     /// The number of columns in this `<textarea>`, which is used to determine
-    /// its intrinsic inline size.
+    /// its intrinsic inline size. For an `<input>`, that is its `size`.
     /// <https://html.spec.whatwg.org/multipage/#textarea-effective-width>
     pub columns: u32,
 }

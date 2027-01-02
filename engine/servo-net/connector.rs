@@ -13,6 +13,7 @@ use std::{fmt, io};
 use futures::task::{Context, Poll};
 use futures::{Future, TryFutureExt};
 use http::uri::{Authority, Uri as Destination};
+use http_body_util::BodyExt;
 use http_body_util::combinators::BoxBody;
 use hyper::body::Bytes;
 use hyper::rt::Executor;
@@ -23,6 +24,7 @@ use hyper_util::client::legacy::connect::{
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use log::warn;
+use net_traits::NetworkError;
 use parking_lot::Mutex;
 use rustls::client::danger::ServerCertVerifier;
 use rustls::client::{ClientConnection, EchStatus};
@@ -33,10 +35,13 @@ use servo_config::pref;
 use tokio::net::TcpStream;
 use tower::Service;
 
+use crate::apart::{self, Door};
 use crate::async_runtime::spawn_task;
+use crate::decoder::Decoder;
 use crate::hosts::replace_host;
-use crate::preconnect::EarlyConnector;
+use crate::preconnect::{EarlyConnector, companion};
 use crate::proxy::{self, Failure, ProxyStream, Route, Routes};
+use crate::inspector::Meter;
 use crate::request_filter::Resolver;
 
 pub const BUF_SIZE: usize = 32768;
@@ -53,7 +58,7 @@ pub struct ServoHttpConnector {
 }
 
 impl ServoHttpConnector {
-    fn new() -> ServoHttpConnector {
+    pub(crate) fn new() -> ServoHttpConnector {
         let mut inner = HyperHttpConnector::new_with_resolver(Resolver::new());
         inner.enforce_http(false);
         // Changed for Sanderling: small requests must not wait for the answer to earlier ones.
@@ -454,6 +459,10 @@ where
     }
 }
 
+pub(crate) fn crypto_provider() -> Arc<CryptoProvider> {
+    CRYPTO_PROVIDER_CACHE.clone()
+}
+
 static CRYPTO_PROVIDER_CACHE: LazyLock<Arc<CryptoProvider>> = LazyLock::new(|| {
     // The browser has done this already, most tests have not.
     let _ = sanderling_crypto::provider().install_default();
@@ -498,14 +507,14 @@ pub fn prewarm_tls() {
 }
 
 #[derive(Debug)]
-struct CertificateVerificationOverrideVerifier {
+pub(crate) struct CertificateVerificationOverrideVerifier {
     main_verifier: Arc<dyn ServerCertVerifier>,
     ignore_certificate_errors: bool,
     override_manager: CertificateErrorOverrideManager,
 }
 
 impl CertificateVerificationOverrideVerifier {
-    fn new(
+    pub(crate) fn new(
         ca_certficates: CACertificates<'static>,
         ignore_certificate_errors: bool,
         override_manager: CertificateErrorOverrideManager,
@@ -664,6 +673,20 @@ pub struct ProxyConnector {
     routes: Routes,
     /// For proxies that encrypt what goes to themselves.
     tls_config: TlsConfig,
+    /// In a process that cannot connect to anything itself.
+    door: Option<Door>,
+}
+
+impl ProxyConnector {
+    /// For one connection that nothing else uses.
+    pub(crate) fn alone(routes: Routes, tls_config: TlsConfig) -> Self {
+        Self {
+            client: ServoHttpConnector::new(),
+            routes,
+            tls_config,
+            door: None,
+        }
+    }
 }
 
 impl Service<Destination> for ProxyConnector {
@@ -680,6 +703,13 @@ impl Service<Destination> for ProxyConnector {
     fn call(&mut self, req: Destination) -> Self::Future {
         let mut this = self.clone();
         Box::pin(async move {
+            if let Some(door) = &this.door {
+                let is_encrypted = req.scheme_str() == Some("https");
+                let port = req.port_u16().unwrap_or(if is_encrypted { 443 } else { 80 });
+                let host = req.host().unwrap_or_default().trim_matches(['[', ']']);
+                let stream = door.connect(&this.routes, (host, port), !is_encrypted, &this.tls_config);
+                return stream.await.map(TokioIo::new);
+            }
             let mut failure = None;
             for route in proxy::in_order(&this.routes) {
                 let server = match route {
@@ -719,6 +749,7 @@ pub type ServoClient = Client<EarlyConnector, BoxedBody>;
 /// made another way. Most people need only the direct one.
 pub struct Clients {
     tls_config: TlsConfig,
+    door: Option<Door>,
     direct: (ServoClient, EarlyConnector),
     /// The last one used is at the end.
     others: Mutex<Vec<(Routes, ServoClient, EarlyConnector)>>,
@@ -729,9 +760,19 @@ const MOST_CLIENTS: usize = 16;
 
 impl Clients {
     fn new(tls_config: TlsConfig) -> Self {
+        Self::with_door(tls_config, None)
+    }
+
+    /// In a process that has to ask for its connections.
+    pub(crate) fn apart(tls_config: TlsConfig, door: Door) -> Self {
+        Self::with_door(tls_config, Some(door))
+    }
+
+    fn with_door(tls_config: TlsConfig, door: Option<Door>) -> Self {
         Self {
-            direct: create_client(&tls_config, proxy::direct()),
+            direct: create_client(&tls_config, proxy::direct(), door.clone()),
             tls_config,
+            door,
             others: Mutex::default(),
         }
     }
@@ -745,7 +786,7 @@ impl Clients {
         let entry = match known {
             Some(index) => others.remove(index),
             None => {
-                let (client, connector) = create_client(&self.tls_config, routes.clone());
+                let (client, connector) = create_client(&self.tls_config, routes.clone(), self.door.clone());
                 if others.len() == MOST_CLIENTS {
                     // What it is loading goes on.
                     others.remove(0);
@@ -766,18 +807,63 @@ impl Clients {
     }
 }
 
-/// The clients for everything but private pages. Changed for Sanderling: `preconnect` works with them.
-pub(crate) fn create_public_http_client(tls_config: TlsConfig) -> Arc<Clients> {
-    let clients = Arc::new(Clients::new(tls_config));
-    crate::preconnect::make_public(&clients);
-    clients
+/// Sanderling: what talks to servers, in this process or in one of its own.
+pub enum Network {
+    Here(Clients),
+    Apart(apart::Client),
 }
 
-pub fn create_http_client(tls_config: TlsConfig) -> Arc<Clients> {
-    Arc::new(Clients::new(tls_config))
+impl Network {
+    /// `certificate` returns the one of this site if it was refused.
+    pub(crate) async fn request(
+        &self,
+        routes: &Routes,
+        request: hyper::Request<BoxedBody>,
+        is_secure: bool,
+        certificate: impl FnOnce() -> Option<CertificateDer<'static>>,
+    ) -> Result<hyper::Response<Decoder>, NetworkError> {
+        let clients = match self {
+            Self::Here(clients) => clients,
+            Self::Apart(client) => {
+                if let Some(companion) = companion(request.uri(), routes) {
+                    client.prepare(routes, &companion, true);
+                }
+                return client.request(routes, request, is_secure, certificate).await;
+            },
+        };
+        let meter = request.extensions().get::<Meter>().cloned();
+        match clients.client(routes).request(request).await {
+            Ok(mut response) => {
+                if let Some(meter) = meter {
+                    response.extensions_mut().insert(meter);
+                }
+                Ok(Decoder::detect(response.map(|body| body.boxed()), is_secure))
+            },
+            Err(error) => {
+                warn!("network error: {error:?}");
+                Err(match proxy::failure_in(&error) {
+                    Some(failure) => crate::http_loader::describe_proxy_failure(failure),
+                    None => NetworkError::from_hyper_error(&error, certificate()),
+                })
+            },
+        }
+    }
+
+    pub(crate) fn prepare(&self, routes: &Routes, address: Destination, unless_connected: bool) {
+        match self {
+            Self::Here(clients) => clients
+                .connector(routes)
+                .prepare_if(address, unless_connected),
+            Self::Apart(client) => client.prepare(routes, &address, unless_connected),
+        }
+    }
 }
 
-fn create_client(tls_config: &TlsConfig, routes: Routes) -> (ServoClient, EarlyConnector) {
+pub fn create_http_client(tls_config: TlsConfig) -> Arc<Network> {
+    Arc::new(Network::Here(Clients::new(tls_config)))
+}
+
+fn create_client(tls_config: &TlsConfig, routes: Routes, door: Option<Door>) -> (ServoClient, EarlyConnector) {
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config(tls_config.clone())
         .https_or_http()
@@ -787,8 +873,10 @@ fn create_client(tls_config: &TlsConfig, routes: Routes) -> (ServoClient, EarlyC
             client: ServoHttpConnector::new(),
             routes: routes.clone(),
             tls_config: tls_config.clone(),
+            door: door.clone(),
         });
-    let connector = EarlyConnector::new(InstrumentedConnector::from(connector), routes);
+    let connector =
+        EarlyConnector::new(InstrumentedConnector::from(connector), routes, door.is_some());
     (
         create_http_client_with_connector(connector.clone()),
         connector,

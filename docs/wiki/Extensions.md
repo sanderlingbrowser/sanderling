@@ -4,9 +4,9 @@ Being able to run Chromium's extensions was among the first requirements. It is 
 
 ## State
 
-On 28 December 2026 we tried the 200 most popular extensions of the Chrome Web Store on Linux with an earlier build. 30 worked, 17 worked in part, 51 didn't, 35 needed a program that wasn't there, and 67 couldn't be judged, mostly because they want an account. Some of the 51 have been repaired since. The next section but two has the reasons, which are more useful than the number.
+On 31 December 2026 we tried the 200 most used extensions of the Chrome Web Store on Linux. 31 did their job, 7 did it in part, and 2 didn't work. 38 need a program of their own on the computer. The other 122 start but couldn't be judged, mostly because they need an account or a server that our tests can't reach. Three days before, 30 worked, 17 did in part and 51 didn't, by a milder rule. Now only what we have seen doing its job counts as working. So the number that says most is the one of failures. [Below](#why-extensions-fail) are the reasons for the 51, which are more useful than any count.
 
-Extensions are installed from a folder, a `.zip` or a `.crx`. The store itself can't be used for installing yet.
+Extensions come from the Chrome Web Store, a folder, a `.zip` or a `.crx`.
 
 ## Content scripts and their own world
 
@@ -24,7 +24,7 @@ Chromium has two ways, and both have to work.
 
 ## The background page
 
-An extension's central script is a service worker in today's format. We don't have service workers for pages yet. The script runs in a hidden page that looks to it like a worker. That was much quicker to build. As in Chrome, it closes after 30 seconds with nothing to do and opens again for the next event, so extensions can't keep things in variables. While it is open, it costs some megabytes, about 15 for uBlock Origin Lite.
+An extension's central script is a service worker in today's format. Real ones are [there for pages](Networking-Cookies-and-Storage.md#service-workers) since preview.28, and extensions came earlier. Their script runs in a hidden page that looks to it like a worker. That was much quicker to build. As in Chrome, it closes after 30 seconds with nothing to do and opens again for the next event, so extensions can't keep things in variables. While it is open, it costs some megabytes, about 15 for uBlock Origin Lite.
 
 ## Why extensions fail
 
@@ -40,15 +40,45 @@ Of the 51 failures in December:
 | `window` or `localStorage` couldn't be replaced by the script | 5 |
 | Not found out | 3 |
 
-The second row was the lesson. An extension calls `chrome.something.onChanged.addListener()` at its start, for a feature that most users never touch. If `something` is undefined, the script ends there and nothing works. So, for every interface that we don't support, there should at least be an object that takes listeners and never calls them, and functions that refuse politely. Proxies and side panels are done since.
+The second row was the lesson. An extension calls `chrome.something.onChanged.addListener()` at its start, for a feature that most users never touch. If `something` is undefined, the script ends there and nothing works. So, for every interface that we don't support, there should at least be an object that takes listeners and never calls them, and functions that refuse politely.
+
+Signing in, side panels, proxies, `chrome.history` and recording are done by now.
+
+A later case shows a mistake of another kind. Some sites shut their own pages off from others with headers. We applied these to what an extension *fetches* from such a site as well, as if its own page had turned into that site's page. Its pop-up then said "Load cancelled". Since preview.30, the headers only count for [what becomes a page](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-net/fetch/methods.rs). What an extension may load is still decided by its permissions.
 
 ## Files, and where they come from
 
 A `.crx` is signed. We check the signature, so the id of an extension is the true one, and also limit the size of what is unpacked. A signature from the store says that it came from there, not that it is harmless. Before installing, a window says in words what the extension may do.
 
+**From the store.** The button on the store's pages works only in Chrome. So on the page of an extension the browser shows [a notice of its own](https://github.com/sanderlingbrowser/sanderling/blob/main/src/browser/extension_store.rs), which no page can press.
+
+**Updates** ([updating.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/src/extensions/updating.rs)). An extension with a hole that never gets a new version is a danger, so they look for updates every five hours, as in Chrome. Three rules:
+
+- A new version must be signed for the same id. One from the store needs the store's own signature too, so a stolen key of the maker isn't enough.
+- If it wants to do more than the old one, it waits for you to say yes.
+- The store's answers also say which extensions turned out to be malware. Those are switched off.
+
+This has a price in privacy. The store's server, or that of the maker, learns which extensions you have. There is no way to ask for updates without that, so there is a switch.
+
 **No code from elsewhere.** Pages of extensions in the newer format (manifest version 3) run only scripts from the extension's own files, and no code from strings, whatever the extension asks for. Unlike Chrome, we still install one that asks for more. It just doesn't get it.
 
 **Companion programs** (native messaging) let an extension talk to a program on your computer, as password managers do. That program runs outside of any sandbox. So the user is asked the first time, by the browser, for this pair of extension and program.
+
+## Recording a tab or the screen
+
+An extension that records sees what you see, in every tab. So the permission to install it isn't enough. For a tab, you must have clicked something of the extension's in that tab. For a screen or a window, you choose each time in [a window of the browser's](https://github.com/sanderlingbrowser/sanderling/blob/main/src/capture_dialog.rs).
+
+What the extension then gets is a name that is hard to guess. It is good for one page of that extension, once, for a few seconds. The engine looks it up in [the browser's process](https://github.com/sanderlingbrowser/sanderling/blob/main/media/src/capture.rs), which knows by itself which page is in which process and tab. Recordings are WebM files.
+
+## Extensions that control pages
+
+AI assistants for the browser see a page, click and type. They do it through `chrome.debugger`, which gives an extension Chrome's whole DevTools protocol, and is the strongest thing an extension can have. We have it since preview.29, answered by [the same code](https://github.com/sanderlingbrowser/sanderling/blob/main/src/page_control.rs) as [Playwright](AI-Agents.md#and-then-we-built-both-after-all).
+
+There is one big difference between the two. Playwright gets an empty profile. Here, you are signed in. So an extension gets the page and not the browser: no files, no cookies of other sites, nothing in the browser's own pages, the store, or other extensions. If a password manager shows its box in the page, the controlling extension can do nothing there. And as long as it goes on, a bar says which extension it is, next to a button that stops it.
+
+It can also put tabs into groups, which such assistants use to show which tabs are theirs. Only extensions can make groups so far.
+
+Claude in Chrome opens its window with this. We haven't seen it do a whole task yet.
 
 ## Moving in from another browser
 
@@ -64,12 +94,8 @@ Stylesheets from an extension are "user stylesheets" in CSS terms. They have the
 
 In the order in which we would do it:
 
-1. **`chrome.identity`**, for signing in.
-2. **Automatic updates** of extensions. Without them, an extension with a hole keeps it. Whether the store's own install button should work is undecided.
-3. **`chrome.history`** and other data of the browser. Its functions are there, so that extensions start, but do nothing.
-4. **Recording** a tab, the screen or sound.
-5. **Request bodies** in `webRequest`, and changing request headers by rules.
-6. **More events for tabs and windows.** `chrome.windows.create` opens a tab and no window.
-7. **In content scripts:** `onclick` set by a script should belong to its world, and custom elements don't work there.
-8. **Real service workers**, together with those for pages.
-9. **A new round of the top 200**, on all three systems, with accounts for test purposes.
+1. **Request bodies** in `webRequest`, and changing request headers by rules.
+2. **Windows.** `chrome.windows.create` opens a tab.
+3. **In content scripts:** `onclick` set by a script should belong to its world, and custom elements don't work there.
+4. **Real service workers** for the background script, now that pages have them.
+5. **Accounts for tests**, so that the 122 can be judged, and the same round on Windows and macOS.

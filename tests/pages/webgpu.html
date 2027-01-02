@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<style>body { margin: 0 } canvas { display: block }</style>
+<canvas width=300 height=200></canvas>
+<script>
+// Tries the parts of WebGPU that depend most on the driver. `report` has a line for each.
+let state = "", lost = "";
+const report = [];
+
+function check(what, found, wanted) {
+    const same = JSON.stringify(found) === JSON.stringify(wanted);
+    report.push(same ? `${what}: right` : `${what}: WRONG, ${JSON.stringify(found)}`);
+}
+
+async function start() {
+    const adapter = await navigator.gpu?.requestAdapter();
+    if (!adapter) throw new Error("no adapter");
+    const device = await adapter.requestDevice();
+    device.lost.then((info) => lost = `${info.reason}: ${info.message}`);
+    device.onuncapturederror = (event) => report.push(`WRONG, an error: ${event.error.message}`);
+    const { queue } = device;
+    const shader = (code) => device.createShaderModule({ code });
+    const bind = (pipeline, ...resources) => device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: resources.map((resource, binding) => ({ binding, resource })),
+    });
+    const filled = (data, usage) => {
+        const buffer = device.createBuffer({ size: data.byteLength, mappedAtCreation: true, usage });
+        new data.constructor(buffer.getMappedRange()).set(data);
+        buffer.unmap();
+        return buffer;
+    };
+    async function read(source, size) {
+        const copy = device.createBuffer({ size,
+            usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+        const encoder = device.createCommandEncoder();
+        if (source instanceof GPUTexture) {
+            encoder.copyTextureToBuffer({ texture: source }, { buffer: copy, bytesPerRow: 256 },
+                [source.width, source.height]);
+        } else {
+            encoder.copyBufferToBuffer(source, 0, copy, 0, size);
+        }
+        queue.submit([encoder.finish()]);
+        await copy.mapAsync(GPUMapMode.READ);
+        const bytes = copy.getMappedRange().slice(0);
+        copy.destroy();
+        return bytes;
+    }
+    const pixel = (bytes, x, y) => [...new Uint8Array(bytes, y * 256 + x * 4, 4)];
+
+    // Computes, with shared memory, a barrier and an atomic.
+    const numbers = filled(new Uint32Array(256).map((_, i) => i),
+        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
+    const total = filled(new Uint32Array([0, 0]), GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
+    const module = shader(`
+        @group(0) @binding(0) var<storage, read_write> numbers: array<u32>;
+        @group(0) @binding(1) var<storage, read_write> total: array<atomic<u32>, 2>;
+        var<workgroup> sum: atomic<u32>;
+        @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u,
+                @builtin(local_invocation_index) index: u32) {
+            numbers[id.x] = numbers[id.x] * numbers[id.x];
+            atomicAdd(&sum, id.x);
+            workgroupBarrier();
+            if index == 0 { atomicAdd(&total[0], atomicLoad(&sum)); atomicAdd(&total[1], 1); }
+        }`);
+    const messages = (await module.getCompilationInfo()).messages.filter((m) => m.type === "error");
+    check("compiling", messages.map((m) => m.message), []);
+    const square = await device.createComputePipelineAsync({ layout: "auto", compute: { module } });
+    // The browser checks these numbers on the card first, with a shader of its own.
+    const groups = filled(new Uint32Array([4, 1, 1]), GPUBufferUsage.INDIRECT);
+    let encoder = device.createCommandEncoder();
+    let pass = encoder.beginComputePass();
+    pass.setPipeline(square);
+    pass.setBindGroup(0, bind(square, { buffer: numbers }, { buffer: total }));
+    pass.dispatchWorkgroupsIndirect(groups, 0);
+    pass.end();
+    queue.submit([encoder.finish()]);
+    const squares = new Uint32Array(await read(numbers, 1024));
+    check("computing", [squares[3], squares[64], squares[255]], [9, 4096, 65025]);
+    check("atomics", [...new Uint32Array(await read(total, 8))], [255 * 128, 4]);
+
+    // A shader that reads behind the end of its memory gets nothing that belongs to others.
+    const behind = filled(new Uint32Array([7, 7, 7, 7]), GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
+    const far = filled(new Uint32Array([1000000, 0, 0, 0]), GPUBufferUsage.STORAGE);
+    const reach = device.createComputePipeline({ layout: "auto", compute: { module: shader(`
+        @group(0) @binding(0) var<storage, read_write> data: array<u32>;
+        @group(0) @binding(1) var<storage, read> far: array<u32>;
+        @compute @workgroup_size(1) fn main() {
+            let found = data[far[0]];
+            data[0] = select(1u, 0u, found == 0 || found == 7);
+        }`) } });
+    encoder = device.createCommandEncoder();
+    pass = encoder.beginComputePass();
+    pass.setPipeline(reach);
+    pass.setBindGroup(0, bind(reach, { buffer: behind }, { buffer: far }));
+    pass.dispatchWorkgroups(1);
+    pass.end();
+    queue.submit([encoder.finish()]);
+    check("limits", new Uint32Array(await read(behind, 16))[0], 0);
+
+    // Samples a picture of two by two, and draws it with four samples a pixel behind a depth test.
+    const colors = new Uint8Array([255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255]);
+    const picture = device.createTexture({ size: [2, 2], format: "rgba8unorm",
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+    queue.writeTexture({ texture: picture }, colors, { bytesPerRow: 8 }, [2, 2]);
+    const sampler = device.createSampler({ magFilter: "nearest" });
+    const corners = filled(new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), GPUBufferUsage.VERTEX);
+    const order = filled(new Uint16Array([0, 1, 2, 2, 1, 3]), GPUBufferUsage.INDEX);
+    const draws = filled(new Uint32Array([6, 2, 0, 0, 0]), GPUBufferUsage.INDIRECT);
+    const drawing = shader(`
+        struct Corner { @builtin(position) place: vec4f, @location(0) at: vec2f,
+            @location(1) @interpolate(flat) instance: u32 }
+        @group(0) @binding(0) var picture: texture_2d<f32>;
+        @group(0) @binding(1) var nearest: sampler;
+        @vertex fn corner(@location(0) at: vec2f, @builtin(instance_index) instance: u32) -> Corner {
+            // The second one is behind the first, and must not be seen.
+            return Corner(vec4f(at, f32(instance) * 0.5 + 0.25, 1.0),
+                at * vec2f(0.5, -0.5) + 0.5, instance);
+        }
+        @fragment fn color(corner: Corner) -> @location(0) vec4f {
+            let color = textureSample(picture, nearest, corner.at);
+            return select(color, vec4f(0.0, 0.0, 0.0, 1.0), corner.instance == 1);
+        }`);
+    async function painter(format, count) {
+        const pipeline = await device.createRenderPipelineAsync({
+            layout: "auto",
+            vertex: { module: drawing, buffers: [{ arrayStride: 8,
+                attributes: [{ shaderLocation: 0, offset: 0, format: "float32x2" }] }] },
+            fragment: { module: drawing, targets: [{ format }] },
+            depthStencil: { format: "depth24plus", depthWriteEnabled: true, depthCompare: "less" },
+            multisample: { count },
+        });
+        const group = bind(pipeline, picture.createView(), sampler);
+        return (target) => {
+            const size = [target.width, target.height];
+            const usage = GPUTextureUsage.RENDER_ATTACHMENT;
+            const samples = device.createTexture({ size, format, usage, sampleCount: count });
+            const depth = device.createTexture({ size, format: "depth24plus", usage, sampleCount: count });
+            const encoder = device.createCommandEncoder();
+            const pass = encoder.beginRenderPass({
+                colorAttachments: [{ view: samples.createView(), resolveTarget: target.createView(),
+                    loadOp: "clear", clearValue: [0, 0, 0, 1], storeOp: "discard" }],
+                depthStencilAttachment: { view: depth.createView(), depthLoadOp: "clear",
+                    depthClearValue: 1, depthStoreOp: "discard" },
+            });
+            pass.setPipeline(pipeline);
+            pass.setBindGroup(0, group);
+            pass.setVertexBuffer(0, corners);
+            pass.setIndexBuffer(order, "uint16");
+            pass.drawIndexedIndirect(draws, 0);
+            pass.end();
+            queue.submit([encoder.finish()]);
+            samples.destroy();
+            depth.destroy();
+        };
+    }
+    const target = device.createTexture({ size: [64, 64], format: "rgba8unorm",
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+    (await painter("rgba8unorm", 4))(target);
+    const seen = await read(target, 64 * 256);
+    check("drawing", [pixel(seen, 16, 16), pixel(seen, 48, 16), pixel(seen, 16, 48), pixel(seen, 48, 48)],
+        [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 255, 255]]);
+
+    // Mistakes are the page's, and harm nothing.
+    device.pushErrorScope("validation");
+    device.createBuffer({ size: 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.STORAGE });
+    check("mistakes", (await device.popErrorScope())?.constructor.name, "GPUValidationError");
+
+    const context = document.querySelector("canvas").getContext("webgpu");
+    const format = navigator.gpu.getPreferredCanvasFormat();
+    context.configure({ device, format });
+    const paint = await painter(format, 4);
+    let frames = 0;
+    await new Promise((done) => requestAnimationFrame(function draw() {
+        if (lost) return done();
+        paint(context.getCurrentTexture());
+        if (++frames === 5) done();
+        requestAnimationFrame(draw);
+    }));
+    await queue.onSubmittedWorkDone();
+    check("still there", lost, "");
+}
+start().catch((error) => report.push(`WRONG, ${error}`)).then(() => state = "done");
+</script>

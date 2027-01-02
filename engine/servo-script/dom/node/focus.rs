@@ -14,7 +14,7 @@ use crate::dom::document::focus::{FocusableArea, FocusableAreaKind};
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::iterators::TreeIterator;
 use crate::dom::types::{
-    Element, HTMLDialogElement, HTMLIFrameElement, HTMLSlotElement, ShadowRoot,
+    Element, HTMLDialogElement, HTMLElement, HTMLIFrameElement, HTMLSlotElement, ShadowRoot,
 };
 use crate::dom::{Document, Node, NodeTraits};
 
@@ -28,6 +28,12 @@ pub(crate) enum FocusNavigationScopeOwner {
         shadow_root: DomRoot<ShadowRoot>,
     },
     Slot(DomRoot<HTMLSlotElement>),
+    /// Added for Sanderling: a popover comes after the button that has opened it, wherever it is on
+    /// the page.
+    Popover {
+        invoker: DomRoot<HTMLElement>,
+        popover: DomRoot<HTMLElement>,
+    },
 }
 
 impl FocusNavigationScopeOwner {
@@ -44,9 +50,16 @@ impl FocusNavigationScopeOwner {
                 .iter()
                 .map(|slottable| slottable.node().traverse_preorder(ShadowIncluding::No))
                 .collect(),
+            Self::Popover { popover, .. } => VecDeque::from([popover
+                .upcast::<Node>()
+                .traverse_preorder(ShadowIncluding::No)]),
+        };
+        let root = match self {
+            Self::Popover { popover, .. } => Some(DomRoot::from_ref(popover.upcast::<Node>())),
+            _ => None,
         };
 
-        FocusNavigationScopeIterator { iterators }
+        FocusNavigationScopeIterator { iterators, root }
     }
 
     /// Returns the `Node` that backs this [`FocusNavigationScopeOwner`]. This is a node that
@@ -57,12 +70,15 @@ impl FocusNavigationScopeOwner {
             FocusNavigationScopeOwner::Document(document) => document.upcast(),
             FocusNavigationScopeOwner::ShadowHost { shadow_host, .. } => shadow_host.upcast(),
             FocusNavigationScopeOwner::Slot(html_slot_element) => html_slot_element.upcast(),
+            FocusNavigationScopeOwner::Popover { invoker, .. } => invoker.upcast(),
         }
     }
 }
 
 pub(crate) struct FocusNavigationScopeIterator {
     iterators: VecDeque<TreeIterator>,
+    /// Sanderling: the popover that this goes through.
+    root: Option<DomRoot<Node>>,
 }
 
 impl Iterator for FocusNavigationScopeIterator {
@@ -78,6 +94,12 @@ impl Iterator for FocusNavigationScopeIterator {
 
         while !self.iterators.is_empty() {
             if let Some(next) = self.iterators.front_mut().and_then(|front| {
+                // Sanderling: open popovers have a scope of their own.
+                while front.peek().is_some_and(|node| {
+                    self.root.as_deref() != Some(&**node) && node.invoker_of_popover().is_some()
+                }) {
+                    front.next_skipping_children();
+                }
                 let should_skip_children_on_next_iteration = front
                     .peek()
                     .and_then(|node| node.downcast::<Element>())
@@ -284,7 +306,7 @@ impl Node {
 
             // > 6.3. Otherwise, if focusTarget is not a dialog and descendant is a focusable area, set
             // >      focusableArea to descendant.
-            if !kind.is_empty() {
+            if !is_dialog_element && !kind.is_empty() {
                 return Some(FocusableArea::Node {
                     node: descendant.as_traced(),
                     kind,
@@ -374,8 +396,14 @@ impl Node {
                 &*focus_handler.focused_area(),
                 FocusableArea::Node { node, .. } if **node == *self
             ) &&
-            focus_handler.definitely_has_top_level_focus()
+            focus_handler.has_focus()
         {
+            // Added for Sanderling: the other `Document`s may not know of it yet, or their focus went elsewhere.
+            // They are told, but nothing changes here, so this needs no layout either.
+            if !focus_handler.definitely_has_top_level_focus() {
+                rooted!(&in(cx) let focused_area = focus_handler.focused_area().clone());
+                focus_handler.focus(cx, &focused_area, focus_trigger);
+            }
             return false;
         }
 
@@ -419,7 +447,9 @@ impl Node {
     /// <https://html.spec.whatwg.org/multipage/#focus-navigation-scope-owner>
     pub(crate) fn as_focus_navigation_scope_owner(&self) -> Option<FocusNavigationScopeOwner> {
         if let Some(element) = self.downcast::<Element>() {
-            if let Some(shadow_root) = element.shadow_root() {
+            if let Some(shadow_root) = element.shadow_root() &&
+                !shadow_root.is_beside_children()
+            {
                 return Some(FocusNavigationScopeOwner::ShadowHost {
                     shadow_host: DomRoot::from_ref(element),
                     shadow_root,
@@ -437,9 +467,48 @@ impl Node {
             }
         }
 
+        if let Some(popover) = self.popover_of_invoker() {
+            return Some(FocusNavigationScopeOwner::Popover {
+                invoker: DomRoot::from_ref(self.downcast::<HTMLElement>()?),
+                popover,
+            });
+        }
+
         Some(FocusNavigationScopeOwner::Document(DomRoot::from_ref(
             self.downcast::<Document>()?,
         )))
+    }
+
+    /// Sanderling: what has opened this, if this is a popover that is open.
+    fn invoker_of_popover(&self) -> Option<DomRoot<HTMLElement>> {
+        let element = self.downcast::<HTMLElement>()?;
+        if !element
+            .upcast::<Element>()
+            .popover_visibility_state_showing()
+        {
+            return None;
+        }
+        element.popover_trigger().filter(|invoker| {
+            let invoker = invoker.upcast::<Node>();
+            invoker.is_connected() && !self.is_shadow_including_inclusive_ancestor_of(invoker)
+        })
+    }
+
+    /// Sanderling: the open popover that this has opened.
+    fn popover_of_invoker(&self) -> Option<DomRoot<HTMLElement>> {
+        if !self.is::<HTMLElement>() {
+            return None;
+        }
+        self.owner_document()
+            .overlay_handler()
+            .open_popovers()
+            .into_iter()
+            .find(|popover| {
+                popover
+                    .upcast::<Node>()
+                    .invoker_of_popover()
+                    .is_some_and(|invoker| invoker.upcast::<Node>() == self)
+            })
     }
 
     /// Find the focus navigation scope owner for this node. If this node is itself
@@ -459,6 +528,13 @@ impl Node {
                 return Some(FocusNavigationScopeOwner::ShadowHost {
                     shadow_host: shadow_root.Host(),
                     shadow_root: DomRoot::from_ref(shadow_root),
+                });
+            }
+
+            if let Some(invoker) = ancestor.invoker_of_popover() {
+                return Some(FocusNavigationScopeOwner::Popover {
+                    invoker,
+                    popover: DomRoot::downcast::<HTMLElement>(ancestor)?,
                 });
             }
 

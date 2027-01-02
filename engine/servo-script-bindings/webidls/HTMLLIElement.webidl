@@ -18,3 +18,8 @@ partial interface HTMLLIElement {
   // [CEReactions]
   //         attribute DOMString type;
 };
+
+// Added for Sanderling: attributes that had been left out.
+partial interface HTMLLIElement {
+  [CEReactions] attribute DOMString type;
+};

@@ -5,6 +5,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use sanderling::extensions::{MenuEntry, MenuKind};
+use sanderling::spelling;
 use serde_json::Value;
 use servo::{
     ContextMenu, ContextMenuAction, ContextMenuElementInformation,
@@ -16,27 +17,36 @@ use url::Url;
 use vello_cpu::kurbo::{Point, Rect, Vec2};
 use winit::window::Theme;
 
+use crate::address;
+use crate::browser::own_key::Grant;
 use crate::canvas::Canvas;
 use crate::color_picker::{self, ColorPicker};
 use crate::menu::{ARROW_RIGHT, CHECK};
-use crate::strip::{self, draw_lines, rounded, scaled};
+use crate::model_page;
+use crate::parts::{Kind, Part, RowState};
+use crate::permissions;
+use crate::question::{self, Consent, FocusAnswer, Question};
+use crate::screen_chooser::{Picked, ScreenChooser};
+use crate::strip::{self, Colors, draw_lines, rounded, scaled};
 use crate::text::{Fonts, Line};
 use crate::text_field::TextField;
 
 const ROW: f64 = 26.0;
-const LINE: f64 = 20.0;
+pub const LINE: f64 = 20.0;
 const PADDING: f64 = 6.0;
 const INDENT: f64 = 14.0;
-const DIALOG_WIDTH: f64 = 420.0;
-const DIALOG_PADDING: f64 = 20.0;
-const BUTTON: (f64, f64) = (84.0, 30.0);
+pub const DIALOG_WIDTH: f64 = 420.0;
+pub const DIALOG_PADDING: f64 = 20.0;
+pub const BUTTON: (f64, f64) = (84.0, 30.0);
 const FIELD: f64 = 32.0;
 const NARROWEST: f64 = 120.0;
 const WIDEST: f64 = 480.0;
 /// Pages choose how long their messages are.
-const LONGEST_MESSAGE: usize = 2000;
-const MOST_LINES: usize = 20;
+pub const LONGEST_MESSAGE: usize = 2000;
+pub const MOST_LINES: usize = 20;
 const LONGEST_LABEL: usize = 200;
+/// How many letters of the selected text the menu shows.
+const LONGEST_SEARCH: usize = 30;
 
 /// The window that an overlay is on. Lengths are in pixels of the screen.
 #[derive(Clone, Copy)]
@@ -57,6 +67,14 @@ pub enum Outcome {
     Closed,
     /// Closed, and this is to open in a new tab.
     Open(Url),
+    /// Closed, and this word is one of the user's own.
+    AddWord(String),
+    /// Closed, and this is to be read to the user.
+    ReadAloud(String),
+    /// The same for a search, which the user wants to see at once.
+    Search(Url),
+    /// Closed, and there is to be a 3D model of these words from the page.
+    MakeModel(WebViewId, String),
     /// The same in a new window, which can be a private one.
     OpenWindow(Url, bool),
     /// Puts an address into the clipboard.
@@ -72,14 +90,19 @@ pub enum Outcome {
     Extension(ExtensionClick),
     /// Closed, and this address is to go to its app.
     OpenApp(Url),
-}
-
-/// What the browser itself asks or says about a page, such as whether it may open another app.
-pub struct Question {
-    pub title: String,
-    pub text: String,
-    /// The address to open and what the button for that says. None if there is nothing to choose.
-    pub app_link: Option<(Url, &'static str)>,
+    /// Closed, and this is what the user says to a page that wants devices. The numbers are those of
+    /// the devices that were chosen, one for each kind.
+    Consent(WebViewId, Consent, Vec<usize>),
+    /// Closed, and this is what the user says to a page that wants something else.
+    Permit(WebViewId, permissions::Kind, Consent),
+    /// Closed, and the user allows this for their API key.
+    Grant(Grant),
+    /// Closed, and this is what the user says about a page that does not seem to fit their work.
+    Focus(WebViewId, FocusAnswer),
+    /// Closed, and the user wants to leave a page or not, see `browser/leaving.rs`.
+    Leave(u64, bool),
+    /// Closed, and the page gets the screen or window with this number, or none.
+    Share(WebViewId, Option<usize>),
 }
 
 /// A click or a key this soon after a question has come was meant for the page. So are those that
@@ -117,6 +140,13 @@ enum Action {
     Window(bool),
     Save(Saved),
     CopyPicture,
+    SearchText,
+    ShowModel,
+    SearchPicture,
+    ReadAloud,
+    /// Puts a word in place of a misspelled one, by its index in the suggestions.
+    Correct(usize),
+    AddWord,
     /// Puts the address of a video or sound into the clipboard.
     CopyAddress(Saved),
     /// An item of an extension, by its index. A group opens and closes.
@@ -193,6 +223,8 @@ enum Content {
         open: Vec<usize>,
         /// How many rows come before those of extensions.
         own_rows: usize,
+        /// For a misspelled word.
+        suggestions: Vec<String>,
     },
     Color {
         control: servo::ColorPicker,
@@ -204,13 +236,9 @@ enum Content {
         field: TextField,
         buttons: Vec<Rect>,
     },
-    Question {
-        app_link: Option<(Url, &'static str)>,
-        lines: Vec<Line>,
-        buttons: Vec<Rect>,
-        /// Since when it has been on the screen without a click or a key that was not meant for it.
-        calm_since: Option<Instant>,
-    },
+    Question(question::Asked),
+    /// The screens and windows that a page can get.
+    Screens(ScreenChooser),
 }
 
 pub struct Overlay {
@@ -227,6 +255,9 @@ pub struct Overlay {
     chosen: Option<usize>,
     /// How far a list has scrolled.
     offset: f64,
+    /// For what the browser itself asks: since when it has been on the screen without a click or a
+    /// key that was not meant for it.
+    calm_since: Option<Instant>,
     is_drawn: bool,
 }
 
@@ -298,6 +329,7 @@ impl Overlay {
                 // Not in the side panel, whose pages are those of extensions.
                 if can_inspect {
                     add_saving(&mut rows, menu.element_info());
+                    add_searches(&mut rows, menu.element_info());
                     rows.push(menu_row(&ContextMenuItem::Separator));
                     rows.push(Row {
                         label: "Inspect element".into(),
@@ -305,6 +337,13 @@ impl Overlay {
                         is_indented: false,
                         sign: None,
                     });
+                }
+                let suggestions = match &menu.element_info().misspelled {
+                    Some(word) => spelling::suggest(word),
+                    None => Vec::new(),
+                };
+                if menu.element_info().misspelled.is_some() {
+                    rows.splice(0..0, spelling_rows(&suggestions));
                 }
                 if !entries.is_empty() {
                     rows.push(menu_row(&ContextMenuItem::Separator));
@@ -327,6 +366,7 @@ impl Overlay {
                     entries,
                     open: Vec::new(),
                     own_rows,
+                    suggestions,
                 };
                 (content, place)
             }
@@ -354,6 +394,7 @@ impl Overlay {
                 rows,
                 chosen,
                 offset: 0.0,
+                calm_since: None,
                 is_drawn: false,
             }
             .with_chosen_in_sight(),
@@ -368,23 +409,40 @@ impl Overlay {
         fonts: &mut Fonts,
         room: Room,
     ) -> Self {
-        let count = if question.app_link.is_some() { 2 } else { 1 };
-        let layout = Layout::new(&question.title, &question.text, None, count, fonts, room);
+        let (asked, size) = question::Asked::new(question, fonts, room);
+        Self::of_browser(page, Content::Question(asked), size, window, room)
+    }
+
+    /// Lets the user choose a screen or a window for a page.
+    pub fn choose_screen(
+        page: WebViewId,
+        chooser: ScreenChooser,
+        window: Rc<WindowRenderingContext>,
+        room: Room,
+    ) -> Self {
+        let size = chooser.size();
+        Self::of_browser(Some(page), Content::Screens(chooser), size, window, room)
+    }
+
+    fn of_browser(
+        page: Option<WebViewId>,
+        content: Content,
+        (width, height): (f64, f64),
+        window: Rc<WindowRenderingContext>,
+        room: Room,
+    ) -> Self {
+        let (width, height) = ((width * room.scale).round(), (height * room.scale).round());
         Self {
             page,
             id: None,
             canvas: Canvas::new(window),
             room,
-            place: layout.place,
-            content: Some(Content::Question {
-                app_link: question.app_link,
-                lines: layout.lines,
-                buttons: layout.buttons,
-                calm_since: None,
-            }),
+            place: centered(width, height, room),
+            content: Some(content),
             rows: Vec::new(),
             chosen: None,
             offset: 0.0,
+            calm_since: None,
             is_drawn: false,
         }
     }
@@ -393,25 +451,84 @@ impl Overlay {
         self.id == Some(id)
     }
 
+    /// Whether it is about a link for another app.
+    pub fn is_app_question(&self) -> bool {
+        matches!(&self.content, Some(Content::Question(asked)) if asked.is_about_app())
+    }
+
+    /// Whether it asks if a page belongs to the user's work.
+    pub fn is_about_focus(&self) -> bool {
+        matches!(&self.content, Some(Content::Question(asked)) if asked.is_about_focus())
+    }
+
+    /// The number of a question about leaving a page.
+    pub fn leaving(&self) -> Option<u64> {
+        match &self.content {
+            Some(Content::Question(asked)) => asked.leaving(),
+            _ => None,
+        }
+    }
+
+    /// Whether the browser itself asks or says something.
+    /// Whether it has to be drawn again all the time.
+    pub fn is_moving(&self) -> bool {
+        matches!(&self.content, Some(Content::Question(asked)) if asked.is_moving())
+    }
+
     pub fn is_question(&self) -> bool {
-        matches!(self.content, Some(Content::Question { .. }))
+        matches!(self.content, Some(Content::Question(_)))
+    }
+
+    /// Whether the page waits for something that the user has to allow.
+    pub fn is_consent(&self) -> bool {
+        match &self.content {
+            Some(Content::Question(asked)) => asked.is_consent(),
+            content => matches!(content, Some(Content::Screens(_))),
+        }
+    }
+
+    /// The same only about devices and screens.
+    pub fn asks_for_devices(&self) -> bool {
+        match &self.content {
+            Some(Content::Question(asked)) => asked.asks_for_devices(),
+            content => matches!(content, Some(Content::Screens(_))),
+        }
+    }
+
+    /// What else the page waits for.
+    pub fn permission(&self) -> Option<permissions::Kind> {
+        match &self.content {
+            Some(Content::Question(asked)) => asked.permission(),
+            _ => None,
+        }
+    }
+
+    pub fn is_screens(&self) -> bool {
+        matches!(self.content, Some(Content::Screens(_)))
+    }
+
+    fn is_of_browser(&self) -> bool {
+        matches!(self.content, Some(Content::Question(_) | Content::Screens(_)))
     }
 
     /// Another tab is on the screen now.
     pub fn hidden(&mut self) {
-        if let Some(Content::Question { calm_since, .. }) = &mut self.content {
-            *calm_since = None;
-        }
+        self.calm_since = None;
+    }
+
+    /// Has the next click or key wait again before it can be an answer.
+    pub fn calm_down(&mut self) {
+        self.calm_since = self.calm_since.map(|_| Instant::now());
     }
 
     /// Whether a click or a key now can be an answer. If not, that has to wait once more.
     fn is_calm(&mut self) -> bool {
-        let Some(Content::Question { calm_since, .. }) = &mut self.content else {
+        if !self.is_of_browser() {
             return true;
-        };
-        let is_calm = calm_since.is_some_and(|since| since.elapsed() >= CALM);
-        if !is_calm && calm_since.is_some() {
-            *calm_since = Some(Instant::now());
+        }
+        let is_calm = (self.calm_since).is_some_and(|since| since.elapsed() >= CALM);
+        if !is_calm && self.calm_since.is_some() {
+            self.calm_since = Some(Instant::now());
         }
         is_calm
     }
@@ -422,10 +539,22 @@ impl Overlay {
 
     /// Messages stay until they are answered. Clicking elsewhere closes the others.
     pub fn is_dialog(&self) -> bool {
-        matches!(
-            self.content,
-            Some(Content::Dialog { .. } | Content::Question { .. })
-        )
+        matches!(self.content, Some(Content::Dialog { .. })) || self.is_of_browser()
+    }
+
+    /// What a program says to a message of a page.
+    pub fn answer_dialog(&mut self, accepts: bool, text: Option<&str>) {
+        // Not what the browser asks.
+        let taken = self.content.take_if(|content| matches!(content, Content::Dialog { .. }));
+        if let Some(Content::Dialog { mut dialog, .. }) = taken {
+            if let (SimpleDialog::Prompt(prompt), Some(text)) = (&mut dialog, text) {
+                prompt.set_current_value(text);
+            }
+            match accepts {
+                true => dialog.confirm(),
+                false => dialog.dismiss(),
+            }
+        }
     }
 
     pub fn is_select(&self) -> bool {
@@ -484,6 +613,15 @@ impl Overlay {
             self.is_drawn &= !is_changed;
             return is_changed;
         }
+        let is_changed = match &mut self.content {
+            Some(Content::Question(asked)) => asked.mouse_moved(inside),
+            Some(Content::Screens(chooser)) => chooser.mouse_moved(inside),
+            _ => false,
+        };
+        if is_changed {
+            self.is_drawn = false;
+            return true;
+        }
         let row = self.row_at(point);
         if row.is_none() && (self.is_dialog() || self.contains(point)) {
             return false;
@@ -507,14 +645,33 @@ impl Overlay {
                 Outcome::Stays
             };
         }
-        if !self.is_calm() {
+        // Choosing does nothing yet.
+        let has_chosen = match &mut self.content {
+            Some(Content::Question(asked)) => asked.choose_at(inside),
+            Some(Content::Screens(chooser)) => chooser.choose_at(inside),
+            _ => false,
+        };
+        self.is_drawn &= !has_chosen;
+        if has_chosen || !self.is_calm() {
             return Outcome::Stays;
         }
-        if let Some(Content::Dialog { buttons, .. } | Content::Question { buttons, .. }) =
-            &self.content
-        {
-            let (x, y) = self.inside(point);
-            let button = buttons.iter().position(|button| button.contains((x, y)));
+        match &self.content {
+            Some(Content::Question(asked)) => {
+                return match asked.button_at(inside) {
+                    Some(button) => self.answer(button),
+                    None => Outcome::Stays,
+                };
+            }
+            Some(Content::Screens(chooser)) => {
+                return match chooser.button_at(inside) {
+                    Some(picked) => self.share(picked),
+                    None => Outcome::Stays,
+                };
+            }
+            _ => {}
+        }
+        if let Some(Content::Dialog { buttons, .. }) = &self.content {
+            let button = buttons.iter().position(|button| button.contains(inside));
             return match button {
                 Some(0) => self.accept(),
                 Some(_) => self.dismiss(),
@@ -530,8 +687,150 @@ impl Overlay {
         }
     }
 
+    /// The user has pressed a button of a question.
+    fn answer(&mut self, button: usize) -> Outcome {
+        match self.content.take() {
+            Some(Content::Question(asked)) => asked.answer(self.page, button),
+            _ => Outcome::Closed,
+        }
+    }
+
+    fn share(&mut self, picked: Picked) -> Outcome {
+        self.content = None;
+        let number = match picked {
+            Picked::Source(number) => Some(number),
+            Picked::Cancel => None,
+        };
+        self.page.map_or(Outcome::Closed, |page| Outcome::Share(page, number))
+    }
+
+    pub fn is_color(&self) -> bool {
+        matches!(self.content, Some(Content::Color { .. }))
+    }
+
+    pub fn area(&self) -> Rect {
+        self.place
+    }
+
+    /// The rows of a list by their numbers, without the lines between them. The buttons of a message
+    /// are 0 and 1, its text box is 2, and its lines start at 10. For those of a colour see there.
+    pub fn parts(&self) -> Vec<Part> {
+        let (corner, scale) = (self.place.origin(), self.room.scale);
+        let width = self.place.width() / scale;
+        let part = |id, kind, name: &str, place| Part::new(id, kind, name, place, corner, scale);
+        let (lines, buttons, labels) = match &self.content {
+            Some(Content::Color { picker, .. }) => return picker.pieces(corner, scale),
+            Some(Content::Dialog { lines, buttons, .. }) => (lines, buttons, ["OK", "Cancel"]),
+            Some(Content::Question(asked)) => return asked.parts(corner, scale),
+            Some(Content::Screens(chooser)) => return chooser.parts(corner, scale),
+            _ => {
+                let rows = self.rows.iter().enumerate();
+                let rows = rows.filter(|(_, row)| row.action != Action::Separator);
+                return rows
+                    .map(|(index, row)| {
+                        let top = PADDING + index as f64 * ROW - self.offset;
+                        let state = RowState {
+                            is_chosen: self.chosen == Some(index),
+                            is_checked: (row.sign == Some(Sign::Checked)).then_some(true),
+                            is_open: match row.sign {
+                                Some(Sign::Open) => Some(true),
+                                Some(Sign::Closed) => Some(false),
+                                _ => None,
+                            },
+                        };
+                        let place = Rect::new(4.0, top, width - 4.0, top + ROW);
+                        part(index, Kind::Row(state), &row.label, place).enabled(is_choice(row.action))
+                    })
+                    .collect();
+            }
+        };
+        let mut parts = Vec::new();
+        for (index, line) in lines.iter().enumerate() {
+            let top = DIALOG_PADDING + index as f64 * LINE;
+            let place = Rect::new(DIALOG_PADDING, top, width - DIALOG_PADDING, top + LINE);
+            parts.push(part(10 + index, Kind::Text, &line.text, place));
+        }
+        if let Some(Content::Dialog {
+            dialog: SimpleDialog::Prompt(_),
+            field,
+            ..
+        }) = &self.content
+        {
+            let place = prompt_area(buttons[0], width);
+            parts.push(Part::field(PROMPT, "Answer", field, place, corner, scale));
+        }
+        for (index, place) in buttons.iter().enumerate() {
+            parts.push(part(index, Kind::Button, labels[index], *place));
+        }
+        parts
+    }
+
+    /// The number of the text box, if there is one.
+    pub fn field_id(&self) -> Option<usize> {
+        match &self.content {
+            Some(Content::Color { .. }) => Some(color_picker::FIELD_ID),
+            Some(Content::Dialog {
+                dialog: SimpleDialog::Prompt(_),
+                ..
+            }) => Some(PROMPT),
+            _ => None,
+        }
+    }
+
+    /// Chooses another colour with the arrow keys.
+    pub fn nudge(&mut self, id: usize, right: f64, up: f64) {
+        if let Some(Content::Color { picker, .. }) = &mut self.content {
+            picker.nudge(id, right, up);
+            self.is_drawn = false;
+        }
+    }
+
+    /// Takes a row by its number.
+    pub fn choose(&mut self, index: usize) -> Outcome {
+        if let Some(Content::Screens(chooser)) = &mut self.content {
+            // Enter on what is chosen already shares it.
+            let is_again = chooser.is_chosen(index);
+            if !is_again && chooser.choose(index) {
+                self.is_drawn = false;
+                return Outcome::Stays;
+            }
+            return if is_again { self.accept() } else { Outcome::Stays };
+        }
+        if self.rows.get(index).is_none_or(|row| !is_choice(row.action)) {
+            return Outcome::Stays;
+        }
+        self.chosen = Some(index);
+        self.accept()
+    }
+
+    /// Goes to the first or the last row that can be chosen.
+    pub fn step_to_end(&mut self, last: bool) {
+        self.chosen = None;
+        self.step(!last);
+    }
+
+    /// Goes on by as many rows as show.
+    pub fn step_page(&mut self, forward: bool) {
+        let rows = (self.place.height() / self.room.scale - 2.0 * PADDING) / ROW;
+        for _ in 1..(rows as usize).max(2) {
+            self.step(forward);
+        }
+    }
+
     pub fn scroll(&mut self, pixels: f64) {
+        if let Some(Content::Screens(chooser)) = &mut self.content {
+            self.is_drawn &= !chooser.scroll(pixels / self.room.scale);
+            return;
+        }
         self.set_offset(self.offset - pixels / self.room.scale);
+    }
+
+    /// Has something with this number in sight, before the keys go to it.
+    pub fn reveal(&mut self, id: usize) {
+        if let Some(Content::Screens(chooser)) = &mut self.content {
+            chooser.reveal(id);
+            self.is_drawn = false;
+        }
     }
 
     /// Goes to the next or previous row that can be chosen.
@@ -581,10 +880,18 @@ impl Overlay {
         if !self.is_calm() {
             return Outcome::Stays;
         }
-        if let Some(Content::Question { app_link, .. }) = &mut self.content {
-            let app_link = app_link.take();
-            self.content = None;
-            return app_link.map_or(Outcome::Closed, |(url, _)| Outcome::OpenApp(url));
+        match &self.content {
+            // Nobody lets a page look into the room by a key that was meant for something else: one
+            // has to go to a button first.
+            Some(Content::Question(asked)) if asked.is_consent() => return Outcome::Stays,
+            Some(Content::Question(_)) => return self.answer(0),
+            Some(Content::Screens(chooser)) => {
+                return match chooser.accept() {
+                    Some(picked) => self.share(picked),
+                    None => Outcome::Stays,
+                };
+            }
+            _ => {}
         }
         // Pages have asked for all the others.
         let Some(owner) = self.page else {
@@ -651,6 +958,48 @@ impl Overlay {
                     return Outcome::CopyPicture(owner, url, page);
                 }
             }
+            (Some(Content::Menu { menu, .. }), Some(Action::ReadAloud)) => {
+                let text = menu.element_info().selection.clone();
+                menu.dismiss();
+                if let Some(text) = text {
+                    return Outcome::ReadAloud(text);
+                }
+            }
+            (
+                Some(Content::Menu { menu, .. }),
+                Some(action @ (Action::SearchText | Action::SearchPicture | Action::ShowModel)),
+            ) => {
+                let info = menu.element_info().clone();
+                menu.dismiss();
+                let search = match action {
+                    Action::SearchText => text_search(&info).map(|(url, _)| url),
+                    Action::ShowModel => model_of(&info).map(|(url, _)| url),
+                    _ => picture_search(&info).map(|(url, _)| url),
+                };
+                if let Some(url) = search {
+                    return Outcome::Search(url);
+                }
+                if let Some(words) = made_model_of(&info).filter(|_| action == Action::ShowModel) {
+                    return Outcome::MakeModel(owner, words);
+                }
+            }
+            (
+                Some(Content::Menu {
+                    menu, suggestions, ..
+                }),
+                Some(Action::Correct(index)),
+            ) => {
+                if let Some(word) = suggestions.into_iter().nth(index) {
+                    menu.correct_spelling(word);
+                }
+            }
+            (Some(Content::Menu { menu, .. }), Some(Action::AddWord)) => {
+                let word = menu.element_info().misspelled.clone();
+                menu.dismiss();
+                if let Some(word) = word {
+                    return Outcome::AddWord(word);
+                }
+            }
             (Some(Content::Menu { menu, .. }), Some(Action::CopyAddress(what))) => {
                 let info = menu.element_info().clone();
                 menu.dismiss();
@@ -714,6 +1063,7 @@ impl Overlay {
             entries,
             open,
             own_rows,
+            ..
         }) = &mut self.content
         else {
             return;
@@ -735,7 +1085,8 @@ impl Overlay {
     pub fn dismiss(&mut self) -> Outcome {
         match self.content.take() {
             Some(Content::Dialog { dialog, .. }) => dialog.dismiss(),
-            Some(Content::Question { .. }) => {}
+            Some(Content::Question(asked)) => return asked.dismiss(self.page),
+            Some(Content::Screens(_)) => return self.share(Picked::Cancel),
             // Keeps what was selected before.
             Some(Content::Select(select)) => select.submit(),
             Some(Content::Menu { menu, .. }) => menu.dismiss(),
@@ -791,13 +1142,17 @@ impl Overlay {
     }
 
     pub fn draw(&mut self, fonts: &mut Fonts, theme: Theme) {
-        if !self.is_drawn {
+        if !self.is_drawn || self.is_moving() {
             self.is_drawn = true;
             self.draw_picture(fonts, theme);
         }
-        if let Some(Content::Question { calm_since, .. }) = &mut self.content {
-            calm_since.get_or_insert_with(Instant::now);
+        if self.is_about_focus() {
+            // The page waits behind it.
+            let Room { width, height, left, top, .. } = self.room;
+            let area = [left, top, width - left, height - top].map(|length| length.round() as i32);
+            self.canvas.fill_window(area.into(), strip::colors(theme).front);
         }
+        self.calm_since.get_or_insert_with(Instant::now);
         self.canvas
             .show(self.place.x0.round() as i32, self.place.y0.round() as i32);
     }
@@ -812,38 +1167,31 @@ impl Overlay {
             self.place.height().round() as u32,
         );
         let whole = scaled(Rect::new(0.0, 0.0, width, height), scale);
-        canvas.fill(&whole, colors.faint);
+        // Messages have an edge, but not what fills the page.
+        let edge = if matches!(&self.content, Some(Content::Question(asked)) if asked.is_about_focus()) { colors.front } else { colors.faint };
+        canvas.fill(&whole, edge);
         canvas.fill(&whole.inset(-scale.round().max(1.0)), colors.front);
         let size = (strip::TEXT_SIZE * scale) as f32;
 
         if let Some(Content::Color { picker, .. }) = &mut self.content {
             picker.draw(canvas, fonts, colors, scale);
-        } else if let Some((lines, prompt, buttons, labels)) = match &self.content {
-            Some(Content::Dialog {
-                dialog,
-                lines,
-                field,
-                buttons,
-            }) => {
-                let prompt = matches!(dialog, SimpleDialog::Prompt(_)).then_some(field);
-                Some((lines, prompt, buttons, ["OK", "Cancel"]))
-            }
-            Some(Content::Question {
-                app_link,
-                lines,
-                buttons,
-                ..
-            }) => {
-                let label = app_link.as_ref().map_or("OK", |(_, label)| label);
-                Some((lines, None, buttons, [label, "Cancel"]))
-            }
-            _ => None,
-        } {
-            let is_question = matches!(self.content, Some(Content::Question { .. }));
+        } else if let Some(Content::Question(asked)) = &mut self.content {
+            asked.draw(canvas, fonts, colors, scale);
+        } else if let Some(Content::Screens(chooser)) = &self.content {
+            chooser.draw(canvas, fonts, colors, scale);
+        } else if let Some(Content::Dialog {
+            dialog,
+            lines,
+            field,
+            buttons,
+        }) = &self.content
+        {
+            let prompt = matches!(dialog, SimpleDialog::Prompt(_)).then_some(field);
+            let labels = ["OK", "Cancel"];
             for (index, line) in lines.iter().enumerate() {
                 let y = (DIALOG_PADDING + index as f64 * LINE + 14.0) * scale;
-                // The first of a page's own says which site this is.
-                let color = if index == 0 && !is_question {
+                // The first says which site this is.
+                let color = if index == 0 {
                     colors.faint
                 } else {
                     colors.text
@@ -851,25 +1199,11 @@ impl Overlay {
                 canvas.text(line, size, (DIALOG_PADDING * scale, y), color);
             }
             if let Some(field) = prompt {
-                let bottom = buttons[0].y0 - DIALOG_PADDING / 2.0;
-                let place = Rect::new(
-                    DIALOG_PADDING,
-                    bottom - FIELD,
-                    width - DIALOG_PADDING,
-                    bottom,
-                );
+                let place = prompt_area(buttons[0], width);
                 strip::draw_field(canvas, fonts, field, place, true, scale, colors);
             }
             for (index, place) in buttons.iter().enumerate() {
-                let (back, text) = match index {
-                    0 => (colors.accent, colors.front),
-                    _ => (colors.field, colors.text),
-                };
-                canvas.fill(&rounded(*place, 6.0, scale), back);
-                let line = fonts.line(labels[index], size);
-                let x = place.center().x * scale - f64::from(line.width) / 2.0;
-                let y = (place.center().y + strip::TEXT_SIZE * 0.36) * scale;
-                canvas.text(&line, size, (x, y), text);
+                draw_button(canvas, fonts, colors, labels[index], *place, index == 0, scale);
             }
         } else {
             canvas.clip(whole.inset(-(PADDING - 2.0) * scale));
@@ -913,6 +1247,37 @@ impl Overlay {
     }
 }
 
+/// `is_main` is for the one that most want.
+pub fn draw_button(
+    canvas: &mut Canvas,
+    fonts: &mut Fonts,
+    colors: &Colors,
+    label: &str,
+    place: Rect,
+    is_main: bool,
+    scale: f64,
+) {
+    let (back, text) = match is_main {
+        true => (colors.accent, colors.front),
+        false => (colors.field, colors.text),
+    };
+    canvas.fill(&rounded(place, 6.0, scale), back);
+    let size = (strip::TEXT_SIZE * scale) as f32;
+    let line = fonts.line(label, size);
+    let x = place.center().x * scale - f64::from(line.width) / 2.0;
+    let y = (place.center().y + strip::TEXT_SIZE * 0.36) * scale;
+    canvas.text(&line, size, (x, y), text);
+}
+
+/// The number of the text box of a message.
+const PROMPT: usize = 2;
+
+/// Where that is, above the buttons.
+fn prompt_area(button: Rect, width: f64) -> Rect {
+    let bottom = button.y0 - DIALOG_PADDING / 2.0;
+    Rect::new(DIALOG_PADDING, bottom - FIELD, width - DIALOG_PADDING, bottom)
+}
+
 fn is_choice(action: Action) -> bool {
     !matches!(action, Action::None | Action::Separator)
 }
@@ -928,6 +1293,25 @@ fn option_row(option: &SelectElementOption, is_indented: bool) -> Row {
         is_indented,
         sign: None,
     }
+}
+
+/// The first rows of the menu for a misspelled word.
+fn spelling_rows(suggestions: &[String]) -> Vec<Row> {
+    let row = |label: &str, action| Row {
+        label: short(label),
+        action,
+        is_indented: false,
+        sign: None,
+    };
+    let mut rows: Vec<_> = (suggestions.iter().enumerate())
+        .map(|(index, word)| row(word, Action::Correct(index)))
+        .collect();
+    if rows.is_empty() {
+        rows.push(row("No suggestions", Action::None));
+    }
+    rows.push(row("Add to dictionary", Action::AddWord));
+    rows.push(menu_row(&ContextMenuItem::Separator));
+    rows
 }
 
 /// Puts each item after the last one about the same thing, and the page after the ways to go. The
@@ -973,6 +1357,70 @@ fn add_saving(rows: &mut Vec<Row>, info: &ContextMenuElementInformation) {
     }
     if media > 0 {
         rows.insert(media, menu_row(&ContextMenuItem::Separator));
+    }
+}
+
+/// The search for the selected text, and how the menu names it.
+fn text_search(info: &ContextMenuElementInformation) -> Option<(Url, String)> {
+    let (url, words) = address::search_for_selection(info.selection.as_deref()?)?;
+    let mut shown: String = words.chars().take(LONGEST_SEARCH).collect();
+    if shown.len() < words.len() {
+        shown.truncate(shown.trim_end().len());
+        shown.push('…');
+    }
+    let name = address::search_name();
+    // Not "Search Brave Search".
+    let name = name.strip_suffix(" Search").unwrap_or(&name);
+    Some((url, format!("Search {name} for “{shown}”")))
+}
+
+/// The 3D model for the selected text.
+fn model_of(info: &ContextMenuElementInformation) -> Option<(Url, String)> {
+    model_page::for_selection(info.selection.as_deref()?)
+}
+
+/// The words that a model has to be made for first.
+fn made_model_of(info: &ContextMenuElementInformation) -> Option<String> {
+    model_page::IS_ON.then(|| model_page::making::wish(info.selection.as_deref()?))?
+}
+
+fn picture_search(info: &ContextMenuElementInformation) -> Option<(Url, String)> {
+    let url = address::search_for_picture(info.image_url.as_ref()?)?;
+    Some((url, "Search image with Google Lens".into()))
+}
+
+/// Puts the searches, and reading aloud, after the ways to copy what they are about.
+fn add_searches(rows: &mut Vec<Row>, info: &ContextMenuElementInformation) {
+    let has_words = |text: &String| text.chars().any(char::is_alphanumeric);
+    let can_read = info.selection.as_ref().is_some_and(has_words);
+    let label = |search: Option<(Url, String)>| search.map(|(_, label)| label);
+    let make = || made_model_of(info).map(|words| format!("Make a 3D model of “{words}”"));
+    let searches = [
+        (Action::SearchPicture, label(picture_search(info))),
+        // Below the search, as each goes right after what it is about.
+        (Action::ReadAloud, can_read.then(|| "Read aloud".to_owned())),
+        (Action::SearchText, label(text_search(info))),
+        // Ends up above the search, since each goes right after copying.
+        (Action::ShowModel, label(model_of(info)).or_else(make)),
+    ];
+    for (action, label) in searches {
+        let Some(label) = label else {
+            continue;
+        };
+        let is_before = |row: &Row| match action {
+            Action::SearchPicture => row.action == Action::CopyPicture,
+            _ => row.action == Action::Menu(ContextMenuAction::Copy),
+        };
+        let place = rows.iter().rposition(is_before).map_or(0, |place| place + 1);
+        rows.insert(
+            place,
+            Row {
+                label,
+                action,
+                is_indented: false,
+                sign: None,
+            },
+        );
     }
 }
 
@@ -1223,6 +1671,39 @@ mod tests {
         assert_eq!(wrap("a\n\nb"), ["a", "", "b"]);
         assert_eq!(wrap("abcdefghijklmnop"), ["abcdef", "ghijkl", "mnop"]);
         assert_eq!(wrap(""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn searching() {
+        let item = |action| {
+            menu_row(&ContextMenuItem::Item {
+                label: format!("{action:?}"),
+                action,
+                enabled: true,
+            })
+        };
+        let labels = |info: &ContextMenuElementInformation| {
+            let mut rows = vec![item(ContextMenuAction::Copy), item(ContextMenuAction::Paste)];
+            add_saving(&mut rows, info);
+            add_searches(&mut rows, info);
+            rows.into_iter().map(|row| row.label).collect::<Vec<_>>()
+        };
+        let mut info = ContextMenuElementInformation {
+            selection: Some("two\n words".into()),
+            ..Default::default()
+        };
+        let search = "Search Brave for “two words”";
+        assert_eq!(labels(&info), ["Copy", search, "Read aloud", "Paste"]);
+        info.selection = Some("a".repeat(99));
+        let search = format!("Search Brave for “{}…”", "a".repeat(LONGEST_SEARCH));
+        assert_eq!(labels(&info)[1], search);
+        info.selection = None;
+        info.image_url = Url::parse("https://example.com/a.png").ok();
+        let rows = labels(&info);
+        let place = rows.iter().position(|label| label == "Copy image").unwrap();
+        assert_eq!(rows[place + 1], "Search image with Google Lens");
+        info.image_url = Url::parse("data:image/png,a").ok();
+        assert!(!labels(&info).iter().any(|label| label.starts_with("Search")));
     }
 
     #[test]

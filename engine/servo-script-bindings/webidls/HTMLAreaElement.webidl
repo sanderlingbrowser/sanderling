@@ -32,3 +32,14 @@ partial interface HTMLAreaElement {
   [CEReactions]
   attribute boolean noHref;
 };
+
+// Added for Sanderling: attributes that had been left out.
+partial interface HTMLAreaElement {
+  [CEReactions] attribute DOMString alt;
+  [CEReactions] attribute DOMString coords;
+  [CEReactions] attribute DOMString shape;
+  [CEReactions] attribute DOMString hreflang;
+  [CEReactions] attribute DOMString type;
+  [CEReactions] attribute DOMString download;
+  [CEReactions] attribute USVString ping;
+};

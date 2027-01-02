@@ -1,5 +1,12 @@
 //! A native dock. The page can write log lines, never commands or chat messages.
 mod chat;
+mod debugger;
+mod dock;
+mod elements;
+mod network;
+mod performance;
+mod storage;
+mod ui;
 mod view;
 
 use std::cell::RefCell;
@@ -16,21 +23,24 @@ use tokio::sync::oneshot;
 use winit::event::{KeyEvent, MouseButton};
 use winit::keyboard::{Key, NamedKey};
 
+pub(super) use self::dock::Inspection;
+use self::dock::{Front, HeadHit, Press};
 use super::{Browser, edit, is_paste, overlay};
+use crate::inspect::{Answer, Client};
 use crate::canvas::Canvas;
 use crate::files;
 use crate::keys;
 use crate::text::Fonts;
 use crate::text_field::TextField;
 
-const HELP: &str = ":inspect CSS   box and computed style\n:overflow      offscreen boxes\n:read          visible text\n:click CSS     click a match\n:scroll N      scroll by N pixels\n:shot          save viewport PNG\n:open URL      HTTP or HTTPS\n:back  :forward  :reload\n:clear         clear console\n:help          command list";
+const HELP: &str = ":inspect CSS   box and computed style\n:overflow      offscreen boxes\n:read          visible text\n:a11y          what screen readers get\n:click CSS     click a match\n:scroll N      scroll by N pixels\n:shot          save viewport PNG\n:open URL      HTTP or HTTPS\n:back  :forward  :reload\n:clear         clear console\n:help          command list";
 
 /// What the user types once before code can be pasted, as in Chrome.
 const ALLOW_PASTING: &str = "allow pasting";
 const PASTE_WARNING: &str = "Nothing was pasted.\nCode from someone else can take\nover your accounts on this site.\nIf you understand the code, type\nallow pasting\nand press Enter. Then paste again.";
 
 #[derive(Clone, Copy)]
-enum Kind {
+pub(super) enum Kind {
     Input,
     Output,
     Error,
@@ -97,7 +107,7 @@ impl Log {
         true
     }
 
-    fn add(&self, kind: Kind, text: &str) {
+    pub(super) fn add(&self, kind: Kind, text: &str) {
         let mut lines = self.0.borrow_mut();
         if lines.entries.len() == 80 {
             lines.entries.pop_front();
@@ -111,7 +121,7 @@ impl Log {
         lines.dirty = true;
     }
 
-    fn answer(&self, ok: bool, text: &str) {
+    pub(super) fn answer(&self, ok: bool, text: &str) {
         self.0.borrow_mut().result = Some(limit(text));
         self.add(if ok { Kind::Output } else { Kind::Error }, text);
     }
@@ -180,7 +190,20 @@ pub(super) struct Panel {
     console: Pane,
     dialog: Pane,
     chat: Chat,
-    chatting: bool,
+    front: Front,
+    tools: [dock::Entry; 5],
+    /// Watches the page that shows.
+    client: Option<Client>,
+    head_hits: ui::Hits<HeadHit>,
+    /// Whether the list of the tools without room shows.
+    shows_more: bool,
+    last_press: Option<Press>,
+    is_held: bool,
+    is_resizing: bool,
+    hover: Option<vello_cpu::kurbo::Point>,
+    /// What is under the mouse while an element is picked, and whether it has moved since.
+    pointed: Option<Rc<RefCell<Option<Answer>>>>,
+    point_again: bool,
     focused: bool,
     generation: u64,
     canvas: Canvas,
@@ -195,17 +218,26 @@ pub(super) struct Panel {
 
 impl Panel {
     fn pane(&mut self) -> &mut Pane {
-        if self.chatting {
+        if self.front == Front::Chat {
             &mut self.dialog
         } else {
             &mut self.console
         }
     }
 
-    pub(super) fn blur(&mut self) {
-        self.picking = false;
-        self.focused = false;
+    /// In logical pixels, as it was last drawn.
+    fn height(&self) -> f64 {
+        f64::from(self.geometry.1) / self.geometry.2.max(0.1)
+    }
+
+    pub(super) fn focus(&mut self) {
+        self.focused = true;
         self.dirty = true;
+    }
+
+    pub(super) fn field(&mut self) -> &mut TextField {
+        self.dirty = true;
+        &mut self.pane().field
     }
 
     pub(super) fn insert(&mut self, text: &str) {
@@ -312,59 +344,16 @@ impl Panel {
 }
 
 impl Browser {
-    pub(super) fn inspect_at(&mut self, point: servo::DevicePoint) {
-        let scale = self.window.page_scale() * f64::from(self.tabs.zoom.get());
-        let x = f64::from(point.x) / scale;
-        let y = f64::from(point.y) / scale;
-        // Resolve against the original viewport. Docking first could move the target.
-        self.close_find_bar();
-        if self.is_address_focused {
-            self.focus_address(false);
-        }
-        if let Some(page) = self.tabs.page() {
-            page.set_focused(false);
-        }
-        let log = if let Some(p) = &mut self.devtools {
-            p.chatting = false;
-            p.picking = false;
-            p.focused = true;
-            p.dirty = true;
-            p.console.log.clone()
-        } else {
-            let log = Log::default();
-            self.pending_inspection = Some((self.tabs.document_generation.get(), log.clone()));
-            log
-        };
-        log.add(Kind::Input, &format!("Inspect at {x:.0}, {y:.0}"));
-        self.evaluate_devtools(
-            format!("{}({{x:{x},y:{y}}})", include_str!("inspect.js")),
-            log,
-            true,
-        );
-        self.window.request_redraw();
-    }
-
-    pub(super) fn finish_inspection(&mut self, switched: bool) {
-        let Some((generation, log)) = &self.pending_inspection else {
-            return;
-        };
-        if switched || *generation != self.tabs.document_generation.get() {
-            self.pending_inspection = None;
-        } else if log.0.borrow().result.is_some() {
-            let (_, log) = self.pending_inspection.take().unwrap();
-            self.toggle_devtools();
-            self.devtools.as_mut().unwrap().console.log = log.clone();
-            self.tabs.console.replace(Some(log));
-        }
-    }
-
     pub(super) fn toggle_devtools(&mut self) {
         self.pending_inspection = None;
-        if self.devtools.take().is_some() {
+        if self.devtools.is_some() {
+            self.close_tools();
+            self.devtools = None;
+            self.tabs.inspector.tidy_up();
             self.tabs.devtools_open.set(false);
             self.tabs.console.replace(None);
             if let Some(page) = self.tabs.page() {
-                page.set_focused(!self.is_address_focused);
+                page.set_focused(!self.is_address_focused && self.focus.is_none());
             }
         } else {
             if self.tabs.is_fullscreen.get() {
@@ -382,7 +371,17 @@ impl Browser {
                 console,
                 dialog: Pane::default(),
                 chat: Chat::default(),
-                chatting: false,
+                front: Front::Console,
+                tools: dock::tools(),
+                client: None,
+                head_hits: Default::default(),
+                shows_more: false,
+                last_press: None,
+                is_held: false,
+                is_resizing: false,
+                hover: None,
+                pointed: None,
+                point_again: false,
                 canvas: Canvas::new(self.context.clone()),
                 fonts: Fonts::code(),
                 focused: true,
@@ -395,6 +394,9 @@ impl Browser {
             if let Some(page) = self.tabs.page() {
                 page.set_focused(false);
             }
+            let waker = Box::new(self.waker.clone());
+            self.tabs.inspector.network.set_waker(waker);
+            self.follow_page();
         }
         self.resized();
         self.update_ime();
@@ -409,23 +411,34 @@ impl Browser {
             p.chat = Chat::default();
             p.dialog = Pane::default();
             p.shot = false;
-            p.picking = false;
             p.console = Pane::default();
             if switched {
                 self.tabs.console.replace(Some(p.console.log.clone()));
             } else if let Some(log) = self.tabs.console.borrow().as_ref() {
                 p.console.log = log.clone();
             }
-            p.chatting = false;
+            if p.front == Front::Chat {
+                p.front = Front::Console;
+            }
             p.dirty = true;
             if switched {
-                p.blur();
+                self.blur_dock();
             }
+            self.stop_picking();
             self.window.request_redraw();
         }
+        self.update_tools();
+        let p = self.devtools.as_mut().unwrap();
         if p.poll() | p.poll_saving() {
             self.window.request_redraw();
         }
+    }
+
+    /// Whether the keys go to the panel as soon as nothing is open over the page.
+    pub(super) fn has_devtools_focus(&self) -> bool {
+        self.devtools.as_ref().is_some_and(|p| p.focused)
+            && self.tabs.devtools_width() > 0
+            && !self.is_address_focused
     }
 
     pub(super) fn devtools_focused(&mut self) -> bool {
@@ -439,35 +452,51 @@ impl Browser {
             && self.editor.is_none()
             && self.menus.is_empty()
             && self.shown_password_window().is_none()
+            && self.shown_passkey_window().is_none()
             && overlay(&mut self.overlays, &self.tabs).is_none()
     }
 
     /// Whether a key does the same in the console as on a page, such as F5.
     pub(super) fn is_for_browser(&self, event: &KeyEvent) -> bool {
+        if self.is_for_tool(event) {
+            return false;
+        }
         let Key::Named(key) = event.logical_key else {
             return keys::has_command(self.modifiers);
         };
         keys::has_command(self.modifiers)
-            || matches!(key, NamedKey::F3 | NamedKey::F5 | NamedKey::F6 | NamedKey::F11)
+            || matches!(key, NamedKey::F3 | NamedKey::F5 | NamedKey::F6 | NamedKey::F10 | NamedKey::F11)
             || !cfg!(target_os = "macos")
                 && self.modifiers.alt_key()
                 && matches!(key, NamedKey::ArrowLeft | NamedKey::ArrowRight | NamedKey::Home)
     }
 
     pub(super) fn devtools_key(&mut self, event: &KeyEvent) {
+        if event.logical_key == Key::Named(NamedKey::Escape) && self.picking_element() {
+            return self.stop_picking();
+        }
+        if self.tool_key(event) {
+            return self.window.request_redraw();
+        }
+        if event.logical_key == Key::Named(NamedKey::Tab) && self.modifiers.shift_key() {
+            // To the buttons, while Tab alone goes to the chat and back.
+            return self.focus_parts(super::keyboard::Panel::DevTools, false);
+        }
         let p = self.devtools.as_mut().unwrap();
         p.dirty = true;
+        let is_chat = p.front == Front::Chat;
         match event.logical_key {
-            Key::Named(NamedKey::Escape) if p.picking => p.picking = false,
             Key::Named(NamedKey::Escape) => return self.toggle_devtools(),
             Key::Named(NamedKey::Enter) if !event.repeat => return self.submit_devtools(),
-            Key::Named(NamedKey::Tab) => p.chatting = !p.chatting,
+            Key::Named(NamedKey::Tab) => {
+                p.front = if is_chat { Front::Console } else { Front::Chat };
+            }
             Key::Named(NamedKey::ArrowUp) => p.pane().recall(true),
             Key::Named(NamedKey::ArrowDown) => p.pane().recall(false),
             Key::Named(NamedKey::PageUp) => p.scroll(216.),
             Key::Named(NamedKey::PageDown) => p.scroll(-216.),
             // Nothing that is typed into the chat runs.
-            _ if !p.chatting
+            _ if !is_chat
                 && !self.settings.console_pasting
                 && is_paste(&event.logical_key, self.modifiers) =>
             {
@@ -486,7 +515,7 @@ impl Browser {
         self.window.request_redraw();
         let panel = self.devtools.as_mut().unwrap();
         panel.dirty = true;
-        if panel.chatting {
+        if panel.front == Front::Chat {
             return panel.ask(self.waker.clone());
         }
         let line = panel.console.take();
@@ -500,7 +529,6 @@ impl Browser {
 
     fn run_devtools(&mut self, line: &str) {
         let panel = self.devtools.as_mut().unwrap();
-        panel.picking = false;
         let log = panel.console.log.clone();
         let (cmd, arg) = line.split_once(' ').unwrap_or((line, ""));
         let arg = arg.trim();
@@ -535,11 +563,14 @@ impl Browser {
                 self.tabs.load(url);
                 return;
             }
+            ":a11y" => {
+                self.accessible.read(log);
+                return self.window.request_redraw();
+            }
             ":read" => "document.body.innerText.slice(0, 6000)".into(),
             ":overflow" => include_str!("overflow.js").into(),
             ":inspect" if arg.is_empty() => {
-                panel.picking = true;
-                return;
+                return self.start_picking();
             }
             ":inspect" => format!("{}({})", include_str!("inspect.js"), json!(arg)),
             ":click" => format!("document.querySelector({}).click()", json!(arg)),
@@ -590,7 +621,9 @@ impl Browser {
         if width < 1. || height < 1. {
             return log.answer(false, "Viewport too small");
         }
-        let Some(image) = self.context.read_to_image(area) else {
+        // Another window may have drawn last.
+        let is_current = self.context.make_current().is_ok();
+        let Some(image) = self.context.read_to_image(area).filter(|_| is_current) else {
             return log.answer(false, "Cannot capture this viewport");
         };
         let (send, saved) = mpsc::channel();

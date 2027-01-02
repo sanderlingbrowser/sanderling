@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use euclid::Rect;
 use html5ever::LocalName;
+use layout_api::TransitionPicture;
 use rustc_hash::FxBuildHasher;
 use script_bindings::cell::DomRefCell;
 use style::selector_parser::PseudoElement;
@@ -20,6 +21,7 @@ use crate::dom::customelementregistry::{
     CustomElementDefinition, CustomElementReaction, CustomElementRegistry, CustomElementState,
 };
 use crate::dom::domtokenlist::DOMTokenList;
+use crate::dom::html::htmlcollection::HTMLCollection;
 use crate::dom::html::htmlelement::{HTMLElement, PopoverState};
 use crate::dom::html::htmlslotelement::SlottableData;
 use crate::dom::html::internals::elementinternals::ElementInternals;
@@ -27,6 +29,7 @@ use crate::dom::intersectionobserver::IntersectionObserverRegistration;
 use crate::dom::mutationobserver::RegisteredObserver;
 use crate::dom::nodelist::NodeList;
 use crate::dom::shadowroot::shadowroot::ShadowRoot;
+use crate::dom::toggleevent::ToggleTaskTracker;
 use crate::dom::types::Element;
 use crate::dom::window::LayoutValue;
 
@@ -51,12 +54,19 @@ pub(crate) struct NodeRareData {
     /// The live list of children return by .childNodes.
     pub(crate) child_list: MutNullableDom<NodeList>,
 
+    /// Sanderling: the live list of element children returned by `.children`.
+    pub(crate) children_collection: MutNullableDom<HTMLCollection>,
+
     /// Whether this node represents a certain implemented pseudo-element.
     /// An implemented pseudo-element is a real element within a UA shadow tree
     /// that will match a certain pseudo-element selector.
     /// An example of this is the element matching the `::placeholder` selector.
     #[no_trace]
     pub(crate) implemented_pseudo_element: Option<PseudoElement>,
+
+    /// Sanderling: what an old or new picture of a view transition shows.
+    #[no_trace]
+    pub(crate) transition_picture: Option<TransitionPicture>,
 }
 
 #[derive(Default, JSTraceable, MallocSizeOf)]
@@ -96,6 +106,10 @@ pub(crate) struct ElementRareData {
     /// <https://drafts.csswg.org/css-shadow-parts/#dom-element-part>
     pub(crate) part: MutNullableDom<DOMTokenList>,
 
+    /// Sanderling: the types of the running view transition, on the root element.
+    #[no_trace]
+    pub(crate) transition_types: Vec<Atom>,
+
     /// Whether this element had duplicate attributes during tokenization.
     /// Used for CSP nonce validation (step 3 of "is element nonceable").
     pub(crate) had_duplicate_attributes: bool,
@@ -111,6 +125,9 @@ pub(crate) struct ElementRareData {
 
     /// <https://html.spec.whatwg.org/multipage/#popover-trigger>
     pub(crate) popover_trigger: MutNullableDom<HTMLElement>,
+
+    /// <https://html.spec.whatwg.org/multipage/#popover-toggle-task-tracker>
+    pub(crate) popover_toggle_task_tracker: ToggleTaskTracker,
 
     /// <https://html.spec.whatwg.org/multipage/#popover-hiding>
     pub(crate) popover_hiding: bool,

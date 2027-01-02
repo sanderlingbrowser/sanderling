@@ -6,10 +6,14 @@ use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name};
+use js::context::JSContext;
 use js::rust::HandleObject;
-use style::attr::{AttrValue, LengthOrPercentageOrAuto};
+use style::attr::{
+    AttrValue, LengthOrPercentageOrAuto, parse_integer, parse_unsigned_integer,
+};
 
 use crate::dom::bindings::codegen::Bindings::HTMLMarqueeElementBinding::HTMLMarqueeElementMethods;
+use crate::dom::bindings::error::{Error, ErrorResult};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{DomRoot, LayoutDom};
 use crate::dom::bindings::str::DOMString;
@@ -19,6 +23,7 @@ use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::node::Node;
 use crate::dom::node::virtualmethods::VirtualMethods;
+use crate::dom::values::UNSIGNED_LONG_MAX;
 
 #[dom_struct]
 pub(crate) struct HTMLMarqueeElement {
@@ -49,6 +54,96 @@ impl HTMLMarqueeElement {
 }
 
 impl HTMLMarqueeElementMethods<crate::DomTypeHolder> for HTMLMarqueeElement {
+    /// <https://html.spec.whatwg.org/multipage/#dom-marquee-behavior>
+    fn Behavior(&self) -> DOMString {
+        let value = self
+            .upcast::<Element>()
+            .get_string_attribute(&LocalName::from("behavior"));
+        let keyword = ["slide", "alternate"]
+            .into_iter()
+            .find(|keyword| value.str().eq_ignore_ascii_case(keyword));
+        DOMString::from_static(keyword.unwrap_or("scroll"))
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-marquee-behavior>
+    fn SetBehavior(&self, cx: &mut JSContext, value: DOMString) {
+        self.upcast::<Element>()
+            .set_string_attribute(cx, &LocalName::from("behavior"), value);
+    }
+
+    // https://html.spec.whatwg.org/multipage/#dom-marquee-bgcolor
+    make_getter!(BgColor, "bgcolor");
+    make_setter!(SetBgColor, "bgcolor");
+
+    // https://html.spec.whatwg.org/multipage/#dom-marquee-direction
+    make_enumerated_getter!(
+        Direction,
+        "direction",
+        "left" | "right" | "up" | "down",
+        missing => "left",
+        invalid => "left"
+    );
+    make_setter!(SetDirection, "direction");
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-marquee-loop>
+    fn Loop(&self) -> i32 {
+        self.upcast::<Element>()
+            .get_attribute_string_value(&local_name!("loop"))
+            .and_then(|value| parse_integer(value.chars()).ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(-1)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-marquee-loop>
+    fn SetLoop(&self, cx: &mut JSContext, value: i32) -> ErrorResult {
+        if value != -1 && value <= 0 {
+            return Err(Error::IndexSize(None));
+        }
+        self.upcast::<Element>()
+            .set_attribute(cx, &local_name!("loop"), value.into());
+        Ok(())
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-marquee-scrollamount>
+    fn ScrollAmount(&self) -> u32 {
+        self.upcast::<Element>()
+            .get_attribute_string_value(&LocalName::from("scrollamount"))
+            .and_then(|value| parse_unsigned_integer(value.chars()).ok())
+            .filter(|value| *value <= UNSIGNED_LONG_MAX)
+            .unwrap_or(6)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-marquee-scrollamount>
+    fn SetScrollAmount(&self, cx: &mut JSContext, value: u32) {
+        let value = if value > UNSIGNED_LONG_MAX { 6 } else { value };
+        self.upcast::<Element>()
+            .set_attribute(cx, &LocalName::from("scrollamount"), value.into());
+    }
+
+    // https://html.spec.whatwg.org/multipage/#dom-marquee-scrolldelay
+    make_dimension_uint_getter!(ScrollDelay, "scrolldelay", 85);
+    make_uint_setter!(SetScrollDelay, "scrolldelay", 85);
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-marquee-truespeed>
+    fn TrueSpeed(&self) -> bool {
+        self.upcast::<Element>()
+            .has_attribute(&LocalName::from("truespeed"))
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-marquee-truespeed>
+    fn SetTrueSpeed(&self, cx: &mut JSContext, value: bool) {
+        self.upcast::<Element>()
+            .set_bool_attribute(cx, &LocalName::from("truespeed"), value);
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-marquee-start>
+    fn Start(&self) {
+        // The text does not move, see the known limits.
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-marquee-stop>
+    fn Stop(&self) {}
+
     // <https://html.spec.whatwg.org/multipage/#dom-marquee-width>
     make_getter!(Width, "width");
     // <https://html.spec.whatwg.org/multipage/#dom-marquee-width>

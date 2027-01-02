@@ -65,7 +65,7 @@ impl MediaStreamTrackAudioSourceNodeMethods<crate::DomTypeHolder>
                 "Channel count not supported",
             ))));
         }
-        let audio_node_init = AudioNodeInit::MediaStreamSourceNode(options.mediaStreamTrack.id());
+        let audio_node_init = AudioNodeInit::MediaStreamSourceNode(options.mediaStreamTrack.stream_track().id());
         let node_id =
             AudioNode::generate_audio_node_id(cx, &node_options, audio_node_init, context.upcast());
         Ok(reflect_dom_object_with_proto(

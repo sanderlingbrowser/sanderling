@@ -12,6 +12,7 @@ use winit::window::Theme;
 use crate::canvas::{Canvas, Color};
 use crate::history::{Query, matches};
 use crate::overlay::Room;
+use crate::parts::{Kind as PartKind, Part, RowState};
 use crate::strip::{self, ICON, TEXT_SIZE, draw_icon, draw_lines, rounded, scaled};
 use crate::text::{Fonts, Line};
 
@@ -71,6 +72,8 @@ pub struct Suggestions {
     query: Query,
     /// What Enter opens.
     chosen: Option<usize>,
+    /// Whether the user has chosen it. The first one is chosen by itself.
+    is_stepped: bool,
     hovered: Option<usize>,
     /// On the window, in pixels of the screen.
     place: Rect,
@@ -85,6 +88,7 @@ impl Suggestions {
             rows: Vec::new(),
             query: Query::new(""),
             chosen: None,
+            is_stepped: false,
             hovered: None,
             place: Rect::ZERO,
             scale: 1.0,
@@ -113,6 +117,7 @@ impl Suggestions {
         self.rows = rows;
         self.query = Query::new(typed);
         self.chosen = chosen;
+        self.is_stepped = false;
         self.hovered = None;
         self.is_drawn = false;
     }
@@ -122,6 +127,36 @@ impl Suggestions {
         Some((chosen, self.rows.get(chosen)?))
     }
 
+    pub fn area(&self) -> Rect {
+        self.place
+    }
+
+    /// The rows by their numbers.
+    pub fn parts(&self) -> Vec<Part> {
+        let width = self.place.width() / self.scale;
+        let rows = self.rows.iter().enumerate();
+        rows.map(|(index, row)| {
+            let top = PADDING + index as f64 * ROW;
+            let state = RowState {
+                is_chosen: self.chosen == Some(index),
+                ..RowState::default()
+            };
+            let place = Rect::new(4.0, top, width - 4.0, top + ROW);
+            let detail = match row.kind {
+                Kind::Page(true) => format!("{}, bookmark", clean(&row.detail)),
+                _ => clean(&row.detail),
+            };
+            let (corner, title) = (self.place.origin(), clean(&row.title));
+            Part::new(index, PartKind::Row(state), &title, place, corner, self.scale)
+                .with_value(&detail)
+        })
+        .collect()
+    }
+
+    pub fn is_stepped(&self) -> bool {
+        self.is_stepped
+    }
+
     pub fn row(&self, index: usize) -> Option<&Row> {
         self.rows.get(index)
     }
@@ -129,6 +164,7 @@ impl Suggestions {
     /// Goes to the next or previous row, around the ends.
     pub fn step(&mut self, forward: bool) {
         let count = self.rows.len();
+        self.is_stepped = true;
         self.chosen = match (self.chosen, forward) {
             _ if count == 0 => None,
             (Some(now), true) => Some((now + 1) % count),

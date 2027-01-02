@@ -1,14 +1,18 @@
 //! What `AudioContext`s need: a way to be heard, and a decoder for whole files.
 
+use std::any::Any;
+use std::cell::Cell;
 use std::collections::VecDeque;
-use std::f64::consts::PI;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use servo_media::audio::block::{Chunk, FRAMES_PER_BLOCK_USIZE};
+use servo_base::id::PipelineId;
+use servo_malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
+use servo_media::ClientContextId;
+use servo_media::audio::block::{Block, Chunk, FRAMES_PER_BLOCK_USIZE};
 use servo_media::audio::decoder::{
     AudioDecoder, AudioDecoderCallbacks, AudioDecoderError, AudioDecoderOptions,
 };
@@ -16,17 +20,20 @@ use servo_media::audio::audio_node::ChannelInterpretation;
 use servo_media::audio::render_thread::{
     AudioRenderThreadMsg, SinkEosCallback, SinkStartedCallback,
 };
-use servo_media::audio::sink::{AudioSink, AudioSinkError};
+use servo_media::audio::sink::{AudioSink, AudioSinkError, Speaker};
 use servo_media::audio::{AudioBackend, AudioStreamReader};
-use servo_media::streams::{MediaSocket, MediaStreamId};
-use servo_media_dummy::{DummyBackend, DummyStreamReader};
+use servo_media::streams::{MediaSocket, MediaStreamId, MediaStreamType};
 
 use crate::decode::{self, Sound};
 use crate::file::{File, Report};
 use crate::format::{Kind, Micros, SECOND};
-use crate::output::{self, BUFFER};
+use crate::jitter::{Jitter, RATE, Resampler};
+use crate::output::{self, BUFFER, Choice};
+use crate::page_of;
+use crate::resample::resample;
 use crate::source::{Cursor, Next};
 use crate::timer::Precise;
+use crate::track::{Feed, Listener, Live, LiveSound, StreamTrack};
 
 pub struct WebAudio;
 
@@ -45,13 +52,116 @@ impl AudioBackend for WebAudio {
         id: MediaStreamId,
         sample_rate: f32,
     ) -> Result<Box<dyn AudioStreamReader + Send>, AudioSinkError> {
-        // For microphones and calls, of which there are none.
-        <DummyBackend as AudioBackend>::make_streamreader(id, sample_rate)
-            .or_else(|_| Ok(Box::new(DummyStreamReader)))
+        // One that is gone already is as silent as one that has ended.
+        Ok(Box::new(Reader {
+            track: StreamTrack::find(&id),
+            sound: Arc::new(Mutex::new(Jitter::new(sample_rate as u32))),
+            listener: Mutex::default(),
+        }))
+    }
+
+    fn thread_started(id: &ClientContextId) {
+        PAGE.set(page_of(id));
     }
 }
 
-type Frame = [f32; 2];
+/// Lets an `AudioContext` hear a track: a microphone, a call, or another context.
+struct Reader {
+    track: Option<StreamTrack>,
+    sound: Arc<Mutex<Jitter>>,
+    listener: Mutex<Option<Listener>>,
+}
+
+impl AudioStreamReader for Reader {
+    fn pull(&self) -> Block {
+        let mut frames = [[0.0; 2]; FRAMES_PER_BLOCK_USIZE];
+        lock(&self.sound).mix(&mut frames);
+        if frames.iter().all(|frame| *frame == [0.0; 2]) {
+            return Block::default();
+        }
+        // Microphones have one channel, and pages look at the first one of what they get.
+        let mut channels: Vec<f32> = frames.iter().map(|frame| frame[0]).collect();
+        if frames.iter().any(|[left, right]| left != right) {
+            channels.extend(frames.iter().map(|frame| frame[1]));
+        }
+        Block::for_vec(channels)
+    }
+
+    fn start(&self) {
+        let sound = self.sound.clone();
+        let listener = self.track.as_ref().map(|track| {
+            track.listen(move |live| match live {
+                Live::Sound(new) => lock(&sound).push(&new.samples),
+                Live::Ended => lock(&sound).end(),
+                Live::Picture(_) => {},
+            })
+        });
+        *lock(&self.listener) = listener;
+    }
+
+    fn stop(&self) {
+        *lock(&self.listener) = None;
+    }
+}
+
+/// What `MediaStreamAudioDestinationNode` puts its sound in.
+pub struct Socket {
+    /// Only until the page has it.
+    track: StreamTrack,
+    feed: Feed,
+}
+
+impl Socket {
+    pub fn new() -> (Self, MediaStreamId) {
+        let (track, feed) = StreamTrack::new(MediaStreamType::Audio, || {});
+        let id = track.id();
+        (Self { track, feed }, id)
+    }
+}
+
+impl MallocSizeOf for Socket {
+    fn size_of(&self, _: &mut MallocSizeOfOps) -> usize {
+        0
+    }
+}
+
+impl MediaSocket for Socket {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// How much sound of a track comes at once: 10 ms.
+const PIECE: usize = RATE as usize / 100;
+
+struct ToTrack {
+    feed: Feed,
+    resampler: Resampler,
+    ready: Vec<Frame>,
+    /// How many frames came before these.
+    before: Micros,
+}
+
+impl ToTrack {
+    fn push(&mut self, frames: impl Iterator<Item = Frame>) {
+        self.resampler.push(&frames.collect::<Vec<_>>());
+        while let Some(frame) = self.resampler.next(1.0) {
+            self.ready.push(frame);
+            if self.ready.len() == PIECE {
+                let samples = std::mem::replace(&mut self.ready, Vec::with_capacity(PIECE));
+                let time = self.before * SECOND / Micros::from(RATE);
+                self.before += PIECE as Micros;
+                self.feed.sound(LiveSound { time, samples });
+            }
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+pub(crate) type Frame = [f32; 2];
 
 /// How much sound is kept ready for the device, and how much the device gets ahead. Together
 /// they are the time between what a page does and when it is heard. They grow when the device
@@ -65,14 +175,37 @@ const _: () = assert!(AHEAD.as_millis() * MOST_GROWTH as u128 <= BUFFER.as_milli
 
 /// Where a running `AudioContext` puts its sound. It has a device and a thread only while it
 /// runs.
-#[derive(Default)]
 pub struct Sink {
+    /// Whose sound it is.
+    page: Option<PipelineId>,
     shared: Arc<Shared>,
+    speaker: Choice,
     setup: Mutex<Option<(u32, Sender<AudioRenderThreadMsg>)>>,
     running: Mutex<Option<Arc<AtomicBool>>>,
+    /// If it goes to a track, and not to a device.
+    track: Mutex<Option<ToTrack>>,
 }
 
-struct Shared {
+thread_local! {
+    /// Whose sound this thread makes.
+    static PAGE: Cell<Option<PipelineId>> = const { Cell::new(None) };
+}
+
+impl Default for Sink {
+    fn default() -> Self {
+        Self {
+            page: PAGE.get(),
+            track: Mutex::default(),
+            shared: Arc::default(),
+            speaker: Choice::default(),
+            setup: Mutex::default(),
+            running: Mutex::default(),
+        }
+    }
+}
+
+/// What waits for a device, and a thread that brings it there.
+pub(crate) struct Shared {
     frames: Mutex<VecDeque<Frame>>,
     stopped: Condvar,
     starting: Mutex<Starting>,
@@ -115,12 +248,21 @@ impl Shared {
         callbacks.into_iter().for_each(|callback| callback());
     }
 
-    /// Runs until `running` is unset.
-    fn play(&self, rate: u32, running: &AtomicBool, sender: &Sender<AudioRenderThreadMsg>) {
+    /// Runs until `running` is unset. Every 10 ms, `fill` can add to the frames that wait, of which
+    /// so many are needed, and `tell` says whether it goes on.
+    pub(crate) fn play(
+        &self,
+        rate: u32,
+        page: Option<PipelineId>,
+        choice: &Choice,
+        running: &AtomicBool,
+        mut fill: impl FnMut(&mut VecDeque<Frame>, usize),
+        tell: impl Fn() -> bool,
+    ) {
         let ahead = frames_in(AHEAD, rate);
         // The device may have a smaller buffer than asked for.
         let open = || {
-            let mut output = output::open(rate);
+            let mut output = output::open(rate, page, choice);
             let size = output.room().unwrap_or(0);
             (output, size)
         };
@@ -160,6 +302,7 @@ impl Shared {
                 let wanted = (ahead * growth).saturating_sub(waiting).min(room);
                 next.clear();
                 let mut frames = self.frames();
+                fill(&mut frames, wanted);
                 let count = wanted.min(frames.len());
                 next.extend(frames.drain(..count));
                 drop(frames);
@@ -176,7 +319,7 @@ impl Shared {
                 started = true;
                 output.start();
             }
-            if sender.send(AudioRenderThreadMsg::SinkNeedData).is_err() {
+            if !tell() {
                 return;
             }
             let frames = self.frames();
@@ -225,8 +368,24 @@ impl AudioSink for Sink {
         Ok(())
     }
 
-    fn init_stream(&self, _: u8, _: f32, _: Box<dyn MediaSocket>) -> Result<(), AudioSinkError> {
-        // Goes to a recording or a call, of which there are none.
+    fn init_stream(
+        &self,
+        _: u8,
+        sample_rate: f32,
+        socket: Box<dyn MediaSocket>,
+    ) -> Result<(), AudioSinkError> {
+        let socket: Box<dyn Any> = socket;
+        if let Ok(socket) = socket.downcast::<Socket>() {
+            let Socket { track, feed } = *socket;
+            // The page has it now, or nobody.
+            drop(track);
+            *lock(&self.track) = Some(ToTrack {
+                feed,
+                resampler: Resampler::new(sample_rate as u32, RATE),
+                ready: Vec::with_capacity(PIECE),
+                before: 0,
+            });
+        }
         Ok(())
     }
 
@@ -237,12 +396,19 @@ impl AudioSink for Sink {
         let running = Arc::new(AtomicBool::new(true));
         self.set_running(Some(running.clone()));
         self.shared.starting().waits = true;
-        let shared = self.shared.clone();
+        let (shared, page, speaker) = (self.shared.clone(), self.page, self.speaker.clone());
         std::thread::Builder::new()
             .name("WebAudioOutput".to_owned())
-            .spawn(move || shared.play(rate, &running, &sender))
+            .spawn(move || {
+                let tell = || sender.send(AudioRenderThreadMsg::SinkNeedData).is_ok();
+                shared.play(rate, page, &speaker, &running, |_, _| {}, tell);
+            })
             .map(|_| ())
             .map_err(|error| AudioSinkError::Backend(error.to_string()))
+    }
+
+    fn set_speaker(&self, speaker: Speaker) {
+        self.speaker.set(speaker);
     }
 
     fn when_started(&self, callback: SinkStartedCallback) {
@@ -270,17 +436,15 @@ impl AudioSink for Sink {
     }
 
     fn push_data(&self, mut chunk: Chunk) -> Result<(), AudioSinkError> {
-        if self.setup().is_none() {
-            return Ok(());
-        }
-        let mut frames = self.shared.frames();
-        match chunk.blocks.first_mut() {
-            Some(block) if !block.is_silence() => {
-                block.mix(2, ChannelInterpretation::Speakers);
-                let (left, right) = (block.data_chan(0), block.data_chan(1));
-                frames.extend(left.iter().zip(right).map(|(left, right)| [*left, *right]));
-            },
-            _ => frames.extend([[0.0; 2]; FRAMES_PER_BLOCK_USIZE]),
+        let mut silence = Block::default();
+        let block = chunk.blocks.first_mut().unwrap_or(&mut silence);
+        block.mix(2, ChannelInterpretation::Speakers);
+        let frames = (block.data_chan(0).iter().zip(block.data_chan(1)))
+            .map(|(left, right)| [*left, *right]);
+        if let Some(track) = &mut *lock(&self.track) {
+            track.push(frames);
+        } else if self.setup().is_some() {
+            self.shared.frames().extend(frames);
         }
         Ok(())
     }
@@ -449,60 +613,49 @@ fn decode_all(
     Ok(decoded)
 }
 
-/// How many samples on each side go into a new one.
-const REACH: usize = 16;
-
-/// Changes the rate with a windowed sinc filter.
-fn resample(samples: Vec<f32>, from: u32, to: u32) -> Vec<f32> {
-    if from == to || to == 0 || from == 0 {
-        return samples;
-    }
-    let divisor = {
-        let (mut a, mut b) = (from, to);
-        while b != 0 {
-            (a, b) = (b, a % b);
-        }
-        a
-    };
-    let (step, phases) = ((from / divisor) as usize, (to / divisor) as usize);
-    // Frequencies that the new rate cannot have are left out.
-    let cutoff = (f64::from(to) / f64::from(from)).min(1.0);
-    let reach = (REACH as f64 / cutoff).ceil() as usize;
-    let weight = |distance: f64| {
-        let x = distance * cutoff;
-        if x.abs() >= REACH as f64 {
-            return 0.0;
-        }
-        let sinc = if x == 0.0 { 1.0 } else { (PI * x).sin() / (PI * x) };
-        let window = 0.5 + 0.5 * (PI * x / REACH as f64).cos();
-        sinc * window * cutoff
-    };
-    let width = 2 * reach;
-    let filters: Vec<f32> = (0..phases)
-        .flat_map(|phase| {
-            let part = phase as f64 / phases as f64;
-            let weights: Vec<f64> =
-                (0..width).map(|tap| weight(tap as f64 + 1.0 - reach as f64 - part)).collect();
-            let sum: f64 = weights.iter().sum();
-            weights.into_iter().map(move |weight| (weight / sum) as f32)
-        })
-        .collect();
-    let count = (samples.len() as u64 * u64::from(to)).div_ceil(u64::from(from)) as usize;
-    let mut padded = vec![0.0; reach - 1];
-    padded.extend_from_slice(&samples);
-    padded.resize(padded.len() + reach + 1, 0.0);
-    (0..count)
-        .map(|number| {
-            let (at, phase) = (number * step / phases, number * step % phases);
-            let filter = &filters[phase * width..][..width];
-            padded[at..].iter().zip(filter).map(|(sample, weight)| sample * weight).sum()
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
+    use std::f64::consts::PI;
+
     use super::*;
+
+    /// From one context to another with another rate, by way of a track.
+    #[test]
+    fn through_a_track() {
+        let (socket, id) = Socket::new();
+        let track = StreamTrack::find(&id).unwrap();
+        let sink = Sink::default();
+        sink.init_stream(1, 44_100.0, Box::new(socket)).unwrap();
+        let reader = WebAudio::make_streamreader(id, 16_000.0).unwrap();
+        assert!(reader.pull().is_silence());
+        reader.start();
+        let mut heard = Vec::new();
+        for block in tone(44_100, 128 * 345).chunks_exact(128) {
+            sink.push_data(Chunk::new(Block::for_vec(block.to_vec()))).unwrap();
+            // As many as belong to the same time.
+            let made = heard.len() / 128;
+            let due = (made + 1) as f64 * 128.0 / 16_000.0;
+            let given = sink.track.lock().unwrap().as_ref().unwrap().before as f64 / 48_000.0;
+            if given >= due {
+                let block = reader.pull();
+                assert_eq!(block.chan_count(), 1, "both sides are the same");
+                heard.extend_from_slice(block.data_chan(0));
+            }
+        }
+        // The first part is silent, and nothing of the tone is missing or twice.
+        let start = heard.iter().position(|value| value.abs() > 0.4).unwrap();
+        assert!((160..2400).contains(&start), "{start}");
+        let steps = heard.windows(2).map(|two| (two[1] - two[0]).abs()).fold(0.0, f32::max);
+        assert!(steps < 0.1, "{steps}");
+        let loudest = heard[4000..].chunks(160).map(|part| part.iter().copied().fold(0.0, f32::max));
+        assert!(loudest.fold(1.0, f32::min) > 0.45);
+
+        track.stop();
+        for _ in 0..40 {
+            reader.pull();
+        }
+        assert!(reader.pull().is_silence());
+    }
 
     fn tone(rate: u32, count: usize) -> Vec<f32> {
         (0..count)
@@ -608,7 +761,8 @@ mod tests {
             let decoded = decode_file(std::fs::read(&name).unwrap().into(), 48_000);
             // How long it is, and how much longer it may be, as not all say what to leave out.
             let (seconds, more) = match short {
-                "video.frag.mp4" | "large.frag.mp4" | "alpha.webm" | "second.webm" => {
+                "video.frag.mp4" | "large.frag.mp4" | "hevc.frag.mp4" | "ten-bits.frag.mp4"
+                | "alpha.webm" | "second.webm" | "vp9.webm" | "av1.mp4" => {
                     assert!(decoded.is_err());
                     continue;
                 },

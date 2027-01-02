@@ -22,3 +22,11 @@ partial interface HTMLParamElement {
   // [CEReactions]
   //         attribute DOMString valueType;
 };
+
+// Added for Sanderling: attributes that had been left out.
+partial interface HTMLParamElement {
+  [CEReactions] attribute DOMString name;
+  [CEReactions] attribute DOMString value;
+  [CEReactions] attribute DOMString type;
+  [CEReactions] attribute DOMString valueType;
+};

@@ -72,6 +72,7 @@ impl MediaStreamAudioSourceNodeMethods<crate::DomTypeHolder> for MediaStreamAudi
             .ok_or(Error::InvalidState(Some(
                 "MediaStream has no audio track".into(),
             )))?
+            .stream_track()
             .id();
         let audio_node_init = AudioNodeInit::MediaStreamSourceNode(track);
         let node_id =

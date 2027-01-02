@@ -60,6 +60,10 @@ trait RegistryEngine {
     fn estimate(&mut self, origin: ImmutableOrigin) -> Result<(u64, u64), String>;
     /// Sanderling: see [`ClientStorageThreadMessage::ListOrigins`].
     fn origins(&self) -> Result<Vec<(String, u64)>, String>;
+    /// Sanderling: see [`ClientStorageThreadMessage::FindDatabase`].
+    fn find_database(&self, bottle_id: i64, name: &str) -> Result<Option<PathBuf>, String>;
+    /// Sanderling: see [`ClientStorageThreadMessage::ForgetCaches`].
+    fn forget_caches(&mut self, sites: &Sites) -> Result<(), String>;
     /// Sanderling: see [`ClientStorageThreadMessage::Forget`].
     fn forget(&mut self, sites: &Sites) -> Result<(), String>;
 }
@@ -112,6 +116,20 @@ fn bottle_id(shelf_id: i64, identifier: &StorageIdentifier) -> i64 {
 fn databases_of(shelf_id: i64) -> Range<(i64, &'static str)> {
     let first = shelf_id * BOTTLES_PER_SHELF;
     (first, "")..(first + BOTTLES_PER_SHELF, "")
+}
+
+/// The keys of all caches of a shelf. The name is empty, or the site of the tab if they are those
+/// that the origin has in frames there.
+fn caches_of(shelf_id: i64) -> Range<(i64, &'static str)> {
+    let bottle = bottle_id(shelf_id, &StorageIdentifier::Caches);
+    (bottle, "")..(bottle + 1, "")
+}
+
+/// Whether the caches of an origin in frames of `tab_site` belong to these sites. A single origin
+/// that clears its own storage does not clear that of others.
+fn are_caches_of(sites: &Sites, origin: &str, tab_site: &str) -> bool {
+    sites.contain(origin) ||
+        matches!(sites, Sites::All | Sites::Named(_)) && sites.contain(tab_site)
 }
 
 /// <https://storage.spec.whatwg.org/#obtain-a-storage-shelf>
@@ -185,13 +203,18 @@ impl RegistryFile {
     /// This cannot be an exact amount as user agents might, and are encouraged to, use
     /// deduplication, compression, and other techniques that obscure exactly how much bytes a
     /// storage shelf uses.
-    fn storage_usage(&self, shelf_id: i64) -> Result<u64, StoreError> {
+    ///
+    /// Sanderling: `for_page` hides how large the answers of other sites in the caches are.
+    fn storage_usage(&self, shelf_id: i64, for_page: bool) -> Result<u64, StoreError> {
         let databases = self.store.read()?.open_table(DATABASES)?;
         let mut usage = 0;
         for database in databases.range(databases_of(shelf_id))? {
             let path = PathBuf::from(database?.1.value());
             // What is in memory has no size, and neither has what is just being deleted.
             usage += directory_size(&path).unwrap_or(0);
+            if for_page {
+                usage += crate::cache_storage::padding_in(&path);
+            }
         }
         Ok(usage)
     }
@@ -202,6 +225,7 @@ impl RegistryFile {
             delete_in_memory(path);
             return true;
         }
+        sanderling_store::were_deleted(path);
         // Windows deletes nothing that is still open, and the last work on a database may be about to
         // end.
         for _ in 0..DELETE_ATTEMPTS {
@@ -414,6 +438,7 @@ impl RegistryEngine for RegistryFile {
             delete_in_memory(&path);
             return Ok(());
         }
+        sanderling_store::were_deleted(&path);
         // Delete the directory on disk.
         std::fs::remove_dir_all(&path).map_err(|_| ClientStorageErrorr::DirectoryDeletionFailed)?;
 
@@ -511,7 +536,7 @@ impl RegistryEngine for RegistryFile {
         // settings object.
         let (id, _) = self.shelf_for_script(&origin)?;
         // Let usage be storage usage for shelf.
-        let usage = self.storage_usage(id).map_err(|error| error.to_string())?;
+        let usage = self.storage_usage(id, true).map_err(|error| error.to_string())?;
         // Let quota be storage quota for shelf.
         Ok((usage, STORAGE_SHELF_QUOTA_BYTES))
     }
@@ -526,12 +551,46 @@ impl RegistryEngine for RegistryFile {
                 let (id, _) = shelf.value();
                 // A site that only asked how much room there is has a shelf without anything on it.
                 if databases.range(databases_of(id))?.next().is_some() {
-                    origins.push((origin.value().to_owned(), self.storage_usage(id)?));
+                    origins.push((origin.value().to_owned(), self.storage_usage(id, false)?));
                 }
             }
             Ok(origins)
         };
         list().map_err(|error| error.to_string())
+    }
+
+    fn find_database(&self, bottle_id: i64, name: &str) -> Result<Option<PathBuf>, String> {
+        self.path_of(bottle_id, name)
+            .map_err(|error| error.to_string())
+    }
+
+    fn forget_caches(&mut self, sites: &Sites) -> Result<(), String> {
+        let forget = || -> Result<bool, StoreError> {
+            let change = self.store.change()?;
+            let mut is_deleted = true;
+            {
+                let mut databases = change.open_table(DATABASES)?;
+                for shelf in change.open_table(SHELVES)?.iter()? {
+                    let (origin, shelf) = shelf?;
+                    let caches = caches_of(shelf.value().0);
+                    databases.retain_in(caches, |(_, tab_site), path| {
+                        if !are_caches_of(sites, origin.value(), tab_site) {
+                            return true;
+                        }
+                        let is_gone = self.delete_files(Path::new(path));
+                        is_deleted &= is_gone;
+                        !is_gone
+                    })?;
+                }
+            }
+            self.store.commit_now(change)?;
+            Ok(is_deleted)
+        };
+        match forget() {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("Some caches are still in use".to_owned()),
+            Err(error) => Err(error.to_string()),
+        }
     }
 
     fn forget(&mut self, sites: &Sites) -> Result<(), String> {
@@ -549,14 +608,16 @@ impl RegistryEngine for RegistryFile {
                     }
                 }
                 for (origin, id) in found {
-                    databases.retain_in(databases_of(id), |_, path| {
+                    // Not the caches: a page can have made new ones since they were deleted.
+                    let but_caches = caches_of(id).end..databases_of(id).end;
+                    databases.retain_in(but_caches.clone(), |_, path| {
                         !self.delete_files(Path::new(path))
                     })?;
                     // What could not be deleted stays in the list, so that the user can try again.
-                    if databases.range(databases_of(id))?.next().is_none() {
-                        shelves.remove(&*origin)?;
-                    } else {
+                    if databases.range(but_caches)?.next().is_some() {
                         is_deleted = false;
+                    } else if databases.range(databases_of(id))?.next().is_none() {
+                        shelves.remove(&*origin)?;
                     }
                 }
             }
@@ -690,6 +751,26 @@ where
                 } => {
                     let result = self.engine.delete_database(bottle_id, name);
                     let _ = sender.send(result.map_err(|e| format!("{:?}", e)));
+                },
+                ClientStorageThreadMessage::FindDatabase {
+                    bottle_id,
+                    name,
+                    sender,
+                } => {
+                    match self.engine.find_database(bottle_id, &name) {
+                        Ok(path) => {
+                            let _ = sender.send(path);
+                        },
+                        // Without an answer, so that it does not look as if there were none.
+                        Err(error) => warn!("Could not look for a database: {error}"),
+                    }
+                },
+                ClientStorageThreadMessage::ForgetCaches(sender, sites) => {
+                    let result = self.engine.forget_caches(&sites);
+                    if let Err(error) = &result {
+                        warn!("Could not delete caches: {error}");
+                    }
+                    let _ = sender.send(result.is_ok());
                 },
                 ClientStorageThreadMessage::Persisted { origin, sender } => {
                     let _ = sender.send(self.engine.persisted(origin));

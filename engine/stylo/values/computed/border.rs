@@ -132,6 +132,17 @@ impl BorderImageSideWidth {
 }
 
 impl BorderImageSlice {
+    /// Returns `0`, the initial value of `mask-border-slice`. Added for Sanderling.
+    #[inline]
+    pub fn zero() -> Self {
+        GenericBorderImageSlice {
+            offsets: Rect::all(NonNegative(
+                crate::values::computed::NumberOrPercentage::Number(0.),
+            )),
+            fill: false,
+        }
+    }
+
     /// Returns the `100%` value.
     #[inline]
     pub fn hundred_percent() -> Self {

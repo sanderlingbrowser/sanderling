@@ -10,27 +10,40 @@ use std::time::Instant;
 use sanderling::ad_block::AdBlocker;
 use sanderling::ad_block::lists::Folders;
 use sanderling::downloads::Downloads;
-use sanderling::extensions::{self, Extensions, TabPlace};
+use sanderling::extensions::{self, EmptyTab, Extensions, TabPlace};
 use sanderling::proxy::{Proxies, Runner};
-use servo::{Servo, UserContentManager, WebView, WebViewId};
+use sanderling_voice::Voice;
+use servo::{ScreenGeometry, Servo, UserContentManager, WebView, WebViewId};
+use servo_url::ImmutableOrigin;
 use url::Url;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 
 use super::extension_moves::Moves;
 use super::moving_tabs::Travel;
+use super::own_key::OwnKey;
 use super::updating::{OpenTabs, Restart};
-use super::{Browser, pop_ups};
+use super::{Browser, permissions, pop_ups};
+use crate::avatars::Avatars;
+use crate::ahead::Ahead;
 use crate::address;
+use crate::focus_page;
 use crate::appearance::SystemTheme;
+use crate::focus::Focus;
 use crate::history::{History, News};
 use crate::private;
 use crate::session::Saved;
 use crate::settings::Settings;
+use crate::report_page::Problem;
+use crate::reader::Reading;
 use crate::settings_page::Question;
 use crate::tabs::{TabId, Tabs};
 use crate::text_size::TextSize;
 use crate::updates::Updates;
+use sanderling::extensions::Updater;
 use crate::usage::Usage;
+use crate::permissions::{Kind, stored};
+use crate::push::{Around, Push};
+use crate::web_notifications::WebNotifications;
 use crate::window::Window;
 
 /// How far a new window is from the one that it was opened from.
@@ -43,22 +56,40 @@ pub struct Shared {
     pub servo: Servo,
     pub extensions: Rc<Extensions>,
     pub proxies: Proxies,
+    /// None in private windows and while measuring.
+    pub own_key: Option<OwnKey>,
     /// None until there is a window.
     pub proxy_script: RefCell<Option<Runner>>,
     /// Scripts that every page gets.
     pub content: Rc<UserContentManager>,
     pub ad_blocker: Arc<AdBlocker>,
     pub list_folders: Folders,
+    /// Those of websites.
+    pub notifications: Rc<WebNotifications>,
+    pub push: Rc<Push>,
     /// None while measuring, or on a system without a folder for them.
     pub downloads: Option<Downloads>,
     /// None while measuring.
     pub history: Option<Rc<RefCell<History>>>,
     /// None in private windows, while measuring, and if nobody updates this copy.
     pub updates: Option<Updates>,
+    /// Those of extensions. None in private windows and while measuring.
+    pub extension_updates: Option<Updater>,
     /// None where nobody is counted.
     pub usage: Option<Usage>,
-    /// Whether a window is telling the user about that, or has.
+    /// The page that says what is new, if this is the first start after an update. The first window
+    /// takes it.
+    pub news: Cell<Option<Url>>,
+    /// Whether a window is telling the user about that it counts, or has.
     pub is_telling: Cell<bool>,
+    /// Reads aloud. None while measuring.
+    pub voice: Option<Voice>,
+    /// Avatars that the user describes. None if nothing can be kept.
+    pub avatars: Option<Avatars>,
+    /// The window whose bar belongs to what is being read.
+    pub read_by: Cell<Option<u64>>,
+    /// The window with the book that is being read, which has buttons of its own.
+    pub book_read_by: Cell<Option<u64>>,
     /// Keeps the files of this version while there are private windows.
     pub _in_use: Option<File>,
     /// Once this is there, all windows close.
@@ -74,14 +105,25 @@ pub struct Shared {
     /// others have not taken them over yet.
     pub settings_from: Cell<Option<u64>>,
     pub bookmarks_from: Cell<Option<u64>>,
-    /// What pages with the settings ask.
+    /// What pages for reporting a problem are about, by the number in their address.
+    pub problems: RefCell<Vec<(u64, Problem)>>,
+    /// Stories that are read as books, and how.
+    pub reading: RefCell<Reading>,
+    /// What pages with the settings ask, those for reporting a problem, and those with the
+    /// memory of each site.
     pub questions: Receiver<Question>,
     /// Whether they show something that has changed since.
     pub are_settings_stale: Cell<bool>,
+    /// The page that is loaded before the user opens it.
+    pub ahead: Rc<Ahead>,
+    /// Whether `next_page` is at work.
+    pub prepares_pages: bool,
     /// Extensions on their way from other browsers.
     pub moves: Moves,
     /// The tab that the mouse is taking from one window to another.
     pub travelling: RefCell<Option<Travel>>,
+    /// What the user wants to keep to.
+    pub focus: Focus,
 }
 
 pub enum Wish {
@@ -138,7 +180,8 @@ impl Origin {
 #[derive(Default)]
 pub struct Changes {
     pub has_new_buttons: bool,
-    /// Every window shows the notifications of extensions.
+    /// Every window shows the notifications of extensions, and those of sites that the system does
+    /// not show.
     pub has_new_notices: bool,
     pub has_blocked: bool,
     pub has_update_news: bool,
@@ -153,7 +196,8 @@ impl Shared {
         let downloads = self.downloads.as_ref();
         Changes {
             has_new_buttons: self.extensions.take_buttons_changed(),
-            has_new_notices: self.extensions.take_notifications_changed(),
+            has_new_notices: self.extensions.take_notifications_changed()
+                | self.notifications.take_changed(),
             has_blocked: self.ad_blocker.take_has_blocked(),
             has_update_news: self.updates.as_ref().is_some_and(Updates::take_changed),
             has_new_downloads: downloads.is_some_and(Downloads::take_changed),
@@ -186,6 +230,7 @@ impl Shared {
             downloads.close();
         }
         self.extensions.stop();
+        self.notifications.stop();
         self.proxy_script.take();
     }
 }
@@ -235,7 +280,14 @@ impl Windows {
         Some(found?.1.clone())
     }
 
-    fn with_tab(&self, tab: WebViewId) -> Option<(u64, Rc<Tabs>)> {
+    /// The window that shows this tab, which has no page yet.
+    fn with_empty(&self, key: u64) -> Result<Rc<Tabs>, String> {
+        let mut windows = self.list().into_iter();
+        let found = windows.find(|(_, tabs)| tabs.empty_key() == Some(key));
+        Ok(found.ok_or("There is no such tab.")?.1)
+    }
+
+    pub fn with_tab(&self, tab: WebViewId) -> Option<(u64, Rc<Tabs>)> {
         self.list().into_iter().find(|(_, tabs)| tabs.has(tab))
     }
 }
@@ -266,7 +318,7 @@ impl extensions::Tabs for Windows {
         let (window, tabs) = self.with_tab(tab)?;
         Some(TabPlace {
             window,
-            index: tabs.all().iter().position(|other| other.id() == tab)?,
+            index: tabs.index(tab)?,
             is_active: tabs.active() == Some(tab),
         })
     }
@@ -295,10 +347,57 @@ impl extensions::Tabs for Windows {
         extensions::Tabs::set_pinned(&*tabs, tab, is_pinned)
     }
 
+    fn move_to(&self, tab: WebViewId, index: usize) -> Result<(), String> {
+        let (_, tabs) = self.with_tab(tab).ok_or("There is no such tab.")?;
+        extensions::Tabs::move_to(&*tabs, tab, index)
+    }
+
+    fn groups_changed(&self) {
+        for (_, tabs) in self.list() {
+            tabs.groups_changed();
+        }
+    }
+
     /// In its window, which stays where it is.
     fn activate(&self, tab: WebViewId) -> Result<(), String> {
         let (_, tabs) = self.with_tab(tab).ok_or("There is no such tab.")?;
         extensions::Tabs::activate(&*tabs, tab)
+    }
+
+    fn key(&self, tab: WebViewId) -> Option<u64> {
+        self.with_tab(tab)?.1.key(tab)
+    }
+
+    fn empty(&self) -> Vec<EmptyTab> {
+        let windows = self.list().into_iter();
+        windows
+            .filter_map(|(window, tabs)| {
+                Some(EmptyTab {
+                    key: tabs.empty_key()?,
+                    window,
+                    index: tabs.active_index(),
+                })
+            })
+            .collect()
+    }
+
+    fn fill(&self, key: u64, url: Url) -> Result<(), String> {
+        self.with_empty(key)?.load(url);
+        Ok(())
+    }
+
+    fn close_empty(&self, key: u64) -> Result<(), String> {
+        let tabs = self.with_empty(key)?;
+        tabs.close(tabs.active_index());
+        Ok(())
+    }
+
+    fn screen(&self) -> Option<ScreenGeometry> {
+        self.current_tabs()?.screen()
+    }
+
+    fn search(&self, words: &str) -> Option<Url> {
+        address::search(words)
     }
 
     fn open_popup(&self, extension_id: &str) -> Result<(), String> {
@@ -310,6 +409,10 @@ impl extensions::Tabs for Windows {
 impl Browser {
     /// Opens a window, of the same kind as this one or a private one. None is an empty tab.
     pub(super) fn open_window(&self, url: Option<Url>, is_private: bool) {
+        if is_private && self.shared.focus.is_on() {
+            // It would know nothing of the work.
+            return self.shared.wish(Wish::Window(self.start(Some(focus_page::address()), None)));
+        }
         self.shared.wish(match (is_private, private::is_private()) {
             (true, false) => Wish::Private(url),
             (false, true) => Wish::Normal(url),
@@ -351,7 +454,9 @@ impl Browser {
         self.zoom_pages(zoom);
         self.resize_interface();
         self.tabs.sleep_after.set(self.settings.sleep_after());
+        self.tabs.want_ahead(self.settings.gmail_ahead);
         pop_ups::choose(&self.tabs, &self.settings);
+        permissions::choose(&self.tabs, &self.settings);
         self.apply_appearance();
         self.arrange_tabs();
         self.arrange_frame();
@@ -377,4 +482,25 @@ fn next_position(window: &Window) -> Option<PhysicalPosition<i32>> {
     } else {
         PhysicalPosition::new(corner.x + step, corner.y + step)
     })
+}
+
+/// What push messages have to know.
+impl Around for Shared {
+    fn is_allowed(&self, origin: &ImmutableOrigin) -> bool {
+        stored().of_origin(origin, Kind::Notifications) == Some(true)
+    }
+
+    fn shown(&self, origin: &ImmutableOrigin) -> u64 {
+        self.notifications.shown_by_workers(origin)
+    }
+
+    fn is_visible(&self, origin: &ImmutableOrigin) -> bool {
+        self.windows.list().iter().any(|(_, tabs)| {
+            tabs.url().is_some_and(|url| ImmutableOrigin::new(&url) == *origin)
+        })
+    }
+
+    fn show_for(&self, scope: &Url) {
+        self.notifications.show_for_silent(scope);
+    }
 }

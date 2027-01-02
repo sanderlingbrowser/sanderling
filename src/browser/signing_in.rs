@@ -50,10 +50,6 @@ impl Browser {
         let wish = match &event.logical_key {
             Key::Named(NamedKey::Enter) => window.enter(),
             Key::Named(NamedKey::Escape) => Wish::Cancel,
-            Key::Named(NamedKey::Tab) => {
-                window.next_field();
-                Wish::Nothing
-            }
             _ => {
                 edit(window.field(), event, modifiers);
                 Wish::Nothing
@@ -79,6 +75,7 @@ impl Browser {
         if let Some(index) = self.shown_password_window() {
             match wish {
                 Wish::Nothing => {}
+                Wish::SignIn if self.password_windows[index].is_for_key() => self.check_key(index),
                 Wish::SignIn => self.password_windows.remove(index).sign_in(),
                 Wish::Cancel => _ = self.password_windows.remove(index),
             }

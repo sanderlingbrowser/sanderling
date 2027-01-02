@@ -567,8 +567,10 @@ impl Selection {
     }
 
     pub(crate) fn expect_active_range(&self, cx: &mut JSContext) -> DomRoot<Range> {
+        // Sanderling: Some changes of a command let scripts run, such as a frame that moves, and they
+        // can take the selection away. What is left of the command then does nothing of use.
         self.active_range(cx)
-            .expect("Should always have an active range")
+            .unwrap_or_else(|| Range::new_with_doc(cx, &self.document, None))
     }
 
     pub(crate) fn set_visible_selection_dirty(&self) {
@@ -1531,9 +1533,10 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
     /// <https://w3c.github.io/selection-api/#dom-selection-stringifier>
     fn Stringifier(&self, cx: &mut JSContext) -> DOMString {
         // Flush all layout before stringifying so that rendered text is up-to-date.
+        // Sanderling: stringification reads rendered text from layout boxes.
         self.document
             .window()
-            .layout_reflow(cx, QueryMsg::StyleQuery);
+            .layout_reflow(cx, QueryMsg::BoxTreeQuery);
 
         // > The stringification must return the string, which is the concatenation of the
         // > rendered text if there is a range associated with this.
@@ -1998,7 +2001,8 @@ impl<'no_gc> Iterator for VisibleSelectionTraversal<'no_gc> {
 
                     if let Some(element) = node.downcast::<Element>() &&
                         let Some(shadow_root) = element.shadow_root() &&
-                        shadow_root.is_user_agent_widget()
+                        shadow_root.is_user_agent_widget() &&
+                        !shadow_root.is_beside_children()
                     {
                         self.skip_subtree = true;
                     }

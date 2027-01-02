@@ -437,11 +437,12 @@ impl<'scope> Scope<'scope, '_> {
         if matches!(e, Error::Terminated) {
             return e;
         }
+        let rethrown = self.mc.rethrown();
         let saved = self.mc.take_exception();
         let _ = self.iterator_close(iterator);
         self.mc.take_exception();
         if let Some(v) = saved {
-            self.mc.raise(v);
+            let _ = if rethrown { self.mc.rethrow(v) } else { self.mc.raise(v) };
         }
         e
     }

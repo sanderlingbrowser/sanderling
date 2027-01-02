@@ -4,15 +4,14 @@
 //! signed file, and the package if there is a new version. updater/README.md has the whole story.
 
 use std::fs::File;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use sanderling_updater::PROGRAM;
 use sanderling_updater::Version;
-use sanderling_updater::announcement::{LONGEST, SYSTEM, Source, now};
+use sanderling_updater::announcement::{LONGEST, Source, now};
 use sanderling_updater::install::Installation;
 use servo::{Downloader, EventLoopWaker};
 use url::Url;
@@ -50,6 +49,7 @@ pub struct Updates {
     installation: Installation,
     version: Version,
     is_possible: bool,
+    is_out_of_reach: bool,
     shared: Arc<Shared>,
     /// Keeps the files of this version from being cleaned up.
     _in_use: Option<File>,
@@ -66,16 +66,116 @@ struct Shared {
     waker: Mutex<Box<dyn EventLoopWaker>>,
 }
 
+/// Kept while this process needs the files of an AppImage or an app, which are replaced as a
+/// whole.
+static PLACE: Mutex<Option<File>> = Mutex::new(None);
+
+/// The installation that this program is part of, and its version.
+fn installation() -> Option<(Installation, Version)> {
+    let program = std::env::current_exe().ok()?;
+    Installation::of(&program).or_else(|| whole(&program))
+}
+
+/// The same for an AppImage or an app, if it is one that people download.
+fn whole(program: &Path) -> Option<(Installation, Version)> {
+    let version = Version::parse(release()?).ok()?;
+    let files = crate::browser::shared_folder().ok()?;
+    Some((Installation::whole(program, &files)?, version))
+}
+
+/// Has to be called once this is the browser that runs, and before it does anything. Returns the
+/// program to run instead, if an AppImage or an app was replaced: by the version that waited, or
+/// by the one before, because this one has not started well three times.
+pub fn begin() -> Option<PathBuf> {
+    let (installation, version) = whole(&std::env::current_exe().ok()?)?;
+    let instead = installation.begin(&version).unwrap_or_else(|error| {
+        eprintln!("sanderling: updates: {error}");
+        None
+    });
+    if instead.is_none() {
+        hold_place();
+    }
+    instead
+}
+
+/// Runs another version with the arguments of this one, in this process, so that the system goes
+/// on taking it for what it has started.
+#[cfg(unix)]
+pub fn run_instead(program: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::process::CommandExt;
+    let arguments = std::env::args_os().skip(1);
+    let command = std::process::Command::new(program);
+    let mut command = sanderling_updater::whole::on_its_own(command);
+    Err(crate::profiles::on_current(&mut command)
+        // It may be an older one, which does not know the option. It has the same in the environment.
+        .args(arguments.filter(|argument| !argument.to_string_lossy().starts_with(crate::profiles::OPTION)))
+        .exec()
+        .into())
+}
+
+/// The launcher sees to it on Windows.
+#[cfg(not(unix))]
+pub fn run_instead(_: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    Ok(())
+}
+
+/// Keeps an AppImage or an app as it is until this process ends.
+pub fn hold_place() {
+    let whole = || whole(&std::env::current_exe().ok()?);
+    let mut place = lock(&PLACE);
+    if place.is_none()
+        && let Some((installation, version)) = whole()
+    {
+        *place = installation.hold(&version).ok();
+    }
+}
+
+/// Has to be called when the browser has closed everything, and starts no processes any more. The
+/// version that waits takes its place.
+pub fn finish() {
+    let Some((installation, _)) = std::env::current_exe().ok().as_deref().and_then(whole) else {
+        return;
+    };
+    *lock(&PLACE) = None;
+    if let Err(error) = installation.apply() {
+        eprintln!("sanderling: could not put the new version in place: {error}");
+    }
+}
+
 /// What starts the current version. None if this copy was not put here by the setup program.
 pub fn launcher() -> Option<PathBuf> {
     let (installation, _) = Installation::of(&std::env::current_exe().ok()?)?;
     Some(installation.launcher())
 }
 
+/// Has the taskbar pin the launcher, and not the program of this version. Returns whether it did,
+/// and then `forget_restart` has to come before the window closes.
+#[cfg(windows)]
+pub fn set_restart(window: isize) -> bool {
+    let program = std::env::current_exe().ok();
+    let installed = program.as_deref().and_then(Installation::of);
+    installed.is_some_and(|(installation, _)| {
+        sanderling_updater::windows::set_restart(window, &installation).is_ok()
+    })
+}
+
 /// The version that people download, such as "0.1.0-preview.10", which the workflows set. None in
 /// other builds.
 pub fn release() -> Option<&'static str> {
     option_env!("SANDERLING_RELEASE").filter(|version| !version.is_empty())
+}
+
+/// The version that people have got, by the setup program or as a download. None in other builds.
+pub fn released_version() -> Option<Version> {
+    #[cfg(feature = "test-updates")]
+    if let Ok(version) = std::env::var("SANDERLING_TEST_RELEASE") {
+        return Version::parse(&version).ok();
+    }
+    let program = std::env::current_exe().ok();
+    let installed = program.as_deref().and_then(Installation::of);
+    installed
+        .map(|(_, version)| version)
+        .or_else(|| Version::parse(release()?).ok())
 }
 
 /// The version as people know it.
@@ -97,6 +197,14 @@ pub fn was_no_try() {
     }
 }
 
+/// The same for an AppImage or an app that starts itself once more, which counts again.
+pub fn starts_again() {
+    let program = std::env::current_exe().ok();
+    if let Some((installation, version)) = program.as_deref().and_then(whole) {
+        let _ = installation.was_no_try(&version);
+    }
+}
+
 /// Keeps the files of this version for as long as the returned file is open, for a process that
 /// does not look for updates itself. None if this copy was not put here by the setup program.
 pub fn hold() -> Option<File> {
@@ -108,14 +216,13 @@ pub fn hold() -> Option<File> {
 }
 
 impl Updates {
-    /// Returns None if this copy was not put here by the setup program, or was built without
-    /// keys.
+    /// Returns None for a copy that somebody else looks after, such as a package manager.
     pub fn start(
         is_on: bool,
         downloader: Downloader,
         waker: Box<dyn EventLoopWaker>,
     ) -> Option<Self> {
-        let (installation, version) = Installation::of(&std::env::current_exe().ok()?)?;
+        let (installation, version) = installation()?;
         #[cfg(windows)]
         sanderling_updater::windows::set_app_id();
         let shared = Arc::new(Shared {
@@ -133,17 +240,22 @@ impl Updates {
             shared: shared.clone(),
             downloader,
         };
-        let source = Source::of_this_build();
+        let is_out_of_reach = !installation.is_replaceable();
+        let source = Source::of_this_build().filter(|_| !is_out_of_reach);
         let is_possible = source.is_some();
         // Without the thread this version just stays.
         let _ = thread::Builder::new()
             .name("Updates".into())
             .spawn(move || work.run(source.as_ref()));
         Some(Self {
-            _in_use: installation.hold(&version).ok(),
+            // `PLACE` does it for the others, as it has to end before the browser does.
+            _in_use: (!installation.is_whole())
+                .then(|| installation.hold(&version).ok())
+                .flatten(),
             installation,
             version,
             is_possible,
+            is_out_of_reach,
             shared,
         })
     }
@@ -168,6 +280,11 @@ impl Updates {
     /// Whether this build knows whose updates to accept.
     pub fn is_possible(&self) -> bool {
         self.is_possible
+    }
+
+    /// Whether it is where this user cannot change it, such as on a disk image.
+    pub fn is_out_of_reach(&self) -> bool {
+        self.is_out_of_reach
     }
 
     pub fn take_changed(&self) -> bool {
@@ -283,7 +400,7 @@ impl Work {
             .begin_update()
             .ok_or("another window is updating already")?;
         if self.installation.wants(&news.version)
-            && let Some(package) = news.packages.get(SYSTEM)
+            && let Some(package) = self.installation.package(&news.packages)
         {
             if !package.is_sound() {
                 return Err("the package cannot be fetched safely".into());
@@ -299,9 +416,8 @@ impl Work {
         }
         // Also if another window has put it there.
         let current = self.installation.state().current;
-        let is_there = |version: &Version| {
-            *version > self.version && self.installation.folder(version).join(PROGRAM).is_file()
-        };
+        let is_there =
+            |version: &Version| *version > self.version && self.installation.is_there(version);
         Ok(match current.filter(is_there) {
             Some(version) => Status::Ready {
                 is_urgent: news.is_urgent || self.version < news.oldest_safe,

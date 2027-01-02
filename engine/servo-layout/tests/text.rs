@@ -20,6 +20,22 @@ mod text {
             string
         };
 
+        // Line breaks between Chinese or Japanese characters are no spaces.
+        for (input, expected) in [
+            ("中\n文", "中文"),
+            ("中 \n\n  文", "中文"),
+            ("ＡＢ\nｱｲ", "ＡＢｱｲ"),
+            ("中 文", "中 文"),
+            ("中\nAB", "中 AB"),
+            ("中\n언", "中 언"),
+            ("😀\n😀", "😀 😀"),
+            ("a\u{200b}\nb", "a\u{200b}b"),
+            ("中\n", "中 "),
+        ] {
+            let output = collapse(input, WhiteSpaceCollapse::Collapse, false);
+            assert_eq!(output, expected);
+        }
+
         let output = collapse("H ", WhiteSpaceCollapse::Collapse, false);
         assert_eq!(output, "H ");
 

@@ -3,6 +3,6 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 pub(crate) mod basecommand;
-mod commands;
+pub(crate) mod commands;
 pub(crate) mod contenteditable;
 pub(crate) mod execcommands;

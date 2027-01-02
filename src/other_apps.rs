@@ -249,6 +249,10 @@ mod system {
     const OWN: &str = "sanderling.desktop";
 
     pub fn app_for(scheme: &str) -> Option<App> {
+        // It cannot see the other apps there. The system asks which one, or says that there is none.
+        if crate::flatpak::id().is_some() {
+            return Some(App { name: None });
+        }
         let output = Command::new("xdg-mime")
             .args(["query", "default", &format!("x-scheme-handler/{scheme}")])
             .stdin(Stdio::null())

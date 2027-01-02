@@ -14,3 +14,8 @@ interface HTMLBRElement : HTMLElement {
 partial interface HTMLBRElement {
   //         attribute DOMString clear;
 };
+
+// Added for Sanderling: attributes that had been left out.
+partial interface HTMLBRElement {
+  [CEReactions] attribute DOMString clear;
+};

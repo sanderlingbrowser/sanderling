@@ -410,20 +410,23 @@ impl GlobalScope {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#run-a-module-script>
+    ///
+    /// Changed for Sanderling: returns whether the module has run to its end without an exception.
+    /// It has not if it waits for something at its top level.
     #[expect(unsafe_code)]
     pub(crate) fn run_a_module_script(
         &self,
         cx: &mut JSContext,
         module_tree: RootedTraceableBox<Rc<ModuleTree>>,
         _rethrow_errors: bool,
-    ) {
+    ) -> bool {
         // Step 1. Let settings be the settings object of script.
         // NOTE(pylbrecht): "settings" is `self` here.
 
         // Step 2. Check if we can run script with settings. If this returns "do not run", then
         // return a promise resolved with undefined.
         if !self.can_run_script() {
-            return;
+            return false;
         }
 
         // Step 3. Record module script execution start time given script.
@@ -439,7 +442,7 @@ impl GlobalScope {
             if let Some(exception) = module_tree.rethrow_error() {
                 JS_SetPendingException(cx, exception.handle(), ExceptionStackBehavior::Capture);
                 report_pending_exception(cx);
-                return;
+                return false;
             }
 
             // Step 7.1. Otherwise: Let record be script's record.
@@ -477,7 +480,8 @@ impl GlobalScope {
             if !throw_result {
                 report_pending_exception(cx);
             }
-        });
+            throw_result && !is_pending
+        })
     }
 
     /// <https://html.spec.whatwg.org/multipage/#check-if-we-can-run-script>

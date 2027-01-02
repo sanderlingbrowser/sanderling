@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::sync::atomic::Ordering;
+
 use app_units::Au;
 use atomic_refcell::AtomicRefCell;
 use layout_api::LayoutNode;
@@ -12,11 +14,16 @@ use style::Zero;
 use style::context::SharedStyleContext;
 use style::logical_geometry::LogicalAxis;
 use style::properties::ComputedValues;
+use style::properties::longhands::box_sizing::computed_value::T as BoxSizing;
 use style::selector_parser::PseudoElement;
-use style::values::computed::ContainerType;
+use style::values::computed::{ContainerType, MaxSize as StyleMaxSize, Size as StyleSize};
+use style::values::specified::align::AlignFlags;
+use style::values::specified::length::ViewportVariant;
 
+use crate::anchor_positioning::AnchoringState;
 use crate::containing_block::{
-    ConstraintSpace, ContainingBlock, ContainingBlockSize, IndefiniteContainingBlock,
+    AvailableBlockSize, ConstraintSpace, ContainingBlock, ContainingBlockSize,
+    IndefiniteContainingBlock, IndefiniteContainingBlockSize,
 };
 use crate::context::LayoutContext;
 use crate::disposal::dispose;
@@ -24,18 +31,21 @@ use crate::dom::{LayoutBox, NodeExt, WeakLayoutBox};
 use crate::dom_traversal::{Contents, NodeAndStyleInfo, NonReplacedContents};
 use crate::flexbox::FlexContainer;
 use crate::flow::inline::InlineFormattingContext;
-use crate::flow::{BlockFormattingContext, ContentAlignment};
+use crate::flow::{BlockFormattingContext, ContentAlignment, columns};
 use crate::foreign_objects::ForeignObjects;
-use crate::fragment_tree::{BaseFragmentInfo, FragmentFlags};
+use crate::fragment_tree::{BaseFragmentInfo, CollapsedBlockMargins, FragmentFlags};
 use crate::geom::LogicalVec2;
 use crate::layout_box_base::{IndependentFormattingContextLayoutResult, LayoutBoxBase};
-use crate::positioned::{LayoutRootLayoutInputs, PositioningContext};
+use crate::layout_root::{LayoutRootAttempts, LayoutRootInputs};
+use crate::positioned::PositioningContext;
 use crate::replaced::ReplacedContents;
 use crate::sizing::{
-    self, ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, LazySize,
+    self, ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, LazySize, Size,
     SizeConstraint,
 };
-use crate::style_ext::{AspectRatio, ComputedValuesExt, Display, DisplayInside, LayoutStyle};
+use crate::style_ext::{
+    AspectRatio, Clamp, ComputedValuesExt, Display, DisplayInside, LayoutStyle,
+};
 use crate::table::Table;
 use crate::taffy::TaffyContainer;
 use crate::{ArcRefCell, PropagatedBoxTreeData};
@@ -54,7 +64,11 @@ pub(crate) struct IndependentFormattingContext {
     pub propagated_data: PropagatedBoxTreeData,
     /// If this [`IndependentFormattingContext`] was a layout root, this stores the data
     /// necessary to lay it out again.
-    pub layout_root_layout_inputs: AtomicRefCell<Option<Box<LayoutRootLayoutInputs>>>,
+    pub layout_root_layout_inputs: AtomicRefCell<Option<Box<LayoutRootInputs>>>,
+    /// Sanderling: how laying this out alone has gone so far.
+    pub layout_root_attempts: LayoutRootAttempts,
+    /// Added for Sanderling: how this was placed the last time, if it is anchored to something.
+    pub anchoring: AtomicRefCell<Option<Box<AnchoringState>>>,
 }
 
 #[derive(Debug, MallocSizeOf)]
@@ -99,7 +113,7 @@ impl IndependentFormattingContextContents {
 
 /// The baselines of a layout or a [`crate::fragment_tree::BoxFragment`]. Some layout
 /// uses the first and some layout uses the last.
-#[derive(Clone, Copy, Default, MallocSizeOf)]
+#[derive(Clone, Copy, Default, Eq, MallocSizeOf, PartialEq)]
 pub(crate) struct Baselines {
     pub first: Option<Au>,
     pub last: Option<Au>,
@@ -136,6 +150,8 @@ impl IndependentFormattingContext {
             contents,
             propagated_data,
             layout_root_layout_inputs: None.into(),
+            layout_root_attempts: Default::default(),
+            anchoring: None.into(),
         }
     }
 
@@ -210,6 +226,8 @@ impl IndependentFormattingContext {
             contents,
             propagated_data,
             layout_root_layout_inputs: None.into(),
+            layout_root_attempts: Default::default(),
+            anchoring: None.into(),
         }
     }
 
@@ -338,8 +356,287 @@ impl IndependentFormattingContext {
         layout_context: &LayoutContext,
         constraint_space: &ConstraintSpace,
     ) -> InlineContentSizesResult {
-        self.base
-            .inline_content_sizes(layout_context, constraint_space, &self.contents)
+        if self.is_orthogonal_to_parent() {
+            return self.orthogonal_content_sizes(layout_context, constraint_space);
+        }
+
+        let turned_constraint_space;
+        let constraint_space = match self.base.is_container_turned.load(Ordering::Relaxed) {
+            true => {
+                turned_constraint_space = constraint_space.for_turned_container();
+                &turned_constraint_space
+            },
+            false => constraint_space,
+        };
+        let mut result =
+            self.base
+                .inline_content_sizes(layout_context, constraint_space, &self.contents);
+        // Sanderling
+        if matches!(
+            self.contents,
+            IndependentFormattingContextContents::Flow(..)
+        ) {
+            result.sizes = columns::content_sizes(self.style(), result.sizes);
+        }
+        result
+    }
+
+    /// Sanderling: whether the lines in this box are perpendicular to those of its container.
+    #[inline]
+    pub(crate) fn is_orthogonal_to_parent(&self) -> bool {
+        !self.is_replaced() && self.base.is_orthogonal()
+    }
+
+    /// Sanderling: how long the lines are in a box that is perpendicular to its container. All sizes
+    /// that come in are block sizes for the container.
+    /// <https://drafts.csswg.org/css-writing-modes/#orthogonal-auto>
+    fn length_of_orthogonal_lines(
+        &self,
+        layout_context: &LayoutContext,
+        block_size: SizeConstraint,
+        available_block_size: AvailableBlockSize,
+        own_block_size: SizeConstraint,
+    ) -> Au {
+        let own_content_sizes = || {
+            let constraint_space = ConstraintSpace::new(own_block_size, &self.base.style, None);
+            self.base
+                .inline_content_sizes(layout_context, &constraint_space, &self.contents)
+                .sizes
+        };
+        let (min, max) = match block_size {
+            // A table is never smaller than what is in it.
+            SizeConstraint::Definite(size) if self.is_table() => {
+                return size.max(own_content_sizes().min_content);
+            },
+            SizeConstraint::Definite(size) => return size,
+            SizeConstraint::MinMax(min, max) if self.is_table() => {
+                let min = min.max(own_content_sizes().min_content);
+                (min, max.map(|max| max.max(min)))
+            },
+            SizeConstraint::MinMax(min, max) => (min, max),
+        };
+        let from_viewport = || {
+            let viewport = layout_context
+                .style_context
+                .stylist
+                .device()
+                .au_viewport_size_for_viewport_unit_resolution(ViewportVariant::Large);
+            let is_vertical = self.base.style.writing_mode.is_vertical();
+            let viewport_size = match is_vertical {
+                true => viewport.height,
+                false => viewport.width,
+            };
+            let whole_size = self
+                .fixed_size_of_nearest_scroller(is_vertical)
+                .map_or(viewport_size, |size| size.min(viewport_size));
+            // The edges along its own lines, for which it is its own container here.
+            let pbm = self
+                .layout_style()
+                .content_box_sizes_and_padding_border_margin(&IndefiniteContainingBlock {
+                    size: IndefiniteContainingBlockSize::default(),
+                    style: &self.base.style,
+                })
+                .pbm;
+            let edges = pbm.padding_border_sums.inline +
+                pbm.margin.map(|margin| margin.auto_is(Au::zero)).inline_sum();
+            (whole_size, Au::zero().max(whole_size - edges), pbm)
+        };
+        let available = match available_block_size {
+            AvailableBlockSize::Definite(size) => size,
+            AvailableBlockSize::AtMost(size) => size.min(from_viewport().1),
+            AvailableBlockSize::Unknown => from_viewport().1,
+            AvailableBlockSize::Indefinite => {
+                let (whole_size, available, pbm) = from_viewport();
+                // A percentage has nothing else to refer to, either.
+                let own_size = self.base.style.box_size(self.base.style.writing_mode).inline;
+                if let Size::Numeric(size) = &own_size &&
+                    size.has_percentage()
+                {
+                    let size = size.to_used_value(whole_size);
+                    let size = match self.base.style.get_position().box_sizing {
+                        BoxSizing::ContentBox => size,
+                        BoxSizing::BorderBox => size - pbm.padding_border_sums.inline,
+                    };
+                    return size.clamp_between_extremums(min, max);
+                }
+                available
+            },
+        };
+        let available = max.map_or(available, |max| available.min(max));
+        own_content_sizes()
+            .shrink_to_fit(available)
+            .clamp_between_extremums(min, max)
+    }
+
+    /// Sanderling: how high (or wide) the nearest box around this one is that can be scrolled, if its
+    /// style gives it a fixed size.
+    fn fixed_size_of_nearest_scroller(&self, is_height: bool) -> Option<Au> {
+        let fixed = |size: &StyleSize| match size {
+            StyleSize::LengthPercentage(size) => size.0.to_length().map(Au::from),
+            _ => None,
+        };
+        let fixed_max = |size: &StyleMaxSize| match size {
+            StyleMaxSize::LengthPercentage(size) => size.0.to_length().map(Au::from),
+            _ => None,
+        };
+        let mut ancestor = self.base.parent_box();
+        while let Some(layout_box) = ancestor {
+            // The items of a grid are being changed while they are laid out.
+            if matches!(layout_box, LayoutBox::TaffyItemBox(_)) {
+                return None;
+            }
+            let found = layout_box.with_base(|base| {
+                if base
+                    .style
+                    .establishes_scroll_container(base.base_fragment_info.flags)
+                {
+                    let style = base.style.get_position();
+                    let (size, min, max) = match is_height {
+                        true => (&style.height, &style.min_height, &style.max_height),
+                        false => (&style.width, &style.min_width, &style.max_width),
+                    };
+                    let max = fixed_max(max);
+                    let size = match (fixed(size), max) {
+                        (Some(size), Some(max)) => Some(size.min(max)),
+                        (size, max) => size.or(max),
+                    };
+                    return Err(size.map(|size| size.max(fixed(min).unwrap_or_default())));
+                }
+                Ok(base.parent_box())
+            });
+            match found {
+                Some(Ok(parent)) => ancestor = parent,
+                Some(Err(size)) => return size,
+                None => return None,
+            }
+        }
+        None
+    }
+
+    /// Sanderling: the inline sizes that a box asks its container for are the height of its lines
+    /// together, if these are perpendicular to those of the container.
+    fn orthogonal_content_sizes(
+        &self,
+        layout_context: &LayoutContext,
+        constraint_space: &ConstraintSpace,
+    ) -> InlineContentSizesResult {
+        let inline_size = self.length_of_orthogonal_lines(
+            layout_context,
+            constraint_space.maybe_quirky_block_size,
+            constraint_space.available_block_size,
+            SizeConstraint::default(),
+        );
+        let own_containing_block = ContainingBlock {
+            size: ContainingBlockSize::new(inline_size, SizeConstraint::default()),
+            style: &self.base.style,
+        };
+        let layout = self.layout(
+            layout_context,
+            &mut PositioningContext::default(),
+            &own_containing_block,
+            &own_containing_block,
+            None,
+            &LazySize::intrinsic(),
+        );
+        let mut result = InlineContentSizesResult {
+            sizes: layout.content_block_size.into(),
+            depends_on_block_constraints: true,
+        };
+        self.base.transfer_block_size(constraint_space, &mut result);
+        result
+    }
+
+    /// Sanderling: lays out a box whose lines are perpendicular to those of its container. The
+    /// sizes that come in and go out are those that the container sees.
+    /// <https://drafts.csswg.org/css-writing-modes/#orthogonal-flows>
+    fn layout_orthogonally(
+        &self,
+        layout_context: &LayoutContext,
+        positioning_context: &mut PositioningContext,
+        containing_block_for_children: &ContainingBlock,
+        containing_block: &ContainingBlock,
+        preferred_aspect_ratio: Option<AspectRatio>,
+    ) -> (IndependentFormattingContextLayoutResult, bool) {
+        let block_size = match containing_block_for_children.size.has_quirky_block_size.0 {
+            true => SizeConstraint::default(),
+            false => containing_block_for_children.maybe_quirky_block_size(),
+        };
+        let pbm = self
+            .layout_style()
+            .content_box_sizes_and_padding_border_margin(&containing_block.into())
+            .pbm;
+        let pbm_block_sum = pbm.padding_border_sums.block +
+            pbm.margin.map(|margin| margin.auto_is(Au::zero)).block_sum();
+        let own_block_size = containing_block_for_children.inline_size();
+        let box_size = self
+            .base
+            .style
+            .box_size(containing_block.style.writing_mode);
+        let is_grid = containing_block.style.slow_clone_display().inside() ==
+            style::values::specified::box_::DisplayInside::Grid;
+        let is_stretched_in_grid = || {
+            let position = self.base.style.get_position();
+            let alignment = match position.justify_self.0.value() {
+                AlignFlags::AUTO => containing_block
+                    .style
+                    .get_position()
+                    .justify_items
+                    .computed
+                    .0
+                    .0
+                    .value(),
+                alignment => alignment,
+            };
+            is_grid && matches!(alignment, AlignFlags::NORMAL | AlignFlags::STRETCH)
+        };
+        let specified_block_size = match box_size.inline {
+            Size::Numeric(_) => SizeConstraint::Definite(own_block_size),
+            _ if is_stretched_in_grid() => SizeConstraint::Definite(own_block_size),
+            _ => SizeConstraint::default(),
+        };
+        let available_block_size = match containing_block.available_block_size(pbm_block_sum) {
+            // The rows of a grid can still get a height, to which a percentage then refers.
+            AvailableBlockSize::Indefinite
+                if is_grid =>
+            {
+                AvailableBlockSize::Unknown
+            },
+            available_block_size => available_block_size,
+        };
+        let inline_size = self.length_of_orthogonal_lines(
+            layout_context,
+            block_size,
+            available_block_size,
+            specified_block_size,
+        );
+        let own_containing_block = ContainingBlock {
+            size: ContainingBlockSize::new(
+                inline_size,
+                match self.is_table() {
+                    // This size has room for the caption, which is not for the rows.
+                    true => specified_block_size,
+                    false => SizeConstraint::Definite(own_block_size),
+                },
+            ),
+            style: &self.base.style,
+        };
+        let (mut result, is_cached) = self.layout_and_is_cached(
+            layout_context,
+            positioning_context,
+            &own_containing_block,
+            &own_containing_block,
+            preferred_aspect_ratio,
+            &LazySize::from(own_block_size),
+        );
+        result.content_block_size = result
+            .content_inline_size_for_table
+            .take()
+            .unwrap_or(inline_size);
+        // The container makes up a baseline from the edges of the box.
+        result.baselines = Baselines::default();
+        result.collapsible_margins_in_children = CollapsedBlockMargins::zero();
+        result.depends_on_block_constraints = true;
+        (result, is_cached)
     }
 
     /// Computes the tentative intrinsic block sizes that may be needed while computing
@@ -378,7 +675,7 @@ impl IndependentFormattingContext {
             IndependentFormattingContextContents::Replaced(contents, _) => {
                 // For replaced elements with no ratio, the returned value doesn't matter.
                 let ratio = preferred_aspect_ratio?;
-                let writing_mode = self.style().writing_mode;
+                let writing_mode = self.base.writing_mode_of_sizes();
                 let natural_sizes = contents.logical_natural_sizes(writing_mode);
                 let (block_size, depends_on_inline_stretch_size) =
                     match (natural_sizes.block, natural_sizes.inline) {
@@ -452,6 +749,23 @@ impl IndependentFormattingContext {
         }
     }
 
+    /// Added for Sanderling: lays out with another style for a while, which differs only in sizes,
+    /// margins, insets and alignment. Returns the one that it had.
+    pub(crate) fn swap_style(&mut self, new_style: Arc<ComputedValues>) -> Arc<ComputedValues> {
+        match &mut self.contents {
+            IndependentFormattingContextContents::Flex(flex_container) => {
+                flex_container.repair_style(&new_style)
+            },
+            IndependentFormattingContextContents::Grid(taffy_container) => {
+                taffy_container.repair_style(&new_style)
+            },
+            IndependentFormattingContextContents::Table(table) => table.set_style(&new_style),
+            IndependentFormattingContextContents::Flow(_) |
+            IndependentFormattingContextContents::Replaced(..) => {},
+        }
+        std::mem::replace(&mut self.base.style, new_style)
+    }
+
     #[inline]
     pub(crate) fn is_block_container(&self) -> bool {
         matches!(self.contents, IndependentFormattingContextContents::Flow(_))
@@ -491,12 +805,58 @@ impl IndependentFormattingContext {
         }
     }
 
+    /// Sanderling: a flexbox whose items are below each other says that its contents are as high as it
+    /// was made, so how high they want to be has to be asked for on its own.
+    pub(crate) fn reports_used_block_size(&self) -> bool {
+        match &self.contents {
+            IndependentFormattingContextContents::Flex(flex) => flex.is_column(),
+            _ => false,
+        }
+    }
+
     #[inline]
     pub(crate) fn is_grid(&self) -> bool {
         matches!(
             &self.contents,
             IndependentFormattingContextContents::Grid(_)
         )
+    }
+
+    /// Sanderling: whether this [`IndependentFormattingContext`] is eligible to be wrapped
+    /// as an in-flow `Fragment::LayoutRoot` for speculative in-place re-layout.
+    pub(crate) fn can_be_in_flow_layout_root(&self) -> bool {
+        if self.layout_root_attempts.are_paused() {
+            return false;
+        }
+        let is_eligible_contents = match &self.contents {
+            IndependentFormattingContextContents::Flow(bfc) => bfc.textarea_size.is_none(),
+            IndependentFormattingContextContents::Flex(_) => true,
+            IndependentFormattingContextContents::Grid(_) => {
+                let axes = crate::taffy::subgrid::subgridded_axes(&self.base.style);
+                !axes.width && !axes.height
+            },
+            IndependentFormattingContextContents::Replaced(..) |
+            IndependentFormattingContextContents::Table(_) => false,
+        };
+        if !is_eligible_contents {
+            return false;
+        }
+        if self.base.base_fragment_info.is_anonymous() {
+            return false;
+        }
+        if self.base.base_fragment_info.flags.intersects(
+            FragmentFlags::IS_ROOT_ELEMENT |
+                FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT |
+                FragmentFlags::IS_REPLACED |
+                FragmentFlags::IS_WIDGET |
+                FragmentFlags::DO_NOT_PAINT,
+        ) {
+            return false;
+        }
+        let style = &self.base.style;
+        !self.is_orthogonal_to_parent() &&
+            !style.in_top_layer() &&
+            !style.get_box().position.is_absolutely_positioned()
     }
 
     #[servo_tracing::instrument(
@@ -582,6 +942,19 @@ impl IndependentFormattingContext {
         preferred_aspect_ratio: Option<AspectRatio>,
         lazy_block_size: &LazySize,
     ) -> (IndependentFormattingContextLayoutResult, bool) {
+        if !self.is_replaced() &&
+            containing_block.style.writing_mode.is_vertical() !=
+                self.base.style.writing_mode.is_vertical()
+        {
+            return self.layout_orthogonally(
+                layout_context,
+                positioning_context,
+                containing_block_for_children,
+                containing_block,
+                preferred_aspect_ratio,
+            );
+        }
+
         // Sanderling: a flex item can have been given its block size already, see
         // `applicable_for_fixed_block_size()`.
         let fixed_block_size = lazy_block_size.resolved();
@@ -664,7 +1037,8 @@ impl IndependentFormattingContext {
         preferred_aspect_ratio: Option<AspectRatio>,
         lazy_block_size: &LazySize,
     ) -> Au {
-        if let Some(content_block_size) = self
+        if !self.is_orthogonal_to_parent() &&
+            let Some(content_block_size) = self
             .base
             .cached_content_block_size_under_default_constraint_if_applicable(inline_size)
         {
@@ -702,6 +1076,18 @@ impl IndependentFormattingContext {
 
     #[inline]
     pub(crate) fn preferred_aspect_ratio(
+        &self,
+        padding_border_sums: &LogicalVec2<Au>,
+    ) -> Option<AspectRatio> {
+        let mut ratio = self.preferred_aspect_ratio_below_parent(padding_border_sums);
+        if self.base.is_container_turned.load(Ordering::Relaxed) {
+            ratio = ratio.map(AspectRatio::turned);
+        }
+        ratio
+    }
+
+    /// Sanderling: as if the axes of the container were those of the parent.
+    fn preferred_aspect_ratio_below_parent(
         &self,
         padding_border_sums: &LogicalVec2<Au>,
     ) -> Option<AspectRatio> {
@@ -784,6 +1170,13 @@ impl IndependentFormattingContext {
 }
 
 impl ComputeInlineContentSizes for IndependentFormattingContextContents {
+    fn lays_out_contents_for_sizes(&self) -> bool {
+        match self {
+            Self::Flex(contents) => contents.lays_out_contents_for_sizes(),
+            _ => false,
+        }
+    }
+
     fn compute_inline_content_sizes(
         &self,
         layout_context: &LayoutContext,

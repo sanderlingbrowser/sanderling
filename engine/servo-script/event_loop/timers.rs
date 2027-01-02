@@ -48,6 +48,7 @@ use crate::dom::testbinding::TestBindingCallback;
 use crate::dom::trustedtypes::trustedscript::TrustedScript;
 use crate::dom::types::Window;
 use crate::dom::xmlhttprequest::XHRTimeoutCallback;
+use crate::event_loop::recording::{self, Kind};
 use crate::event_loop::script_thread::ScriptThread;
 use crate::runtime::script_runtime::IntroductionType;
 use crate::scripting::fetching_options::ScriptFetchOptions;
@@ -1002,13 +1003,18 @@ fn invoke_js_timer(
     global: &GlobalScope,
     timers: &JsTimers,
 ) {
-    // step 9.2 can be ignored, because we proactively prevent execution
-    // of this task when its scheduled execution is canceled.
+    // Step 9.2. If id does not exist in global's map of setTimeout and setInterval IDs, then abort
+    // these steps.
+    // Timers that are due at the same time run together, and one can cancel the next.
+    if !timers.active_timers.borrow().contains_key(&data.handle) {
+        return;
+    }
 
     // prep for step ? in nested set_timeout_or_interval calls
     timers.nesting_level.set(data.nesting_level);
 
     let _guard = ScriptThread::user_interacting_guard();
+    let _note = recording::note(Kind::Timer, || ("timer".into(), String::new()));
     match callback {
         RootedInternalTimerCallback::StringTimerCallback(ref code_str, ref fetch_info) => {
             // Step 6.4. Let settings object be global's relevant settings object.

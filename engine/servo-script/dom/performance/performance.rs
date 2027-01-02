@@ -44,6 +44,7 @@ use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::performance::performancetiming::PerformanceTiming;
 use crate::dom::window::Window;
+use crate::event_loop::recording::{self, Kind};
 
 /// Implementation of a list of PerformanceEntry items shared by the
 /// Performance and PerformanceObserverEntryList interfaces implementations.
@@ -682,6 +683,10 @@ impl PerformanceMethods<crate::DomTypeHolder> for Performance {
         // Step 2. Queue a PerformanceEntry entry.
         // Step 3. Add entry to the performance entry buffer. (This is done in queue_entry itself)
         self.queue_entry(entry.upcast::<PerformanceEntry>());
+        if let Some(time) = entry.upcast::<PerformanceEntry>().start_time() {
+            let name = || entry.upcast::<PerformanceEntry>().Name().to_string();
+            recording::between(Kind::Mark, name, time, time);
+        }
 
         // Step 4. Return entry.
         Ok(entry)
@@ -829,6 +834,9 @@ impl PerformanceMethods<crate::DomTypeHolder> for Performance {
             start_time,
             end_time - start_time,
         );
+
+        let name = || entry.upcast::<PerformanceEntry>().Name().to_string();
+        recording::between(Kind::Measure, name, start_time, end_time);
 
         // Step 9. Set entry’s detail attribute as follows:
         rooted!(&in(cx) let mut detail = NullValue());

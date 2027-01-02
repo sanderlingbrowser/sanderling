@@ -10,6 +10,8 @@ use std::result::Result;
 use std::time::Instant;
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Select, SelectedOperation, SendError, Sender};
+#[cfg(feature = "webgpu")]
+use crossbeam_channel::TryRecvError;
 #[cfg(feature = "devtools")]
 use devtools_traits::{DevtoolScriptControlMsg, ScriptToDevtoolsControlMsg};
 use embedder_traits::{EmbedderControlId, EmbedderControlResponse, ScriptToEmbedderChan};
@@ -29,7 +31,7 @@ use timers::TimerScheduler;
 #[cfg(feature = "webgpu")]
 use webgpu_traits::WebGPUMsg;
 
-use crate::dom::WorkletExecutor;
+use crate::dom::{WorkletControl, WorkletData, WorkletExecutor};
 use crate::dom::abstractworker::WorkerScriptMsg;
 use crate::dom::bindings::trace::CustomTraceable;
 use crate::dom::csp::Violation;
@@ -60,9 +62,7 @@ impl MixedMessage {
     pub(crate) fn pipeline_id(&self) -> Option<PipelineId> {
         match self {
             MixedMessage::FromConstellation(inner_msg) => match inner_msg {
-                ScriptThreadMessage::UpdateServiceWorkerState { pipeline_id, .. } => {
-                    Some(*pipeline_id)
-                },
+                ScriptThreadMessage::RunServiceWorker(..) => None,
                 ScriptThreadMessage::StopDelayingLoadEventsMode(id) => Some(*id),
                 ScriptThreadMessage::SpawnPipeline(new_pipeline_info) => new_pipeline_info
                     .parent_info
@@ -71,6 +71,7 @@ impl MixedMessage {
                 ScriptThreadMessage::UpdateWebViewState(..) => None,
                 ScriptThreadMessage::SetWindowIsElsewhere(..) => None,
                 ScriptThreadMessage::ResizeInactive(id, ..) => Some(*id),
+                ScriptThreadMessage::PaintAgain(id) => Some(*id),
                 ScriptThreadMessage::UnloadDocument(id) => Some(*id),
                 ScriptThreadMessage::ExitPipeline(_webview_id, id, ..) => Some(*id),
                 ScriptThreadMessage::ExitScriptThread => None,
@@ -78,14 +79,16 @@ impl MixedMessage {
                 ScriptThreadMessage::RefreshCursor(id, ..) => Some(*id),
                 ScriptThreadMessage::GetTitle(id) => Some(*id),
                 ScriptThreadMessage::GetDocumentOrigin(id, _) => Some(*id),
-                ScriptThreadMessage::GetDocumentOriginDetails(id, _) => Some(*id),
                 ScriptThreadMessage::SetDocumentActivity(id, ..) => Some(*id),
                 ScriptThreadMessage::SetThrottled(id, ..) => Some(*id),
                 ScriptThreadMessage::SetHidden(id, ..) => Some(*id),
                 ScriptThreadMessage::NavigateIframe(id, ..) => Some(*id),
+                ScriptThreadMessage::LeaveForOther(id, ..) => Some(*id),
                 ScriptThreadMessage::PostMessage { target: id, .. } => Some(*id),
                 ScriptThreadMessage::UpdatePipelineId(_, _, _, id, _) => Some(*id),
                 ScriptThreadMessage::UpdateHistoryState(id, ..) => Some(*id),
+                ScriptThreadMessage::LeavesByTraversal(id, ..) => Some(*id),
+                ScriptThreadMessage::NavigationEntriesLost(id) => Some(*id),
                 ScriptThreadMessage::RemoveHistoryStates(id, ..) => Some(*id),
 
                 ScriptThreadMessage::FocusDocumentAsPartOfFocusingSteps(id, ..) => Some(*id),
@@ -114,6 +117,7 @@ impl MixedMessage {
                 ScriptThreadMessage::RequestScreenshotReadiness(_, id) => Some(*id),
                 ScriptThreadMessage::EmbedderControlResponse(id, _) => Some(id.pipeline_id),
                 ScriptThreadMessage::SetUserContents(..) => None,
+                ScriptThreadMessage::SpellingChanged => None,
                 ScriptThreadMessage::DestroyUserContentManager(..) => None,
                 ScriptThreadMessage::UpdatePinchZoomInfos(id, _) => Some(*id),
                 ScriptThreadMessage::SetAccessibilityActive(..) => None,
@@ -134,6 +138,7 @@ impl MixedMessage {
                 MainThreadScriptMsg::WorkletLoaded(pipeline_id) => Some(*pipeline_id),
                 MainThreadScriptMsg::RegisterPaintWorklet { pipeline_id, .. } => Some(*pipeline_id),
                 MainThreadScriptMsg::Inactive => None,
+                MainThreadScriptMsg::ShowWaitingPages => None,
                 MainThreadScriptMsg::WakeUp => None,
                 MainThreadScriptMsg::ForwardEmbedderControlResponseFromFileManager(
                     control_id,
@@ -178,6 +183,8 @@ pub(crate) enum MainThreadScriptMsg {
     },
     /// A task related to a not fully-active document has been throttled.
     Inactive,
+    /// Added for Sanderling: pages that waited for a view transition may be shown.
+    ShowWaitingPages,
     /// Wake-up call from the task queue.
     WakeUp,
     /// The `FileManagerThread` has finished selecting files is forwarding the response to
@@ -228,6 +235,13 @@ pub(crate) enum ScriptEventLoopSender {
     ServiceWorker(Sender<ServiceWorkerScriptMsg>),
     /// A wrapper that sends to the event loops of all threads belonging to a `Worklet`
     Worklet(WorkletExecutor),
+    /// Sanderling: a sender for the engine of a thread that has only one worklet.
+    WorkletThread {
+        #[no_trace]
+        data: Sender<WorkletData>,
+        #[no_trace]
+        control: Sender<WorkletControl>,
+    },
     /// A sender that sends to a dedicated worker (such as a generic Web Worker) event loop.
     /// Note that this sender keeps the main thread Worker DOM object alive as long as it or
     /// or any message it sends is not dropped.
@@ -267,6 +281,10 @@ impl ScriptEventLoopSender {
                     .map_err(|_| SendError(()))
             },
             Self::Worklet(executor) => executor.send_common_message(message),
+            Self::WorkletThread { data, control } => {
+                let _ = control.send(WorkletControl::ForThread(message));
+                data.send(WorkletData::WakeUp).map_err(|_| SendError(()))
+            },
         }
     }
 }
@@ -523,8 +541,10 @@ impl ScriptThreadReceivers {
                 #[cfg(feature = "webgpu")]
                 {
                     debug_assert_eq!(index, webgpu_index);
+                    // Sanderling: its process can end at any time.
+                    let message = operation.recv(&*webgpu_receiver);
                     MixedMessage::FromWebGPUServer(
-                        operation.recv(&*webgpu_receiver).unwrap().unwrap(),
+                        message.ok().and_then(Result::ok).unwrap_or(WebGPUMsg::Exit),
                     )
                 }
                 #[cfg(not(feature = "webgpu"))]
@@ -532,14 +552,27 @@ impl ScriptThreadReceivers {
             }
         };
 
-        if let Some(deadline) = timer_scheduler.next_deadline() {
+        let message = if let Some(deadline) = timer_scheduler.next_deadline() {
             select
                 .select_deadline(deadline)
                 .map(message_from_operation)
                 .unwrap_or(MixedMessage::TimerFired)
         } else {
             message_from_operation(select.select())
+        };
+        #[cfg(feature = "webgpu")]
+        if matches!(message, MixedMessage::FromWebGPUServer(WebGPUMsg::Exit)) {
+            drop(webgpu_receiver);
+            self.forget_webgpu();
         }
+        message
+    }
+
+    /// Sanderling: a channel that has closed would say so again and again, and all that there is to
+    /// hear is taken in before any of it is handled.
+    #[cfg(feature = "webgpu")]
+    fn forget_webgpu(&self) {
+        self.webgpu_receiver.replace(crossbeam_channel::never());
     }
 
     /// Try to receive a from any of the receivers of this [`ScriptThreadReceivers`] or the given
@@ -571,8 +604,17 @@ impl ScriptThreadReceivers {
             return MixedMessage::FromImageCache(message).into();
         }
         #[cfg(feature = "webgpu")]
-        if let Ok(message) = self.webgpu_receiver.borrow().try_recv() {
-            return MixedMessage::FromWebGPUServer(message.unwrap()).into();
+        {
+            let message = self.webgpu_receiver.borrow().try_recv();
+            match message {
+                Ok(Ok(message)) => return MixedMessage::FromWebGPUServer(message).into(),
+                Err(TryRecvError::Empty) => {},
+                // Sanderling: its process can end at any time.
+                Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
+                    self.forget_webgpu();
+                    return MixedMessage::FromWebGPUServer(WebGPUMsg::Exit).into();
+                },
+            }
         }
         None
     }

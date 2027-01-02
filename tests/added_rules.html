@@ -1,0 +1,139 @@
+<!doctype html>
+<title>Rules added to a page</title>
+<body>
+<script>
+    // Adds and removes single rules while the page is in use, as CSS-in-JS libraries do. Then every
+    // element has to look as in a page that has had all rules from the start.
+    let seed = 1;
+    const random = limit => {
+        seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+        return (seed >> 8) % limit;
+    };
+    const one = list => list[random(list.length)];
+    const CLASSES = ["a", "b", "card", "button-x", "averyverylongclassname"];
+    const IDS = ["i1", "i2", "identifier-three"];
+
+    function compound() {
+        const name = one(CLASSES);
+        return one([
+            `.${name}`, `#${one(IDS)}`, "div", "*", `[data-k="${random(3)}"]`, `.${name}:first-child`,
+            `:is(.${name}, #${one(IDS)})`, `.${name}:not(.${one(CLASSES)})`, `div:has(.${name})`,
+            `.${name}:nth-child(${1 + random(3)})`,
+        ]);
+    }
+
+    function selector() {
+        let text = compound();
+        for (let more = random(3); more--;) text += one([" ", " > ", " + ", " ~ "]) + compound();
+        return text + one(["", "", "", "::before"]);
+    }
+
+    const declaration = () => one([
+        `color: rgb(${random(256)}, 0, 0)`, `width: ${random(200)}px`, `opacity: 0.${random(9)}`,
+        `--v: ${random(9)}px; margin-left: var(--v)`, `padding: ${random(9)}px !important`,
+        `font-size: ${8 + random(20)}px`, `content: "x"`, `display: ${one(["block", "flex"])}`,
+    ]);
+
+    function rule() {
+        const style = `${selector()} { ${declaration()} }`;
+        return one([
+            style, style, style, style, `@media (min-width: ${one([1, 9000])}px) { ${style} }`,
+            `@layer l${random(2)} { ${style} }`, `@supports (color: red) { ${style} }`,
+            `${selector()} { ${declaration()}; &.${one(CLASSES)} { ${declaration()} } }`,
+            `@container (min-width: 1px) { ${style} }`,
+            `@property --v { syntax: "<length>"; inherits: ${one(["true", "false"])}; ` +
+                `initial-value: ${random(9)}px }`,
+        ]);
+    }
+
+    function tree(depth) {
+        let text = "";
+        for (let count = depth == 3 ? 3 : random(4); count--;) {
+            const id = random(4) ? "" : `id="${one(IDS)}"`;
+            text += `<div class="${one(CLASSES)} ${one(CLASSES)}" ${id} data-k="${random(4)}">` +
+                `${depth ? tree(depth - 1) : "text"}</div>`;
+        }
+        return text;
+    }
+
+    function newPage() {
+        const frame = document.createElement("iframe");
+        frame.style = "width: 600px; height: 400px";
+        document.body.append(frame);
+        return frame;
+    }
+
+    const PROPERTIES = [
+        "color", "width", "margin-left", "padding-left", "font-size", "opacity", "display", "content", "--v",
+    ];
+    const looks = page => [...page.body.querySelectorAll("*")].flatMap(element =>
+        ["", "::before"].map(part => {
+            const style = page.defaultView.getComputedStyle(element, part);
+            return PROPERTIES.map(name => style.getPropertyValue(name)).join(" | ");
+        }));
+
+    /// Searches skip parts of the page that can't have the names. `matches` looks at each element.
+    function wrongSearch(page) {
+        const all = [...page.querySelectorAll("*")];
+        for (let count = 12; count--;) {
+            const text = selector().replace("::before", "");
+            const found = [...page.querySelectorAll(text)];
+            const expected = all.filter(element => element.matches(text));
+            if (found.length != expected.length || found.some((element, i) => element != expected[i]) ||
+                page.querySelector(text) != (expected[0] ?? null)) {
+                return `${text} finds ${found.length} instead of ${expected.length}`;
+            }
+        }
+    }
+
+    function run(pages) {
+        for (let number = 1; number <= pages; number++) {
+            seed = number * 7919;
+            const changed = newPage();
+            const page = changed.contentDocument;
+            page.body.innerHTML = tree(3);
+            const sheets = Array.from({ length: 1 + random(3) }, () => {
+                const element = page.createElement("style");
+                page.head.append(element);
+                return { element, rules: [] };
+            });
+            for (let step = 0; step < 14; step++) {
+                const { element, rules } = one(sheets);
+                const kind = random(8);
+                const place = kind == 1 ? random(rules.length + 1) : rules.length;
+                if (kind == 0 && rules.length) {
+                    const old = random(rules.length);
+                    element.sheet.deleteRule(old);
+                    rules.splice(old, 1);
+                } else {
+                    const text = rule();
+                    try {
+                        element.sheet.insertRule(text, place);
+                    } catch {
+                        // Of a kind that is turned off here.
+                        continue;
+                    }
+                    rules.splice(place, 0, text);
+                }
+                const all = page.body.querySelectorAll("*");
+                if (random(3) == 0 && all.length) one(all).classList.toggle(one(CLASSES));
+                if (random(2)) looks(page);
+            }
+            const whole = newPage();
+            whole.contentDocument.body.innerHTML = page.body.innerHTML;
+            for (const { rules } of sheets) {
+                const element = whole.contentDocument.createElement("style");
+                element.textContent = rules.join("\n");
+                whole.contentDocument.head.append(element);
+            }
+            const found = looks(page), expected = looks(whole.contentDocument);
+            const wrong = found.findIndex((look, index) => look != expected[index]);
+            if (wrong >= 0) return `page ${number}: ${found[wrong]} instead of ${expected[wrong]}`;
+            const search = wrongSearch(page);
+            if (search) return `page ${number}: ${search}`;
+            changed.remove();
+            whole.remove();
+        }
+        return "ok";
+    }
+</script>

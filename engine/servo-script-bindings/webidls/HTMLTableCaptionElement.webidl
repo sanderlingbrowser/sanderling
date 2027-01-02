@@ -15,3 +15,8 @@ partial interface HTMLTableCaptionElement {
   // [CEReactions]
   //          attribute DOMString align;
 };
+
+// Added for Sanderling: attributes that had been left out.
+partial interface HTMLTableCaptionElement {
+  [CEReactions] attribute DOMString align;
+};

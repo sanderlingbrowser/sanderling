@@ -9,8 +9,11 @@ use script_bindings::reflector::{Reflector, reflect_dom_object};
 use servo_url::ServoUrl;
 
 use crate::dom::bindings::codegen::Bindings::CSSStyleValueBinding::CSSStyleValueMethods;
+use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
+use crate::dom::csskeywordvalue::CSSKeywordValue;
+use crate::dom::cssunitvalue::CSSUnitValue;
 use crate::dom::globalscope::GlobalScope;
 
 #[dom_struct]
@@ -20,7 +23,7 @@ pub(crate) struct CSSStyleValue {
 }
 
 impl CSSStyleValue {
-    fn new_inherited(value: String) -> CSSStyleValue {
+    pub(crate) fn new_inherited(value: String) -> CSSStyleValue {
         CSSStyleValue {
             reflector: Reflector::new(),
             value,
@@ -39,7 +42,13 @@ impl CSSStyleValue {
 impl CSSStyleValueMethods<crate::DomTypeHolder> for CSSStyleValue {
     /// <https://drafts.css-houdini.org/css-typed-om-1/#CSSStyleValue-stringification-behavior>
     fn Stringifier(&self) -> DOMString {
-        DOMString::from(&*self.value)
+        if let Some(value) = self.downcast::<CSSUnitValue>() {
+            DOMString::from(value.text())
+        } else if let Some(value) = self.downcast::<CSSKeywordValue>() {
+            DOMString::from(value.text())
+        } else {
+            DOMString::from(&*self.value)
+        }
     }
 }
 

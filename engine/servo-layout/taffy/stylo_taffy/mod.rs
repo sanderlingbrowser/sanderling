@@ -21,7 +21,7 @@ mod stylo {
     pub(crate) use style::values::computed::{LengthPercentage, Percentage};
     pub(crate) use style::values::generics::NonNegative;
     pub(crate) use style::values::generics::length::{
-        GenericLengthPercentageOrNormal, GenericMargin, GenericMaxSize, GenericSize,
+        CalcSizeBasis, GenericLengthPercentageOrNormal, GenericMargin, GenericMaxSize, GenericSize,
     };
     pub(crate) use style::values::generics::position::{Inset as GenericInset, PreferredRatio};
     pub(crate) use style::values::specified::align::{AlignFlags, ContentDistribution};
@@ -30,8 +30,8 @@ mod stylo {
     };
     pub(crate) type MarginVal = GenericMargin<LengthPercentage>;
     pub(crate) type InsetVal = GenericInset<Percentage, LengthPercentage>;
-    pub(crate) type Size = GenericSize<NonNegative<LengthPercentage>>;
-    pub(crate) type MaxSize = GenericMaxSize<NonNegative<LengthPercentage>>;
+    pub(crate) type Size = GenericSize<NonNegative<LengthPercentage>, LengthPercentage>;
+    pub(crate) type MaxSize = GenericMaxSize<NonNegative<LengthPercentage>, LengthPercentage>;
 
     pub(crate) type Gap = GenericLengthPercentageOrNormal<NonNegative<LengthPercentage>>;
 

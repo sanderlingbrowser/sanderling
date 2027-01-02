@@ -39,6 +39,7 @@ mod macos {
 
 #[cfg(target_os = "windows")]
 mod windows {
+    mod design;
     pub mod font;
     pub mod font_list;
 }

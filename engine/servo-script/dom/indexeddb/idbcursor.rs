@@ -45,6 +45,15 @@ pub(crate) enum ObjectStoreOrIndex {
     Index(Dom<IDBIndex>),
 }
 
+pub(crate) fn to_cursor_direction(direction: IDBCursorDirection) -> CursorDirection {
+    match direction {
+        IDBCursorDirection::Next => CursorDirection::Next,
+        IDBCursorDirection::Nextunique => CursorDirection::NextUnique,
+        IDBCursorDirection::Prev => CursorDirection::Prev,
+        IDBCursorDirection::Prevunique => CursorDirection::PrevUnique,
+    }
+}
+
 #[dom_struct]
 pub(crate) struct IDBCursor {
     reflector_: Reflector,
@@ -172,12 +181,7 @@ impl IDBCursor {
         param: &IterationParam,
     ) -> AsyncOperation {
         let step = CursorStep {
-            direction: match self.direction {
-                IDBCursorDirection::Next => CursorDirection::Next,
-                IDBCursorDirection::Nextunique => CursorDirection::NextUnique,
-                IDBCursorDirection::Prev => CursorDirection::Prev,
-                IDBCursorDirection::Prevunique => CursorDirection::PrevUnique,
-            },
+            direction: to_cursor_direction(self.direction),
             key: param.key.clone(),
             primary_key: param.primary_key.clone(),
             position: self.position.borrow().clone(),
@@ -824,8 +828,7 @@ pub(crate) fn iterate_cursor(
         // Step 13.1. Let serialized be found record’s referenced value.
         // Step 13.2. Set cursor’s value to ! StructuredDeserialize(serialized, targetRealm)
         rooted!(&in(cx) let mut new_cursor_value = UndefinedValue());
-        postcard::from_bytes(&found_record.value)
-            .map_err(|_| Error::Data(None))
+        structuredclone::from_stored(&found_record.value)
             .and_then(|data| {
                 structuredclone::read(cx, global, data, new_cursor_value.handle_mut())
             })?;

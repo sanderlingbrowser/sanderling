@@ -1,20 +1,11 @@
 //! Drawing and hit testing use the same logical coordinates.
-use super::{Browser, Filter, Kind, MouseButton, Panel, chat, overlay};
-use crate::canvas::{Canvas, Color};
-use crate::strip::{self, Colors, draw_field, draw_lines, field_position, scaled};
-use crate::text::Fonts;
+use super::ui::{BAR, BG, BLUE, GOLD, INK, MINT, MUTED, Paint, RED, ROW, RULE};
+use super::{Browser, Filter, Front, Kind, MouseButton, Panel, chat, overlay};
+use crate::canvas::Color;
+use crate::parts::{Kind as PartKind, Part};
+use crate::strip::{Colors, draw_field, draw_lines, field_position, scaled};
 use vello_cpu::kurbo::{Point, Rect};
 
-const BG: Color = Color::from_rgb8(15, 18, 23);
-const BAR: Color = Color::from_rgb8(23, 27, 34);
-const RULE: Color = Color::from_rgb8(43, 50, 60);
-const INK: Color = Color::from_rgb8(228, 234, 241);
-const MUTED: Color = Color::from_rgb8(152, 165, 181);
-const MINT: Color = Color::from_rgb8(97, 235, 196);
-const BLUE: Color = Color::from_rgb8(144, 193, 255);
-const RED: Color = Color::from_rgb8(255, 126, 116);
-const GOLD: Color = Color::from_rgb8(247, 199, 119);
-const ROW: f64 = 19.;
 const TOP: f64 = 117.;
 const FOOT: f64 = 74.;
 
@@ -22,40 +13,22 @@ fn field(w: f64, h: f64) -> Rect {
     Rect::new(30., h - 65., (w - 55.).max(32.), h - 31.)
 }
 
-struct Paint<'a> {
-    canvas: &'a mut Canvas,
-    fonts: &'a mut Fonts,
-    scale: f64,
-}
-
-impl Paint<'_> {
-    fn block(&mut self, x: f64, y: f64, w: f64, h: f64, color: Color) {
-        self.canvas
-            .fill(&scaled(Rect::new(x, y, x + w, y + h), self.scale), color);
-    }
-    fn label(&mut self, text: &str, x: f64, y: f64, size: f64, color: Color) {
-        let s = self.scale;
-        let size = (size * s) as f32;
-        let line = self.fonts.line(text, size);
-        self.canvas
-            .text(&line, size, ((x * s).round(), (y * s).round()), color);
-    }
-}
-
 impl Panel {
     fn paint(&mut self, width: u32, height: u32, s: f64, host: &str) {
-        let pane = if self.chatting {
-            &self.dialog
-        } else {
-            &self.console
-        };
+        let chat = self.front == Front::Chat;
+        let pane = if chat { &self.dialog } else { &self.console };
         let mut log = pane.log.0.borrow_mut();
-        if !self.dirty && !log.dirty && self.geometry == (width, height, s) {
+        let is_tool = matches!(self.front, Front::Tool(_));
+        let is_changed = match self.front_tool() {
+            Some(tool) => tool.is_dirty(),
+            None => log.dirty,
+        };
+        if !self.dirty && !is_changed && self.geometry == (width, height, s) {
             return;
         }
         self.geometry = (width, height, s);
         self.dirty = false;
-        log.dirty = false;
+        log.dirty &= is_tool;
         let w = width as f64 / s;
         let h = height as f64 / s;
         self.canvas.begin(width, height);
@@ -63,21 +36,17 @@ impl Panel {
             canvas: &mut self.canvas,
             fonts: &mut self.fonts,
             scale: s,
+            is_focused: self.focused,
         };
         g.block(0., 0., w, h, BG);
-        g.block(0., 0., w, 40., BAR);
-        g.block(0., 0., 1., h, RULE);
-        g.block(0., 39., w, 1., RULE);
-        let chat = self.chatting;
-        let active = if chat { 107. } else { 10. };
-        g.block(active, 38., 91., 2., MINT);
-        g.label(">_", 17., 25., 16., if chat { MUTED } else { MINT });
-        g.label("Console", 43., 25., 14., if chat { MUTED } else { INK });
-        g.label("Local AI", 120., 25., 14., if chat { INK } else { MUTED });
-        if w > 302. {
-            g.label("Clear", w - 88., 24., 12., MUTED);
+        let rest = Self::draw_head(&mut g, &mut self.head_hits, self.front, w);
+        if Self::draw_tool(&mut self.tools, self.front, &mut g, w, h, host) {
+            if self.shows_more {
+                Self::draw_more(&mut g, &mut self.head_hits, &rest, w, self.hover);
+            }
+            g.block(0., 0., 1., h, RULE);
+            return g.canvas.finish();
         }
-        draw_lines(g.canvas, Point::new(w - 20., 20.), strip::CROSS, s, MUTED);
         if chat {
             let ready = self.chat.attachment.is_some();
             g.label(
@@ -101,6 +70,8 @@ impl Panel {
                 g.label("Stop", w - 52., 63., 13., RED);
             } else if self.chat.proposal.is_some() {
                 g.label("Review command >", w - 143., 63., 13., MINT);
+            } else {
+                g.label("Clear", w - 52., 63., 13., MUTED);
             }
         } else {
             let picker = &[
@@ -133,13 +104,8 @@ impl Panel {
                 (104., "Overflow", overflow.as_slice()),
                 (198., "Shot", camera.as_slice()),
             ] {
-                let tint = if self.picking && name == "Inspect" {
-                    MINT
-                } else {
-                    INK
-                };
-                draw_lines(g.canvas, Point::new(x, 58.), icon, s, tint);
-                g.label(name, x + 14., 63., 13., tint);
+                draw_lines(g.canvas, Point::new(x, 58.), icon, s, INK);
+                g.label(name, x + 14., 63., 13., INK);
             }
             if w > 346. {
                 g.label(
@@ -173,6 +139,7 @@ impl Panel {
                     if selected || count > 0 { tint } else { MUTED },
                 );
             }
+            g.label("Clear", w - 109., 96., 12., MUTED);
             g.label(
                 if log.paused { "Resume" } else { "Pause" },
                 w - 59.,
@@ -189,11 +156,7 @@ impl Panel {
         let columns = ((w - 53.) / 7.9).max(1.) as usize;
         g.canvas
             .clip(scaled(Rect::new(1., 76., w, (h - FOOT).max(76.)), s));
-        if self.picking {
-            g.label("PICK AN ELEMENT", 16., 142., 12., MINT);
-            g.label("Click the page to inspect a box.", 16., 171., 13., INK);
-            g.label("Esc cancels", 16., 194., 13., MUTED);
-        } else if log.entries.is_empty() {
+        if log.entries.is_empty() {
             if chat {
                 let (port, model) = chat::settings();
                 g.label("LOCAL CHAT", 16., 111., 12., MINT);
@@ -429,6 +392,10 @@ impl Panel {
         } else {
             g.label("F12", w - 36., h - 8., 11., MUTED);
         }
+        if self.shows_more {
+            Self::draw_more(&mut g, &mut self.head_hits, &rest, w, self.hover);
+        }
+        g.block(0., 0., 1., h, RULE);
         g.canvas.finish();
     }
 }
@@ -465,6 +432,98 @@ impl Browser {
             .show(room.width as i32 - width as i32, room.top as i32);
     }
 
+    /// The latest of what the panel has written, for screen readers.
+    pub(in crate::browser) fn devtools_lines(&self) -> Vec<String> {
+        const MOST: usize = 20;
+        let Some(panel) = self.devtools.as_ref().filter(|panel| panel.front_part().is_none())
+        else {
+            return Vec::new();
+        };
+        let pane = if panel.front == Front::Chat { &panel.dialog } else { &panel.console };
+        let log = pane.log.0.borrow();
+        let skipped = log.entries.len().saturating_sub(MOST);
+        log.entries.iter().skip(skipped).map(|(_, text)| text.to_string()).collect()
+    }
+
+    /// What the panel has, for the Tab key and for screen readers. The places are those of
+    /// `press_devtools`. The first one is what is typed goes to: a text box, or the tool that shows.
+    pub(in crate::browser) fn devtools_parts(&self) -> Vec<Part> {
+        let (Some(p), width) = (&self.devtools, self.tabs.devtools_width()) else {
+            return Vec::new();
+        };
+        if width == 0 {
+            return Vec::new();
+        }
+        let room = self.room();
+        let corner = Point::new(room.width - f64::from(width), room.top);
+        let (w, h) = (f64::from(width) / room.scale, (room.height - room.top) / room.scale);
+        let mut parts = Vec::new();
+        let mut add = |id, kind, name: &str, place: [f64; 4]| {
+            // Room for the ring between neighbours.
+            let place = Rect::new(place[0], place[1], place[2], place[3]).inset(-4.);
+            parts.push(Part::new(id, kind, name, place, corner, room.scale));
+        };
+        let button = PartKind::Button;
+        for (id, is_front, name, place) in p.head_parts() {
+            let kind = is_front.map_or(PartKind::Button, PartKind::Radio);
+            add(id, kind, name, [place.x0, place.y0, place.x1, place.y1]);
+        }
+        if let Some((name, place)) = p.front_part() {
+            // Its own parts are for its own keys.
+            let tool = Part::new(0, PartKind::Text, name, place, corner, room.scale);
+            parts.insert(0, tool);
+            return parts;
+        }
+        let is_chat = p.front == Front::Chat;
+        let pane = if is_chat { &p.dialog } else { &p.console };
+        let log = pane.log.0.borrow();
+        if is_chat {
+            let result = &p.console.log.0.borrow().result;
+            if p.chat.attachment.is_some() {
+                add(20, button.clone(), "Take back the attached result", [0., 40., 150., 76.]);
+            } else if result.is_some() {
+                add(20, button.clone(), "Attach result", [0., 40., 150., 76.]);
+            }
+            if p.chat.pending.is_some() {
+                add(21, button.clone(), "Stop", [w - 150., 40., w, 76.]);
+            } else if p.chat.proposal.is_some() {
+                add(21, button.clone(), "Review command", [w - 150., 40., w, 76.]);
+            } else {
+                add(21, button.clone(), "Clear", [w - 150., 40., w, 76.]);
+            }
+        } else {
+            add(22, PartKind::Check(p.picking), "Inspect", [0., 40., 90., 76.]);
+            add(23, button.clone(), "Overflow", [90., 40., 180., 76.]);
+            add(24, button.clone(), "Shot", [180., 40., 250., 76.]);
+            if w > 346. && log.result.is_some() {
+                add(25, button.clone(), "Copy result", [w - 110., 40., w, 76.]);
+            }
+            for (id, name, filter, from, to) in [
+                (26, "All", Filter::All, 0., 67.),
+                (27, "Warnings", Filter::Warnings, 67., 143.),
+                (28, "Errors", Filter::Errors, 143., 219.),
+            ] {
+                add(id, PartKind::Radio(log.filter == filter), name, [from, 76., to, 107.]);
+            }
+            let name = if log.paused { "Resume" } else { "Pause" };
+            add(29, button.clone(), name, [w - 68., 76., w, 107.]);
+            add(32, button.clone(), "Clear", [w - 116., 76., w - 68., 107.]);
+        }
+        let top = if is_chat { 85. } else { TOP };
+        add(31, PartKind::Text, "Output", [0., top, w, (h - FOOT).max(top + 9.)]);
+        let name = if is_chat { "Send" } else { "Run" };
+        add(30, button, name, [w - 55., h - FOOT, w, h - 24.]);
+        if let Some(output) = parts.iter_mut().find(|part| part.id == 31) {
+            // Entries over several lines are there once for each.
+            let mut entries: Vec<&str> = log.visible.iter().map(|entry| &**entry).collect();
+            entries.dedup();
+            output.value = entries.join("\n");
+        }
+        let name = if is_chat { "Ask local model" } else { "JavaScript or :help" };
+        parts.insert(0, Part::field(0, name, &pane.field, field(w, h), corner, room.scale));
+        parts
+    }
+
     pub(in crate::browser) fn picking_element(&self) -> bool {
         self.devtools.as_ref().is_some_and(|p| p.picking) && self.tabs.devtools_width() > 0
     }
@@ -487,6 +546,7 @@ impl Browser {
             || self.printing.is_some()
             || self.import.is_some()
             || self.shown_password_window().is_some()
+            || self.shown_passkey_window().is_some()
             || overlay(&mut self.overlays, &self.tabs).is_some()
         {
             return false;
@@ -499,11 +559,10 @@ impl Browser {
                 self.inspect_at(self.tabs.on_page(self.cursor));
                 return true;
             }
-            let panel = self.devtools.as_mut().unwrap();
-            if panel.focused {
-                panel.blur();
+            if self.devtools.as_ref().is_some_and(|panel| panel.focused) {
+                self.blur_dock();
                 if let Some(page) = self.tabs.page() {
-                    page.set_focused(!self.is_address_focused);
+                    page.set_focused(!self.is_address_focused && self.focus.is_none());
                 }
                 self.update_ime();
                 self.window.request_redraw();
@@ -527,30 +586,18 @@ impl Browser {
         let y = (self.cursor.y as f64 - room.top) / room.scale;
         let p = self.devtools.as_mut().unwrap();
         p.focused = true;
-        if y < 40. || y >= 76. {
-            p.picking = false;
-        }
         p.dirty = true;
+        self.window.request_redraw();
+        if self.press_dock() {
+            self.update_ime();
+            return true;
+        }
+        let p = self.devtools.as_mut().unwrap();
+        let is_chat = p.front == Front::Chat;
         p.pane().log.0.borrow_mut().copied = false;
         let mut run = None;
-        if y < 40. {
-            if x > w - 40. {
-                self.toggle_devtools();
-                return true;
-            }
-            if x > w - 100. && w > 302. {
-                if p.chatting {
-                    p.chat = Default::default();
-                    p.dialog = Default::default();
-                } else {
-                    p.console.clear_output();
-                    self.tabs.console.replace(Some(p.console.log.clone()));
-                }
-            } else if x < 200. {
-                p.chatting = x >= 106.;
-            }
-        } else if y < 76. {
-            if p.chatting {
+        if y < 76. {
+            if is_chat {
                 if x < 150. {
                     if p.chat.attachment.take().is_none() {
                         p.chat.attachment = p.console.log.0.borrow().result.clone();
@@ -564,11 +611,15 @@ impl Browser {
                         p.console
                             .log
                             .add(Kind::Hint, &format!("Review before running\n{command}"));
-                        p.chatting = false;
+                        p.front = Front::Console;
+                    } else {
+                        p.chat = Default::default();
+                        p.dialog = Default::default();
                     }
                 }
             } else if x < 90. {
-                p.picking = !p.picking;
+                self.start_picking();
+                return true;
             } else if x < 180. {
                 run = Some(":overflow");
             } else if x < 250. {
@@ -580,9 +631,12 @@ impl Browser {
                     log.copied = true;
                 }
             }
-        } else if !p.chatting && y < 107. {
+        } else if !is_chat && y < 107. && x > w - 116. && x <= w - 68. {
+            p.console.clear_output();
+            self.tabs.console.replace(Some(p.console.log.clone()));
+        } else if !is_chat && y < 107. {
             let mut log = p.console.log.0.borrow_mut();
-            if x > w - 78. {
+            if x > w - 68. {
                 log.paused = !log.paused;
             } else if x < 219. {
                 log.filter = if x < 67. {
@@ -599,7 +653,7 @@ impl Browser {
                 self.submit_devtools();
                 return true;
             } else if field(w, h).contains((x, y)) {
-                let pane = if p.chatting {
+                let pane = if is_chat {
                     &mut p.dialog
                 } else {
                     &mut p.console
@@ -608,14 +662,14 @@ impl Browser {
                     field_position(&mut p.fonts, &pane.field, field(w, h), true, room.scale, x);
                 pane.field.move_to(pos, self.modifiers.shift_key());
             }
-        } else if !p.chatting
+        } else if !is_chat
             && p.console.log.0.borrow().entries.is_empty()
             && y >= 154.
             && let Some((example, _)) = EXAMPLES.get(((y - 154.) / 34.) as usize)
         {
             run = Some(*example);
         } else {
-            let top = if p.chatting { 85. } else { TOP };
+            let top = if is_chat { 85. } else { TOP };
             let mut log = p.pane().log.0.borrow_mut();
             if y >= top
                 && let Some(text) = log.visible.get(((y - top) / ROW) as usize)

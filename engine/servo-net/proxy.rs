@@ -23,6 +23,7 @@ use base64::prelude::BASE64_STANDARD;
 use http::HeaderValue;
 use hyper_util::client::legacy::connect::{Connected, Connection};
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use rustls_pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
@@ -42,7 +43,7 @@ const REST: Duration = Duration::from_secs(5 * 60);
 /// The longest answer that a proxy may give before the connection is there.
 const LONGEST_ANSWER: usize = 16 * 1024;
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub enum Kind {
     Http,
     /// The connection to the proxy itself is encrypted.
@@ -52,7 +53,7 @@ pub enum Kind {
 }
 
 /// A proxy.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct Server {
     pub kind: Kind,
     /// Without brackets around an IPv6 address.
@@ -145,7 +146,7 @@ fn split_port(text: &str) -> (&str, Option<&str>) {
     }
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub enum Route {
     Direct,
     Through(Server),
@@ -282,13 +283,13 @@ pub(crate) fn in_order(routes: &Routes) -> Vec<Route> {
 }
 
 /// Why a proxy did not lead to the site.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Failure {
     pub server: Server,
     pub reason: Reason,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub enum Reason {
     /// The proxy itself cannot be reached.
     Unreachable,
@@ -352,6 +353,14 @@ pub(crate) fn note_failure(failure: &Failure) {
     {
         chooser.failed(&failure.server);
     }
+}
+
+/// The same, and lets the others go first for a while if it could not be reached.
+pub(crate) fn remember_failure(failure: &Failure) {
+    if failure.reason == Reason::Unreachable {
+        FAILED.lock().insert(failure.server.clone(), Instant::now());
+    }
+    note_failure(failure);
 }
 
 /// A connection to a site or to a proxy.
@@ -451,14 +460,52 @@ pub(crate) async fn connect(
     takes_requests: bool,
     tls_config: &TlsConfig,
 ) -> Result<ProxyStream, Failure> {
-    let fail = |reason| Failure {
-        server: server.clone(),
-        reason,
+    let result = match reach(server).await {
+        Ok(stream) => {
+            let known = credentials(server);
+            pass_through(server, stream, (host, port), takes_requests, tls_config, known).await
+        },
+        Err(failure) => Err(failure),
     };
+    if matches!(&result, Err(failure) if failure.reason == Reason::Unreachable) {
+        FAILED.lock().insert(server.clone(), Instant::now());
+    }
+    result
+}
+
+/// Connects to a proxy itself.
+pub(crate) async fn reach(server: &Server) -> Result<TcpStream, Failure> {
     let reach = async {
         // Whoever has set the proxy has chosen where it is, so it may be in the local network.
         let stream = TcpStream::connect((&*server.host, server.port)).await?;
         stream.set_nodelay(true)?;
+        Ok::<_, io::Error>(stream)
+    };
+    let limit = Duration::from_secs(servo_config::pref!(network_connection_timeout));
+    let Ok(Ok(stream)) = timeout(limit, reach).await else {
+        return Err(Failure {
+            server: server.clone(),
+            reason: Reason::Unreachable,
+        });
+    };
+    FAILED.lock().remove(server);
+    Ok(stream)
+}
+
+/// Agrees with a proxy on the way to a site, over a connection to it.
+pub(crate) async fn pass_through(
+    server: &Server,
+    stream: TcpStream,
+    (host, port): (&str, u16),
+    takes_requests: bool,
+    tls_config: &TlsConfig,
+    known: Option<Credentials>,
+) -> Result<ProxyStream, Failure> {
+    let fail = |reason| Failure {
+        server: server.clone(),
+        reason,
+    };
+    let encrypt = async {
         if server.kind != Kind::Https {
             return Ok(Inner::Plain(stream));
         }
@@ -470,20 +517,15 @@ pub(crate) async fn connect(
         Ok::<_, io::Error>(Inner::Encrypted(Box::new(stream)))
     };
     let limit = Duration::from_secs(servo_config::pref!(network_connection_timeout));
-    let inner = match timeout(limit, reach).await {
+    let inner = match timeout(limit, encrypt).await {
         Ok(Ok(inner)) => inner,
-        _ => {
-            FAILED.lock().insert(server.clone(), Instant::now());
-            return Err(fail(Reason::Unreachable));
-        },
+        _ => return Err(fail(Reason::Unreachable)),
     };
-    FAILED.lock().remove(server);
     let mut stream = ProxyStream { inner, taker: None };
     if takes_requests && server.takes_requests() {
         stream.taker = Some(server.clone());
         return Ok(stream);
     }
-    let known = credentials(server);
     let agree = async {
         match server.kind {
             Kind::Http | Kind::Https => tunnel(&mut stream, host, port, known.as_ref()).await,

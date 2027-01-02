@@ -33,8 +33,10 @@ def before():
     changed = {path for path in built.keys() | now.keys() if built.get(path) != now.get(path)}
     # Build scripts can watch whole folders.
     folders = {parent for path in changed for parent in Path(path).parents}
+    # Windows cannot do it for links, and Git writes ordinary files there instead of them.
+    follows = os.utime not in os.supports_follow_symlinks
     for path in now.keys() - changed:
-        os.utime(path, (OLD, OLD), follow_symlinks=False)
+        os.utime(path, (OLD, OLD), follow_symlinks=follows)
     for folder in {parent for path in now for parent in Path(path).parents} - folders:
         os.utime(folder, (OLD, OLD))
     print(f"{len(changed)} of {len(now)} files have changed")

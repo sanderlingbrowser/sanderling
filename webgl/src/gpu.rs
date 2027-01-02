@@ -150,14 +150,19 @@ impl Gpu {
         device.on_uncaptured_error(Arc::new(|error| log::error!("WebGL: {error}")));
         let exporter = sanderling_picture::Exporter::new(&device, &queue);
         let pipeline_cache = features.contains(wgpu::Features::PIPELINE_CACHE).then(|| {
+            let data = kept::take();
             let descriptor = wgpu::PipelineCacheDescriptor {
                 label: None,
-                data: None,
+                data: data.as_deref(),
                 fallback: true,
             };
-            // SAFETY: there is no data that could be wrong.
+            // SAFETY: it comes from `get_data`, and is left out if another graphics card or driver
+            // has made it.
             unsafe { device.create_pipeline_cache(&descriptor) }
         });
+        if let Some(cache) = &pipeline_cache {
+            kept::keep(cache.clone());
+        }
         Ok(Rc::new(Self {
             pipeline_cache,
             helpers: Helpers::new(),
@@ -587,4 +592,72 @@ impl Recorder {
 fn encoder(gpu: &Gpu, label: &str) -> wgpu::CommandEncoder {
     gpu.device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) })
+}
+
+/// What the driver has made of the shaders of pages, for the next start. Drivers keep it in files of
+/// their own, but not where they cannot write any.
+pub mod kept {
+    use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    /// Pages make many pipelines one after another. It takes a while to get all of them.
+    const PAUSE: Duration = Duration::from_secs(1);
+    const LONGEST_PAUSE: Duration = Duration::from_secs(20);
+
+    static BEFORE: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+    static CACHE: Mutex<Option<wgpu::PipelineCache>> = Mutex::new(None);
+    static MADE: OnceLock<mpsc::Sender<()>> = OnceLock::new();
+
+    fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
+        value.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// For the next [`super::Gpu`]. `keep` hears what there is after new pipelines were made. Until
+    /// this is called, nothing is kept.
+    pub fn start(before: Option<Vec<u8>>, keep: impl Fn(&[u8]) + Send + 'static) {
+        let mut last = before.clone().unwrap_or_default();
+        *lock(&BEFORE) = before;
+        let (sender, made) = mpsc::channel();
+        if MADE.set(sender).is_err() {
+            return;
+        }
+        let follow = move || {
+            while made.recv().is_ok() {
+                let start = Instant::now();
+                while start.elapsed() < LONGEST_PAUSE && made.recv_timeout(PAUSE).is_ok() {}
+                let cache = lock(&CACHE).clone();
+                let Some(data) = cache.and_then(|cache| cache.get_data()) else {
+                    continue;
+                };
+                if data != last {
+                    keep(&data);
+                    last = data;
+                }
+            }
+        };
+        if let Err(error) = thread::Builder::new()
+            .name("KeptShaders".to_owned())
+            .spawn(follow)
+        {
+            log::warn!("WebGL: shaders are not kept: {error}");
+        }
+    }
+
+    pub(super) fn take() -> Option<Vec<u8>> {
+        lock(&BEFORE).take()
+    }
+
+    pub(super) fn keep(cache: wgpu::PipelineCache) {
+        if MADE.get().is_some() {
+            *lock(&CACHE) = Some(cache);
+        }
+    }
+
+    /// There is a new pipeline.
+    pub(crate) fn made() {
+        if let Some(made) = MADE.get() {
+            let _ = made.send(());
+        }
+    }
 }

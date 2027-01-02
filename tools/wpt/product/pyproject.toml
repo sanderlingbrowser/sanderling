@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sanderling-wpt-product"
+version = "0.1.0"
+description = "Lets the runner of the web platform tests start Sanderling"
+
+[project.entry-points."wptrunner.products"]
+sanderling = "sanderling_wpt_product:product"
+
+[tool.setuptools]
+py-modules = ["sanderling_wpt_product"]

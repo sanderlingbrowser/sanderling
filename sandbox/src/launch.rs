@@ -58,6 +58,38 @@ impl Default for Policy {
     }
 }
 
+impl Policy {
+    /// For a process with the decoders of the system. It finds them in the registry, and uses the
+    /// graphics card, which is reached through the same part of the kernel that draws windows. This
+    /// is what Windows gives to a video player from its store, without any capability: no network,
+    /// none of the user's files.
+    pub fn for_decoders() -> Self {
+        Self {
+            confined: true,
+            less_privileged: false,
+            no_window_system: false,
+        }
+    }
+}
+
+impl Policy {
+    /// For the process with WebGL. It finds the driver of the graphics card in the registry, and
+    /// talks to it through the part of the kernel that also draws windows.
+    pub fn for_graphics() -> Self {
+        Self::for_decoders()
+    }
+
+    /// For the process that reads what servers send. It finds out from the registry how to use a
+    /// socket that it is given. Without any capability, it cannot connect one to anything.
+    pub fn for_network() -> Self {
+        Self {
+            confined: true,
+            less_privileged: false,
+            no_window_system: true,
+        }
+    }
+}
+
 // From winbase.h. All of them are ALWAYS_ON.
 const DEP: u64 = 1;
 const HEAP_TERMINATE: u64 = 1 << 12;

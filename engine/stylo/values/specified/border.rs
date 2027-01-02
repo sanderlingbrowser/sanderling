@@ -184,11 +184,16 @@ impl ToComputedValue for LineWidth {
 
     #[inline]
     fn to_computed_value(&self, context: &Context) -> Self::ComputedValue {
+        // Sanderling: these grow with the CSS property zoom, as lengths do.
+        let zoomed = |px| {
+            let length = crate::values::computed::Length::new(px);
+            Au::from_f32_px(length.zoom(context.builder.effective_zoom).px())
+        };
         match *self {
             // https://drafts.csswg.org/css-backgrounds-3/#line-width
-            Self::Thin => Au::from_px(1),
-            Self::Medium => Au::from_px(3),
-            Self::Thick => Au::from_px(5),
+            Self::Thin => zoomed(1.),
+            Self::Medium => zoomed(3.),
+            Self::Thick => zoomed(5.),
             Self::Length(ref length) => Au::from_f32_px(length.to_computed_value(context).px()),
         }
     }

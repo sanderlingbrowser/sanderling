@@ -12,31 +12,19 @@ use app_units::{Au, MAX_AU};
 use malloc_size_of_derive::MallocSizeOf;
 use style::Zero;
 use style::logical_geometry::LogicalAxis;
+use style::properties::longhands::box_sizing::computed_value::T as BoxSizing;
+use style::values::computed::length::CalcSize;
 use style::values::computed::{
     LengthPercentage, MaxSize as StyleMaxSize, Percentage, Size as StyleSize,
 };
+use style::values::generics::ClampToNonNegative;
+use style::values::generics::length::CalcSizeBasis;
 
 use crate::containing_block::{ConstraintSpace, IndefiniteContainingBlock};
 use crate::context::LayoutContext;
 use crate::geom::LogicalVec2;
 use crate::layout_box_base::LayoutBoxBase;
 use crate::style_ext::{AspectRatio, Clamp, ComputedValuesExt, ContentBoxSizesAndPBM, LayoutStyle};
-
-#[derive(PartialEq)]
-pub(crate) enum IntrinsicSizingMode {
-    /// Used to refer to a min-content contribution or max-content contribution.
-    /// This is the size that a box contributes to its containing block’s min-content
-    /// or max-content size. Note this is based on the outer size of the box,
-    /// and takes into account the relevant sizing properties of the element.
-    /// <https://drafts.csswg.org/css-sizing-3/#contributions>
-    Contribution,
-    /// Used to refer to a min-content size or max-content size.
-    /// This is the size based on the contents of an element, without regard for its context.
-    /// Note this is usually based on the inner (content-box) size of the box,
-    /// and ignores the relevant sizing properties of the element.
-    /// <https://drafts.csswg.org/css-sizing-3/#intrinsic>
-    Size,
-}
 
 #[derive(Clone, Copy, Debug, Default, MallocSizeOf)]
 pub(crate) struct ContentSizes {
@@ -126,15 +114,25 @@ impl From<Au> for ContentSizes {
     }
 }
 
+/// Sanderling: the block size that follows from a preferred aspect ratio.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RatioDependentBlockSize {
+    pub size: Au,
+    /// See [`AspectRatio::grows_with_contents`].
+    pub grows_with_contents: bool,
+}
+
 /// Computes the block size imposed by a preferred aspect ratio given the used
 /// inline size of the box.
 #[inline]
 pub(crate) fn compute_ratio_dependent_block_size(
     preferred_aspect_ratio: Option<AspectRatio>,
     inline_size: Au,
-) -> Option<Au> {
-    preferred_aspect_ratio
-        .map(|ratio| ratio.compute_dependent_size(LogicalAxis::Block, inline_size))
+) -> Option<RatioDependentBlockSize> {
+    preferred_aspect_ratio.map(|ratio| RatioDependentBlockSize {
+        size: ratio.compute_dependent_size(LogicalAxis::Block, inline_size),
+        grows_with_contents: ratio.grows_with_contents,
+    })
 }
 
 /// Added for Sanderling: where a box with a preferred aspect ratio gets its inline size from when it
@@ -246,6 +244,7 @@ pub(crate) fn outer_inline(
                 ConstraintSpace::new_quirky(block_size, style, aspect_ratio)
             } else {
                 ConstraintSpace::new(block_size, style, aspect_ratio)
+                    .with_available_block_size(block_stretch_size.into())
             }
         } else {
             // Even if the size doesn't directly depend on block constraints, since this box
@@ -287,25 +286,34 @@ pub(crate) fn outer_inline(
                 let size = content_size.sizes.shrink_to_fit(size);
                 (size, size, content_size.depends_on_block_constraints)
             },
+            Size::StretchFunction(_) => unreachable!("Should have become numeric"),
             Size::Stretch => return stretch_values,
             Size::QuirkyStretch => unreachable!("Quirky stretch can't be an inline size"),
+            Size::CalcSize { .. } => unreachable!("Should have been split"),
         })
     };
+    let (preferred_size, calculate_preferred) = content_box_sizes.inline.preferred.split_calc_size();
+    let (min_size, calculate_min) = content_box_sizes.inline.min.split_calc_size();
+    let (max_size, calculate_max) = content_box_sizes.inline.max.split_calc_size();
     let (mut preferred_min_content, preferred_max_content, preferred_depends_on_block_constraints) =
-        resolve_non_initial(content_box_sizes.inline.preferred, None)
+        resolve_non_initial(preferred_size, None)
             .unwrap_or_else(|| resolve_non_initial(Size::FitContent, None).unwrap());
+    preferred_min_content = calculate_preferred(preferred_min_content);
+    let preferred_max_content = calculate_preferred(preferred_max_content);
     let (mut min_min_content, mut min_max_content, mut min_depends_on_block_constraints) =
-        resolve_non_initial(
-            content_box_sizes.inline.min,
-            Some((Au::zero(), Au::zero(), false)),
-        )
-        .unwrap_or((auto_minimum.inline, auto_minimum.inline, false));
+        resolve_non_initial(min_size, Some((Au::zero(), Au::zero(), false))).unwrap_or((
+            auto_minimum.inline,
+            auto_minimum.inline,
+            false,
+        ));
+    min_min_content = calculate_min(min_min_content);
+    min_max_content = calculate_min(min_max_content);
     let (mut max_min_content, max_max_content, max_depends_on_block_constraints) =
-        resolve_non_initial(content_box_sizes.inline.max, None)
+        resolve_non_initial(max_size, None)
             .map(|(min_content, max_content, depends_on_block_constraints)| {
                 (
-                    Some(min_content),
-                    Some(max_content),
+                    Some(calculate_max(min_content)),
+                    Some(calculate_max(max_content)),
                     depends_on_block_constraints,
                 )
             })
@@ -375,6 +383,12 @@ pub(crate) trait ComputeInlineContentSizes {
         constraint_space: &ConstraintSpace,
     ) -> InlineContentSizesResult;
 
+    /// Sanderling: whether finding the sizes lays out what is in the box. Its parts then no longer
+    /// have the places of an earlier layout of the box.
+    fn lays_out_contents_for_sizes(&self) -> bool {
+        false
+    }
+
     /// Returns the same result as [`Self::compute_inline_content_sizes()`], but adjusted
     /// to floor the max-content size by the min-content size.
     /// This is being discussed in <https://github.com/w3c/csswg-drafts/issues/12076>.
@@ -407,6 +421,10 @@ pub(crate) enum Size<T> {
     FitContent,
     /// <https://drafts.csswg.org/css-sizing-3/#funcdef-width-fit-content>
     FitContentFunction(T),
+    /// Sanderling: the size of the margin box. Once the margins are known, this becomes numeric, see
+    /// [`Size::resolve_stretch_function`].
+    /// <https://drafts.csswg.org/css-sizing-4/#funcdef-width-stretch>
+    StretchFunction(T),
     /// <https://drafts.csswg.org/css-sizing-4/#valdef-width-stretch>
     Stretch,
     /// Represents the special stretching behavior of `<html>` and `<body>`
@@ -418,6 +436,13 @@ pub(crate) enum Size<T> {
     /// Represents a numeric `<length-percentage>`, but resolved as a `T`.
     /// <https://drafts.csswg.org/css-sizing/#valdef-width-length-percentage-0>
     Numeric(T),
+    /// Sanderling: `calc-size()`. The basis is never `any`, that is numeric.
+    /// <https://drafts.csswg.org/css-values-5/#calc-size>
+    CalcSize {
+        basis: CalcSizeBasis,
+        factor: f32,
+        offset: T,
+    },
 }
 
 impl<T: Copy> Copy for Size<T> {}
@@ -433,6 +458,19 @@ impl<T> Size<T> {
     #[inline]
     pub(crate) fn is_initial(&self) -> bool {
         matches!(self, Self::Initial)
+    }
+
+    /// Whether this is the initial value, or a `calc-size()` based on it.
+    #[inline]
+    pub(crate) fn computes_to_auto(&self) -> bool {
+        matches!(
+            self,
+            Self::Initial |
+                Self::CalcSize {
+                    basis: CalcSizeBasis::Auto,
+                    ..
+                }
+        )
     }
 }
 
@@ -453,10 +491,31 @@ impl<T: Clone> Size<T> {
             Size::MaxContent => Size::MaxContent,
             Size::FitContent => Size::FitContent,
             Size::FitContentFunction(size) => Size::FitContentFunction(f(size.clone())),
+            Size::StretchFunction(size) => Size::StretchFunction(f(size.clone())),
             Size::Stretch => Size::Stretch,
             Size::QuirkyStretch => Size::QuirkyStretch,
             Size::Numeric(numeric) => Size::Numeric(f(numeric.clone())),
+            Size::CalcSize {
+                basis,
+                factor,
+                offset,
+            } => Size::CalcSize {
+                basis: *basis,
+                factor: *factor,
+                offset: f(offset.clone()),
+            },
         }
+    }
+}
+
+fn calc_size(calc: &CalcSize) -> Size<LengthPercentage> {
+    match calc.basis {
+        CalcSizeBasis::Any => Size::Numeric(calc.offset.clone().clamp_to_non_negative()),
+        basis => Size::CalcSize {
+            basis,
+            factor: calc.factor,
+            offset: calc.offset.clone(),
+        },
     }
 }
 
@@ -469,9 +528,12 @@ impl From<&StyleSize> for Size<LengthPercentage> {
             StyleSize::MaxContent => Size::MaxContent,
             StyleSize::FitContent => Size::FitContent,
             StyleSize::FitContentFunction(lp) => Size::FitContentFunction(lp.0.clone()),
+            StyleSize::StretchFunction(lp) => Size::StretchFunction(lp.0.clone()),
             StyleSize::Stretch | StyleSize::WebkitFillAvailable => Size::Stretch,
+            StyleSize::CalcSize(calc) => calc_size(calc),
+            // Changed for Sanderling: `anchor_positioning` replaces these before the layout.
             StyleSize::AnchorSizeFunction(_) | StyleSize::AnchorContainingCalcFunction(_) => {
-                unreachable!("anchor-size() should be disabled")
+                Size::Initial
             },
         }
     }
@@ -486,9 +548,12 @@ impl From<&StyleMaxSize> for Size<LengthPercentage> {
             StyleMaxSize::MaxContent => Size::MaxContent,
             StyleMaxSize::FitContent => Size::FitContent,
             StyleMaxSize::FitContentFunction(lp) => Size::FitContentFunction(lp.0.clone()),
+            StyleMaxSize::StretchFunction(lp) => Size::StretchFunction(lp.0.clone()),
             StyleMaxSize::Stretch | StyleMaxSize::WebkitFillAvailable => Size::Stretch,
+            StyleMaxSize::CalcSize(calc) => calc_size(calc),
+            // Changed for Sanderling: `anchor_positioning` replaces these before the layout.
             StyleMaxSize::AnchorSizeFunction(_) | StyleMaxSize::AnchorContainingCalcFunction(_) => {
-                unreachable!("anchor-size() should be disabled")
+                Size::Initial
             },
         }
     }
@@ -511,11 +576,18 @@ impl Size<LengthPercentage> {
             Size::Numeric(numeric) => numeric
                 .maybe_to_used_value(basis)
                 .map_or(Size::Initial, Size::Numeric),
+            Size::StretchFunction(numeric) => numeric
+                .maybe_to_used_value(basis)
+                .map_or(Size::Initial, Size::StretchFunction),
             Size::FitContentFunction(numeric) => {
                 // Under discussion in https://github.com/w3c/csswg-drafts/issues/11805
                 numeric
                     .maybe_to_used_value(basis)
                     .map_or(Size::FitContent, Size::FitContentFunction)
+            },
+            // Percentages in the sum are zero if they are cyclic.
+            Size::CalcSize { .. } => {
+                self.map(|offset| offset.to_used_value(basis.unwrap_or_default()))
             },
             _ => self.map(|_| unreachable!("This shouldn't be called for keywords")),
         }
@@ -531,11 +603,18 @@ impl Size<LengthPercentage> {
             Size::Numeric(numeric) => numeric
                 .maybe_to_used_value(basis)
                 .map_or(Size::Initial, Size::Numeric),
+            Size::StretchFunction(numeric) => numeric
+                .maybe_to_used_value(basis)
+                .map_or(Size::Initial, Size::StretchFunction),
             Size::FitContentFunction(numeric) => {
                 // Under discussion in https://github.com/w3c/csswg-drafts/issues/11805
                 numeric
                     .maybe_to_used_value(basis)
                     .map_or(Size::MaxContent, Size::FitContentFunction)
+            },
+            // Percentages in the sum are zero if they are cyclic.
+            Size::CalcSize { .. } => {
+                self.map(|offset| offset.to_used_value(basis.unwrap_or_default()))
             },
             _ => self.map(|_| unreachable!("This shouldn't be called for keywords")),
         }
@@ -555,6 +634,77 @@ impl LogicalVec2<Size<LengthPercentage>> {
 }
 
 impl Size<Au> {
+    /// Added for Sanderling: takes the margins, the padding and the border off the size in
+    /// `stretch()`. What remains is the size of the content box, or, with `box-sizing: border-box`,
+    /// that of the border box, as for all other numbers.
+    #[inline]
+    pub(crate) fn resolve_stretch_function(
+        self,
+        box_sizing: BoxSizing,
+        margin_sum: Au,
+        padding_border_sum: Au,
+    ) -> Self {
+        let size = match self {
+            Self::StretchFunction(size) => size,
+            // `size` is that of the border box, but only the content box is calculated from here on.
+            Self::CalcSize {
+                basis,
+                factor,
+                offset,
+            } if box_sizing == BoxSizing::BorderBox => {
+                return Self::CalcSize {
+                    basis,
+                    factor,
+                    offset: offset + padding_border_sum.scale_by(factor - 1.),
+                };
+            },
+            _ => return self,
+        };
+        let border_box_size = (size - margin_sum).max(padding_border_sum);
+        Self::Numeric(match box_sizing {
+            BoxSizing::ContentBox => border_box_size - padding_border_sum,
+            BoxSizing::BorderBox => border_box_size,
+        })
+    }
+
+    /// Added for Sanderling: like [`Size::map`], for changes from the border box to the content box.
+    /// [`Size::resolve_stretch_function`] has already done that for `calc-size()`.
+    #[inline]
+    pub(crate) fn map_to_content_box(&self, f: impl FnOnce(Au) -> Au) -> Self {
+        match self {
+            Self::CalcSize { .. } => *self,
+            _ => self.map(f),
+        }
+    }
+
+    /// Added for Sanderling: the basis of a `calc-size()`, or the size itself, and what is to be done
+    /// with the length of that.
+    #[inline]
+    pub(crate) fn split_calc_size(self) -> (Self, impl Fn(Au) -> Au + Copy) {
+        let (basis, scale) = match self {
+            Self::CalcSize {
+                basis,
+                factor,
+                offset,
+            } => (
+                match basis {
+                    CalcSizeBasis::Auto => Self::Initial,
+                    CalcSizeBasis::MaxContent => Self::MaxContent,
+                    CalcSizeBasis::MinContent => Self::MinContent,
+                    CalcSizeBasis::FitContent => Self::FitContent,
+                    CalcSizeBasis::Stretch => Self::Stretch,
+                    CalcSizeBasis::Any => unreachable!("Should be numeric"),
+                },
+                Some((factor, offset)),
+            ),
+            size => (size, None),
+        };
+        (basis, move |length: Au| match scale {
+            Some((factor, offset)) => Au::zero().max(length.scale_by(factor) + offset),
+            None => length,
+        })
+    }
+
     /// Resolves a preferred size into a numerical value.
     /// <https://www.w3.org/TR/css-sizing-3/#preferred-size-properties>
     #[inline]
@@ -579,7 +729,11 @@ impl Size<Au> {
             Self::QuirkyStretch => stretch_size
                 .unwrap_or_else(|| content_size.max_content)
                 .max(content_size.min_content),
-            Self::Numeric(numeric) => *numeric,
+            Self::Numeric(numeric) | Self::StretchFunction(numeric) => *numeric,
+            Self::CalcSize { .. } => {
+                let (basis, calculate) = self.split_calc_size();
+                calculate(basis.resolve_for_preferred(automatic_size, stretch_size, content_size))
+            },
         }
     }
 
@@ -593,16 +747,18 @@ impl Size<Au> {
         content_size: &LazyCell<ContentSizes, F>,
         is_table: bool,
     ) -> Au {
-        let result = match self {
+        let (size, calculate) = self.split_calc_size();
+        let result = calculate(match size {
             Self::Initial => get_automatic_minimum_size(),
             Self::MinContent => content_size.min_content,
             Self::MaxContent => content_size.max_content,
-            Self::FitContentFunction(size) => content_size.shrink_to_fit(*size),
+            Self::FitContentFunction(size) => content_size.shrink_to_fit(size),
             Self::FitContent => content_size.shrink_to_fit(stretch_size.unwrap_or_default()),
             Self::Stretch => stretch_size.unwrap_or_default(),
             Self::QuirkyStretch => unreachable!("Quirky stretch can't be a min size"),
-            Self::Numeric(numeric) => *numeric,
-        };
+            Self::Numeric(numeric) | Self::StretchFunction(numeric) => numeric,
+            Self::CalcSize { .. } => unreachable!("Should have been split"),
+        });
         if is_table {
             // In addition to the specified minimum, the inline size of a table is forced to be
             // at least as big as its min-content size.
@@ -626,16 +782,18 @@ impl Size<Au> {
         stretch_size: Option<Au>,
         content_size: &LazyCell<ContentSizes, F>,
     ) -> Option<Au> {
-        Some(match self {
+        let (size, calculate) = self.split_calc_size();
+        Some(calculate(match size {
             Self::Initial => return None,
             Self::MinContent => content_size.min_content,
             Self::MaxContent => content_size.max_content,
-            Self::FitContentFunction(size) => content_size.shrink_to_fit(*size),
+            Self::FitContentFunction(size) => content_size.shrink_to_fit(size),
             Self::FitContent => content_size.shrink_to_fit(stretch_size.unwrap_or(MAX_AU)),
-            Self::Stretch => return stretch_size,
+            Self::Stretch => stretch_size?,
             Self::QuirkyStretch => unreachable!("Quirky stretch can't be a max size"),
-            Self::Numeric(numeric) => *numeric,
-        })
+            Self::Numeric(numeric) | Self::StretchFunction(numeric) => numeric,
+            Self::CalcSize { .. } => unreachable!("Should have been split"),
+        }))
     }
 
     /// Tries to resolve an extrinsic size into a numerical value.
@@ -656,7 +814,11 @@ impl Size<Au> {
             Self::FitContent |
             Self::FitContentFunction(_) => None,
             Self::Stretch | Self::QuirkyStretch => stretch_size,
-            Self::Numeric(numeric) => Some(*numeric),
+            Self::Numeric(numeric) | Self::StretchFunction(numeric) => Some(*numeric),
+            Self::CalcSize { .. } => {
+                let (basis, calculate) = self.split_calc_size();
+                basis.maybe_resolve_extrinsic(stretch_size).map(calculate)
+            },
         }
     }
 }
@@ -759,12 +921,43 @@ impl Sizes {
         stretch_size: Option<Au>,
         get_content_size: impl FnOnce() -> ContentSizes,
         is_table: bool,
-        get_ratio_dependent_block_size: impl FnOnce() -> Option<Au>,
+        get_ratio_dependent_block_size: impl FnOnce() -> Option<RatioDependentBlockSize>,
     ) -> Au {
-        let get_content_size = || match get_ratio_dependent_block_size() {
-            // FIXME: This ignores the automatic content-based minimum size.
-            Some(size) if axis == LogicalAxis::Block => ContentSizes::from(size),
-            _ => get_content_size(),
+        let ratio_dependent_block_size = match axis {
+            LogicalAxis::Block => get_ratio_dependent_block_size(),
+            LogicalAxis::Inline => None,
+        };
+        // Changed for Sanderling: the box has room for its contents, up to its greatest size.
+        if let Some(RatioDependentBlockSize {
+            size,
+            grows_with_contents: true,
+        }) = ratio_dependent_block_size &&
+            self.min.is_initial() &&
+            !is_table
+        {
+            let preferred = if self.preferred.is_initial() {
+                &automatic_size
+            } else {
+                &self.preferred
+            };
+            let follows_ratio = !matches!(preferred, Size::Numeric(_)) &&
+                (stretch_size.is_none() ||
+                    !matches!(preferred, Size::Stretch | Size::QuirkyStretch));
+            if follows_ratio {
+                let (preferred, min, max) = self.resolve_each(
+                    automatic_size,
+                    get_automatic_minimum_size,
+                    stretch_size,
+                    || size.into(),
+                    is_table,
+                );
+                let min = min.max(get_content_size().max_content.clamp_below_max(max));
+                return preferred.clamp_between_extremums(min, max);
+            }
+        }
+        let get_content_size = || match ratio_dependent_block_size {
+            Some(ratio_dependent) => ContentSizes::from(ratio_dependent.size),
+            None => get_content_size(),
         };
         if is_table && axis == LogicalAxis::Block {
             // The intrinsic block size of a table already takes sizing properties into account,
@@ -848,6 +1041,11 @@ impl Sizes {
         (
             if self.preferred.is_initial() {
                 automatic_size.maybe_resolve_extrinsic(stretch_size)
+            } else if self.preferred.computes_to_auto() {
+                let (_, calculate) = self.preferred.split_calc_size();
+                automatic_size
+                    .maybe_resolve_extrinsic(stretch_size)
+                    .map(calculate)
             } else {
                 self.preferred.maybe_resolve_extrinsic(stretch_size)
             },
@@ -866,7 +1064,7 @@ struct LazySizeData<'a> {
     get_automatic_minimum_size: fn() -> Au,
     stretch_size: Option<Au>,
     is_table: bool,
-    ratio_dependent_block_size: Option<Au>,
+    ratio_dependent_block_size: Option<RatioDependentBlockSize>,
 }
 
 /// Represents a size that can't be fully resolved until the intrinsic size
@@ -885,7 +1083,7 @@ impl<'a> LazySize<'a> {
         get_automatic_minimum_size: fn() -> Au,
         stretch_size: Option<Au>,
         is_table: bool,
-        ratio_dependent_block_size: Option<Au>,
+        ratio_dependent_block_size: Option<RatioDependentBlockSize>,
     ) -> Self {
         Self {
             result: OnceCell::new(),
@@ -952,5 +1150,46 @@ impl From<Au> for LazySize<'_> {
         let result = OnceCell::new();
         result.set(value).unwrap();
         LazySize { result, data: None }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calc_size_of_the_border_box() {
+        let px = Au::from_px;
+        let size = Size::CalcSize {
+            basis: CalcSizeBasis::MaxContent,
+            factor: 0.5,
+            offset: px(10),
+        };
+        let resolve = |box_sizing| {
+            size.resolve_stretch_function(box_sizing, px(0), px(20))
+                .resolve_for_preferred(
+                    Size::FitContent,
+                    None,
+                    &LazyCell::new(|| ContentSizes::from(px(100))),
+                )
+        };
+        assert_eq!(resolve(BoxSizing::ContentBox), px(60));
+        // The border box is 120px wide, half of that and 10px are 70px.
+        assert_eq!(resolve(BoxSizing::BorderBox), px(50));
+    }
+
+    #[test]
+    fn stretch_function_takes_margins_padding_and_border_off() {
+        let px = Au::from_px;
+        let resolve = |size, box_sizing| {
+            Size::StretchFunction(px(size))
+                .resolve_stretch_function(box_sizing, px(20), px(10))
+                .to_numeric()
+        };
+        assert_eq!(resolve(100, BoxSizing::ContentBox), Some(px(70)));
+        assert_eq!(resolve(100, BoxSizing::BorderBox), Some(px(80)));
+        // The margins are larger than the size: nothing is left for the contents.
+        assert_eq!(resolve(10, BoxSizing::ContentBox), Some(px(0)));
+        assert_eq!(resolve(10, BoxSizing::BorderBox), Some(px(10)));
     }
 }

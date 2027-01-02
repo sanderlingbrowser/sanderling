@@ -13,6 +13,10 @@ interface WheelEvent : MouseEvent {
     readonly    attribute double         deltaY;
     readonly    attribute double         deltaZ;
     readonly    attribute unsigned long  deltaMode;
+    // Added for Sanderling: from before the standard, and still read by many pages.
+    readonly    attribute long           wheelDelta;
+    readonly    attribute long           wheelDeltaX;
+    readonly    attribute long           wheelDeltaY;
 };
 
 // https://w3c.github.io/pointerevents/#dom-wheeleventinit

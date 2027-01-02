@@ -18,7 +18,7 @@ region.workspace = true
 clear-cache.workspace = true
 sha2 = "0.10"
 
-[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
 [lints]

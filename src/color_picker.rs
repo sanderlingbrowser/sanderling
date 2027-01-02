@@ -9,6 +9,7 @@ use vello_cpu::color::PremulRgba8;
 use vello_cpu::kurbo::{Point, Rect};
 
 use crate::canvas::{Canvas, Color};
+use crate::parts::{Kind, Part as Piece};
 use crate::strip::{Colors, TEXT_SIZE, draw_field, rounded, scaled};
 use crate::text::Fonts;
 use crate::text_field::TextField;
@@ -20,6 +21,9 @@ const HUES: Rect = Rect::new(14.0, 154.0, 230.0, 168.0);
 const SAMPLE: Rect = Rect::new(14.0, 184.0, 46.0, 216.0);
 const FIELD: Rect = Rect::new(54.0, 184.0, 152.0, 216.0);
 const BUTTON: Rect = Rect::new(162.0, 184.0, 230.0, 216.0);
+
+/// The number of the text box.
+pub const FIELD_ID: usize = 2;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Part {
@@ -101,6 +105,33 @@ impl ColorPicker {
         };
         self.drag(point);
         BUTTON.contains(point)
+    }
+
+    /// The shades are 0 and the hues 1, then come the text box and the button.
+    pub fn pieces(&self, corner: Point, scale: f64) -> Vec<Piece> {
+        let shade = format!(
+            "{:.0}% strong, {:.0}% bright",
+            self.saturation * 100.0,
+            self.value * 100.0
+        );
+        vec![
+            Piece::new(0, Kind::Slider(self.saturation), "Shade", SHADES, corner, scale).with_value(&shade),
+            Piece::new(1, Kind::Slider(self.hue / 6.0), "Colour", HUES, corner, scale),
+            Piece::field(FIELD_ID, "Code of the colour", &self.field, FIELD, corner, scale),
+            Piece::new(3, Kind::Button, "OK", BUTTON, corner, scale),
+        ]
+    }
+
+    /// Moves the sign on the shades or on the hues by some steps to the right and up.
+    pub fn nudge(&mut self, id: usize, right: f64, up: f64) {
+        const STEP: f64 = 0.02;
+        if id == 0 {
+            self.saturation = (self.saturation + right * STEP).clamp(0.0, 1.0);
+            self.value = (self.value + up * STEP).clamp(0.0, 1.0);
+        } else {
+            self.hue = (self.hue + (right + up) * STEP * 6.0).clamp(0.0, 6.0);
+        }
+        self.write();
     }
 
     pub fn release(&mut self) {

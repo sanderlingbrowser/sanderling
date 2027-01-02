@@ -39,12 +39,13 @@ use net_traits::blob_url_store::{BlobTokenCommunicator, UrlWithBlobClaim};
 use net_traits::filemanager_thread::FileTokenCheck;
 use net_traits::http_status::HttpStatus;
 use net_traits::request::{
-    Destination, RedirectMode, Referrer, Request, RequestBuilder, RequestMode,
+    CredentialsMode, Destination, RedirectMode, Referrer, Request, RequestBuilder, RequestMode,
 };
 use net_traits::response::{CacheState, Response, ResponseBody, ResponseType};
 use net_traits::{
-    FetchTaskTarget, IncludeSubdomains, NetworkError, ReferrerPolicy, get_current_locale,
+    FetchMetadata, FetchTaskTarget, IncludeSubdomains, NetworkError, ReferrerPolicy, get_current_locale,
 };
+use parking_lot::Mutex;
 use servo_base::id::{TEST_PIPELINE_ID, TEST_WEBVIEW_ID};
 use servo_url::{ImmutableOrigin, ServoUrl};
 use tokio::sync::Mutex as TokioMutex;
@@ -1655,4 +1656,122 @@ fn test_fetch_request_intercepted() {
         STATUS_MESSAGE,
         "The status_message was not set correctly!"
     );
+}
+
+/// What a page's process gets of an answer.
+#[derive(Default)]
+struct PageProcess {
+    bytes: Arc<Mutex<Vec<u8>>>,
+}
+
+impl FetchTaskTarget for PageProcess {
+    fn process_request_body(&mut self, _: &Request) {}
+    fn process_response(&mut self, _: &Request, _: &Response) {}
+    fn process_response_chunk(&mut self, _: &Request, chunk: Bytes) {
+        self.bytes.lock().extend_from_slice(&chunk);
+    }
+    fn process_response_eof(&mut self, _: &Request, _: &Response) {}
+    fn process_csp_violations(&mut self, _: &Request, _: Vec<csp::Violation>) {}
+    fn process_response_length_hint(&mut self, _: &Request, _: usize) {}
+}
+
+/// Asks another site for something, and returns what came back and the bytes that the page's process got.
+fn ask_other_site(
+    mime_type: &'static str,
+    body: &'static [u8],
+    change: impl FnOnce(RequestBuilder) -> RequestBuilder,
+) -> (Response, Vec<u8>) {
+    let handler =
+        move |_: HyperRequest<Incoming>,
+              response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
+            let headers = response.headers_mut();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime_type));
+            headers.insert(header::SET_COOKIE, HeaderValue::from_static("secret=1"));
+            *response.body_mut() = make_body(body.to_vec());
+        };
+    let (server, url) = make_server(handler);
+    let request = RequestBuilder::new(Some(TEST_WEBVIEW_ID), url, Referrer::NoReferrer)
+        .origin(mock_origin())
+        .policy_container(Default::default());
+    let request = change(request).build();
+    let mut target = PageProcess::default();
+    let bytes = target.bytes.clone();
+    let context = new_fetch_context(None, None);
+    let response = spawn_blocking_task(async move {
+        methods::fetch(request, &mut target, &context).await
+    });
+    let _ = server.close();
+    let bytes = bytes.lock().clone();
+    (response, bytes)
+}
+
+#[test]
+fn test_a_refused_answer_does_not_reach_the_page() {
+    let (response, bytes) = ask_other_site("text/css", b"secret", |request| {
+        request.mode(RequestMode::CorsMode).credentials_mode(CredentialsMode::Include)
+    });
+    assert!(matches!(response.get_network_error(), Some(NetworkError::CorsGeneral)));
+    assert_eq!(bytes, b"");
+
+    // A script whose checksum may never be compared.
+    let (response, bytes) = ask_other_site("text/javascript", b"secret", |request| {
+        request
+            .mode(RequestMode::NoCors)
+            .destination(Destination::Script)
+            .integrity_metadata("sha256-K7gNU3sdo+OL0wNhqoVWhr3g6s1xYv72ol/pe/Unols=".to_owned())
+    });
+    assert!(matches!(response.get_network_error(), Some(NetworkError::SubresourceIntegrity)));
+    assert_eq!(bytes, b"");
+}
+
+#[test]
+fn test_pages_of_other_sites_are_no_pictures() {
+    let ask = |mime_type, body, destination| {
+        ask_other_site(mime_type, body, |request| {
+            request
+                .mode(RequestMode::NoCors)
+                .credentials_mode(CredentialsMode::Include)
+                .destination(destination)
+        })
+    };
+    for (mime_type, body) in [
+        ("text/html", &b"<!doctype html>secret"[..]),
+        ("application/json", b"{\"name\": \"secret\"}"),
+        ("text/plain", b"{\"name\": \"secret\"}"),
+        ("application/pdf", b"secret"),
+    ] {
+        for destination in [Destination::Image, Destination::Script, Destination::Style, Destination::None] {
+            let (response, bytes) = ask(mime_type, body, destination);
+            assert!(response.is_network_error(), "{mime_type} {destination:?}");
+            assert_eq!(bytes, b"", "{mime_type} {destination:?}");
+        }
+        // An object asks for the type and then opens a frame.
+        let (response, bytes) = ask(mime_type, body, Destination::Object);
+        assert!(!response.is_network_error(), "{mime_type}");
+        assert_eq!(bytes, b"", "{mime_type}");
+    }
+    for (mime_type, body, destination) in [
+        ("text/html", &b"run();"[..], Destination::Script),
+        ("text/html", b"", Destination::Image),
+        ("application/json", b"callback({\"a\": 1});", Destination::Script),
+        ("image/png", b"\x89PNG", Destination::Image),
+        ("text/css", b"a {}", Destination::Style),
+    ] {
+        let (response, bytes) = ask(mime_type, body, destination);
+        assert!(!response.is_network_error(), "{mime_type}");
+        assert_eq!(bytes, body, "{mime_type}");
+        // No script may read these.
+        let metadata = match response.metadata().unwrap() {
+            FetchMetadata::Filtered { unsafe_, .. } => unsafe_,
+            FetchMetadata::Unfiltered(metadata) => metadata,
+        };
+        assert!(!metadata.headers.unwrap().contains_key(header::SET_COOKIE));
+    }
+    // With permission of the other site, and for its own pages, all stays as it is.
+    let (response, bytes) = ask_other_site("text/html", b"<p>mine", |request| {
+        let own = request.url.origin();
+        request.origin(own).mode(RequestMode::NoCors).destination(Destination::Image)
+    });
+    assert!(!response.is_network_error());
+    assert_eq!(bytes, b"<p>mine");
 }

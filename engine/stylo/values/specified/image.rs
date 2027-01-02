@@ -12,6 +12,7 @@ use crate::color::mix::ColorInterpolationMethod;
 use crate::derives::*;
 use crate::parser::{Parse, ParserContext};
 use crate::stylesheets::CorsMode;
+use crate::substitution::AttrTaintedRange;
 use crate::typed_om::{ImageValue, KeywordValue, ToTyped, TypedValue};
 use crate::values::generics::NonNegative;
 use crate::values::generics::color::{ColorMixFlags, GenericLightDark};
@@ -392,6 +393,7 @@ impl ImageSet {
         cors_mode: CorsMode,
         flags: ParseImageFlags,
     ) -> Result<Self, ParseError> {
+        let start = input.position().byte_index();
         let function = input.expect_function()?;
         match_ignore_ascii_case! { &function,
             "-webkit-image-set" | "image-set" => {},
@@ -404,6 +406,14 @@ impl ImageSet {
                 ImageSetItem::parse(context, input, cors_mode, flags)
             })
         })?;
+        // Sanderling: a resolution or type made from an attribute would say which of the URLs to
+        // load. https://drafts.csswg.org/css-values-5/#attr-security
+        let range = AttrTaintedRange::new(start, input.position().byte_index());
+        if context.disallow_urls_in_range(&range)
+            && items.iter().any(|item| matches!(item.image, Image::Url(..)))
+        {
+            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+        }
         Ok(Self {
             selected_index: usize::MAX,
             items: items.into(),

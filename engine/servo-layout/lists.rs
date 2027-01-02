@@ -3,11 +3,15 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use layout_api::{LayoutElement, LayoutNode};
-use style::counter_style::{CounterStyle, Symbol, SymbolsType};
+use style::counter_style::{
+    CounterBound, CounterStyle, CounterStyleRule, Descriptors, Symbol, Symbols, SymbolsType, System,
+};
 use style::properties::longhands::list_style_type::computed_value::T as ListStyleType;
 use style::values::computed::Image;
+use style::shared_lock::SharedRwLockReadGuard;
+use style::stylist::Stylist;
 use style::values::generics::counters::Content;
-use stylo_atoms::atom;
+use stylo_atoms::{Atom, atom};
 use web_atoms::local_name;
 
 use crate::context::LayoutContext;
@@ -55,7 +59,10 @@ pub(crate) fn make_marker<'dom>(
             let text = context
                 .numbering
                 .text(marker_info.node, 0)
-                .or_else(|| marker_string(&list_style.list_style_type, place_in_list(info)))?;
+                .or_else(|| {
+                    let rules = CounterRules::new(context);
+                    marker_string(&rules, &list_style.list_style_type, place_in_list(info))
+                })?;
             Some(vec![PseudoElementContentItem::Text(text)])
         })?,
     };
@@ -425,19 +432,18 @@ fn named_counter_text(name: &str, value: i32) -> Option<String> {
         return (number <= largest).then_some(text);
     }
     if let Some(letters) = letters_by_place(name) {
-        if number > 9999 {
-            return None;
-        }
+        // Georgian has a letter for ten thousand too.
+        let ten_thousand = match (number / 10000, name) {
+            (0, _) => None,
+            (1, "georgian") => Some('ჵ'),
+            _ => return None,
+        };
         let letters: Vec<_> = letters.chars().collect();
-        return Some(
-            (0..4usize)
-                .rev()
-                .filter_map(|place| {
-                    let digit = number / 10u32.pow(place as u32) % 10;
-                    (digit > 0).then(|| letters.get(place * 9 + digit as usize - 1))?
-                })
-                .collect(),
-        );
+        let digits = (0..4usize).rev().filter_map(|place| {
+            let digit = number / 10u32.pow(place as u32) % 10;
+            (digit > 0).then(|| letters.get(place * 9 + digit as usize - 1).copied())?
+        });
+        return Some(ten_thousand.into_iter().chain(digits).collect());
     }
     let fixed = match name {
         "cjk-earthly-branch" => "子丑寅卯辰巳午未申酉戌亥",
@@ -447,82 +453,327 @@ fn named_counter_text(name: &str, value: i32) -> Option<String> {
     fixed.chars().nth(number as usize - 1).map(String::from)
 }
 
-/// Changed for Sanderling: this writes any number, not only zero.
+/// Longer texts help nobody, and take memory. Browsers may give up from 60 characters on.
+const LONGEST_TEXT: usize = 200;
+
+/// What a system makes of a positive number, or of any for those that count around.
+fn text_from_symbols(system: SymbolsType, symbols: &[&str], value: i32) -> Option<String> {
+    let length = symbols.len() as u32;
+    let number = value.unsigned_abs();
+    match system {
+        SymbolsType::Cyclic if length > 0 => {
+            let index = (i64::from(value) - 1).rem_euclid(i64::from(length));
+            Some(symbols[index as usize].to_owned())
+        },
+        SymbolsType::Numeric if length > 1 => Some(numeric(number, symbols).concat()),
+        SymbolsType::Alphabetic if length > 1 && number > 0 => {
+            Some(alphabetic(number, symbols).concat())
+        },
+        SymbolsType::Symbolic if length > 0 && number > 0 => {
+            let symbol = symbols[((number - 1) % length) as usize];
+            let times = (number - 1) / length + 1;
+            (times as usize <= LONGEST_TEXT).then(|| symbol.repeat(times as usize))
+        },
+        SymbolsType::Fixed if value > 0 => symbols
+            .get(number as usize - 1)
+            .map(|symbol| (*symbol).to_owned()),
+        _ => None,
+    }
+}
+
+fn strings(symbols: &Symbols) -> Vec<&str> {
+    symbols.0.iter().map(symbol_to_string).collect()
+}
+
+/// The `@counter-style` rules of a document.
+pub(crate) struct CounterRules<'a> {
+    stylist: &'a Stylist,
+    guard: &'a SharedRwLockReadGuard<'a>,
+}
+
+/// A style with those that it extends.
+struct Extended<'a> {
+    /// The style itself first.
+    rules: Vec<&'a CounterStyleRule>,
+    /// If the last one extends a style that is built in.
+    built_in: Option<Atom>,
+}
+
+impl<'a> CounterRules<'a> {
+    pub(crate) fn new(context: &'a LayoutContext<'_>) -> Self {
+        Self {
+            stylist: context.style_context.stylist,
+            guard: context.style_context.guards.author,
+        }
+    }
+
+    fn rule(&self, name: &Atom) -> Option<&'a CounterStyleRule> {
+        Some(self.stylist.lookup_counter_style(name)?.read_with(self.guard))
+    }
+
+    fn find(&self, name: &Atom) -> Option<Extended<'a>> {
+        let mut rules = vec![self.rule(name)?];
+        let mut built_in = None;
+        while let System::Extends(name) = rules.last()?.resolved_system() {
+            match self.rule(&name.0) {
+                // > If a @counter-style uses the extends system ... in a cycle, all of the
+                // > counter styles participating in the cycle must be treated as if they were
+                // > extending the decimal counter style instead.
+                Some(rule) if rules.iter().any(|other| std::ptr::eq(*other, rule)) => {
+                    let start = rules.iter().position(|other| std::ptr::eq(*other, rule))?;
+                    rules.truncate(start.max(1));
+                    built_in = Some(atom!("decimal"));
+                    break;
+                },
+                Some(rule) => rules.push(rule),
+                None => {
+                    built_in = Some(name.0.clone());
+                    break;
+                },
+            }
+        }
+        Some(Extended { rules, built_in })
+    }
+
+    /// What a style with a name makes of a number.
+    ///
+    /// <https://drafts.csswg.org/css-counter-styles-3/#generate-a-counter>
+    fn text(&self, name: &Atom, value: i32) -> Option<String> {
+        let mut name = name.clone();
+        let mut tried: Vec<Atom> = Vec::new();
+        while !tried.contains(&name) {
+            let Some(style) = self.find(&name) else {
+                return named_counter_text(&name, value);
+            };
+            if let Some(text) = style.text(value) {
+                return Some(text);
+            }
+            let fallback = style.get(|descriptors| descriptors.fallback.as_ref())?;
+            tried.push(std::mem::replace(&mut name, fallback.0.0.clone()));
+        }
+        None
+    }
+}
+
+impl<'a> Extended<'a> {
+    fn get<T: ?Sized>(&self, find: impl Fn(&'a Descriptors) -> Option<&'a T>) -> Option<&'a T> {
+        self.rules.iter().find_map(|rule| find(rule.descriptors()))
+    }
+
+    fn is_in_range(&self, value: i32) -> bool {
+        // `auto` counts as something that has been said.
+        let ranges = self.get(|descriptors| descriptors.range.as_ref());
+        if let Some(ranges) = ranges.filter(|ranges| !ranges.0.is_empty()) {
+            let bound = |bound: &CounterBound| match bound {
+                CounterBound::Integer(integer) => integer.resolve(),
+                CounterBound::Infinite => None,
+            };
+            return ranges.0.iter().any(|range| {
+                bound(&range.start).is_none_or(|start| start <= value) &&
+                    bound(&range.end).is_none_or(|end| value <= end)
+            });
+        }
+        if self.built_in.is_some() {
+            // Those know themselves.
+            return true;
+        }
+        match self.system() {
+            System::Alphabetic | System::Symbolic => value > 0,
+            System::Additive => value >= 0,
+            _ => true,
+        }
+    }
+
+    fn system(&self) -> &'a System {
+        self.rules
+            .last()
+            .expect("There is always one")
+            .resolved_system()
+    }
+
+    /// `None` if the style has no text for the number.
+    fn text(&self, value: i32) -> Option<String> {
+        if !self.is_in_range(value) {
+            return None;
+        }
+        let system = self.system();
+        let is_negative = value < 0 &&
+            match &self.built_in {
+                Some(name) => !matches!(
+                    &**name,
+                    "disc" | "circle" | "square" | "disclosure-open" | "disclosure-closed"
+                ),
+                None => !matches!(system, System::Cyclic | System::Fixed { .. }),
+            };
+        let rest = match is_negative {
+            true => value.checked_abs().unwrap_or(i32::MAX),
+            false => value,
+        };
+        let descriptors = self.rules.last()?.descriptors();
+        let symbols = descriptors.symbols.as_ref().map(strings).unwrap_or_default();
+        let text = match (&self.built_in, system) {
+            (Some(name), _) => match named_counter_text(name, rest) {
+                Some(text) => text,
+                // Styles that are not known count as decimal ones.
+                None if !is_built_in(name) => rest.to_string(),
+                None => return None,
+            },
+            (None, System::Cyclic) => text_from_symbols(SymbolsType::Cyclic, &symbols, rest)?,
+            (None, System::Numeric) => text_from_symbols(SymbolsType::Numeric, &symbols, rest)?,
+            (None, System::Alphabetic) => {
+                text_from_symbols(SymbolsType::Alphabetic, &symbols, rest)?
+            },
+            (None, System::Symbolic) => text_from_symbols(SymbolsType::Symbolic, &symbols, rest)?,
+            (None, System::Fixed { first_symbol_value }) => {
+                let first = first_symbol_value
+                    .as_ref()
+                    .and_then(|first| first.resolve())
+                    .unwrap_or(1);
+                let place = i64::from(rest) - i64::from(first);
+                (*symbols.get(usize::try_from(place).ok()?)?).to_owned()
+            },
+            (None, System::Additive) => {
+                let mut text = String::new();
+                let mut rest = rest;
+                for tuple in descriptors.additive_symbols.as_ref()?.0.iter() {
+                    let symbol = symbol_to_string(&tuple.symbol);
+                    match tuple.weight.resolve()? {
+                        0 if rest == 0 && text.is_empty() => text.push_str(symbol),
+                        weight if weight > 0 && rest >= weight => {
+                            let times = (rest / weight) as usize;
+                            if times > LONGEST_TEXT {
+                                return None;
+                            }
+                            text.push_str(&symbol.repeat(times));
+                            rest %= weight;
+                        },
+                        _ => {},
+                    }
+                }
+                if rest != 0 || text.is_empty() {
+                    return None;
+                }
+                text
+            },
+            (None, System::Extends(_)) => return None,
+        };
+
+        let sign = self.get(|descriptors| descriptors.negative.as_ref());
+        let (before, after) = match sign.filter(|_| is_negative) {
+            Some(sign) => (
+                symbol_to_string(&sign.0),
+                sign.1.as_ref().map(symbol_to_string).unwrap_or_default(),
+            ),
+            None if is_negative => ("-", ""),
+            None => ("", ""),
+        };
+        let mut filling = String::new();
+        if let Some(pad) = self.get(|descriptors| descriptors.pad.as_ref()) {
+            let length = [&text, before, after]
+                .iter()
+                .map(|part| part.chars().count())
+                .sum::<usize>();
+            let missing = (pad.0.resolve()?.max(0) as usize).saturating_sub(length);
+            if missing > LONGEST_TEXT {
+                return None;
+            }
+            filling = symbol_to_string(&pad.1).repeat(missing);
+        }
+        Some(format!("{before}{filling}{text}{after}"))
+    }
+}
+
+fn is_built_in(name: &str) -> bool {
+    name != "decimal" && named_counter_text(name, 1).is_some()
+}
+
+/// Changed for Sanderling: this writes any number, not only zero, and knows `@counter-style`.
 ///
 /// <https://drafts.csswg.org/css-counter-styles-3/#generate-a-counter>
-pub(crate) fn counter_text(counter_style: &CounterStyle, value: i32) -> String {
+pub(crate) fn counter_text(
+    rules: &CounterRules<'_>,
+    counter_style: &CounterStyle,
+    value: i32,
+) -> String {
     let text = match counter_style {
         CounterStyle::None => Some(String::new()),
         CounterStyle::String(string) => Some(string.to_string()),
-        CounterStyle::Name(name) => named_counter_text(&name.0, value),
+        CounterStyle::Name(name) => rules.text(&name.0, value),
         CounterStyle::Symbols { ty, symbols } => {
-            let symbols: Vec<_> = symbols.0.iter().map(symbol_to_string).collect();
-            let length = symbols.len() as u32;
-            let number = value.unsigned_abs();
+            let symbols = strings(symbols);
             match ty {
-                SymbolsType::Cyclic => {
-                    let index = (i64::from(value) - 1).rem_euclid(i64::from(length));
-                    Some(symbols[index as usize].to_owned())
+                SymbolsType::Numeric if value < 0 => {
+                    text_from_symbols(SymbolsType::Numeric, &symbols, value)
+                        .map(|text| format!("-{text}"))
                 },
-                SymbolsType::Numeric if length > 1 => {
-                    let sign = if value < 0 { "-" } else { "" };
-                    Some(format!("{sign}{}", numeric(number, &symbols).concat()))
-                },
-                SymbolsType::Alphabetic if value > 0 => {
-                    Some(alphabetic(number, &symbols).concat())
-                },
-                SymbolsType::Symbolic if value > 0 => {
-                    let symbol = symbols[((number - 1) % length) as usize];
-                    let times = (number - 1) / length + 1;
-                    // Nobody reads more than that.
-                    (times < 100).then(|| symbol.repeat(times as usize))
-                },
-                SymbolsType::Fixed if value > 0 => symbols
-                    .get(number as usize - 1)
-                    .map(|symbol| (*symbol).to_owned()),
-                _ => None,
+                SymbolsType::Alphabetic | SymbolsType::Symbolic if value < 1 => None,
+                _ => text_from_symbols(*ty, &symbols, value),
             }
         },
     };
     text.unwrap_or_else(|| value.to_string())
 }
 
+/// What stands behind the number in a list whose style is built in.
+fn suffix_of(name: &Atom) -> &'static str {
+    match *name {
+        atom!("disc") |
+        atom!("circle") |
+        atom!("square") |
+        atom!("disclosure-open") |
+        atom!("disclosure-closed") => " ",
+        atom!("hiragana") |
+        atom!("hiragana-iroha") |
+        atom!("katakana") |
+        atom!("katakana-iroha") |
+        atom!("cjk-decimal") |
+        atom!("cjk-earthly-branch") |
+        atom!("cjk-heavenly-stem") |
+        atom!("japanese-informal") |
+        atom!("japanese-formal") |
+        atom!("simp-chinese-informal") |
+        atom!("simp-chinese-formal") |
+        atom!("trad-chinese-informal") |
+        atom!("trad-chinese-formal") |
+        atom!("cjk-ideographic") => "\u{3001}", /* "、" */
+        atom!("korean-hangul-formal") |
+        atom!("korean-hanja-informal") |
+        atom!("korean-hanja-formal") => ", ",
+        atom!("ethiopic-numeric") => "/ ",
+        _ => ". ",
+    }
+}
+
 /// <https://drafts.csswg.org/css-lists/#marker-string>
-pub(crate) fn marker_string(list_style_type: &ListStyleType, value: i32) -> Option<String> {
+pub(crate) fn marker_string(
+    rules: &CounterRules<'_>,
+    list_style_type: &ListStyleType,
+    value: i32,
+) -> Option<String> {
+    if let CounterStyle::Name(name) = &list_style_type.0 &&
+        let Some(style) = rules.find(&name.0)
+    {
+        let prefix = style
+            .get(|descriptors| descriptors.prefix.as_ref())
+            .map(symbol_to_string)
+            .unwrap_or_default();
+        let suffix = style
+            .get(|descriptors| descriptors.suffix.as_ref())
+            .map(symbol_to_string)
+            .unwrap_or_else(|| suffix_of(style.built_in.as_ref().unwrap_or(&atom!("decimal"))));
+        let text = counter_text(rules, &list_style_type.0, value);
+        return Some(format!("{prefix}{text}{suffix}"));
+    }
+
     let suffix = match &list_style_type.0 {
         CounterStyle::None => return None,
         CounterStyle::String(string) => return Some(string.to_string()),
-        CounterStyle::Name(name) => match name.0 {
-            atom!("disc") |
-            atom!("circle") |
-            atom!("square") |
-            atom!("disclosure-open") |
-            atom!("disclosure-closed") => " ",
-            atom!("hiragana") |
-            atom!("hiragana-iroha") |
-            atom!("katakana") |
-            atom!("katakana-iroha") |
-            atom!("cjk-decimal") |
-            atom!("cjk-earthly-branch") |
-            atom!("cjk-heavenly-stem") |
-            atom!("japanese-informal") |
-            atom!("japanese-formal") |
-            atom!("simp-chinese-informal") |
-            atom!("simp-chinese-formal") |
-            atom!("trad-chinese-informal") |
-            atom!("trad-chinese-formal") |
-            atom!("cjk-ideographic") => "\u{3001}", /* "、" */
-            atom!("korean-hangul-formal") |
-            atom!("korean-hanja-informal") |
-            atom!("korean-hanja-formal") => ", ",
-            atom!("ethiopic-numeric") => "/ ",
-            _ => ". ",
-        },
+        CounterStyle::Name(name) => suffix_of(&name.0),
         CounterStyle::Symbols { .. } => " ",
     };
     Some(format!(
         "{}{}",
-        counter_text(&list_style_type.0, value),
+        counter_text(rules, &list_style_type.0, value),
         suffix
     ))
 }

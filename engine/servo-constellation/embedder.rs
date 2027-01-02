@@ -4,12 +4,12 @@
 
 use embedder_traits::{
     InputEventOutcome, JSValue, JavaScriptEvaluationError, JavaScriptEvaluationId,
-    MediaSessionEvent, NewWebViewDetails, TraversalId,
+    MediaSessionEvent, NewWebViewDetails, PermissionFeature, TraversalId,
 };
 use servo_base::generic_channel::GenericSender;
 use servo_base::id::{PipelineId, WebViewId};
 use servo_constellation_traits::NavigationRequestId;
-use servo_url::ServoUrl;
+use servo_url::{ImmutableOrigin, ServoUrl};
 use servo_url::outside::OutsideLink;
 
 /// Messages sent from the `Constellation` to the embedder.
@@ -18,6 +18,15 @@ pub enum ConstellationToEmbedderMsg {
     /// Required because the constellation can have pending calls to make
     /// (e.g. SetFrameTree) at the time that we send it an ExitMsg.
     ShutdownComplete,
+    /// Sanderling: the question of a page that the embedder did not know of. `true` if the webview is
+    /// about to show a page of this origin.
+    SitePermission(
+        WebViewId,
+        ImmutableOrigin,
+        PermissionFeature,
+        GenericSender<Option<bool>>,
+        bool,
+    ),
     /// A history traversal operation completed.
     HistoryTraversalComplete(WebViewId, TraversalId),
     /// Notifies the embedder about media session events
@@ -55,11 +64,13 @@ pub enum ConstellationToEmbedderMsg {
     ///
     /// Sanderling: also has the number that the answer needs, and says whether it is the page of the
     /// whole tab, and not one in a frame.
-    AllowNavigationRequest(WebViewId, PipelineId, NavigationRequestId, ServoUrl, bool),
+    /// Sanderling: the last two are whether it is for the whole tab, and whether it is as if a plain
+    /// link was clicked: no form that sends something, and not in the place of the page before.
+    AllowNavigationRequest(WebViewId, PipelineId, NavigationRequestId, ServoUrl, bool, bool),
     /// Sanderling: a page wants to go to an address that is for another app. The page stays.
     OutsideLink(WebViewId, OutsideLink),
-    /// The history state has changed.
-    HistoryChanged(WebViewId, Vec<ServoUrl>, usize),
+    /// The history state has changed. Sanderling: with the page that the current entry is of.
+    HistoryChanged(WebViewId, PipelineId, Vec<ServoUrl>, usize),
     /// Added for Sanderling: pages that were left long ago are not kept any more.
     LeftPagesGone(WebViewId),
     /// A pipeline exited, whether cleanly or because its content process died.

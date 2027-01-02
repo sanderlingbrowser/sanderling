@@ -75,6 +75,7 @@ fn play(path: &Path, sound: bool, steps: bool) {
         let _ = sender.send(event.unwrap());
     });
     let player = MediaPlayer::new(
+        None,
         None::<Arc<MediaSource>>,
         callback.unwrap(),
         Some(Arc::new(Mutex::new(screen.clone()))),
@@ -216,7 +217,7 @@ fn weigh(files: &[String]) {
             let data = std::fs::read(file).unwrap();
             let screen: Arc<Mutex<dyn VideoFrameRenderer>> = Arc::new(Mutex::new(Screen::default()));
             let callback = GenericCallback::new(|_| {}).unwrap();
-            let player = MediaPlayer::new(None::<Arc<MediaSource>>, callback, Some(screen));
+            let player = MediaPlayer::new(None, None::<Arc<MediaSource>>, callback, Some(screen));
             let _ = player.set_mute(true);
             let _ = player.set_input_size(data.len() as u64);
             let _ = player.push_data(data);

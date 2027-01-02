@@ -73,7 +73,7 @@ A decision is only written down once something depends on it. "Chosen" means tha
 **Instead of** Rust without exceptions. **Because** proofs beat purity here, and it takes half the time or less. **Cost:** we have to explain it. [Encryption](One-Hundred-Percent-Rust.md#encryption)
 
 ### 21. Agents get an empty profile and no port
-**Instead of** the DevTools protocol. **Cost:** no Playwright. [AI agents](AI-Agents.md)
+**Instead of** the DevTools protocol. **Later:** for tests there is a port, if you ask for one, with an empty profile too. [AI agents](AI-Agents.md#and-then-we-built-both-after-all)
 
 ### 22. Third-party cookies stay allowed, trackers are blocked
 **Instead of** blocking them all. **Because** sign-ins on many sites still need them. **Cost:** privacy, wherever a tracker isn't on the lists. **Again** when partitioned cookies are common. [Cookies](Networking-Cookies-and-Storage.md#cookies)
@@ -93,7 +93,7 @@ A decision is only written down once something depends on it. "Chosen" means tha
 **Because** it is a closed program that would need its owner's approval. **Cost:** no Netflix in our own window. [Media](Media.md#no-protected-video)
 
 ### 27. Our own interface, drawn on change
-**Instead of** HTML or a toolkit. **Cost:** accessibility is still to be built. [The browser's own parts](Browser-Shell.md#no-toolkit-no-html)
+**Instead of** HTML or a toolkit. **Cost:** accessibility had to be built by hand, and came late. [The browser's own parts](Browser-Shell.md#no-toolkit-no-html)
 
 ### 28. redb for all storage
 **Instead of** SQLite, RocksDB, or our own files. **Cost:** no SQL to look into a database, larger files, and one process per file. [Storage](Networking-Cookies-and-Storage.md#one-database)
@@ -104,12 +104,66 @@ A decision is only written down once something depends on it. "Chosen" means tha
 ### 30. Ask before every link that opens another app
 **Instead of** remembering a yes for each site. **Because** any page can lead to such a link, and what is in it goes to a program that may trust it too much. **Cost:** one more click for each meeting. **Again if** people start to click it away without reading, which would make it worthless. [Links for other apps](Browser-Shell.md#links-for-other-apps)
 
+### 31. Cut the network between reading and deciding
+**Instead of** one process for the whole network. **Because** the reader then has no network, and what decides only sees what was read already. **Cost:** a message for each connection and each certificate. [Helpers](Processes-and-Sandbox.md#helpers-that-know-one-thing)
+
+### 32. No key, no encryption
+**Instead of** a key in a file beside the data. **Because** that would only look like protection. **Cost:** nothing is encrypted on a Linux desktop without a keyring, and we have to say so. [Encrypted on disk](Networking-Cookies-and-Storage.md#encrypted-on-disk)
+
+### 33. Read a new format one version before writing it
+**Instead of** converting at once. **Because** an update that fails must be able to go back. **Cost:** every such change takes two releases. [Encrypted on disk](Networking-Cookies-and-Storage.md#encrypted-on-disk)
+
+### 34. Our own developer tools, with Chrome's protocol inside
+**Instead of** Firefox's tools by way of Servo's server, or Chrome's own. **Because** the panel fits the browser, and the code behind it serves Playwright too. **Cost:** six tools to maintain, each less complete than the originals. [Developer tools](Browser-Shell.md#developer-tools)
+
+### 35. Extensions update from the Chrome Web Store
+**Instead of** leaving that to the user. **Because** an extension with a hole is worse than Google knowing its name. **Cost:** exactly that. There is a switch. [Extensions](Extensions.md#files-and-where-they-come-from)
+
+### 36. Calls in the page's process, sockets in the browser's
+**Instead of** all of it in one place. **Because** what strangers send is then unpacked behind the wall, and the page can only reach those who have agreed. **Cost:** each packet crosses between two processes. [Calls](Media.md#calls)
+
+### 37. Service workers as threads of a page's process
+**Instead of** a process for each. **Because** they belong to the same site and may do no more than its pages. **Cost:** a worker that should wake without any page needs more than this. [Service workers](Networking-Cookies-and-Storage.md#service-workers)
+
+### 38. Keep compiled scripts on disk, for two weeks at most
+**Instead of** compiling every day anew, or keeping them for good. **Because** it saves work on sites that are opened often, and a limit in time ends whatever a dishonest process may have left. **Cost:** the second visit takes more work, and pages don't open sooner. **Again if** a laptop's battery shows no difference. [On disk](JavaScript-Compiler.md#on-disk)
+
+### 39. Extensions may control pages, and a bar says so
+**Instead of** refusing `chrome.debugger`. **Because** assistants for the browser are built on it. **Cost:** an extension can act as you on the pages it controls. That is why the browser names it as long as it does. [Extensions that control pages](Extensions.md#extensions-that-control-pages)
+
+### 40. The parts of a view transition are real elements
+**Instead of** something that only layout and the painter know. **Because** the page may style and animate them like anything else, and that machinery exists. **Cost:** every piece of code that walks the page must leave out a tree that stands beside it. [Views that flow into each other](Painting-and-Frame-Pacing.md#views-that-flow-into-each-other)
+
+### 41. Ask every site not to sell data, from the start
+**Instead of** a switch that one has to find. **Because** it breaks nothing by itself, and few people would ever find the switch. **Cost:** one more header with every request. It is settled for each page, so that requests and scripts agree. [Asking not to be sold](Networking-Cookies-and-Storage.md#asking-not-to-be-sold)
+
+### 42. Reports are sent by people, never by the browser
+**Instead of** sending crashes automatically. **Because** a report can hold what someone was reading, and only they can judge that. **Cost:** most crashes stay unknown to us. [Telling us about a problem](Browser-Shell.md#telling-us-about-a-problem)
+
+### 43. Two downloads for Macs, not one for both
+**Instead of** a universal app. **Because** everybody would fetch twice as much, with every update too. **Cost:** people have to know which processor they have. Who picks the one for Intel by mistake gets the right one with the next update. [Each system](Build-and-Releases.md#each-system)
+
+### 44. A relay of our own for messages from sites
+**Instead of** using the one of another company, or leaving push messages out. **Because** it learns when somebody gets messages, and we can only promise things about our own. **Cost:** a server that must keep running. [Messages from sites](Networking-Cookies-and-Storage.md#messages-from-sites)
+
+### 45. The location comes from the system or not at all
+**Instead of** asking a service on the internet that knows the wireless networks around you. **Because** it would know where all our users are. **Cost:** on some computers, pages get no location. [What a site may do](Networking-Cookies-and-Storage.md#what-a-site-may-do)
+
+### 46. PDF files are read where pages are
+**Instead of** a viewer in the browser's process, or the system's program. **Because** a file from a stranger deserves no more trust than a page. **Cost:** the viewer can use nothing that a page couldn't. [PDF files in a tab](Browser-Shell.md#pdf-files-in-a-tab)
+
+### 47. Models run on the computer and are fetched when they are used
+**Instead of** a server with a larger model, or a larger installer. **Because** it would know what people read and work on, and most people won't use each of them. **Cost:** small models know less, and the first use waits for a download. [Models](Reading-and-Focus.md#models-that-are-fetched-when-they-are-used)
+
+### 48. A profile is a folder and a process
+**Instead of** several people in one browser process. **Because** what isn't in the process can't be mixed up. **Cost:** two open profiles take about the memory of two browsers. [Profiles](Browser-Shell.md#profiles)
+
+### 49. The homework mode asks and doesn't block
+**Instead of** a list of forbidden sites. **Because** the same site has both work and play, and a model is sometimes wrong. **Cost:** it stops nobody who doesn't want to be stopped. [When in doubt, say nothing](Reading-and-Focus.md#when-in-doubt-say-nothing)
+
 ## Open
 
 Not decided yet, with the arguments so far:
 
 - **A first compiler tier.** [Arguments](JavaScript-Compiler.md#the-open-question-a-first-tier)
-- **Developer tools**: our own, Firefox's by way of Servo's server, or Chrome's by way of its protocol. The last one has the most users and contradicts number 21, unless it is off by default.
-- **Installing extensions from the Chrome Web Store** with the store's own button.
-- **Service workers**: Servo's beginnings, or together with [the background pages of extensions](Extensions.md#the-background-page).
 - **Moving to a new Servo**, and when.

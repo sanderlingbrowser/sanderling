@@ -72,7 +72,7 @@ impl FileInputType {
             if input.Multiple() &&
                 let Some(filelist) = self.get_files()
             {
-                files = filelist.iter_files().map(|file| file.as_rooted()).collect();
+                files = filelist.files();
             }
 
             let number_files_selected = response.as_ref().map(Vec::len).unwrap_or_default();

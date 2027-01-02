@@ -1297,17 +1297,20 @@ impl ReadableStream {
     /// Return bytes for synchronous use, if the stream has all data in memory.
     /// Useful for native source integration only.
     pub(crate) fn get_in_memory_bytes(&self, cx: &mut JSContext) -> Option<GenericSharedMemory> {
+        self.in_memory_bytes(cx).map(GenericSharedMemory::from_vec)
+    }
+
+    /// The same without shared memory, which few bytes are not worth.
+    pub(crate) fn in_memory_bytes(&self, cx: &mut JSContext) -> Option<Vec<u8>> {
         match self.controller.borrow().as_ref() {
             Some(ControllerType::Default(controller)) => controller
                 .get()
                 .expect("Stream should have controller.")
-                .get_in_memory_bytes()
-                .map(GenericSharedMemory::from_vec),
+                .get_in_memory_bytes(),
             Some(ControllerType::Byte(controller)) => controller
                 .get()
                 .expect("Stream should have controller.")
-                .get_in_memory_bytes(cx)
-                .map(GenericSharedMemory::from_vec),
+                .get_in_memory_bytes(cx),
             _ => unreachable!("Getting in-memory bytes for a stream without a controller"),
         }
     }

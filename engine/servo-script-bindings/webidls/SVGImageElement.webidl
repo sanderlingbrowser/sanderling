@@ -9,8 +9,10 @@ interface SVGImageElement : SVGGraphicsElement {
   [SameObject] readonly attribute SVGAnimatedLength y;
   [SameObject] readonly attribute SVGAnimatedLength width;
   [SameObject] readonly attribute SVGAnimatedLength height;
-  //[SameObject] readonly attribute SVGAnimatedPreserveAspectRatio preserveAspectRatio;
-  //attribute DOMString? crossOrigin;
-};
+  [SameObject] readonly attribute SVGAnimatedPreserveAspectRatio preserveAspectRatio;
+  attribute DOMString? crossOrigin;
+  attribute DOMString referrerPolicy;
 
-//SVGImageElement includes SVGURIReference;
+  // From SVGURIReference.
+  [SameObject] readonly attribute SVGAnimatedString href;
+};

@@ -20,6 +20,7 @@ use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::datatransferitem::DataTransferItem;
 use crate::dom::file::File;
+use crate::dom::filelist::FileList;
 use crate::dom::filesystem::FileSystem;
 use crate::dom::filesystemdirectoryentry::FileSystemDirectoryEntry;
 use crate::dom::filesystementry::FileSystemEntry;
@@ -38,6 +39,8 @@ pub(crate) struct DataTransferItemList {
     /// `webkitGetAsEntry()` and shared by all of the store's items.
     /// Must be cleared whenever the store's File items change.
     filesystem: MutNullableDom<FileSystem>,
+    /// Added for Sanderling: the answer of `dataTransfer.files`, once a script has asked for it.
+    files: MutNullableDom<FileList>,
 }
 
 impl DataTransferItemList {
@@ -47,6 +50,7 @@ impl DataTransferItemList {
             frozen_types: CachedFrozenArray::new(),
             data_store,
             filesystem: MutNullableDom::new(None),
+            files: MutNullableDom::new(None),
         }
     }
 
@@ -60,6 +64,26 @@ impl DataTransferItemList {
             Box::new(DataTransferItemList::new_inherited(data_store)),
             window,
         )
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-datatransfer-files>
+    pub(crate) fn files(&self, cx: &mut JSContext) -> DomRoot<FileList> {
+        self.files
+            .or_init(|| FileList::new_in_global(cx, &self.global(), Vec::new()));
+        self.update_files(cx);
+        self.files.get().expect("It was just made")
+    }
+
+    /// Brings the list that scripts already have up to date.
+    fn update_files(&self, cx: &mut JSContext) {
+        let Some(list) = self.files.get() else {
+            return;
+        };
+        let mut files = Vec::new();
+        if let Some(data_store) = self.data_store.borrow().as_ref() {
+            data_store.files(cx, &self.global(), &mut files);
+        }
+        list.set_files(cx.no_gc(), files);
     }
 
     pub(crate) fn frozen_types(&self, cx: &mut js::context::JSContext, retval: MutableHandleValue) {
@@ -255,6 +279,7 @@ impl DataTransferItemListMethods<crate::DomTypeHolder> for DataTransferItemList 
             self.frozen_types.clear();
             // The entries root no longer matches the drag data store item list.
             self.filesystem.set(None);
+            self.update_files(cx);
 
             // Step 3 Determine the value of the indexed property corresponding to the newly added item,
             // and return that value (a newly created DataTransferItem object).
@@ -263,7 +288,7 @@ impl DataTransferItemListMethods<crate::DomTypeHolder> for DataTransferItemList 
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-datatransferitemlist-remove>
-    fn Remove(&self, index: u32) -> Fallible<()> {
+    fn Remove(&self, cx: &mut JSContext, index: u32) -> Fallible<()> {
         // Step 1 If the DataTransferItemList object is not in the read/write mode,
         // throw an "InvalidStateError" DOMException.
         let mut option = self.data_store.borrow_mut();
@@ -282,13 +307,15 @@ impl DataTransferItemListMethods<crate::DomTypeHolder> for DataTransferItemList 
                 self.filesystem.set(None);
             }
             self.frozen_types.clear();
+            drop(option);
+            self.update_files(cx);
         }
 
         Ok(())
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-datatransferitemlist-clear>
-    fn Clear(&self) {
+    fn Clear(&self, cx: &mut JSContext) {
         // If the DataTransferItemList object is in the read/write mode, remove all the items from the drag data store.
         // Otherwise, it must do nothing.
         let mut option = self.data_store.borrow_mut();
@@ -303,6 +330,8 @@ impl DataTransferItemListMethods<crate::DomTypeHolder> for DataTransferItemList 
             // The entries root no longer matches the drag data store item list.
             self.filesystem.set(None);
             self.frozen_types.clear();
+            drop(option);
+            self.update_files(cx);
         }
     }
 }

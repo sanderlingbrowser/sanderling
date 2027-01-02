@@ -2,6 +2,9 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::realm::CurrentRealm;
@@ -16,31 +19,40 @@ use script_bindings::codegen::GenericBindings::MediaStreamAudioSourceNodeBinding
 use script_bindings::codegen::GenericBindings::MediaStreamTrackAudioSourceNodeBinding::{
     MediaStreamTrackAudioSourceNodeMethods, MediaStreamTrackAudioSourceOptions,
 };
-use script_bindings::reflector::reflect_dom_object_with_proto;
+use script_bindings::reflector::reflect_weak_referenceable_dom_object_with_proto;
 use script_bindings::trace::RootedTraceableBox;
 use servo_base::id::PipelineId;
+use servo_media::audio::sink::Speaker;
 use servo_media::audio::context::{LatencyCategory, ProcessingState, RealTimeAudioContextOptions};
 
 use crate::conversions::Convert;
+use crate::dom::audio::audiosinkinfo::AudioSinkInfo;
 use crate::dom::audio::baseaudiocontext::{BaseAudioContext, BaseAudioContextOptions};
 use crate::dom::audio::mediaelementaudiosourcenode::MediaElementAudioSourceNode;
 use crate::dom::audio::mediastreamaudiodestinationnode::MediaStreamAudioDestinationNode;
 use crate::dom::audio::mediastreamaudiosourcenode::MediaStreamAudioSourceNode;
 use crate::dom::audio::mediastreamtrackaudiosourcenode::MediaStreamTrackAudioSourceNode;
 use crate::dom::bindings::codegen::Bindings::AudioContextBinding::{
-    AudioContextLatencyCategory, AudioContextMethods, AudioContextOptions, AudioTimestamp,
+    AudioContextLatencyCategory, AudioContextMethods, AudioContextOptions, AudioSinkType,
+    AudioTimestamp,
 };
 use crate::dom::bindings::codegen::Bindings::AudioNodeBinding::AudioNodeOptions;
 use crate::dom::bindings::codegen::Bindings::BaseAudioContextBinding::AudioContextState;
+use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::codegen::Bindings::BaseAudioContextBinding::BaseAudioContext_Binding::BaseAudioContextMethods;
-use crate::dom::bindings::codegen::UnionTypes::AudioContextLatencyCategoryOrDouble;
+use crate::dom::bindings::codegen::UnionTypes::{
+    AudioContextLatencyCategoryOrDouble, StringOrAudioSinkInfo, StringOrAudioSinkOptions,
+};
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
 use crate::dom::bindings::reflector::DomGlobal;
-use crate::dom::bindings::root::{Dom, DomRoot};
+use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
+use crate::dom::bindings::str::DOMString;
+use crate::dom::eventtarget::EventTarget;
 use crate::dom::html::htmlmediaelement::HTMLMediaElement;
+use crate::dom::mediadevices::find_speaker;
 use crate::dom::mediastream::MediaStream;
 use crate::dom::mediastreamtrack::MediaStreamTrack;
 use crate::dom::promise::{Promise, RootedPromise};
@@ -54,6 +66,10 @@ pub(crate) struct AudioContext {
     base_latency: f64,
     /// <https://webaudio.github.io/web-audio-api/#dom-audiocontext-outputlatency>
     output_latency: f64,
+    /// Added for Sanderling: what `sinkId` is when the sound goes to a speaker.
+    speaker: RefCell<String>,
+    /// What `sinkId` is when nobody hears it.
+    silence: MutNullableDom<AudioSinkInfo>,
 }
 
 impl AudioContext {
@@ -89,6 +105,8 @@ impl AudioContext {
             latency_hint,
             base_latency: 0.,   // TODO
             output_latency: 0., // TODO
+            speaker: RefCell::default(),
+            silence: Default::default(),
         })
     }
 
@@ -101,7 +119,14 @@ impl AudioContext {
     ) -> Fallible<DomRoot<AudioContext>> {
         let pipeline_id = window.pipeline_id();
         let context = AudioContext::new_inherited(options, pipeline_id)?;
-        let context = reflect_dom_object_with_proto(cx, Box::new(context), window, proto);
+        let context = reflect_weak_referenceable_dom_object_with_proto(
+            cx,
+            Rc::new(context),
+            window,
+            proto,
+        );
+        window.Document().track_audio_context(&context);
+        context.set_first_speaker(cx, options);
         context.resume();
         Ok(context)
     }
@@ -112,6 +137,39 @@ impl AudioContext {
             // Step 6.
             self.context.resume();
         }
+    }
+
+    /// For the option of the constructor. There is nobody to tell if it fails, except with `error`.
+    fn set_first_speaker(&self, cx: &mut JSContext, options: &AudioContextOptions) {
+        match &options.sinkId {
+            None => {},
+            Some(StringOrAudioSinkOptions::AudioSinkOptions(options)) => {
+                self.set_speaker(cx, String::new(), Some(options.type_));
+            },
+            Some(StringOrAudioSinkOptions::String(id)) => {
+                let (id, context) = (id.to_string(), Trusted::new(self));
+                let wanted = id.clone();
+                find_speaker(self.global().as_window(), id, move |cx, found| {
+                    let context = context.root();
+                    match found {
+                        Ok(()) => context.set_speaker(cx, wanted, None),
+                        Err(_) => _ = context.upcast::<EventTarget>().fire_event(cx, atom!("error")),
+                    }
+                });
+            },
+        }
+    }
+
+    fn set_speaker(&self, cx: &mut JSContext, name: String, silent: Option<AudioSinkType>) {
+        let speaker = match silent {
+            Some(_) => Speaker::Nobody,
+            None if name.is_empty() => Speaker::Default,
+            None => Speaker::Named(name.clone()),
+        };
+        self.context.audio_context_impl().lock().unwrap().set_speaker(speaker);
+        *self.speaker.borrow_mut() = name;
+        let info = silent.map(|kind| AudioSinkInfo::new(cx, &self.global(), kind));
+        self.silence.set(info.as_deref());
     }
 
     pub(crate) fn base(&self) -> DomRoot<BaseAudioContext> {
@@ -138,6 +196,49 @@ impl AudioContextMethods<crate::DomTypeHolder> for AudioContext {
     /// <https://webaudio.github.io/web-audio-api/#dom-audiocontext-outputlatency>
     fn OutputLatency(&self) -> Finite<f64> {
         Finite::wrap(self.output_latency)
+    }
+
+    /// <https://webaudio.github.io/web-audio-api/#dom-audiocontext-sinkid>
+    fn SinkId(&self) -> StringOrAudioSinkInfo {
+        match self.silence.get() {
+            Some(info) => StringOrAudioSinkInfo::AudioSinkInfo(info),
+            None => StringOrAudioSinkInfo::String(DOMString::from(&**self.speaker.borrow())),
+        }
+    }
+
+    // https://webaudio.github.io/web-audio-api/#dom-audiocontext-onsinkchange
+    event_handler!(sinkchange, GetOnsinkchange, SetOnsinkchange);
+
+    /// <https://webaudio.github.io/web-audio-api/#dom-audiocontext-setsinkid>
+    fn SetSinkId(&self, cx: &mut CurrentRealm, sink: StringOrAudioSinkOptions) -> RootedPromise {
+        let promise = Promise::new_in_realm(cx);
+        if self.context.control_thread_state() == ProcessingState::Closed {
+            let why = "The AudioContext is closed";
+            promise.reject_error(cx, Error::InvalidState(Some(why.into())));
+            return promise;
+        }
+        let (id, silent) = match sink {
+            StringOrAudioSinkOptions::String(id) => (id.to_string(), None),
+            StringOrAudioSinkOptions::AudioSinkOptions(options) => {
+                (String::new(), Some(options.type_))
+            },
+        };
+        if silent.is_some() == self.silence.get().is_some() && *self.speaker.borrow() == id {
+            promise.resolve_native(cx, &());
+            return promise;
+        }
+        let (context, trusted) = (Trusted::new(self), TrustedPromise::from(&promise));
+        let wanted = id.clone();
+        find_speaker(self.global().as_window(), id, move |cx, found| {
+            let (context, promise) = (context.root(), trusted.root(cx));
+            if let Err(error) = found {
+                return promise.reject_error(cx, error);
+            }
+            context.set_speaker(cx, wanted, silent);
+            promise.resolve_native(cx, &());
+            context.upcast::<EventTarget>().fire_event(cx, atom!("sinkchange"));
+        });
+        promise
     }
 
     /// <https://webaudio.github.io/web-audio-api/#dom-audiocontext-outputlatency>

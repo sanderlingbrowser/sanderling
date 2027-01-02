@@ -246,11 +246,22 @@ impl AttrFunction {
                         if context.computed_context.in_container_query {
                             attr
                         } else {
-                            context
-                                .substitution_functions
-                                .get_attr(&arg.name.name)
-                                .map(|v| v.to_variable_value())?
-                                .css
+                            let value = context.substitution_functions.get_attr(&arg.name.name);
+                            match value {
+                                Some(value) => value.to_variable_value().css,
+                                // Sanderling: the cascade does not know what functions ask for.
+                                None if context.in_function => {
+                                    let value = arg
+                                        .name
+                                        .value_for_cycle_resolution(context, &source.url_data)
+                                        .ok()?;
+                                    super::dashed::replace_in_attribute(
+                                        value.as_universal()?,
+                                        context,
+                                    )?
+                                },
+                                None => return None,
+                            }
                         }
                     } else {
                         attr

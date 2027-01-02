@@ -207,6 +207,73 @@ impl OsIpcSender {
         }
     }
 
+    /// Sanderling: files in a message count as shared memory unless they are sockets. So this one
+    /// waits in a socket of its own, for [`Self::to_owned_handle`].
+    pub(crate) fn from_owned(handle: std::os::fd::OwnedFd) -> io::Result<OsIpcSender> {
+        use std::os::fd::AsRawFd;
+
+        let (sender, receiver) = channel().map_err(io::Error::from)?;
+        let mut byte = 0_u8;
+        let mut data = iovec {
+            iov_base: (&raw mut byte).cast(),
+            iov_len: 1,
+        };
+        let mut room = [0_u64; 8];
+        // SAFETY: the kernel only reads what is described here, which is all in this function, and
+        // there is room for a file.
+        unsafe {
+            let mut message: libc::msghdr = mem::zeroed();
+            message.msg_iov = &mut data;
+            message.msg_iovlen = 1;
+            message.msg_control = room.as_mut_ptr().cast();
+            message.msg_controllen = CMSG_SPACE(mem::size_of::<c_int>() as _) as _;
+            let header = libc::CMSG_FIRSTHDR(&message);
+            (*header).cmsg_level = SOL_SOCKET;
+            (*header).cmsg_type = libc::SCM_RIGHTS;
+            (*header).cmsg_len = libc::CMSG_LEN(mem::size_of::<c_int>() as _) as _;
+            libc::CMSG_DATA(header).cast::<c_int>().write_unaligned(handle.as_raw_fd());
+            if libc::sendmsg(sender.fd.0, &message, libc::MSG_NOSIGNAL) != 1 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(OsIpcSender::from_fd(receiver.consume_fd()))
+    }
+
+    /// Sanderling: None if there is nothing in it, or no more room for open files. Never waits.
+    pub(crate) fn to_owned_handle(self) -> Option<std::os::fd::OwnedFd> {
+        use std::os::fd::{FromRawFd, OwnedFd};
+
+        let mut byte = 0_u8;
+        let mut data = iovec {
+            iov_base: (&raw mut byte).cast(),
+            iov_len: 1,
+        };
+        let mut room = [0_u64; 8];
+        // SAFETY: the kernel only writes to what is described here. With this much room, no second
+        // file arrives. What does arrive is ours to close.
+        unsafe {
+            let mut message: libc::msghdr = mem::zeroed();
+            message.msg_iov = &mut data;
+            message.msg_iovlen = 1;
+            message.msg_control = room.as_mut_ptr().cast();
+            message.msg_controllen = libc::CMSG_LEN(mem::size_of::<c_int>() as _) as _;
+            let flags = libc::MSG_DONTWAIT | libc::MSG_CMSG_CLOEXEC;
+            if libc::recvmsg(self.fd.0, &mut message, flags) < 0 {
+                return None;
+            }
+            let header = libc::CMSG_FIRSTHDR(&message);
+            if header.is_null()
+                || (*header).cmsg_level != SOL_SOCKET
+                || (*header).cmsg_type != libc::SCM_RIGHTS
+                || ((*header).cmsg_len as usize) < libc::CMSG_LEN(mem::size_of::<c_int>() as _) as usize
+            {
+                return None;
+            }
+            let file = libc::CMSG_DATA(header).cast::<c_int>().read_unaligned();
+            Some(OwnedFd::from_raw_fd(file))
+        }
+    }
+
     /// Maximum size of the kernel buffer used for transfers over this channel.
     ///
     /// Note: This is *not* the actual maximal packet size we are allowed to use...

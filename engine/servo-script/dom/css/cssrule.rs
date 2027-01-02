@@ -11,16 +11,21 @@ use style::shared_lock::{SharedRwLock, SharedRwLockReadGuard};
 use style::stylesheets::{CssRule as StyleCssRule, CssRuleType};
 
 use super::csscontainerrule::CSSContainerRule;
+use super::csscounterstylerule::CSSCounterStyleRule;
 use super::cssfontfacerule::CSSFontFaceRule;
 use super::cssfontfeaturevaluesrule::CSSFontFeatureValuesRule;
 use super::cssimportrule::CSSImportRule;
 use super::csskeyframerule::CSSKeyframeRule;
 use super::csskeyframesrule::CSSKeyframesRule;
+use super::cssfunctiondeclarations::CSSFunctionDeclarations;
+use super::cssfunctionrule::CSSFunctionRule;
 use super::csslayerblockrule::CSSLayerBlockRule;
 use super::csslayerstatementrule::CSSLayerStatementRule;
+use super::cssviewtransitionrule::CSSViewTransitionRule;
 use super::cssmediarule::CSSMediaRule;
 use super::cssnamespacerule::CSSNamespaceRule;
 use super::cssnesteddeclarations::CSSNestedDeclarations;
+use super::csspositiontryrule::CSSPositionTryRule;
 use super::csspropertyrule::CSSPropertyRule;
 use super::cssscoperule::CSSScopeRule;
 use super::cssstylerule::CSSStyleRule;
@@ -33,6 +38,18 @@ use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::cssgroupingrule::CSSGroupingRule;
 use crate::dom::window::Window;
+
+/// Added for Sanderling: whether what is directly in `rule` is part of a `@function` rule.
+fn is_in_function(rule: Option<&CSSGroupingRule>) -> bool {
+    let mut next = rule.map(DomRoot::from_ref);
+    while let Some(rule) = next {
+        if rule.is::<CSSFunctionRule>() {
+            return true;
+        }
+        next = rule.upcast::<CSSRule>().parent_rule().map(DomRoot::from_ref);
+    }
+    false
+}
 
 #[dom_struct]
 pub(crate) struct CSSRule {
@@ -82,13 +99,23 @@ impl CSSRule {
             rule as &dyn SpecificCSSRule
         } else if let Some(rule) = self.downcast::<CSSScopeRule>() {
             rule as &dyn SpecificCSSRule
+        } else if let Some(rule) = self.downcast::<CSSViewTransitionRule>() {
+            rule as &dyn SpecificCSSRule
         } else if let Some(rule) = self.downcast::<CSSLayerStatementRule>() {
             rule as &dyn SpecificCSSRule
+        } else if let Some(rule) = self.downcast::<CSSFunctionRule>() {
+            rule as &dyn SpecificCSSRule
+        } else if let Some(rule) = self.downcast::<CSSFunctionDeclarations>() {
+            rule as &dyn SpecificCSSRule
         } else if let Some(rule) = self.downcast::<CSSNestedDeclarations>() {
+            rule as &dyn SpecificCSSRule
+        } else if let Some(rule) = self.downcast::<CSSPositionTryRule>() {
             rule as &dyn SpecificCSSRule
         } else if let Some(rule) = self.downcast::<CSSPropertyRule>() {
             rule as &dyn SpecificCSSRule
         } else if let Some(rule) = self.downcast::<CSSFontFeatureValuesRule>() {
+            rule as &dyn SpecificCSSRule
+        } else if let Some(rule) = self.downcast::<CSSCounterStyleRule>() {
             rule as &dyn SpecificCSSRule
         } else if let Some(rule) = self.downcast::<CSSUnsupportedRule>() {
             rule as &dyn SpecificCSSRule
@@ -132,7 +159,7 @@ impl CSSRule {
             StyleCssRule::FontFeatureValues(rule) => DomRoot::upcast(
                 CSSFontFeatureValuesRule::new(cx, window, parent_rule, parent_stylesheet, rule),
             ),
-            rule @ StyleCssRule::CounterStyle(_) => DomRoot::upcast(CSSUnsupportedRule::new(
+            StyleCssRule::CounterStyle(rule) => DomRoot::upcast(CSSCounterStyleRule::new(
                 cx,
                 window,
                 parent_rule,
@@ -230,15 +257,38 @@ impl CSSRule {
                 parent_stylesheet,
                 s,
             )),
-            rule @ (StyleCssRule::StartingStyle(_) |
-                StyleCssRule::PositionTry(_) |
-                StyleCssRule::CustomMedia(_)) => DomRoot::upcast(CSSUnsupportedRule::new(
+            StyleCssRule::PositionTry(s) => DomRoot::upcast(CSSPositionTryRule::new(
                 cx,
                 window,
                 parent_rule,
                 parent_stylesheet,
-                rule,
+                s,
             )),
+            rule @ (StyleCssRule::StartingStyle(_) | StyleCssRule::CustomMedia(_)) => {
+                DomRoot::upcast(CSSUnsupportedRule::new(
+                    cx,
+                    window,
+                    parent_rule,
+                    parent_stylesheet,
+                    rule,
+                ))
+            },
+            StyleCssRule::Function(s) => DomRoot::upcast(CSSFunctionRule::new(
+                cx,
+                window,
+                parent_rule,
+                parent_stylesheet,
+                s,
+            )),
+            StyleCssRule::NestedDeclarations(s) if is_in_function(parent_rule) => {
+                DomRoot::upcast(CSSFunctionDeclarations::new(
+                    cx,
+                    window,
+                    parent_rule,
+                    parent_stylesheet,
+                    s,
+                ))
+            },
             StyleCssRule::NestedDeclarations(s) => DomRoot::upcast(CSSNestedDeclarations::new(
                 cx,
                 window,
@@ -246,7 +296,14 @@ impl CSSRule {
                 parent_stylesheet,
                 s,
             )),
-            rule @ (StyleCssRule::AppearanceBase(_) | StyleCssRule::ViewTransition(_)) => {
+            StyleCssRule::ViewTransition(rule) => DomRoot::upcast(CSSViewTransitionRule::new(
+                cx,
+                window,
+                parent_rule,
+                parent_stylesheet,
+                rule,
+            )),
+            rule @ StyleCssRule::AppearanceBase(_) => {
                 DomRoot::upcast(CSSUnsupportedRule::new(
                     cx,
                     window,
@@ -293,7 +350,7 @@ impl CSSRule {
         match style_rule {
             StyleCssRule::Import(s) => {
                 if let Some(rule) = self.downcast::<CSSImportRule>() {
-                    rule.update_rule(s.clone());
+                    rule.update_rule(s.clone(), guard);
                 }
             },
             StyleCssRule::Style(s) => {
@@ -310,9 +367,9 @@ impl CSSRule {
                 // Sanderling: a CSSFontFeatureValuesRule has no live update path yet. Leaving the
                 // already-parsed rule in place is safe.
             },
-            StyleCssRule::CounterStyle(_) => {
-                if let Some(rule) = self.downcast::<CSSUnsupportedRule>() {
-                    rule.update_rule(style_rule.clone());
+            StyleCssRule::CounterStyle(s) => {
+                if let Some(rule) = self.downcast::<CSSCounterStyleRule>() {
+                    rule.update_rule(s.clone());
                 }
             },
             StyleCssRule::Keyframes(s) => {
@@ -380,19 +437,35 @@ impl CSSRule {
                     rule.update_rule(s.clone(), guard);
                 }
             },
-            StyleCssRule::StartingStyle(_) |
-            StyleCssRule::PositionTry(_) |
-            StyleCssRule::CustomMedia(_) => {
+            StyleCssRule::PositionTry(s) => {
+                if let Some(rule) = self.downcast::<CSSPositionTryRule>() {
+                    rule.update_rule(s.clone(), guard);
+                }
+            },
+            StyleCssRule::StartingStyle(_) | StyleCssRule::CustomMedia(_) => {
                 if let Some(rule) = self.downcast::<CSSUnsupportedRule>() {
                     rule.update_rule(style_rule.clone());
                 }
             },
+            StyleCssRule::Function(s) => {
+                if let Some(rule) = self.downcast::<CSSFunctionRule>() {
+                    rule.update_rule(s.clone(), guard);
+                }
+            },
             StyleCssRule::NestedDeclarations(s) => {
+                if let Some(rule) = self.downcast::<CSSFunctionDeclarations>() {
+                    rule.update_rule(s.clone(), guard);
+                }
                 if let Some(rule) = self.downcast::<CSSNestedDeclarations>() {
                     rule.update_rule(s.clone(), guard);
                 }
             },
-            StyleCssRule::AppearanceBase(_) | StyleCssRule::ViewTransition(_) => {
+            StyleCssRule::ViewTransition(s) => {
+                if let Some(rule) = self.downcast::<CSSViewTransitionRule>() {
+                    rule.update_rule(s.clone());
+                }
+            },
+            StyleCssRule::AppearanceBase(_) => {
                 if let Some(rule) = self.downcast::<CSSUnsupportedRule>() {
                     rule.update_rule(style_rule.clone());
                 }

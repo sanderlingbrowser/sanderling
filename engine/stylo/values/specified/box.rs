@@ -927,8 +927,8 @@ pub enum ScrollSnapStrictness {
 #[repr(C)]
 #[typed(todo_derive_fields)]
 pub struct ScrollSnapType {
-    axis: ScrollSnapAxis,
-    strictness: ScrollSnapStrictness,
+    pub axis: ScrollSnapAxis,
+    pub strictness: ScrollSnapStrictness,
 }
 
 impl ScrollSnapType {
@@ -1021,8 +1021,8 @@ pub enum ScrollSnapAlignKeyword {
 #[repr(C)]
 #[typed(todo_derive_fields)]
 pub struct ScrollSnapAlign {
-    block: ScrollSnapAlignKeyword,
-    inline: ScrollSnapAlignKeyword,
+    pub block: ScrollSnapAlignKeyword,
+    pub inline: ScrollSnapAlignKeyword,
 }
 
 impl ScrollSnapAlign {
@@ -1250,7 +1250,7 @@ fn change_bits_for_longhand(longhand: LonghandId) -> WillChangeBits {
         LonghandId::MixBlendMode => {
             WillChangeBits::STACKING_CONTEXT_UNCONDITIONAL | WillChangeBits::BACKDROP_ROOT
         },
-        LonghandId::Isolation | LonghandId::MaskImage => {
+        LonghandId::Isolation | LonghandId::MaskImage | LonghandId::MaskBorderSource => {
             WillChangeBits::STACKING_CONTEXT_UNCONDITIONAL
         },
         LonghandId::ClipPath => {
@@ -2005,6 +2005,12 @@ pub enum BreakBetween {
     Avoid,
     Left,
     Right,
+    /// Added for Sanderling.
+    #[cfg(feature = "servo")]
+    Column,
+    /// Added for Sanderling.
+    #[cfg(feature = "servo")]
+    AvoidColumn,
 }
 
 impl BreakBetween {
@@ -2021,6 +2027,10 @@ impl BreakBetween {
                 Ok(break_value)
             },
             BreakBetween::Page => Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError)),
+            #[cfg(feature = "servo")]
+            BreakBetween::Column | BreakBetween::AvoidColumn => {
+                Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError))
+            },
         }
     }
 
@@ -2038,6 +2048,8 @@ impl BreakBetween {
             },
             BreakBetween::Page => dest.write_str("always"),
             BreakBetween::Always => Ok(()),
+            #[cfg(feature = "servo")]
+            BreakBetween::Column | BreakBetween::AvoidColumn => Ok(()),
         }
     }
 }
@@ -2254,6 +2266,45 @@ pub use crate::values::generics::box_::PositionProperty;
 pub enum TopLayer {
     None,
     Auto,
+}
+
+/// Sanderling: which form control layout draws itself, unless the page turns that off with
+/// `appearance: none`. Set by UA sheets.
+#[allow(missing_docs)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Deserialize,
+    Eq,
+    FromPrimitive,
+    Hash,
+    MallocSizeOf,
+    Parse,
+    PartialEq,
+    Serialize,
+    SpecifiedValueInfo,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[repr(u8)]
+pub enum NativeWidget {
+    None,
+    Checkbox,
+    CheckboxDisabled,
+    CheckboxChecked,
+    CheckboxCheckedDisabled,
+    CheckboxMixed,
+    CheckboxMixedDisabled,
+    Radio,
+    RadioDisabled,
+    RadioChecked,
+    RadioCheckedDisabled,
+    /// A part of a control that has the color of `accent-color`.
+    Accent,
 }
 
 /// https://drafts.csswg.org/cssom-view/#propdef-scroll-behavior

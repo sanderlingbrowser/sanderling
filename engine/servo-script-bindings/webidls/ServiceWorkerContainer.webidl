@@ -3,22 +3,21 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 // https://w3c.github.io/ServiceWorker/#serviceworkercontainer-interface
-[Pref="dom_serviceworker_enabled", Exposed=(Window,Worker)]
+[Pref="dom_serviceworker_enabled", SecureContext, Exposed=(Window,Worker)]
 interface ServiceWorkerContainer : EventTarget {
   readonly attribute ServiceWorker? controller;
-  //readonly attribute Promise<ServiceWorkerRegistration> ready;
+  readonly attribute Promise<ServiceWorkerRegistration> ready;
 
-  [NewObject] Promise<ServiceWorkerRegistration> register(USVString scriptURL,
+  [NewObject] Promise<ServiceWorkerRegistration> register((TrustedScriptURL or USVString) scriptURL,
                                                           optional RegistrationOptions options = {});
 
   [NewObject] Promise<(ServiceWorkerRegistration or undefined)> getRegistration(optional USVString clientURL = "");
-  //[NewObject] Promise<FrozenArray<ServiceWorkerRegistration>> getRegistrations();
+  [NewObject] Promise</*FrozenArray<ServiceWorkerRegistration>*/any> getRegistrations();
 
-  //void startMessages();
+  undefined startMessages();
 
   // events
-  //attribute EventHandler oncontrollerchange;
-  //attribute EventHandler onerror;
+  attribute EventHandler oncontrollerchange;
   attribute EventHandler onmessage;
   attribute EventHandler onmessageerror;
 };

@@ -236,7 +236,7 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     fn import_reaction(&self, f: crate::ClosureFn, slots: Vec<Value<'scope>>) -> JsObject<'scope> {
-        ObjectData { kind: ObjectKind::NativeClosure(NativeClosure { f, slots, constructor: false, constant: false }), proto: Some(self.context.function_proto), ..ObjectData::default() }.alloc(self.mc)
+        ObjectData { kind: ObjectKind::NativeClosure(NativeClosure { f, slots, constructor: false, constant: false, quiet: None }), proto: Some(self.context.function_proto), ..ObjectData::default() }.alloc(self.mc)
     }
 
     /// The spec's InnerModuleEvaluation with its recursion in `e`: goes on to the next body that is due.

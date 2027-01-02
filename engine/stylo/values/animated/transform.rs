@@ -1189,11 +1189,16 @@ impl ComputedTransformOperation {
         right: &[Self],
         procedure: Procedure,
     ) -> Result<Self, ()> {
-        let (left, _left_3d) = Transform::components_to_transform_3d_matrix(left, None)?;
-        let (right, _right_3d) = Transform::components_to_transform_3d_matrix(right, None)?;
-        Ok(Self::Matrix3D(
-            Matrix3D::from(left).animate(&Matrix3D::from(right), procedure)?,
-        ))
+        let (left, left_3d) = Transform::components_to_transform_3d_matrix(left, None)?;
+        let (right, right_3d) = Transform::components_to_transform_3d_matrix(right, None)?;
+        let (left, right) = (Matrix3D::from(left), Matrix3D::from(right));
+        // Two flat lists are interpolated as 2D matrices, and stay flat.
+        if !left_3d && !right_3d {
+            if let (Ok(left), Ok(right)) = (left.into_2d(), right.into_2d()) {
+                return Ok(Self::Matrix(left.animate(&right, procedure)?));
+            }
+        }
+        Ok(Self::Matrix3D(left.animate(&right, procedure)?))
     }
 
     fn animate_mismatched_transforms(

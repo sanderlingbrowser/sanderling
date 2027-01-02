@@ -14,7 +14,7 @@ use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::request::{
     CredentialsMode, Destination, Origin, Referrer, RequestMode, ResponseTainting,
 };
-use percent_encoding::percent_decode_str;
+use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde_json::json;
 use servo::ServoUrl;
 use servo::extension_clipboard::ClipboardAccess;
@@ -25,6 +25,7 @@ use servo::protocol_handler::{
 use url::Url;
 
 use super::downloads;
+use super::files::Files;
 use super::manifest::{CLIPBOARD_READ, Extension, fill_in_messages, resolve};
 use super::moving;
 use super::requests::Fetched;
@@ -33,10 +34,13 @@ use crate::downloads::Downloads;
 
 pub const SCHEME: &str = "chrome-extension";
 
-/// Where an extension's pages reach sites through. See `api.js`.
+/// Where an extension's pages reach sites through that it has permission for. See
+/// `Rules::way_for_extension`.
 const FETCH_PATH: &str = "_sanderling/fetch";
 /// Where they save files through.
 const DOWNLOAD_PATH: &str = "_sanderling/download";
+/// And where they keep files for themselves.
+const FILES_PATH: &str = "_sanderling/files";
 
 /// The least that pages of newer extensions forbid, whatever their manifest says: scripts that are
 /// not among the extension's files, and code from strings. Chrome does not install an extension that
@@ -51,6 +55,7 @@ pub struct Served {
     rules: Arc<Rules>,
     entries: Arc<RwLock<HashMap<String, Arc<Entry>>>>,
     downloads: Arc<OnceLock<Downloads>>,
+    files: Files,
     /// The pages that write the data of extensions from other browsers, by id.
     moving: Arc<RwLock<HashMap<String, Arc<moving::Page>>>>,
 }
@@ -62,23 +67,36 @@ struct Entry {
 }
 
 impl Served {
-    pub fn new(rules: Arc<Rules>) -> Self {
+    pub fn new(rules: Arc<Rules>, files: Files) -> Self {
         Self {
             rules,
             entries: Arc::default(),
             downloads: Arc::default(),
+            files,
             moving: Arc::default(),
         }
     }
 
     pub fn add(&self, extension: Arc<Extension>, nonce: String) {
+        let known = self.rules.extensions.write();
+        let mut known = known.unwrap_or_else(PoisonError::into_inner);
+        known.insert(extension.id.clone(), extension.clone());
+        drop(known);
         let mut entries = self.entries.write().unwrap_or_else(PoisonError::into_inner);
         entries.insert(extension.id.clone(), Arc::new(Entry { extension, nonce }));
     }
 
     pub fn remove(&self, id: &str) {
+        let known = self.rules.extensions.write();
+        known.unwrap_or_else(PoisonError::into_inner).remove(id);
         let mut entries = self.entries.write().unwrap_or_else(PoisonError::into_inner);
         entries.remove(id);
+        drop(entries);
+        self.files.forget(id);
+    }
+
+    pub(super) fn files(&self) -> Files {
+        self.files.clone()
     }
 
     /// What an extension may do with the clipboard at any time.
@@ -164,7 +182,7 @@ impl ProtocolHandler for Served {
                 .query()
                 .and_then(|query| percent_decode_str(query).decode_utf8().ok())
                 .and_then(|target| ServoUrl::parse(&target).ok())
-                .filter(|target| entry.may_fetch(target));
+                .filter(|target| may_fetch(&entry.extension, target));
             let (true, Some(target)) = (is_own_page, target) else {
                 return Box::pin(ready(failure(
                     "the extension has no access to this address",
@@ -177,7 +195,7 @@ impl ProtocolHandler for Served {
             let mut context = context.clone();
             // The site can send it on to another one.
             context.may_follow = Some(Arc::new(move |url| {
-                let may_follow = entry.may_fetch(url);
+                let may_follow = may_fetch(&entry.extension, url);
                 if may_follow {
                     local_network.allow(url.host_str().unwrap_or_default());
                 }
@@ -212,6 +230,17 @@ impl ProtocolHandler for Served {
                 let response = Response::new(url, timing);
                 *response.body.lock() = ResponseBody::Done(answer.to_string().into());
                 response
+            });
+        }
+
+        if path == FILES_PATH {
+            if !is_own_page {
+                return Box::pin(ready(failure("web pages may not use these files")));
+            }
+            let wish = percent_decode_str(url.query().unwrap_or_default()).decode_utf8_lossy();
+            let wish = wish.into_owned();
+            return Box::pin(async move {
+                self.files.answer(&entry.extension.id, wish, request, url).await
             });
         }
 
@@ -252,11 +281,31 @@ impl ProtocolHandler for Served {
     }
 }
 
-impl Entry {
-    fn may_fetch(&self, url: &ServoUrl) -> bool {
-        matches!(url.scheme(), "http" | "https") && self.extension.has_access_to(url.as_url())
+impl ProtocolHandler for Files {
+    fn load<'a>(
+        &'a self,
+        request: &'a mut Request,
+        _: &mut DoneChannel,
+        _: &FetchContext,
+    ) -> Pin<Box<dyn Future<Output = Response> + Send + 'a>> {
+        let url = request.current_url();
+        Box::pin(async move {
+            let response = self.serve(request, url).await;
+            response.unwrap_or_else(|| failure("there is no such file for this page"))
+        })
     }
 
+    /// Only the extension itself has them.
+    fn is_fetchable(&self) -> bool {
+        true
+    }
+
+    fn is_secure(&self) -> bool {
+        true
+    }
+}
+
+impl Entry {
     fn is_worker(&self, path: &str) -> bool {
         let background = self.extension.background.as_ref();
         background.is_some_and(|it| it.worker.is_some() && it.page == path)
@@ -300,6 +349,9 @@ impl Entry {
             &extension.content_security_policy
         };
         let mut policy = with_own_address(policy, &extension.id);
+        if !is_sandboxed {
+            policy = with_workers(&policy, &extension.id);
+        }
         if self.background_html(path).is_some() {
             policy = with_nonce(&policy, &self.nonce);
         }
@@ -313,7 +365,8 @@ impl Entry {
         }
         // In addition to the extension's own policy. What one of them forbids is forbidden.
         if extension.manifest_version > 2 && !is_sandboxed {
-            let mut least = with_own_address(LEAST_POLICY, &extension.id);
+            let least = with_own_address(LEAST_POLICY, &extension.id);
+            let mut least = with_workers(&least, &extension.id);
             if self.background_html(path).is_some() {
                 least = with_nonce(&least, &self.nonce);
             }
@@ -399,7 +452,7 @@ fn is_nested(request: &Request) -> bool {
         .is_some_and(|client| client.is_nested_browsing_context)
 }
 
-fn is_from_extension(request: &Request, id: &str) -> bool {
+pub(super) fn is_from_extension(request: &Request, id: &str) -> bool {
     match &request.origin {
         Origin::Origin(origin) => {
             origin.scheme() == Some(SCHEME)
@@ -435,6 +488,17 @@ fn request_through(request: &Request, target: ServoUrl) -> Request {
     request
 }
 
+/// Whether an extension's pages can read what this address answers.
+pub(super) fn may_fetch(extension: &Extension, url: &ServoUrl) -> bool {
+    matches!(url.scheme(), "http" | "https") && extension.has_access_to(url.as_url())
+}
+
+/// The address of the extension's own through which its pages reach this one.
+pub(super) fn way_through(id: &str, url: &ServoUrl) -> ServoUrl {
+    let target = utf8_percent_encode(url.as_str(), NON_ALPHANUMERIC);
+    ServoUrl::parse(&format!("{SCHEME}://{id}/{FETCH_PATH}?{target}")).expect("it is an address")
+}
+
 fn failure(reason: &str) -> Response {
     Response::network_error(NetworkError::ResourceLoadError(reason.into()))
 }
@@ -453,13 +517,32 @@ fn with_own_address(policy: &str, id: &str) -> String {
         .join(" ")
 }
 
+fn sources_of<'a>(policy: &'a str, wanted: &str) -> Option<&'a str> {
+    policy.split(';').find_map(|directive| {
+        let (name, sources) = directive.trim().split_once(char::is_whitespace)?;
+        name.eq_ignore_ascii_case(wanted).then_some(sources)
+    })
+}
+
+/// Pages that may run the extension's own scripts may also start workers from blobs, as in Chrome.
+/// WPS PDF reads files in one. Those get the page's policy, which keeps other scripts out of them.
+fn with_workers(policy: &str, id: &str) -> String {
+    let sources_of = |wanted| sources_of(policy, wanted);
+    let own = format!("{SCHEME}://{id}");
+    match sources_of("script-src").or_else(|| sources_of("default-src")) {
+        Some(sources)
+            if sources_of("worker-src").is_none()
+                && sources_of("child-src").is_none()
+                && sources.split_whitespace().any(|source| source == own) =>
+        {
+            format!("{policy}; worker-src {sources} blob:")
+        }
+        _ => policy.to_owned(),
+    }
+}
+
 fn with_nonce(policy: &str, nonce: &str) -> String {
-    let sources_of = |wanted: &str| {
-        policy.split(';').find_map(|directive| {
-            let (name, sources) = directive.trim().split_once(char::is_whitespace)?;
-            name.eq_ignore_ascii_case(wanted).then_some(sources)
-        })
-    };
+    let sources_of = |wanted| sources_of(policy, wanted);
     // Without rules of their own, scripts follow those for everything.
     if sources_of("script-src").is_none()
         && let Some(sources) = sources_of("default-src")
@@ -577,6 +660,22 @@ mod tests {
             with_own_address("script-src 'self'; style-src 'self' x", "abc"),
             "script-src chrome-extension://abc; style-src chrome-extension://abc x"
         );
+    }
+
+    #[test]
+    fn workers_can_come_from_blobs() {
+        let own = "script-src chrome-extension://abc x";
+        assert_eq!(
+            with_workers(own, "abc"),
+            format!("{own}; worker-src chrome-extension://abc x blob:")
+        );
+        for policy in [
+            "script-src https://a.example",
+            "script-src chrome-extension://abc; worker-src chrome-extension://abc",
+            "default-src 'none'",
+        ] {
+            assert_eq!(with_workers(policy, "abc"), policy);
+        }
     }
 
     #[test]

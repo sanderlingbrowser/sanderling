@@ -12,7 +12,7 @@ pub use backing::{Backing, External, SharedBytes, SharedMemory, WaitResult, keep
 pub use j8macros::heap;
 pub use j8taskqueue::Quota;
 pub use paragc;
-pub use paragc::ExternalCharge;
+pub use paragc::{ExternalCharge, fetch_ahead};
 pub use runtime::*;
 pub use semantics::*;
 pub use storage::*;

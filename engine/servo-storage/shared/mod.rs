@@ -94,7 +94,7 @@ impl StoreError {
 /// ends.
 static IN_MEMORY: LazyLock<Mutex<HashMap<PathBuf, Arc<Store>>>> = LazyLock::new(Mutex::default);
 
-const IN_MEMORY_FOLDER: &str = "in-memory:";
+pub(crate) const IN_MEMORY_FOLDER: &str = "in-memory:";
 
 /// Makes a database in memory, and returns the path that it is known by.
 pub(crate) fn make_in_memory() -> Result<PathBuf, StoreError> {

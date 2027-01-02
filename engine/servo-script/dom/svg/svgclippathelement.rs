@@ -6,19 +6,25 @@ use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix};
+use js::context::JSContext;
 use js::rust::HandleObject;
 use stylo_dom::ElementState;
 
+use crate::dom::bindings::codegen::Bindings::SVGClipPathElementBinding::SVGClipPathElementMethods;
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::document::Document;
 use crate::dom::node::Node;
 use crate::dom::node::virtualmethods::VirtualMethods;
+use crate::dom::svg::svganimatedenumeration::{SVGAnimatedEnumeration, svg_enumeration_attributes};
+use crate::dom::svg::svganimatedtransformlist::SVGAnimatedTransformList;
 use crate::dom::svg::svgelement::SVGElement;
 
 #[dom_struct]
 pub(crate) struct SVGClipPathElement {
     svgelement: SVGElement,
+    clip_path_units: MutNullableDom<SVGAnimatedEnumeration>,
+    transform: MutNullableDom<SVGAnimatedTransformList>,
 }
 
 impl SVGClipPathElement {
@@ -34,6 +40,8 @@ impl SVGClipPathElement {
                 prefix,
                 document,
             ),
+            clip_path_units: Default::default(),
+            transform: Default::default(),
         }
     }
 
@@ -50,6 +58,18 @@ impl SVGClipPathElement {
             document,
             proto,
         )
+    }
+}
+
+impl SVGClipPathElementMethods<crate::DomTypeHolder> for SVGClipPathElement {
+    svg_enumeration_attributes! {
+        ClipPathUnits => clip_path_units, "clipPathUnits", UNIT_TYPES, 1;
+    }
+
+    /// <https://svgwg.org/svg2-draft/masking.html#__svg__SVGClipPathElement__transform>
+    fn Transform(&self, cx: &mut JSContext) -> DomRoot<SVGAnimatedTransformList> {
+        self.transform
+            .or_init(|| SVGAnimatedTransformList::new(cx, self.upcast()))
     }
 }
 

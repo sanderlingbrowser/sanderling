@@ -164,6 +164,10 @@ pub struct ImportRule {
     /// A `layer()` function name.
     pub layer: ImportLayer,
 
+    /// Sanderling: whether scripts may read the rules of the stylesheet.
+    /// <https://drafts.csswg.org/cssom/#concept-css-style-sheet-origin-clean-flag>
+    pub origin_clean: bool,
+
     /// The line and column of the rule's source code.
     pub source_location: SourceLocation,
 }
@@ -226,6 +230,7 @@ impl DeepCloneWithLock for ImportRule {
             stylesheet: self.stylesheet.deep_clone_with_lock(lock, guard),
             supports: self.supports.clone(),
             layer: self.layer.clone(),
+            origin_clean: self.origin_clean,
             source_location: self.source_location,
         }
     }

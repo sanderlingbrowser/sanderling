@@ -8,7 +8,22 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr;
 
-/// What a page process may do. Everything else is refused: files, the network, other programs and
+/// What a process is for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    /// Has a JavaScript engine, which makes machine code, and draws text.
+    Pages,
+    /// Has the decoders of the system.
+    Decoders,
+    /// Has the driver of the graphics card.
+    Graphics,
+    /// Has the driver as well, and draws whole pages with OpenGL.
+    Drawing,
+    /// Reads what servers send, from connections that it is given. It cannot open any itself.
+    Network,
+}
+
+/// What every process may do. Everything else is refused: files, the network, other programs and
 /// processes, the services of the system, devices, the clipboard, the screen.
 ///
 /// The first operations are allowed even with `deny default`, so they are named.
@@ -20,7 +35,6 @@ const RULES: &str = r##"(version 1)
 ; With how much memory it uses, by which it knows when to clean up.
 (allow process-info-pidinfo process-info-rusage process-info-setcontrol (target self))
 (allow signal (target self))
-(if (defined? 'dynamic-code-generation) (allow dynamic-code-generation))
 
 ; What kind of computer this is. Not its name, kern.hostname.
 (allow sysctl-read
@@ -51,7 +65,13 @@ const RULES: &str = r##"(version 1)
     (subpath "/usr/share/zoneinfo")
     (subpath "/private/var/db/timezone"))
 (allow file-read-metadata (literal "/var"))
+"##;
 
+const CODE_RULES: &str = r##"
+(if (defined? 'dynamic-code-generation) (allow dynamic-code-generation))
+"##;
+
+const FONT_RULES: &str = r##"
 ; Fonts, and the service that knows which there are.
 (allow file-read*
     (subpath "/Library/Fonts")
@@ -62,18 +82,100 @@ const RULES: &str = r##"(version 1)
     (global-name "com.apple.fonts"))
 "##;
 
+const DECODER_RULES: &str = r##"
+; The system decodes films in a process of its own, and lists there what it has for sound. It checks
+; the signature of its decoders before it uses them. Pictures for calls are encoded in another one.
+(allow mach-lookup
+    (global-name "com.apple.coremedia.videodecoder")
+    (xpc-service-name "com.apple.coremedia.videodecoder")
+    (global-name "com.apple.coremedia.videoencoder")
+    (xpc-service-name "com.apple.coremedia.videoencoder")
+    (global-name "com.apple.trustd.agent")
+    (global-name "com.apple.audio.AudioComponentRegistrar"))
+; The system's decoders for sound, which it loads when one is used.
+(allow file-read* file-map-executable
+    (subpath "/System/Library/Components")
+    (subpath "/System/Library/Extensions")
+    (subpath "/System/Library/Video/Plug-Ins"))
+; The chip's decoder, and the pictures that it shares. A Mac inside another one has its own.
+(allow iokit-open
+    (iokit-registry-entry-class
+        "AppleM2ScalerParavirtDriver"
+        "AppleVideoToolboxParavirtualizationDriver")
+    (iokit-user-client-class
+        "AppleVideoToolboxParavirtualizationUserClient"
+        "IOSurfaceAcceleratorParavirtClient"
+        "IOSurfaceRootUserClient"))
+(allow iokit-get-properties)
+"##;
+
+const GRAPHICS_RULES: &str = r##"
+; Metal: the driver, the memory that is shared with the browser, and the service that translates
+; shaders.
+(allow iokit-open
+    (iokit-connection "IOAccelerator")
+    (iokit-user-client-class
+        "AGPMClient"
+        "AGXDeviceUserClient"
+        "AppleGraphicsControlClient"
+        "AppleGraphicsPolicyClient"
+        "AppleMGPUPowerControlClient"
+        "AppleParavirtDeviceUserClient"
+        "IOAccelerationUserClient"
+        "IOSurfaceRootUserClient"))
+(allow iokit-get-properties)
+(allow mach-lookup
+    (global-name "com.apple.CARenderServer")
+    (global-name "com.apple.gpumemd.source")
+    (global-name "com.apple.MTLCompilerService")
+    (xpc-service-name "com.apple.MTLCompilerService"))
+(allow sysctl-read (sysctl-name-regex #"^kern\.(memorystatus_level|osvariant_status|maxfilesperproc)$"))
+(allow file-read* file-map-executable
+    (subpath "/System/Library/Extensions")
+    (subpath "/Library/GPUBundles"))
+(allow file-read* (literal "/System/Library/CoreServices/SystemVersion.plist"))
+(allow process-info-pidinfo process-info-setcontrol (target self))
+"##;
+
+const OPENGL_RULES: &str = r##"
+; The service that translates the shaders of OpenGL, and where it puts them.
+(allow mach-lookup (global-name "com.apple.cvmsServ"))
+(allow file-read* file-map-executable (subpath "/private/var/db/CVMS"))
+"##;
+
 unsafe extern "C" {
     // Apple calls these outdated, and has no other way for a program that locks itself in.
     fn sandbox_init(profile: *const c_char, flags: u64, error: *mut *mut c_char) -> c_int;
     fn sandbox_free_error(error: *mut c_char);
 }
 
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFBundleGetMainBundle() -> *const std::ffi::c_void;
+}
+
 /// Locks this process in for good. It keeps its channels, and otherwise cannot open files, connect
 /// to anything, start programs, or reach other processes.
-pub fn confine() -> io::Result<()> {
+pub fn confine(kind: Kind) -> io::Result<()> {
+    // The system's parts for graphics ask where this program is, and crash without an answer. The
+    // system keeps the first one.
+    if matches!(kind, Kind::Decoders | Kind::Graphics | Kind::Drawing) {
+        // SAFETY: may be called at any time, and what it returns stays with the system.
+        unsafe { CFBundleGetMainBundle() };
+    }
     let mut rules = RULES.to_owned();
+    for part in match kind {
+        Kind::Pages => &[CODE_RULES, FONT_RULES][..],
+        Kind::Decoders => &[DECODER_RULES],
+        Kind::Graphics => &[GRAPHICS_RULES],
+        Kind::Drawing => &[GRAPHICS_RULES, OPENGL_RULES, FONT_RULES],
+        Kind::Network => &[],
+    } {
+        rules += part;
+    }
     // The fonts that the user has added.
-    if let Some(folder) = std::env::home_dir().and_then(|home| home.canonicalize().ok())
+    if matches!(kind, Kind::Pages | Kind::Drawing)
+        && let Some(folder) = std::env::home_dir().and_then(|home| home.canonicalize().ok())
         && let Some(folder) = quoted(&folder.join("Library/Fonts"))
     {
         rules += &format!("(allow file-read* (subpath {folder}))\n");

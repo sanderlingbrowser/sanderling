@@ -129,3 +129,9 @@ partial interface HTMLInputElement {
   [Pref="dom_entries_api_enabled"] attribute boolean webkitdirectory;
   [Pref="dom_entries_api_enabled"] readonly attribute /* FrozenArray<FileSystemEntry> */ any webkitEntries;
 };
+
+// Added for Sanderling: attributes that had been left out.
+partial interface HTMLInputElement {
+  [CEReactions] attribute DOMString align;
+  [CEReactions] attribute DOMString autocomplete;
+};

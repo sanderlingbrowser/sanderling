@@ -28,15 +28,62 @@ pub const LONGEST: usize = 64 << 10;
 const LARGEST_PACKAGE: u64 = 512 << 20;
 const SIGNATURE_LINES: usize = 4;
 
+const WINDOWS_ARM64: &str = "windows-arm64";
+const MACOS_ARM64: &str = "macos-arm64";
+/// What a version for x64 takes on a computer with an ARM processor.
+pub const FOR_ARM: &str = if cfg!(target_os = "macos") {
+    MACOS_ARM64
+} else {
+    WINDOWS_ARM64
+};
+
+/// Whether this is the version for x64, and the system translates it for an ARM processor.
+pub fn is_translated() -> bool {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        use windows::Win32::System::SystemInformation::{
+            IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_ARM64,
+        };
+        use windows::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2};
+        let (mut own, mut native) = (IMAGE_FILE_MACHINE(0), IMAGE_FILE_MACHINE(0));
+        // SAFETY: both are written before it returns.
+        let answer = unsafe { IsWow64Process2(GetCurrentProcess(), &mut own, Some(&mut native)) };
+        answer.is_ok() && native == IMAGE_FILE_MACHINE_ARM64
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        let mut answer: libc::c_int = 0;
+        let mut size = size_of_val(&answer);
+        // SAFETY: the name ends with a zero, and there is room for the answer. Without a translator
+        // there is no such name, and the answer stays.
+        let result = unsafe {
+            libc::sysctlbyname(
+                c"sysctl.proc_translated".as_ptr(),
+                (&raw mut answer).cast(),
+                &raw mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        result == 0 && answer == 1
+    }
+    #[cfg(not(all(any(windows, target_os = "macos"), target_arch = "x86_64")))]
+    false
+}
+
 /// The system this is built for, as packages call it.
 pub const SYSTEM: &str = if cfg!(all(windows, target_arch = "x86_64")) {
     "windows-x64"
+} else if cfg!(all(windows, target_arch = "aarch64")) {
+    WINDOWS_ARM64
 } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-    "macos-arm64"
+    MACOS_ARM64
 } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
     "macos-x64"
 } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
     "linux-x64"
+} else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+    "linux-arm64"
 } else {
     "other"
 };

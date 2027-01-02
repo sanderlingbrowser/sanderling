@@ -21,11 +21,14 @@ use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::svg::geometry;
 use crate::dom::svg::svganimatedtransformlist::SVGAnimatedTransformList;
 use crate::dom::svg::svgelement::SVGElement;
+use crate::dom::svg::svgstringlist::SVGStringList;
 
 #[dom_struct]
 pub(crate) struct SVGGraphicsElement {
     svgelement: SVGElement,
     transform: MutNullableDom<SVGAnimatedTransformList>,
+    required_extensions: MutNullableDom<SVGStringList>,
+    system_language: MutNullableDom<SVGStringList>,
 }
 
 impl SVGGraphicsElement {
@@ -51,6 +54,8 @@ impl SVGGraphicsElement {
         SVGGraphicsElement {
             svgelement: SVGElement::new_inherited_with_state(state, tag_name, prefix, document),
             transform: Default::default(),
+            required_extensions: Default::default(),
+            system_language: Default::default(),
         }
     }
 }
@@ -66,6 +71,18 @@ pub(crate) fn new_matrix(
 }
 
 impl SVGGraphicsElementMethods<crate::DomTypeHolder> for SVGGraphicsElement {
+    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGGraphicsElement__requiredExtensions>
+    fn RequiredExtensions(&self, cx: &mut JSContext) -> DomRoot<SVGStringList> {
+        self.required_extensions
+            .or_init(|| SVGStringList::new(cx, self.upcast(), LocalName::from("requiredExtensions"), false))
+    }
+
+    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGGraphicsElement__systemLanguage>
+    fn SystemLanguage(&self, cx: &mut JSContext) -> DomRoot<SVGStringList> {
+        self.system_language
+            .or_init(|| SVGStringList::new(cx, self.upcast(), LocalName::from("systemLanguage"), true))
+    }
+
     /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGGraphicsElement__transform>
     fn Transform(&self, cx: &mut JSContext) -> DomRoot<SVGAnimatedTransformList> {
         self.transform

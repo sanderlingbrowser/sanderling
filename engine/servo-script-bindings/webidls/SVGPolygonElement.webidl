@@ -5,6 +5,8 @@
 // https://svgwg.org/svg2-draft/shapes.html#InterfaceSVGPolygonElement
 [Exposed=Window]
 interface SVGPolygonElement : SVGGeometryElement {
+  [SameObject] readonly attribute SVGPointList points;
+  [SameObject] readonly attribute SVGPointList animatedPoints;
 };
 
 // SVGPolygonElement includes SVGAnimatedPoints;

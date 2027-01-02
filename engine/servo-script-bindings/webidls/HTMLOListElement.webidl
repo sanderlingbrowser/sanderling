@@ -22,3 +22,11 @@ partial interface HTMLOListElement {
   // [CEReactions]
   //         attribute boolean compact;
 };
+
+// Added for Sanderling: attributes that had been left out.
+partial interface HTMLOListElement {
+  [CEReactions] attribute boolean reversed;
+  [CEReactions] attribute long start;
+  [CEReactions] attribute DOMString type;
+  [CEReactions] attribute boolean compact;
+};

@@ -19,6 +19,7 @@ use crate::values::computed::{self, CSSPixelLength, Context, FontSize};
 use crate::values::generics::NonNegative;
 use crate::values::generics::length as generics;
 use crate::values::generics::length::{
+    CalcSizeBasis,
     GenericAnchorSizeFunction, GenericFitTolerance, GenericLengthOrNumber,
     GenericLengthPercentageOrNormal, GenericMargin, GenericMaxSize, GenericSize,
 };
@@ -561,6 +562,11 @@ impl NoCalcLength {
         !self.unit.is_font_relative() && self.unit != LengthUnit::ServoCharacterWidth
     }
 
+    /// Added for Sanderling: whether the length is the same everywhere.
+    pub fn is_absolute(&self) -> bool {
+        self.unit.is_absolute()
+    }
+
     /// Returns the SortKey for this length. Must not be called on the internal
     /// `ServoCharacterWidth` unit.
     pub(crate) fn sort_key(&self) -> crate::values::generics::calc::SortKey {
@@ -587,18 +593,21 @@ impl NoCalcLength {
         Self::parse_dimension_with_flags(context.parsing_mode, context.in_page_rule(), value, unit)
     }
 
+    #[inline]
     pub(crate) fn try_op<O>(&self, other: &Self, op: O) -> Result<Self, ()>
     where
         O: Fn(f32, f32) -> f32,
     {
+        // Sanderling: fast-path matching canonical units (`px` or any non-absolute unit) to avoid
+        // calling `to_px_if_absolute()` twice on every calc simplification.
+        if self.unit == other.unit && (self.unit == LengthUnit::Px || !self.unit.is_absolute()) {
+            return Ok(Self::new(self.unit, op(self.value, other.value)));
+        }
         // For absolute lengths, normalize both to px and produce a px result.
         if let (Some(a), Some(b)) = (self.to_px_if_absolute(), other.to_px_if_absolute()) {
             return Ok(Self::new(LengthUnit::Px, op(a, b)));
         }
-        if self.unit != other.unit {
-            return Err(());
-        }
-        Ok(Self::new(self.unit, op(self.value, other.value)))
+        Err(())
     }
 
     pub(crate) fn map(&self, mut op: impl FnMut(f32) -> f32) -> Self {
@@ -1773,7 +1782,7 @@ pub type NonNegativeLengthOrAuto = generics::LengthPercentageOrAuto<NonNegativeL
 pub type LengthOrNumber = GenericLengthOrNumber<Length, Number>;
 
 /// A specified value for `min-width`, `min-height`, `width` or `height` property.
-pub type Size = GenericSize<NonNegativeLengthPercentage>;
+pub type Size = GenericSize<NonNegativeLengthPercentage, LengthPercentage>;
 
 impl Parse for Size {
     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
@@ -1823,7 +1832,7 @@ fn is_fit_content_function_enabled() -> bool {
 }
 
 macro_rules! parse_fit_content_function {
-    ($size:ident, $input:expr, $context:expr, $allow_quirks:expr) => {
+    ($size:ident, $input:expr, $context:expr, $allow_quirks:expr, $allow_auto:expr) => {
         if is_fit_content_function_enabled() {
             if let Ok(length) = $input.try_parse(|input| {
                 input.expect_function_matching("fit-content")?;
@@ -1834,7 +1843,81 @@ macro_rules! parse_fit_content_function {
                 return Ok($size::FitContentFunction(length));
             }
         }
+        // Added for Sanderling.
+        if is_stretch_enabled() {
+            if let Ok(length) = $input.try_parse(|input| {
+                input.expect_function_matching("stretch")?;
+                input.parse_nested_block(|i| {
+                    NonNegativeLengthPercentage::parse_quirky($context, i, $allow_quirks)
+                })
+            }) {
+                return Ok($size::StretchFunction(length));
+            }
+        }
+        if let Ok(size) = $input.try_parse(|input| CalcSize::parse($context, input, $allow_auto)) {
+            return Ok($size::CalcSize(Box::new(size)));
+        }
     };
+}
+
+/// A specified `calc-size()`.
+pub type CalcSize = generics::GenericCalcSize<LengthPercentage>;
+
+impl CalcSize {
+    fn parse(
+        context: &ParserContext,
+        input: &mut Parser,
+        allow_auto: bool,
+    ) -> Result<Self, ParseError> {
+        input.expect_function_matching("calc-size")?;
+        input.parse_nested_block(|input| {
+            // The basis is a keyword, another calc-size() or a length. The latter two go into the
+            // sum right away.
+            let keyword = input.try_parse(|input| {
+                Ok(try_match_ident_ignore_ascii_case! { input,
+                    "any" => CalcSizeBasis::Any,
+                    "auto" if allow_auto => CalcSizeBasis::Auto,
+                    "max-content" => CalcSizeBasis::MaxContent,
+                    "min-content" => CalcSizeBasis::MinContent,
+                    "fit-content" => CalcSizeBasis::FitContent,
+                    "stretch" => CalcSizeBasis::Stretch,
+                })
+            });
+            let is_any = matches!(keyword, Ok(CalcSizeBasis::Any));
+            let (basis, inner) = match keyword {
+                Ok(basis) => (basis, None),
+                Err(_) => {
+                    let inner = match input
+                        .try_parse(|input| CalcSize::parse(context, input, allow_auto))
+                    {
+                        // Not in the specification's grammar, but nobody writes it.
+                        Ok(inner) => inner,
+                        Err(_) => CalcSize {
+                            basis: CalcSizeBasis::Any,
+                            factor: 0.,
+                            offset: LengthPercentage::parse(context, input)?,
+                        },
+                    };
+                    (inner.basis, Some(inner))
+                },
+            };
+            input.expect_comma()?;
+            let (mut factor, mut sum) = CalcNode::parse_calc_size_sum(context, input, !is_any)?;
+            if let Some(inner) = inner {
+                sum.add_scaled(inner.offset, factor);
+                factor *= inner.factor;
+            }
+            let offset = sum.into_length_percentage()?;
+            if !factor.is_finite() {
+                return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+            }
+            Ok(CalcSize {
+                basis,
+                factor,
+                offset,
+            })
+        })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1887,7 +1970,7 @@ impl Size {
     ) -> Result<Self, ParseError> {
         parse_size_non_length!(Size, input, allow_webkit_fill_available,
                                "auto" => Auto);
-        parse_fit_content_function!(Size, input, context, allow_quirks);
+        parse_fit_content_function!(Size, input, context, allow_quirks, true);
 
         let allow_anchor = allow_anchor_functions == ParseAnchorFunctions::Yes
             && crate::pref!("layout.css.anchor-positioning.enabled", gecko = true);
@@ -1959,7 +2042,7 @@ impl Size {
 }
 
 /// A specified value for `max-width` or `max-height` property.
-pub type MaxSize = GenericMaxSize<NonNegativeLengthPercentage>;
+pub type MaxSize = GenericMaxSize<NonNegativeLengthPercentage, LengthPercentage>;
 
 impl Parse for MaxSize {
     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
@@ -1977,7 +2060,7 @@ impl MaxSize {
         let allow_webkit_fill_available = is_webkit_fill_available_enabled_in_all_size_properties();
         parse_size_non_length!(MaxSize, input, allow_webkit_fill_available,
                                "none" => None);
-        parse_fit_content_function!(MaxSize, input, context, allow_quirks);
+        parse_fit_content_function!(MaxSize, input, context, allow_quirks, false);
 
         match input
             .try_parse(|i| NonNegativeLengthPercentage::parse_quirky(context, i, allow_quirks))

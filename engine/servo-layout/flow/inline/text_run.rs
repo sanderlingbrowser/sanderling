@@ -13,7 +13,8 @@ use font_types::Tag;
 use fonts::font_feature_values::ResolvedFontVariantAlternates;
 use fonts::{FontContext, FontRef, ShapedText, ShapedTextSlice, ShapingFlags, ShapingOptions};
 use icu_locale_core::LanguageIdentifier;
-use icu_properties::props::{EnumeratedProperty, LineBreak};
+use icu_properties::CodePointMapData;
+use icu_properties::props::{EnumeratedProperty, GeneralCategory, LineBreak, VerticalOrientation};
 use log::warn;
 use malloc_size_of_derive::MallocSizeOf;
 use servo_arc::Arc as ServoArc;
@@ -27,6 +28,7 @@ use style::computed_values::text_wrap_mode::T as TextWrapMode;
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
 use style::computed_values::word_break::T as WordBreak;
 use style::font_face::FontLanguageOverride;
+use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
 use style::values::computed::{
     FontFeatureSettings, FontVariantEastAsian, FontVariantLigatures, FontVariantNumeric,
@@ -81,6 +83,28 @@ impl FontAndScriptInfo {
         }
     }
 
+    /// Sanderling: the same, but in another direction.
+    pub(crate) fn with_bidi_level(&self, bidi_level: Level) -> Self {
+        Self {
+            script: self.script,
+            font_info: Arc::new(FontInfo {
+                bidi_level,
+                ..(*self.font_info).clone()
+            }),
+        }
+    }
+
+    /// Sanderling: the same for the marks of `text-emphasis`.
+    pub(crate) fn for_emphasis_mark(font: FontRef, language: Atom) -> Self {
+        Self {
+            script: Script::Common,
+            font_info: Arc::new(FontInfo {
+                language,
+                ..FontInfo::simple_for_font(font)
+            }),
+        }
+    }
+
     /// Sanderling: the same for an ellipsis, which goes to the end of a line in the direction
     /// `bidi_level`.
     pub(crate) fn for_ellipsis(font: FontRef, bidi_level: Level) -> Self {
@@ -131,6 +155,8 @@ pub(crate) struct FontInfo {
     ///
     /// Any alternate names are already resolved at this point.
     pub alternates: ResolvedFontVariantAlternates,
+    /// Sanderling: whether the letters stand upright below each other, in vertical text.
+    pub upright: bool,
 }
 
 impl FontInfo {
@@ -150,8 +176,26 @@ impl FontInfo {
             feature_settings: FontFeatureSettings::normal(),
             position: FontVariantPosition::Normal,
             alternates: Default::default(),
+            upright: false,
         }
     }
+}
+
+/// Sanderling: how tall this letter is on the line when it stands upright below others.
+pub(crate) fn height_of_upright_letter(font: FontRef, letter: char) -> Au {
+    let info = FontAndScriptInfo {
+        font_info: Arc::new(FontInfo {
+            upright: true,
+            ..FontInfo::simple_for_font(font)
+        }),
+        script: Script::from(letter),
+    };
+    info.font_info
+        .font
+        .shape_text(letter.encode_utf8(&mut [0; 4]), &(&info).into())
+        .glyphs()
+        .map(|glyph| glyph.advance())
+        .sum()
 }
 
 impl From<&FontAndScriptInfo> for ShapingOptions {
@@ -160,6 +204,9 @@ impl From<&FontAndScriptInfo> for ShapingOptions {
         let mut flags = ShapingFlags::empty();
         if info.font_info.bidi_level.is_rtl() {
             flags.insert(ShapingFlags::RTL_FLAG);
+        }
+        if info.font_info.upright {
+            flags.insert(ShapingFlags::UPRIGHT_FLAG);
         }
 
         // From https://www.w3.org/TR/css-text-3/#cursive-script:
@@ -199,6 +246,25 @@ impl From<&FontAndScriptInfo> for ShapingOptions {
             alternates: info.font_info.alternates.clone(),
         }
     }
+}
+
+/// Sanderling: whether a letter of vertical text stands upright or lies on its side.
+/// <https://drafts.csswg.org/css-writing-modes/#text-orientation>
+fn is_upright(character: char, writing_mode: WritingMode, previous_is_upright: bool) -> bool {
+    if writing_mode.is_sideways() {
+        return false;
+    }
+    if writing_mode.is_upright() {
+        return true;
+    }
+    // Accents and the like go with their letter.
+    if matches!(
+        CodePointMapData::<GeneralCategory>::new().get(character),
+        GeneralCategory::NonspacingMark | GeneralCategory::EnclosingMark | GeneralCategory::Format
+    ) {
+        return previous_is_upright;
+    }
+    CodePointMapData::<VerticalOrientation>::new().get(character) != VerticalOrientation::Rotated
 }
 
 #[derive(Clone, Debug, MallocSizeOf)]
@@ -250,7 +316,11 @@ impl TextRunSegment {
         new_font: &Option<FontRef>,
         new_script: Script,
         new_bidi_level: Level,
+        upright: bool,
     ) -> bool {
+        if self.info.font_info.upright != upright {
+            return false;
+        }
         if self.info.font_info.bidi_level != new_bidi_level {
             return false;
         }
@@ -303,7 +373,12 @@ impl TextRunSegment {
                     style.word_break == WordBreak::BreakWord)
         };
         let mut character_range_start = self.character_range.start;
+        // Sanderling: the runs before this one are on the line already.
+        let mut next_run = 0;
         for (run_index, run) in self.runs.iter().enumerate() {
+            if run_index < next_run {
+                continue;
+            }
             let new_character_range_end = character_range_start + run.character_count();
 
             // Break before each unbreakable run in this TextRun, except the first unless the
@@ -313,6 +388,19 @@ impl TextRunSegment {
             }
 
             let run_start = text_run.run_data.character_range_in_ifc_text.start;
+            if let Some((count, joined)) = ifc.words_that_fit(&self.runs[run_index..]) {
+                let end = character_range_start + joined.character_count();
+                ifc.push_shaped_text_slice_to_unbreakable_segment(
+                    joined,
+                    text_run,
+                    &self.info,
+                    character_range_start - run_start..end - run_start,
+                );
+                character_range_start = end;
+                next_run = run_index + count;
+                continue;
+            }
+
             let mut run = run.clone();
             // Sanderling: a word that is longer than a line is broken anywhere, if the page says
             // so. The first part is as long as a line, and so on a line of its own.
@@ -396,6 +484,14 @@ pub(crate) struct SharedTextRunData {
     /// selection.
     // TODO: make this more compact with a pair of `AtomicUsize`?
     pub selection: AtomicRefCell<Option<RangeAny<Utf32CodeUnits>>>,
+    /// Sanderling: lock-free fast-path flag indicating whether `selection` is `Some(_)`,
+    /// avoiding an `AtomicRefCell::borrow()` on every unselected `TextFragment` during paint.
+    pub has_selection: AtomicBool,
+    /// Added for Sanderling: the parts that are misspelled, in characters of the DOM node.
+    #[ignore_malloc_size_of = "The document has them too"]
+    pub misspellings: AtomicRefCell<Option<Arc<[Range<u32>]>>>,
+    /// Whether there are any, as for the selection.
+    pub has_misspellings: AtomicBool,
     /// Whether a caret should be painted when the selection is an empty range (start == end)
     pub paints_caret: AtomicBool,
     /// Whether a caret placeholder should be added for empty text runs or for empty
@@ -407,6 +503,41 @@ pub(crate) struct SharedTextRunData {
 }
 
 impl SharedTextRunData {
+    /// Sanderling: lock-free fast path for `selection` — avoids `AtomicRefCell::borrow()`
+    /// on every unselected `TextFragment` during display list construction.
+    #[inline]
+    pub(crate) fn selection(&self) -> Option<RangeAny<Utf32CodeUnits>> {
+        if !self.has_selection.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        *self.selection.borrow()
+    }
+
+    #[inline]
+    pub(crate) fn set_selection(&self, new_range: Option<RangeAny<Utf32CodeUnits>>) {
+        let is_some = new_range.is_some();
+        *self.selection.borrow_mut() = new_range;
+        self.has_selection
+            .store(is_some, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Added for Sanderling.
+    #[inline]
+    pub(crate) fn misspellings(&self) -> Option<Arc<[Range<u32>]>> {
+        if !self.has_misspellings.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        self.misspellings.borrow().clone()
+    }
+
+    /// Added for Sanderling.
+    pub(crate) fn set_misspellings(&self, misspellings: Option<Arc<[Range<u32>]>>) {
+        let is_some = misspellings.is_some();
+        *self.misspellings.borrow_mut() = misspellings;
+        self.has_misspellings
+            .store(is_some, std::sync::atomic::Ordering::Release);
+    }
+
     /// Map a range in the originating `TextRun`'s DOM node text into the range in the
     /// `TextRun`'s layout transformed (by white space collapse and `text-transform`)
     /// text.
@@ -593,6 +724,8 @@ impl TextRun {
         };
         let text_rendering = inherited_text_style.text_rendering;
 
+        let writing_mode = parent_style.writing_mode;
+        let mut upright = false;
         let mut current: Option<TextRunSegment> = None;
         let mut results = Vec::new();
         let finish_current_segment =
@@ -604,11 +737,49 @@ impl TextRun {
 
         let text_run_text =
             &formatting_context_text[Utf8CodeUnits::to_usize_range(&self.text_range)];
-        let char_iterator = TwoCharsAtATimeIterator::new(text_run_text.chars());
+        let mut characters = text_run_text.chars();
+        let mut next_relative_character_index = 0;
 
         // The next bytes index of the character within the entire inline formatting context's text.
         let mut next_byte_index = self.text_range.start;
-        for (relative_character_index, (character, next_character)) in char_iterator.enumerate() {
+        loop {
+            // Sanderling: most text is printable ASCII, and goes on with the segment before it.
+            if let Some(current) = current.as_mut() &&
+                !writing_mode.is_vertical() &&
+                bidi_levels.info.is_none() &&
+                matches!(current.info.script, Script::Latin | Script::Common) &&
+                current.is_compatible(&None, Script::Common, Level::ltr(), upright)
+            {
+                let text = characters.as_str();
+                let length = font_group.known_ascii_length(text, &current.info.font_info.font);
+                if length > 0 {
+                    let (known, rest) = text.split_at(length);
+                    characters = rest.chars();
+                    next_byte_index += Utf8CodeUnits(length as u32);
+                    next_relative_character_index += length;
+                    let script = if current.info.script == Script::Latin ||
+                        known.bytes().any(|byte| byte.is_ascii_alphabetic())
+                    {
+                        Script::Latin
+                    } else {
+                        Script::Common
+                    };
+                    current.update(
+                        next_byte_index,
+                        self.run_data.character_range_in_ifc_text.start +
+                            Utf32CodeUnits(next_relative_character_index as u32),
+                        script,
+                    );
+                }
+            }
+
+            let Some(character) = characters.next() else {
+                break;
+            };
+            let next_character = characters.clone().next();
+            let relative_character_index = next_relative_character_index;
+            next_relative_character_index += 1;
+
             // The current character index within the entire inline formatting context's text.
             let current_character_index = self.run_data.character_range_in_ifc_text.start +
                 Utf32CodeUnits(relative_character_index as u32);
@@ -650,6 +821,34 @@ impl TextRun {
                 continue;
             }
 
+            // Sanderling: most characters are ASCII and go on with the segment before them.
+            if (' '..='~').contains(&character) &&
+                !writing_mode.is_vertical() &&
+                let Some(current) = current.as_mut()
+            {
+                let script = if character.is_ascii_alphabetic() {
+                    Script::Latin
+                } else {
+                    Script::Common
+                };
+                let font = &current.info.font_info.font;
+                if font_group.is_known_ascii_font(character, next_character, font) &&
+                    current.is_compatible(
+                        &None,
+                        script,
+                        bidi_levels.level(current_byte_index.into()),
+                        upright,
+                    )
+                {
+                    current.update(
+                        next_byte_index,
+                        current_character_index + Utf32CodeUnits(1),
+                        script,
+                    );
+                    continue;
+                }
+            }
+
             let (font, script, bidi_level) = if character_cannot_change_font(character) {
                 (
                     None,
@@ -669,9 +868,13 @@ impl TextRun {
                 )
             };
 
+            if writing_mode.is_vertical() {
+                upright = is_upright(character, writing_mode, current.is_some() && upright);
+            }
+
             // If the existing segment is compatible with the character, just merge the character into it.
             if let Some(current) = current.as_mut() &&
-                current.is_compatible(&font, script, bidi_level)
+                current.is_compatible(&font, script, bidi_level, upright)
             {
                 current.update(
                     next_byte_index,
@@ -709,6 +912,7 @@ impl TextRun {
                     feature_settings: feature_settings.clone(),
                     alternates,
                     position,
+                    upright,
                 }),
             };
 
@@ -737,6 +941,8 @@ impl TextRun {
             }
             return;
         }
+
+        ifc.emphasis = self.emphasis(ifc);
 
         // If we are following replaced content, we should have a soft wrap opportunity, unless the
         // first character of this `TextRun` prevents that soft wrap opportunity. If we see such a
@@ -878,38 +1084,6 @@ pub(crate) fn get_font_for_first_font_for_style(
         warn!("Could not find font for style: {:?}", style.clone_font());
     }
     font
-}
-pub(crate) struct TwoCharsAtATimeIterator<InputIterator> {
-    /// The input character iterator.
-    iterator: InputIterator,
-    /// The first character to produce in the next run of the iterator.
-    next_character: Option<char>,
-}
-
-impl<InputIterator> TwoCharsAtATimeIterator<InputIterator> {
-    fn new(iterator: InputIterator) -> Self {
-        Self {
-            iterator,
-            next_character: None,
-        }
-    }
-}
-
-impl<InputIterator> Iterator for TwoCharsAtATimeIterator<InputIterator>
-where
-    InputIterator: Iterator<Item = char>,
-{
-    type Item = (char, Option<char>);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        // If the iterator isn't initialized do that now.
-        if self.next_character.is_none() {
-            self.next_character = self.iterator.next();
-        }
-        let character = self.next_character?;
-        self.next_character = self.iterator.next();
-        Some((character, self.next_character))
-    }
 }
 
 pub(crate) fn script_is_specific(script: Script) -> bool {

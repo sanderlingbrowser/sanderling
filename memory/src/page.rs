@@ -37,6 +37,24 @@ const FLAGS: usize = FULL | WAKING;
 /// In [`Page::in_use`]: as [`FULL`], for the thread of the heap.
 const IS_FULL: u32 = 1 << 31;
 
+/// Asks the processor for a block that will be given out next. It is mostly not in the cache: it
+/// was freed long ago, often together with thousands of others. Waiting for it, when its way to the
+/// next one is read, was the most expensive instruction of the whole browser.
+#[inline(always)]
+fn fetch_ahead(block: *const Block) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: this reads nothing and never faults, whatever the address is.
+    unsafe {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        _mm_prefetch::<_MM_HINT_T0>(block.cast());
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: as above.
+    unsafe {
+        std::arch::asm!("prfm pstl1keep, [{}]", in(reg) block, options(nostack, preserves_flags));
+    }
+}
+
 /// A free block. It holds the way to the next one.
 struct Block {
     next: usize,
@@ -296,7 +314,9 @@ impl Page {
             return null_mut();
         }
         // SAFETY: what is in the list is free, and in this page.
-        self.free.set(self.next_of(unsafe { &*block }));
+        let next = self.next_of(unsafe { &*block });
+        fetch_ahead(next);
+        self.free.set(next);
         self.in_use.set(self.in_use.get() + 1);
         block.cast()
     }
@@ -428,9 +448,25 @@ impl Page {
         pieces >> first & (u64::MAX >> (63 - (last - first))) != 0
     }
 
+    /// Gives back what [`Page::divide`] made usable and has not divided yet. It was never touched, but
+    /// the system has set it aside for this process.
+    fn give_rest(&self) {
+        let used = self.divided.load(Relaxed) as usize * self.block_size();
+        let (used, committed) = (
+            used.next_multiple_of(system::GRAIN),
+            self.committed.get() as usize,
+        );
+        if system::COMMITS && used < committed {
+            // SAFETY: no block is there yet, and `divide` asks for the memory again.
+            unsafe { system::give_back(REGION.start(self).add(used), committed - used) };
+            self.committed.set(used as u32);
+        }
+    }
+
     /// Gives back the pieces in which no block is in use, though some are elsewhere in the page.
     /// Reads and writes free blocks, so it takes about a millisecond for a hundred pages.
     pub fn give_pieces(&self) {
+        self.give_rest();
         let (size, piece) = (self.block_size(), self.piece());
         let divided = self.divided.load(Relaxed) as usize;
         let (given, in_use) = (self.given.get(), (self.in_use.get() & !IS_FULL) as usize);

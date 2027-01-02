@@ -33,7 +33,7 @@ name = "layout_api"
 path = "lib.rs"
 
 [dependencies.accesskit]
-version = "0.24.0"
+version = "0.25.2"
 features = ["serde"]
 
 [dependencies.app_units]
@@ -58,6 +58,10 @@ package = "servo-fonts"
 
 [dependencies.html5ever]
 version = "0.40.1"
+
+[dependencies.kurbo]
+version = "0.13.1"
+features = ["euclid"]
 
 [dependencies.libc]
 version = "0.2"

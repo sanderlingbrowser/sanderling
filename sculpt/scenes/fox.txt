@@ -1,0 +1,74 @@
+# A sitting fox with headphones.
+color fur #d9621e speckles #b04208 .3 fur .05
+color cream #fff1de fur .06
+color sock #33211c fur .025
+color face #d9621e speckles #b04208 .3 fur .032
+color cheek #fff1de fur .038
+color muzzle #fff1de fur .016
+color pink #c97f6e fur .02
+color tuft #f5dcc4 fur .07
+color nose #17100f gloss .8
+color mouth #4a211b
+color white #fffdf8 gloss .9
+color iris #b8651a gloss 1
+color pupil #0c0706 gloss 1
+color shell #2b2f3a gloss .7
+color trim #ff5a4f gloss .55
+color pad #15161b gloss .1
+color floor #d8cfc2
+camera 1.35 1.25 4.3 to 0 .76 0 lens 23
+light .8 1.3 1
+ground floor 1.5
+part body at 0 .12 0 hair 0 1.0 .05
+  ball 0 .34 -.04 size .25 .3 .24 color fur
+  ball 0 .56 .0 size .18 .2 .17 color fur blend .12
+  ball .17 .2 .03 size .115 .17 .2 turn -12 14 0 color fur blend .06 mirror
+  limb .18 .05 .1 to .2 .045 .25 size .055 .055 color sock blend .04 mirror
+  limb .085 .46 .12 to .085 .07 .2 size .075 .05 color fur blend .05 mirror
+  ball .085 .05 .235 size .062 .048 .08 color sock blend .03 mirror
+  paint .085 .08 .2 size .09 .13 .12 color sock soft .05 mirror
+  paint 0 .54 .2 size .14 .2 .14 color cream soft .03
+part tail on body at 0 .12 -.2
+  move swing y 9 every 2.2
+  move cheer swing y 20 every .4
+  limb 0 .12 -.2 to -.28 .15 -.26 size .07 .12 color fur blend .1
+  limb -.28 .15 -.26 to -.48 .3 -.14 size .125 .15 color fur blend .08
+  limb -.48 .3 -.14 to -.54 .6 -.06 size .14 .04 color fur blend .08
+  paint -.55 .6 -.05 size .18 .17 .18 color cream soft .03
+part head on body at 0 .7 .03 hair 0 .9 .5
+  move rest swing z 5 every 1.16
+  move rest bob y .012 every .58
+  ball 0 .98 .05 size .33 .28 .27 color face blend .08
+  ball .18 .88 .1 size .165 .13 .15 color face blend .08 mirror
+  limb 0 .885 .24 to 0 .865 .43 size .12 .058 color face blend .09
+  cut .135 .995 .375 size .085 .09 .07 color face blend .05 mirror
+  paint .17 .845 .22 size .18 .105 .24 turn 0 0 -14 color cheek soft .025 mirror
+  paint 0 .8 .34 size .1 .085 .2 color muzzle soft .02
+  paint .1 1.1 .29 size .035 .018 .06 turn 0 0 18 color cheek soft .012 mirror
+part nose on head loose at 0 .9 .45
+  ball 0 .9 .48 size .042 .032 .028 color nose blend .004
+  limb 0 .87 .486 to 0 .842 .476 size .006 color mouth mirror
+  limb 0 .842 .476 to .035 .826 .458 size .006 color mouth mirror
+  limb .035 .826 .458 to .075 .84 .41 size .006 .004 color mouth mirror
+part ear on head mirror at .2 1.18 .03 hair .2 1.0 .03
+  move dip x -16 every 3.4 for .3
+  move nap hold x -28
+  limb .21 1.14 .0 to .3 1.46 -.03 size .12 .018 color face blend .05
+  cut .228 1.2 .085 to .292 1.4 .02 size .062 .012 color pink blend .02
+  paint .215 1.16 .09 size .05 .05 .05 color tuft soft .03
+  paint .31 1.46 -.03 size .09 .09 .09 color sock soft .03
+part eye on head loose mirror at .135 .995 .27
+  ball .135 .995 .27 size .078 .086 .06 turn -4 18 0 color white
+  paint .133 .995 .325 size .062 .07 .05 color iris soft .005
+  paint .131 .995 .33 size .041 .049 .05 color pupil soft .004
+  paint .152 1.022 .33 size .014 .015 .05 color white soft .003
+  paint .115 .972 .33 size .007 .007 .05 color white soft .003
+part phones on head loose at 0 1.0 .03
+  limb .352 1.0 .08 to .335 1.14 .1 size .017 color shell blend .004 mirror
+  limb .335 1.14 .1 to .25 1.24 .12 size .017 color shell blend .004 mirror
+  limb .25 1.24 .12 to .11 1.3 .125 size .019 .026 color shell blend .004 mirror
+  limb .11 1.3 .125 to 0 1.312 .125 size .03 color trim blend .004 mirror
+  ball .345 .95 .05 size .055 .125 .125 color pad mirror
+  ball .385 .95 .05 size .045 .11 .11 color shell blend .01 mirror
+part rim on head loose at 0 1.0 .03
+  ring .415 .95 .05 size .075 .013 turn 0 0 90 color trim mirror

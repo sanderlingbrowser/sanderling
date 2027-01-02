@@ -12,7 +12,7 @@ use euclid::{Point2D, Size2D};
 use layout_api::WritingModeExt;
 use malloc_size_of_derive::MallocSizeOf;
 use style::Zero;
-use style::logical_geometry::{BlockFlowDirection, InlineBaseDirection, WritingMode};
+use style::logical_geometry::{BlockFlowDirection, InlineBaseDirection, LogicalAxis, WritingMode};
 use style::values::computed::{CSSPixelLength, LengthPercentage};
 use style::values::generics::length::GenericLengthPercentageOrAuto as AutoOr;
 use style_traits::CSSPixel;
@@ -102,13 +102,16 @@ impl<T> LogicalVec2<T> {
     }
 }
 
-impl<T: Clone> LogicalVec2<Size<T>> {
-    pub fn map_inline_and_block_sizes<U>(
+impl LogicalVec2<Size<Au>> {
+    pub(crate) fn map_inline_and_block_sizes(
         &self,
-        inline_f: impl FnOnce(T) -> U,
-        block_f: impl FnOnce(T) -> U,
-    ) -> LogicalVec2<Size<U>> {
-        self.map_inline_and_block_axes(|size| size.map(inline_f), |size| size.map(block_f))
+        inline_f: impl FnOnce(Au) -> Au,
+        block_f: impl FnOnce(Au) -> Au,
+    ) -> LogicalVec2<Size<Au>> {
+        self.map_inline_and_block_axes(
+            |size| size.map_to_content_box(inline_f),
+            |size| size.map_to_content_box(block_f),
+        )
     }
 }
 
@@ -724,27 +727,6 @@ impl From<LogicalRect<CSSPixelLength>> for LogicalRect<Au> {
     }
 }
 
-/// A shared translation. As with SyncPhysicalRectAu, layout finishes writing
-/// the coordinates before any query reads them.
-#[derive(MallocSizeOf, Default)]
-pub(crate) struct SyncPhysicalPointAu(PhysicalPoint<AtomicI32>);
-
-impl SyncPhysicalPointAu {
-    #[inline]
-    pub(crate) fn get(&self) -> PhysicalPoint<Au> {
-        PhysicalPoint::new(
-            Au(self.0.x.load(Ordering::Relaxed)),
-            Au(self.0.y.load(Ordering::Relaxed)),
-        )
-    }
-
-    #[inline]
-    pub(crate) fn set(&self, point: PhysicalPoint<Au>) {
-        self.0.x.store(point.x.0, Ordering::Relaxed);
-        self.0.y.store(point.y.0, Ordering::Relaxed);
-    }
-}
-
 /// A `PhysicalRect<Au>` with shared mutablitiy
 ///
 /// It is based on `AtomicI32` but is not atomic itself: there is no protection against tearing:
@@ -917,4 +899,24 @@ fn test_rectangle_logical_physical_conversion() {
         make_physical_rect(140, 10, 40, 30),
         WritingMode::WRITING_MODE_VERTICAL_RL | WritingMode::UPRIGHT,
     );
+}
+
+/// Sanderling: whether a box with the first writing mode starts at the same side as one with the second mode,
+/// in the inline or block axis of the second one.
+pub(crate) fn starts_at_same_side(
+    mode: WritingMode,
+    container_mode: WritingMode,
+    axis: LogicalAxis,
+) -> bool {
+    let is_parallel = mode.is_vertical() == container_mode.is_vertical();
+    let is_flipped = if (axis == LogicalAxis::Inline) == is_parallel {
+        mode.is_inline_flipped()
+    } else {
+        mode.is_block_flipped()
+    };
+    let is_container_flipped = match axis {
+        LogicalAxis::Inline => container_mode.is_inline_flipped(),
+        LogicalAxis::Block => container_mode.is_block_flipped(),
+    };
+    is_flipped == is_container_flipped
 }

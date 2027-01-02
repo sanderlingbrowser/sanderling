@@ -87,9 +87,9 @@ pub(crate) fn throw_dom_exception(cx: &mut JSContext, global: &GlobalScope, resu
             throw_range_error(cx, &message);
         },
 
-        Err(JsEngineError::JSFailed) => {
-            assert!(JS_IsExceptionPending(cx));
-        },
+        // Changed for Sanderling: a script that was stopped, such as that of a worker after
+        // `terminate()`, leaves no exception. Nothing of it runs any more.
+        Err(JsEngineError::JSFailed) => {},
     }
 }
 
@@ -317,6 +317,7 @@ impl ErrorInfo {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#extract-error>
+    #[expect(unsafe_code)]
     pub(crate) fn from_value(cx: &mut JSContext, value: HandleValue) -> ErrorInfo {
         if value.is_object() {
             rooted!(&in(cx) let object = value.to_object());
@@ -335,10 +336,31 @@ impl ErrorInfo {
                     column: scripted_caller.col + 1,
                 }
             },
+            // Changed for Sanderling: this was a panic, but objects can refuse to be a string, as
+            // `throw { toString: null }` does. Any page could end its process that way.
             _ => {
-                panic!("uncaught exception: failed to stringify primitive");
+                unsafe { JS_ClearPendingException(cx) };
+                let scripted_caller = describe_scripted_caller(cx).unwrap_or_default();
+                ErrorInfo {
+                    message: "uncaught exception".into(),
+                    filename: scripted_caller.filename,
+                    lineno: scripted_caller.line,
+                    column: scripted_caller.col + 1,
+                }
             },
         }
+    }
+}
+
+/// Added for Sanderling: what `String(value)` gives. Nothing if that fails.
+#[expect(unsafe_code)]
+pub(crate) fn text_of_error(cx: &mut JSContext, value: HandleValue) -> Option<String> {
+    match USVString::from_jsval(cx, value, ()) {
+        Ok(ConversionResult::Success(USVString(text))) => Some(text),
+        _ => {
+            unsafe { JS_ClearPendingException(cx) };
+            None
+        },
     }
 }
 
@@ -350,7 +372,7 @@ pub(crate) fn report_pending_exception(cx: &mut CurrentRealm) {
     }
 }
 
-fn error_info_from_pending_exception(
+pub(crate) fn error_info_from_pending_exception(
     cx: &mut JSContext,
     value: MutableHandleValue,
 ) -> Option<ErrorInfo> {
@@ -368,34 +390,35 @@ fn error_info_from_pending_exception(
     })
 }
 
+/// The `stack` property of an error.
+pub(crate) fn stack_of(cx: &mut JSContext, value: HandleValue) -> Option<String> {
+    if !value.is_object() {
+        return None;
+    }
+
+    rooted!(&in(cx) let object = value.to_object());
+    rooted!(&in(cx) let mut stack_value = UndefinedValue());
+    if !JS_GetProperty(cx, object.handle(), c"stack", stack_value.handle_mut()) {
+        return None;
+    }
+    if !stack_value.is_string() {
+        return None;
+    }
+    let stack_string = NonNull::new(stack_value.to_string())?;
+    Some(unsafe { jsstr_to_string(cx, stack_string) })
+}
+
 pub(crate) fn javascript_error_info_from_error_info(
     cx: &mut JSContext,
     error_info: &ErrorInfo,
     value: HandleValue,
 ) -> JavaScriptErrorInfo {
-    let mut stack = || {
-        if !value.is_object() {
-            return None;
-        }
-
-        rooted!(&in(cx) let object = value.to_object());
-        rooted!(&in(cx) let mut stack_value = UndefinedValue());
-        if !JS_GetProperty(cx, object.handle(), c"stack", stack_value.handle_mut()) {
-            return None;
-        }
-        if !stack_value.is_string() {
-            return None;
-        }
-        let stack_string = NonNull::new(stack_value.to_string())?;
-        Some(unsafe { jsstr_to_string(cx, stack_string) })
-    };
-
     JavaScriptErrorInfo {
         message: error_info.message.clone(),
         filename: error_info.filename.clone(),
         line_number: error_info.lineno as u64,
         column: error_info.column as u64,
-        stack: stack(),
+        stack: stack_of(cx, value),
     }
 }
 
@@ -423,8 +446,11 @@ impl ErrorToJsval for Error {
             _ => assert!(!JS_IsExceptionPending(cx)),
         }
         throw_dom_exception(cx, global, self);
+        // Changed for Sanderling: see `throw_dom_exception`.
+        if !JS_IsExceptionPending(cx) {
+            return;
+        }
         unsafe {
-            assert!(JS_IsExceptionPending(cx));
             assert!(JS_GetPendingException(cx, rval));
             JS_ClearPendingException(cx);
         }

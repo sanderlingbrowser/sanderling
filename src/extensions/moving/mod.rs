@@ -508,6 +508,7 @@ impl Extensions {
             folder: program.keep(),
             is_signed,
             from: Some(from.to_owned()),
+            is_from_store: false,
         };
         self.set_record(id, record, is_on)?;
         self.changes.set(self.changes.get() + 1);

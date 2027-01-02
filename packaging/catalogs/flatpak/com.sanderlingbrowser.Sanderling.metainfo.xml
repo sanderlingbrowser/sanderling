@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.sanderlingbrowser.Sanderling</id>
+  <name>Sanderling</name>
+  <summary>Web browser written in Rust</summary>
+  <developer id="com.sanderlingbrowser">
+    <name>Sanderling</name>
+  </developer>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT AND BSD-3-Clause AND MPL-2.0</project_license>
+  <description>
+    <p>Sanderling is a web browser written in Rust. It builds on the Servo engine, with a JavaScript engine and WebGL of its own. It blocks ads and trackers, and runs many Chromium extensions. None is included.</p>
+    <p>This is an early preview whose security nobody outside the project has reviewed. Do not use it for banking, passwords or anything private.</p>
+  </description>
+  <launchable type="desktop-id">com.sanderlingbrowser.Sanderling.desktop</launchable>
+  <url type="homepage">https://sanderlingbrowser.com</url>
+  <url type="bugtracker">https://github.com/sanderlingbrowser/sanderling/issues</url>
+  <url type="vcs-browser">https://github.com/sanderlingbrowser/sanderling</url>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="@VERSION" date="@DATE" type="development">
+      <url>@NOTES</url>
+    </release>
+  </releases>
+</component>

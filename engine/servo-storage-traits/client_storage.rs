@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use malloc_size_of_derive::MallocSizeOf;
+use net_traits::sites::Sites;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{
     self, GenericCallback, GenericReceiver, GenericSender, SendResult,
@@ -75,6 +76,24 @@ impl ClientStorageThreadHandle {
             sender,
         };
         self.send_or_drop(message);
+        receiver
+    }
+
+    /// Sanderling: see [`ClientStorageThreadMessage::FindDatabase`].
+    pub fn find_database(&self, bottle_id: i64, name: String) -> GenericReceiver<Option<PathBuf>> {
+        let (sender, receiver) = generic_channel::channel().unwrap();
+        self.send_or_drop(ClientStorageThreadMessage::FindDatabase {
+            bottle_id,
+            name,
+            sender,
+        });
+        receiver
+    }
+
+    /// Sanderling: see [`ClientStorageThreadMessage::ForgetCaches`].
+    pub fn forget_caches(&self, sites: Sites) -> GenericReceiver<bool> {
+        let (sender, receiver) = generic_channel::channel().unwrap();
+        self.send_or_drop(ClientStorageThreadMessage::ForgetCaches(sender, sites));
         receiver
     }
 
@@ -262,6 +281,15 @@ pub enum ClientStorageThreadMessage {
         name: String,
         sender: GenericSender<Result<(), String>>,
     },
+    /// Sanderling: the folder of a database, if there is one, without making it.
+    FindDatabase {
+        bottle_id: i64,
+        name: String,
+        sender: GenericSender<Option<PathBuf>>,
+    },
+    /// Sanderling: deletes the caches of these sites, which nobody may have open. Only the thread
+    /// of the caches uses this. Answers whether that worked.
+    ForgetCaches(GenericSender<bool>, Sites),
     Persisted {
         origin: ImmutableOrigin,
         sender: GenericCallback<Result<bool, String>>,
@@ -277,8 +305,8 @@ pub enum ClientStorageThreadMessage {
     },
     /// Sanderling: the origins that have databases, and how many bytes those take.
     ListOrigins(GenericSender<Vec<(String, u64)>>),
-    /// Sanderling: deletes the databases of these sites, which nobody may have open. Answers whether
-    /// that worked.
-    Forget(GenericSender<bool>, net_traits::sites::Sites),
+    /// Sanderling: deletes the databases of these sites, which nobody may have open, but not their
+    /// caches, see `ForgetCaches`. Answers whether that worked.
+    Forget(GenericSender<bool>, Sites),
     Exit(GenericSender<()>),
 }

@@ -41,7 +41,7 @@ use js::realm::CurrentRealm;
 pub(crate) use js::rust::ThreadSafeJSContext;
 use js::rust::wrappers2::{
     CollectServoSizes, ContextOptionsRef, DispatchableRun, InitConsumeStreamCallback,
-    JS_AddExtraGCRootsTracer, JS_GetPromiseResult, JS_InitDestroyPrincipalsCallback,
+    JS_AddExtraGCRootsTracer, JS_ClearPendingException, JS_GetPromiseResult, JS_InitDestroyPrincipalsCallback,
     JS_InitReadPrincipalsCallback, JS_NewStringCopyUTF8N, JS_SetGCCallback, JS_SetGCParameter,
     JS_SetGlobalJitCompilerOption, JS_SetOffthreadIonCompilationEnabled, JS_SetSecurityCallbacks,
     SetDOMCallbacks, SetGCSliceCallback, SetPreserveWrapperCallbacks,
@@ -70,7 +70,9 @@ use crate::dom::bindings::codegen::UnionTypes::TrustedScriptOrString;
 use crate::dom::bindings::conversions::{
     get_dom_class, private_from_object, root_from_handleobject, root_from_object,
 };
-use crate::dom::bindings::error::{Error, report_pending_exception, throw_dom_exception};
+use crate::dom::bindings::error::{
+    Error, report_pending_exception, stack_of, throw_dom_exception,
+};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::{
     LivePromiseReferences, Trusted, TrustedPromise, trace_refcounted_objects,
@@ -379,9 +381,11 @@ unsafe extern "C" fn content_security_policy_allows(
         // SpiderMonkey provides null pointer when executing webassembly.
         let mut realm = CurrentRealm::assert(cx);
         // Sanderling: content scripts follow the extension's policy, not the page's. It allows
-        // WebAssembly and never allows code from strings.
+        // WebAssembly and never allows code from strings. Those of a program that drives the browser
+        // may do anything.
         if script_bindings::isolated_world::in_world(&realm) {
-            allowed = !matches!(runtime_code, RuntimeCode::JS);
+            allowed = !matches!(runtime_code, RuntimeCode::JS) ||
+                crate::dom::inspector_agent::is_for_program(&mut realm);
             return;
         }
         let global = GlobalScope::from_current_realm(&mut realm);
@@ -522,7 +526,16 @@ pub(crate) fn notify_about_rejected_promises(cx: &mut JSContext, global: &Global
                     let reason_string = run_a_script::<DomTypeHolder, _, _>(
                         cx,
                         &global,
-                        |cx: &mut JSContext| stringify_handle_value(cx, reason.handle()),
+                        |cx: &mut JSContext| {
+                            let reason_string = stringify_handle_value(cx, reason.handle());
+                            // Sanderling: where it happened, as Chromium says it.
+                            let stack = stack_of(cx, reason.handle());
+                            unsafe { JS_ClearPendingException(cx) };
+                            match stack {
+                                Some(stack) => format!("{reason_string}\n{}", stack.trim_end()),
+                                None => reason_string.to_string(),
+                            }
+                        },
                     );
                     Console::internal_error(
                         cx,

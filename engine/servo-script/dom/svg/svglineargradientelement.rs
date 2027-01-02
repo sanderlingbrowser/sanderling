@@ -8,8 +8,10 @@ use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix};
 use js::rust::HandleObject;
 
+use crate::dom::bindings::codegen::Bindings::SVGLinearGradientElementBinding::SVGLinearGradientElementMethods;
+use crate::dom::svg::svganimatedlength::{SVGAnimatedLength, svg_length_attributes};
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::document::Document;
 use crate::dom::node::Node;
 use crate::dom::node::virtualmethods::VirtualMethods;
@@ -18,6 +20,10 @@ use crate::dom::svg::svggradientelement::SVGGradientElement;
 #[dom_struct]
 pub(crate) struct SVGLinearGradientElement {
     svggradientelement: SVGGradientElement,
+    x1: MutNullableDom<SVGAnimatedLength>,
+    y1: MutNullableDom<SVGAnimatedLength>,
+    x2: MutNullableDom<SVGAnimatedLength>,
+    y2: MutNullableDom<SVGAnimatedLength>,
 }
 
 impl SVGLinearGradientElement {
@@ -28,6 +34,10 @@ impl SVGLinearGradientElement {
     ) -> SVGLinearGradientElement {
         SVGLinearGradientElement {
             svggradientelement: SVGGradientElement::new_inherited(local_name, prefix, document),
+            x1: Default::default(),
+            y1: Default::default(),
+            x2: Default::default(),
+            y2: Default::default(),
         }
     }
 
@@ -46,6 +56,15 @@ impl SVGLinearGradientElement {
             document,
             proto,
         )
+    }
+}
+
+impl SVGLinearGradientElementMethods<crate::DomTypeHolder> for SVGLinearGradientElement {
+    svg_length_attributes! {
+        X1 => x1, Horizontal, "0%";
+        Y1 => y1, Vertical, "0%";
+        X2 => x2, Horizontal, "100%";
+        Y2 => y2, Vertical, "0%";
     }
 }
 

@@ -132,11 +132,15 @@ impl AsRef<str> for AtomTypes {
     }
 }
 
+const INLINE_CAP: usize = 23;
+
 #[derive(Zeroize)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 enum DOMStringType {
     /// A simple rust string
     Rust(String),
+    /// Sanderling: short valid UTF-8 string stored inline with no heap allocation.
+    Inline { len: u8, buf: [u8; INLINE_CAP] },
     /// A JS String stored in mozjs.
     #[zeroize(skip)]
     JSString(Box<Heap<*mut JSString>>),
@@ -154,6 +158,10 @@ impl Clone for DOMStringType {
     fn clone(&self) -> Self {
         match self {
             Self::Rust(arg0) => Self::Rust(arg0.clone()),
+            Self::Inline { len, buf } => Self::Inline {
+                len: *len,
+                buf: *buf,
+            },
             Self::JSString(rooted_box) => Self::JSString(Heap::boxed(rooted_box.get())),
             #[cfg(test)]
             Self::Latin1Vec(arg0) => Self::Latin1Vec(arg0.clone()),
@@ -165,11 +173,27 @@ impl Clone for DOMStringType {
 
 impl Default for DOMStringType {
     fn default() -> Self {
-        Self::Rust(Default::default())
+        Self::RustStatic("")
     }
 }
 
 impl DOMStringType {
+    #[inline]
+    fn from_str_inline_or_heap(s: &str) -> Self {
+        if s.is_empty() {
+            Self::RustStatic("")
+        } else if s.len() <= INLINE_CAP {
+            let mut buf = [0u8; INLINE_CAP];
+            buf[..s.len()].copy_from_slice(s.as_bytes());
+            Self::Inline {
+                len: s.len() as u8,
+                buf,
+            }
+        } else {
+            Self::Rust(s.to_owned())
+        }
+    }
+
     /// Warning:
     /// This function does not check and just returns the raw bytes of the string,
     /// whether they are utf8 or latin1.
@@ -182,6 +206,7 @@ impl DOMStringType {
     unsafe fn as_raw_bytes(&self) -> &[u8] {
         match self {
             DOMStringType::Rust(s) => s.as_bytes(),
+            DOMStringType::Inline { len, buf } => &buf[..*len as usize],
             DOMStringType::JSString(rooted_traceable_box) => unsafe {
                 get_latin1_string_bytes(rooted_traceable_box)
             },
@@ -195,6 +220,10 @@ impl DOMStringType {
     fn ensure_rust_string(&mut self) -> &mut String {
         let new_string = match self {
             DOMStringType::Rust(string) => return string,
+            DOMStringType::Inline { len, buf } => {
+                // SAFETY: Inline always stores valid UTF-8.
+                unsafe { str::from_utf8_unchecked(&buf[..*len as usize]) }.to_owned()
+            },
             DOMStringType::JSString(rooted_traceable_box) => {
                 let cx = unsafe { JSContext::get_from_thread() };
                 let cx = cx.as_ref().expect("JS runtime has shut down");
@@ -212,7 +241,7 @@ impl DOMStringType {
                 unsafe { String::from_utf8_unchecked(v) }
             },
             // Currently because we return a `&mut String` we need to own the string.
-            DOMStringType::RustStatic(s) => s.to_owned(),
+            DOMStringType::RustStatic(s) => (*s).to_owned(),
             DOMStringType::Atom(s) => s.as_ref().to_owned(),
         };
         *self = DOMStringType::Rust(new_string);
@@ -286,7 +315,7 @@ unsafe impl Trace for DOMStringType {
     unsafe fn trace(&self, tracer: *mut js::jsapi::JSTracer) {
         unsafe {
             match self {
-                DOMStringType::Rust(_s) => {},
+                DOMStringType::Rust(_) | DOMStringType::Inline { .. } => {},
                 DOMStringType::JSString(rooted_traceable_box) => rooted_traceable_box.trace(tracer),
                 #[cfg(test)]
                 DOMStringType::Latin1Vec(_s) => {},
@@ -301,6 +330,7 @@ impl malloc_size_of::MallocSizeOf for DOMStringType {
     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
         match self {
             DOMStringType::Rust(s) => s.size_of(ops),
+            DOMStringType::Inline { .. } => 0,
             DOMStringType::JSString(_rooted_traceable_box) => {
                 // Managed by JS Engine
                 0
@@ -317,6 +347,10 @@ impl std::fmt::Debug for DOMStringType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             DOMStringType::Rust(s) => f.debug_struct("DOMString").field("rust_string", s).finish(),
+            DOMStringType::Inline { len, buf } => {
+                let s = unsafe { str::from_utf8_unchecked(&buf[..*len as usize]) };
+                f.debug_struct("DOMString").field("inline_string", &s).finish()
+            },
             DOMStringType::JSString(_rooted_traceable_box) => f.debug_struct("DOMString").finish(),
             #[cfg(test)]
             DOMStringType::Latin1Vec(s) => f
@@ -374,40 +408,68 @@ impl std::fmt::Debug for DOMStringType {
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub struct TracedDOMString(RefCell<DOMStringType>);
 
-// TODO: Removed RootedTraceableBox if TracedDOMString is not a js type.
+/// Sanderling: avoid heap `Box` + GC root registration for `DOMString`s that do not hold a
+/// `JSString`. Only `JSString` variants need `RootedTraceableBox`.
+#[derive(MallocSizeOf, JSTraceable)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::allow_unrooted_interior)]
+enum DOMStringInner {
+    Unrooted(TracedDOMString),
+    Rooted(RootedTraceableBox<TracedDOMString>),
+}
+
+impl Default for DOMStringInner {
+    #[inline]
+    fn default() -> Self {
+        Self::Unrooted(TracedDOMString::default())
+    }
+}
+
 #[derive(Default, MallocSizeOf, JSTraceable)]
-pub struct DOMString(RootedTraceableBox<TracedDOMString>);
+pub struct DOMString(DOMStringInner);
 
 impl std::fmt::Debug for DOMString {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("DOMString").field(&*self.0).finish()
+        f.debug_tuple("DOMString").field(&**self).finish()
     }
 }
 
 impl DerefMut for DOMString {
+    #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+        match &mut self.0 {
+            DOMStringInner::Unrooted(s) => s,
+            DOMStringInner::Rooted(s) => s,
+        }
     }
 }
 
 impl Deref for DOMString {
     type Target = TracedDOMString;
 
+    #[inline]
     fn deref(&self) -> &Self::Target {
-        &self.0
+        match &self.0 {
+            DOMStringInner::Unrooted(s) => s,
+            DOMStringInner::Rooted(s) => s,
+        }
     }
 }
 
 impl Clone for DOMString {
+    #[inline]
     fn clone(&self) -> Self {
-        self.0.clone().root()
+        match &self.0 {
+            DOMStringInner::Unrooted(s) => DOMString(DOMStringInner::Unrooted(s.clone())),
+            DOMStringInner::Rooted(s) => (**s).clone().root(),
+        }
     }
 }
 
 impl DOMString {
     /// Creates a new `DOMString`.
+    #[inline]
     pub fn new() -> DOMString {
-        TracedDOMString::default().root()
+        DOMString(DOMStringInner::Unrooted(TracedDOMString::default()))
     }
 
     /// Converts a value to a string and put it into a [`DOMString`].
@@ -449,6 +511,32 @@ impl DOMString {
         } else {
             let latin1 = unsafe { js::jsapi::JS_DeprecatedStringHasLatin1Chars(string_ptr) };
             let inner = if latin1 {
+                // Sanderling: short ASCII JS strings are copied inline to avoid two heap
+                // allocations (`Heap::boxed` + `RootedTraceableBox`) and GC root registration.
+                let mut length = 0;
+                let chars = unsafe {
+                    js::rust::wrappers2::JS_GetLatin1StringCharsAndLength(
+                        cx,
+                        string_ptr,
+                        &mut length,
+                    )
+                };
+                if length == 0 {
+                    return Ok(DOMString::from_static(""));
+                }
+                if !chars.is_null() && length <= INLINE_CAP {
+                    let bytes = unsafe { slice::from_raw_parts(chars, length) };
+                    if bytes.is_ascii() {
+                        let mut buf = [0u8; INLINE_CAP];
+                        buf[..length].copy_from_slice(bytes);
+                        return Ok(DOMString(DOMStringInner::Unrooted(TracedDOMString(
+                            RefCell::new(DOMStringType::Inline {
+                                len: length as u8,
+                                buf,
+                            }),
+                        ))));
+                    }
+                }
                 let h = Heap::boxed(string_ptr);
                 DOMStringType::JSString(h)
             } else {
@@ -462,16 +550,24 @@ impl DOMString {
     }
 
     /// Creates a DOMString from a `&'static str` reference. More efficient than allocating the string.
+    #[inline]
     pub fn from_static(s: &'static str) -> DOMString {
-        TracedDOMString(RefCell::new(DOMStringType::RustStatic(s))).root()
+        DOMString(DOMStringInner::Unrooted(TracedDOMString(RefCell::new(
+            DOMStringType::RustStatic(s),
+        ))))
     }
 
+    #[inline]
     pub fn traced(self) -> TracedDOMString {
-        *self.0.into_box()
+        match self.0 {
+            DOMStringInner::Unrooted(s) => s,
+            DOMStringInner::Rooted(s) => *s.into_box(),
+        }
     }
 
+    #[inline]
     pub fn str(&self) -> StringView<'_> {
-        self.0.str()
+        (**self).str()
     }
 }
 
@@ -487,9 +583,16 @@ impl From<String> for TracedDOMString {
 }
 
 impl TracedDOMString {
+    #[inline]
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     pub fn root(self) -> DOMString {
-        DOMString(RootedTraceableBox::from_box(Box::new(self)))
+        if matches!(*self.0.borrow(), DOMStringType::JSString(_)) {
+            DOMString(DOMStringInner::Rooted(RootedTraceableBox::from_box(
+                Box::new(self),
+            )))
+        } else {
+            DOMString(DOMStringInner::Unrooted(self))
+        }
     }
 
     /// Transforms the internal storage of this [`DOMString`] into a Rust string if it is not
@@ -504,6 +607,10 @@ impl TracedDOMString {
     fn debug_js(&self, cx: &JSContext) {
         match *self.0.borrow() {
             DOMStringType::Rust(ref s) => info!("Rust String ({})", s),
+            DOMStringType::Inline { len, ref buf } => {
+                let s = unsafe { str::from_utf8_unchecked(&buf[..len as usize]) };
+                info!("Inline String ({})", s);
+            },
             DOMStringType::JSString(ref rooted_traceable_box) => {
                 let s = unsafe {
                     jsstr_to_string(cx, NonNull::new(rooted_traceable_box.get()).unwrap())
@@ -518,12 +625,24 @@ impl TracedDOMString {
     }
 
     /// Returns the underlying rust string.
+    #[inline]
     pub fn str(&self) -> StringView<'_> {
         {
             let inner = self.0.borrow();
-            if matches!(&*inner, DOMStringType::Rust(..)) {
+            if matches!(
+                &*inner,
+                DOMStringType::Rust(..) |
+                    DOMStringType::Inline { .. } |
+                    DOMStringType::RustStatic(..) |
+                    DOMStringType::Atom(..)
+            ) {
                 return StringView(Ref::map(inner, |inner| match inner {
                     DOMStringType::Rust(string) => string.as_str(),
+                    DOMStringType::Inline { len, buf } => unsafe {
+                        str::from_utf8_unchecked(&buf[..*len as usize])
+                    },
+                    DOMStringType::RustStatic(s) => s,
+                    DOMStringType::Atom(atom) => atom.as_ref(),
                     _ => unreachable!("Guaranteed by condition above"),
                 }));
             }
@@ -539,7 +658,9 @@ impl TracedDOMString {
         let inner = self.0.borrow();
         // The lifetime of the `EncodedBytes` struct is bound by the lifetime of the `NoGC` token.
         match &*inner {
-            DOMStringType::Rust(..) | DOMStringType::RustStatic(..) => EncodedBytes::Utf8((
+            DOMStringType::Rust(..) |
+            DOMStringType::Inline { .. } |
+            DOMStringType::RustStatic(..) => EncodedBytes::Utf8((
                 no_gc,
                 Ref::map(inner, |inner| unsafe { inner.as_raw_bytes() }),
             )),
@@ -711,6 +832,14 @@ impl TracedDOMString {
     pub fn strip_newlines(&mut self) {
         // > To strip newlines from a string, remove any U+000A LF and U+000D CR code
         // > points from the string.
+        // Sanderling: most values of fields have none.
+        let has_newline = self.str().as_bytes().chunks(32).any(|part| {
+            part.iter()
+                .fold(false, |found, byte| found | matches!(byte, b'\r' | b'\n'))
+        });
+        if !has_newline {
+            return;
+        }
         self.0
             .borrow_mut()
             .ensure_rust_string()
@@ -1016,7 +1145,7 @@ impl PartialOrd for TracedDOMString {
 
 impl PartialOrd for DOMString {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        self.0.partial_cmp(&other.0)
+        (**self).partial_cmp(&**other)
     }
 }
 
@@ -1031,6 +1160,10 @@ impl ToJSValConvertible for TracedDOMString {
         let val = self.0.borrow();
         match *val {
             DOMStringType::Rust(ref s) => s.to_jsval(cx, rval),
+            DOMStringType::Inline { len, ref buf } => {
+                // SAFETY: Inline always stores valid UTF-8.
+                unsafe { str::from_utf8_unchecked(&buf[..len as usize]) }.to_jsval(cx, rval);
+            },
             DOMStringType::JSString(ref rooted_traceable_box) => unsafe {
                 rval.set(StringValue(&*rooted_traceable_box.get()));
             },
@@ -1052,8 +1185,9 @@ impl ToJSValConvertible for TracedDOMString {
 }
 
 impl ToJSValConvertible for DOMString {
+    #[inline]
     fn to_jsval(&self, cx: &mut JSContext, rval: MutableHandleValue) {
-        self.0.to_jsval(cx, rval);
+        (**self).to_jsval(cx, rval);
     }
 }
 
@@ -1095,7 +1229,7 @@ impl std::cmp::PartialEq<str> for TracedDOMString {
 
 impl std::cmp::PartialEq<str> for DOMString {
     fn eq(&self, other: &str) -> bool {
-        self.0.eq(other)
+        (**self).eq(other)
     }
 }
 
@@ -1107,7 +1241,7 @@ impl std::cmp::PartialEq<&str> for TracedDOMString {
 
 impl std::cmp::PartialEq<&str> for DOMString {
     fn eq(&self, other: &&str) -> bool {
-        self.0.eq(*other)
+        (**self).eq(*other)
     }
 }
 
@@ -1119,7 +1253,7 @@ impl std::cmp::PartialEq<String> for TracedDOMString {
 
 impl std::cmp::PartialEq<String> for DOMString {
     fn eq(&self, other: &String) -> bool {
-        self.0.eq(other.as_str())
+        (**self).eq(other.as_str())
     }
 }
 
@@ -1131,7 +1265,7 @@ impl std::cmp::PartialEq<TracedDOMString> for String {
 
 impl std::cmp::PartialEq<DOMString> for String {
     fn eq(&self, other: &DOMString) -> bool {
-        other.0.eq(self)
+        (**other).eq(self)
     }
 }
 
@@ -1143,7 +1277,7 @@ impl std::cmp::PartialEq<TracedDOMString> for str {
 
 impl std::cmp::PartialEq<DOMString> for str {
     fn eq(&self, other: &DOMString) -> bool {
-        other.0.eq(self)
+        (**other).eq(self)
     }
 }
 
@@ -1180,7 +1314,7 @@ impl std::cmp::PartialEq for TracedDOMString {
 
 impl std::cmp::PartialEq for DOMString {
     fn eq(&self, other: &Self) -> bool {
-        *self.0 == *other.0
+        **self == **other
     }
 }
 
@@ -1189,15 +1323,21 @@ impl std::cmp::Eq for TracedDOMString {}
 impl std::cmp::Eq for DOMString {}
 
 impl From<std::string::String> for DOMString {
+    #[inline]
     fn from(string: String) -> Self {
-        TracedDOMString(RefCell::new(DOMStringType::Rust(string))).root()
+        DOMString(DOMStringInner::Unrooted(TracedDOMString(RefCell::new(
+            DOMStringType::Rust(string),
+        ))))
     }
 }
 
 /// If you have a static str use the provided `DOMString::from_static`.
 impl From<&str> for DOMString {
+    #[inline]
     fn from(string: &str) -> Self {
-        String::from(string).into()
+        DOMString(DOMStringInner::Unrooted(TracedDOMString(RefCell::new(
+            DOMStringType::from_str_inline_or_heap(string),
+        ))))
     }
 }
 
@@ -1256,6 +1396,9 @@ impl From<TracedDOMString> for String {
         let inner = val.0.take();
         match inner {
             DOMStringType::Rust(s) => s,
+            DOMStringType::Inline { len, buf } => {
+                unsafe { str::from_utf8_unchecked(&buf[..len as usize]) }.to_owned()
+            },
             DOMStringType::JSString(_) => unreachable!(),
             #[cfg(test)]
             DOMStringType::Latin1Vec(items) => String::from_utf8(items).expect("Not valid latin1"),
@@ -1278,6 +1421,7 @@ impl From<TracedDOMString> for Vec<u8> {
         let inner = value.0.take();
         match inner {
             DOMStringType::Rust(s) => s.into_bytes(),
+            DOMStringType::Inline { len, buf } => buf[..len as usize].to_vec(),
             DOMStringType::JSString(_) => unreachable!(),
             #[cfg(test)]
             DOMStringType::Latin1Vec(items) => items,
@@ -1294,8 +1438,15 @@ impl From<DOMString> for Vec<u8> {
 }
 
 impl From<Cow<'_, str>> for DOMString {
+    #[inline]
     fn from(value: Cow<'_, str>) -> Self {
-        TracedDOMString(RefCell::new(DOMStringType::Rust(value.into_owned()))).root()
+        let inner = match value {
+            Cow::Borrowed(s) => DOMStringType::from_str_inline_or_heap(s),
+            Cow::Owned(s) => DOMStringType::Rust(s),
+        };
+        DOMString(DOMStringInner::Unrooted(TracedDOMString(RefCell::new(
+            inner,
+        ))))
     }
 }
 
@@ -1307,7 +1458,7 @@ impl Zeroize for TracedDOMString {
 
 impl Zeroize for DOMString {
     fn zeroize(&mut self) {
-        self.0.zeroize()
+        (**self).zeroize()
     }
 }
 

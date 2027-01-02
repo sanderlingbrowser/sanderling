@@ -33,17 +33,14 @@ bluetooth = []
 devtools = ["dep:devtools_traits"]
 subtlecrypto = []
 webgl = []
-webgpu = [
-    "dep:webgpu_traits",
-    "dep:wgpu-core",
-]
+webgpu = ["dep:webgpu_traits"]
 
 [lib]
 name = "servo_constellation_traits"
 path = "lib.rs"
 
 [dependencies.accesskit]
-version = "0.24.0"
+version = "0.25.2"
 features = ["serde"]
 
 [dependencies.base64]
@@ -150,10 +147,6 @@ package = "servo-webgpu-traits"
 
 [dependencies.webrender_api]
 version = "0.70"
-
-[dependencies.wgpu-core]
-version = "30"
-optional = true
 
 [dependencies.zeroize]
 version = "1.8"

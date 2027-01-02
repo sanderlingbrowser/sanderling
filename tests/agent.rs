@@ -8,9 +8,15 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD as STANDARD;
 use serde_json::{Value, json};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
+
+const RESTLESS: &str = "<!DOCTYPE html><title>Restless</title><body style='margin: 0; background: COLOUR'>
+<img src=/hanging width=9 height=9><p id=time></p>
+<script>const next = () => { time.textContent = performance.now(); requestAnimationFrame(next) }; next()</script>";
 
 const SHOP: &str = r##"<!DOCTYPE html><title>Shop</title>
 <nav><a href="/other">Other page</a></nav>
@@ -151,6 +157,30 @@ fn answer(mut stream: TcpStream, asked: &Mutex<Vec<String>>, foreign: Option<&st
         "/slow" => {
             thread::sleep(Duration::from_millis(700));
             ("200 OK", "More birds came".into())
+        }
+        // Its picture never comes, and it never stops moving.
+        path if path.starts_with("/restless/") => {
+            ("200 OK", RESTLESS.replace("COLOUR", &path["/restless/".len()..]))
+        }
+        "/moving" => (
+            "200 OK",
+            "<!DOCTYPE html><title>Moving</title><p id=p>0</p><script>\
+             const move = () => { p.textContent++; requestAnimationFrame(move); };\
+             move(); setTimeout(() => fetch('/other'), 300)</script>"
+                .into(),
+        ),
+        // Hardly gets to answer.
+        "/busy" => (
+            "200 OK",
+            "<!DOCTYPE html><title>Busy</title><p id=p>0</p><script>\
+             const move = () => { const end = performance.now() + 250; while (performance.now() < end);\
+             p.textContent++; requestAnimationFrame(move); };\
+             requestAnimationFrame(move)</script>"
+                .into(),
+        ),
+        "/hanging" => {
+            thread::sleep(TIMEOUT);
+            ("200 OK", String::new())
         }
         path if path.starts_with("/page/") => {
             let menu: String = (0..30).map(|entry| format!("<li><a href='/menu/{entry}'>Menu entry {entry}</a></li>")).collect();
@@ -448,6 +478,41 @@ fn an_agent_takes_several_steps() {
     has(&several, &["More than one", "[button Two]("]);
     // Two links to the same place are as good as one.
     has(&agent.call("click", json!({ "element": "Twice" })).unwrap(), &["The other page"]);
+}
+
+#[test]
+fn pictures_show_the_page_that_is_open() {
+    let site = serve(None);
+    let mut agent = Agent::start();
+    for (colour, is_red) in [("red", true), ("blue", false), ("red", true), ("blue", false)] {
+        agent.call("open", json!({ "url": format!("{}/restless/{colour}", site.address) })).unwrap();
+        let started = Instant::now();
+        let answer = agent.ask("tools/call", json!({ "name": "screenshot", "arguments": {} }));
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+        let data = answer["result"]["content"][0]["data"].as_str().unwrap_or_else(|| panic!("{answer}"));
+        let picture = image::load_from_memory(&STANDARD.decode(data).unwrap()).unwrap().to_rgb8();
+        let [red, green, blue] = picture.get_pixel(picture.width() - 20, picture.height() - 20).0;
+        assert!(green < 60 && (red > 200) == is_red && (blue > 200) != is_red, "{colour}: {red} {green} {blue}");
+    }
+}
+
+/// It is waited for once, even if it asks for something in that time.
+#[test]
+fn a_page_that_never_rests_opens_soon() {
+    let site = serve(None);
+    let mut agent = Agent::start();
+    // The first page also waits for the browser. The best of the others counts, as this computer may
+    // have other things to do.
+    for path in ["moving", "busy"] {
+        let times = (0..4).map(|_| {
+            let started = Instant::now();
+            agent.call("open", json!({ "url": format!("{}/{path}", site.address) })).unwrap();
+            started.elapsed()
+        });
+        let times: Vec<_> = times.collect();
+        println!("{path}: {times:?}");
+        assert!(times.iter().min().unwrap() < &Duration::from_millis(2900), "{path}: {times:?}");
+    }
 }
 
 #[test]

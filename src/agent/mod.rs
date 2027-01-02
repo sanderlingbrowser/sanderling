@@ -12,11 +12,14 @@
 
 mod mcp;
 mod pages;
+pub(crate) use pages::Clipboard;
 mod requests;
+pub(crate) use requests::Rules;
 mod session;
 pub(crate) use session::{fence, json_of, parse, without_unseen};
 mod tools;
 mod window;
+pub(crate) use window::{AgentWindow, Shown};
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -44,10 +47,9 @@ use winit::event_loop::EventLoopProxy;
 
 use self::mcp::{Content, Message};
 use self::pages::Pages;
-use self::requests::Requests;
+pub(crate) use self::requests::{Requests, STAGES as REQUEST_STAGES};
 use self::session::{Session, Turn};
 use self::tools::Call;
-use self::window::AgentWindow;
 use crate::browser;
 use crate::settings::Settings;
 
@@ -80,7 +82,8 @@ pub enum Job {
 /// How to tell an agent about this, for `--mcp-setup`.
 pub fn setup() -> String {
     let program = std::env::current_exe().unwrap_or_else(|_| "sanderling".into());
-    let program = appimage(&program).unwrap_or(program);
+    // The program inside an AppImage is gone when it ends.
+    let program = sanderling_updater::whole::appimage(&program).unwrap_or(program);
     let program = program.display().to_string();
     let settings = serde_json::json!({
         "mcpServers": { "sanderling": { "command": program, "args": ["--mcp"] } }
@@ -93,118 +96,192 @@ pub fn setup() -> String {
     )
 }
 
-/// The AppImage that this program runs from, if it does. The program inside is gone when it ends.
-fn appimage(program: &Path) -> Option<PathBuf> {
-    // Another AppImage, such as a terminal, passes these on to what it starts.
-    let folder = std::env::var_os("APPDIR").filter(|folder| !folder.is_empty())?;
-    let is_inside = program.starts_with(folder);
-    let file = std::env::var_os("APPIMAGE").filter(|_| is_inside)?;
-    Some(file.into())
-}
-
 pub fn run(options: Options) -> Result<(), Box<dyn Error>> {
-    #[cfg(target_os = "linux")]
-    if !has_egl() {
-        return Err("libEGL.so.1 is missing, which Sanderling draws with. It comes with Mesa: \
-                    `libegl1` and `libgl1-mesa-dri` on Debian and Ubuntu, `mesa-libEGL` and \
-                    `mesa-dri-drivers` on Fedora"
-            .into());
-    }
     let mut output = take_output()?;
     let input = Arc::new(Input::default());
-    let front = if options.show {
-        let size = (f64::from(WIDTH), f64::from(HEIGHT));
-        Front::Window(AgentWindow::open(size, options.left_monitor)?)
-    } else {
-        Front::Hidden(Arc::default())
-    };
-    let waker = match &front {
-        Front::Hidden(signal) => Waker::Signal(signal.clone()),
-        Front::Window(window) => Waker::Window(Arc::new(Mutex::new(window.waker()))),
-    };
+    let front = Front::open(options.show, options.left_monitor)?;
     if options.job == Job::Serve {
-        listen(input.clone(), waker.clone(), output.try_clone()?)?;
+        listen(input.clone(), front.waker(), output.try_clone()?)?;
     }
-    let is_working = Arc::new(AtomicBool::new(false));
-    let (context, scale): (Rc<dyn RenderingContext>, f64) = match &front {
-        Front::Window(window) => (window.context.clone(), window.window.scale_factor()),
-        Front::Hidden(_) => {
-            let size = PhysicalSize::new(WIDTH, HEIGHT);
-            let pace = Rc::new(Pace::new(is_working.clone())?);
-            let context = SoftwareRenderingContext::new_with_refresh_driver(size, pace)
-                .map_err(|error| format!("could not set up drawing: {error:?}"))?;
-            (Rc::new(context), 1.0)
-        }
-    };
-
-    // The newest lists of the person's browser, which this only reads.
-    let data = browser::data_folder().ok();
-    let blocker = Arc::new(AdBlocker::default());
-    blocker.choose(!options.allow_ads, []);
-    lists::load(&blocker, &Folders::new(data.as_deref()));
-    blocker.set_waker(waker.clone_box());
-    servo::page_filter::set(Some(blocker.clone()));
-    let preferences = browser::preferences(cfg!(feature = "webgl"));
-    let requests = Arc::new(Requests::new(blocker));
-    // Without the system's proxy there may be no way to the internet.
-    let settings = data.as_deref().and_then(Settings::load);
-    let follows_system = settings.and_then(|settings| settings.system_proxy).unwrap_or(true);
-    let filter = requests.clone();
-    let proxies = browser::proxies(&preferences, follows_system, move |host| {
-        filter.choose_host(host);
-    });
-    proxies.set_waker(waker.clone_box());
-    proxies.use_for_all();
-    set_request_filter(Some(requests.clone()));
-    set_watched_stages(requests::STAGES);
-
-    servo::IS_AUTOMATED.store(true, Ordering::Relaxed);
-    let profile = Profile::new()?;
-    let servo = ServoBuilder::default()
-        .opts(Opts {
-            config_dir: Some(profile.0.clone()),
-            multiprocess: browser::has_sandbox(),
-            hard_fail: false,
-            ..Opts::default()
-        })
-        .preferences(Preferences {
-            // Going back loads the page again, mostly from the cache.
-            session_history_max_length: 0,
-            ..preferences
-        })
-        .event_loop_waker(waker.clone_box())
-        .build();
-    proxies.set_downloader(servo.network_manager().downloader());
-    // Otherwise what goes wrong in pages fills the agent's own log.
-    if std::env::var_os("RUST_LOG").is_some() {
-        servo.setup_logging();
-    }
-    let pages = Pages::new(
-        servo.clone(),
-        context.clone(),
-        requests.clone(),
-        scale as f32,
-    );
-    let runner = Runner::new(&servo, context.clone());
-    let engine = Engine {
-        proxies,
-        proxy_script: RefCell::new(Some(runner)),
-        servo,
+    let start = Start {
         front,
+        allow_ads: options.allow_ads,
+        rules: Rules::default(),
+        skips_animations: true,
+        ignores_certificates: false,
+        // Going back loads the page again, mostly from the cache.
+        kept_pages: 0,
+    };
+    let machine = start.run()?;
+    // It can only be deleted once nothing below uses the engine any more, which saves on its end.
+    let _profile = machine.profile.clone();
+    let pages = Pages::new(
+        machine.servo.clone(),
+        machine.context.clone(),
+        machine.requests.clone(),
+        machine.scale,
+    );
+    let engine = Engine {
+        machine,
         pages: pages.clone(),
         input: input.clone(),
         current: RefCell::default(),
-        is_working,
         is_stopped: Cell::default(),
     };
-    let session = Session::new(pages.clone(), requests, context, &engine);
+    let machine = &engine.machine;
+    let session = Session::new(
+        pages.clone(),
+        machine.requests.clone(),
+        machine.context.clone(),
+        &engine,
+    );
     let result = match options.job {
         Job::Serve => serve(&engine, session, &input, &mut output),
         Job::Read(address) => print(session, &address, &mut output),
     };
     pages.close_all();
-    engine.proxy_script.take();
+    engine.machine.proxy_script.take();
     result
+}
+
+/// How to start the engine for a program that drives it.
+pub(crate) struct Start {
+    pub front: Front,
+    pub allow_ads: bool,
+    pub rules: Rules,
+    /// Whether what fades in is there at once.
+    pub skips_animations: bool,
+    pub ignores_certificates: bool,
+    /// How many earlier pages of a tab stay in memory.
+    pub kept_pages: i64,
+}
+
+impl Start {
+    /// Starts the engine with a profile of its own.
+    pub fn run(self) -> Result<Machine, Box<dyn Error>> {
+        crate::updates::hold_place();
+        let front = self.front;
+        let waker = front.waker();
+        let is_working = Arc::new(AtomicBool::new(false));
+        let (context, scale): (Rc<dyn RenderingContext>, f64) = match &front {
+            Front::Window(window) => (window.context.clone(), window.window.scale_factor()),
+            Front::Hidden(_) => {
+                let size = PhysicalSize::new(WIDTH, HEIGHT);
+                let pace = Rc::new(Pace::new(is_working.clone())?);
+                let context = SoftwareRenderingContext::new_with_refresh_driver(size, pace)
+                    .map_err(|error| format!("could not set up drawing: {error:?}"))?;
+                (Rc::new(context), 1.0)
+            }
+        };
+
+        // The newest lists of the person's browser, which this only reads.
+        let data = browser::data_folder().ok();
+        let blocker = Arc::new(AdBlocker::default());
+        blocker.choose(!self.allow_ads, []);
+        lists::load(&blocker, &Folders::new(data.as_deref()));
+        blocker.set_waker(waker.clone_box());
+        servo::page_filter::set(Some(blocker.clone()));
+        let preferences = sanderling::engine::preferences(cfg!(feature = "webgl"));
+        let requests = Arc::new(Requests::new(blocker, self.rules));
+        // Without the system's proxy there may be no way to the internet.
+        let settings = data.as_deref().and_then(Settings::load);
+        let settings = settings.unwrap_or_default();
+        let follows_system = settings.system_proxy.unwrap_or(true);
+        let filter = requests.clone();
+        let proxies = browser::proxies(&preferences, follows_system, move |host| {
+            filter.choose_host(host);
+        });
+        proxies.set_waker(waker.clone_box());
+        proxies.use_for_all();
+        set_request_filter(Some(requests.clone()));
+        set_watched_stages(requests::STAGES);
+
+        servo::IS_AUTOMATED.store(true, Ordering::Relaxed);
+        servo::SKIPS_ANIMATIONS.store(self.skips_animations, Ordering::Relaxed);
+        let profile = Profile::new()?;
+        let servo = ServoBuilder::default()
+            .opts(Opts {
+                config_dir: Some(profile.0.clone()),
+                multiprocess: browser::has_sandbox(),
+                hard_fail: false,
+                ignore_certificate_errors: self.ignores_certificates,
+                ..Opts::default()
+            })
+            .preferences(Preferences {
+                session_history_max_length: self.kept_pages,
+                dom_webgpu_enabled: sanderling::engine::has_webgpu(settings.webgpu),
+                ..preferences
+            })
+            .event_loop_waker(waker.clone_box())
+            .build();
+        servo.turn_privacy_control(settings.privacy_control.unwrap_or(true));
+        proxies.set_downloader(servo.network_manager().downloader());
+        // Otherwise what goes wrong in pages fills the agent's own log.
+        if std::env::var_os("RUST_LOG").is_some() {
+            servo.setup_logging();
+        }
+        let runner = Runner::new(&servo, context.clone());
+        Ok(Machine {
+            proxies,
+            proxy_script: RefCell::new(Some(runner)),
+            servo,
+            front,
+            context,
+            scale: scale as f32,
+            requests,
+            is_working,
+            profile: Rc::new(profile),
+        })
+    }
+}
+
+/// The engine, and what makes it go on.
+pub(crate) struct Machine {
+    proxies: Proxies,
+    /// None once the engine ends.
+    pub proxy_script: RefCell<Option<Runner>>,
+    pub servo: Servo,
+    pub front: Front,
+    pub context: Rc<dyn RenderingContext>,
+    pub scale: f32,
+    pub requests: Arc<Requests>,
+    /// Whether someone waits for an answer.
+    pub is_working: Arc<AtomicBool>,
+    /// The last, as it can only be deleted once nothing uses it.
+    profile: Rc<Profile>,
+}
+
+impl Machine {
+    /// Waits for something to happen, but not longer than `limit`, and does it. Returns whether the
+    /// person has closed the window.
+    pub fn turn(&self, limit: Duration, pages: &impl Shown) -> bool {
+        let is_closed = match &self.front {
+            Front::Hidden(signal) => {
+                signal.wait(limit);
+                false
+            }
+            Front::Window(window) => window.turn(limit, pages),
+        };
+        self.servo.spin_event_loop();
+        if let Some(runner) = &mut *self.proxy_script.borrow_mut() {
+            runner.tick(&self.proxies);
+        }
+        is_closed
+    }
+
+    /// Clicks go to what has been drawn, and animations go on only when they are.
+    pub fn draw(&self, pages: &impl Shown) {
+        match &self.front {
+            Front::Window(window) => window.draw(pages),
+            Front::Hidden(_) => {
+                if pages.is_frame_ready().take()
+                    && let Some(page) = pages.page()
+                {
+                    page.paint();
+                }
+            }
+        }
+    }
 }
 
 /// Servers and containers, where agents often run, may not have it.
@@ -229,7 +306,7 @@ fn serve(
             }
             continue;
         };
-        engine.is_working.store(true, Ordering::Relaxed);
+        engine.machine.is_working.store(true, Ordering::Relaxed);
         engine.current.replace(Some(call.id.clone()));
         let result = Call::parse(&call.name, call.arguments).and_then(|call| session.call(call));
         engine.current.take();
@@ -241,7 +318,7 @@ fn serve(
                 return Ok(());
             }
         }
-        engine.is_working.store(false, Ordering::Relaxed);
+        engine.machine.is_working.store(false, Ordering::Relaxed);
         if engine.is_stopped.get() {
             return Ok(());
         }
@@ -263,48 +340,54 @@ fn print(mut session: Session, address: &str, output: &mut File) -> Result<(), B
     }))
 }
 
-/// The engine, and what makes it go on.
+/// The engine as the agent uses it.
 struct Engine {
-    proxies: Proxies,
-    /// None once the engine ends.
-    proxy_script: RefCell<Option<Runner>>,
-    servo: Servo,
-    front: Front,
+    machine: Machine,
     pages: Rc<Pages>,
     input: Arc<Input>,
     /// The request that is being worked on.
     current: RefCell<Option<Value>>,
-    /// Whether an agent waits for an answer.
-    is_working: Arc<AtomicBool>,
     /// Whether the person has closed the window.
     is_stopped: Cell<bool>,
 }
 
-enum Front {
+pub(crate) enum Front {
     /// Nothing is shown.
     Hidden(Arc<Signal>),
     Window(AgentWindow),
 }
 
+impl Front {
+    pub fn open(show: bool, left_monitor: bool) -> Result<Self, Box<dyn Error>> {
+        #[cfg(target_os = "linux")]
+        if !has_egl() {
+            return Err("libEGL.so.1 is missing, which Sanderling draws with. It comes with Mesa: \
+                        `libegl1` and `libgl1-mesa-dri` on Debian and Ubuntu, `mesa-libEGL` and \
+                        `mesa-dri-drivers` on Fedora"
+                .into());
+        }
+        if !show {
+            return Ok(Self::Hidden(Arc::default()));
+        }
+        let size = (f64::from(WIDTH), f64::from(HEIGHT));
+        Ok(Self::Window(AgentWindow::open(size, left_monitor)?))
+    }
+
+    pub fn waker(&self) -> Waker {
+        match self {
+            Self::Hidden(signal) => Waker::Signal(signal.clone()),
+            Self::Window(window) => Waker::Window(Arc::new(Mutex::new(window.waker()))),
+        }
+    }
+}
+
 impl Turn for Engine {
     fn turn(&self, limit: Duration) -> Result<(), String> {
-        match &self.front {
-            Front::Hidden(signal) => signal.wait(limit),
-            Front::Window(window) => {
-                if window.turn(limit, &self.pages) {
-                    self.is_stopped.set(true);
-                }
-            }
-        }
-        self.servo.spin_event_loop();
-        if let Some(runner) = &mut *self.proxy_script.borrow_mut() {
-            runner.tick(&self.proxies);
+        if self.machine.turn(limit, &*self.pages) {
+            self.is_stopped.set(true);
         }
         self.pages.clean_up();
-        match &self.front {
-            Front::Hidden(_) => self.draw(),
-            Front::Window(window) => window.draw(&self.pages),
-        }
+        self.machine.draw(&*self.pages);
         if self.is_stopped.get() {
             return Err("The person closed the browser window to stop this. Do not go on without asking them.".into());
         }
@@ -317,17 +400,6 @@ impl Turn for Engine {
             return Err("Cancelled.".into());
         }
         Ok(())
-    }
-}
-
-impl Engine {
-    /// Clicks go to what has been drawn, and animations go on only when they are.
-    fn draw(&self) {
-        if self.pages.is_frame_ready.take()
-            && let Some(page) = self.pages.page()
-        {
-            page.paint();
-        }
     }
 }
 
@@ -418,7 +490,7 @@ impl RefreshDriver for Pace {
 
 /// Wakes the main thread when there is no window.
 #[derive(Default)]
-struct Signal {
+pub(crate) struct Signal {
     is_set: Mutex<bool>,
     changed: Condvar,
 }
@@ -437,7 +509,7 @@ impl Signal {
 }
 
 #[derive(Clone)]
-enum Waker {
+pub(crate) enum Waker {
     Signal(Arc<Signal>),
     Window(Arc<Mutex<EventLoopProxy<()>>>),
 }
@@ -506,7 +578,7 @@ fn random_mark() -> Result<String, Box<dyn Error>> {
 
 /// Takes standard output for the agent alone. What else is printed there, by the engine or a
 /// driver, goes to standard error, as it would break the protocol.
-fn take_output() -> std::io::Result<File> {
+pub(crate) fn take_output() -> std::io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::fd::AsFd;
@@ -530,6 +602,6 @@ fn take_output() -> std::io::Result<File> {
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

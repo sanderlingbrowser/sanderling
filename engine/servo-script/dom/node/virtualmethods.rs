@@ -9,7 +9,8 @@ use style::attr::AttrValue;
 
 use crate::dom::bindings::inheritance::{
     Castable, DocumentFragmentTypeId, ElementTypeId, HTMLElementTypeId, HTMLMediaElementTypeId,
-    NodeTypeId, SVGElementTypeId, SVGGeometryElementTypeId, SVGGradientElementTypeId,
+    NodeTypeId, SVGAnimationElementTypeId,
+    SVGComponentTransferFunctionElementTypeId, SVGElementTypeId, SVGGeometryElementTypeId, SVGGradientElementTypeId,
     SVGGraphicsElementTypeId, SVGTextContentElementTypeId, SVGTextPositioningElementTypeId,
 };
 use crate::dom::bindings::str::DOMString;
@@ -87,11 +88,41 @@ use crate::dom::svg::svgpolylineelement::SVGPolylineElement;
 use crate::dom::svg::svgradialgradientelement::SVGRadialGradientElement;
 use crate::dom::svg::svgrectelement::SVGRectElement;
 use crate::dom::svg::svgclippathelement::SVGClipPathElement;
+use crate::dom::svg::svgfeblendelement::SVGFEBlendElement;
+use crate::dom::svg::svgfecolormatrixelement::SVGFEColorMatrixElement;
+use crate::dom::svg::svgfecomponenttransferelement::SVGFEComponentTransferElement;
+use crate::dom::svg::svgfecompositeelement::SVGFECompositeElement;
+use crate::dom::svg::svgfeconvolvematrixelement::SVGFEConvolveMatrixElement;
+use crate::dom::svg::svgfediffuselightingelement::SVGFEDiffuseLightingElement;
+use crate::dom::svg::svgfedisplacementmapelement::SVGFEDisplacementMapElement;
+use crate::dom::svg::svgfedistantlightelement::SVGFEDistantLightElement;
+use crate::dom::svg::svgfedropshadowelement::SVGFEDropShadowElement;
+use crate::dom::svg::svgfefloodelement::SVGFEFloodElement;
+use crate::dom::svg::svgfefuncaelement::SVGFEFuncAElement;
+use crate::dom::svg::svgfefuncbelement::SVGFEFuncBElement;
+use crate::dom::svg::svgfefuncgelement::SVGFEFuncGElement;
+use crate::dom::svg::svgfefuncrelement::SVGFEFuncRElement;
+use crate::dom::svg::svgfegaussianblurelement::SVGFEGaussianBlurElement;
+use crate::dom::svg::svgfeimageelement::SVGFEImageElement;
+use crate::dom::svg::svgfemergeelement::SVGFEMergeElement;
+use crate::dom::svg::svgfemergenodeelement::SVGFEMergeNodeElement;
+use crate::dom::svg::svgfemorphologyelement::SVGFEMorphologyElement;
+use crate::dom::svg::svgfeoffsetelement::SVGFEOffsetElement;
+use crate::dom::svg::svgfepointlightelement::SVGFEPointLightElement;
+use crate::dom::svg::svgfespecularlightingelement::SVGFESpecularLightingElement;
+use crate::dom::svg::svgfespotlightelement::SVGFESpotLightElement;
+use crate::dom::svg::svgfetileelement::SVGFETileElement;
+use crate::dom::svg::svgfeturbulenceelement::SVGFETurbulenceElement;
 use crate::dom::svg::svgfilterelement::SVGFilterElement;
 use crate::dom::svg::svgmarkerelement::SVGMarkerElement;
 use crate::dom::svg::svgmaskelement::SVGMaskElement;
 use crate::dom::svg::svgscriptelement::SVGScriptElement;
 use crate::dom::svg::svgstyleelement::SVGStyleElement;
+use crate::dom::svg::svganimateelement::SVGAnimateElement;
+use crate::dom::svg::svgsetelement::SVGSetElement;
+use crate::dom::svg::svganimatetransformelement::SVGAnimateTransformElement;
+use crate::dom::svg::svganimatemotionelement::SVGAnimateMotionElement;
+use crate::dom::svg::svgmpathelement::SVGMPathElement;
 use crate::dom::svg::svgtitleelement::SVGTitleElement;
 use crate::dom::svg::svgstopelement::SVGStopElement;
 use crate::dom::svg::svgsvgelement::SVGSVGElement;
@@ -99,6 +130,11 @@ use crate::dom::svg::svgsymbolelement::SVGSymbolElement;
 use crate::dom::svg::svgtextelement::SVGTextElement;
 use crate::dom::svg::svgtspanelement::SVGTSpanElement;
 use crate::dom::svg::svguseelement::SVGUseElement;
+use crate::dom::svg::svgdescelement::SVGDescElement;
+use crate::dom::svg::svgmetadataelement::SVGMetadataElement;
+use crate::dom::svg::svgswitchelement::SVGSwitchElement;
+use crate::dom::svg::svgtextpathelement::SVGTextPathElement;
+use crate::dom::svg::svgviewelement::SVGViewElement;
 
 /// Trait to allow DOM nodes to opt-in to overriding (or adding to) common
 /// behaviours. Replicates the effect of C++ virtual methods.
@@ -453,6 +489,89 @@ pub(crate) fn vtable_for(node: &Node) -> &dyn VirtualMethods {
         NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGFilterElement)) => {
             node.downcast::<SVGFilterElement>().unwrap() as &dyn VirtualMethods
         },
+        NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGFEBlendElement)) => {
+            node.downcast::<SVGFEBlendElement>().unwrap() as &dyn VirtualMethods
+        },
+        NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGFEColorMatrixElement)) => {
+            node.downcast::<SVGFEColorMatrixElement>().unwrap() as &dyn VirtualMethods
+        },
+        NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGFEComponentTransferElement)) => {
+            node.downcast::<SVGFEComponentTransferElement>().unwrap() as &dyn VirtualMethods
+        },
+        NodeTypeId::Element(ElementTypeId::SVGElement(
+            SVGElementTypeId::SVGComponentTransferFunctionElement(
+                SVGComponentTransferFunctionElementTypeId::SVGFEFuncRElement,
+            ),
+        )) => node.downcast::<SVGFEFuncRElement>().unwrap() as &dyn VirtualMethods,
+        NodeTypeId::Element(ElementTypeId::SVGElement(
+            SVGElementTypeId::SVGComponentTransferFunctionElement(
+                SVGComponentTransferFunctionElementTypeId::SVGFEFuncGElement,
+            ),
+        )) => node.downcast::<SVGFEFuncGElement>().unwrap() as &dyn VirtualMethods,
+        NodeTypeId::Element(ElementTypeId::SVGElement(
+            SVGElementTypeId::SVGComponentTransferFunctionElement(
+                SVGComponentTransferFunctionElementTypeId::SVGFEFuncBElement,
+            ),
+        )) => node.downcast::<SVGFEFuncBElement>().unwrap() as &dyn VirtualMethods,
+        NodeTypeId::Element(ElementTypeId::SVGElement(
+            SVGElementTypeId::SVGComponentTransferFunctionElement(
+                SVGComponentTransferFunctionElementTypeId::SVGFEFuncAElement,
+            ),
+        )) => node.downcast::<SVGFEFuncAElement>().unwrap() as &dyn VirtualMethods,
+        NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGFECompositeElement)) => {
+            node.downcast::<SVGFECompositeElement>().unwrap() as &dyn VirtualMethods
+        },
+        NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGFEConvolveMatrixElement)) => {
+            node.downcast::<SVGFEConvolveMatrixElement>().unwrap() as &dyn VirtualMethods
+        },
+        NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGFEDiffuseLightingElement)) => {
+            node.downcast::<SVGFEDiffuseLightingElement>().unwrap() as &dyn VirtualMethods
+        },
+        NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGFEDistantLightElement)) => {
+            node.downcast::<SVGFEDistantLightElement>().unwrap() as &dyn VirtualMethods
+        },
+        NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGFEPointLightElement)) => {
+            node.downcast::<SVGFEPointLightElement>().unwrap() as &dyn VirtualMethods
+        },
+        NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGFESpotLightElement)) => {
+            node.downcast::<SVGFESpotLightElement>().unwrap() as &dyn VirtualMethods
+        },
+        NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGFEDisplacementMapElement)) => {
+            node.downcast::<SVGFEDisplacementMapElement>().unwrap() as &dyn VirtualMethods
+        },
+        NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGFEDropShadowElement)) => {
+            node.downcast::<SVGFEDropShadowElement>().unwrap() as &dyn VirtualMethods
+        },
+        NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGFEFloodElement)) => {
+            node.downcast::<SVGFEFloodElement>().unwrap() as &dyn VirtualMethods
+        },
+        NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGFEGaussianBlurElement)) => {
+            node.downcast::<SVGFEGaussianBlurElement>().unwrap() as &dyn VirtualMethods
+        },
+        NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGFEImageElement)) => {
+            node.downcast::<SVGFEImageElement>().unwrap() as &dyn VirtualMethods
+        },
+        NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGFEMergeElement)) => {
+            node.downcast::<SVGFEMergeElement>().unwrap() as &dyn VirtualMethods
+        },
+        NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGFEMergeNodeElement)) => {
+            node.downcast::<SVGFEMergeNodeElement>().unwrap() as &dyn VirtualMethods
+        },
+        NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGFEMorphologyElement)) => {
+            node.downcast::<SVGFEMorphologyElement>().unwrap() as &dyn VirtualMethods
+        },
+        NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGFEOffsetElement)) => {
+            node.downcast::<SVGFEOffsetElement>().unwrap() as &dyn VirtualMethods
+        },
+        NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGFESpecularLightingElement)) => {
+            node.downcast::<SVGFESpecularLightingElement>().unwrap() as &dyn VirtualMethods
+        },
+        NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGFETileElement)) => {
+            node.downcast::<SVGFETileElement>().unwrap() as &dyn VirtualMethods
+        },
+        NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGFETurbulenceElement)) => {
+            node.downcast::<SVGFETurbulenceElement>().unwrap() as &dyn VirtualMethods
+        },
         NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGMarkerElement)) => {
             node.downcast::<SVGMarkerElement>().unwrap() as &dyn VirtualMethods
         },
@@ -464,6 +583,29 @@ pub(crate) fn vtable_for(node: &Node) -> &dyn VirtualMethods {
         },
         NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGStyleElement)) => {
             node.downcast::<SVGStyleElement>().unwrap() as &dyn VirtualMethods
+        },
+        NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGAnimationElement(
+            SVGAnimationElementTypeId::SVGAnimateElement,
+        ))) => {
+            node.downcast::<SVGAnimateElement>().unwrap() as &dyn VirtualMethods
+        },
+        NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGAnimationElement(
+            SVGAnimationElementTypeId::SVGSetElement,
+        ))) => {
+            node.downcast::<SVGSetElement>().unwrap() as &dyn VirtualMethods
+        },
+        NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGAnimationElement(
+            SVGAnimationElementTypeId::SVGAnimateTransformElement,
+        ))) => {
+            node.downcast::<SVGAnimateTransformElement>().unwrap() as &dyn VirtualMethods
+        },
+        NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGAnimationElement(
+            SVGAnimationElementTypeId::SVGAnimateMotionElement,
+        ))) => {
+            node.downcast::<SVGAnimateMotionElement>().unwrap() as &dyn VirtualMethods
+        },
+        NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGMPathElement)) => {
+            node.downcast::<SVGMPathElement>().unwrap() as &dyn VirtualMethods
         },
         NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGTitleElement)) => {
             node.downcast::<SVGTitleElement>().unwrap() as &dyn VirtualMethods
@@ -477,6 +619,23 @@ pub(crate) fn vtable_for(node: &Node) -> &dyn VirtualMethods {
         NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGGraphicsElement(
             SVGGraphicsElementTypeId::SVGAElement,
         ))) => node.downcast::<SVGAElement>().unwrap() as &dyn VirtualMethods,
+        NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGDescElement)) => {
+            node.downcast::<SVGDescElement>().unwrap() as &dyn VirtualMethods
+        },
+        NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGMetadataElement)) => {
+            node.downcast::<SVGMetadataElement>().unwrap() as &dyn VirtualMethods
+        },
+        NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGGraphicsElement(
+            SVGGraphicsElementTypeId::SVGSwitchElement,
+        ))) => node.downcast::<SVGSwitchElement>().unwrap() as &dyn VirtualMethods,
+        NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGGraphicsElement(
+            SVGGraphicsElementTypeId::SVGTextContentElement(
+                SVGTextContentElementTypeId::SVGTextPathElement,
+            ),
+        ))) => node.downcast::<SVGTextPathElement>().unwrap() as &dyn VirtualMethods,
+        NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGViewElement)) => {
+            node.downcast::<SVGViewElement>().unwrap() as &dyn VirtualMethods
+        },
         NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGElement)) => {
             node.downcast::<SVGElement>().unwrap() as &dyn VirtualMethods
         },

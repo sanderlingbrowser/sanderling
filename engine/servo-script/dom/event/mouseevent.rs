@@ -576,7 +576,7 @@ impl MouseEventMethods<crate::DomTypeHolder> for MouseEvent {
         // > 2. Let offset be the value of the scrollX attribute of the event’s associated
         // > Window object, if there is one, or zero otherwise.
         // > 3. Return the sum of offset and the value of the event’s clientX attribute.
-        self.global().as_window().ScrollX(cx) + self.ClientX()
+        self.global().as_window().ScrollX(cx) as i32 + self.ClientX()
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-mouseevent-pagey>
@@ -592,7 +592,7 @@ impl MouseEventMethods<crate::DomTypeHolder> for MouseEvent {
         // > 2. Let offset be the value of the scrollY attribute of the event’s associated
         // > Window object, if there is one, or zero otherwise.
         // > 3. Return the sum of offset and the value of the event’s clientY attribute.
-        self.global().as_window().ScrollY(cx) + self.ClientY()
+        self.global().as_window().ScrollY(cx) as i32 + self.ClientY()
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-mouseevent-x>

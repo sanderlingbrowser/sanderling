@@ -51,3 +51,9 @@ partial interface HTMLAnchorElement {
   [CEReactions]
   attribute DOMString shape;
 };
+
+// Added for Sanderling: attributes that had been left out.
+partial interface HTMLAnchorElement {
+  [CEReactions] attribute DOMString download;
+  [CEReactions] attribute USVString ping;
+};

@@ -4,8 +4,10 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
-use embedder_traits::ScreenshotCaptureError;
+use embedder_traits::{IS_AUTOMATED, ScreenshotCaptureError};
 use euclid::{Point2D, Size2D};
 use image::RgbaImage;
 use log::error;
@@ -17,11 +19,36 @@ use webrender_api::units::{DeviceIntRect, DeviceRect};
 use crate::paint::RepaintReason;
 use crate::painter::Painter;
 
+/// Added for Sanderling: how long a picture for an agent waits for a page to stop moving.
+const LIMIT_FOR_REST: Duration = Duration::from_millis(300);
+/// The same for a picture that an extension takes in the person's own browser.
+const EXTENSION_LIMIT_FOR_REST: Duration = Duration::from_secs(1);
+
 pub(crate) struct ScreenshotRequest {
     webview_id: WebViewId,
     rect: Option<DeviceRect>,
     callback: Box<dyn FnOnce(Result<RgbaImage, ScreenshotCaptureError>) + 'static>,
     phase: ScreenshotRequestPhase,
+    /// Added for Sanderling.
+    requested_at: Instant,
+}
+
+impl ScreenshotRequest {
+    /// Added for Sanderling: there is always a frame to come on a page that keeps moving. For an
+    /// agent, one that shows what the page had laid out when it was asked is then enough.
+    fn can_use_current_frame(&self, renderer: &Painter) -> bool {
+        let ScreenshotRequestPhase::WaitingOnFrame(pipelines) = &self.phase else {
+            return false;
+        };
+        let limit = match IS_AUTOMATED.load(Ordering::Relaxed) {
+            true => LIMIT_FOR_REST,
+            false => EXTENSION_LIMIT_FOR_REST,
+        };
+        self.requested_at.elapsed() > limit &&
+            pipelines
+                .iter()
+                .all(|(pipeline_id, epoch)| renderer.has_drawn(*pipeline_id, *epoch))
+    }
 }
 
 /// Screenshots requests happen in three phases:
@@ -52,7 +79,7 @@ pub(crate) enum ScreenshotRequestPhase {
     /// and for there to be no pending WebRender frames (ones sent to WebRender that are not
     /// ready yet). Once that happens, and a potential extra repaint is triggered, the renderer
     /// will take the screenshot and fufill the request.
-    WaitingOnFrame,
+    WaitingOnFrame(Rc<FxHashMap<PipelineId, Epoch>>),
 }
 
 #[derive(Default)]
@@ -87,6 +114,7 @@ impl ScreenshotTaker {
             rect,
             callback,
             phase: ScreenshotRequestPhase::ConstellationRequest,
+            requested_at: Instant::now(),
         });
     }
 
@@ -128,6 +156,11 @@ impl ScreenshotTaker {
                 continue;
             };
 
+            // Sanderling: the page before can still be the one that shows.
+            if webview.is_holding_page() {
+                continue;
+            }
+
             if pipelines.iter().all(|(pipeline_id, expected_epoch)| {
                 webview
                     .pipelines
@@ -135,7 +168,7 @@ impl ScreenshotTaker {
                     .and_then(|pipeline| pipeline.display_list_epoch)
                     .is_some_and(|epoch| epoch >= *expected_epoch)
             }) {
-                screenshot_request.phase = ScreenshotRequestPhase::WaitingOnFrame;
+                screenshot_request.phase = ScreenshotRequestPhase::WaitingOnFrame(pipelines.clone());
                 any_became_ready = true;
             }
         }
@@ -156,7 +189,7 @@ impl ScreenshotTaker {
         if self.requests.borrow().iter().any(|screenshot_request| {
             matches!(
                 screenshot_request.phase,
-                ScreenshotRequestPhase::WaitingOnFrame
+                ScreenshotRequestPhase::WaitingOnFrame(_)
             )
         }) {
             renderer.set_needs_repaint(RepaintReason::ReadyForScreenshot);
@@ -164,10 +197,7 @@ impl ScreenshotTaker {
     }
 
     pub(crate) fn maybe_take_screenshots(&self, renderer: &Painter) {
-        if renderer.has_pending_frames() {
-            return;
-        }
-
+        let has_pending_frames = renderer.has_pending_frames();
         let mut requests = self.requests.borrow_mut();
         if requests.is_empty() {
             return;
@@ -180,8 +210,11 @@ impl ScreenshotTaker {
             .filter_map(|screenshot_request| {
                 if !matches!(
                     screenshot_request.phase,
-                    ScreenshotRequestPhase::WaitingOnFrame
+                    ScreenshotRequestPhase::WaitingOnFrame(_)
                 ) {
+                    return Some(screenshot_request);
+                }
+                if has_pending_frames && !screenshot_request.can_use_current_frame(renderer) {
                     return Some(screenshot_request);
                 }
 

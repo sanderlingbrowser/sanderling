@@ -2,7 +2,7 @@
 
 A browser runs programs from strangers all day. This page describes how we keep a page away from the computer and from other sites' data if it takes over the code that displays it.
 
-Two warnings. Nobody outside the project has reviewed any of this. And it is young: Windows has had the sandbox since the first preview, Linux and macOS since preview.5. [SECURITY.md](https://github.com/sanderlingbrowser/sanderling/blob/main/SECURITY.md) says what we advise against using the browser for. If you find a hole, please [report it privately](https://github.com/sanderlingbrowser/sanderling/security/advisories/new) and not in an issue, and not on this wiki.
+Two warnings. Nobody outside the project has reviewed any of this. And it is young: Windows has had the sandbox since the first preview, Linux and macOS since preview.5, and films, WebGL and the reading of what servers send have been locked in since preview.27. [SECURITY.md](https://github.com/sanderlingbrowser/sanderling/blob/main/SECURITY.md) says what we advise against using the browser for. If you find a hole, please [report it privately](https://github.com/sanderlingbrowser/sanderling/security/advisories/new) and not in an issue, and not on this wiki.
 
 ## Why Rust isn't enough
 
@@ -22,9 +22,9 @@ flowchart TB
     ui["Window, tabs, settings"]
     constellation["Constellation:<br>which page is where"]
     gateway{{"gateway.rs<br>is this process allowed to ask that?"}}
-    net["Network, cookies"]
+    net["Which requests there are,<br>cookies, cache, connecting"]
     store["Storage"]
-    paint["Drawing, WebGL, decoders"]
+    paint["Drawing the finished page"]
   end
   subgraph a["Locked in: pages of example.com"]
     pa["HTML, styles, layout, scripts"]
@@ -32,9 +32,17 @@ flowchart TB
   subgraph b["Locked in: pages of example.org"]
     pb["HTML, styles, layout, scripts"]
   end
+  subgraph helpers["Locked in: helpers"]
+    dec["Decoders, one process<br>for each page process"]
+    gl["WebGL"]
+    read["Encryption, HTTP,<br>unpacking"]
+  end
   pa -- messages --> gateway
   pb -- messages --> gateway
   gateway --> constellation & net & store & paint
+  pa -- samples --> dec
+  pb -- commands --> gl
+  net -- open socket --> read
 ```
 
 There is one process for each site, where a site is a registered domain, as in `example.com`. It parses, lays out and runs scripts. It can't open files, connect to anything, start programs, or see other processes. For everything else it sends a message to the browser.
@@ -69,7 +77,23 @@ For people who work on the engine, this has consequences:
 - **A global variable set by the browser doesn't exist in a page's process.** Whatever a page needs to know travels with its start.
 - **Messages on different channels arrive in any order.**
 - **Claims about a click** are checked against clicks that the browser itself has passed on. [Pop-ups](Browser-Shell.md#pop-ups) and the clipboard rely on that.
+- **A name isn't a right.** Messages name tabs, pages, drawings, states of the history. Since preview.33 the browser checks that each [belongs to the process](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-constellation/constellation.rs) that names it.
+- **What a page may not have doesn't reach its process.** If another site hasn't allowed an answer, [it stays in the browser](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-net/kept_back.rs).
 - **Handles and shared memory** go through the browser, which checks what they are. Memory that a page's process could still change or shrink is copied before use.
+
+## Helpers that know one thing
+
+A sandbox around pages leaves a question: what about everything that the *browser's* process does with foreign data? Until preview.27, that included decoding films, talking to the graphics driver for WebGL, and reading what servers send. Each of these now has a process of its own with as few rights as a page has. The interesting part is where to cut.
+
+**What servers send** ([servo-net/apart.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-net/apart.rs)). The obvious cut is "the network" as a whole, which is what Chromium has. We cut elsewhere, between *reading* and *deciding*. The helper does the encryption, HTTP, WebSockets and unpacking, which is where foreign bytes meet complicated code. It can't connect to anything. It asks for each connection, and the browser looks up the name, applies the filters, connects, checks the certificate, and hands over an open socket, and only to a site for which it has a request. Cookies, redirects and the cache stay with the browser as well. So whoever takes over the helper has a parser without a network, and not a network without rules.
+
+**Decoders** ([remote.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/media/src/remote.rs)). Each page process has a decoder process of its own, so that two sites never meet in one. It starts with the first film and ends some time after the last. The page and its decoder talk to each other without the browser in between. The browser plays the sound, but decodes nothing. There is one exception: the decoders for VP9 and AV1 on Windows come from Microsoft's store and may refuse to run locked in. Then the browser's process still does it.
+
+**WebGL** ([servo-webgl/apart.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-webgl/apart.rs)). A graphics driver is a very large program that wasn't made for strangers. One process has it for all pages, from the first context to a while after the last. Pages send their commands there directly, and the browser only hears which pictures are finished.
+
+All three have the same rule, *nothing that comes from a helper is trusted*. A helper that dies takes its films, contexts or requests with it, and the next one that is needed starts a new process.
+
+**The finished page** is the one that is missing. WebRender reads display lists, images and fonts that pages have made, and hands the result to the driver. A process for that is written ([servo-paint/apart.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-paint/apart.rs)) and off unless you set `SANDERLING_DRAW_APART=1`. It is harder than the others because every frame of every page goes through it, so whatever it costs is paid 60 times a second or more.
 
 ## What it costs
 
@@ -103,9 +127,14 @@ Security work here means going through what goes wrong in other browsers. For ea
 
 None of this replaces a review by somebody else.
 
+**A scan by a machine.** We also let Daybreak, an automated AI review, look for faults in preview.20, preview.22 and preview.30. It found 10, 58 and 37, some of them counted more than once. The [release notes of preview.33](https://github.com/sanderlingbrowser/sanderling/releases/tag/v0.1.0-preview.33) list all of them that are repaired, and the version that did it.
+
+The most useful lesson is about [the guard](#the-guard-at-the-door). All five findings of the scan of preview.30 that are rated High, and 25 of the 37 altogether, are about one case: an attacker has already taken over the process of a page. The browser then believed too much of what it said. We had checked who may send *which kind* of message, and too seldom whether the thing it was about belonged to the sender. All five are repaired in preview.33. Four of the 37 are open, none of them High.
+
+A scan by a machine is no replacement for people who look at it.
+
 ## What is left
 
-- **Drawing, video decoding and the network still run in the browser's process.** The README says this openly. It is the largest gap, and moving these into locked-in processes of their own is the first item on the [roadmap](Roadmap.md).
+- **Drawing the finished page still happens in the browser's process**, with the driver of the graphics card. The README says this openly. [The process for it](#helpers-that-know-one-thing) exists and isn't switched on.
 - **A review from outside**, and continuous fuzzing of everything that reads foreign data.
-- **Keeping secrets.** On Linux, saved cookies aren't encrypted on disk.
-- **A sandbox on ARM Linux** and older kernels hasn't been tested.
+- **The sandbox on older kernels** hasn't been tested. On ARM it runs on GitHub's machines since preview.29.

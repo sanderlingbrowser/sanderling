@@ -77,14 +77,25 @@ path = "../../webgl/picture"
 [dependencies.sanderling-webgl]
 path = "../../webgl"
 
+[dependencies.serde]
+version = "1"
+features = ["derive"]
+
 [dependencies.servo-allocator]
 version = "0.9.0"
 
 [dependencies.servo-base]
 version = "=0.9.0"
 
+# Sanderling: says where the profile is.
+[dependencies.servo-config]
+version = "=0.9.0"
+
 [dependencies.servo-canvas-traits]
 version = "=0.9.0"
+
+[dependencies.smallvec]
+version = "1"
 
 [dependencies.webrender_api]
 version = "0.70"

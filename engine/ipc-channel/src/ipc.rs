@@ -890,6 +890,98 @@ impl Serialize for OpaqueIpcSender {
     }
 }
 
+/// Sanderling: something of the system that is not a channel, such as memory of the graphics card,
+/// on its way to another process. It travels like the sender of a channel. What arrives can be
+/// anything that the other process has, so whoever takes it must check it.
+#[cfg(not(feature = "force-inprocess"))]
+#[derive(Debug)]
+pub struct SystemHandle(OsIpcSender);
+
+/// A right to send to a port, for [`SystemHandle`].
+#[cfg(target_os = "macos")]
+pub type RawPort = u32;
+
+#[cfg(not(feature = "force-inprocess"))]
+impl SystemHandle {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub fn new(handle: std::os::fd::OwnedFd) -> io::Result<Self> {
+        OsIpcSender::from_owned(handle).map(Self)
+    }
+
+    /// None if there is no more room for open files, or if the other process has sent nothing.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub fn take(self) -> Option<std::os::fd::OwnedFd> {
+        self.0.to_owned_handle()
+    }
+
+    /// The same as [`Self::new`], under a name that macOS has as well.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub fn new_file(file: std::os::fd::OwnedFd) -> io::Result<Self> {
+        Self::new(file)
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub fn take_file(self) -> Option<std::os::fd::OwnedFd> {
+        self.take()
+    }
+
+    /// An open file, which travels as a port that stands for it.
+    #[cfg(target_os = "macos")]
+    pub fn new_file(file: std::os::fd::OwnedFd) -> io::Result<Self> {
+        OsIpcSender::from_file(file).map(Self)
+    }
+
+    /// None if there is no more room for open files, or if the port stands for something else.
+    #[cfg(target_os = "macos")]
+    pub fn take_file(self) -> Option<std::os::fd::OwnedFd> {
+        self.0.to_file()
+    }
+
+    #[cfg(windows)]
+    pub fn new(handle: std::os::windows::io::OwnedHandle) -> io::Result<Self> {
+        Ok(Self(OsIpcSender::from_owned(handle)))
+    }
+
+    #[cfg(windows)]
+    pub fn take(self) -> Option<std::os::windows::io::OwnedHandle> {
+        self.0.to_owned_handle()
+    }
+
+    /// # Safety
+    ///
+    /// The right to send has to be the caller's, who gives it away here.
+    #[cfg(target_os = "macos")]
+    pub unsafe fn new(port: RawPort) -> Self {
+        Self(OsIpcSender::from_owned(port))
+    }
+
+    /// The caller has to give the right back. None if it is not one.
+    #[cfg(target_os = "macos")]
+    pub fn take(self) -> Option<RawPort> {
+        self.0.to_owned_handle()
+    }
+}
+
+#[cfg(not(feature = "force-inprocess"))]
+impl<'de> Deserialize<'de> for SystemHandle {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserialize_os_ipc_sender(deserializer).map(Self)
+    }
+}
+
+#[cfg(not(feature = "force-inprocess"))]
+impl Serialize for SystemHandle {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serialize_os_ipc_sender(&self.0, serializer)
+    }
+}
+
 #[derive(Debug)]
 pub struct OpaqueIpcReceiver {
     os_receiver: OsIpcReceiver,

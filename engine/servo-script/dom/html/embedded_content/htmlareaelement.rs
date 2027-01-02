@@ -58,6 +58,34 @@ pub enum Shape {
     Polygon,
 }
 
+/// The number that a text starts with, or zero, as in "10%" or "2in".
+/// <https://html.spec.whatwg.org/multipage/#rules-for-parsing-floating-point-number-values>
+fn leading_number(text: &[u8]) -> f32 {
+    let digits = |from: usize| {
+        text[from..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count()
+    };
+    let mut end = usize::from(text.first() == Some(&b'-'));
+    end += digits(end);
+    if text.get(end) == Some(&b'.') {
+        end += 1 + digits(end + 1);
+    }
+    if matches!(text.get(end), Some(b'e' | b'E')) {
+        let sign = usize::from(matches!(text.get(end + 1), Some(b'+' | b'-')));
+        let exponent = digits(end + 1 + sign);
+        if exponent > 0 {
+            end += 1 + sign + exponent;
+        }
+    }
+    str::from_utf8(&text[..end])
+        .ok()
+        .and_then(|number| number.parse().ok())
+        .filter(|number: &f32| number.is_finite())
+        .unwrap_or(0.0)
+}
+
 // https://html.spec.whatwg.org/multipage/#rules-for-parsing-a-list-of-floating-point-numbers
 // https://html.spec.whatwg.org/multipage/#image-map-processing-model
 impl Area {
@@ -93,7 +121,7 @@ impl Area {
             while index < size {
                 let val = num[index];
                 match val {
-                    b'0'..=b'9' | b'.' | b'-' | b'E' | b'e' => break,
+                    b'0'..=b'9' | b'.' | b'-' => break,
                     _ => {},
                 }
 
@@ -117,14 +145,7 @@ impl Area {
                 break;
             }
 
-            // Convert String to float
-            match str::from_utf8(&array)
-                .ok()
-                .and_then(|s| s.parse::<f32>().ok())
-            {
-                Some(v) => number_list.push(v),
-                None => number_list.push(0.0),
-            };
+            number_list.push(leading_number(&array));
 
             array.clear();
 
@@ -229,36 +250,6 @@ impl Area {
             },
         }
     }
-
-    pub(crate) fn absolute_coords(&self, p: Point2D<f32>) -> Area {
-        match *self {
-            Area::Rectangle {
-                top_left,
-                bottom_right,
-            } => Area::Rectangle {
-                top_left: (top_left.0 + p.x, top_left.1 + p.y),
-                bottom_right: (bottom_right.0 + p.x, bottom_right.1 + p.y),
-            },
-            Area::Circle { left, top, radius } => Area::Circle {
-                left: (left + p.x),
-                top: (top + p.y),
-                radius,
-            },
-            Area::Polygon { ref points } => {
-                //                let new_points = Vec::new();
-                let iter = points
-                    .iter()
-                    .enumerate()
-                    .map(|(index, point)| match index % 2 {
-                        0 => point + p.x,
-                        _ => point + p.y,
-                    });
-                Area::Polygon {
-                    points: iter.collect::<Vec<_>>(),
-                }
-            },
-        }
-    }
 }
 
 #[dom_struct]
@@ -300,24 +291,19 @@ impl HTMLAreaElement {
         )
     }
 
-    pub(crate) fn get_shape_from_coords(&self) -> Option<Area> {
-        let elem = self.upcast::<Element>();
-        let shape = elem.get_string_attribute(&"shape".into());
-        let shp: Shape = match_ignore_ascii_case! { &*shape.str(),
-           "circle" => Shape::Circle,
-           "circ" => Shape::Circle,
-           "rectangle" => Shape::Rectangle,
-           "rect" => Shape::Rectangle,
-           "polygon" => Shape::Rectangle,
-           "poly" => Shape::Polygon,
-           _ => return None,
+    /// Whether a point, relative to the image, lies in this area.
+    /// <https://html.spec.whatwg.org/multipage/#image-map-processing-model>
+    pub(crate) fn contains(&self, point: &Point2D<f32>) -> bool {
+        let element = self.upcast::<Element>();
+        let shape = element.get_string_attribute(&"shape".into());
+        let shape = match_ignore_ascii_case! { &*shape.str(),
+           "circle" | "circ" => Shape::Circle,
+           "polygon" | "poly" => Shape::Polygon,
+           "default" => return true,
+           _ => Shape::Rectangle,
         };
-        if elem.has_attribute(&"coords".into()) {
-            let attribute = elem.get_string_attribute(&"coords".into());
-            Area::parse(&attribute.str(), shp)
-        } else {
-            None
-        }
+        let coords = element.get_string_attribute(&"coords".into());
+        Area::parse(&coords.str(), shape).is_some_and(|area| area.hit_test(point))
     }
 }
 
@@ -376,6 +362,34 @@ impl VirtualMethods for HTMLAreaElement {
 }
 
 impl HTMLAreaElementMethods<crate::DomTypeHolder> for HTMLAreaElement {
+    // https://html.spec.whatwg.org/multipage/#dom-area-alt
+    make_getter!(Alt, "alt");
+    make_setter!(SetAlt, "alt");
+
+    // https://html.spec.whatwg.org/multipage/#dom-area-coords
+    make_getter!(Coords, "coords");
+    make_setter!(SetCoords, "coords");
+
+    // https://html.spec.whatwg.org/multipage/#dom-area-shape
+    make_getter!(Shape, "shape");
+    make_setter!(SetShape, "shape");
+
+    // https://html.spec.whatwg.org/multipage/#dom-area-hreflang
+    make_getter!(Hreflang, "hreflang");
+    make_setter!(SetHreflang, "hreflang");
+
+    // https://html.spec.whatwg.org/multipage/#dom-area-type
+    make_getter!(Type, "type");
+    make_setter!(SetType, "type");
+
+    // https://html.spec.whatwg.org/multipage/#dom-area-download
+    make_getter!(Download, "download");
+    make_setter!(SetDownload, "download");
+
+    // https://html.spec.whatwg.org/multipage/#dom-area-ping
+    make_usv_string_getter!(Ping, "ping");
+    make_url_setter!(SetPing, "ping");
+
     // https://html.spec.whatwg.org/multipage/#attr-hyperlink-target
     make_getter!(Target, "target");
 

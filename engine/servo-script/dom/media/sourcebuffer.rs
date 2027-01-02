@@ -10,7 +10,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use dom_struct::dom_struct;
 use js::context::JSContext;
-use sanderling_media::{AppendError, MediaSource as Store, Type, parser};
+use sanderling_media::{AppendError, MediaSource as Store, Type, parser, protection};
 use script_bindings::reflector::reflect_dom_object;
 use stylo_atoms::Atom;
 
@@ -165,7 +165,18 @@ impl SourceBuffer {
     fn finish(&self, cx: &mut JSContext, what: Update) {
         let media_source = &*self.media_source;
         let result = match what {
-            Update::Append(data) => self.store.append(self.id, data),
+            Update::Append(data) => {
+                if let Some(protection) = protection(&data) {
+                    if let Some(element) = media_source.element() {
+                        element.needs_key(cx, protection.kind, Some(protection.data));
+                    }
+                    // A listener may have removed the buffer.
+                    if !media_source.has(self) || !self.updating.get() {
+                        return;
+                    }
+                }
+                self.store.append(self.id, data)
+            },
             Update::Remove(start, end) => {
                 self.store.remove(self.id, start..end);
                 Ok(Default::default())

@@ -10,6 +10,7 @@ use content_security_policy::sandboxing_directive::{
 };
 use dom_struct::dom_struct;
 use embedder_traits::ViewportDetails;
+use embedder_traits::frame_features::FrameFeatures;
 use embedder_traits::page_filter::Content;
 use euclid::default::Size2D;
 use html5ever::{LocalName, Prefix, local_name, ns};
@@ -26,7 +27,7 @@ use servo_constellation_traits::{
     IFrameLoadInfo, IFrameLoadInfoWithData, LoadData, LoadOrigin, NavigationHistoryBehavior,
     ScriptToConstellationMessage, TargetSnapshotParams,
 };
-use servo_url::ServoUrl;
+use servo_url::{ImmutableOrigin, ServoUrl};
 use style::attr::{AttrValue, LengthOrPercentageOrAuto};
 use stylo_atoms::Atom;
 
@@ -77,6 +78,8 @@ enum LazyLoadResumptionSteps {
     #[default]
     None,
     SrcDoc,
+    /// Added for Sanderling: what `src` leads to waits in `lazy_load_data`.
+    Src,
 }
 
 #[dom_struct]
@@ -100,9 +103,15 @@ pub(crate) struct HTMLIFrameElement {
     script_window_proxies: Rc<ScriptWindowProxies>,
     /// <https://html.spec.whatwg.org/multipage/#current-navigation-was-lazy-loaded>
     current_navigation_was_lazy_loaded: Cell<bool>,
+    /// Sanderling: the page around it was loaded before anybody has opened it.
+    waits_for_opening: Cell<bool>,
     /// <https://html.spec.whatwg.org/multipage/#lazy-load-resumption-steps>
     #[no_trace]
     lazy_load_resumption_steps: Cell<LazyLoadResumptionSteps>,
+    /// Where a frame with `loading=lazy` goes once it comes near the viewport.
+    #[no_trace]
+    #[ignore_malloc_size_of = "Only until the frame loads"]
+    lazy_load_data: DomRefCell<Option<Box<LoadData>>>,
     /// Keeping track of whether the iframe will be navigated
     /// outside of the processing of it's attribute(for example: form navigation).
     /// This is necessary to prevent the iframe load event steps
@@ -117,6 +126,8 @@ pub(crate) struct HTMLIFrameElement {
     frozen_name: DomRefCell<Option<TracedDOMString>>,
     /// <https://fullscreen.spec.whatwg.org/#iframe-fullscreen-flag>
     iframe_fullscreen_flag: Cell<bool>,
+    /// <https://fetch.spec.whatwg.org/#reserved-deferred-fetch-quota>
+    reserved_deferred_fetch: Cell<u32>,
     /// The size of the document, if this frame shows it for an `<object>`.
     #[no_trace]
     natural_size: Cell<Option<Size2D<f32>>>,
@@ -153,12 +164,48 @@ impl HTMLIFrameElement {
         let previous_resumption_steps = self
             .lazy_load_resumption_steps
             .replace(LazyLoadResumptionSteps::None);
+        if previous_resumption_steps != LazyLoadResumptionSteps::None {
+            self.owner_document()
+                .stop_intersection_observing_a_lazy_loading_element(
+                    cx.no_gc(),
+                    self.upcast::<Element>(),
+                );
+        }
         match previous_resumption_steps {
             LazyLoadResumptionSteps::None => (),
             LazyLoadResumptionSteps::SrcDoc => {
                 self.navigate_to_the_srcdoc_resource(cx, ProcessingMode::NotFirstTime);
             },
+            LazyLoadResumptionSteps::Src => {
+                let load_data = self.lazy_load_data.safe_borrow_mut(cx.no_gc()).take();
+                if let Some(load_data) = load_data {
+                    self.navigate_to_src(cx, *load_data, ProcessingMode::NotFirstTime);
+                }
+            },
         }
+    }
+
+    /// Does what `loading=lazy` asks for: the rest of the attribute processing steps waits until the
+    /// frame comes near the viewport.
+    fn wait_to_come_into_view(&self, cx: &mut JSContext, steps: LazyLoadResumptionSteps) {
+        self.lazy_load_resumption_steps.set(steps);
+        self.mark_navigation_as_lazy_loaded(cx);
+        self.owner_document()
+            .start_intersection_observing_a_lazy_loading_element(cx, self.upcast::<Element>());
+    }
+
+    /// Forgets a load that still waits for the frame to come near the viewport.
+    fn drop_lazy_load(&self, no_gc: &NoGC) {
+        if self
+            .lazy_load_resumption_steps
+            .replace(LazyLoadResumptionSteps::None) ==
+            LazyLoadResumptionSteps::None
+        {
+            return;
+        }
+        self.lazy_load_data.safe_borrow_mut(no_gc).take();
+        self.owner_document()
+            .stop_intersection_observing_a_lazy_loading_element(no_gc, self.upcast::<Element>());
     }
 
     /// <https://html.spec.whatwg.org/multipage/#shared-attribute-processing-steps-for-iframe-and-frame-elements>,
@@ -206,15 +253,7 @@ impl HTMLIFrameElement {
         // Step 11. If container is an iframe element and will lazy load element steps
         // given container returns true, then stop intersection-observing a lazy loading
         // element container and set container's lazy load resumption steps to null.
-        if self.will_lazy_load_element_steps() {
-            self.owner_document()
-                .stop_intersection_observing_a_lazy_loading_element(
-                    cx.no_gc(),
-                    self.upcast::<Element>(),
-                );
-            self.lazy_load_resumption_steps
-                .set(LazyLoadResumptionSteps::None);
-        }
+        self.drop_lazy_load(cx.no_gc());
 
         self.start_new_pipeline(
             cx,
@@ -243,10 +282,15 @@ impl HTMLIFrameElement {
             // document; the new navigation will continue blocking it.
             LoadBlocker::terminate(cx, load_blocker);
 
-            *load_blocker.safe_borrow_mut(cx.no_gc()) = Some(LoadBlocker::new(
-                &document,
-                LoadType::Subframe(load_data.url.clone()),
-            ));
+            // Sanderling: a frame that is loaded lazily does not delay the page, even in view.
+            if pipeline_type == PipelineType::InitialAboutBlank ||
+                !self.current_navigation_was_lazy_loaded.get()
+            {
+                *load_blocker.safe_borrow_mut(cx.no_gc()) = Some(LoadBlocker::new(
+                    &document,
+                    LoadType::Subframe(load_data.url.clone()),
+                ));
+            }
         }
 
         if load_data.url.scheme() != "javascript" {
@@ -301,6 +345,56 @@ impl HTMLIFrameElement {
             .map(ToString::to_string)
     }
 
+    /// Added for Sanderling: what this page allows in the frame.
+    /// <https://w3c.github.io/webappsec-permissions-policy/#iframe-allow-attribute>
+    fn features(&self, document: &Document) -> FrameFeatures {
+        let element = self.upcast::<Element>();
+        let allow = element.get_attribute_string_value(&local_name!("allow"));
+        let own = document.origin().immutable().clone();
+        let is_sandboxed = self
+            .sandboxing_flag_set
+            .get()
+            .unwrap_or(SandboxingFlagSet::empty())
+            .contains(SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG);
+        let source = if is_sandboxed {
+            ImmutableOrigin::new_opaque()
+        } else if element.has_attribute(&local_name!("srcdoc")) {
+            own
+        } else {
+            // The frame can be somewhere else by now. It is for the address that it was made for.
+            let url = element
+                .get_attribute_string_value(&local_name!("src"))
+                .and_then(|url| document.base_url().join(&url).ok());
+            url.filter(|url| url.scheme() != "about" && url.scheme() != "javascript")
+                .map_or(own, |url| url.origin())
+        };
+        let mut allow = allow.unwrap_or_default();
+        if element.has_attribute(&local_name!("allowfullscreen")) {
+            // If `allow` has something about it too, that comes first and counts.
+            allow.push_str("; fullscreen *");
+        }
+        document.features_for_frame(&allow, &source)
+    }
+
+    pub(crate) fn reserved_deferred_fetch(&self) -> u32 {
+        self.reserved_deferred_fetch.get()
+    }
+
+    /// Step 1 of <https://fetch.spec.whatwg.org/#reserve-deferred-fetch-quota>, and all of
+    /// <https://fetch.spec.whatwg.org/#potentially-free-deferred-fetch-quota> but its condition.
+    pub(crate) fn free_deferred_fetch(&self) {
+        self.reserved_deferred_fetch.set(0);
+    }
+
+    /// The page in the frame, if it is of exactly the same origin as this one.
+    pub(crate) fn document_of_same_origin(&self) -> Option<DomRoot<Document>> {
+        let document = ScriptThread::find_document(self.pipeline_id.get()?)?;
+        let is_same = document
+            .origin()
+            .same_origin(&*self.owner_document().origin());
+        is_same.then_some(document)
+    }
+
     fn continue_navigation(
         &self,
         cx: &mut JSContext,
@@ -321,6 +415,21 @@ impl HTMLIFrameElement {
 
         let window = self.owner_window();
         load_data.parent_place = Some(window.Document().frame_place());
+        load_data.privacy_control = window.Document().privacy_control();
+        let features = self.features(&window.Document());
+        // Only what this page itself opens in the frame.
+        if load_data
+            .creator_pipeline_id
+            .is_none_or(|creator| creator == window.pipeline_id())
+        {
+            self.free_deferred_fetch();
+            let reserved = window
+                .Document()
+                .deferred_fetch_quota_for_frame(&features, &load_data.page_origin());
+            self.reserved_deferred_fetch.set(reserved);
+        }
+        load_data.reserved_deferred_fetch = self.reserved_deferred_fetch.get();
+        load_data.frame_features = Some(features);
         let old_pipeline_id = self.pipeline_id();
         let new_pipeline_id = PipelineId::new();
         self.pending_pipeline_id.set(Some(new_pipeline_id));
@@ -495,6 +604,13 @@ impl HTMLIFrameElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#process-the-iframe-attributes>
+    /// Sanderling: the page with this frame is opened.
+    pub(crate) fn has_been_opened(&self, cx: &mut JSContext) {
+        if self.waits_for_opening.take() {
+            self.process_the_iframe_attributes(cx, ProcessingMode::NotFirstTime);
+        }
+    }
+
     fn process_the_iframe_attributes(&self, cx: &mut JSContext, mode: ProcessingMode) {
         let element = self.upcast::<Element>();
 
@@ -506,18 +622,8 @@ impl HTMLIFrameElement {
             self.current_navigation_was_lazy_loaded.set(false);
             // Step 1.2. If the will lazy load element steps given element return true, then:
             if self.will_lazy_load_element_steps() {
-                // Step 1.2.1. Set element's lazy load resumption steps to the rest of this algorithm
-                // starting with the step labeled navigate to the srcdoc resource.
-                self.lazy_load_resumption_steps
-                    .set(LazyLoadResumptionSteps::SrcDoc);
-                // Step 1.2.2. Set element's current navigation was lazy loaded boolean to true.
-                self.mark_navigation_as_lazy_loaded(cx);
-                // Step 1.2.3. Start intersection-observing a lazy loading element for element.
-                self.owner_document()
-                    .start_intersection_observing_a_lazy_loading_element(
-                        cx,
-                        self.upcast::<Element>(),
-                    );
+                // Steps 1.2.1 to 1.2.3.
+                self.wait_to_come_into_view(cx, LazyLoadResumptionSteps::SrcDoc);
                 // Step 1.2.4. Return.
                 return;
             }
@@ -563,6 +669,15 @@ impl HTMLIFrameElement {
                 .queue(task!(blocked_frame_loaded: move |cx| {
                     this.root().run_iframe_load_event_steps(cx);
                 }));
+            return;
+        }
+
+        // Sanderling: other sites must not hear of a page that nobody has opened yet.
+        if window.webview_state().is_prepared.get() &&
+            matches!(url.scheme(), "http" | "https") &&
+            url.origin() != *self.owner_document().origin().immutable()
+        {
+            self.waits_for_opening.set(true);
             return;
         }
 
@@ -632,6 +747,23 @@ impl HTMLIFrameElement {
             load_data.container_document_encoding = Some(document.encoding());
         }
 
+        // Step 2.5. Set element's current navigation was lazy loaded boolean to false.
+        self.current_navigation_was_lazy_loaded.set(false);
+
+        // Step 2.6. If the will lazy load element steps given element return true, then set
+        // element's lazy load resumption steps to the rest of this algorithm, set element's current
+        // navigation was lazy loaded boolean to true, start intersection-observing it, and return.
+        if self.will_lazy_load_element_steps() {
+            *self.lazy_load_data.safe_borrow_mut(cx.no_gc()) = Some(Box::new(load_data));
+            self.wait_to_come_into_view(cx, LazyLoadResumptionSteps::Src);
+            return;
+        }
+
+        // Step 2.7. Navigate an iframe or frame.
+        self.navigate_to_src(cx, load_data, mode);
+    }
+
+    fn navigate_to_src(&self, cx: &mut JSContext, load_data: LoadData, mode: ProcessingMode) {
         let pipeline_id = self.pipeline_id();
         // If the initial `about:blank` page is the current page, load with replacement enabled,
         // see https://html.spec.whatwg.org/multipage/#the-iframe-element:about:blank-3
@@ -737,6 +869,11 @@ impl HTMLIFrameElement {
         new_pipeline_id: PipelineId,
         reason: UpdatePipelineIdReason,
     ) -> bool {
+        if reason == UpdatePipelineIdReason::LoadingAgain {
+            self.pending_pipeline_id.set(Some(new_pipeline_id));
+            return false;
+        }
+
         // For all updates except the one for the initial blank document,
         // we need to set the flag back to false because the navigation is complete,
         // because the goal is to, when a navigation is pending, to skip the async load
@@ -780,9 +917,12 @@ impl HTMLIFrameElement {
             load_blocker: DomRefCell::new(None),
             script_window_proxies: ScriptThread::window_proxies(),
             current_navigation_was_lazy_loaded: Default::default(),
+            waits_for_opening: Cell::default(),
             lazy_load_resumption_steps: Default::default(),
+            lazy_load_data: Default::default(),
             pending_navigation: Default::default(),
             iframe_fullscreen_flag: Default::default(),
+            reserved_deferred_fetch: Default::default(),
             natural_size: Default::default(),
             frozen_name: Default::default(),
         }
@@ -951,6 +1091,8 @@ impl HTMLIFrameElement {
             // Step 2. If navigable is null, then return.
             return;
         };
+        self.drop_lazy_load(cx.no_gc());
+
         // Store now so that we can destroy the context and delete the
         // document later
         let pipeline_id = self.pipeline_id.get();
@@ -965,7 +1107,12 @@ impl HTMLIFrameElement {
         self.destroy_nested_browsing_context();
 
         // Step 4. Inform the navigation API about child navigable destruction given navigable.
-        // TODO
+        if let Some(navigation) = pipeline_id
+            .and_then(ScriptThread::find_document)
+            .and_then(|document| document.window().existing_navigation())
+        {
+            navigation.abort_ongoing(cx, None);
+        }
 
         // Step 5. Destroy a document and its descendants given navigable's active document.
         let (sender, receiver) = channel(self.global().time_profiler_chan().clone()).unwrap();
@@ -1033,6 +1180,26 @@ impl LayoutDom<'_, HTMLIFrameElement> {
 }
 
 impl HTMLIFrameElementMethods<crate::DomTypeHolder> for HTMLIFrameElement {
+    // https://html.spec.whatwg.org/multipage/#dom-iframe-allow
+    make_getter!(Allow, "allow");
+    make_setter!(SetAllow, "allow");
+
+    // https://html.spec.whatwg.org/multipage/#dom-iframe-align
+    make_getter!(Align, "align");
+    make_setter!(SetAlign, "align");
+
+    // https://html.spec.whatwg.org/multipage/#dom-iframe-scrolling
+    make_getter!(Scrolling, "scrolling");
+    make_setter!(SetScrolling, "scrolling");
+
+    // https://html.spec.whatwg.org/multipage/#dom-iframe-marginheight
+    make_getter!(MarginHeight, "marginheight");
+    make_setter!(SetMarginHeight, "marginheight");
+
+    // https://html.spec.whatwg.org/multipage/#dom-iframe-marginwidth
+    make_getter!(MarginWidth, "marginwidth");
+    make_setter!(SetMarginWidth, "marginwidth");
+
     // https://html.spec.whatwg.org/multipage/#dom-iframe-src
     make_url_getter!(Src, "src");
 

@@ -8,7 +8,7 @@ Most new browsers draw their interface as a web page in their own engine. That i
 
 We draw the strip at the top, the lists and the menus ourselves, with [vello's CPU renderer](https://github.com/linebender/vello) and harfrust for text, both in Rust. [canvas.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/src/canvas.rs) paints a part *only when it changes*, and from then on it is a finished picture on the graphics card. While you read, the interface costs nothing. The page draws directly into the window below, without a copy in between.
 
-What we gave up is everything a toolkit does for free: screen readers, spell checking in our text fields, input methods in all their variety. The first of these is the most serious, and it is on the list below.
+What we gave up is everything a toolkit does for free: screen readers, spell checking in our text fields, input methods in all their variety. The first of these was the most serious. It took until preview.27 to [build it ourselves](#screen-readers-and-the-keyboard).
 
 The settings page is an exception. It is a page, with an address of its own that only the browser itself can open, because forms with forty switches are what HTML is good at.
 
@@ -32,11 +32,27 @@ At 100,000 pages it takes about 48 MB, which is why there is a limit.
 
 A completed address comes before a web search for the same letters. The search engine is Brave Search, set in one place and changeable.
 
+### Searching from a page
+
+Since preview.30, a right click on selected text offers to search for it, with whatever engine you have chosen. Selected text is always searched for and never opened, even if it looks like an address, since a search is what the menu promised.
+
+For pictures the same menu offers Google Lens, whatever your search engine is, as it was the only one of those on our list that we found to take a picture's address. Google learns that address when you click, and not before. It then fetches the picture itself, and that decides [when the entry is there](https://github.com/sanderlingbrowser/sanderling/blob/main/src/address.rs): not for a picture on your own network, not for one that exists only inside the page, and not if the address has a password in it.
+
 ## Several windows, one browser
 
 Normal windows are one process. What they share is in one place, and changes reach each window through one channel. If you start the browser a second time, the new process hands its link to the first and ends, since [the database belongs to one](Networking-Cookies-and-Storage.md#one-database).
 
 **Private windows** are another process that doesn't know where the profile is. See [there](Networking-Cookies-and-Storage.md#private-windows).
+
+### Profiles
+
+Work and home, or several people, can have tabs, cookies, bookmarks, history, extensions and settings of their own since preview.33. There were two ways to build that. One is to teach every store, cache and window to ask whose it is, and a single place that forgets mixes two lives. But the browser already kept everything in one folder. So [a profile is a folder and a process](https://github.com/sanderlingbrowser/sanderling/blob/main/src/profiles.rs). That is about 700 lines and not a change to everything, and a mistake can't mix up cookies that aren't in the process.
+
+- **The first profile is the old folder**, untouched. An older version finds everything in its place and doesn't see the others.
+- **The price is memory.** A second open profile is a second browser.
+- **It is a wall and not a lock.** Whoever can use your account on the computer can open every profile, and the settings say so.
+
+A profile can have an avatar, a small moving figure made on your computer from words of your own. It shows no people, and [POLICY.md](https://github.com/sanderlingbrowser/sanderling/blob/main/policy/POLICY.md) says what else it doesn't draw. No such check finds everything. Three of them take about a minute on four processors.
 
 ## The window's frame
 
@@ -81,11 +97,66 @@ It looks right since it is the same painter. The price is 0.7 MB per sheet, no r
 
 Never test this with a printer connected. A hidden test of ours once printed a blank page on a real one. `--pdf FILE URL` doesn't look for printers.
 
+## PDF files in a tab
+
+Since preview.32, a PDF file opens in its tab. [hayro](https://github.com/LaurenzV/hayro), a PDF reader in Rust, draws the pages. What we wrote is the part around it ([pdf/](https://github.com/sanderlingbrowser/sanderling/blob/main/pdf/src/lib.rs)) and the viewer.
+
+**Where does a file from a stranger belong?** Not in the browser's process. It is read and drawn on a thread of the page's process, which is [locked in](Processes-and-Sandbox.md#the-walls). Nothing new passes between pages and the browser for it. Scripts and programs inside a file are never looked at.
+
+**The viewer is a page**, in HTML and JavaScript ([dom/pdf](https://github.com/sanderlingbrowser/sanderling/tree/main/engine/servo-script/dom/pdf)). It belongs to no site, so the site that sent the file can't reach into it. What the file says goes into it as text only. Since it is a page, zooming, selecting, copying, printing and screen readers came for little.
+
+**The text is a layer of its own.** The pages are pictures, and over each lies its text without being seen, so that one can select and find it. In a file with 500 pages, making boxes for all this text took 34 seconds and most of the memory. Now pages far from the window keep their text and get no boxes. All of it can be searched after 4 seconds, and the page's process takes 212 MB and not 489. These are single runs on a cloud machine with four cores.
+
+**A site can still ask for a download**, and then gets one. Everything else that is a PDF file is shown.
+
+We went through the 1,109 files that the project pdf.js has collected for its tests, four pages of each. About a dozen were refused as broken, one page couldn't be drawn, and nothing crashed. Missing are signatures, and showing the first pages while the rest is on its way. Printing makes a picture of each page, as [for other pages](#printing-and-pdf), and is slow for a whole book.
+
+### Filling in forms
+
+Since preview.33, forms can be filled in, saved and printed. The fields are ordinary HTML fields over the picture of the page, so typing, the Tab key and screen readers work as anywhere.
+
+Saving was the harder part. One can change a PDF file by adding to its end. That is short, and it depends on the old file being in order, which many aren't. We [write a new file](https://github.com/sanderlingbrowser/sanderling/blob/main/pdf/src/form.rs) with everything that can be reached from the start of the old one. Then it doesn't matter how the old one was written, or whether it was locked. Each field also gets a picture of its text, so programs that know nothing of forms show it too.
+
+To check this, we filled in all fields of 99 forms from the same collection, and read them back with another program. 685 of 688 values came back. The other three share their name with another field. Two things it doesn't do: a form's scripts never run, so sums aren't made, and a signed file stays as it is, since a change would break the signature.
+
+## Spelling
+
+Wavy lines under misspelled words, since preview.32. The first rule was there before the code: what people type doesn't leave their computer. So the dictionary is [in the program](https://github.com/sanderlingbrowser/sanderling/blob/main/src/spelling/mod.rs), about 190 KB for English as it is written in four countries.
+
+- **Typing never waits.** The browser has the dictionary, and a page's process asks it about single words and remembers the answers. They come when they come. On Linux, a letter is seen after 7 to 8 milliseconds, with the check on or off.
+- **The word that you are typing gets no line** until you go on. Otherwise every word is wrong until its last letter.
+- **The page must not see any of it** ([spelling.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-script/dom/document/spelling.rs)). Which words someone has added to their dictionary says something about them, and a page could find out by writing words and looking for lines.
+- **A text where most words are unknown is in another language**, and is left alone. So are names, addresses, passwords and code.
+- **Nobody types for a while?** Then the browser lets go of the dictionary. Reading it again takes about 20 milliseconds.
+
+## Screen readers and the keyboard
+
+A browser that draws its own buttons has nothing that a screen reader could read. It sees one large picture. This should have been there from the start, and wasn't.
+
+The main decision was to treat *the keyboard and screen readers as one thing*. Whoever draws a part of the interface also says what is where ([parts.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/src/parts.rs)), and Tab, the arrow keys and Enter go through this list. The tree for screen readers is made from the same list ([interface_tree.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/src/browser/interface_tree.rs)). So nothing can be used in one way only, and whoever adds a button gets both or neither.
+
+For pages, layout describes each element with its role, its name and its state. Names alone fill [a file](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-layout/accessibility/names.rs), since a label can be anywhere in the document. [AccessKit](https://github.com/AccessKit/accesskit) speaks to the three systems. Two things to know if you work on it:
+
+- **It costs nothing until somebody asks.** Pages are only told to describe themselves once an assistive program is there.
+- **A page's process may send nonsense.** The library ends the program if a tree isn't sound, so the browser [puts everything together anew](https://github.com/sanderlingbrowser/sanderling/blob/main/src/browser/accessible/tree.rs), with its own numbers.
+
+It has been tested with automatic checks, and not yet by people who use a screen reader every day. That is the feedback we need most. `:a11y` in the F12 console shows what a screen reader gets.
+
 ## Developer tools
 
-F12 opens a console with commands for elements, network requests, storage and so on. It can show what covers a click or makes a page too wide. It is drawn by the browser and not a page. There is an optional chat with a language model that runs on your own computer, and only on that.
+Until preview.27, F12 was a console with some commands. Now it also has Elements, Network, Storage, a Debugger and Performance. There is an optional chat with a language model that runs on your own computer, and only on that.
 
-It isn't a full set of developer tools. There is no debugger, no profiler, no network waterfall. Servo has a server for Firefox's tools, which we build without so far. It may be a shorter way than writing our own.
+There were three ways to get there: Servo's server for Firefox's tools, Chrome's tools over its protocol, or our own. We did the last one, and yet not alone. The panel is ours, drawn by the browser. But what stands [behind it](https://github.com/sanderlingbrowser/sanderling/blob/main/src/inspect/mod.rs) uses the names and shapes of Chrome's protocol, so the same code answers [Playwright and Puppeteer](AI-Agents.md#and-then-we-built-both-after-all).
+
+**The page can't see it.** The part that looks at a document runs in an [isolated world](Hosting-the-Engine-in-Servo.md#isolated-worlds), as an extension's script does. The page can neither notice nor falsify it. The console's older commands are different, as they run among the page's own scripts, and a dishonest page can make them wrong.
+
+**The debugger needs a new process.** A script that stands still blocks its thread, and with it every page of the process. An engine that can stop anywhere is also slower. So "Reload and debug" loads the page into [processes of its own](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-embedder-traits/debugging.rs), whose engine was made with a debugger. All others know nothing of it and run as fast as before. While a script stands still, its thread does nothing but answer questions, and never runs the page's code for an answer: getters are shown and not called.
+
+**The profiler doesn't disturb.** An engine that counts each call runs different code than usual, and you measure something that doesn't exist. Ours [takes samples](https://github.com/sanderlingbrowser/sanderling/blob/main/js/servo/mozjs/src/engine/sampling.rs). About every millisecond, another thread asks for an interrupt, the same way as a page is told to stop, and the page's thread notes at its next safe point which functions run. The machine code stays as it is.
+
+**When it's closed, it's free.** Each place that could record something looks at one flag.
+
+Workers can't be debugged yet, and Cache storage isn't there.
 
 ## Counting users without knowing them
 
@@ -95,15 +166,33 @@ It isn't anonymous in every sense. The company that runs our server sees network
 
 ## Crashes
 
-If a page's process dies, the tab says so and offers to load it again. If the browser dies, the next start offers the tabs. A note about the crash stays on the computer. Nothing is sent, which is good for privacy and bad for finding faults. We depend on people telling us.
+If a page's process dies, the tab says so and offers to load it again. If the browser dies, the next start offers the tabs. A note about the crash stays on the computer. Nothing is sent by itself, which is good for privacy and bad for finding faults. We depend on people telling us.
+
+## Before you leave
+
+Pages can say that something on them isn't saved. Since preview.33 the browser asks before such a page goes ([leaving.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/src/browser/leaving.rs)). A page that may hold on to people will, so there are limits. It is heard only if you have clicked or typed in it, and one that doesn't answer within a second isn't waited for. Whoever closes the tab again means it.
+
+## Telling us about a problem
+
+So telling us should be easy. Since preview.31, "Report a problem…" in the menu and "Report it…" after a crash open a page that shows [the whole report](https://github.com/sanderlingbrowser/sanderling/blob/main/reports/README.md): what you write, the address of the page, the version, the system, whether ads were blocked, and the last lines of the notes about crashes, if there are any. You can take out all but the version and the kind of problem, and nothing leaves the computer before you press the button.
+
+What it does *not* say matters as much:
+
+- **The address** goes without what follows `?` or `#`, since that part often holds something personal. After a crash it is out until you put it in, as the report is then not about the site.
+- **From a private window**, the report opens in a normal one and doesn't know the page.
+- **If something is too long, it is refused** and not cut off silently. What you see is what is sent.
+- **The server** takes a report only if it has exactly these fields. It notes the day and not the time, writes down no network address, and deletes reports after 90 days. The company that runs the server sees network addresses, as with any request, and the README says for how long.
+
+## What is new
+
+After an update, `sanderling://whats-new` opens once and says what has changed since the version that you had. The notes [are in the program](https://github.com/sanderlingbrowser/sanderling/blob/main/src/whats_new/mod.rs), so no server learns who has updated. The page can't ask the browser anything. A build for a release stops in its first minutes if nobody has written the notes, so nobody has to remember it.
 
 ## What is left
 
-- **Screen readers.** AccessKit is the obvious way. Both the interface and Servo's pages need it.
-- **A page for history**, profiles, tab groups, search in open tabs.
+- **Screen readers in practice.** The caret in rich text boxes, text from stylesheets and the parts of date fields aren't told yet.
+- **A page for history**, tab groups that people can make themselves, search in open tabs.
 - **Translations** of the interface. It is English only.
 - **Passwords**: saving and filling in.
-- **Spell checking.**
+- **Spelling in other languages than English.** The format is the common one, but each dictionary has a licence of its own.
 - **Portable mode**: all data in the program's folder.
-- **Crash reports** that someone can send after having read them.
 - **Real printing.**

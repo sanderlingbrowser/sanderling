@@ -555,6 +555,7 @@ trait PrivateMatchMethods: TElement {
             &mut old_styles.primary,
             new_resolved_styles.primary_style_mut(),
             /* pseudo_element = */ None,
+            /* primary_style = */ None,
         );
 
         // If we have modified animation or transitions, we recascade style for this node.
@@ -644,6 +645,7 @@ trait PrivateMatchMethods: TElement {
             &old_style,
             &style,
             Some(pseudo_element.clone()),
+            Some(&new_resolved_styles.primary),
         );
 
         if !self.may_have_animations() {
@@ -701,6 +703,70 @@ trait PrivateMatchMethods: TElement {
             .set(&pseudo_element, new_style.0);
     }
 
+    /// Added for Sanderling: the style without what the animations of the element give it, or `None`
+    /// if they give it nothing. Keyframes without a start or an end take their values from it, and
+    /// `animation-composition` adds to it.
+    #[cfg(feature = "servo")]
+    fn style_without_animations(
+        &self,
+        context: &mut StyleContext<Self>,
+        style: &Arc<ComputedValues>,
+        pseudo_element: Option<&PseudoElement>,
+        primary_style: Option<&crate::style_resolver::PrimaryStyle>,
+    ) -> Option<Arc<ComputedValues>> {
+        let rules = style.rules();
+        let without = context
+            .shared
+            .stylist
+            .rule_tree()
+            .remove_animation_rules(rules);
+        if without == *rules {
+            return None;
+        }
+        let inputs = CascadeInputs {
+            rules: Some(without),
+            visited_rules: style.visited_rules().cloned(),
+            flags: style.flags.for_cascade_inputs(),
+            included_cascade_flags: RuleCascadeFlags::empty(),
+        };
+        let mut resolver = StyleResolverForElement::new(
+            *self,
+            context,
+            RuleInclusion::All,
+            PseudoElementResolution::IfApplicable,
+        );
+        let style = match (pseudo_element, primary_style) {
+            (Some(pseudo_element), Some(primary_style)) => resolver
+                .cascade_style_and_visited_for_pseudo_with_default_parents(
+                    inputs,
+                    pseudo_element,
+                    primary_style,
+                ),
+            _ => resolver.cascade_style_and_visited_with_default_parents(inputs),
+        };
+        Some(style.0)
+    }
+
+    /// Added for Sanderling: whether other rules than before apply to the element, apart from
+    /// those of its animations.
+    #[cfg(feature = "servo")]
+    fn has_other_rules(
+        &self,
+        context: &StyleContext<Self>,
+        old_values: Option<&Arc<ComputedValues>>,
+        new_values: &Arc<ComputedValues>,
+    ) -> bool {
+        let Some(old_values) = old_values else {
+            return false;
+        };
+        if old_values.rules() == new_values.rules() {
+            return false;
+        }
+        let tree = context.shared.stylist.rule_tree();
+        tree.remove_animation_rules(old_values.rules())
+            != tree.remove_animation_rules(new_values.rules())
+    }
+
     #[cfg(feature = "servo")]
     fn process_animations_for_style(
         &self,
@@ -708,6 +774,7 @@ trait PrivateMatchMethods: TElement {
         old_values: &Option<Arc<ComputedValues>>,
         new_values: &Arc<ComputedValues>,
         pseudo_element: Option<PseudoElement>,
+        primary_style: Option<&crate::style_resolver::PrimaryStyle>,
     ) -> bool {
         use crate::animation::{AnimationSetKey, AnimationState};
         use crate::properties::longhands::animation_fill_mode::computed_value::single_value::T as AnimationFillMode;
@@ -718,17 +785,31 @@ trait PrivateMatchMethods: TElement {
             context,
             old_values.as_deref(),
             new_values,
-            pseudo_element,
+            pseudo_element.clone(),
         );
+        // Sanderling: keyframes can depend on the rest of the style.
+        let has_other_rules = self.has_css_animations(context.shared, pseudo_element.clone())
+            && self.has_other_rules(context, old_values.as_ref(), new_values);
 
         let might_need_transitions_update = self.might_need_transitions_update(
             context,
             old_values.as_deref(),
             new_values,
-            pseudo_element,
+            pseudo_element.clone(),
         );
 
         if !needs_animations_update && !might_need_transitions_update && !self.may_have_animations()
+        {
+            return false;
+        }
+
+        // Sanderling: an element with a transition that changes in no way that concerns it has nothing
+        // to do here either, and need not wait for the lock.
+        if !needs_animations_update
+            && !self.may_have_animations()
+            && old_values.as_ref().is_some_and(|old_values| {
+                !crate::animation::may_start_transitions(old_values, new_values)
+            })
         {
             return false;
         }
@@ -738,7 +819,7 @@ trait PrivateMatchMethods: TElement {
             after_change_style = self.after_change_style(context, new_values);
         }
 
-        let key = AnimationSetKey::new(self.as_node().opaque(), pseudo_element);
+        let key = AnimationSetKey::new(self.as_node().opaque(), pseudo_element.clone());
         let shared_context = context.shared;
         let mut animation_set = shared_context
             .animations
@@ -750,7 +831,17 @@ trait PrivateMatchMethods: TElement {
         // Starting animations is expensive, because we have to recalculate the style
         // for all the keyframes. We only want to do this if we think that there's a
         // chance that the animations really changed.
-        if needs_animations_update {
+        let style_attribute_changed = std::mem::take(&mut animation_set.style_attribute_changed)
+            && !animation_set.animations.is_empty();
+        if needs_animations_update || has_other_rules || style_attribute_changed {
+            // Sanderling: without this, an animation that runs would be taken for the style that
+            // it starts from or ends with.
+            let base_style = self.style_without_animations(
+                context,
+                new_values,
+                pseudo_element.as_ref(),
+                primary_style,
+            );
             let mut resolver = StyleResolverForElement::new(
                 *self,
                 context,
@@ -761,7 +852,7 @@ trait PrivateMatchMethods: TElement {
             animation_set.update_animations_for_new_style::<Self>(
                 *self,
                 &shared_context,
-                &new_values,
+                base_style.as_ref().unwrap_or(new_values),
                 &mut resolver,
             );
         }
@@ -800,6 +891,8 @@ trait PrivateMatchMethods: TElement {
         // (animation-fill-mode: forwards / both). Otherwise they can be dropped.
         animation_set.animations.retain(|animation| {
             animation.state != AnimationState::Finished ||
+            // Changed for Sanderling: one can scroll back.
+            animation.follows_progress() ||
             matches!(
                 animation.fill_mode,
                 AnimationFillMode::Forwards | AnimationFillMode::Both
@@ -1046,6 +1139,11 @@ pub trait MatchMethods: TElement {
             important_rules_changed,
         );
 
+        // Sanderling: after the animations, which have cascaded again.
+        if context.thread_local.current_dom_depth > crate::traversal::MAX_DEPTH_WITH_BOXES {
+            crate::traversal::leave_out(context.shared, &mut new_styles);
+        }
+
         // First of all, update the styles.
         let old_styles = data.set_styles(new_styles);
 
@@ -1192,6 +1290,10 @@ pub trait MatchMethods: TElement {
                     );
                 },
                 (&None, &None) => {},
+                // Sanderling: this is no box, and is missing while the page does not change it.
+                _ if PseudoElement::from_eager_index(i) == PseudoElement::Selection => {
+                    data.damage |= RestyleDamage::REPAINT;
+                },
                 _ => {
                     // It's possible that we're switching from not having
                     // ::before/::after at all to having styles for them but not

@@ -115,8 +115,9 @@ fn write_optimized_shaders(
     // version is used we will simply fall back to the unoptimized shaders. 
     let target_os = env::var("CARGO_CFG_TARGET_OS").expect("Cargo error");
     let target_env = env::var("CARGO_CFG_TARGET_ENV").expect("Cargo error");
+    // Changed for Sanderling: on Windows we draw with OpenGL of the system, not with ANGLE.
     let shader_versions = match (target_os.as_str(), target_env.as_str()) {
-        ("android", _) | ("windows", _) | ("linux", "ohos") => [ShaderVersion::Gles],
+        ("android", _) | ("linux", "ohos") => [ShaderVersion::Gles],
         _ => [ShaderVersion::Gl],
     };
 
@@ -138,7 +139,6 @@ fn write_optimized_shaders(
         }
         // These were never optimized, so they still are not.
         flags.remove(ShaderFeatureFlags::TEXTURE_EXTERNAL_BT709);
-        flags.remove(ShaderFeatureFlags::DITHERING);
 
         for (shader_name, configs) in get_shader_features(flags) {
             for config in configs {

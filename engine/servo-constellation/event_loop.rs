@@ -7,6 +7,8 @@
 //! message is sent to the script thread, asking it to shut down.
 
 use std::cell::Cell;
+#[cfg(feature = "webgpu")]
+use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::rc::Rc;
 #[cfg(feature = "multiprocess")]
@@ -14,14 +16,17 @@ use std::sync::atomic::Ordering;
 
 use background_hang_monitor_api::{BackgroundHangMonitorControlMsg, HangAlert};
 #[cfg(feature = "multiprocess")]
-use embedder_traits::IS_AUTOMATED;
+use embedder_traits::{HAS_PUSH, IS_AUTOMATED, REDUCES_MOTION, SKIPS_ANIMATIONS};
 use embedder_traits::ScriptToEmbedderChan;
-use embedder_traits::remote_page_filter;
+use embedder_traits::{debugging, remote_page_filter};
 #[cfg(feature = "multiprocess")]
 use embedder_traits::resources::ResourceBytes;
 use layout_api::ScriptThreadFactory;
 use log::error;
 use media::WindowGLContext;
+use net_traits::cookie_context::FramePlace;
+#[cfg(feature = "webgpu")]
+use rustc_hash::FxHashSet;
 use script_traits::{InitialScriptState, ScriptThreadMessage};
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{GenericReceiver, GenericSender, SendError};
@@ -31,8 +36,8 @@ use servo_config::opts;
 use servo_config::opts::Opts;
 #[cfg(feature = "multiprocess")]
 use servo_config::prefs::{self, Preferences};
-use servo_constellation_traits::{LoadData, LoadOrigin, ServiceWorkerManagerFactory};
-use servo_url::ServoUrl;
+use servo_constellation_traits::{LoadData, LoadOrigin, ProcessOwner};
+use servo_url::{ImmutableOrigin, ServoUrl};
 
 use crate::Constellation;
 use crate::gateway::{self, Rights};
@@ -47,12 +52,20 @@ pub struct EventLoop {
     /// on the other side of the process boundary. When running in the same process, the
     /// BackgroundHangMonitor is shared among all [`EventLoop`]s so this will be `None`.
     background_hang_monitor_sender: Option<GenericSender<BackgroundHangMonitorControlMsg>>,
+    /// Sanderling: its pages, for deciding whose sound it plays.
+    media_pages: sanderling_media::capture::Pages,
     /// Sanderling: the webviews that this one has or had pages of.
     webviews: remote_page_filter::WebViews,
     /// Sanderling: what its process may ask for. `None` if it has no process of its own.
     rights: Option<Rights>,
     /// Sanderling: the first page here, and whether there have been others.
     pages: Cell<(Option<PipelineId>, bool)>,
+    /// Sanderling: the process with WebGPU for the pages here, once one has asked for it.
+    #[cfg(feature = "webgpu")]
+    webgpu: RefCell<Option<webgpu::apart::Site>>,
+    /// Sanderling: the pages here that nobody has closed yet.
+    #[cfg(feature = "webgpu")]
+    open_pages: RefCell<FxHashSet<PipelineId>>,
     dont_send_or_sync: PhantomData<Rc<()>>,
 }
 
@@ -67,10 +80,11 @@ impl Drop for EventLoop {
 }
 
 impl EventLoop {
-    pub(crate) fn spawn<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory>(
-        constellation: &mut Constellation<STF, SWF>,
+    pub(crate) fn spawn<STF: ScriptThreadFactory>(
+        constellation: &mut Constellation<STF>,
         is_private: bool,
         url: &ServoUrl,
+        debugger: Option<debugging::Connection>,
     ) -> Result<Rc<Self>, SendError> {
         let (script_chan, script_port) =
             servo_base::generic_channel::channel().expect("Pipeline script chan");
@@ -102,6 +116,16 @@ impl EventLoop {
         let system_font_service = constellation.system_font_service.to_sender();
         let paint_api = &constellation.paint_proxy.cross_process_paint_api;
 
+        let pipeline_namespace_id = constellation.next_pipeline_namespace_id();
+        if let Some(rights) = rights {
+            rights.set_namespace(pipeline_namespace_id);
+        }
+
+        let checked_painter = rights.map(|rights| {
+            let images = &constellation.webrender_external_image_id_manager;
+            gateway::painter(&constellation.paint_proxy, images, rights)
+        });
+
         let event_loop_id = ScriptEventLoopId::new();
         let initial_script_state = InitialScriptState {
             id: event_loop_id,
@@ -114,7 +138,12 @@ impl EventLoop {
                 None => constellation.script_sender.clone(),
             },
             script_to_embedder_sender,
-            namespace_request_sender: constellation.namespace_ipc_sender.clone(),
+            namespace_request_sender: match rights {
+                Some(rights) => {
+                    gateway::namespaces(constellation.namespace_ipc_sender.clone(), rights)
+                },
+                None => constellation.namespace_ipc_sender.clone(),
+            },
             #[cfg(feature = "devtools")]
             devtools_server_sender: constellation.script_to_devtools_callback(),
             #[cfg(feature = "bluetooth")]
@@ -135,11 +164,8 @@ impl EventLoop {
             memory_profiler_sender: constellation.mem_profiler_chan.clone(),
             constellation_to_script_sender: script_chan,
             constellation_to_script_receiver: script_port,
-            pipeline_namespace_id: constellation.next_pipeline_namespace_id(),
-            cross_process_paint_api: match rights {
-                Some(rights) => gateway::painter(&constellation.paint_proxy, rights),
-                None => paint_api.clone(),
-            },
+            pipeline_namespace_id,
+            cross_process_paint_api: checked_painter.as_ref().unwrap_or(paint_api).clone(),
             #[cfg(feature = "webgl")]
             webgl_chan: constellation
                 .webgl_threads
@@ -150,6 +176,7 @@ impl EventLoop {
             privileged_urls: constellation.privileged_urls.clone(),
             user_contents_for_manager_id: constellation.user_contents_for_manager_id.clone(),
             online: constellation.online(),
+            debugger,
         };
 
         #[cfg(feature = "multiprocess")]
@@ -163,13 +190,16 @@ impl EventLoop {
 
         let mut event_loop = event_loop;
         event_loop.rights = checked_rights;
+        if let Some(painter) = checked_painter {
+            constellation.painters_of_processes.insert(event_loop_id, painter);
+        }
         let event_loop = Rc::new(event_loop);
         constellation.add_event_loop(&event_loop);
         Ok(event_loop)
     }
 
-    fn spawn_in_thread<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory>(
-        constellation: &mut Constellation<STF, SWF>,
+    fn spawn_in_thread<STF: ScriptThreadFactory>(
+        constellation: &mut Constellation<STF>,
         initial_script_state: InitialScriptState,
     ) -> Self {
         let script_chan = initial_script_state.constellation_to_script_sender.clone();
@@ -191,15 +221,20 @@ impl EventLoop {
             id,
             background_hang_monitor_sender: None,
             webviews: Default::default(),
+            media_pages: Default::default(),
             rights: None,
             pages: Default::default(),
+            #[cfg(feature = "webgpu")]
+            webgpu: Default::default(),
+            #[cfg(feature = "webgpu")]
+            open_pages: Default::default(),
             dont_send_or_sync: PhantomData,
         }
     }
 
     #[cfg(feature = "multiprocess")]
-    fn spawn_in_process<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory>(
-        constellation: &mut Constellation<STF, SWF>,
+    fn spawn_in_process<STF: ScriptThreadFactory>(
+        constellation: &mut Constellation<STF>,
         initial_script_state: InitialScriptState,
     ) -> Result<Self, SendError> {
         let script_chan = initial_script_state.constellation_to_script_sender.clone();
@@ -213,6 +248,7 @@ impl EventLoop {
             servo_base::generic_channel::channel().expect("Failed to create browser channel");
 
         let webviews = remote_page_filter::WebViews::default();
+        let media_pages = sanderling_media::capture::Pages::default();
 
         let process = crate::sandboxing::spawn_multiprocess(
             crate::UnprivilegedContent::ScriptEventLoop(NewScriptEventLoopProcessInfo {
@@ -225,8 +261,14 @@ impl EventLoop {
                 prefs: Box::new(prefs::get().clone()),
                 style_settings: StyleSettings::current(),
                 is_automated: IS_AUTOMATED.load(Ordering::Relaxed),
+                reduces_motion: REDUCES_MOTION.load(Ordering::Relaxed),
+                skips_animations: SKIPS_ANIMATIONS.load(Ordering::Relaxed),
+                has_push: HAS_PUSH.load(Ordering::Relaxed),
                 broken_image_icon_data: constellation.broken_image_icon_data.clone(),
-                media_host: sanderling_media::Host::new(),
+                media_host: sanderling_media::Host::new(
+                    Some(Box::new(move || crate::sandboxing::start_decoders(id))),
+                    media_pages.clone(),
+                ),
                 page_filter: remote_page_filter::answer(webviews.clone()),
             }),
         )?;
@@ -241,8 +283,13 @@ impl EventLoop {
             id,
             background_hang_monitor_sender: Some(background_hand_monitor_sender),
             webviews,
+            media_pages,
             rights: None,
             pages: Default::default(),
+            #[cfg(feature = "webgpu")]
+            webgpu: Default::default(),
+            #[cfg(feature = "webgpu")]
+            open_pages: Default::default(),
             dont_send_or_sync: PhantomData,
         })
     }
@@ -261,20 +308,59 @@ impl EventLoop {
         }
     }
 
+    /// Sanderling: whose pages its process has.
+    pub(crate) fn owner(&self) -> ProcessOwner {
+        self.rights.as_ref().map_or(ProcessOwner::Nobody, Rights::owner)
+    }
+
     /// Sanderling: whether a process that has no pages yet can be for this address.
     pub(crate) fn is_right_kind_for(&self, url: &ServoUrl) -> bool {
         (self.rights.as_ref()).is_some_and(|rights| rights.is_same_kind(&Rights::for_url(url)))
     }
 
+    /// Sanderling: whether this page can go here without two sites sharing a process.
+    pub(crate) fn has_room_for(&self, load: &LoadData) -> bool {
+        (self.rights.as_ref()).is_none_or(|rights| rights.has_room_for(load))
+    }
+
     /// Sanderling: gives the process the site of this page. Call this before it hears of the page.
-    pub(crate) fn add_page(&self, page: PipelineId, load: &LoadData) {
+    pub(crate) fn add_page(&self, page: PipelineId, webview: WebViewId, load: &LoadData) {
         if let Some(rights) = &self.rights {
-            rights.add_page(page, load);
+            rights.add_page(page, webview, load);
+        }
+    }
+
+    /// Sanderling: call this when the page of a frame in a page here goes to another process, which
+    /// is then the only one that draws it.
+    pub(crate) fn note_page_elsewhere(&self, page: PipelineId) {
+        if let Some(rights) = &self.rights {
+            rights.note_page_elsewhere(page);
+        }
+    }
+
+    /// Sanderling: call this when the page is gone.
+    pub(crate) fn forget_page(&self, page: PipelineId) {
+        self.media_pages.closed(page);
+        // The page may wait for the process with WebGPU, and could never say that it is done if that
+        // one stands still.
+        #[cfg(feature = "webgpu")]
+        {
+            let mut open_pages = self.open_pages.borrow_mut();
+            if open_pages.remove(&page) && open_pages.is_empty() {
+                self.webgpu.take();
+            }
         }
     }
 
     /// Sanderling: call this for each page that is loaded here.
-    pub(crate) fn note_page(&self, page: PipelineId) {
+    pub(crate) fn note_page(&self, page: PipelineId, webview: WebViewId, url: &ServoUrl) {
+        let origin = url.origin().ascii_serialization().into_owned();
+        self.media_pages.opened(page, webview, origin);
+        #[cfg(feature = "webgpu")]
+        self.open_pages.borrow_mut().insert(page);
+        if let Some(rights) = &self.rights {
+            rights.note_page(page, webview);
+        }
         let (first, has_others) = self.pages.get();
         self.pages.set(match first {
             None => (Some(page), has_others),
@@ -291,6 +377,31 @@ impl EventLoop {
     pub(crate) fn note_crash(&self) {
         if let Some(rights) = &self.rights {
             rights.note_crash();
+        }
+    }
+
+    /// Sanderling: whether a worker of this origin can run here.
+    pub(crate) fn can_have(&self, origin: &ImmutableOrigin) -> bool {
+        (self.rights.as_ref()).is_none_or(|rights| rights.can_have(origin))
+    }
+
+    /// Sanderling: makes a process without pages one for a service worker.
+    pub(crate) fn add_site_of_worker(&self, origin: &ImmutableOrigin, place: &FramePlace) {
+        if let Some(rights) = &self.rights {
+            rights.add_site_of_worker(origin, place);
+        }
+    }
+
+    /// Sanderling: call this before the process hears of the service worker.
+    pub(crate) fn add_worker(&self, worker: PipelineId) {
+        if let Some(rights) = &self.rights {
+            rights.add_worker(worker);
+        }
+    }
+
+    pub(crate) fn remove_worker(&self, worker: PipelineId) {
+        if let Some(rights) = &self.rights {
+            rights.remove_worker(worker);
         }
     }
 
@@ -331,8 +442,56 @@ impl EventLoop {
         }
     }
 
+    /// Sanderling: where pages here send what they want from WebGPU. Starts its process, also again
+    /// after a crash. `None` if that is not possible.
+    #[cfg(feature = "webgpu")]
+    pub(crate) fn webgpu(
+        &self,
+        paint_api: &paint_api::CrossProcessPaintApi,
+        ids: &paint_api::WebRenderExternalImageIdManager,
+        fronts: &webgpu::apart::WebGLFronts,
+    ) -> Option<webgpu_traits::WebGPU> {
+        let mut site = self.webgpu.borrow_mut();
+        if let Some(webgpu) = site.as_ref().and_then(webgpu::apart::Site::channel) {
+            return Some(webgpu);
+        }
+        #[cfg(feature = "multiprocess")]
+        let start = opts::get().multiprocess.then_some(crate::sandboxing::start_webgpu as _);
+        #[cfg(not(feature = "multiprocess"))]
+        let start = None;
+        let (new, messages) = webgpu::apart::Site::start(
+            start,
+            paint_api.clone(),
+            ids.clone(),
+            fronts.clone(),
+            site.as_ref(),
+        )?;
+        self.send(ScriptThreadMessage::SetWebGPUPort(messages)).ok()?;
+        site.insert(new).channel()
+    }
+
+    /// Sanderling: sends this after [`Self::webgpu`] has said that somebody is there.
+    #[cfg(feature = "webgpu")]
+    pub(crate) fn send_to_webgpu(&self, request: webgpu_traits::WebGPURequest) {
+        if let Some(site) = self.webgpu.borrow().as_ref() {
+            site.send(request);
+        }
+    }
+
     /// Send a message to the event loop.
     pub fn send(&self, msg: ScriptThreadMessage) -> Result<(), SendError> {
+        // Sanderling: the process may have what the browser tells it about.
+        if let Some(rights) = &self.rights {
+            match &msg {
+                ScriptThreadMessage::UpdateHistoryState(_, state, ..) => {
+                    rights.note_history_states(state);
+                },
+                ScriptThreadMessage::RemoveHistoryStates(_, states) => {
+                    rights.note_history_states(states);
+                },
+                _ => {},
+            }
+        }
         self.script_chan.send(msg)
     }
 
@@ -363,8 +522,14 @@ pub struct NewScriptEventLoopProcessInfo {
     pub opts: Opts,
     pub prefs: Box<Preferences>,
     pub style_settings: StyleSettings,
+    /// Sanderling: [`SKIPS_ANIMATIONS`] in the browser.
+    pub skips_animations: bool,
+    /// Sanderling: [`HAS_PUSH`] in the browser.
+    pub has_push: bool,
     /// Sanderling: [`IS_AUTOMATED`] in the browser.
     pub is_automated: bool,
+    /// Sanderling: [`REDUCES_MOTION`] in the browser.
+    pub reduces_motion: bool,
     /// The broken image icon data that is used to create an image to show in place of broken images.
     pub broken_image_icon_data: ResourceBytes,
     /// Sanderling: the process has no decoders and no device for sound.

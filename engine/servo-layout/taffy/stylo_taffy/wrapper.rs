@@ -5,18 +5,23 @@
 use std::ops::Deref;
 use std::sync::Arc;
 
+use style::logical_geometry::{LogicalAxis, WritingMode};
 use style::properties::ComputedValues;
 use style::values::CustomIdent;
 use style::values::computed::{BorderSideWidth, GridTemplateAreas, LengthPercentage};
 use style::values::generics::grid::{TrackListValue, TrackRepeat, TrackSize};
 use style::values::specified::BorderStyle;
+use style::values::specified::align::{AlignFlags, ContentDistribution};
 use style::values::specified::position::NamedArea;
 use style::{Atom, OwnedSlice};
+use taffy::AbstractAxis;
 use taffy::style_helpers::{TaffyAuto, TaffyZero};
 
 use super::{as_clamped_i16, convert, stylo};
 use crate::fragment_tree::FragmentFlags;
+use crate::geom::starts_at_same_side;
 use crate::style_ext::ComputedValuesExt;
+use crate::taffy::line_relative::{line_relative_sides, line_relative_size};
 use crate::taffy::subgrid::{InheritedAxis, InheritedTracks};
 
 /// A wrapper struct for anything that Deref's to a [`ComputedValues`], which
@@ -30,10 +35,16 @@ pub struct TaffyStyloStyle<T: Deref<Target = ComputedValues>> {
     pub inherited_tracks: Option<Arc<InheritedTracks>>,
     /// Sanderling: for an item, its place if that does not follow from its style alone.
     pub place: taffy::Size<Option<taffy::Line<i16>>>,
+    /// Sanderling: the writing mode of the grid. Taffy lays out as if it were horizontal: what it
+    /// calls width is the size along the lines, and left is the side where they start from left
+    /// to right.
+    pub grid_mode: WritingMode,
+    /// Sanderling: for an item, `justify-items` and `align-items` of the grid around it.
+    pub alignment_of_items: taffy::Size<AlignFlags>,
 }
 
 impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
-    pub fn new(style: T, fragment_flags: FragmentFlags) -> Self {
+    pub fn new(style: T, fragment_flags: FragmentFlags, grid_mode: WritingMode) -> Self {
         Self {
             style,
             fragment_flags,
@@ -46,7 +57,67 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
                 width: None,
                 height: None,
             },
+            grid_mode,
+            alignment_of_items: taffy::Size {
+                width: AlignFlags::AUTO,
+                height: AlignFlags::AUTO,
+            },
         }
+    }
+
+    /// The alignment of this item in this axis of the grid. The sides of the item itself become
+    /// those of the grid, as its lines can run in another direction.
+    fn own_alignment(&self, value: AlignFlags, axis: AbstractAxis) -> Option<taffy::AlignSelf> {
+        let of_items = match axis {
+            AbstractAxis::Inline => self.alignment_of_items.width,
+            AbstractAxis::Block => self.alignment_of_items.height,
+        };
+        let value = match value.value() {
+            AlignFlags::AUTO => match of_items.value() {
+                AlignFlags::SELF_START | AlignFlags::SELF_END => of_items,
+                _ => value,
+            },
+            _ => value,
+        };
+        let is_start = match value.value() {
+            AlignFlags::SELF_START => true,
+            AlignFlags::SELF_END => false,
+            _ => return self.alignment(value, axis),
+        };
+        let same = starts_at_same_side(
+            self.style.writing_mode,
+            self.grid_mode,
+            match axis {
+                AbstractAxis::Inline => LogicalAxis::Inline,
+                AbstractAxis::Block => LogicalAxis::Block,
+            },
+        );
+        let side = if is_start == same {
+            AlignFlags::START
+        } else {
+            AlignFlags::END
+        };
+        convert::self_alignment(value.flags() | side)
+    }
+
+    fn alignment(&self, value: AlignFlags, axis: AbstractAxis) -> Option<taffy::AlignSelf> {
+        convert::self_alignment(self.without_left_and_right(value, axis))
+    }
+
+    /// `left` and `right` are the start or the end of the lines.
+    fn without_left_and_right(&self, value: AlignFlags, axis: AbstractAxis) -> AlignFlags {
+        let is_left = match value.value() {
+            AlignFlags::LEFT => true,
+            AlignFlags::RIGHT => false,
+            _ => return value,
+        };
+        let is_start = axis == AbstractAxis::Block || is_left == self.grid_mode.is_bidi_ltr();
+        value.flags() |
+            if is_start {
+                AlignFlags::START
+            } else {
+                AlignFlags::END
+            }
     }
 
     #[inline]
@@ -87,7 +158,11 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
 
     #[inline]
     fn direction(&self) -> taffy::Direction {
-        convert::direction(self.style.slow_clone_direction())
+        if self.style.writing_mode.is_bidi_ltr() {
+            taffy::Direction::Ltr
+        } else {
+            taffy::Direction::Rtl
+        }
     }
 
     #[inline]
@@ -113,9 +188,14 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
     #[inline]
     fn overflow(&self) -> taffy::Point<taffy::Overflow> {
         let box_styles = self.style.get_box();
+        let (x, y) = if self.grid_mode.is_vertical() {
+            (box_styles.overflow_y, box_styles.overflow_x)
+        } else {
+            (box_styles.overflow_x, box_styles.overflow_y)
+        };
         taffy::Point {
-            x: convert::overflow(box_styles.overflow_x),
-            y: convert::overflow(box_styles.overflow_y),
+            x: convert::overflow(x),
+            y: convert::overflow(y),
         }
     }
 
@@ -143,12 +223,13 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
     #[inline]
     fn inset(&self) -> taffy::Rect<taffy::LengthPercentageAuto> {
         let position_styles = self.style.get_position();
-        taffy::Rect {
+        let inset = taffy::Rect {
             left: convert::inset(&position_styles.left),
             right: convert::inset(&position_styles.right),
             top: convert::inset(&position_styles.top),
             bottom: convert::inset(&position_styles.bottom),
-        }
+        };
+        line_relative_sides(inset, self.grid_mode)
     }
 
     #[inline]
@@ -158,7 +239,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
             width: convert::dimension(&position_styles.width),
             height: convert::dimension(&position_styles.height),
         };
-        self.unless_subgridded(size, || taffy::Dimension::AUTO)
+        self.unless_subgridded(line_relative_size(size, self.grid_mode), || {
+            taffy::Dimension::AUTO
+        })
     }
 
     #[inline]
@@ -168,7 +251,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
             width: convert::min_size(&position_styles.min_width),
             height: convert::min_size(&position_styles.min_height),
         };
-        self.unless_subgridded(size, || taffy::LengthPercentageAuto::AUTO)
+        self.unless_subgridded(line_relative_size(size, self.grid_mode), || {
+            taffy::LengthPercentageAuto::AUTO
+        })
     }
 
     #[inline]
@@ -178,7 +263,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
             width: convert::max_size(&position_styles.max_width),
             height: convert::max_size(&position_styles.max_height),
         };
-        self.unless_subgridded(size, || taffy::LengthPercentageAuto::AUTO)
+        self.unless_subgridded(line_relative_size(size, self.grid_mode), || {
+            taffy::LengthPercentageAuto::AUTO
+        })
     }
 
     #[inline]
@@ -186,18 +273,24 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
         if self.is_subgrid() {
             return None;
         }
-        convert::aspect_ratio(self.style.get_position().aspect_ratio)
+        let ratio = convert::aspect_ratio(self.style.get_position().aspect_ratio)?;
+        Some(if self.grid_mode.is_vertical() {
+            1.0 / ratio
+        } else {
+            ratio
+        })
     }
 
     #[inline]
     fn margin(&self) -> taffy::Rect<taffy::LengthPercentageAuto> {
         let margin_styles = self.style.get_margin();
-        let mut margin = taffy::Rect {
+        let margin = taffy::Rect {
             left: convert::margin(&margin_styles.margin_left),
             right: convert::margin(&margin_styles.margin_right),
             top: convert::margin(&margin_styles.margin_top),
             bottom: convert::margin(&margin_styles.margin_bottom),
         };
+        let mut margin = line_relative_sides(margin, self.grid_mode);
         let no_auto = |margin: &mut taffy::LengthPercentageAuto| {
             if margin.is_auto() {
                 *margin = taffy::LengthPercentageAuto::length(0.0);
@@ -217,12 +310,13 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
     #[inline]
     fn padding(&self) -> taffy::Rect<taffy::LengthPercentage> {
         let padding_styles = self.style.get_padding();
-        taffy::Rect {
+        let padding = taffy::Rect {
             left: convert::length_percentage(&padding_styles.padding_left.0),
             right: convert::length_percentage(&padding_styles.padding_right.0),
             top: convert::length_percentage(&padding_styles.padding_top.0),
             bottom: convert::length_percentage(&padding_styles.padding_bottom.0),
-        }
+        };
+        line_relative_sides(padding, self.grid_mode)
     }
 
     #[inline]
@@ -235,12 +329,13 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
                 width.0.to_f32_px()
             })
         };
-        taffy::Rect {
+        let border = taffy::Rect {
             left: resolve(&border.border_left_width, border.border_left_style),
             right: resolve(&border.border_right_width, border.border_right_style),
             top: resolve(&border.border_top_width, border.border_top_style),
             bottom: resolve(&border.border_bottom_width, border.border_bottom_style),
-        }
+        };
+        line_relative_sides(border, self.grid_mode)
     }
 }
 
@@ -521,17 +616,23 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
         if self.subgridded_axes.width {
             return taffy::JustifyContent::START;
         }
-        convert::content_alignment(self.style.get_position().justify_content)
+        let value = self.style.get_position().justify_content;
+        let primary = self.without_left_and_right(value.primary(), AbstractAxis::Inline);
+        convert::content_alignment(ContentDistribution::new(primary))
     }
 
     #[inline]
     fn align_items(&self) -> taffy::AlignItems {
-        convert::items_alignment(self.style.get_position().align_items.0)
+        let value = self.style.get_position().align_items.0;
+        self.alignment(value, AbstractAxis::Block)
+            .unwrap_or(taffy::AlignItems::NORMAL)
     }
 
     #[inline]
     fn justify_items(&self) -> taffy::AlignItems {
-        convert::items_alignment(self.style.get_position().justify_items.computed.0.0)
+        let value = self.style.get_position().justify_items.computed.0.0;
+        self.alignment(value, AbstractAxis::Inline)
+            .unwrap_or(taffy::AlignItems::NORMAL)
     }
 }
 
@@ -570,7 +671,7 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridItemStyle for TaffyStyloStyle
         if self.subgridded_axes.height {
             return Some(taffy::AlignSelf::STRETCH);
         }
-        convert::self_alignment(self.style.get_position().align_self.0)
+        self.own_alignment(self.style.get_position().align_self.0, AbstractAxis::Block)
     }
 
     #[inline]
@@ -578,6 +679,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridItemStyle for TaffyStyloStyle
         if self.subgridded_axes.width {
             return Some(taffy::AlignSelf::STRETCH);
         }
-        convert::self_alignment(self.style.get_position().justify_self.0)
+        self.own_alignment(
+            self.style.get_position().justify_self.0,
+            AbstractAxis::Inline,
+        )
     }
 }

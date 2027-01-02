@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Extension compatibility</title>
+<meta name="claude:search" content="Dashboard of how much of the Chrome extension API the Sanderling browser has, compared with Chromium, and how popular Chrome extensions do in it. A grid of small squares for each API namespace, a bar of test results, and a searchable list of 200 extensions. Also known as an API support table or a compatibility matrix.">
+<meta name="viewport" content="width=device-width">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0b1726);--ink:light-dark(#10223a,#e8f0f8);--soft:light-dark(#51627a,#a3b4c8);--line:light-dark(#d5dfe9,#26384d);--band:light-dark(#4fb3e8,#14507a);--on:light-dark(#10223a,#ffffff);--there:light-dark(#0f6cb0,#4fb3e8);--part:light-dark(#9ccbe8,#2b638a);--none:light-dark(#e3e9ef,#26364a);--mark:light-dark(#c24e00,#ff9a4d)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+h1,h2,.big{font-family:Outfit,Inter,system-ui,sans-serif;font-weight:600;line-height:1.08;margin:0}
+h1{font-size:clamp(32px,5vw,50px);max-width:19ch}h2{font-size:28px}
+p{margin:0;max-width:68ch}
+.band{padding:clamp(28px,4vw,56px) max(5vw,16px)}.band>*{max-width:1240px;margin-inline:auto}
+.top{background:var(--band);color:var(--on)}
+.facts{display:flex;flex-wrap:wrap;gap:20px 48px;margin-top:28px}.facts div{flex:1 1 200px;max-width:300px}.big{font-size:44px}
+.head{display:grid;gap:10px;margin-bottom:22px}.head p{color:var(--soft)}
+.key{display:flex;flex-wrap:wrap;gap:6px 20px;font-size:14px;color:var(--ink)!important}
+.key i,.cells i{display:inline-block;width:12px;height:12px;border-radius:3px;background:var(--none)}
+.key i{margin-right:7px;vertical-align:-1px}i.there{background:var(--there)!important}i.part{background:var(--part)!important}
+.rows{border-top:1px solid var(--line)}
+summary{display:grid;grid-template-columns:minmax(0,260px) minmax(0,1fr) 92px 120px;gap:16px;align-items:center;padding:10px 0;min-height:44px;cursor:pointer;list-style:none}
+summary::-webkit-details-marker{display:none}
+details{border-bottom:1px solid var(--line)}summary b{font-weight:600;overflow-wrap:anywhere}
+.cells{display:flex;flex-wrap:wrap;gap:3px}.num{text-align:right;font-variant-numeric:tabular-nums;font-size:14px}.soft{color:var(--soft)}
+.names{padding:4px 0 18px;display:grid;gap:8px;font-size:14px}.names code{font-size:13px;overflow-wrap:anywhere}
+.bar{display:flex;gap:2px;height:34px}.bar i{border-radius:4px;background:var(--none)}
+.legend{display:flex;flex-wrap:wrap;gap:12px 36px;margin:16px 0 30px;padding:0;list-style:none}.legend b{font:600 26px/1.1 Outfit,Inter,sans-serif;display:block}.legend i{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:7px;background:var(--none)}
+.tools{display:flex;flex-wrap:wrap;gap:12px;margin-bottom:14px}
+input,select{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--soft);border-radius:8px;min-height:44px;padding:0 14px}input{flex:1 1 220px}
+:focus-visible{outline:3px solid var(--mark);outline-offset:2px}
+table{width:100%;border-collapse:collapse;font-size:15px}th{text-align:left;font-weight:600;color:var(--soft);font-size:14px}th,td{padding:9px 14px 9px 0;border-bottom:1px solid var(--line);vertical-align:top}td:nth-child(3){white-space:nowrap}
+@media(max-width:700px){summary{grid-template-columns:minmax(0,1fr) auto}.cells{grid-column:1/-1;grid-row:2}.num.use{grid-column:1/-1;text-align:left}thead{display:none}tr{display:block;padding:10px 0;border-bottom:1px solid var(--line)}td{display:block;border:0;padding:1px 0}td:first-child{font-weight:600}}
+</style>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&family=Outfit:wght@600&display=swap">
+<!--HEAD-->
+</head>
+<body>
+<header class="band top"><div>
+<!--NAV-->
+<h1 id="title"></h1>
+<div class="facts" id="facts"></div>
+</div></header>
+<main>
+<section class="band"><div>
+<div class="head"><h2>Functions and events, by part of the API</h2>
+<p>One square is one function, event or setting that <span id="version"></span> gives a service worker. The parts that most of the 200 popular extensions ask for come first. Open a row for the names.</p>
+<p class="key"><span><i class="there"></i>There</span><span><i class="part"></i>There, but does less: an event that never comes, a setting that can only be read, or a function that does nothing</span><span><i></i>Missing</span></p></div>
+<div class="rows" id="api"></div>
+</div></section>
+<section class="band"><div>
+<div class="head"><h2>200 popular extensions</h2><p id="tested"></p></div>
+<div class="bar" id="bar" aria-hidden="true"></div><ul class="legend" id="legend"></ul>
+<div class="tools"><input id="search" type="search" placeholder="Search for an extension" aria-label="Search for an extension"><select id="verdict" aria-label="Result"><option value="">All results</option></select></div>
+<table><thead><tr><th>Extension</th><th>Version</th><th>Result</th><th>What was seen</th></tr></thead><tbody id="list"></tbody></table>
+<p class="soft" id="count" role="status" style="margin-top:12px"></p>
+</div></section>
+<section class="band"><div class="head"><h2>What this does not say</h2>
+<p>"There" means that the function exists and does something. It can still do less than in Chromium. Parts of the API that only ChromeOS has, or that Chromium does not document, are left out. So is chrome.userScripts, which Chromium hides until the user allows it, and which Sanderling has.</p></div></section>
+</main>
+<!--FOOTER-->
+<script>
+{
+const data = /*DATA*/;
+const $ = (id) => document.getElementById(id);
+const make = (tag, props = {}, ...kids) => { const it = Object.assign(document.createElement(tag), props); it.append(...kids); return it; };
+const isPart = (state) => ["silent", "fixed", "empty"].includes(state);
+const look = (state) => state === "there" ? "there" : isPart(state) ? "part" : "";
+const parts = Object.entries(data.api).map(([name, members]) => {
+  const all = Object.entries(members).map(([member, [kind, state]]) => ({ member, kind, state }));
+  return { name, all, there: all.filter((it) => it.state === "there").length, use: data.use[name] ?? null };
+}).sort((a, b) => (b.use ?? -1) - (a.use ?? -1) || a.name.localeCompare(b.name));
+const everything = parts.flatMap((it) => it.all);
+const there = everything.filter((it) => it.state === "there").length;
+const part = everything.filter((it) => isPart(it.state)).length;
+$("title").textContent = `Sanderling has ${there} of the ${everything.length} functions and events that Chrome extensions can use`;
+$("version").textContent = data.compared_with.replace(" for Testing", "").trim();
+const fact = (big, text) => $("facts").append(make("div", {}, make("div", { className: "big", textContent: big }), text));
+const judged = data.extensions.filter((it) => /^(Works|Works in part|Does not work)$/.test(it.verdict));
+const works = judged.filter((it) => it.verdict === "Works").length;
+fact(part, "more are there, but do less than in Chromium");
+fact(parts.filter((it) => it.there === it.all.length).length, `of ${parts.length} parts of the API are complete`);
+fact(`${works} of ${judged.length}`, "popular extensions that could be judged did their job in the test");
+$("api").append(...parts.map(({ name, all, there, use }) => {
+  const order = ["there", "silent", "fixed", "empty", "missing"];
+  const sorted = [...all].sort((a, b) => order.indexOf(a.state) - order.indexOf(b.state));
+  const cells = make("span", { className: "cells" }, ...sorted.map((it) => make("i", { className: look(it.state), title: `${it.member}: ${it.state}` })));
+  const line = (label, test) => {
+    const names = all.filter((it) => test(it.state)).map((it) => it.member);
+    return names.length ? [make("div", {}, make("b", { textContent: `${label}: ` }), make("code", { textContent: names.join(", ") }))] : [];
+  };
+  return make("details", {}, make("summary", {},
+      make("b", { textContent: `chrome.${name}` }), cells,
+      make("span", { className: "num", textContent: `${there} of ${all.length}` }),
+      make("span", { className: "num use soft", textContent: use == null ? "" : `${use} ask for it` })),
+    make("div", { className: "names" }, ...line("There", (it) => it === "there"), ...line("Event that never comes", (it) => it === "silent"), ...line("Can only be read", (it) => it === "fixed"), ...line("Answers, but does nothing", (it) => it === "empty"), ...line("Missing", (it) => it === "missing")));
+}));
+$("tested").textContent = data.tested;
+const verdicts = [["Works", "there"], ["Works in part", "part"], ["Does not work", ""], ["Needs its own program", ""], ["Starts, not judged", ""]];
+const colors = ["var(--there)", "var(--part)", "var(--mark)", "var(--soft)", "var(--none)"];
+verdicts.forEach(([name], index) => {
+  const count = data.extensions.filter((it) => it.verdict === name).length;
+  if (!count) return;
+  const cell = make("i"); cell.style.cssText = `flex:${count};background:${colors[index]}`;
+  $("bar").append(cell);
+  const mark = make("i"); mark.style.background = colors[index];
+  $("legend").append(make("li", {}, make("b", { textContent: count }), mark, name));
+  $("verdict").append(make("option", { textContent: name }));
+});
+const show = () => {
+  const text = $("search").value.trim().toLowerCase(), verdict = $("verdict").value;
+  const found = data.extensions.filter((it) => (!verdict || it.verdict === verdict) && it.name.toLowerCase().includes(text));
+  $("list").replaceChildren(...found.map((it) => make("tr", {}, ...[it.name, it.version, it.verdict, it.note].map((textContent) => make("td", { textContent: textContent ?? "" })))));
+  $("count").textContent = `${found.length} of ${data.extensions.length} extensions`;
+};
+$("search").addEventListener("input", show);
+$("verdict").addEventListener("change", show);
+show();
+}
+</script>
+</body>
+</html>

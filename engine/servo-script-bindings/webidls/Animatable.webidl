@@ -15,6 +15,9 @@ interface mixin Animatable {
 dictionary KeyframeAnimationOptions : KeyframeEffectOptions {
     DOMString id = "";
     AnimationTimeline? timeline;
+    // https://drafts.csswg.org/scroll-animations-1/#dom-keyframeanimationoptions-rangestart
+    any rangeStart;
+    any rangeEnd;
 };
 
 dictionary GetAnimationsOptions {

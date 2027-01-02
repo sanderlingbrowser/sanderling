@@ -106,6 +106,8 @@ pub enum ContextMenuAction {
 
     CopyImageLink,
     OpenImageInNewView,
+    /// Sanderling: puts the film into a small window, or back into the page.
+    SmallWindow,
 
     Cut,
     Copy,
@@ -150,6 +152,8 @@ pub struct ContextMenuElementInformation {
     pub audio_url: Option<Url>,
     /// The selected text, or the start of it if it is long.
     pub selection: Option<String>,
+    /// The misspelled word that the user has clicked on.
+    pub misspelled: Option<String>,
 }
 
 /// Request to present an IME to the user when an editable element is focused. If `type` is
@@ -200,6 +204,8 @@ pub enum EmbedderControlResponse {
     ColorPicker(Option<RgbColor>),
     FilePicker(Option<Vec<SelectedFile>>),
     ContextMenu(Option<ContextMenuAction>),
+    /// Sanderling: a word to put in place of the misspelled one that the menu is about.
+    CorrectSpelling(String),
 }
 
 /// Response to file selection request

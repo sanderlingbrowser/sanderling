@@ -7,10 +7,11 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use sanderling::extensions::{Extensions, Tabs};
+use sanderling::extensions::{Extensions, Mark, Staged, Tabs, Updater};
 use serde_json::Value;
 use servo::{
     EventLoopWaker, JSValue, LoadStatus, Preferences, RenderingContext, Servo, ServoBuilder,
@@ -344,6 +345,137 @@ fn extensions_come_and_go() {
     assert_eq!(browser.state(), "1.1 styled blocked");
     assert_eq!(browser.ask(), "install,update from 1.0");
 
+    // A new version from its maker's server, once the extension has nothing to do.
+    browser.install("tool-1.0.crx").unwrap();
+    browser.open(&site);
+    assert_eq!(browser.state(), "1.0 styled blocked");
+    let offer = Arc::new(Mutex::new(("1.0", "tool-1.0.crx")));
+    let offered = offer.clone();
+    let tool = id.clone();
+    let updater = Updater::start(
+        &extensions,
+        false,
+        Box::new(move |url, _| {
+            let (version, name) = *offered.lock().unwrap();
+            match url.path() {
+                "/tools.xml" => {
+                    assert!(
+                        url.query()
+                            .unwrap()
+                            .starts_with(&format!("x=id%3D{tool}%26v%3D1."))
+                    );
+                    Some(
+                        format!(
+                            "<gupdate xmlns='http://www.google.com/update2/response'><app \
+                             appid='{tool}'><updatecheck version='{version}' \
+                             codebase='https://updates.example/tool.crx'/></app></gupdate>"
+                        )
+                        .into(),
+                    )
+                }
+                "/tool.crx" => fs::read(file(name)).ok(),
+                _ => None,
+            }
+        }),
+        Box::new(NoWaker),
+    );
+    let look = |version, name| {
+        *offer.lock().unwrap() = (version, name);
+        updater.check();
+        let is_done = Cell::new(false);
+        browser.wait_until("a look for updates", || {
+            updater.help(&extensions);
+            is_done.set(is_done.get() || updater.take_news() && !updater.describe().ends_with('…'));
+            is_done.get()
+        });
+        (updater.take_update(), updater.describe())
+    };
+    const FINE: &str = "The last look went well.";
+    const BAD: &str = "One extension could not be checked.";
+    for (version, name, result) in [
+        ("1.0", "tool-1.1.crx", FINE),
+        ("0.9", "tool-1.1.crx", FINE),
+        // Not what was offered, not signed, and not there.
+        ("1.2", "tool-1.1.crx", BAD),
+        ("1.2", "same-id.zip", BAD),
+        ("1.2", "nothing", BAD),
+    ] {
+        let (update, says) = look(version, name);
+        assert!(
+            update.is_none() && says == result,
+            "{version} {name}: {says}"
+        );
+        assert_eq!(programs(&folder), 1);
+    }
+    let (update, _) = look("1.1", "tool-1.1.crx");
+    // It has just answered, so it is still awake.
+    browser.ask();
+    let staged = extensions.stage_update(update.unwrap()).unwrap();
+    assert!(matches!(staged, Some(Staged::Waits)));
+    assert_eq!(extensions.list()[0]["next"], "1.1");
+    browser.open(&site);
+    assert_eq!(browser.state(), "1.0 styled blocked");
+    assert_eq!(programs(&folder), 2);
+    assert!(
+        look("1.1", "tool-1.1.crx").0.is_none(),
+        "it is there already"
+    );
+    extensions.set_idle_limit(Duration::from_millis(100));
+    browser.wait_until("the new version", || {
+        names(&extensions.list()) == ["Small tool 1.1 on"]
+    });
+    extensions.set_idle_limit(TIMEOUT);
+    assert_eq!(programs(&folder), 1);
+    browser.open(&site);
+    assert_eq!(browser.state(), "1.1 styled blocked");
+
+    // One that wants more waits for the user.
+    let (update, _) = look("1.2", "tool-1.2.crx");
+    let staged = extensions.stage_update(update.unwrap()).unwrap();
+    let Some(Staged::Asks(question, update)) = staged else {
+        panic!("it must ask");
+    };
+    assert_eq!(question.title, "Update Small tool to version 1.2?");
+    assert_eq!(
+        question.message,
+        "The new version can also:\n• read your browsing history"
+    );
+    drop(update);
+    assert_eq!(names(&extensions.list()), ["Small tool 1.1 on"]);
+    assert_eq!(extensions.list()[0]["declined"], "1.2");
+    assert_eq!(programs(&folder), 1);
+    let (update, _) = look("1.2", "tool-1.2.crx");
+    let Some(Staged::Asks(_, update)) = extensions.stage_update(update.unwrap()).unwrap() else {
+        panic!("it must ask again");
+    };
+    extensions.accept_update(update).unwrap();
+    browser.wait_until("1.2", || names(&extensions.list()) == ["Small tool 1.2 on"]);
+    assert_eq!(extensions.list()[0]["declined"], Value::Null);
+
+    // The store says that it is malware, and later that it is not.
+    assert_eq!(extensions.set_mark(&id, Some(Mark::Malware)), Ok(true));
+    assert!(extensions.ids().is_empty());
+    assert_eq!(names(&extensions.list()), ["Small tool 1.2 off"]);
+    assert_eq!(extensions.list()[0]["is_malware"], true);
+    assert_eq!(extensions.set_mark(&id, Some(Mark::Malware)), Ok(false));
+    assert!(extensions.turn_on(&id).unwrap_err().contains("malware"));
+    assert!(browser.error("tool-1.1.crx").contains("malware"));
+    assert_eq!(extensions.set_mark(&id, None), Ok(false));
+    assert_eq!(names(&extensions.list()), ["Small tool 1.2 on"]);
+    // The user can overrule the others.
+    assert_eq!(extensions.set_mark(&id, Some(Mark::Unwanted)), Ok(true));
+    assert_eq!(names(&extensions.list()), ["Small tool 1.2 off"]);
+    extensions.turn_on(&id).unwrap();
+    assert_eq!(extensions.set_mark(&id, Some(Mark::Unwanted)), Ok(false));
+    assert_eq!(names(&extensions.list()), ["Small tool 1.2 on"]);
+    assert_eq!(
+        extensions.set_mark("unknown", Some(Mark::Malware)),
+        Ok(false)
+    );
+
+    // The user can go back.
+    browser.install("tool-1.1.crx").unwrap();
+
     // One that is not signed does not get the data of one that is.
     assert!(browser.error("same-id.zip").contains("not signed"));
     let (title, message) = browser.install("tool.zip").unwrap();
@@ -370,13 +502,23 @@ fn extensions_come_and_go() {
     browser.open(&site);
     assert_eq!(browser.ask(), "install");
 
+    // One that waits when the browser closes is there the next time.
+    browser.install("tool-1.0.crx").unwrap();
+    let (update, _) = look("1.1", "tool-1.1.crx");
+    browser.open(&site);
+    browser.ask();
+    extensions.stage_update(update.unwrap()).unwrap();
+    assert_eq!(names(&extensions.list()), ["Small tool 1.0 on"]);
+    assert_eq!(programs(&folder), 2);
+
+    drop(updater);
     extensions.stop();
     drop(browser);
     drop(extensions);
 
-    // The next time that the browser starts.
     let again = new();
     assert_eq!(again.ids(), [id]);
     assert_eq!(names(&again.list()), ["Small tool 1.1 on"]);
+    assert_eq!(programs(&folder), 1);
     let _ = fs::remove_dir_all(folder);
 }

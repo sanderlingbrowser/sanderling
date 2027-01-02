@@ -52,3 +52,15 @@ partial interface HTMLObjectElement {
 
   //[LegacyNullToEmptyString] attribute DOMString border;
 };
+
+// Added for Sanderling: attributes that had been left out.
+partial interface HTMLObjectElement {
+  [CEReactions] attribute DOMString align;
+  [CEReactions] attribute DOMString archive;
+  [CEReactions] attribute DOMString code;
+  [CEReactions] attribute boolean declare;
+  [CEReactions] attribute DOMString standby;
+  [CEReactions] attribute USVString codeBase;
+  [CEReactions] attribute DOMString codeType;
+  [CEReactions] attribute [LegacyNullToEmptyString] DOMString border;
+};

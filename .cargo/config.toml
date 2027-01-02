@@ -2,3 +2,10 @@
 # needs a small part of that runtime.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+# Rust brings a linker, which it uses by itself only on x64. That of the system cannot join functions
+# that are alike, see build.rs.
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["-Zunstable-options", "-Clinker-features=+lld", "-Clink-self-contained=+linker"]

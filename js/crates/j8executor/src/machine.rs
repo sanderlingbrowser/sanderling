@@ -20,6 +20,7 @@ use j8framework::{Error, JsObject, Places, Scope, ValueBits, ValueKind};
 use j8lockfree::OnceBox;
 
 use crate::bindings;
+use crate::counts;
 use crate::jit::{Nature, Shelf};
 use crate::lookups::{Found, Name};
 use crate::{Budget, ExecutionData, Executor, Flow, Frame, Loaded, NO_IC, State, ic, interp};
@@ -918,6 +919,11 @@ pub struct Machine {
     /// By instruction: by which number it is entered there, or [`Machine::NO_ENTRY`].
     entries: Box<[u16]>,
     sites: Box<[Site]>,
+    better: bool,
+    /// It was made for one page, and knows the addresses of its own calls.
+    local: bool,
+    /// The instructions that had not run in any page so far when it was made, for what is from a shelf.
+    unrun: Box<[u32]>,
     #[expect(dead_code, reason = "held, not read")]
     memory: Box<dyn core::any::Any + Send + Sync>,
 }
@@ -946,7 +952,25 @@ impl Machine {
         for (number, &pc) in (1..Self::NO_ENTRY).zip(entries) {
             numbers[pc as usize] = number;
         }
-        (entries.len() < usize::from(Self::NO_ENTRY)).then(|| Self { enter, launcher, entries: numbers.into(), sites, memory })
+        (entries.len() < usize::from(Self::NO_ENTRY)).then(|| Self { enter, launcher, entries: numbers.into(), sites, better: false, local: false, unrun: Box::default(), memory })
+    }
+
+    /// Says whether it is for one page only, see [`Source::guesses`].
+    #[must_use]
+    pub fn into_local(self, local: bool) -> Self {
+        Self { local, ..self }
+    }
+
+    /// Says that it is what a function gets that was seen to run often, and not its first, simple code.
+    #[must_use]
+    pub fn into_better(self, better: bool) -> Self {
+        Self { better, ..self }
+    }
+
+    /// Says which instructions it goes to the interpreter for, as these had not run when it was made.
+    #[must_use]
+    pub fn without(self, unrun: Box<[u32]>) -> Self {
+        Self { unrun, ..self }
     }
 }
 
@@ -1112,6 +1136,8 @@ impl CallLayout {
     pub const GLOBALS: usize = core::mem::offset_of!(ExecutionData, globals) + Table::<ic::GlobalIc>::START;
     pub const IMAGES: usize = core::mem::offset_of!(ExecutionData, images) + Table::<j8framework::Image>::START;
     pub const SITES: usize = core::mem::offset_of!(ExecutionData, heat) + core::mem::offset_of!(Heat, sites);
+    /// The address of the first [`Direct`] of those that [`Direct::all`] has for the function.
+    pub const DIRECTS: usize = core::mem::offset_of!(ExecutionData, heat) + core::mem::offset_of!(Heat, directs);
 
     /// Of a [`Callee`], one of a table with so many: its place there is the code of the function, shifted by one and by the other of these and combined.
     pub const CALLEE: usize = size_of::<Callee>();
@@ -1248,6 +1274,11 @@ impl Direct {
         let ret = if matches!(w.op(), Some(Op::Call | Op::Construct)) { w.d() } else { win };
         let (enter, data, end, number, others) = (Cell::new(0), Cell::new(core::ptr::null()), Cell::new(0), Cell::new(0), Cell::new(0));
         Self { word: Cell::new(Callee::NONE), enter, data, end, number, known: Cell::new(InContext::NONE), pc, win, argc, ret, others, wraps_this: Cell::new(false), construct: w.op() == Some(Op::Construct) }
+    }
+
+    /// The calls of a function that machine code for any page finds by their number here, which is the same in each: by the instruction.
+    pub fn all(code: &Code) -> impl Iterator<Item = (u32, Insn)> {
+        (0..).zip(code.insns.iter().copied()).filter(|(_, w)| matches!(w.op(), Some(Op::Call | Op::CallNamed | Op::CallGlobal)))
     }
 
     fn forget(&self) {
@@ -1422,6 +1453,8 @@ pub struct MachineJob {
     pub callees: Vec<Called>,
     /// Where the machine code is to go as well.
     pub shelf: Option<Arc<dyn Shelf>>,
+    /// Where machine code for the pages after this one is to go, see [`Self::for_later`].
+    pub later: Option<Arc<dyn Shelf>>,
     /// How many sites the function has from earlier machine code: those of this one are numbered from there.
     pub sites: usize,
     /// The address of what it finds in prototypes, see [`ic::Reaches`], or 0.
@@ -1467,6 +1500,8 @@ pub struct Source {
     pub images: Box<[j8framework::Form]>,
     /// The calls that were not made while the function noted whom it calls.
     pub idle: Box<[u32]>,
+    /// The calls that went to one function, or to none so far.
+    pub steady: Box<[u32]>,
     /// The numbers of the names of the properties that instructions read, if the machine code is for this run only.
     names: Box<[(u32, crate::lookups::Name)]>,
     /// The calls that so far went to one native function, by instruction.
@@ -1539,12 +1574,18 @@ impl Source {
             kinds: prepared.kinds.iter().map(Cell::get).collect(),
             globals: prepared.globals.iter().map(ic::GlobalIc::is_data).collect(),
             images: prepared.images.iter().map(j8framework::Image::form).collect(),
+            steady: prepared.calls.get().into_iter().flatten().filter(|(_, seen)| matches!(seen.seen(), ic::CallSeen::None | ic::CallSeen::Function(_) | ic::CallSeen::Bound(_))).map(|(pc, _)| *pc).collect(),
             idle: prepared.calls.get().into_iter().flatten().filter(|(_, seen)| seen.seen() == ic::CallSeen::None).map(|(pc, _)| *pc).collect(),
             names: if trusts { Self::names(exe, loaded) } else { Box::default() },
             natives: prepared.calls.get().into_iter().flatten().filter_map(|(pc, seen)| Some((*pc, seen.likely()?))).collect(),
             numbers: if trusts { prepared.names.iter().map(|name| name.get().0).collect() } else { Box::default() },
             unrun: prepared.unrun().collect(),
         }
+    }
+
+    /// Without all that is only so in the page that it is of.
+    fn for_any_page(self) -> Self {
+        Self { trusts: false, shapes: Box::default(), cases: Box::default(), marks: Box::default(), names: Box::default(), numbers: Box::default(), ..self }
     }
 
     /// See [`Nature`].
@@ -1610,6 +1651,11 @@ impl Source {
         self.trusts && u32::try_from(pc).is_ok_and(|pc| self.missed.binary_search(&pc).is_err())
     }
 
+    /// Whether the instruction at `pc` has come to something else than machine code was made for so often that it is no longer made for that.
+    pub fn is_missed(&self, pc: usize) -> bool {
+        u32::try_from(pc).is_ok_and(|pc| self.missed.binary_search(&pc).is_ok())
+    }
+
     /// Whether the machine code may take anything for granted, see [`Self::trusts`].
     pub fn guesses(&self) -> bool {
         self.trusts
@@ -1658,6 +1704,11 @@ impl Source {
         ic::Ic::name_ok(name)
     }
 
+    /// The instructions that did not run, sorted, see [`Self::is_unrun`].
+    pub fn all_unrun(&self) -> &[u32] {
+        &self.unrun
+    }
+
     /// Whether the instruction at `pc` has not run, though the interpreter has run the function for a while: then it is not worth compiling.
     pub fn is_unrun(&self, pc: usize) -> bool {
         u32::try_from(pc).is_ok_and(|pc| self.unrun.binary_search(&pc).is_ok())
@@ -1665,6 +1716,17 @@ impl Source {
 }
 
 impl ExecutionData {
+    /// As [`Self::watch`], for a function that ran in other pages too: all but the instructions `unrun` did there. Gives how many did not.
+    fn watch_on(&self, code: &Code, unrun: &[u32]) -> usize {
+        self.watch();
+        for ((handler, &w), pc) in self.handlers.iter().zip(&code.insns).zip(0..) {
+            if unrun.binary_search(&pc).is_err() {
+                handler.set(interp::HandlerIndex::of(w, self.records.get()));
+            }
+        }
+        self.unrun().count()
+    }
+
     /// The instructions that have not run since [`Self::watch`].
     fn unrun(&self) -> impl Iterator<Item = u32> {
         self.handlers.iter().zip(0..).filter(|(h, _)| h.get() == interp::HandlerIndex::UNRUN).map(|(_, pc)| pc)
@@ -1686,9 +1748,21 @@ impl MachineJob {
         Arc::as_ptr(made).addr()
     }
 
-    /// Whether the function that it is for is still there: a page may have been left meanwhile.
+    /// Whether the function that it is for is still there, or its code is kept for the next one: a page may have been left meanwhile.
     pub fn is_wanted(&self) -> bool {
-        Arc::strong_count(&self.made) > 1
+        Arc::strong_count(&self.made) > 1 || self.shelf.as_ref().is_some_and(|shelf| shelf.keeps())
+    }
+
+    /// The same function for the pages that load the script after this one, if this is the first that does. Its own machine code takes for granted what is so in
+    /// this page. That for the others is not to keep it waiting, and can be made when there is nothing else to do.
+    #[must_use]
+    pub fn for_later(self) -> Option<Self> {
+        let shelf = self.later?;
+        Some(Self::ahead(self.source.for_any_page(), shelf))
+    }
+
+    fn ahead(source: Source, shelf: Arc<dyn Shelf>) -> Self {
+        Self { shelf: Some(shelf), later: None, source, callees: Vec::new(), sites: 0, reaches: 0, places: 0, changes: 0, calls: (0, Vec::new()), again: false, made: Arc::default() }
     }
 
     /// The answer, given once: none if the function stays with the interpreter.
@@ -1720,6 +1794,10 @@ pub(crate) struct Heat {
     /// The turns of loops since it was last hot that were taken together, see `batch_counted`.
     pub(crate) batched: Cell<u16>,
     pub(crate) count: Cell<u32>,
+    /// The first of the calls that code for any page makes by itself, see [`Direct::all`], if there is such code. They are among `calls`.
+    directs: Cell<*const Direct>,
+    /// Whether it was given away to be compiled for the pages after this one, before its own machine code.
+    ahead: Cell<bool>,
     /// How often it was hot and not compiled out of patience.
     waits: Cell<u8>,
     /// How often it was looked for the machine code that it was asked for.
@@ -1755,6 +1833,12 @@ pub(crate) struct Heat {
     /// Whether its last machine code is the first and has no others merged into it, and how often it was seen to run since then.
     simple: Cell<bool>,
     samples: Cell<u32>,
+    /// Whether other pages with its script ran it before.
+    again: Cell<bool>,
+    /// Whether its last machine code is from a shelf.
+    found: Cell<bool>,
+    /// Whether the shelf has the better code of it, which is for any page too. It is made once.
+    better: Cell<bool>,
     /// All sites, if they are of more than one.
     all_sites: core::cell::RefCell<Box<[Site]>>,
 }
@@ -1762,7 +1846,7 @@ pub(crate) struct Heat {
 impl Default for Heat {
     fn default() -> Self {
         // The first call is the first look.
-        Self { batched: Cell::new(0), count: Cell::new(u32::MAX - 1), waits: Cell::new(0), looks: Cell::new(0), stage: core::cell::RefCell::default(), enter: Cell::new(None), registers: Cell::new(0), entries: Cell::new(&[]), sites: Cell::new(core::ptr::null()), strays: Cell::new(0), unrun: Cell::new(0), used: Cell::new(false), seen: Cell::new(0), all: core::cell::RefCell::default(), all_sites: core::cell::RefCell::default(), kept: core::cell::RefCell::default(), reaches: core::cell::RefCell::default(), calls: core::cell::RefCell::default(), missed: core::cell::RefCell::default(), misses: Cell::new(0), apart: Cell::new(false), guesses: Cell::new(false), merged: core::cell::RefCell::default(), held: Cell::new(false), rests: Cell::new(0), simple: Cell::new(false), samples: Cell::new(0) }
+        Self { batched: Cell::new(0), count: Cell::new(u32::MAX - 1), waits: Cell::new(0), looks: Cell::new(0), stage: core::cell::RefCell::default(), enter: Cell::new(None), registers: Cell::new(0), entries: Cell::new(&[]), sites: Cell::new(core::ptr::null()), strays: Cell::new(0), unrun: Cell::new(0), used: Cell::new(false), seen: Cell::new(0), all: core::cell::RefCell::default(), all_sites: core::cell::RefCell::default(), kept: core::cell::RefCell::default(), reaches: core::cell::RefCell::default(), calls: core::cell::RefCell::default(), missed: core::cell::RefCell::default(), misses: Cell::new(0), apart: Cell::new(false), guesses: Cell::new(false), merged: core::cell::RefCell::default(), held: Cell::new(false), rests: Cell::new(0), directs: Cell::new(core::ptr::null()), ahead: Cell::new(false), simple: Cell::new(false), samples: Cell::new(0), again: Cell::new(false), found: Cell::new(false), better: Cell::new(false) }
     }
 }
 
@@ -1892,7 +1976,7 @@ impl Heat {
                 && !old.entries.is_empty()
             {
                 // The numbers of the newer one's sites come after these.
-                let rest = Machine { enter: old.enter, launcher: old.launcher, entries: Box::default(), sites: old.sites.iter().map(Site::again).collect(), memory: Box::new(()) };
+                let rest = Machine { enter: old.enter, launcher: old.launcher, entries: Box::default(), sites: old.sites.iter().map(Site::again).collect(), better: old.better, local: old.local, unrun: Box::default(), memory: Box::new(()) };
                 let new = OnceBox::default();
                 new.get_or_init(|| Some(rest));
                 *made = Arc::new(new);
@@ -1996,6 +2080,14 @@ impl Executor<'_> {
         // that cannot be inlined. Count those observations in quarters.
         const CREDIT: [u32; 3] = [4, 2, 1];
         const SEEN: u32 = 32 * CREDIT[0];
+        /// Better code from a shelf is nearly as good as what is made for the page, and many pages are done before they need that.
+        const SEEN_BETTER: u32 = 8 * SEEN;
+        if let Some(f) = st.frames.last() {
+            // SAFETY: as below.
+            let heat = unsafe { f.loaded.get() }.prepared.get().map(|prepared| &prepared.heat);
+            let which = heat.filter(|heat| heat.is_made()).map_or(0, |heat| if heat.found.get() { 2 } else { 1 });
+            counts::add(&counts::SEEN[which]);
+        }
         for (f, credit) in st.frames.iter().rev().zip(CREDIT) {
             // SAFETY: a frame's code lives as long as the frame.
             let loaded: &Loaded = unsafe { f.loaded.get() };
@@ -2009,12 +2101,12 @@ impl Executor<'_> {
                 // interval for each 128 instructions, capped so a busy
                 // large function still makes progress.
                 let intervals = 1 + (prepared.handlers.len() / 128).min(3) as u32;
-                if heat.samples.get() < SEEN * intervals {
+                if heat.samples.get() < if heat.better.get() { SEEN_BETTER } else { SEEN } * intervals {
                     continue;
                 }
                 heat.simple.set(false);
                 let mut callees = Vec::new();
-                self.callees(&mut callees, &mut Vec::new(), (None, 0, None), (&loaded.bytecode().insns, prepared), Some(&mut crate::Relied::default()));
+                self.callees(&mut callees, &mut Vec::new(), (None, 0, None), (&loaded.bytecode().insns, prepared), Some(&mut crate::Relied::default()), None);
                 // Else there is nothing that the first left out, unless that was for any page.
                 if !callees.is_empty() || self.shelf_of(loaded).is_some() {
                     self.ask(loaded, prepared);
@@ -2064,8 +2156,8 @@ impl Executor<'_> {
     }
 
     /// Adds the small functions that calls of the one with `prepared` went to, which is at `by`, and those that calls of these did if there may be `more`
-    /// levels. `kept` is as for [`Source::new`].
-    fn callees<'l>(&'l self, to: &mut Vec<Called>, all: &mut Vec<(&'l Loaded, &'l ExecutionData)>, (by, more, budget): (Option<usize>, usize, Option<usize>), (insns, prepared): (&[Insn], &ExecutionData), mut kept: Option<&mut crate::Relied>) {
+    /// levels. `kept` is as for [`Source::new`]. With `shelf` only functions of scripts that are on it as well: the others may not go where it goes.
+    fn callees<'l>(&'l self, to: &mut Vec<Called>, all: &mut Vec<(&'l Loaded, &'l ExecutionData)>, (by, more, budget): (Option<usize>, usize, Option<usize>), (insns, prepared): (&[Insn], &ExecutionData), mut kept: Option<&mut crate::Relied>, shelf: Option<&Arc<dyn Shelf>>) {
         /// The most instructions of one, and of one that is called less often than its caller.
         const SMALL: [usize; 2] = [100, 20];
         /// The most functions for one, where those that are hardly longer than a call count for a quarter.
@@ -2080,6 +2172,9 @@ impl Executor<'_> {
         let getters = gets.filter_map(|(_, pc)| Some((pc, prepared.property_ic(pc as usize)))).filter(|(_, ic)| matches!(ic.hint(), Hint::Accessor { .. }));
         for (pc, func, bound, seldom) in calls.chain(getters.filter_map(|(pc, ic)| Some((pc, ic.called()?, false, false)))) {
             let Some(loaded) = self.live_function(func) else { continue };
+            if shelf.is_some_and(|shelf| !self.shelf_of(loaded).is_some_and(|other| Arc::ptr_eq(shelf, other))) {
+                continue;
+            }
             let most = SMALL[usize::from(seldom)];
             // The whole initial job has one inlining budget, including nested
             // callees. Later optimized jobs retain their usual weight limit.
@@ -2103,7 +2198,7 @@ impl Executor<'_> {
             to.push(Called { pc, by, bound, source: Source::new(self, loaded, prepared, kept.as_deref_mut()) });
             all.push((loaded, prepared));
             if more > 0 {
-                self.callees(to, all, (Some(to.len() - 1), more - 1, budget), (&loaded.bytecode().insns, prepared), kept.as_deref_mut());
+                self.callees(to, all, (Some(to.len() - 1), more - 1, budget), (&loaded.bytecode().insns, prepared), kept.as_deref_mut(), shelf);
             }
         }
     }
@@ -2150,6 +2245,9 @@ impl Executor<'_> {
     /// So many times hot, a function is compiled whatever patience there is left for others: one long loop would take all of it, in the interpreter.
     const ENOUGH: u8 = 8;
 
+    /// So often a function of a script that was loaded before runs at least until it is compiled, for the compiler to know which of its instructions run.
+    const AGAIN: u32 = 32;
+
     /// Takes a function that is hot a step further. Functions whose machine code lasts are compiled after half the calls and without
     /// patience: it is for the next time as well.
     #[cold]
@@ -2160,32 +2258,61 @@ impl Executor<'_> {
             return heat.count.set(0);
         }
         if matches!(*heat.stage.borrow(), Stage::New) {
-            let machine = self.shelf_of(loaded).and_then(|shelf| shelf.find(loaded.bytecode(), loaded.nature()));
+            let (machine, before) = match self.shelf_of(loaded).map(|shelf| shelf.find(loaded.bytecode(), loaded.nature())) {
+                Some(Ok(machine)) => (Some(machine), 0),
+                Some(Err(before)) => (None, before),
+                None => (None, 0),
+            };
             /// So often a function runs before it gets the machine code that was kept, for what better one is to go by.
             const LEARN: u32 = 16;
             let found = machine.is_some();
+            counts::add(&counts::RAN);
             if found {
+                counts::add(&counts::FOUND);
+                heat.found.set(true);
+                heat.better.set(machine.as_ref().is_some_and(|machine| machine.better));
+                // What better code is to go by: to learn that anew in each page would leave out what the machine code ran here without the interpreter.
+                if let Some(machine) = machine.as_ref().filter(|_| !self.lasts(loaded) && self.debug.is_none()) {
+                    heat.unrun.set(prepared.watch_on(loaded.bytecode(), &machine.unrun));
+                }
                 let made = Arc::new(OnceBox::default());
                 made.get_or_init(|| machine);
                 heat.stage.replace(Stage::Asked(made));
             } else {
                 heat.stage.replace(Stage::Interpreted);
             }
+            if (found || before > 0) && !self.lasts(loaded) {
+                // It waits for nobody, but the page has come as far as if it had: else the functions of scripts that are new would wait for longer.
+                self.patience.set(self.patience.get().saturating_sub(Self::ENOUGH.into()));
+            }
+            let learn = if loaded.twin.get() { 1 } else { LEARN };
             if found && self.machine_threshold.0 > LEARN && !self.lasts(loaded) && self.debug.is_none() {
-                prepared.watch();
                 prepared.record_calls(loaded.bytecode());
                 heat.simple.set(true);
-                return heat.count.set(self.machine_threshold.0 - LEARN);
+                return heat.count.set(self.machine_threshold.0 - learn);
             }
             if !found && self.machine_threshold.0 > 1 {
                 if self.wasm_tier.is_some() && self.debug.is_none() {
                     prepared.watch();
                 }
+                if before > 0 && self.debug.is_none() && self.machine_threshold.0 >= 100 {
+                    // Earlier pages with the script called it too, most likely as often as this one will: all those calls together are to be enough. What is
+                    // made is for the pages after this one as well, and these may be many that do not call it often, one by one.
+                    heat.again.set(true);
+                    let calls = (self.machine_threshold.0 / (before + 1)).max(Self::AGAIN);
+                    // The last of them note whom it calls.
+                    let noted = calls.checked_sub(self.last_look());
+                    if noted.is_none() {
+                        prepared.record_calls(loaded.bytecode());
+                    }
+                    heat.count.set(1 + self.machine_threshold.0 - noted.unwrap_or(calls));
+                    return heat.seen.set(heat.count.get());
+                }
                 let early = if self.lasts(loaded) { self.machine_threshold.0 / 2 } else { 0 };
                 heat.count.set(1 + self.last_look() + early);
                 return heat.seen.set(heat.count.get());
             }
-        } else if let Some(left) = self.patience.get().checked_sub(1).filter(|_| heat.waits.get() < Self::ENOUGH && !self.lasts(loaded)) {
+        } else if let Some(left) = self.patience.get().checked_sub(1).filter(|_| heat.waits.get() < Self::ENOUGH && !self.lasts(loaded) && !heat.again.get() && !heat.found.get()) {
             let observe = self.busy_loop(prepared) && self.shelf_of(loaded).is_none();
             if observe && prepared.calls.get().is_none() && loaded.bytecode().insns.iter().any(ExecutionData::is_call) {
                 // Gather the same feedback as an ordinary first job, while
@@ -2194,6 +2321,20 @@ impl Executor<'_> {
                 return heat.count.set(self.machine_threshold.0 - self.last_look());
             }
             if !observe || !self.steady_calls(prepared) {
+                // The pages after this one need not wait as long.
+                if heat.waits.get() == 0
+                    && self.debug.is_none()
+                    && let Some(later) = loaded.script().and_then(|script| script.later.as_ref())
+                {
+                    if prepared.calls.get().is_none() {
+                        prepared.record_calls(loaded.bytecode());
+                        return heat.count.set(self.machine_threshold.0 - self.last_look());
+                    }
+                    if let Some(tier) = &self.wasm_tier {
+                        heat.ahead.set(true);
+                        tier.script_later(MachineJob::ahead(Source::new(self, loaded, prepared, None), Arc::clone(later)));
+                    }
+                }
                 heat.count.set(0);
                 heat.waits.set(heat.waits.get() + 1);
                 return self.patience.set(left);
@@ -2237,8 +2378,11 @@ impl Executor<'_> {
         let sites = heat.all.borrow().iter().flat_map(|m| m.get()).flatten().map(|m| m.sites.len()).sum();
         /// A function that was compiled so often is one for which little stays as it was.
         const VERSIONS: usize = 32;
-        // Of a page's script only the first machine code is kept, and what comes after it is made for this page.
-        let shelf = self.shelf_of(loaded).filter(|shelf| shelf.lasts() || !heat.is_made());
+        // Of a page's script the first machine code is kept and, once the function was seen to run often, better code. What comes after that is made for
+        // this page. Unless this page runs instructions that none did before: the next one will too.
+        let more = heat.found.get() && prepared.unrun().count() != heat.unrun.get();
+        let shelf = self.shelf_of(loaded).filter(|shelf| shelf.lasts() || !heat.is_made() || !loaded.twin.get() && (!heat.better.get() || more));
+        heat.better.set(heat.better.get() || heat.is_made() && shelf.is_some());
         // What is kept would be wrong elsewhere.
         let trusts = TRUSTS.load(core::sync::atomic::Ordering::Relaxed) && shelf.is_none() && heat.all.borrow().len() < VERSIONS;
         let mut kept = trusts.then(crate::Relied::default);
@@ -2252,11 +2396,11 @@ impl Executor<'_> {
         // normal promotion path if the loop outlives this small first job.
         let early = simple && trusts && self.busy_loop(prepared) && self.steady_calls(prepared);
         let alone = simple && !early;
-        heat.simple.set(simple || first && shelf.is_some_and(|shelf| !shelf.lasts()));
+        heat.simple.set(simple || shelf.is_some_and(|shelf| !shelf.lasts()));
         heat.samples.set(0);
         if !alone {
             let limits = if early { (None, more.min(1), Some(64)) } else { (None, more, None) };
-            self.callees(&mut callees, &mut all, limits, (&loaded.bytecode().insns, prepared), kept.as_mut());
+            self.callees(&mut callees, &mut all, limits, (&loaded.bytecode().insns, prepared), kept.as_mut(), shelf);
         }
         let mut reaches = 0;
         let mut calls = (0, Vec::new());
@@ -2302,7 +2446,8 @@ impl Executor<'_> {
         heat.apart.set(false);
         heat.guesses.set(trusts);
         let (places, changes) = if source.guesses() { (core::ptr::from_ref(self.lookups.places()).expose_provenance(), Places::changes().expose_provenance()) } else { (0, 0) };
-        let job = MachineJob { shelf: shelf.cloned(), source, callees, sites, reaches, places, changes, calls, again: heat.is_made(), made: Arc::clone(&made) };
+        let later = loaded.script().filter(|_| shelf.is_none() && !heat.is_made() && !heat.ahead.get()).and_then(|script| script.later.clone());
+        let job = MachineJob { shelf: shelf.cloned(), later, source, callees, sites, reaches, places, changes, calls, again: heat.is_made(), made: Arc::clone(&made) };
         heat.stage.replace(match self.wasm_tier.as_ref().filter(|_| self.debug.is_none()) {
             Some(t) if t.script(job) => Stage::Asked(made),
             _ => Stage::Never,
@@ -2327,12 +2472,25 @@ impl Executor<'_> {
             }
             Some(None) => Stage::Never,
             Some(Some(machine)) => {
+                if !heat.all.borrow().is_empty() {
+                    heat.found.set(false);
+                }
+                counts::add(if heat.found.get() { &counts::FOUND_USED } else { &counts::MADE_USED });
                 let entries = machine.entries.iter().copied().chain(core::iter::repeat(Machine::NO_ENTRY));
                 for ((handler, entry), &w) in prepared.handlers.iter().zip(entries).zip(&loaded.bytecode().insns) {
                     if entry != Machine::NO_ENTRY {
                         handler.set(interp::HandlerIndex::MACHINE);
                     } else if handler.get() == interp::HandlerIndex::MACHINE {
                         handler.set(interp::HandlerIndex::of(w, prepared.records.get()));
+                    }
+                }
+                if !machine.local && heat.directs.get().is_null() {
+                    let calls: Arc<[Direct]> = Direct::all(loaded.bytecode()).map(|(pc, w)| Direct::new(pc, w)).collect();
+                    heat.directs.set(calls.as_ptr());
+                    if !calls.is_empty() {
+                        self.callees.directs.set(self.callees.directs.get() + calls.len());
+                        self.callees.calls.borrow_mut().push(Arc::clone(&calls));
+                        heat.calls.borrow_mut().push(calls);
                     }
                 }
                 heat.enter.set(Some(machine.enter));
@@ -2449,8 +2607,27 @@ impl Executor<'_> {
         /// Has the interpreter run instruction `pc`, of operation `OP`, for machine code.
         fn machine_step[const OP: u16](ctx: *mut MachineCtx, pc: u32) -> u32 {
             // SAFETY: the machine code's.
-            unsafe { Self::for_machine(ctx, pc, const { interp::turns(OP) }, |exe, a, st, loaded, prepared, w, budget| exe.step_op::<OP, false>(a, st, loaded, prepared, w, budget)) }
+            unsafe {
+                Self::for_machine(ctx, pc, const { interp::turns(OP) }, |exe, a, st, loaded, prepared, w, budget| {
+                    if const { OP == Op::GetKeyed.code() } && let Some(done) = Self::get_listed(a, st, w) {
+                        return done;
+                    }
+                    exe.step_op::<OP, false>(a, st, loaded, prepared, w, budget)
+                })
+            }
         }
+    }
+
+    /// Does `w`, a [`Op::GetKeyed`], if it is for the element at an index of an object of the embedder's, such as a list of elements of a page.
+    #[inline]
+    fn get_listed<'scope>(a: &mut Scope<'scope, '_>, st: &mut State<'scope>, w: Insn) -> Option<Result<Flow<'scope>, Error>> {
+        let base = st.f().base;
+        let (o, key) = (st.regs[base + usize::from(w.a())].as_object()?, st.regs[base + usize::from(w.b())].as_number()?);
+        let got = a.get_listed(o, key)?;
+        Some(got.map(|v| {
+            st.regs[base + usize::from(w.d())] = v;
+            Flow::Next
+        }))
     }
 
     /// As [`Self::for_machine`] for what may call a function: gives its machine code, for [`MachineCtx::number`], if it has some.
@@ -2667,7 +2844,10 @@ impl Executor<'_> {
     fn without_call<'scope>(&self, a: &Scope<'scope, '_>, o: JsObject<'scope>, getter: JsObject<'scope>) -> u64 {
         let v = match getter.native() {
             Some(native) => native.reads.of(o).map(Into::into),
-            None => self.lookups.constant(a.mc.generation(), o, getter).or_else(|| self.given(a, getter, o)),
+            None => match getter.quiet() {
+                Some(_) => Self::quietly(a, getter, o),
+                None => self.lookups.constant(a.mc.generation(), o, getter).or_else(|| self.given(a, getter, o)),
+            },
         };
         v.map_or(ValueBits::UNINIT, j8framework::Value::bits)
     }
@@ -2987,6 +3167,13 @@ impl Executor<'_> {
             unsafe {
                 if x & Helpers::IN_PLACE != 0 {
                     let (base, [getter, of]) = Self::callee(&*ctx, registers as usize);
+                    if let (Some(getter), Some(o)) = (getter.as_object(), of.as_object())
+                        && let Some(v) = Self::quietly(&*(*ctx).a.cast::<Scope<'_, '_>>(), getter, o)
+                    {
+                        let frame = (*ctx).state().f_mut();
+                        (frame.insn, frame.pc) = (pc as usize, pc as usize + 1);
+                        return Self::native_done(&mut *ctx, pc as usize, Ok(v), base + ret as usize);
+                    }
                     if let Some(getter) = getter.as_object()
                         && let Some((f, _)) = getter.native_closure()
                         && let Some(status) = Self::ask_native(ctx, pc, (f, getter), of, base + ret as usize)
@@ -3686,4 +3873,3 @@ impl CacheLayout {
         ic::Ic::place(slot, above, false) ^ ic::Ic::place(0, 0, false)
     }
 }
-

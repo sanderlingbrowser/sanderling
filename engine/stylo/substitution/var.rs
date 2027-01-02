@@ -5,6 +5,7 @@
 //! The `var()` arbitrary substitution function.
 //! https://drafts.csswg.org/css-variables-2/#funcdef-var
 
+use super::dashed::Running;
 use super::{
     ArbitraryDeclarationValue, ParsedArgument, Substitution, SubstitutionArgument,
     SubstitutionParserContext, SubstitutionReplacementContext, parse_optional_fallback,
@@ -83,15 +84,23 @@ impl VarFunction {
             // may not have gotten to this variable yet).
             Some(v) => match v.as_universal() {
                 Some(u) if u.has_references() => {
-                    if context.seen.contains(name) {
+                    if let Some(at) = context.seen.iter().position(|seen| seen == name) {
+                        if context.in_function {
+                            let SubstitutionReplacementContext { seen, cyclic, .. } = context;
+                            cyclic.extend(seen[at..].iter().cloned());
+                        }
                         // Cycle: the primary is guaranteed-invalid, so fall through to the
                         // fallback (if any), like any other invalid primary.
                         None
                     } else {
+                        let _running = Running::enter(usize::MAX)?;
                         context.seen.push(name.clone());
                         let result =
                             context.substitute_variable_value(u, /* attr_taint */ None);
                         context.seen.pop();
+                        if context.cyclic.contains(name) {
+                            return None;
+                        }
                         match result {
                             Ok(mut substitution) => {
                                 substitution.attr_tainted |= v.attr_tainted;

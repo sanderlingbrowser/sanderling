@@ -1,14 +1,17 @@
 //! From a key to an installed update, and everything that must not be installed.
 
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 
 use minisign::{KeyAlgorithm, KeyPair, SecretKey};
 use mzstd::Compressor;
 use sanderling_release::{Urgency, announce, make_key, pack, sign};
-use sanderling_updater::announcement::{Announcement, SYSTEM, Source};
+use sanderling_updater::announcement::{Announcement, FOR_ARM, Package, SYSTEM, Source};
 use sanderling_updater::install::{Installation, unpack};
-use sanderling_updater::{LAUNCHER, PROGRAM, PublicKey, bundle};
+use sanderling_updater::{LAUNCHER, PROGRAM, PublicKey};
 use semver::Version;
 use tar::{Builder, EntryType, Header};
 
@@ -147,6 +150,33 @@ fn only_our_signature_counts() {
         )
         .is_err()
     );
+}
+
+/// The version for x64 takes the package for ARM on a computer with such a processor, and its own if there is none.
+#[test]
+fn moves_to_arm() {
+    let folder = Folder::new("arm");
+    let installation = Installation::new(folder.join("installed"));
+    let package = |name: &str| Package {
+        url: format!("https://example.com/{name}"),
+        size: 1,
+        sha256: "0".repeat(64),
+    };
+    let mut packages: BTreeMap<_, _> = [FOR_ARM, SYSTEM]
+        .map(|name| (name.to_owned(), package(name)))
+        .into();
+    let own = package(SYSTEM);
+    assert_eq!(installation.package_on(&packages, false), Some(&own));
+    assert_eq!(
+        installation.package_on(&packages, true),
+        Some(&package(FOR_ARM))
+    );
+    if SYSTEM != FOR_ARM {
+        packages.remove(FOR_ARM);
+        assert_eq!(installation.package_on(&packages, true), Some(&own));
+    }
+    packages.clear();
+    assert_eq!(installation.package_on(&packages, true), None);
 }
 
 #[test]
@@ -332,29 +362,170 @@ fn nothing_leaves_the_folder() {
     assert!(!folder.join("a/out").exists());
 }
 
-#[test]
-fn replaces_bundles() {
-    let folder = Folder::new("bundle");
-    let make = |root: &Path, text: &str| {
-        let programs = root.join("Sanderling.app/Contents/MacOS");
-        fs::create_dir_all(&programs).unwrap();
-        fs::write(programs.join("sanderling"), text).unwrap();
-    };
-    make(&folder.join("Applications"), "old");
-    make(&folder.join("new"), "new");
-    let package = folder.join("new.tar.zst");
-    pack(&folder.join("new"), &package).unwrap();
-    let content = fs::read(package).unwrap();
+/// Programs that say which version they are, as the browser does.
+#[cfg(unix)]
+fn write_program(file: &Path, version: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, format!("#!/bin/sh\necho Sanderling {version}\n")).unwrap();
+    fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+}
 
-    let program = folder.join("Applications/Sanderling.app/Contents/MacOS/sanderling");
-    let bundle = bundle::of(&program).unwrap();
-    assert!(bundle::of(&folder.join("a/b/c/sanderling")).is_none());
-    assert!(bundle::replace(&bundle, &content[..content.len() / 2]).is_err());
-    assert_eq!(fs::read_to_string(&program).unwrap(), "old");
-    bundle::replace(&bundle, content.as_slice()).unwrap();
-    assert_eq!(fs::read_to_string(&program).unwrap(), "new");
+#[cfg(unix)]
+fn runs(file: &Path) -> String {
+    let output = std::process::Command::new(file).output().unwrap();
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+#[cfg(unix)]
+fn only_file(folder: &Path) -> bool {
+    fs::read_dir(folder).unwrap().count() == 1
+}
+
+#[test]
+#[cfg(unix)]
+fn updates_an_appimage() {
+    let folder = Folder::new("appimage");
+    // Whatever name the user has given it.
+    let file = folder.join("apps/My browser.AppImage");
+    write_program(&file, "1.0.0");
+    let next = |version: &str| {
+        let next = folder.join("new.AppImage");
+        write_program(&next, version);
+        fs::read(next).unwrap()
+    };
+    let copy = Installation::of_appimage(file.clone(), &folder.join("data"));
+    assert!(copy.is_replaceable());
+    assert_eq!(copy.begin(&v("1.0.0")).unwrap(), None);
+    assert!(copy.wants(&v("1.1.0")));
+
+    // One that does not run here, or is not what it should be, changes nothing.
+    assert!(copy.install(&v("1.1.0"), &b"no program"[..]).is_err());
+    assert!(copy.install(&v("1.1.0"), next("1.0.5").as_slice()).is_err());
+    assert_eq!(runs(&file), "Sanderling 1.0.0");
+    assert!(only_file(&folder.join("apps")));
+    assert_eq!(copy.state().current, Some(v("1.0.0")));
+
+    copy.install(&v("1.1.0"), next("1.1.0").as_slice()).unwrap();
+    assert_eq!(runs(&file), "Sanderling 1.1.0");
+    assert!(copy.is_there(&v("1.1.0")));
+    // The old one still runs, and ends.
+    copy.has_started(&v("1.0.0")).unwrap();
+    assert!(!copy.state().is_proven);
+
+    // It works.
+    assert_eq!(copy.begin(&v("1.1.0")).unwrap(), None);
+    copy.has_started(&v("1.1.0")).unwrap();
+    assert!(!copy.root().join("previous").exists());
+    assert!(only_file(&folder.join("apps")));
+
+    // This one does not.
+    copy.install(&v("1.2.0"), next("1.2.0").as_slice()).unwrap();
+    for _ in 0..3 {
+        assert_eq!(copy.begin(&v("1.2.0")).unwrap(), None);
+    }
+    let program = copy.begin(&v("1.2.0")).unwrap().unwrap();
+    assert_eq!(runs(&program), "Sanderling 1.1.0");
+    assert_eq!(program, fs::canonicalize(&file).unwrap());
+    assert_eq!(copy.begin(&v("1.1.0")).unwrap(), None);
+    assert!(!copy.wants(&v("1.2.0")));
+    assert!(copy.wants(&v("1.3.0")));
+    copy.has_started(&v("1.1.0")).unwrap();
+    assert!(only_file(&folder.join("apps")));
+
+    // Somebody downloads one and puts it there.
+    write_program(&file, "2.0.0");
+    assert_eq!(copy.begin(&v("2.0.0")).unwrap(), None);
+    assert_eq!(copy.state().current, Some(v("2.0.0")));
+    assert!(copy.state().is_proven);
+}
+
+#[test]
+#[cfg(unix)]
+fn never_goes_back_to_an_unsafe_appimage() {
+    let folder = Folder::new("unsafe-appimage");
+    let file = folder.join("apps/browser");
+    write_program(&file, "1.0.0");
+    let copy = Installation::of_appimage(file.clone(), &folder.join("data"));
+    copy.begin(&v("1.0.0")).unwrap();
+    let new = folder.join("new");
+    write_program(&new, "1.1.0");
+    copy.install(&v("1.1.0"), fs::File::open(new).unwrap())
+        .unwrap();
+    let news = Announcement {
+        product: "sanderling".into(),
+        channel: "preview".into(),
+        version: v("1.1.0"),
+        is_urgent: true,
+        oldest_safe: v("1.1.0"),
+        expires: u64::MAX,
+        packages: Default::default(),
+    };
+    copy.has_read(&news).unwrap();
+    for _ in 0..6 {
+        assert_eq!(copy.begin(&v("1.1.0")).unwrap(), None);
+    }
+    assert_eq!(runs(&file), "Sanderling 1.1.0");
+}
+
+/// Only on Linux, as macOS wants a signature.
+#[test]
+#[cfg(target_os = "linux")]
+fn updates_an_app() {
+    const INSIDE: &str = "Contents/MacOS/sanderling";
+    let folder = Folder::new("app");
+    let bundle = folder.join("Applications/Sanderling.app");
+    write_program(&bundle.join(INSIDE), "1.0.0");
     assert_eq!(
-        fs::read_dir(folder.join("Applications")).unwrap().count(),
-        1
+        sanderling_updater::whole::bundle(&bundle.join(INSIDE)),
+        Some(bundle.clone())
     );
+    assert_eq!(
+        sanderling_updater::whole::bundle(&folder.join("a/b/c/sanderling")),
+        None
+    );
+    let package = |version: &str| {
+        let files = folder.join(&format!("files-{version}"));
+        write_program(&files.join("Sanderling.app").join(INSIDE), version);
+        let package = folder.join("new.tar.zst");
+        pack(&files, &package).unwrap();
+        fs::read(package).unwrap()
+    };
+    let copy = Installation::of_bundle(bundle.clone(), &folder.join("data"));
+    assert_eq!(copy.begin(&v("1.0.0")).unwrap(), None);
+    let running = copy.hold(&v("1.0.0")).unwrap();
+
+    let new = package("1.1.0");
+    assert!(copy.install(&v("1.1.0"), &new[..new.len() / 2]).is_err());
+    assert!(!copy.is_there(&v("1.1.0")));
+    copy.install(&v("1.1.0"), new.as_slice()).unwrap();
+    assert!(copy.is_there(&v("1.1.0")));
+    // It waits for the browser to end.
+    assert!(!copy.apply().unwrap());
+    assert_eq!(runs(&bundle.join(INSIDE)), "Sanderling 1.0.0");
+    copy.has_started(&v("1.0.0")).unwrap();
+    drop(running);
+    assert!(copy.apply().unwrap());
+    assert!(!copy.apply().unwrap());
+    assert_eq!(runs(&bundle.join(INSIDE)), "Sanderling 1.1.0");
+    assert_eq!(copy.begin(&v("1.1.0")).unwrap(), None);
+    copy.has_started(&v("1.1.0")).unwrap();
+    assert!(!copy.root().join("previous").exists());
+
+    // The browser was killed, so the next start puts it in place.
+    copy.install(&v("1.2.0"), package("1.2.0").as_slice())
+        .unwrap();
+    let program = copy.begin(&v("1.1.0")).unwrap().unwrap();
+    assert_eq!(runs(&program), "Sanderling 1.2.0");
+    // And that one does not work.
+    for _ in 0..3 {
+        assert_eq!(copy.begin(&v("1.2.0")).unwrap(), None);
+    }
+    let program = copy.begin(&v("1.2.0")).unwrap().unwrap();
+    assert_eq!(runs(&program), "Sanderling 1.1.0");
+    assert_eq!(copy.begin(&v("1.1.0")).unwrap(), None);
+    assert!(!copy.wants(&v("1.2.0")));
+    copy.has_started(&v("1.1.0")).unwrap();
+    assert!(only_file(&folder.join("Applications")));
+    assert!(!copy.root().join("failed").exists());
 }

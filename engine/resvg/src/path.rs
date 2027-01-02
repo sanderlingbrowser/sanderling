@@ -7,6 +7,7 @@ pub fn render(
     path: &usvg::Path,
     blend_mode: tiny_skia::BlendMode,
     ctx: &Context,
+    clip_rect: Option<tiny_skia::IntRect>,
     transform: tiny_skia::Transform,
     pixmap: &mut tiny_skia::PixmapMut,
 ) {
@@ -15,11 +16,11 @@ pub fn render(
     }
 
     if path.paint_order() == usvg::PaintOrder::FillAndStroke {
-        fill_path(path, blend_mode, ctx, transform, pixmap);
-        stroke_path(path, blend_mode, ctx, transform, pixmap);
+        fill_path_clipped(path, blend_mode, ctx, clip_rect, transform, pixmap);
+        stroke_path_clipped(path, blend_mode, ctx, clip_rect, transform, pixmap);
     } else {
-        stroke_path(path, blend_mode, ctx, transform, pixmap);
-        fill_path(path, blend_mode, ctx, transform, pixmap);
+        stroke_path_clipped(path, blend_mode, ctx, clip_rect, transform, pixmap);
+        fill_path_clipped(path, blend_mode, ctx, clip_rect, transform, pixmap);
     }
 }
 
@@ -27,6 +28,17 @@ pub fn fill_path(
     path: &usvg::Path,
     blend_mode: tiny_skia::BlendMode,
     ctx: &Context,
+    transform: tiny_skia::Transform,
+    pixmap: &mut tiny_skia::PixmapMut,
+) -> Option<()> {
+    fill_path_clipped(path, blend_mode, ctx, None, transform, pixmap)
+}
+
+fn fill_path_clipped(
+    path: &usvg::Path,
+    blend_mode: tiny_skia::BlendMode,
+    ctx: &Context,
+    clip_rect: Option<tiny_skia::IntRect>,
     transform: tiny_skia::Transform,
     pixmap: &mut tiny_skia::PixmapMut,
 ) -> Option<()> {
@@ -70,14 +82,15 @@ pub fn fill_path(
     paint.anti_alias = path.rendering_mode().use_shape_antialiasing();
     paint.blend_mode = blend_mode;
 
-    pixmap.fill_path(path.data(), &paint, rule, transform, None);
+    pixmap.fill_path_clipped(path.data(), &paint, rule, transform, None, clip_rect);
     Some(())
 }
 
-fn stroke_path(
+fn stroke_path_clipped(
     path: &usvg::Path,
     blend_mode: tiny_skia::BlendMode,
     ctx: &Context,
+    clip_rect: Option<tiny_skia::IntRect>,
     transform: tiny_skia::Transform,
     pixmap: &mut tiny_skia::PixmapMut,
 ) -> Option<()> {
@@ -110,7 +123,14 @@ fn stroke_path(
     paint.anti_alias = path.rendering_mode().use_shape_antialiasing();
     paint.blend_mode = blend_mode;
 
-    pixmap.stroke_path(path.data(), &paint, &stroke.to_tiny_skia(), transform, None);
+    pixmap.stroke_path_clipped(
+        path.data(),
+        &paint,
+        &stroke.to_tiny_skia(),
+        transform,
+        None,
+        clip_rect,
+    );
 
     Some(())
 }

@@ -23,7 +23,7 @@ use std::{
     ops::{Deref, DerefMut, RangeFrom},
     os::windows::io::AsRawHandle,
     ptr, slice,
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
     thread,
     time::Duration,
 };
@@ -64,6 +64,7 @@ use windows::{
 
 mod aliased_cell;
 mod exchange;
+use self::exchange::Kind;
 
 pub(crate) use self::exchange::join;
 pub use self::exchange::Link;
@@ -276,6 +277,18 @@ struct Attachments {
     big_data: Option<Vec<u8>>,
 }
 
+/// Otherwise nobody would learn that something never arrives. Not more often than this, as a process
+/// that has been taken over can send as many as it likes.
+fn tell_of_lost_message(error: &WinIpcError) {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static LOST: AtomicU32 = AtomicU32::new(0);
+    if LOST.fetch_add(1, Ordering::Relaxed) < 5 {
+        let _ = writeln!(std::io::stderr(), "A message from another process was lost: {error}");
+    }
+}
+
 impl OutOfBandMessage {
     fn redeem(self) -> Result<Attachments, WinIpcError> {
         let (handles, from_content) = exchange::redeem(self.ticket)?;
@@ -287,9 +300,16 @@ impl OutOfBandMessage {
         }
         let mut handles = handles.into_iter();
         let channels: Vec<_> = handles.by_ref().take(self.channels as usize).collect();
-        if !channels.iter().all(exchange::is_pipe) {
-            return Err(WinIpcError::BadMessage);
-        }
+        // Something of the system may be in place of a channel, see `crate::ipc::SystemHandle`. It
+        // cannot be used as one. Files and the like are never sent.
+        let channels = channels
+            .into_iter()
+            .map(|handle| match exchange::kind(&handle) {
+                Kind::Pipe => Ok((handle, true)),
+                Kind::System => Ok((handle, false)),
+                Kind::Other => Err(WinIpcError::BadMessage),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let mut shmems = Vec::with_capacity(self.shmem_sizes.len());
         for size in self.shmem_sizes {
             let handle = handles.next().ok_or(WinIpcError::BadMessage)?;
@@ -306,7 +326,10 @@ impl OutOfBandMessage {
         };
         Ok(Attachments {
             // Last, because these must not be dropped unused.
-            channels: channels.into_iter().map(OsOpaqueIpcChannel::new).collect(),
+            channels: channels
+                .into_iter()
+                .map(|(handle, is_pipe)| OsOpaqueIpcChannel { handle, is_pipe })
+                .collect(),
             shmems,
             big_data,
         })
@@ -976,8 +999,9 @@ impl MessageReader {
     /// use the same channel, so one that has been taken over must not be able to end it.
     fn get_good_message(&mut self) -> Option<IpcMessage> {
         loop {
-            if let Ok(message) = self.get_message() {
-                return message;
+            match self.get_message() {
+                Ok(message) => return message,
+                Err(error) => tell_of_lost_message(&error),
             }
         }
     }
@@ -1249,15 +1273,13 @@ impl OsIpcReceiver {
 
 }
 
-#[derive(Debug)]
+/// Sanderling: copies share the handle, as they do on other systems. Each had one of its own, and
+/// some things of which a page has thousands hold a copy.
+#[derive(Clone, Debug)]
 pub struct OsIpcSender {
-    handle: WinHandle,
-}
-
-impl Clone for OsIpcSender {
-    fn clone(&self) -> OsIpcSender {
-        OsIpcSender::from_handle(dup_handle(&self.handle).unwrap())
-    }
+    handle: Arc<WinHandle>,
+    /// Otherwise it is something of the system on its way, and nothing is ever written to it.
+    is_pipe: bool,
 }
 
 impl OsIpcSender {
@@ -1271,7 +1293,31 @@ impl OsIpcSender {
     }
 
     fn from_handle(handle: WinHandle) -> OsIpcSender {
-        OsIpcSender { handle }
+        OsIpcSender {
+            handle: Arc::new(handle),
+            is_pipe: true,
+        }
+    }
+
+    pub(crate) fn from_owned(handle: std::os::windows::io::OwnedHandle) -> OsIpcSender {
+        let handle = std::os::windows::io::IntoRawHandle::into_raw_handle(handle);
+        OsIpcSender {
+            handle: Arc::new(WinHandle::new(HANDLE(handle))),
+            is_pipe: false,
+        }
+    }
+
+    /// None for a channel.
+    pub(crate) fn to_owned_handle(self) -> Option<std::os::windows::io::OwnedHandle> {
+        if self.is_pipe || !self.handle.is_valid() {
+            return None;
+        }
+        let handle = match Arc::try_unwrap(self.handle) {
+            Ok(handle) => handle,
+            Err(shared) => dup_handle(&shared).ok()?,
+        };
+        // SAFETY: it is open, and nothing else has it.
+        Some(unsafe { std::os::windows::io::FromRawHandle::from_raw_handle(handle.into_raw().0) })
     }
 
     /// Connect to a pipe server.
@@ -1311,6 +1357,9 @@ impl OsIpcSender {
         // just by upping the header to be 2x u64 if we really want
         // to.
         assert!(data.len() <= u32::MAX as usize);
+        if !self.is_pipe {
+            return Err(WinIpcError::BadMessage);
+        }
 
         let mut handles = Vec::with_capacity(ports.len() + shared_memory_regions.len() + 1);
         let mut oob = OutOfBandMessage {
@@ -1325,7 +1374,10 @@ impl OsIpcSender {
         };
         for port in ports {
             handles.push(match port {
-                OsIpcChannel::Sender(sender) => sender.handle,
+                OsIpcChannel::Sender(sender) => match Arc::try_unwrap(sender.handle) {
+                    Ok(handle) => handle,
+                    Err(shared) => dup_handle(&shared)?,
+                },
                 OsIpcChannel::Receiver(receiver) => receiver.into_handle()?,
             });
         }
@@ -2070,6 +2122,7 @@ pub enum OsIpcChannel {
 #[derive(Debug)]
 pub struct OsOpaqueIpcChannel {
     handle: WinHandle,
+    is_pipe: bool,
 }
 
 impl Drop for OsOpaqueIpcChannel {
@@ -2084,16 +2137,22 @@ impl Drop for OsOpaqueIpcChannel {
 }
 
 impl OsOpaqueIpcChannel {
-    fn new(handle: WinHandle) -> OsOpaqueIpcChannel {
-        OsOpaqueIpcChannel { handle }
-    }
-
     pub fn to_receiver(&mut self) -> OsIpcReceiver {
-        OsIpcReceiver::from_handle(self.handle.take())
+        let handle = self.handle.take();
+        if !self.is_pipe {
+            // Whoever sent this has made it up. Nothing comes from there.
+            drop(handle);
+            let (_, receiver) = channel().expect("a new channel");
+            return receiver;
+        }
+        OsIpcReceiver::from_handle(handle)
     }
 
     pub fn to_sender(&mut self) -> OsIpcSender {
-        OsIpcSender::from_handle(self.handle.take())
+        OsIpcSender {
+            handle: Arc::new(self.handle.take()),
+            is_pipe: self.is_pipe,
+        }
     }
 }
 

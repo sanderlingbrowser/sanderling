@@ -126,6 +126,12 @@ impl RouterProxy {
         );
     }
 
+    /// Whether the router has ended or is about to. Then a closed channel says nothing about the
+    /// process on the other side.
+    pub fn is_shut_down(&self) -> bool {
+        self.comm.lock().unwrap().shutdown
+    }
+
     /// Send a shutdown message to the router containing a ACK sender,
     /// send a wakeup message to the router, and block on the ACK.
     /// Calling it is idempotent,

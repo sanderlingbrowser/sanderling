@@ -19,7 +19,7 @@ use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::fetch::fetch_controller::FetchController;
 use net_traits::request::{
     CorsSettings, CredentialsMode, Destination, Referrer, Request as NetTraitsRequest,
-    RequestBuilder, RequestId, RequestMode, ServiceWorkersMode,
+    RedirectMode, RequestBuilder, RequestId, RequestMode, ServiceWorkersMode,
 };
 use net_traits::{
     CoreResourceMsg, CoreResourceThread, ExposedMetadata, FetchChannels, FetchMetadata,
@@ -255,11 +255,20 @@ impl FetchGroup {
             url: deferred_fetch.request.url(),
         };
         let task_source = global.task_manager().networking_task_source().to_sendable();
+        let request = request_init_from_request(deferred_fetch.request.clone(), global);
+        let id = request.id;
+        // Changed for Sanderling: these have a quota of their own, which is larger. All of them go
+        // out at once when the page ends, so those of one page would not fit into the 64 KiB that
+        // the network code allows for other requests that outlive it. As in Chrome, they are not
+        // counted there. They still go on without the page.
         self.fetch(
-            request_init_from_request(deferred_fetch.request.clone(), global),
+            request.keep_alive(false),
             NetworkListener::new(fetch_later_listener, task_source),
             None, /* state */
         );
+        if let Some(controller) = self.fetch_controller(&id) {
+            controller.set_keep_alive();
+        }
         // Step 4 is handled by caller
     }
 
@@ -292,11 +301,13 @@ fn request_init_from_request(request: NetTraitsRequest, global: &GlobalScope) ->
     .cryptographic_nonce_metadata(request.cryptographic_nonce_metadata)
     .parser_metadata(request.parser_metadata)
     .initiator(request.initiator)
+    .keep_alive(request.keep_alive)
     .client(global.request_client(None))
     .response_tainting(request.response_tainting);
     builder.id = request.id;
     builder.reload_navigation = request.reload_navigation;
     builder.history_navigation = request.history_navigation;
+    builder.passed_on = request.passed_on;
     builder
 }
 
@@ -392,6 +403,12 @@ pub(crate) fn Fetch(
     //         service-workers mode to "none".
     if global.is::<ServiceWorkerGlobalScope>() {
         request_builder.service_workers_mode = ServiceWorkersMode::None;
+        // Sanderling: this is `fetch(event.request)` for a page that loads. The browser does not
+        // let workers navigate. All that matters of it is that the page follows redirects itself.
+        if request_builder.mode == RequestMode::Navigate {
+            request_builder.mode = RequestMode::SameOrigin;
+            request_builder.redirect_mode = RedirectMode::Manual;
+        }
     }
 
     // Step 8. Let relevantRealm be this’s relevant realm.
@@ -542,7 +559,7 @@ pub(crate) fn FetchLater(
     }
     // Step 11. If the available deferred-fetch quota given request’s client and request’s URL’s
     // origin is less than request’s total request length, then throw a "QuotaExceededError" DOMException.
-    let quota = document.available_deferred_fetch_quota(request.url().origin());
+    let quota = document.available_deferred_fetch_quota(Some(&request.url().origin()));
     let requested = request.total_request_length() as isize;
     if quota < requested {
         return Err(Error::QuotaExceeded {
@@ -685,12 +702,14 @@ impl FetchCallState {
                         fill_headers_with_metadata(cx, &self.response, m);
                         self.response.set_type(cx, DOMResponseType::Cors);
                     },
-                    FilteredMetadata::Opaque => {
+                    FilteredMetadata::Opaque { held } => {
                         self.response.set_type(cx, DOMResponseType::Opaque);
+                        self.response.set_held(held);
                     },
-                    FilteredMetadata::OpaqueRedirect(url) => {
+                    FilteredMetadata::OpaqueRedirect { url, held } => {
                         self.response.set_type(cx, DOMResponseType::Opaqueredirect);
                         self.response.set_final_url(url);
+                        self.response.set_held(held);
                     },
                 },
             },

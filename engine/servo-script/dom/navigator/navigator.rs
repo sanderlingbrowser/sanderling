@@ -14,6 +14,7 @@ use embedder_traits::{EmbedderMsg, ProtocolHandlerUpdateRegistration, RegisterOr
 use headers::HeaderMap;
 use http::header::{self, HeaderValue};
 use js::context::JSContext;
+use js::realm::CurrentRealm;
 use js::rust::MutableHandleValue;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::request::{
@@ -30,6 +31,7 @@ use servo_config::pref;
 use servo_url::ServoUrl;
 
 use crate::ScriptThread;
+use crate::dom::bindings::codegen::Bindings::EncryptedMediaBinding::MediaKeySystemConfiguration;
 use crate::dom::bindings::codegen::Bindings::NavigatorBinding::NavigatorMethods;
 #[cfg(feature = "gamepad")]
 use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::PermissionName;
@@ -49,16 +51,20 @@ use crate::dom::csp::{GlobalCspReporting, Violation};
 use crate::dom::gamepad::Gamepad;
 use crate::dom::geolocation::Geolocation;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::mediacapabilities::MediaCapabilities;
 use crate::dom::mediadevices::MediaDevices;
+use crate::dom::mediakeysystemaccess;
 use crate::dom::mediasession::MediaSession;
 use crate::dom::mimetypearray::MimeTypeArray;
 use crate::dom::navigatorinfo;
 use crate::dom::performance::performanceresourcetiming::InitiatorType;
 use crate::dom::permissions::Permissions;
 use crate::dom::pluginarray::PluginArray;
+use crate::dom::promise::RootedPromise;
 use crate::dom::serviceworkercontainer::ServiceWorkerContainer;
 use crate::dom::servointernals::ServoInternals;
 use crate::dom::storagemanager::StorageManager;
+use crate::dom::lockmanager::LockManager;
 use crate::dom::types::UserActivation;
 use crate::dom::wakelock::WakeLock;
 #[cfg(feature = "webgpu")]
@@ -125,6 +131,7 @@ pub(crate) struct Navigator {
     service_worker: MutNullableDom<ServiceWorkerContainer>,
     #[cfg(feature = "webxr")]
     xr: MutNullableDom<XRSystem>,
+    media_capabilities: MutNullableDom<MediaCapabilities>,
     mediadevices: MutNullableDom<MediaDevices>,
     geolocation: MutNullableDom<Geolocation>,
     /// <https://www.w3.org/TR/gamepad/#dfn-gamepads>
@@ -145,6 +152,13 @@ pub(crate) struct Navigator {
 }
 
 impl Navigator {
+    /// Added for Sanderling: `None` if the page has not used it.
+    pub(crate) fn existing_service_worker_container(
+        &self,
+    ) -> Option<DomRoot<ServiceWorkerContainer>> {
+        self.service_worker.get()
+    }
+
     fn new_inherited() -> Navigator {
         Navigator {
             reflector_: Reflector::new(),
@@ -156,6 +170,7 @@ impl Navigator {
             service_worker: Default::default(),
             #[cfg(feature = "webxr")]
             xr: Default::default(),
+            media_capabilities: Default::default(),
             mediadevices: Default::default(),
             geolocation: Default::default(),
             #[cfg(feature = "gamepad")]
@@ -181,6 +196,10 @@ impl Navigator {
     #[cfg(feature = "webxr")]
     pub(crate) fn xr(&self) -> Option<DomRoot<XRSystem>> {
         self.xr.get()
+    }
+
+    pub(crate) fn devices(&self, cx: &mut JSContext) -> DomRoot<MediaDevices> {
+        self.MediaDevices(cx)
     }
 
     /// The `Geolocation` object, if `navigator.geolocation` was ever accessed.
@@ -346,6 +365,11 @@ impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
         navigatorinfo::Platform()
     }
 
+    /// <https://w3c.github.io/gpc/#javascript-property-to-detect-preference>
+    fn GlobalPrivacyControl(&self) -> bool {
+        self.global().privacy_control()
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-navigator-useragent>
     fn UserAgent(&self) -> DOMString {
         navigatorinfo::UserAgent(&pref!(user_agent))
@@ -409,13 +433,24 @@ impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-navigator-pdfviewerenabled>
     fn PdfViewerEnabled(&self) -> bool {
-        false
+        true
     }
 
     /// <https://w3c.github.io/ServiceWorker/#navigator-service-worker-attribute>
-    fn ServiceWorker(&self, cx: &mut js::context::JSContext) -> DomRoot<ServiceWorkerContainer> {
-        self.service_worker
-            .or_init(|| ServiceWorkerContainer::new(cx, &self.global()))
+    fn GetServiceWorker(
+        &self,
+        cx: &mut js::context::JSContext,
+    ) -> Fallible<DomRoot<ServiceWorkerContainer>> {
+        // Sanderling: a page of an opaque origin, such as one in a sandbox, cannot have any.
+        let global = self.global();
+        if !global.origin().is_tuple() {
+            return Err(Error::Security(Some(
+                "The page has no origin of its own".into(),
+            )));
+        }
+        Ok(self
+            .service_worker
+            .or_init(|| ServiceWorkerContainer::new(cx, global.as_window())))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-navigator-cookieenabled>
@@ -487,6 +522,23 @@ impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
             .or_init(|| XRSystem::new(cx, self.global().as_window()))
     }
 
+    /// <https://w3c.github.io/media-capabilities/#dom-navigator-mediacapabilities>
+    fn MediaCapabilities(&self, cx: &mut JSContext) -> DomRoot<MediaCapabilities> {
+        self.media_capabilities
+            .or_init(|| MediaCapabilities::new(cx, &self.global()))
+    }
+
+    /// <https://w3c.github.io/encrypted-media/#dom-navigator-requestmediakeysystemaccess>
+    fn RequestMediaKeySystemAccess(
+        &self,
+        cx: &mut CurrentRealm,
+        key_system: DOMString,
+        configurations: Vec<MediaKeySystemConfiguration>,
+    ) -> RootedPromise {
+        let global = self.global();
+        mediakeysystemaccess::request(cx, global.as_window(), key_system, configurations)
+    }
+
     /// <https://w3c.github.io/mediacapture-main/#dom-navigator-mediadevices>
     fn MediaDevices(&self, cx: &mut JSContext) -> DomRoot<MediaDevices> {
         self.mediadevices
@@ -524,6 +576,11 @@ impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
     fn Clipboard(&self, cx: &mut js::context::JSContext) -> DomRoot<Clipboard> {
         self.clipboard
             .or_init(|| Clipboard::new(cx, &self.global()))
+    }
+
+    /// <https://w3c.github.io/web-locks/#dom-navigatorlocks-locks>
+    fn Locks(&self, cx: &mut JSContext) -> DomRoot<LockManager> {
+        self.global().ensure_lock_manager(cx)
     }
 
     /// <https://storage.spec.whatwg.org/#api>
@@ -598,7 +655,7 @@ impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
         }
         // Step 7.1. Let req be a new request, initialized as follows:
         let request = RequestBuilder::new(
-            None,
+            global.webview_id(),
             UrlWithBlobClaim::for_url(url.clone()).expect("blob URLs were checked earlier"),
             global.get_referrer(),
         )

@@ -10,6 +10,7 @@ use std::vec::Vec;
 use app_units::Au;
 use euclid::default::Point2D;
 use euclid::num::Zero;
+use icu_properties::props::{EnumeratedProperty, GeneralCategory};
 use itertools::Either;
 use log::{debug, error};
 use malloc_size_of_derive::MallocSizeOf;
@@ -282,6 +283,8 @@ impl ShapedText {
         };
 
         let mut previous_character_offset = None;
+        // Sanderling: the letter spacing that the last glyph has.
+        let mut last_letter_spacing = Au::zero();
         let mut glyph_store = ShapedText::new(shaped_glyph_data.len(), shaped_run_is_rtl);
         if shaped_glyph_data.len() == 0 {
             return glyph_store;
@@ -295,7 +298,8 @@ impl ShapedText {
             if let Some(previous_character_offset) = previous_character_offset &&
                 previous_character_offset == glyph_cluster
             {
-                glyph_store.add_glyph_for_current_character(&shaped_glyph, options);
+                shaped_glyph.advance += last_letter_spacing;
+                glyph_store.add_glyph_for_current_character(&shaped_glyph, last_letter_spacing);
                 continue;
             }
 
@@ -313,7 +317,18 @@ impl ShapedText {
                 return glyph_store;
             };
 
-            shaped_glyph.adjust_for_character(character, options);
+            // Sanderling: a combining mark is placed relative to the character before it, so the
+            // space comes after both. From right to left, the glyph of the mark comes first.
+            let mut letter_spacing = options.letter_spacing_for_character(character);
+            if letter_spacing != Au::zero() && is_combining_mark(character) {
+                if shaped_run_is_rtl {
+                    letter_spacing = Au::zero();
+                } else if last_letter_spacing != Au::zero() {
+                    glyph_store.reduce_last_advance(last_letter_spacing);
+                }
+            }
+            last_letter_spacing = letter_spacing;
+            shaped_glyph.adjust_for_character(character, letter_spacing, options);
 
             // If the we are working from the end of the string to the start and
             // characters were skipped to produce this glyph, they belong to this
@@ -372,6 +387,104 @@ impl ShapedText {
         self.glyphs.push(simple_glyph_entry)
     }
 
+    /// Added for Sanderling: the glyphs and their advance, if each stands for one character and
+    /// only the first one may be a word separator.
+    pub(crate) fn simple_glyphs(&self, starts_with_separator: bool) -> Option<(&[GlyphEntry], Au)> {
+        (self.detailed_glyphs.is_empty() &&
+            !self.is_rtl &&
+            !self.glyphs.is_empty() &&
+            self.character_count.0 as usize == self.glyphs.len() &&
+            self.total_word_separators == usize::from(starts_with_separator))
+        .then_some((&self.glyphs, self.total_advance))
+    }
+
+    /// Added for Sanderling: appends what [`Self::simple_glyphs`] returned.
+    #[inline]
+    pub(crate) fn append_simple(
+        &mut self,
+        glyphs: &[GlyphEntry],
+        advance: Au,
+        starts_with_separator: bool,
+    ) {
+        self.glyphs.extend_from_slice(glyphs);
+        self.total_advance += advance;
+        self.character_count += Utf32CodeUnits(glyphs.len() as u32);
+        self.total_word_separators += usize::from(starts_with_separator);
+    }
+
+    /// Added for Sanderling: appends text that was shaped from left to right.
+    pub(crate) fn append(&mut self, other: &ShapedText) {
+        let detailed_glyphs = self.detailed_glyphs.len();
+        self.glyphs.extend(other.glyphs.iter().map(|glyph| {
+            if glyph.is_simple() {
+                *glyph
+            } else {
+                GlyphEntry::complex(detailed_glyphs + glyph.detailed_glyph_index())
+            }
+        }));
+        self.detailed_glyphs
+            .extend_from_slice(&other.detailed_glyphs);
+        self.total_advance += other.total_advance;
+        self.character_count += other.character_count;
+        self.total_word_separators += other.total_word_separators;
+    }
+
+    /// Added for Sanderling: takes the last character away again, which is a space. Says whether
+    /// it had a glyph of its own.
+    pub(crate) fn remove_last_character(&mut self) -> bool {
+        if self.is_rtl {
+            return false;
+        }
+        let Some(last) = self.glyphs.last().copied() else {
+            return false;
+        };
+        let advance = if last.is_simple() {
+            if !last.char_is_word_separator() {
+                return false;
+            }
+            last.advance()
+        } else {
+            let index = last.detailed_glyph_index();
+            let detailed = &self.detailed_glyphs[index];
+            if !detailed.is_word_separator ||
+                detailed.character_count != Utf32CodeUnits(1) ||
+                index + 1 != self.detailed_glyphs.len()
+            {
+                return false;
+            }
+            let advance = detailed.advance;
+            self.detailed_glyphs.pop();
+            advance
+        };
+        self.glyphs.pop();
+        self.total_advance -= advance;
+        self.character_count -= Utf32CodeUnits(1);
+        self.total_word_separators -= 1;
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_same(&self, other: &ShapedText) -> bool {
+        let describe = |text: &ShapedText| {
+            text.glyphs()
+                .map(|glyph| {
+                    (
+                        glyph.id(),
+                        glyph.advance(),
+                        glyph.offset(),
+                        glyph.character_count(),
+                        glyph.char_is_word_separator(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        describe(self) == describe(other) &&
+            self.total_advance == other.total_advance &&
+            self.character_count == other.character_count &&
+            self.total_word_separators == other.total_word_separators &&
+            self.is_rtl == other.is_rtl
+    }
+
     fn add_detailed_glyph(
         &mut self,
         shaped_glyph: &ShapedGlyph,
@@ -409,21 +522,26 @@ impl ShapedText {
     fn add_glyph_for_current_character(
         &mut self,
         shaped_glyph: &ShapedGlyph,
-        options: &ShapingOptions,
+        letter_spacing: Au,
     ) {
         // If this glyph cluster is extending to include another glyph and we applied
         // letter spacing to the previous glyph, ensure that the letter spacing is only
         // applied to the last glyph in the cluster. Note that this is unconditionally
         // converting the previous glyph to a detailed one because it's quite likely that
         // the advance will not fit into the simple bitmask due to being negative.
-        if options.letter_spacing != Au::zero() {
-            let last_glyph_index = self.ensure_last_glyph_is_detailed();
-            self.detailed_glyphs[last_glyph_index].advance -= options.letter_spacing;
+        if letter_spacing != Au::zero() {
+            self.reduce_last_advance(letter_spacing);
         }
 
         // Add a detailed glyph entry for this new glyph, but it corresponds to a character
         // we have already started processing. It should not contribute any character count.
         self.add_detailed_glyph(shaped_glyph, None, Utf32CodeUnits(0));
+    }
+
+    fn reduce_last_advance(&mut self, reduction: Au) {
+        let last_glyph_index = self.ensure_last_glyph_is_detailed();
+        self.detailed_glyphs[last_glyph_index].advance -= reduction;
+        self.total_advance -= reduction;
     }
 
     /// If the last glyph added to this [`ShapedText`] was a simple glyph, convert it to a
@@ -482,9 +600,10 @@ impl ShapedGlyph {
     pub(crate) fn adjust_for_character(
         &mut self,
         character: char,
+        letter_spacing: Au,
         shaping_options: &ShapingOptions,
     ) {
-        self.advance += shaping_options.letter_spacing_for_character(character);
+        self.advance += letter_spacing;
 
         // CSS 2.1 § 16.4 states that "word spacing affects each space (U+0020) and non-breaking
         // space (U+00A0) left in the text after the white space processing rules have been
@@ -495,6 +614,13 @@ impl ShapedGlyph {
             self.advance += shaping_options.word_spacing;
         }
     }
+}
+
+fn is_combining_mark(character: char) -> bool {
+    matches!(
+        GeneralCategory::for_char(character),
+        GeneralCategory::NonspacingMark | GeneralCategory::EnclosingMark
+    )
 }
 
 fn character_is_word_separator(character: char) -> bool {
@@ -744,6 +870,34 @@ impl ShapedTextSlice {
         })
     }
 
+    /// Sanderling: slices that follow each other as one, so that a line need not be put together from
+    /// its words. `None` for text from right to left, and if the first or the last is white space,
+    /// which lines treat on its own.
+    pub fn joined(slices: &[Arc<Self>]) -> Option<Arc<Self>> {
+        let (first, last) = (slices.first()?, slices.last()?);
+        if first.is_rtl() ||
+            first.all_removable() ||
+            !last.has_non_hangable_non_removable_content()
+        {
+            return None;
+        }
+        let mut joined = Self::clone(first);
+        for slice in &slices[1..] {
+            if !Arc::ptr_eq(&slice.shaped_text, &joined.shaped_text) ||
+                slice.glyph_range.start != joined.glyph_range.end
+            {
+                return None;
+            }
+            joined.glyph_range.end = slice.glyph_range.end;
+            joined.total_advance += slice.total_advance;
+            joined.character_count += slice.character_count;
+            joined.total_word_separators += slice.total_word_separators;
+        }
+        joined.trailing_white_space = last.trailing_white_space.clone();
+        joined.all_white_space = false;
+        Some(Arc::new(joined))
+    }
+
     /// Sanderling: the longest start of this text that takes no more than `max`, or `None` if
     /// nothing fits. With `keep_one`, the first character is kept in any case.
     pub fn shorter_than(&self, max: Au, keep_one: bool) -> Option<Arc<Self>> {
@@ -801,6 +955,13 @@ impl ShapedTextSlice {
         Some((Arc::new(head), tail))
     }
 
+    /// Sanderling: cuts the white space at the end off this text.
+    pub fn split_off_trailing_white_space(self: &mut Arc<Self>) -> Option<Arc<Self>> {
+        let count =
+            self.trailing_white_space.removable.count + self.trailing_white_space.hangable.count;
+        (count > 0).then(|| Arc::make_mut(self).split_off_count(count))
+    }
+
     /// Produce a new [`ShapedTextSlice`] that includes all of the glyphs that `self`
     /// does except for the removable portion of the slice.
     pub fn without_removable_white_space(&self) -> Arc<Self> {
@@ -832,6 +993,18 @@ impl ShapedTextSlicer {
         }
     }
 
+    /// Sanderling: the next `count` glyphs, if there is one for each character and the next one after
+    /// them cannot belong to them.
+    fn simple_glyphs(&self, count: usize) -> Option<&[GlyphEntry]> {
+        if self.shaped_text.is_rtl {
+            return None;
+        }
+        let glyphs = self.shaped_text.glyphs.get(self.current_glyph_offset..)?;
+        let with_next = glyphs.get(..glyphs.len().min(count + 1))?;
+        (with_next.len() >= count && with_next.iter().all(|glyph| glyph.is_simple()))
+            .then(|| &with_next[..count])
+    }
+
     /// Given a desired character offset, consume glyphs until that character offset
     /// is reached (inclusive of glyphs that come from zero characters). Return those
     /// glyphs as a [`ShapedTextSlice`] tagged with the given whitespace-related
@@ -857,6 +1030,37 @@ impl ShapedTextSlicer {
         let mut hangable_advance = Au::zero();
         let mut removable_glyph_count = 0;
         let mut removable_advance = Au::zero();
+
+        // Sanderling: most text has one glyph for each character, which takes a simple sum.
+        let length = (desired_character_offset - original_character_offset).0 as usize;
+        let white_space = trailing_white_space.removable + trailing_white_space.hangable;
+        if let Some(glyphs) = self.simple_glyphs(length) &&
+            white_space.0 as usize <= length
+        {
+            let sum = |glyphs: &[GlyphEntry]| Au(glyphs.iter().map(|glyph| glyph.advance().0).sum());
+            let (content, white_space) = glyphs.split_at(length - white_space.0 as usize);
+            let (hangable, removable) =
+                white_space.split_at(trailing_white_space.hangable.0 as usize);
+            let (hangable_advance, removable_advance) = (sum(hangable), sum(removable));
+            let slice = ShapedTextSlice {
+                shaped_text: self.shaped_text.clone(),
+                glyph_range: self.current_glyph_offset..self.current_glyph_offset + length,
+                total_advance: sum(content) + hangable_advance + removable_advance,
+                character_count: Utf32CodeUnits(length as u32),
+                total_word_separators: glyphs
+                    .iter()
+                    .filter(|glyph| glyph.char_is_word_separator())
+                    .count(),
+                trailing_white_space: TrailingWhiteSpace {
+                    hangable: GlyphCountAndAdvance::new(hangable.len(), hangable_advance),
+                    removable: GlyphCountAndAdvance::new(removable.len(), removable_advance),
+                },
+                all_white_space,
+            };
+            self.current_glyph_offset += length;
+            self.current_character_offset = desired_character_offset;
+            return Some(Arc::new(slice));
+        }
 
         // In `ShapedText` glyphs are stored in physical left-to-right order, which means that the
         // indices of the characters that they represent might decrease. Since we want to consume

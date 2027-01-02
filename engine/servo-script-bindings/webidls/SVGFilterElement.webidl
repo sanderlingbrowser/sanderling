@@ -5,4 +5,10 @@
 // Added for Sanderling. https://drafts.fxtf.org/filter-effects/#InterfaceSVGFilterElement
 [Exposed=Window]
 interface SVGFilterElement : SVGElement {
+  [SameObject] readonly attribute SVGAnimatedEnumeration filterUnits;
+  [SameObject] readonly attribute SVGAnimatedEnumeration primitiveUnits;
+  [SameObject] readonly attribute SVGAnimatedLength x;
+  [SameObject] readonly attribute SVGAnimatedLength y;
+  [SameObject] readonly attribute SVGAnimatedLength width;
+  [SameObject] readonly attribute SVGAnimatedLength height;
 };

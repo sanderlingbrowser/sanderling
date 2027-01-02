@@ -197,6 +197,11 @@ impl Table {
         }
     }
 
+    /// Added for Sanderling, see [`IndependentFormattingContext::swap_style`].
+    pub(crate) fn set_style(&mut self, new_style: &Arc<ComputedValues>) {
+        self.style = new_style.clone();
+    }
+
     pub(crate) fn repair_style(
         &mut self,
         context: &SharedStyleContext,

@@ -245,9 +245,6 @@ features = ["directwrite"]
 optional = true
 default-features = false
 
-[target.'cfg(target_os = "windows")'.dependencies.winapi]
-version = "0.3"
-
 [lints.clippy]
 manual_string_new = "warn"
 

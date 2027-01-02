@@ -20,20 +20,27 @@ use js::rust::wrappers2::{
 use js::rust::{HandleId, HandleObject, HandleValue, MutableHandleId, MutableHandleValue};
 use js::typedarray::{ArrayBuffer, ArrayBufferU8, ArrayBufferView};
 use script_bindings::js::{JS_GetPropertyById, JS_NewObject};
-use storage_traits::indexeddb::{BackendError, IndexedDBKeyRange, IndexedDBKeyType};
+use storage_traits::indexeddb::{
+    BackendError, CursorDirection, IndexedDBKeyRange, IndexedDBKeyType,
+};
 
 use crate::dom::bindings::buffer_source::create_buffer_source;
 use crate::dom::bindings::codegen::Bindings::BlobBinding::BlobMethods;
 use crate::dom::bindings::codegen::Bindings::FileBinding::FileMethods;
+use crate::dom::bindings::codegen::Bindings::IDBRecordBinding::IDBGetAllOptions;
 use crate::dom::bindings::codegen::UnionTypes::StringOrStringSequence as StrOrStringSequence;
-use crate::dom::bindings::conversions::{get_property_jsval, root_from_handlevalue};
+use crate::dom::bindings::conversions::{
+    ConversionResult as DictionaryConversion, get_property_jsval, root_from_handlevalue,
+};
 use crate::dom::bindings::error::Error;
+use crate::dom::bindings::root::AsHandleValue;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::utils::define_dictionary_property;
 use crate::dom::blob::Blob;
 use crate::dom::file::File;
 use crate::dom::idbkeyrange::IDBKeyRange;
 use crate::dom::idbobjectstore::KeyPath;
+use crate::dom::indexeddb::idbcursor::to_cursor_direction;
 
 // https://www.w3.org/TR/IndexedDB-3/#convert-key-to-value
 #[expect(unsafe_code)]
@@ -215,6 +222,9 @@ impl ConversionResult {
     }
 }
 
+/// Less than what `servo_base::nesting` allows.
+const MOST_ARRAYS_WITHIN_ARRAYS: usize = 64;
+
 // https://www.w3.org/TR/IndexedDB-3/#convert-value-to-key
 #[expect(unsafe_code)]
 pub fn convert_value_to_key(
@@ -326,6 +336,10 @@ pub fn convert_value_to_key(
                 return Err(Error::JSFailed);
             }
             if is_array {
+                // Sanderling: other browsers have a limit too, and Firefox this one.
+                if seen.len() >= MOST_ARRAYS_WITHIN_ARRAYS {
+                    return Ok(ConversionResult::Invalid);
+                }
                 // 3.1. Let len be ? ToLength( ? Get(input, "length")).
                 let mut len = 0;
                 if !GetArrayLength(cx, object.handle(), &mut len) {
@@ -418,6 +432,68 @@ pub fn convert_value_to_key_range(
 
     // Step 5. Return a key range containing only key.
     Ok(IndexedDBKeyRange::only(key))
+}
+
+/// Added for Sanderling: which records `getAll()` and the like are to get.
+pub(crate) struct WantedRecords {
+    pub(crate) range: IndexedDBKeyRange,
+    pub(crate) count: Option<u32>,
+    pub(crate) direction: CursorDirection,
+}
+
+impl WantedRecords {
+    pub(crate) fn from_options(
+        cx: &mut JSContext,
+        options: &IDBGetAllOptions,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            range: convert_value_to_key_range(cx, options.query.as_handle_value(), None)?,
+            count: options.count,
+            direction: to_cursor_direction(options.direction),
+        })
+    }
+
+    /// The first argument of `getAll()` and `getAllKeys()` can be a key or range, or options.
+    /// <https://w3c.github.io/IndexedDB/#create-a-request-to-retrieve-multiple-items>
+    pub(crate) fn from_query_or_options(
+        cx: &mut JSContext,
+        value: HandleValue,
+        count: Option<u32>,
+    ) -> Result<Self, Error> {
+        if is_potentially_valid_key_range(cx, value)? {
+            return Ok(Self {
+                range: convert_value_to_key_range(cx, value, None)?,
+                count,
+                direction: CursorDirection::Next,
+            });
+        }
+        match IDBGetAllOptions::new(cx, value) {
+            Ok(DictionaryConversion::Success(options)) => Self::from_options(cx, &options),
+            Ok(DictionaryConversion::Failure(error)) => Err(Error::Type(error.into_owned())),
+            Err(()) => Err(Error::JSFailed),
+        }
+    }
+}
+
+/// <https://w3c.github.io/IndexedDB/#is-a-potentially-valid-key-range>
+#[expect(unsafe_code)]
+fn is_potentially_valid_key_range(cx: &mut JSContext, value: HandleValue) -> Result<bool, Error> {
+    if !value.is_object() || root_from_handlevalue::<IDBKeyRange>(cx, value).is_ok() {
+        return Ok(true);
+    }
+    rooted!(&in(cx) let object = value.to_object());
+    let (mut is_date, mut is_array) = (false, false);
+    unsafe {
+        if !ObjectIsDate(cx, object.handle(), &mut is_date) ||
+            !IsArrayObject(cx, value, &mut is_array)
+        {
+            return Err(Error::JSFailed);
+        }
+        Ok(is_date ||
+            is_array ||
+            IsArrayBufferObject(*object) ||
+            JS_IsArrayBufferViewObject(*object))
+    }
 }
 
 pub(crate) fn map_backend_error_to_dom_error(error: BackendError) -> Error {

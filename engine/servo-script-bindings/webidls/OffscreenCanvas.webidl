@@ -9,6 +9,9 @@ typedef (OffscreenCanvasRenderingContext2D
   or WebGLRenderingContext
   or WebGL2RenderingContext
   // skip-unless CARGO_FEATURE_WEBGL end
+  // skip-unless CARGO_FEATURE_WEBGPU begin
+  or GPUCanvasContext
+  // skip-unless CARGO_FEATURE_WEBGPU end
 ) OffscreenRenderingContext;
 
 dictionary ImageEncodeOptions {
@@ -23,8 +26,11 @@ enum OffscreenRenderingContextId {
   "webgl",
   "webgl2",
   "experimental-webgl",
-  "experimental-webgl2"
+  "experimental-webgl2",
   // skip-unless CARGO_FEATURE_WEBGL end
+  // skip-unless CARGO_FEATURE_WEBGPU begin
+  "webgpu"
+  // skip-unless CARGO_FEATURE_WEBGPU end
 };
 
 [Exposed=(Window,Worker), Transferable, Pref="dom_offscreen_canvas_enabled"]

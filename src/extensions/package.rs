@@ -12,10 +12,11 @@ use std::path::{Path, PathBuf};
 use flate2::Crc;
 use flate2::read::DeflateDecoder;
 use sanderling_crypto::FileSignature;
+use sha2::{Digest, Sha256};
 
 use super::manifest::{extension_id, letters};
 
-const LARGEST_FILE: u64 = 512 << 20;
+pub(super) const LARGEST_FILE: u64 = 512 << 20;
 /// Of everything in it.
 const LARGEST_CONTENT: u64 = 2 << 30;
 const MOST_FILES: usize = 50_000;
@@ -26,6 +27,12 @@ const DAMAGED: &str = "The file is damaged.";
 const CRX_MAGIC: &[u8] = b"Cr24";
 const CRX_SIGNED: &[u8] = b"CRX3 SignedData\0";
 const MANIFEST: &str = "manifest.json";
+/// The SHA-256 of the key that the Chrome Web Store signs everything with, besides the key of the
+/// extension. Chrome and Brave look for the same one.
+const STORE_KEY: [u8; 32] = [
+    0x61, 0xf7, 0xf2, 0xa6, 0xbf, 0xcf, 0x74, 0xcd, 0x0b, 0xc1, 0xfe, 0x24, 0x97, 0xcc, 0x9b, 0x04,
+    0x25, 0x4c, 0x65, 0x8f, 0x79, 0xf2, 0x14, 0x53, 0x92, 0x86, 0x7e, 0xa8, 0x36, 0x63, 0x67, 0xcf,
+];
 
 /// A package in memory, whose signature has been checked.
 #[derive(Debug)]
@@ -35,6 +42,8 @@ pub struct Package {
     start: usize,
     /// The id that belongs to the key it is signed with. None without a signature.
     pub signed_id: Option<String>,
+    /// Whether the Chrome Web Store has signed it too.
+    pub is_from_store: bool,
 }
 
 impl Package {
@@ -49,12 +58,13 @@ impl Package {
         Self::from_bytes(bytes)
     }
 
-    fn from_bytes(bytes: Vec<u8>) -> Result<Self, String> {
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, String> {
         if !bytes.starts_with(CRX_MAGIC) {
             return Ok(Self {
                 bytes,
                 start: 0,
                 signed_id: None,
+                is_from_store: false,
             });
         }
         let mut rest = Fields(&bytes[CRX_MAGIC.len()..]);
@@ -63,12 +73,13 @@ impl Package {
         }
         let length = rest.u32()? as usize;
         let header = rest.take(length)?;
-        let id = check_signatures(header, rest.0)?;
+        let (id, is_from_store) = check_signatures(header, rest.0)?;
         let start = bytes.len() - rest.0.len();
         Ok(Self {
             bytes,
             start,
             signed_id: Some(id),
+            is_from_store,
         })
     }
 
@@ -166,8 +177,8 @@ impl<'a> Fields<'a> {
 }
 
 /// Checks all signatures in the header of a CRX file. Returns the id, which is made from one of the
-/// keys, so that nobody else can make a package with it.
-fn check_signatures(header: &[u8], archive: &[u8]) -> Result<String, String> {
+/// keys, so that nobody else can make a package with it, and whether the store has signed it.
+fn check_signatures(header: &[u8], archive: &[u8]) -> Result<(String, bool), String> {
     let mut proofs = Vec::new();
     let mut signed = &[][..];
     let mut fields = Fields(header);
@@ -189,7 +200,7 @@ fn check_signatures(header: &[u8], archive: &[u8]) -> Result<String, String> {
     let id = letters(id);
     let length = u32::try_from(signed.len()).map_err(|_| DAMAGED)?;
     let length = length.to_le_bytes();
-    let mut has_own_key = false;
+    let (mut has_own_key, mut has_store_key) = (false, false);
     for (kind, proof) in proofs {
         let (mut key, mut signature) = (&[][..], &[][..]);
         let mut fields = Fields(proof);
@@ -204,11 +215,12 @@ fn check_signatures(header: &[u8], archive: &[u8]) -> Result<String, String> {
             return Err("The file is damaged, or someone has changed it.".into());
         }
         has_own_key |= extension_id(key) == id;
+        has_store_key |= Sha256::digest(key)[..] == STORE_KEY;
     }
     if !has_own_key {
         return Err("The file is not signed by the extension's own maker.".into());
     }
-    Ok(id)
+    Ok((id, has_store_key))
 }
 
 /// A file in a ZIP file.

@@ -758,20 +758,23 @@ impl ClipTreeBuilder {
         clip_chain_index: usize,
         interners: &Interners,
     ) -> bool {
-        let clip_chain = &self.clip_chains[clip_chain_index];
+        // Sanderling: a loop.
+        let mut next = Some(clip_chain_index);
+        while let Some(clip_chain_index) = next {
+            let clip_chain = &self.clip_chains[clip_chain_index];
 
-        for clip_entry in &clip_chain.clips {
-            let clip_info = &interners.clip[clip_entry.handle];
+            for clip_entry in &clip_chain.clips {
+                let clip_info = &interners.clip[clip_entry.handle];
 
-            if let ClipNodeKind::Complex = clip_info.key.kind.node_kind() {
-                return true;
+                if let ClipNodeKind::Complex = clip_info.key.kind.node_kind() {
+                    return true;
+                }
             }
+
+            next = clip_chain.parent;
         }
 
-        match clip_chain.parent {
-            Some(parent) => self.has_complex_clips_impl(parent, interners),
-            None => false,
-        }
+        false
     }
 
     /// Check if a clip-chain has complex (non-rectangular) clips

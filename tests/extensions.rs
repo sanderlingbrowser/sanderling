@@ -563,6 +563,15 @@ fn extension_on_a_hostile_page() {
     fs::remove_dir_all(downloads_folder()).unwrap();
 }
 
+/// What the browser itself gets, as it does for newer versions and lists.
+fn get_for_browser(browser: &Browser, url: Url) -> Option<String> {
+    let downloader = browser.servo.network_manager().downloader();
+    let getting = thread::spawn(move || downloader.get(url, 10_000));
+    browser.wait_until("the browser's own file", || getting.is_finished());
+    let content = getting.join().unwrap()?;
+    Some(String::from_utf8(content).unwrap())
+}
+
 fn check_blocker(browser: &Browser, site: &Url, id: &str) {
     let extensions = &browser.page.extensions;
     let get = |path: &str| browser.text_soon(&format!("return await get('{path}')"));
@@ -580,6 +589,10 @@ fn check_blocker(browser: &Browser, site: &Url, id: &str) {
     assert_eq!(get("/echo"), "/echo");
     assert_eq!(extensions.button(id).unwrap().badge, "");
     assert_eq!(get("/ads/1"), "blocked");
+    let own = |path: &str| get_for_browser(browser, site.join(path).unwrap());
+    assert_eq!(own("/ads/1").as_deref(), Some("/ads/1"));
+    let own_words = own("/echo?a=1&track=2");
+    assert_eq!(own_words.as_deref(), Some("/echo?a=1&track=2"));
     assert_eq!(get("/ads/allowed"), "/ads/allowed");
     let button = extensions.button(id).unwrap();
     assert_eq!((&*button.title, &*button.badge), ("Blocks things", "1"));
@@ -645,6 +658,17 @@ fn check_blocker(browser: &Browser, site: &Url, id: &str) {
             .contains("regexFilter")
         );
     }
+
+    // Not even a rule for everything keeps the browser from its own files.
+    let everything =
+        "{ id: 9, priority: 100, action: { type: 'block' }, condition: { urlFilter: '*' } }";
+    ask(&format!(
+        "'declarativeNetRequest.updateSessionRules', {{ addRules: [{everything}] }}"
+    ));
+    assert_eq!(get("/echo/any"), "blocked");
+    assert_eq!(own("/echo/any").as_deref(), Some("/echo/any"));
+    ask("'declarativeNetRequest.updateSessionRules', { removeRuleIds: [9] }");
+    assert_eq!(get("/echo/any"), "/echo/any");
 
     // Scripts and styles for an open page.
     let run = |details: &str| {
@@ -744,6 +768,15 @@ fn check_blocker(browser: &Browser, site: &Url, id: &str) {
         0
     ]);
     assert_eq!(crate::ask(browser, "'locks'"), expected);
+    let expected = serde_json::json!({
+        "missing": "undefined,undefined,undefined,undefined,undefined",
+        "replaced": true,
+        "isWorker": true,
+        "name": "[object ServiceWorkerGlobalScope]",
+        "canvas": true,
+        "worker": "function"
+    });
+    assert_eq!(crate::ask(browser, "'surroundings'"), expected);
 
     // A page that is not to be opened.
     browser.open(site.join("strict/page").unwrap());
@@ -1277,6 +1310,10 @@ fn check_watcher(browser: &Browser, site: &Url) {
     let log = take();
     assert_eq!(names(&log), "onBeforeRequest onErrorOccurred");
     assert_eq!(log[1]["error"], "net::ERR_BLOCKED_BY_CLIENT");
+    let own = get_for_browser(browser, site.join("watched/cancel").unwrap()).unwrap();
+    assert!(own.starts_with("GET /watched/cancel"), "{own}");
+    assert!(!own.to_ascii_lowercase().contains("x-added"), "{own}");
+    assert_eq!(names(&take()), "");
     assert_eq!(get("slow-cancel"), "blocked");
     assert!(get("wrong").starts_with("GET /watched/wrong"));
     assert!(get("moved").starts_with("GET /watched/new"));

@@ -24,6 +24,7 @@ use webrender_api::ExternalScrollId;
 use webrender_api::units::LayoutVector2D;
 
 use super::accessibility_node::{AccessibilityNode, DirtyState};
+use super::names::NameIndex;
 use crate::ArcRefCell;
 use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap};
 
@@ -76,6 +77,8 @@ pub struct AccessibilityTree {
     /// the tree immediately after the tree has been updated, and therefore should correspond to a
     /// live DOM node.
     pending_actions: Vec<AccessibilityActionRequest>,
+    /// Added for Sanderling: who names whom.
+    pub(super) names: NameIndex,
     /// Debug options, copied from configuration to this `AccessibilityTree` in order
     /// to avoid having to constantly access the thread-safe global options.
     debug: DiagnosticsLogging,
@@ -88,13 +91,19 @@ pub(super) struct AccessibilityUpdate<'update> {
     /// Sent with the initial [`accesskit::TreeUpdate`], and whenever the root node changes.
     /// This is a property of the update, rather than the tree, because it only needs to exist for
     /// updates where one of those two conditions is true.
-    accesskit_tree: Option<accesskit::Tree>,
+    accesskit_tree: Option<accesskit::TreeInfo>,
     /// Nodes that changed their relation to the tree within the current update.
     tree_changes: FxHashMap<NodeId, TreeChange>,
     /// Whether the tree's focused node has changed in this update.
     focused_node_changed: bool,
     /// Counters to track how many nodes we've checked for changes or updated in this tree update.
     pub(super) counters: UpdateCounters,
+
+    /// Added for Sanderling: the nodes that may have another name now, as something in them has
+    /// changed.
+    names_due: FxHashSet<NodeId>,
+    /// Added for Sanderling: whether other elements may be named by others now.
+    has_new_names: bool,
 
     /// Map of [`NodeId`] to the [`AccessibilityDamage`] which was passed in for that node.
     damage_map: FxHashMap<NodeId, AccessibilityDamage>,
@@ -149,6 +158,7 @@ impl AccessibilityTree {
             pending_scroll_updates: FxHashMap::default(),
             embedder_epoch,
             pending_actions: vec![],
+            names: NameIndex::default(),
             debug: opts::get().debug.clone(),
         }
     }
@@ -167,6 +177,8 @@ impl AccessibilityTree {
         self.ensure_root_node(root_dom_node, &context, &mut update);
 
         self.apply_changes_from_dom_tree(&context, &mut update);
+
+        self.update_names(&mut update);
 
         self.update_focused_node(context.focused_element, &mut update);
 
@@ -217,7 +229,7 @@ impl AccessibilityTree {
             self.populate_pending_scroll_updates_from_scroll_tree(context);
         }
 
-        update.accesskit_tree = Some(accesskit::Tree::new(root_id));
+        update.accesskit_tree = Some(accesskit::TreeInfo::new(root_id));
 
         self.root_node = Some(root_node);
     }
@@ -385,12 +397,22 @@ impl AccessibilityTree {
             let Some(focused_node) = self.node_for_id(node_id)
         {
             let focused_node = focused_node.borrow();
-            if focused_node.role() == Role::GenericContainer {
+            // Changed for Sanderling: pages move the focus to parts without a role, for reading on
+            // from there.
+            if focused_node.role() == Role::GenericContainer && !focused_node.is_focusable() {
                 // Avoid moving focus to a node which is effectively hidden from accessibility, but
                 // don't reset focus to the root node either.
                 focused_node_id = self.focused_node_id;
             } else {
                 focused_node_id = Some(focused_node.id());
+                // Added for Sanderling: a page can keep the focus and say what is meant by it.
+                let names = focused_node.names();
+                if let Some(meant) = names.active_descendant.clone() &&
+                    let Some(meant) = self.named(names.scope, &[meant]).pop() &&
+                    !meant.borrow().is_hidden()
+                {
+                    focused_node_id = Some(meant.borrow().id());
+                }
             }
         }
 
@@ -448,7 +470,11 @@ impl AccessibilityTree {
         node
     }
 
-    fn node_for_id(&self, id: NodeId) -> Option<ArcRefCell<AccessibilityNode>> {
+    pub(super) fn root(&self) -> Option<ArcRefCell<AccessibilityNode>> {
+        self.root_node.clone()
+    }
+
+    pub(super) fn node_for_id(&self, id: NodeId) -> Option<ArcRefCell<AccessibilityNode>> {
         self.nodes.get(&id).cloned()
     }
 
@@ -659,9 +685,24 @@ impl<'update> AccessibilityUpdate<'update> {
             tree_changes: FxHashMap::default(),
             focused_node_changed: false,
             counters: UpdateCounters::default(),
+            names_due: FxHashSet::default(),
+            has_new_names: false,
             damage_map,
             dom_node_map: RefCell::new(dom_node_map),
         }
+    }
+
+    pub(super) fn note_name_due(&mut self, id: NodeId, has_new_names: bool) {
+        self.names_due.insert(id);
+        self.has_new_names |= has_new_names;
+    }
+
+    pub(super) fn take_names_due(&mut self) -> FxHashSet<NodeId> {
+        std::mem::take(&mut self.names_due)
+    }
+
+    pub(super) fn has_new_names(&self) -> bool {
+        self.has_new_names || !self.tree_changes.is_empty()
     }
 
     pub(super) fn add(&mut self, node: &mut AccessibilityNode) {

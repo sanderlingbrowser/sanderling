@@ -11,6 +11,7 @@ use winit::window::Theme;
 use crate::canvas::{Canvas, Color};
 use crate::menu::CHECK;
 use crate::overlay::{Room, centered, wrap};
+use crate::parts::{Kind, Part as Piece};
 use crate::printing::Form;
 use crate::strip::{
     self, Colors, TEXT_SIZE, draw_field, draw_lines, field_position, rounded, scaled,
@@ -50,6 +51,22 @@ pub enum Part {
     Accept,
     Cancel,
 }
+
+/// In the order in which the Tab key goes through them.
+const ALL: [Part; 10] = [
+    Part::Printer,
+    Part::Paper,
+    Part::Layout,
+    Part::Pages,
+    Part::Copies,
+    Part::Backgrounds,
+    Part::Accept,
+    Part::Cancel,
+    Part::Previous,
+    Part::Next,
+];
+/// The number of the text box.
+pub const PAGES: usize = 3;
 
 const LISTS: [(Part, &str); 4] = [
     (Part::Printer, "Print to"),
@@ -236,19 +253,62 @@ impl PrintWindow {
         )
     }
 
+    pub fn whole_area(&self) -> Rect {
+        self.place
+    }
+
+    /// By their places in `ALL`. After those come the number of the sheet and the message.
+    pub fn pieces(&self) -> Vec<Piece> {
+        let (corner, scale) = (self.place.origin(), self.scale);
+        let content = &self.content;
+        let mut pieces = Vec::new();
+        for (id, part) in ALL.into_iter().enumerate() {
+            let place = self.area(part);
+            let button = |name| Piece::new(id, Kind::Button, name, place, corner, scale);
+            let is_shown = match part {
+                Part::Previous | Part::Next => content.sheet.is_some(),
+                part => self.has(part),
+            };
+            if !is_shown {
+                continue;
+            }
+            let piece = match part {
+                Part::Printer | Part::Paper | Part::Layout | Part::Copies => {
+                    let label = LISTS.iter().find(|(list, _)| *list == part);
+                    let name = label.map_or("", |(_, label)| label);
+                    Piece::new(id, Kind::List, name, place, corner, scale).with_value(&self.value(part))
+                }
+                Part::Pages => {
+                    Piece::field(id, "Pages, such as 1-3, 5", &self.pages, place, corner, scale)
+                }
+                Part::Backgrounds => {
+                    let kind = Kind::Check(content.form.has_backgrounds);
+                    Piece::new(id, kind, "Backgrounds", place, corner, scale)
+                }
+                Part::Previous => button("Previous sheet"),
+                Part::Next => button("Next sheet"),
+                Part::Accept if content.printer.is_some() => button("Print"),
+                Part::Accept => button("Save"),
+                Part::Cancel => button("Cancel"),
+            };
+            pieces.push(piece.enabled(self.can_use(part)));
+        }
+        if let Some((index, count)) = content.sheet {
+            let (left, right) = (self.area(Part::Previous), self.area(Part::Next));
+            let place = Rect::new(left.x1, left.y0, right.x0, left.y1);
+            let text = format!("Sheet {} of {count}", index + 1);
+            pieces.push(Piece::new(ALL.len(), Kind::Text, &text, place, corner, scale));
+        }
+        if !content.message.is_empty() {
+            let above = self.area(Part::Backgrounds);
+            let place = Rect::new(above.x0, above.y1 + 10.0, above.x1, above.y1 + 40.0);
+            let id = ALL.len() + 1;
+            pieces.push(Piece::new(id, Kind::Text, &content.message, place, corner, scale));
+        }
+        pieces
+    }
+
     fn at(&self, point: DevicePoint) -> Option<Part> {
-        const ALL: [Part; 10] = [
-            Part::Printer,
-            Part::Paper,
-            Part::Layout,
-            Part::Copies,
-            Part::Pages,
-            Part::Backgrounds,
-            Part::Previous,
-            Part::Next,
-            Part::Accept,
-            Part::Cancel,
-        ];
         let point = self.inside(point);
         ALL.into_iter()
             .find(|part| self.can_use(*part) && self.area(*part).contains(point))

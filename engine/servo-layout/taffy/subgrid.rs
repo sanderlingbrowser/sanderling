@@ -556,7 +556,11 @@ fn collect_items(
         let gap = gap_of(&container.style, axis, outer_gap, 0.0);
         let interior = outer.interior - (outer_gap - gap) / 2.0;
 
-        let style = TaffyStyloStyle::new(&*container.style, container.fragment_flags);
+        let style = TaffyStyloStyle::new(
+            &*container.style,
+            container.fragment_flags,
+            container.style.writing_mode,
+        );
         let (align_items, justify_items) = (style.align_items(), style.justify_items());
 
         // Its edges count even where it is empty.

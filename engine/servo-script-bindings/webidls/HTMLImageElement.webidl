@@ -59,6 +59,13 @@ partial interface HTMLImageElement {
 
 // https://drafts.csswg.org/cssom-view/#extensions-to-the-htmlimageelement-interface
 partial interface HTMLImageElement {
-  // readonly attribute long x;
-  // readonly attribute long y;
+  readonly attribute long x;
+  readonly attribute long y;
+};
+
+// Added for Sanderling: attributes that had been left out.
+partial interface HTMLImageElement {
+  [CEReactions] attribute DOMString decoding;
+  [CEReactions] attribute DOMString fetchPriority;
+  [CEReactions] attribute USVString lowsrc;
 };

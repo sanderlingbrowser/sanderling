@@ -27,6 +27,9 @@ pub enum TabAction {
     Reload,
     Duplicate,
     Pin(bool),
+    /// Gives it the next colour, as a double click does.
+    Color,
+    LeaveGroup,
     Close,
     CloseOthers,
     CloseRight,
@@ -141,14 +144,17 @@ impl Browser {
 
     /// The button of the mouse is up.
     pub(super) fn release_tab(&mut self) {
-        if let Some(drag) = self.tab_drag.take()
-            && drag.is_out
-        {
+        let Some(drag) = self.tab_drag.take() else {
+            return;
+        };
+        if drag.is_out {
             self.shared.wish(Wish::MoveTab {
                 tab: drag.tab,
                 from: self.id,
                 to: None,
             });
+        } else if let Some(page) = self.tabs.webview_of(drag.tab) {
+            self.shared.extensions.tab_dropped(page, drag.from);
         }
     }
 
@@ -177,6 +183,14 @@ impl Browser {
             } else {
                 action("Pin", TabAction::Pin(true), has_url)
             });
+            rows.push(action("Change color", TabAction::Color, true));
+            if let Some(group) = self.tabs.group_at(index) {
+                let label = match short(&group.title) {
+                    title if title.is_empty() => "Remove from group".to_owned(),
+                    title => format!("Remove from group “{title}”"),
+                };
+                rows.push(Row::new(&label, Choice::Tab(TabAction::LeaveGroup, tab)));
+            }
             rows.push(Row::separator());
             rows.push(action("Move to new window", TabAction::MoveTo(None), count > 1));
             let others = self.shared.windows.list().into_iter();
@@ -261,13 +275,13 @@ impl Browser {
                 }
             }
             TabAction::Pin(is_pinned) => self.tabs.set_pinned(index, is_pinned),
-            TabAction::Close => self.tabs.close(index),
+            TabAction::Color => self.tabs.change_color(index),
+            TabAction::LeaveGroup => self.tabs.leave_group(index),
+            TabAction::Close => self.close_tabs([index]),
             TabAction::CloseOthers => {
                 self.tabs.activate(index);
-                self.close_from(index + 1);
-                for other in (self.tabs.pinned_count()..index).rev() {
-                    self.tabs.close(other);
-                }
+                let others = (self.tabs.pinned_count()..self.tabs.count()).filter(|&it| it != index);
+                self.close_tabs(others.collect::<Vec<_>>());
             }
             TabAction::MoveTo(to) => {
                 if let Some(tab) = tab {
@@ -285,9 +299,7 @@ impl Browser {
     /// Closes a tab and all after it, except for pinned ones.
     fn close_from(&mut self, first: usize) {
         let first = first.max(self.tabs.pinned_count());
-        for index in (first..self.tabs.count()).rev() {
-            self.tabs.close(index);
-        }
+        self.close_tabs(first..self.tabs.count());
     }
 
     pub(super) fn toggle_reopening(&mut self) {
@@ -329,11 +341,12 @@ impl Browser {
         } else if tab.is_some() {
             self.tabs.reopen();
         } else {
-            self.reopen_session();
+            self.reopen_session(false);
         }
     }
 
-    pub(super) fn reopen_session(&mut self) {
+    /// Opens the tabs of the last time. If they stay `asleep`, not even the one that was in front loads.
+    pub(super) fn reopen_session(&mut self, asleep: bool) {
         if self.usage_note.is_none() {
             self.notice = None;
         }
@@ -343,12 +356,13 @@ impl Browser {
             .as_ref()
             .and_then(|session| session.take_last());
         if let Some(last) = last {
-            self.open_saved(last);
+            self.open_saved(if asleep { last.asleep() } else { last });
         }
         self.window.request_redraw();
     }
 
-    /// Only the tab that was in front loads now, and the others when they are looked at.
+    /// Only the tab that was in front loads now, and the others when they are looked at. If they stay
+    /// asleep, the one that is in front now remains there.
     pub(super) fn open_saved(&mut self, saved: Saved) {
         // The empty one that the browser has started with.
         let index = self.tabs.active_index();
@@ -360,10 +374,14 @@ impl Browser {
         let ids: Vec<_> = (saved.tabs.into_iter())
             .map(|tab| self.tabs.open_later(tab))
             .collect();
-        if let Some(index) = self.tabs.index_of(ids[active]) {
+        if !saved.stays_asleep
+            && let Some(index) = self.tabs.index_of(ids[active])
+        {
             self.tabs.activate(index);
         }
-        if let Some(unused) = unused.and_then(|unused| self.tabs.index_of(unused)) {
+        if !saved.stays_asleep
+            && let Some(unused) = unused.and_then(|unused| self.tabs.index_of(unused))
+        {
             self.tabs.close(unused);
         }
         self.find_pinned_icons();
@@ -388,10 +406,35 @@ impl Browser {
         self.notice = Some(Notice::new(
             self.context.clone(),
             "Sanderling was not closed properly.",
-            &["Reopen tabs"],
+            &["Reopen tabs", "Report it…"],
             &mut self.fonts,
             room,
         ));
+    }
+
+    /// The key for the files is not to be had, which usually means that nobody has typed the password
+    /// of the keyring.
+    pub(super) fn say_locked(&mut self) {
+        let text = if cfg!(target_os = "linux") {
+            "The keyring is locked. You are signed out everywhere until you unlock it and restart."
+        } else {
+            "The system does not give out the key for your data. You are signed out until it does."
+        };
+        self.say_about_key(text);
+    }
+
+    /// The key is gone for good, such as after the keyring was deleted.
+    pub(super) fn say_key_lost(&mut self) {
+        self.say_about_key(
+            "Your system lost the key for your data. Sign-ins, site data and history are gone.",
+        );
+    }
+
+    fn say_about_key(&mut self, text: &str) {
+        let room = self.room();
+        let (context, fonts) = (self.context.clone(), &mut self.fonts);
+        self.notice = Some(Notice::new(context, text, &["OK"], fonts, room));
+        self.is_note_on_key = true;
     }
 
     pub(super) fn tab_target(target: Target) -> Option<usize> {

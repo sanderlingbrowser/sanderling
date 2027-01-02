@@ -1,0 +1,44 @@
+# For our own Flatpak repository, not for Flathub: see ../README.md.
+id: com.sanderlingbrowser.Sanderling
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+command: sanderling
+rename-desktop-file: sanderling.desktop
+rename-icon: sanderling
+finish-args:
+  - --share=network
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --socket=pulseaudio
+  # Graphics, and security keys on USB (/dev/hidraw*), which Flatpak only opens along with all devices.
+  - --device=all
+  # Finished downloads go where people look for them.
+  - --filesystem=xdg-download
+  # The key for what is encrypted on disk.
+  - --talk-name=org.freedesktop.secrets
+  - --talk-name=org.freedesktop.Notifications
+  - --talk-name=org.kde.kwalletd5
+  - --talk-name=org.kde.kwalletd6
+  # Where the user is, for websites they have allowed.
+  - --system-talk-name=org.freedesktop.GeoClue2
+  # Passkeys on a phone: Bluetooth shows that it is near.
+  - --system-talk-name=org.bluez
+modules:
+  - name: sanderling
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 sanderling /app/lib/sanderling/sanderling
+      - cp -r lists /app/lib/sanderling/
+      - mkdir -p /app/bin
+      - ln -s ../lib/sanderling/sanderling /app/bin/sanderling
+      - cp -r share /app/
+      # Versions that know Flatpak name their windows after the app, so that desktops find the icon.
+      - if grep -q /.flatpak-info sanderling; then sed -i "s/^StartupWMClass=.*/StartupWMClass=$FLATPAK_ID/" /app/share/applications/sanderling.desktop; fi
+      - install -Dm644 -t /app/share/licenses/com.sanderlingbrowser.Sanderling LICENSE.txt THIRD-PARTY-LICENSES.txt SOURCE.txt
+      - install -Dm644 -t /app/share/metainfo com.sanderlingbrowser.Sanderling.metainfo.xml
+    sources:
+@SOURCES
+      - type: file
+        path: com.sanderlingbrowser.Sanderling.metainfo.xml

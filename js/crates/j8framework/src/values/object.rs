@@ -406,6 +406,8 @@ struct HostStart<'scope> {
     f: ClosureFn,
     #[collect(require_static)]
     constant: bool,
+    #[collect(require_static)]
+    quiet: Option<crate::QuietFn>,
     first: [Value<'scope>; 2],
 }
 
@@ -1030,7 +1032,7 @@ impl<'scope> Object<'scope> {
             ObjectKind::Native(n) => Some(Fast::alloc(mc, FastKind::Native, *n)),
             ObjectKind::RegExp(r) => Some(Fast::alloc(mc, FastKind::RegExp, *r)),
             // The embedder's have this many. They are made once and called often, those of promises the other way round.
-            ObjectKind::NativeClosure(NativeClosure { f, slots, constant, .. }) if slots.len() >= 5 => Some(Fast::alloc(mc, FastKind::Host, HostStart { f: *f, constant: *constant, first: [slots[0], slots[1]] })),
+            ObjectKind::NativeClosure(NativeClosure { f, slots, constant, quiet, .. }) if slots.len() >= 5 => Some(Fast::alloc(mc, FastKind::Host, HostStart { f: *f, constant: *constant, quiet: *quiet, first: [slots[0], slots[1]] })),
             ObjectKind::Bound(b) if b.args.is_empty() => Some(Fast::alloc(mc, FastKind::Bound, BoundStart { target: b.target, this: b.this })),
             _ => None,
         }
@@ -1078,6 +1080,15 @@ impl<'scope> Object<'scope> {
         }
         match &self.borrow().kind {
             ObjectKind::NativeClosure(c) => Some((c.f, c.constant)),
+            _ => None,
+        }
+    }
+
+    /// How this getter of the embedder gives something without a call, if it does.
+    #[inline]
+    pub fn quiet(&self) -> Option<crate::QuietFn> {
+        match self.fast()? {
+            Fast::Host(h) => h.quiet,
             _ => None,
         }
     }
@@ -1971,6 +1982,11 @@ impl<'scope> Object<'scope> {
         self.props.lookup(key).map(|(i, p)| self.resolved(mc, i, p))
     }
 
+    /// As [`Self::get_own`], for a name that is looked for in several objects.
+    pub(crate) fn get_own_name(&self, mc: &Mutation<'scope>, name: &crate::storage::shape::Name<'_>) -> Option<Property<'scope>> {
+        self.props.lookup_name(name).map(|(i, p)| self.resolved(mc, i, p))
+    }
+
     pub fn own(&self, mc: &Mutation<'scope>, key: &str) -> Option<Value<'scope>> {
         self.get_own(mc, key).and_then(|p| p.value())
     }
@@ -1994,6 +2010,22 @@ impl<'scope> Object<'scope> {
             }
             None => self.push_prop(mc, key, prop),
         }
+    }
+
+    /// Gives this object, which has no properties of its own yet, those of `other`, which has only a few. False, and nothing has happened, if one of the
+    /// two is out of the ordinary.
+    pub fn start_with(&self, mc: &Mutation<'scope>, other: &Self) -> bool {
+        let is_simple = |o: &Self| o.has_ordinary_properties() && !o.has_symbols() && !o.props.is_dict();
+        if !is_simple(self) || !is_simple(other) || self.props.len() > 0 || self.non_extensible() {
+            return false;
+        }
+        for i in 0..other.props.len() {
+            let key = other.props.key(i);
+            if let Some(prop) = other.get_own(mc, &key) {
+                self.push_prop(mc, &key, prop);
+            }
+        }
+        true
     }
 
     pub fn remove(&self, mc: &Mutation<'scope>, key: &str) -> bool {

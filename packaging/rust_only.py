@@ -15,8 +15,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SYSTEMS = {
     "Windows": "x86_64-pc-windows-msvc",
+    "Windows on ARM": "aarch64-pc-windows-msvc",
     "macOS": "aarch64-apple-darwin",
+    "macOS on Intel": "x86_64-apple-darwin",
     "Linux": "x86_64-unknown-linux-gnu",
+    "Linux on ARM": "aarch64-unknown-linux-gnu",
 }
 HELPERS = {"cc", "cmake", "nasm-rs", "cxx-build", "autotools", "meson"}
 SOURCES = {".c", ".cc", ".cpp", ".cxx", ".m", ".mm", ".s", ".asm"}
@@ -25,6 +28,7 @@ MACHINE_CODE = {".a", ".lib", ".o", ".obj", ".dll", ".so", ".dylib"}
 # Why a package is no reason to worry although it looks like one.
 EXPLAINED = {
     "objc-sys": "compiles its one file only for a feature that is off",
+    "windows_aarch64_msvc": "only the names of functions in Windows' own libraries",
     "windows_x86_64_msvc": "only the names of functions in Windows' own libraries",
 }
 

@@ -40,3 +40,12 @@ partial interface HTMLIFrameElement {
   // [CEReactions, LegacyNullToEmptyString]
   // attribute DOMString marginWidth;
 };
+
+// Added for Sanderling: attributes that had been left out.
+partial interface HTMLIFrameElement {
+  [CEReactions] attribute DOMString allow;
+  [CEReactions] attribute DOMString align;
+  [CEReactions] attribute DOMString scrolling;
+  [CEReactions] attribute [LegacyNullToEmptyString] DOMString marginHeight;
+  [CEReactions] attribute [LegacyNullToEmptyString] DOMString marginWidth;
+};

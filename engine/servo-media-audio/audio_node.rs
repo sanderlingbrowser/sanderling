@@ -24,14 +24,17 @@ use crate::media_element_source_node::MediaElementSourceNodeMessage;
 use crate::oscillator_node::{OscillatorNodeMessage, OscillatorNodeOptions};
 use crate::panner_node::{PannerNodeMessage, PannerNodeOptions};
 use crate::param::{Param, ParamRate, ParamType, UserAutomationEvent};
+use crate::script_processor_node::ScriptProcessorOptions;
 use crate::stereo_panner::StereoPannerOptions;
 use crate::wave_shaper_node::{WaveShaperNodeMessage, WaveShaperNodeOptions};
+use crate::worklet_node::WorkletOptions;
 
 /// Information required to construct an audio node
 #[derive(MallocSizeOf)]
 pub enum AudioNodeInit {
     AnalyserNode(#[conditional_malloc_size_of] Arc<OnceLock<GenericCallback<Block>>>),
     BiquadFilterNode(BiquadFilterNodeOptions),
+    AudioWorkletNode(#[ignore_malloc_size_of = "Shared with the worklet"] WorkletOptions),
     AudioBuffer,
     AudioBufferSourceNode(AudioBufferSourceNodeOptions),
     ChannelMergerNode(ChannelNodeOptions),
@@ -48,7 +51,7 @@ pub enum AudioNodeInit {
     OscillatorNode(OscillatorNodeOptions),
     PannerNode(PannerNodeOptions),
     PeriodicWave,
-    ScriptProcessorNode,
+    ScriptProcessorNode(#[ignore_malloc_size_of = "Shared with the page"] ScriptProcessorOptions),
     StereoPannerNode(StereoPannerOptions),
     WaveShaperNode(WaveShaperNodeOptions),
 }
@@ -59,6 +62,7 @@ pub enum AudioNodeType {
     /// Not a constructable node
     AudioListenerNode,
     AnalyserNode,
+    AudioWorkletNode,
     BiquadFilterNode,
     AudioBuffer,
     AudioBufferSourceNode,
@@ -233,6 +237,9 @@ pub(crate) trait AudioNodeEngine: Send + AudioNodeCommon {
     fn get_param(&mut self, _: ParamType) -> &mut Param {
         panic!("No params on node {:?}", self.node_type())
     }
+
+    /// Sanderling: called before each block for each input.
+    fn set_input_connected(&mut self, _input: usize, _is_connected: bool) {}
 
     fn set_listenerdata(&mut self, _: Block) {
         panic!("can't accept listener connections")

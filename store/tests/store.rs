@@ -12,8 +12,20 @@ const TABLE: TableDefinition<u64, &str> = TableDefinition::new("table");
 const CACHE: usize = 1 << 20;
 const FILE: &str = "SANDERLING_TEST_FILE";
 
+/// tests/sealed.rs runs these tests too, with files that are encrypted.
+fn seals() -> bool {
+    module_path!().starts_with("sealed")
+}
+
+fn prepare() {
+    if seals() {
+        sanderling_vault::start_with([7; 32], true);
+    }
+}
+
 fn folder(name: &str) -> PathBuf {
-    let name = format!("sanderling-store-{name}-{}", std::process::id());
+    prepare();
+    let name = format!("sanderling-store-{}-{name}-{}", seals(), std::process::id());
     let folder = std::env::temp_dir().join(name);
     std::fs::create_dir_all(&folder).unwrap();
     folder
@@ -59,6 +71,7 @@ fn one_file_for_all() {
 /// The process ends without closing anything, as after a crash.
 #[test]
 fn survives_a_crash() {
+    prepare();
     if let Ok(path) = std::env::var(FILE) {
         let store = Store::open(path.as_ref(), CACHE).unwrap();
         for number in 0..100 {
@@ -71,7 +84,14 @@ fn survives_a_crash() {
     let folder = folder("crash");
     let path = folder.join("a.redb");
     let status = Command::new(std::env::current_exe().unwrap())
-        .args(["survives_a_crash", "--exact"])
+        .args([
+            if seals() {
+                "store::survives_a_crash"
+            } else {
+                "survives_a_crash"
+            },
+            "--exact",
+        ])
         .env(FILE, &path)
         .status()
         .unwrap();
@@ -105,6 +125,11 @@ fn old_files_are_carried_over_once() {
     earlier::note(&change, "old", &old, false).unwrap();
     store.commit(change).unwrap();
     assert!(!is_due());
+    if seals() {
+        // Then nothing can go back to a version that needs it.
+        assert!(!old.is_file());
+        return;
+    }
     // The version before has run again.
     std::fs::write(&old, "one and two").unwrap();
     assert!(is_due());
