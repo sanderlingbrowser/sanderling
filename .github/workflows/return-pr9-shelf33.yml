@@ -1,0 +1,58 @@
+name: Check three visits of original business pages in the normal browser
+on:
+  push:
+    branches: [bench/pr9-cpu33]
+    paths:
+      - .github/workflows/return-pr9-shelf33.yml
+      - tools/return_pr9_shelf33.py
+permissions:
+  contents: read
+  actions: read
+jobs:
+  counts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            tools
+            pages
+            tests
+            metrics
+      - uses: actions/checkout@v4
+        with:
+          ref: 1ad955cee212ed056e0666e54e1c7f52713c2bf2
+          path: source
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /lists/
+            /packaging/extensions.txt
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 53248145570
+          name: linux-pr9-merge33
+          github-token: ${{ github.token }}
+          path: app
+      - name: Check package resources and account for real JIT jobs
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          echo 'fa063c76efcec786626c0007f15f23802084d494ebfb87979bcd65a55f501abb  app/sanderling' | sha256sum -c -
+          grep -qx 1ad955cee212ed056e0666e54e1c7f52713c2bf2 app/revision.txt
+          chmod +x app/sanderling
+          cp -r source/lists app/
+          mkdir -p app/extensions
+          cp source/packaging/extensions.txt app/extensions/README.txt
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+          xvfb-run -a -s '-screen 0 1440x1000x24' python3 -uB tools/return_pr9_shelf33.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr9-native-return-counters33
+          path: counts/
+          retention-days: 14
+          if-no-files-found: error
