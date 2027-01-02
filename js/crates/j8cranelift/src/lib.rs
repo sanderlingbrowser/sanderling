@@ -450,6 +450,11 @@ impl Workers {
     }
 
     fn serve() {
+        // On Linux niceness belongs to the calling thread. Let page threads win more CPU
+        // under contention while still compiling immediately on an available processor.
+        #[cfg(target_os = "linux")]
+        // SAFETY: nice takes an integer increment and no pointers.
+        unsafe { libc::nice(3); }
         let mut compiler = Compiler::default();
         let mut batch = Batch::default();
         let mut began = Instant::now();
