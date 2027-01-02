@@ -8,6 +8,8 @@ The first independent trials vary the prepared call frame and the handling of re
 
 ## Shipped preview and PR head
 
+The [paired benchmark results](pr9-preview33-effects.csv) give the effect, 95% interval, number of hosts and exact binaries for each completed comparison. A positive score is better. A positive page or script time is slower. Each comparison uses both browsers on the same worker.
+
 In 18 official Speedometer sessions on three GitHub-hosted Linux VMs, shipped Preview 33 scored 27.50% higher than the existing PR (95% interval +19.95% to +35.53%). Separate groups of three pricing and three reports workers measured the elapsed times below. Each interval weights workers equally. [Original run and raw results](https://github.com/sanderlingbrowser/sanderling/actions/runs/53248297983) · [Verified summary](https://github.com/sanderlingbrowser/sanderling/actions/runs/53248297983/artifacts/18445119432)
 
 | Elapsed time | Shipped Preview 33 vs PR #9 | 95% interval |
