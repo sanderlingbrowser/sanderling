@@ -45,12 +45,22 @@ def main():
     trace = Path("/sys/kernel/tracing/uprobe_events")
     subprocess.run(["sudo","-n","test","-e",trace],check=True)
     def register(line):
-        subprocess.run(["sudo","-n","tee","-a",trace],input=line+"\n",text=True,stdout=subprocess.DEVNULL,check=True)
+        op=subprocess.run(["sudo","-n","tee","-a",trace],input=line+"\n",text=True,stdout=subprocess.DEVNULL)
+        if op.returncode:
+            subprocess.run(["sudo","-n","tail","-12","/sys/kernel/tracing/error_log"],check=False)
+            raise RuntimeError(f"tracefs rejected {line}")
     installed=[]
     logs=[]
     try:
         for label,item in probes.items():
-            register(f"p:sanderling33/{label} {app}:0x{item['file_offset']:x}")
+            # Ask perf to create the event at the verified ELF virtual address. On kernels which no
+            # longer accept the historical tracefs spelling it chooses the kernel's supported form.
+            vma=item["file_offset"] - layout["offset"] + layout["vma"]
+            cmd=["sudo","-n",os.environ["PERF"],"probe","-x",str(app),"--add",f"sanderling33:{label}=0x{vma:x}"]
+            made=subprocess.run(cmd,text=True,capture_output=True)
+            print(made.stdout, made.stderr,flush=True)
+            if made.returncode:
+                register(f"p:sanderling33/{label} {app}:0x{item['file_offset']:x}")
             installed.append(label)
         with HTTPServer(("127.0.0.1",0),Page) as server:
             threading.Thread(target=server.serve_forever,daemon=True).start()
@@ -93,7 +103,7 @@ def main():
         (out/"number-counts.json").write_text(json.dumps(logs,indent=2))
     finally:
         for label in reversed(installed):
-            register(f"-:sanderling33/{label}")
+            subprocess.run(["sudo","-n",os.environ["PERF"],"probe","--del",f"sanderling33:{label}"],check=True)
 
 
 if __name__=="__main__":
