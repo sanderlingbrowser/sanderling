@@ -1,0 +1,20 @@
+name: Verify recovered PR 9 weakrefs comparisons
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/review-pr9-weakrefs33.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  review:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - study: linux-pr9-weak33
+            source_run: '53268010027'
+    uses: ./.github/workflows/review-pr9-archives33.yml
+    with:
+      study: ${{ matrix.study }}
+      source_run: ${{ matrix.source_run }}
