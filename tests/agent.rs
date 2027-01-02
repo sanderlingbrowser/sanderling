@@ -318,6 +318,9 @@ fn javascript_property_and_call_feedback() {
     let names = include_str!("j8-numeric-names.js");
     let answer = agent.call("evaluate", json!({ "script": names })).unwrap();
     has(&answer, &["numeric names ok"]);
+    let literals = include_str!("j8-literal-arithmetic.js");
+    let answer = agent.call("evaluate", json!({ "script": literals })).unwrap();
+    has(&answer, &["literal arithmetic ok"]);
 }
 
 #[test]
