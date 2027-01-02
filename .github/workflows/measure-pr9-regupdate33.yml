@@ -1,4 +1,4 @@
-name: Compare direct local accumulator updates on the original pricing and report pages
+name: Verify direct local accumulator updates on the original pricing and report pages
 on:
   push:
     branches: [bench/pr9-measure33]
