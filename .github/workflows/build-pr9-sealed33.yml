@@ -1,0 +1,16 @@
+name: Build PR 9 sealed packaged filter image
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/build-pr9-sealed33.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '33'
+      revision: ab78daef3f912a43a65c4b240ba32f567aae01fc
+      artifact: linux-pr9-sealed33
+      bundle_filter_image: true
+      seal_filter_image: true

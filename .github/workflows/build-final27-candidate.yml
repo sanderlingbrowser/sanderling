@@ -29,6 +29,9 @@ on:
       bundle_filter_image:
         type: boolean
         default: false
+      seal_filter_image:
+        type: boolean
+        default: false
       linux_profile:
         type: string
         default: ''
@@ -144,6 +147,8 @@ jobs:
           sha256sum packaging/profile/linux.profdata.xz target/profile/often.profdata > output/selected-profile.sha256
       - name: Package the compiled filters with the browser that generated them
         if: inputs.bundle_filter_image
+        env:
+          SEAL: ${{ inputs.seal_filter_image }}
         run: |
           set -euo pipefail
           test "$RELEASE" = 33
@@ -153,8 +158,25 @@ jobs:
           cd output
           echo '5e7ce5b85bbead7c716f55c8ee1f56df58ad1c09c936efbd9ebc399dfa216552  lists/easylist.txt' | sha256sum -c -
           echo '32dcf24e22c96b641ce7a18702334dd826151389bdc9f473cadc6e123985db58  lists/easyprivacy.txt' | sha256sum -c -
-          ./sanderling --compile-filter-lists "$PWD/lists"
+          if [[ "$SEAL" == true ]]; then
+            python3 ../packaging/linux/filter_image.py "$PWD"
+            python3 - <<'PY'
+          import hashlib
+          from pathlib import Path
+          image = Path("lists/compiled-v1.bin").read_bytes()
+          header = image[:72]
+          assert len(image) > 72 and header[:8] == b"SLRULE1\0"
+          assert header[40:] == hashlib.sha256(image[72:]).digest()
+          with Path("sanderling").open("rb") as exe:
+              exe.seek(-48, 2)
+              assert exe.read() == b"SanderlingRules1" + hashlib.sha256(header).digest()
+          Path("filter-seal.txt").write_text(hashlib.sha256(header).hexdigest()+"\n")
+          PY
+          else
+            ./sanderling --compile-filter-lists "$PWD/lists"
+          fi
           test -s lists/compiled-v1.bin
+          sha256sum sanderling > builds.sha256
           sha256sum sanderling lists/{easylist.txt,easyprivacy.txt,compiled-v1.bin} > filter-image.sha256
       - name: Verify selected records and preserve them for the integration build
         if: inputs.check_executor_profile
@@ -209,6 +231,8 @@ jobs:
         if: inputs.bundle_filter_image
         run: |
           set -euo pipefail
+          export RUSTC_WRAPPER="$PWD/target/profile/wrapper"
+          export PROFILE_USE="$PWD/target/profile/often.profdata"
           cargo test --profile preview --locked --lib ad_block:: | tee output/filter-unit.log
           grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed;' output/filter-unit.log
       - name: Load preview resources and run the repository browser integration tests
