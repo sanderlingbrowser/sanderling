@@ -1,0 +1,13 @@
+name: Compare PR 9 register-copy lookahead on stock-profile JSON on Preview 33
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/measure-pr9-copy33.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    uses: ./.github/workflows/compare-release-variants.yml
+    with:
+      study: linux-pr9-copy33
