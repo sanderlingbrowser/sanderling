@@ -1,0 +1,15 @@
+name: Build PR 9 quick native call dispatch
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/build-pr9-quick33.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '33'
+      revision: ef17b04355d86a52d38dcb531d4f912fd917c7dc
+      artifact: linux-pr9-quick33
+      linux_profile: 3dc26160db332153f8a411c10d9668c2c80dbeb7a59b93bbbd2e4069ba0f89e1
