@@ -1,0 +1,89 @@
+name: Check page compiler recruitment and browser output on four Linux CPUs
+on:
+  push:
+    branches: [bench/pr9-cpu33]
+    paths: [.github/workflows/check-pr9-worker-cap33.yml]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: |
+            tools
+            metrics
+            pages
+            tests
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 3d5e7fad2d2bdf5f08c33cf9f4983fd103e47190
+          fetch-depth: 2
+          path: base
+          sparse-checkout: |
+            lists
+            packaging
+            tests/pages
+          persist-credentials: false
+      - name: Verify exact revisions, native executables, resources and compiler inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git -C base rev-parse HEAD^)" = 4718ab0cd35b6c95b354b792460b8c771018e6a8
+          test "$(git -C base diff --name-only HEAD^ HEAD)" = js/crates/j8cranelift/src/lib.rs
+          mkdir -p results/identity
+          for label in plain limit; do
+            case "$label" in
+              plain) run=53261680547; revision=4718ab0cd35b6c95b354b792460b8c771018e6a8 ;;
+              limit) run=53261680487; revision=3d5e7fad2d2bdf5f08c33cf9f4983fd103e47190 ;;
+            esac
+            folder=engines/$label
+            records=results/identity/$label
+            mkdir -p "$folder" "$records"
+            artifact="linux-pr9-${label}33"
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts" |
+              jq -e --arg name "$artifact" '[.artifacts[] | select(.name==$name and .expired==false)] | select(length==1) | .[0] | {id,name,digest,workflow_run}' > "$records/package.json"
+            id=$(jq -er '.id' "$records/package.json")
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > package.zip
+            echo "$(jq -er '.digest | sub("^sha256:";"")' "$records/package.json")  package.zip" | sha256sum -c -
+            unzip -qo package.zip -d "$folder"
+            test "$(cat "$folder/revision.txt")" = "$revision"
+            (cd "$folder" && sha256sum -c builds.sha256)
+            for file in builds.sha256 inputs.sha256 revision.txt rust.txt selected-profile.sha256; do
+              cp "$folder/$file" "$records/"
+            done
+            (cd base && sha256sum -c "../$records/inputs.sha256")
+            grep -Fqx "$(sha256sum base/packaging/profile/linux.profdata.xz | cut -d' ' -f1)  packaging/profile/linux.profdata.xz" "$records/selected-profile.sha256"
+            cp -a base/lists "$folder/"
+            mkdir -p "$folder/extensions"
+            cp base/packaging/extensions.txt "$folder/extensions/README.txt"
+            chmod +x "$folder/sanderling"
+            (cd "$folder" && find lists extensions -type f -print0 | sort -z | xargs -0 sha256sum) > "$records/resources.sha256"
+          done
+          for file in inputs.sha256 selected-profile.sha256 resources.sha256 rust.txt; do
+            cmp "results/identity/plain/$file" "results/identity/limit/$file"
+          done
+          test "$(cut -d' ' -f1 results/identity/plain/builds.sha256)" != "$(cut -d' ' -f1 results/identity/limit/builds.sha256)"
+      - name: Observe live compiler threads, exact script results and allowed or blocked WebAssembly
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+          xvfb-run -a -s '-screen 0 1440x1000x24' python3 -uB harness/tools/check_pr9_worker_cap33.py
+      - name: Verify the three DOM geometry states and complete 1280 by 900 frames
+        if: ${{ !cancelled() && hashFiles('engines/plain/sanderling', 'engines/limit/sanderling') != '' }}
+        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -uB harness/tools/bench_targeted.py plain limit --rgb
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr9-compiler-pool-browser-parity33
+          path: results/
+          retention-days: 14
+          if-no-files-found: error
