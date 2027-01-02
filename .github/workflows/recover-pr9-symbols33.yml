@@ -1,0 +1,89 @@
+name: Recover native symbols for the measured PR 9 executable
+on:
+  push:
+    branches: [bench/pr9-cpu33]
+    paths: [.github/workflows/recover-pr9-symbols33.yml]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  recover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_PREVIEW_STRIP: none
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 5ad306456edb9e5407ea2d3be5456102018d737c
+          persist-credentials: false
+      - name: Reproduce the source, root path, inputs and flags of the clean W build
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = 5ad306456edb9e5407ea2d3be5456102018d737c
+          mkdir output
+          python3 -B packaging/profile/test_build.py
+          git rev-parse HEAD > output/revision.txt
+          rustc -vV | tee output/rust.txt | grep 09a4ad6b65feb4e363c5625faf96a1e53db026b5
+          sha256sum Cargo.lock packaging/profile/often.profdata.xz packaging/profile/linux.profdata.xz > output/inputs.sha256
+          grep -qx '3f4032871a251642411c4dbbe04a54a7be7439e48a71830e233b6b695656b13e  Cargo.lock' output/inputs.sha256
+          grep -qx '5d1f39039891eed60e5808f94e8c748a3fa11eb7ae25f6c620c2d86178a6da63  packaging/profile/often.profdata.xz' output/inputs.sha256
+          grep -qx '3dc26160db332153f8a411c10d9668c2c80dbeb7a59b93bbbd2e4069ba0f89e1  packaging/profile/linux.profdata.xz' output/inputs.sha256
+          python3 packaging/profile/build.py --profile preview --locked --bin sanderling | tee output/profile-build.log
+          grep -qx 'Using linux.profdata.xz' output/profile-build.log
+          cmp target/profile/often.profdata <(xz -dc packaging/profile/linux.profdata.xz)
+          if command -v llvm-strip >/dev/null; then
+            llvm-strip --strip-all -o output/sanderling target/preview/sanderling
+          else
+            strip --strip-all -o output/sanderling target/preview/sanderling
+          fi
+          git diff --exit-code
+      - name: Verify the measured package and compare executable sections before resolving symbols
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir measured symbols
+          curl_path="repos/$GITHUB_REPOSITORY/actions/artifacts/18335664395/zip"
+          gh api "$curl_path" > measured.zip
+          echo 'e8c4ce38f0d39589ce26fbd1f767edd5ed7ca4188f89bf8b952f60ddf1af18ad  measured.zip' | sha256sum -c -
+          unzip -q measured.zip -d measured
+          echo '3950059e83441a9f2bad4223b75efb2b973ddc3117cc8ac8a24eca77f0b045c6  measured/sanderling' | sha256sum -c -
+          cmp output/revision.txt measured/revision.txt
+          cmp output/rust.txt measured/rust.txt
+          cmp output/inputs.sha256 measured/inputs.sha256
+          nm -n -S -C --defined-only target/preview/sanderling | xz -T1 -3 > symbols/nm.txt.xz
+          xz -T2 -1 -c target/preview/sanderling > symbols/rebuilt-with-symbols.elf.xz
+          python3 - <<'PY'
+          import hashlib,json,subprocess
+          from pathlib import Path
+          def digest(data):
+              return hashlib.sha256(data).hexdigest()
+          def identity(exe):
+              raw=Path(exe).read_bytes()
+              rows=subprocess.check_output(["objdump","-h",exe],text=True).splitlines()
+              row,=(fields for fields in map(str.split,rows) if len(fields)>6 and fields[1]==".text")
+              size,vma,offset=[int(row[k],16) for k in (2,3,5)]
+              text=raw[offset:offset+size]
+              assert len(text)==size
+              return dict(executable_sha256=digest(raw),text=dict(vma=vma,size=size,offset=offset,sha256=digest(text)))
+          artifact=identity("measured/sanderling")
+          source=identity("target/preview/sanderling")
+          stripped=identity("output/sanderling")
+          assert source["text"]==stripped["text"]
+          assert artifact["text"]["sha256"]=="6f0f44659c9808c60e9a1abf768732d1662cc7399dab77ad9eb6778f00ea3d37"
+          symbols=Path("symbols")
+          receipt=dict(measured=artifact,rebuilt=source,stripped=stripped,
+                       whole_text_match=source["text"]==artifact["text"],
+                       whole_binary_match=stripped["executable_sha256"]==artifact["executable_sha256"],
+                       map_sha256=digest((symbols/"nm.txt.xz").read_bytes()))
+          (symbols/"identity.json").write_text(json.dumps(receipt,indent=2))
+          print(json.dumps(receipt),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pr9-measured-symbol-recovery33
+          path: symbols/
+          retention-days: 14
