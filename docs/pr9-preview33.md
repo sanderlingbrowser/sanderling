@@ -2,6 +2,17 @@
 
 The current comparison pins PR #9 at `5ad30645`, the shipped Preview 33 at `e67034cf` and main at `cd9c1dce`. The combined candidate `d36c7cf5` contains both the PR and main. It includes the packaged filter index, guarded key counts, scalar type comparisons and literal folding. The earlier trials below retain their original source revisions. [Combined comparison](https://github.com/sanderlingbrowser/sanderling/actions/runs/53272558964) · [Candidate source](https://github.com/sanderlingbrowser/sanderling/compare/cd9c1dced26bc4ebd3f81c231afc020aa1553178...d36c7cf50ab0eadad0db7a84943a40ac4b703279)
 
+| Combined candidate | Versus shipped Preview 33 | Versus PR #9 |
+| --- | ---: | ---: |
+| Speedometer 3.1 score | −0.09% | +28.02% |
+| Pricing page load | −22.75% | −11.67% |
+| First pricing calls | −6.55% | +4.51% |
+| Eight warmed pricing calls | +3.79% | +13.64% |
+| Report page load | −37.66% | −27.31% |
+| Report aggregation | −2.66% | +19.68% |
+
+Higher scores and shorter times are better. Six independent score VMs ran 72 official sessions and verified 41,760 timed actions. Three other VMs measured each business page. Against PR #9, the 95% intervals were +0.38% to +28.64% for warmed pricing and +13.03% to +26.73% for aggregation. The direct comparison against the index-only package found a 6.16% warmed pricing improvement (−6.29% to −6.02%). The remaining gaps against PR #9 keep this combination on its staging branch. [Matched timings](https://github.com/sanderlingbrowser/sanderling/actions/runs/53272558964) · [Exact-package integration tests](https://github.com/sanderlingbrowser/sanderling/actions/runs/53275905160)
+
 The two external references are the published x86-64 Linux Preview 33 (`e67034cf`) and the executable already measured for PR #9 (`5ad30645`). The PR is based on Preview 25. A stock build of current main (`c7c8cb55`) provides a third comparison because the packaged release and main have different browser-shell code. The merge candidate (`1ad955ce`) uses exactly main's JavaScript engine, layout code and Cargo dependency lock. Its native x86-64 GNU/Linux compiler profile comes from the PR. [Release](https://github.com/sanderlingbrowser/sanderling/releases/tag/v0.1.0-preview.33) · [PR](https://github.com/sanderlingbrowser/sanderling/pull/9) · [Merge candidate](https://github.com/sanderlingbrowser/sanderling/commit/1ad955cee212ed056e0666e54e1c7f52713c2bf2)
 
 Measure the original pricing and reporting pages under fresh navigation, with the same binaries in different orders on each hosted VM. Use within-worker comparisons for full pricing load, the first call, the eight warmed calls, full report load and report aggregation. Require the existing answer, geometry and rendered-frame checks. Record official Speedometer 3.1 results for the same executables. Check the two external references and the direct code parent for every proposed change. A favorable Speedometer score by itself cannot settle a page regression. [Pinned inputs and comparison](https://github.com/sanderlingbrowser/sanderling/actions/runs/53248297946)
@@ -107,3 +118,7 @@ Literal folding reduced cold pricing calls by 6.96% against its parent (95% inte
 ## Legacy callback reflection
 
 A getter that inspects a currently executing sloppy function can observe a tier-dependent argument count in existing packages. Stock current main and the index-only package both reported three before warm-up and five afterward. On three launches of the exact same combined executable the warmed counts were five, three and five. The getter consistently received a TypeError for concise methods, arrows and strict callbacks in every phase. This diagnostic uses a separate page from the performance workloads. [Exact packages and observations](https://github.com/sanderlingbrowser/sanderling/actions/runs/53273384272/artifacts/18456855508)
+
+## Repeated and distinct report inputs
+
+The original uses 120 input strings with 30 distinct contents, visited 6,000 times. Three fresh VMs also timed the unmodified validator and aggregator on streams of 6,000 independently separated lines. Each stream checked all counts, including the full per-version distribution, after timing. With 30 different byte sequences, Preview 33 took 23.40% longer than PR #9 (95% interval +0.06% to +52.17%). Giving the same records 6,000 different whitespace encodings produced a 24.69% gap (+6.69% to +45.74%). A stream with 5,403 distinct records exercised the cap on tracked versions and produced a 32.76% gap (+17.91% to +49.47%). The original also ran on each VM and took 16.29% longer on the preview (+3.54% to +30.61%). These results establish a gap even when a parsed-record cache would see few repeated inputs. [Hosted comparison](https://github.com/sanderlingbrowser/sanderling/actions/runs/53275779197) · [Workloads](../tools/pr9_report_batches33.py)
