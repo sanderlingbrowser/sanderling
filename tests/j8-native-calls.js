@@ -87,5 +87,21 @@
         box.run = read;
     }
     check(Object.getPrototypeOf(named(box, row, "x")) === Object.prototype, "realm restored");
+    const firstReceiver = {}, outerReceiver = {};
+    function accepts(value, index, array) {
+        return this === firstReceiver && value === array[index] && arguments.length === 3;
+    }
+    const wrapped = accepts.bind(firstReceiver).bind(outerReceiver);
+    function withPrefix(prefix, value, index, array) {
+        return prefix === 17 && accepts.call(this, value, index, array);
+    }
+    const prefixed = withPrefix.bind(firstReceiver, 17).bind(outerReceiver);
+    for (let i = 0; i < 600; ++i) {
+        check([1, 2, 3].every(wrapped, outerReceiver), "innermost bound receiver");
+        check([1, 2, 3].every(prefixed), "bound prefix");
+    }
+    const revoked = Proxy.revocable(wrapped, {});
+    revoked.revoke();
+    check(caught(() => [1].every(revoked.proxy)) instanceof TypeError, "revoked callback");
     return "native calls ok";
 })()

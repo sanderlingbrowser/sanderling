@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::ptr::NonNull;
 
-use j8framework::{Callback, Error, Forward, FuncId, ObjectKind, Scope, Value};
+use j8framework::{Callback, Error, Forward, FuncId, Scope, Value};
 
 use super::{Enter, Launcher, Machine, MachineCtx};
 use crate::{Budget, ExecutionData, Executor, Flow, Frame, Loaded, LoadedRef, Running, STACK_LIMIT, State};
@@ -306,11 +306,8 @@ impl Executor<'_> {
     /// What calls `callee` with `this`, once for each time that a native function wants to.
     pub(crate) fn prepare_callback<'scope>(&self, a: &mut Scope<'scope, '_>, mut callee: Value<'scope>, mut this: Value<'scope>) -> Callback<'scope> {
         // A bound function that has no arguments of its own only stands for another with another receiver.
-        while let Some(o) = callee.as_object()
-            && let ObjectKind::Bound(b) = &o.borrow().kind
-            && b.args.is_empty()
-        {
-            (callee, this) = (b.target, b.this);
+        while let Some(bound) = callee.as_object().and_then(|o| o.bound_to()) {
+            (callee, this) = bound;
         }
         let mut cb = Callback::from((callee, this));
         // One of another realm takes the long way there.
