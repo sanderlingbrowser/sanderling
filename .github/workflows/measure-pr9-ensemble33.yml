@@ -1,0 +1,13 @@
+name: Verify the integrated signed browser on Speedometer and original business pages
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/measure-pr9-ensemble33.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    uses: ./.github/workflows/compare-release-variants.yml
+    with:
+      study: linux-pr9-ensemble33
