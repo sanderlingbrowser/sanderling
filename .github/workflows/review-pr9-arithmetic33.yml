@@ -1,0 +1,20 @@
+name: Verify recovered PR 9 arithmetic comparisons
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/review-pr9-arithmetic33.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  review:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - study: linux-pr9-arithmetic33
+            source_run: '53267729729'
+    uses: ./.github/workflows/review-pr9-archives33.yml
+    with:
+      study: ${{ matrix.study }}
+      source_run: ${{ matrix.source_run }}
