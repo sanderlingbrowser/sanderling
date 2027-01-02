@@ -16,6 +16,22 @@ The native packager regenerated the 2,389,304-byte index in 0.196 seconds. Compr
 
 The earlier two-worker study using `--allow-ads` measured the potential cost of filtering on the original pricing and report pages. It showed a substantial removable navigation cost while report aggregation itself remained slower than the published PR. The unflagged business-page study compares the packaged index with both the shipped browser and the current PR. [Filter-cost diagnostic](https://github.com/sanderlingbrowser/sanderling/actions/runs/53264145418/artifacts/18452381123) · [Unflagged pricing and reports comparison](https://github.com/sanderlingbrowser/sanderling/actions/runs/53268494511)
 
+### Same executable with the index present or missing
+
+Three hosted VMs each ran 12 adjacent, order-balanced pairs on each original page. Only the presence of the packaged index changed. All 144 timed visits used the same installed executable, original text lists, fresh browser processes and normal ad blocking. The returned pricing and aggregation values matched on every visit. An independent network and cosmetic check on each host observed nine raw parser workers and zero index parser workers. [Worker receipts](https://github.com/sanderlingbrowser/sanderling/actions/runs/53272044582)
+
+| Measured interval | Index effect | 95% paired host interval |
+| --- | ---: | ---: |
+| Pricing navigation | −10.91% | −15.97% to −5.54% |
+| Pricing process start through load | −7.95% | −9.96% to −5.91% |
+| First pricing call | +9.33% | −4.02% to +24.53% |
+| Eight warmed pricing calls | +0.99% | −15.08% to +20.11% |
+| Reports navigation | −33.88% | −43.20% to −23.03% |
+| Reports process start through load | −21.03% | −27.76% to −13.67% |
+| Report aggregation alone | +3.26% | −15.10% to +25.61% |
+
+The index shortened report navigation in all 36 pairs. Each host also saw faster pricing navigation. The warmed pricing effect varied from −6.55% to +6.97% across hosts. Cold pricing ran slower on each host, with individual paired effects from +3.99% to +15.45%. Intervals use the three independent worker means of paired log ratios and Student's t with two degrees of freedom. [Host-level ratios and times](https://github.com/sanderlingbrowser/sanderling/actions/runs/53272044582/artifacts/18454863110)
+
 ## Installed package verification
 
 The Ubuntu 24.04 host built each x64 format using the repository's writers and actual packaging tools. After extraction, each executable ran and reported its version. The executable, the packaged index and the original list files matched the inputs byte for byte. The license generator also ran on both the default x64 path and the explicit ARM64 path. The shipped ARM64 executable, staged on the x64 host, passed the release ABI check and retained SHA-256 `8325c41710d863b827a823b571647cb22d70026ebe5f8748a5fb9a2147435746`. The ARM package used its two source lists. [Extraction and ABI receipts](https://github.com/sanderlingbrowser/sanderling/actions/runs/53269084947/artifacts/18454256362)
