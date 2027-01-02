@@ -1,4 +1,4 @@
-name: Observe the final enumeration helper on the original report page
+name: Observe the weak enumeration helper on the original report page
 on:
   push:
     branches: [bench/pr9-keys-sites33]
@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          ref: 9701ee582e1f660271a0f2a113e5c8842d79b56c
+          ref: 81c223fbeaa55adc6fbc4f1a35da9b2accf82df6
           path: product
           sparse-checkout: tests
       - name: Install the release runtime and locate Linux perf
@@ -49,8 +49,8 @@ jobs:
       - name: Compare the original fixture and record helper results outside timed jobs
         env:
           GH_TOKEN: ${{ github.token }}
-          FINAL_RUN: '53263270735'
-          FINAL_ARTIFACT: linux-pr9-enumfinal33
+          FINAL_RUN: '53266605444'
+          FINAL_ARTIFACT: linux-pr9-weak33
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -58,6 +58,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: pr9-enumeration-returns33
+          name: pr9-enumeration-weak-returns33
           path: receipt
           retention-days: 14
