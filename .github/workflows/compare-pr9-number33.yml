@@ -1,0 +1,53 @@
+name: Compare Boolean conversion forms on the same three ordinary browser packages
+on:
+  push:
+    branches: [bench/pr9-number-probe33]
+    paths:
+      - .github/workflows/compare-pr9-number33.yml
+      - tools/compare_pr9_boolean_conversion33.py
+permissions:
+  contents: read
+  actions: read
+jobs:
+  profile:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [0, 1, 2]
+    env:
+      HOST_ORDINAL: ${{ matrix.host }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            tools
+            pages
+            metrics
+            tests
+      - name: Stage the exact packages and matched native symbols
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          python3 -B tools/profile_pr9_navigation33.py stage
+          lscpu > results/cpu.txt
+      - name: Install the release runtime and locate Linux perf
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+      - name: Compare original and unary versions within each unchanged executable
+        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -uB tools/compare_pr9_boolean_conversion33.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pr9-number-headroom33-${{ matrix.host }}
+          path: |
+            results/number-headroom.json
+            results/builds.json
+            results/cpu.txt
+          retention-days: 14
