@@ -369,7 +369,7 @@ strip = "symbols"
 # of 303, and one that is hard to lay out in 1605 instead of 1718 (medians of 15).
 [profile.preview]
 inherits = "release"
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 # With the packages below, 126.4 MB on Linux instead of 132.1, and pages load as fast. With
 # `servo-script` at "s" it is 118 MB, but pages full of scripts take up to 11 % longer.
