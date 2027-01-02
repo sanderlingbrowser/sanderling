@@ -1,0 +1,63 @@
+name: Validate sealed filter indexes and fallback in the actual Linux package
+on:
+  push:
+    branches: [bench/pr9-sealed-proof33]
+    paths: [.github/workflows/verify-pr9-sealed-image33.yml]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: tools
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ab78daef3f912a43a65c4b240ba32f567aae01fc
+          path: base
+          sparse-checkout: |
+            lists
+            packaging
+          persist-credentials: false
+      - name: Validate the build archive and install the exact product files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir results package
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/53266165791/artifacts" |
+            jq -e '[.artifacts[] | select(.name=="linux-pr9-sealed33" and .expired==false)] | select(length==1) | .[0] | {id,name,digest,workflow_run}' > results/archive.json
+          id=$(jq -er .id results/archive.json)
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > package.zip
+          echo "$(jq -er '.digest | sub("^sha256:";"")' results/archive.json)  package.zip" | sha256sum -c -
+          unzip -qo package.zip -d package
+          test "$(cat package/revision.txt)" = "$(git -C base rev-parse HEAD)"
+          (cd package && sha256sum -c builds.sha256 && sha256sum -c filter-image.sha256)
+          (cd base && sha256sum -c ../package/inputs.sha256)
+          cmp package/lists/easylist.txt base/lists/easylist.txt
+          cmp package/lists/easyprivacy.txt base/lists/easyprivacy.txt
+          cp package/{revision.txt,builds.sha256,filter-image.sha256,inputs.sha256} results/
+          # Record the marginal compressed archive bytes with ordinary installer compression.
+          xz -c -6 package/lists/compiled-v1.bin | wc -c > results/sidecar-xz6-bytes.txt
+          mkdir package/extensions
+          cp base/packaging/extensions.txt package/extensions/README.txt
+          chmod +x package/sanderling
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends strace libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+      - name: Compare requests, visible output, reader paths and cold process load
+        env:
+          CHECK_ELF_SEAL: "1"
+        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -uB harness/tools/verify_pr9_filter_image33.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr9-sealed-filter-image-proof
+          path: results/
+          if-no-files-found: error
+          retention-days: 14

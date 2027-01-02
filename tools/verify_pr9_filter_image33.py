@@ -38,6 +38,9 @@ SCRIPTS = {"/ad_header.js": b"window.adScript=1", "/normal-hello.js": b"window.n
            "/sanderling-proof-original.js": b"window.probeScript=1"}
 CASES = {"raw":"bundled", "indexed":"bundled", "damaged":"bundled", "foreign":"bundled",
          "edited":"changed", "updated":"changed", "partial":"changed"}
+SEALED = os.environ.get("CHECK_ELF_SEAL") == "1"
+if SEALED:
+    CASES.update(rehashed="bundled", unstamped="bundled", symlink="bundled", renamed="bundled")
 
 
 def sha(file):
@@ -81,6 +84,11 @@ def prepare():
     started=time.perf_counter()
     subprocess.run([files/"sanderling", "--compile-filter-lists", duplicate], check=True)
     require((duplicate/FILE).read_bytes() == original, "Independent packaged index differs")
+    if SEALED:
+        with (files/"sanderling").open("rb") as exe:
+            exe.seek(-48, 2)
+            require(exe.read() == b"SanderlingRules1" + hashlib.sha256(original[:72]).digest(),
+                    "Packaged executable does not authenticate its image")
     save("size.json", dict(image_bytes=len(original), image_content_zlib9=len(zlib.compress(original,9)),
          easylist_bytes=(source/NAMES[0]).stat().st_size, easyprivacy_bytes=(source/NAMES[1]).stat().st_size,
          image_sha256=sha(source/FILE), build_seconds=time.perf_counter()-started))
@@ -97,6 +105,22 @@ def prepare():
             edited=bytearray(original)
             edited[len(edited)-1 if mode=="damaged" else 8] ^= 0x04
             image.write_bytes(edited)
+        if mode == "rehashed":
+            edited=bytearray(original)
+            edited[-1] ^= 1
+            edited[40:72] = hashlib.sha256(edited[72:]).digest()
+            image.write_bytes(edited)
+        if mode == "unstamped":
+            # Leave the archived executable intact; remove only the trailer on this copy.
+            (root/"sanderling").unlink()
+            shutil.copy2(files/"sanderling", root/"sanderling")
+            with (root/"sanderling").open("r+b") as exe:
+                exe.truncate(exe.seek(-48, 2))
+        if mode == "symlink":
+            (root/"sanderling").unlink()
+            (root/"sanderling").symlink_to(ROOT/"indexed/sanderling")
+        if mode == "renamed":
+            (root/"sanderling").rename(root/"released-browser")
         if mode in ("edited","partial"):
             with text.open("ab") as out:
                 out.write(ADDED)
@@ -115,10 +139,14 @@ def env(root):
     return dict(os.environ, XDG_DATA_HOME=str(root/"profile"), SANDERLING_PAGE_ERRORS=str(OUT/(root.name+"-pages.log")))
 
 
+def app(root):
+    return root/("released-browser" if root.name=="renamed" else "sanderling")
+
+
 def observe(root, server, *, traced=False):
     case = root.name
     url = f"http://127.0.0.1:{server.server_port}/fixture"
-    command = [root/"sanderling","--measure",url]
+    command = [app(root),"--measure",url]
     if traced:
         trace_folder = OUT/("trace-"+case)
         trace_folder.mkdir()
@@ -149,14 +177,14 @@ def observe(root, server, *, traced=False):
         path.unlink()
     require(len(readers)==1,f"Expected one filter reader: {readers}")
     row = readers[0]
-    require((len(row["parser_threads"])==0) if case=="indexed" else (len(row["parser_threads"])>=6),
+    require((len(row["parser_threads"])==0) if case in ("indexed","symlink","renamed") else (len(row["parser_threads"])>=6),
             f"Unexpected parser path on {case}: {row}")
     return dict(case=case,answer=answer,requests=list(server.hits),**row)
 
 
 def frame(root, url):
     with (OUT/(root.name+"-frame.log")).open("w") as err, subprocess.Popen(
-            [root/"sanderling","--mcp","--show"],env=env(root),stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+            [app(root),"--mcp","--show"],env=env(root),stdin=subprocess.PIPE,stdout=subprocess.PIPE,
             stderr=err,text=True,encoding="utf8") as child:
         try:
             browser=Browser(child)
