@@ -1,0 +1,81 @@
+name: Bound filter startup cost on the original ad-free pages
+on:
+  push:
+    branches: [bench/pr9-filter-upper33]
+    paths: [.github/workflows/observe-pr9-filter-cost33.yml]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  diagnose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        worker: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: |
+            tools
+            tests
+            metrics
+            pages
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: base
+          ref: 4718ab0cd35b6c95b354b792460b8c771018e6a8
+          sparse-checkout: |
+            lists
+            packaging
+          persist-credentials: false
+      - name: Verify the three executables, their release resources and compiler inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -uB harness/tools/observe_pr9_filter_cost33.py stage
+          (cd base && sha256sum -c ../results/P-inputs.sha256)
+          cmp results/P-resource-tree.txt <(git -C base ls-tree HEAD lists; git -C base rev-parse HEAD:packaging/extensions.txt)
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+      - name: Measure twelve balanced fresh-process blocks per page
+        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -uB harness/tools/observe_pr9_filter_cost33.py measure ${{ matrix.worker }}
+      - name: Compare exact answers, geometry and entire RGB output on each original page
+        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -uB harness/tools/observe_pr9_filter_cost33.py parity ${{ matrix.worker }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr9-filter-diagnostic-host-${{ matrix.worker }}
+          path: results/
+          retention-days: 14
+          if-no-files-found: error
+  summary:
+    needs: diagnose
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: |
+            tools
+            tests
+            metrics
+            pages
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pr9-filter-diagnostic-host-*
+          path: receipts
+      - name: Calculate per-host paired effects and a host-level interval
+        run: python3 -uB harness/tools/observe_pr9_filter_cost33.py review receipts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pr9-filter-diagnostic-summary
+          path: receipts/filter-cost.json
+          if-no-files-found: error
+          retention-days: 14
