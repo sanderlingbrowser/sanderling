@@ -16,6 +16,7 @@ use super::sorted::Table;
 use crate::extensions::rules::{hash, hash_site};
 
 /// A line such as `example.com,~www.example.com##.banner`.
+#[derive(serde::Deserialize, serde::Serialize)]
 pub struct HidingFilter<'a> {
     /// Separated by commas. None are all sites.
     pub sites: &'a str,

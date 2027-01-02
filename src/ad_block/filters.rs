@@ -4,6 +4,8 @@
 use std::collections::HashSet;
 use std::thread;
 
+use serde::{Deserialize, Serialize};
+
 use super::hiding::{Hiding, HidingFilter};
 use super::page_script::START;
 use super::sorted::Hashes;
@@ -16,30 +18,41 @@ const OWN: &str = include_str!("own.txt");
 const PARTS: usize = 3;
 
 /// Everything from the lists, ready to be asked.
-#[derive(Default)]
+#[derive(Default, Deserialize, Serialize)]
 pub struct Filters {
     /// Whole domains, by their hashes. Most filters are of this kind.
     domains: Hashes,
     /// The same for requests from other sites only.
     third_party_domains: Hashes,
+    #[serde(deserialize_with = "RuleSet::from_filter_list")]
     block: RuleSet,
     /// These win over `allow`.
+    #[serde(deserialize_with = "RuleSet::from_filter_list")]
     block_always: RuleSet,
     /// These are answered with something empty, because the site fails without an answer.
+    #[serde(deserialize_with = "RuleSet::from_filter_list")]
     answer: RuleSet,
+    #[serde(deserialize_with = "RuleSet::from_filter_list")]
     allow: RuleSet,
     /// Whole domains that windows must not go to.
     window_domains: Hashes,
     /// The same for `block`, `block_always` and `allow`, only for windows that a page opens.
+    #[serde(deserialize_with = "RuleSet::from_filter_list")]
     block_windows: RuleSet,
+    #[serde(deserialize_with = "RuleSet::from_filter_list")]
     block_windows_always: RuleSet,
+    #[serde(deserialize_with = "RuleSet::from_filter_list")]
     allow_windows: RuleSet,
     /// Pages on which nothing is blocked or hidden.
+    #[serde(deserialize_with = "RuleSet::from_filter_list")]
     allowed_pages: RuleSet,
     /// Pages on which nothing is hidden.
+    #[serde(deserialize_with = "RuleSet::from_filter_list")]
     no_hiding: RuleSet,
     /// Pages on which only what is meant for them is hidden.
+    #[serde(deserialize_with = "RuleSet::from_filter_list")]
     no_generic_hiding: RuleSet,
+    #[serde(skip)]
     pub hiding: Hiding,
 }
 
@@ -54,22 +67,10 @@ pub enum Answer {
 
 impl Filters {
     pub fn read(lists: &[&str]) -> Self {
-        // The first page waits for this, so all processors help.
-        let parts: Vec<&str> = lists
-            .iter()
-            .flat_map(|list| split(list, PARTS))
-            .chain([OWN])
-            .collect();
-        let mut lines = Lines::default();
-        thread::scope(|scope| {
-            let threads: Vec<_> = parts
-                .into_iter()
-                .map(|part| scope.spawn(|| Lines::read(part)))
-                .collect();
-            for thread in threads {
-                lines.append(thread.join().expect("a filter list could not be read"));
-            }
-        });
+        Self::from_lines(Lines::from_lists(lists))
+    }
+
+    fn from_lines(lines: Lines<'_>) -> Self {
         // They are written as the filter that they take back.
         let removed: HashSet<&str> = lines.removed.iter().copied().collect();
         let rules = |filters: Vec<(&str, Filter<'_>)>| {
@@ -114,6 +115,26 @@ impl Filters {
             no_generic_hiding: rules(lines.no_generic_hiding),
             hiding,
         }
+    }
+
+    /// The packaging tool records the network index plus the inputs of the cosmetic index.
+    /// Each process creates its own Names, so a new list still invalidates an old page's cache.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn pack(lists: &[&str]) -> Option<Vec<u8>> {
+        let mut lines = Lines::from_lists(lists);
+        let hiding = std::mem::take(&mut lines.hiding);
+        postcard::to_allocvec(&(Self::from_lines(lines), hiding)).ok()
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn unpack(bytes: &[u8]) -> Option<Self> {
+        let ((mut filters, hiding), rest) =
+            postcard::take_from_bytes::<(Self, Vec<HidingFilter<'_>>)>(bytes).ok()?;
+        if !rest.is_empty() {
+            return None;
+        }
+        filters.hiding = Hiding::new(hiding);
+        Some(filters)
     }
 
     #[cfg(test)]
@@ -201,6 +222,19 @@ struct Lines<'a> {
 }
 
 impl<'a> Lines<'a> {
+    fn from_lists(lists: &[&'a str]) -> Self {
+        // The first page waits for this, so all processors help.
+        let parts: Vec<_> = lists.iter().flat_map(|list| split(list, PARTS)).chain([OWN]).collect();
+        thread::scope(|scope| {
+            let threads: Vec<_> = parts.into_iter().map(|part| scope.spawn(|| Self::read(part))).collect();
+            let mut lines = Self::default();
+            for thread in threads {
+                lines.append(thread.join().expect("a filter list could not be read"));
+            }
+            lines
+        })
+    }
+
     fn read(text: &'a str) -> Self {
         let mut lines = Self::default();
         text.lines().for_each(|line| lines.add(line));
@@ -541,6 +575,34 @@ mod tests {
 
     fn check(list: &str, url: &str, page: &str) -> Answer {
         Filters::read(&[list]).check(&frame(url, page))
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn bundled_index_preserves_every_rule() {
+        use std::path::Path;
+        use std::sync::Arc;
+        use servo::page_filter::Hiding as _;
+        use crate::ad_block::hiding::PageHiding;
+
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("lists");
+        let lists = ["easylist.txt", "easyprivacy.txt"]
+            .map(|name| std::fs::read_to_string(folder.join(name)).unwrap());
+        let texts = lists.each_ref().map(String::as_str);
+        let raw = Filters::read(&texts);
+        let image = Filters::pack(&texts).unwrap();
+        let restored = Filters::unpack(&image).unwrap();
+        // This representation covers every domain, pattern, detail, priority and index.
+        assert!(postcard::to_allocvec(&raw).unwrap() == postcard::to_allocvec(&restored).unwrap());
+        let (_, selectors): (Filters, Vec<HidingFilter>) = postcard::from_bytes(&image).unwrap();
+        let original = Lines::from_lists(&texts).hiding;
+        assert!(selectors.len() > 10_000);
+        assert!(selectors.iter().map(|f| (f.sites, f.selector, f.is_exception))
+            .eq(original.iter().map(|f| (f.sites, f.selector, f.is_exception))));
+        // Both go through Hiding::new, including the per-load version used by open pages.
+        let raw = PageHiding::new(Arc::new(raw), "example.org", true);
+        let restored = PageHiding::new(Arc::new(restored), "example.org", true);
+        assert_ne!(raw.names().unwrap().version(), restored.names().unwrap().version());
     }
 
     #[test]

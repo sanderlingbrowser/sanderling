@@ -439,6 +439,33 @@ impl RuleSet {
         set.is_whole().then_some(set)
     }
 
+    /// Bundled ad-block rules only match requests. Their on-disk representation ends with
+    /// a zero for the absent response set. Reject a nested set before deserializing it.
+    pub(crate) fn from_filter_list<'de, D: Deserializer<'de>>(source: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct RequestRules {
+            rules: Vec<Rule>,
+            patterns: Vec<u8>,
+            domains: Vec<u64>,
+            details: Vec<Details>,
+            index: Vec<(u32, u32)>,
+            unindexed: Vec<u32>,
+            has_responses: bool,
+        }
+        let file = RequestRules::deserialize(source)?;
+        if file.has_responses {
+            return Err(serde::de::Error::custom("response rules in filter list"));
+        }
+        let set = Self {
+            rules: file.rules, patterns: file.patterns, domains: file.domains, details: file.details,
+            index: file.index, unindexed: file.unindexed, for_responses: None,
+        };
+        if !set.index.is_sorted() || !set.is_whole() {
+            return Err(serde::de::Error::custom("invalid filter rule index"));
+        }
+        Ok(set)
+    }
+
     /// Whether nothing points outside of the arrays.
     fn is_whole(&self) -> bool {
         let is_in = |span: &Span, length| {

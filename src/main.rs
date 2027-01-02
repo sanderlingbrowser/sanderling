@@ -189,6 +189,15 @@ fn start(started: Instant) -> Result<(), Box<dyn Error>> {
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            "--compile-filter-lists" => {
+                let folder = PathBuf::from(arguments.next().ok_or(USAGE)?);
+                if arguments.next().is_some() {
+                    return Err(USAGE.into());
+                }
+                sanderling::ad_block::lists::compile_bundled(&folder)?;
+                return Ok(());
+            }
             "--measure" => measure = true,
             "--pdf" => pdf = Some(PathBuf::from(arguments.next().ok_or(USAGE)?)),
             "--left-monitor" => left_monitor = true,

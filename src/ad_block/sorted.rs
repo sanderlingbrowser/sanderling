@@ -1,5 +1,7 @@
 //! A set of hashes that is quick to ask and small: 8 bytes for each, and hardly more.
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
 /// How many bits of a hash lead to its place.
 const BITS: u32 = 15;
 
@@ -9,6 +11,23 @@ const BITS: u32 = 15;
 pub struct Hashes {
     sorted: Box<[u64]>,
     starts: Box<[u32]>,
+}
+
+// The bucket offsets are derived from the keys. Rebuild them rather than trusting file offsets.
+impl Serialize for Hashes {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.sorted.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Hashes {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let sorted = Box::<[u64]>::deserialize(deserializer)?;
+        if !sorted.windows(2).all(|pair| pair[0] < pair[1]) {
+            return Err(serde::de::Error::custom("unsorted filter domains"));
+        }
+        Ok(Self { starts: starts(sorted.iter().copied()), sorted })
+    }
 }
 
 impl Hashes {

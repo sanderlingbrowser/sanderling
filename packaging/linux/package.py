@@ -175,6 +175,8 @@ def program_folder(folder, version):
     shutil.copyfile(PROGRAM, folder / "sanderling")
     (folder / "sanderling").chmod(0o755)
     shutil.copytree(ROOT / "lists", folder / "lists", copy_function=shutil.copyfile)
+    if KIND == "x64":
+        run(str(folder / "sanderling"), "--compile-filter-lists", str(folder / "lists"))
     write(folder / "extensions" / "README.txt", (HERE.parent / "extensions.txt").read_text(encoding="utf-8"))
     readme = (HERE / "README.txt").read_text(encoding="utf-8")
     write(folder / "README.txt", readme.replace("VERSION", version, 1).replace("PROCESSOR", PROCESSOR["needs"], 1))

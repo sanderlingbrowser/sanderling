@@ -6,6 +6,8 @@
 
 mod filters;
 mod hiding;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod image;
 pub mod lists;
 mod page_script;
 mod sorted;

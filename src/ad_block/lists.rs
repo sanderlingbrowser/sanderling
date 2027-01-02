@@ -59,21 +59,28 @@ impl Folders {
     }
 
     fn read(&self) -> Option<Filters> {
-        let texts: Vec<String> = LISTS
+        let selected: Vec<_> = LISTS
             .iter()
             .filter_map(|(name, _)| self.newest(name))
             .collect();
-        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let texts: Vec<&str> = selected.iter().map(|(_, text)| text.as_str()).collect();
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if selected.len() == LISTS.len()
+            && selected.iter().all(|(bundled, _)| *bundled)
+            && let Some(folder) = &self.program
+            && let Some(filters) = super::image::read(folder, &texts)
+        {
+            return Some(filters);
+        }
         (!texts.is_empty()).then(|| Filters::read(&texts))
     }
 
-    /// The version that is newer, as a new release can come with newer ones.
-    fn newest(&self, name: &str) -> Option<String> {
-        let folders = [&self.program, &self.data].into_iter().flatten();
-        folders
-            .filter_map(|folder| fs::read_to_string(folder.join(name)).ok())
-            .filter(|text| is_list(text))
-            .max_by_key(|text| version(text))
+    /// Whether the selected list is bundled, and its text. The data folder wins a tied version.
+    fn newest(&self, name: &str) -> Option<(bool, String)> {
+        [(true, &self.program), (false, &self.data)].into_iter()
+            .filter_map(|(bundled, folder)| Some((bundled, fs::read_to_string(folder.as_ref()?.join(name)).ok()?)))
+            .filter(|(_, text)| is_list(text))
+            .max_by_key(|(_, text)| version(text))
     }
 
     /// How long until the next update.
@@ -99,7 +106,7 @@ impl Folders {
                 .filter(|text| is_list(text))
                 .ok_or_else(|| format!("{name} did not arrive whole"))?;
             let old = self.newest(name);
-            if old.is_none_or(|old| version(&old) < version(&text)) {
+            if old.is_none_or(|(_, old)| version(&old) < version(&text)) {
                 write(name, &text).map_err(|error| error.to_string())?;
                 has_new = true;
             }
@@ -107,6 +114,20 @@ impl Folders {
         write(UPDATED, "").map_err(|error| error.to_string())?;
         Ok(has_new)
     }
+}
+
+/// Makes the optional index for the two text lists in a native Linux x64 package.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub fn compile_bundled(folder: &Path) -> std::io::Result<()> {
+    let mut texts = Vec::new();
+    for (name, _) in LISTS {
+        let text = fs::read_to_string(folder.join(name))?;
+        if !is_list(&text) {
+            return Err(std::io::Error::other(format!("invalid filter list: {name}")));
+        }
+        texts.push(text);
+    }
+    super::image::write(folder, &texts.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
 /// Such as `202612241752`, the time it was made.
@@ -198,11 +219,64 @@ mod tests {
         // Older ones do not take the place of newer ones.
         assert_eq!(folders.update(|_| Some(list(4).into())), Ok(false));
         assert_eq!(folders.update(|_| Some(list(6).into())), Ok(true));
-        assert_eq!(version(&folders.newest(LISTS[1].0).unwrap()), 6);
+        assert_eq!(version(&folders.newest(LISTS[1].0).unwrap().1), 6);
         assert!(folders.wait().unwrap() > UPDATE_AFTER / 2);
         // A new release brings newer ones.
         fs::write(program.join(LISTS[1].0), list(7)).unwrap();
-        assert_eq!(version(&folders.newest(LISTS[1].0).unwrap()), 7);
+        assert_eq!(version(&folders.newest(LISTS[1].0).unwrap().1), 7);
         fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn an_old_or_damaged_index_falls_back_to_the_selected_lists() {
+        use super::super::{Answer, image};
+        use crate::extensions::rules::Facts;
+
+        let root = std::env::temp_dir().join(format!("sanderling-filter-image-{}", std::process::id()));
+        let program = root.join("program");
+        let data = root.join("data");
+        fs::create_dir_all(&program).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        let folders = Folders { program: Some(program.clone()), data: Some(data.clone()) };
+        let url = Url::parse("https://a.com/").unwrap();
+        let facts = Facts::of_frame(&url, &Url::parse("https://b.org/").unwrap());
+        let text = list(5);
+        let neutral = text.replace("||a.com^", "||elsewhere.org^");
+        fs::write(program.join(LISTS[0].0), &text).unwrap();
+        fs::write(program.join(LISTS[1].0), &neutral).unwrap();
+        compile_bundled(&program).unwrap();
+        let texts = [text.as_str(), neutral.as_str()];
+        let answer = || folders.read().unwrap().check(&facts);
+        let loaded = || image::read(&program, &texts);
+        assert!(loaded().is_some());
+        assert_eq!(answer(), Answer::Block);
+        let path = program.join("compiled-v1.bin");
+        let original = fs::read(&path).unwrap();
+        for index in [0, 8, 40, original.len() - 1] {
+            let mut changed = original.clone();
+            changed[index] ^= 0x20;
+            fs::write(&path, changed).unwrap();
+            assert!(loaded().is_none());
+            assert_eq!(answer(), Answer::Block);
+        }
+        fs::write(&path, &original[..original.len() / 2]).unwrap();
+        assert!(loaded().is_none());
+        assert_eq!(answer(), Answer::Block);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(answer(), Answer::Block);
+        fs::write(&path, original).unwrap();
+        // A local edit can retain the same version and length.
+        let edited = text.replace("a.com", "z.net");
+        fs::write(program.join(LISTS[0].0), &edited).unwrap();
+        assert!(image::read(&program, &[&edited, &neutral]).is_none());
+        assert_eq!(answer(), Answer::Pass);
+        fs::write(program.join(LISTS[0].0), &text).unwrap();
+        for current in [neutral.clone(), neutral.replace("Version: 5", "Version: 6")] {
+            fs::write(data.join(LISTS[0].0), current).unwrap();
+            assert!(!folders.newest(LISTS[0].0).unwrap().0);
+            assert_eq!(answer(), Answer::Pass);
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 }
