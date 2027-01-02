@@ -1,0 +1,14 @@
+name: Build PR 9 unmodified current main at cd9c1dce
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/build-pr9-current33.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '33'
+      revision: cd9c1dced26bc4ebd3f81c231afc020aa1553178
+      artifact: linux-pr9-current33
