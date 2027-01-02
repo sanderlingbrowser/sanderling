@@ -25,22 +25,25 @@ jobs:
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           mkdir receipt
-          cp weak/js/tests/object_keys_lifetime.rs strong/js/tests/object_keys_lifetime.rs
-          cat >>strong/js/Cargo.toml <<'TOML'
-          [[test]]
-          name = "object_keys_lifetime"
-          path = "tests/object_keys_lifetime.rs"
+          for label in strong weak; do
+            mkdir -p "$label/js/crates/j8builtins/tests"
+            cp weak/js/tests/object_keys_lifetime.rs "$label/js/crates/j8builtins/tests/object_keys_lifetime.rs"
+            cat >>"$label/js/crates/j8builtins/Cargo.toml" <<'TOML'
+          [dev-dependencies]
+          j8executor.workspace = true
+          j8platform.workspace = true
           TOML
+          done
           export CARGO_TARGET_DIR="$RUNNER_TEMP/keys-gc-target"
-          export CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
+          export CARGO_BUILD_JOBS=2 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
           for label in strong weak; do
             (
               cd "$label"
               cp Cargo.lock js/Cargo.lock
               git rev-parse HEAD > "../receipt/$label.revision"
-              sha256sum js/tests/object_keys_lifetime.rs > "../receipt/$label.fixture"
-              cargo test --manifest-path js/Cargo.toml -p j8 -p j8framework -p j8executor --features j8framework/whole,hashbrown/default-hasher --test object_keys_lifetime -- --nocapture
-            ) > "receipt/$label.log" 2>&1 && result=0 || result=$?
+              sha256sum js/crates/j8builtins/tests/object_keys_lifetime.rs > "../receipt/$label.fixture"
+              cargo test --manifest-path js/Cargo.toml -p j8builtins -p j8framework -p j8executor --features j8framework/whole,hashbrown/default-hasher --test object_keys_lifetime -- --nocapture
+            ) 2>&1 | tee "receipt/$label.log" && result=0 || result=$?
             tail -25 "receipt/$label.log"
             if test "$label" = strong; then
               test "$result" -ne 0
