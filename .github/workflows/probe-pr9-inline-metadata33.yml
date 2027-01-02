@@ -1,8 +1,8 @@
-name: Check compiler selection and executed guarded inline bodies on the original report
+name: Inspect actual callback feedback as the shipping renderer requests compilation
 on:
   push:
-    branches: [bench/pr9-twin-execution33]
-    paths: [.github/workflows/probe-pr9-inline-metadata33.yml, tools/probe_pr9_inline_metadata.py, tools/pr9_read_inline_gdb.py]
+    branches: [bench/pr9-callback-feedback33]
+    paths: [.github/workflows/probe-pr9-inline-metadata33.yml, tools/probe_pr9_inline_metadata.py, tools/pr9_read_ask_gdb.py, tools/probe_pr9_ask_layout.rs, tools/probe_pr9_ask_ic.rs]
 permissions:
   contents: read
   actions: read
@@ -21,6 +21,20 @@ jobs:
             tests
             pages
             metrics
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: product
+          ref: 4718ab0cd35b6c95b354b792460b8c771018e6a8
+      - name: Read the representation of this exact source's call feedback
+        run: |
+          set -euo pipefail
+          mkdir receipt
+          cp product/Cargo.lock product/js/Cargo.lock
+          cat tools/probe_pr9_ask_layout.rs >>product/js/crates/j8executor/src/machine.rs
+          cat tools/probe_pr9_ask_ic.rs >>product/js/crates/j8executor/src/ic.rs
+          export CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
+          (cd product/js && cargo test -p j8executor -p j8framework --features j8framework/whole,hashbrown/default-hasher --lib -- machine::pr9_ask_layout::exact --exact --nocapture) 2>&1 | tee receipt/field-layout.txt
       - name: Install the packaged runtime and native debugger
         run: |
           set -euo pipefail
@@ -32,11 +46,10 @@ jobs:
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          mkdir receipt
           xvfb-run -a -s '-screen 0 1440x1000x24' python3 -Bu tools/probe_pr9_inline_metadata.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: pr9-local-inline-execution33
+          name: pr9-ordinary-twin-feedback33
           path: receipt
           retention-days: 14

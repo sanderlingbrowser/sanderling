@@ -65,10 +65,13 @@ def offset(app, archive, revision, label):
     # the out pointer survives reliably across all exits, including tailcalls.
     for pattern in [r"test\s+%rdx,%rdx",r"imul\s+\$0x128,%rdx",r"0x110\(%r\w+\)",r"0x18\(%r\w+\)"]:
         assert re.search(pattern,asm),pattern
-    site, = [r for r in rows if re.search(r"12machine_site$",r)]
-    site_va,site_size=[int(i,16) for i in site.split()[:2]]
-    (OUT/f"{label}-machine-site.s").write_text(subprocess.check_output(["objdump","-d","--no-show-raw-insn",f"--start-address={site_va}",f"--stop-address={site_va+site_size}",str(app)],text=True))
-    return {k:int(m[3],16)+addr-sec["vma"] for k,addr in [("offset",va),("runtime_site",site_va)]}
+    result={}
+    for key in ("hot","ask"):
+        found,=[r for r in rows if "10j8executor7machine" in r and r.endswith("8Executor3"+key)]
+        address,size=[int(i,16) for i in found.split()[:2]]
+        (OUT/f"{label}-{key}.s").write_text(subprocess.check_output(["objdump","-d","--no-show-raw-insn",f"--start-address={address}",f"--stop-address={address+size}",str(app)],text=True))
+        result[key]=int(m[3],16)+address-sec["vma"]
+    return result
 
 
 def study(server, label, run, name, rev, layout, codes):
@@ -96,7 +99,7 @@ def study(server, label, run, name, rev, layout, codes):
                     cfg = dict(path=str(app),**at,layout=layout,codes=codes,receipt=str(receipt),ready=str(ready))
                     config = json.dumps(cfg)
                     ex = ["set pagination off","set confirm off","set print thread-events off","set debuginfod enabled off",
-                          "handle SIGPIPE SIGUSR1 SIGUSR2 nostop noprint pass","source tools/pr9_read_inline_gdb.py"]
+                          "handle SIGPIPE SIGUSR1 SIGUSR2 nostop noprint pass","source tools/pr9_read_ask_gdb.py"]
                     cmd = ["sudo","-n","env","TRACE_INPUT="+config,"gdb","-q","-nx","--batch","-p",str(pid),*(t for v in ex for t in ("-ex",v))]
                     with log.open("w") as f:
                         tracer = subprocess.Popen(cmd,stdout=f,stderr=subprocess.STDOUT)
@@ -122,7 +125,7 @@ def study(server, label, run, name, rev, layout, codes):
             report=json.loads(receipt.read_text())
             assert not report["errors"] and not report["pending"],report
             summaries.append(report)
-        assert i==0 or any(r["jobs"] for r in summaries),summaries
+        assert i==0 or any(any(e["body"]=="every" for e in r["transitions"]) for r in summaries),summaries
         print(label,i,summaries,flush=True)
 
 
@@ -135,14 +138,13 @@ def main():
     layout = {k:int(v) for k,v in re.findall(r"(\w+)=(\d+)",next(l for l in s.splitlines() if l.startswith("LAYOUT ")))}
     codes = {k:[int(w,16) for w in seq.split(",")] for k,seq in re.findall(r"^CODE (\w+) ([0-9a-f,]+)",s,re.M)}
     assert len(codes["predicate"]) == 8
-    with checked_artifact("53276394081","pr9-twin-gc-proof33") as archive:
-        test=archive.read("evidence.txt").decode()
-    site=next(l for l in test.splitlines() if l.startswith("SITE "))
-    layout.update({"site_"+k:int(v) for k,v in re.findall(r"(\w+)=(\d+)",site)})
+    test=(OUT/"field-layout.txt").read_text()
+    for group in ["ASK","IC"]:
+        line=next(l for l in test.splitlines() if l.startswith(group+" "))
+        layout.update({group.lower()+"_"+k:int(v) for k,v in re.findall(r"(\w+)=(\d+)",line)})
     with HTTPServer(("127.0.0.1",0),GatedPage) as server:
         threading.Thread(target=server.serve_forever,daemon=True).start()
         study(server,"base","53261680547","linux-pr9-plain33","4718ab0cd35b6c95b354b792460b8c771018e6a8",layout,codes)
-        study(server,"candidate","53276206424","linux-pr9-twincall33","472b06c69460b03c77a2ad0d2c88f76929bf1a2c",layout,codes)
         server.shutdown()
 
 
