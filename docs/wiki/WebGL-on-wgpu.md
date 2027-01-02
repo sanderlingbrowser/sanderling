@@ -88,7 +88,6 @@ At last we watched the whole card with the vendor's own tool. Over fifteen close
 WebGL 1 and 2 are available everywhere that Vulkan or Metal are. Contexts are always OpenGL ES 3.0 underneath. Missing:
 
 - **Compressed textures** in WebGL 2, which many engines want for memory and loading time. This is the most useful thing to add.
-- **`OffscreenCanvas`** can't have a WebGL context, so pages that draw in a worker can't.
 - **Lost devices.** If the graphics driver restarts, contexts should be told and restored. We don't handle that well.
 - **Most extensions.** `EXT_color_buffer_float`, `OES_texture_float_linear`, `KHR_parallel_shader_compile` and `WEBGL_debug_renderer_info` are there.
 

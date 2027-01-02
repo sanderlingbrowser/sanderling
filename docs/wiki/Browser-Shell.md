@@ -44,6 +44,16 @@ Normal windows are one process. What they share is in one place, and changes rea
 
 **Private windows** are another process that doesn't know where the profile is. See [there](Networking-Cookies-and-Storage.md#private-windows).
 
+### Profiles
+
+Work and home, or several people, can have tabs, cookies, bookmarks, history, extensions and settings of their own since preview.33. There were two ways to build that. One is to teach every store, cache and window to ask whose it is, and a single place that forgets mixes two lives. But the browser already kept everything in one folder. So [a profile is a folder and a process](https://github.com/sanderlingbrowser/sanderling/blob/main/src/profiles.rs). That is about 700 lines and not a change to everything, and a mistake can't mix up cookies that aren't in the process.
+
+- **The first profile is the old folder**, untouched. An older version finds everything in its place and doesn't see the others.
+- **The price is memory.** A second open profile is a second browser.
+- **It is a wall and not a lock.** Whoever can use your account on the computer can open every profile, and the settings say so.
+
+A profile can have an avatar, a small moving figure made on your computer from words of your own. It shows no people, and [POLICY.md](https://github.com/sanderlingbrowser/sanderling/blob/main/policy/POLICY.md) says what else it doesn't draw. No such check finds everything. Three of them take about a minute on four processors.
+
 ## The window's frame
 
 Tabs belong in the title bar, and each system has its own opinion on that.
@@ -99,7 +109,15 @@ Since preview.32, a PDF file opens in its tab. [hayro](https://github.com/Lauren
 
 **A site can still ask for a download**, and then gets one. Everything else that is a PDF file is shown.
 
-We went through the 1,109 files that the project pdf.js has collected for its tests, four pages of each. About a dozen were refused as broken, one page couldn't be drawn, and nothing crashed. Missing are forms, signatures, and showing the first pages while the rest is on its way. Printing makes a picture of each page, as [for other pages](#printing-and-pdf), and is slow for a whole book.
+We went through the 1,109 files that the project pdf.js has collected for its tests, four pages of each. About a dozen were refused as broken, one page couldn't be drawn, and nothing crashed. Missing are signatures, and showing the first pages while the rest is on its way. Printing makes a picture of each page, as [for other pages](#printing-and-pdf), and is slow for a whole book.
+
+### Filling in forms
+
+Since preview.33, forms can be filled in, saved and printed. The fields are ordinary HTML fields over the picture of the page, so typing, the Tab key and screen readers work as anywhere.
+
+Saving was the harder part. One can change a PDF file by adding to its end. That is short, and it depends on the old file being in order, which many aren't. We [write a new file](https://github.com/sanderlingbrowser/sanderling/blob/main/pdf/src/form.rs) with everything that can be reached from the start of the old one. Then it doesn't matter how the old one was written, or whether it was locked. Each field also gets a picture of its text, so programs that know nothing of forms show it too.
+
+To check this, we filled in all fields of 99 forms from the same collection, and read them back with another program. 685 of 688 values came back. The other three share their name with another field. Two things it doesn't do: a form's scripts never run, so sums aren't made, and a signed file stays as it is, since a change would break the signature.
 
 ## Spelling
 
@@ -150,6 +168,10 @@ It isn't anonymous in every sense. The company that runs our server sees network
 
 If a page's process dies, the tab says so and offers to load it again. If the browser dies, the next start offers the tabs. A note about the crash stays on the computer. Nothing is sent by itself, which is good for privacy and bad for finding faults. We depend on people telling us.
 
+## Before you leave
+
+Pages can say that something on them isn't saved. Since preview.33 the browser asks before such a page goes ([leaving.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/src/browser/leaving.rs)). A page that may hold on to people will, so there are limits. It is heard only if you have clicked or typed in it, and one that doesn't answer within a second isn't waited for. Whoever closes the tab again means it.
+
 ## Telling us about a problem
 
 So telling us should be easy. Since preview.31, "Report a problem…" in the menu and "Report it…" after a crash open a page that shows [the whole report](https://github.com/sanderlingbrowser/sanderling/blob/main/reports/README.md): what you write, the address of the page, the version, the system, whether ads were blocked, and the last lines of the notes about crashes, if there are any. You can take out all but the version and the kind of problem, and nothing leaves the computer before you press the button.
@@ -168,10 +190,9 @@ After an update, `sanderling://whats-new` opens once and says what has changed s
 ## What is left
 
 - **Screen readers in practice.** The caret in rich text boxes, text from stylesheets and the parts of date fields aren't told yet.
-- **A page for history**, profiles, tab groups that people can make themselves, search in open tabs.
+- **A page for history**, tab groups that people can make themselves, search in open tabs.
 - **Translations** of the interface. It is English only.
 - **Passwords**: saving and filling in.
 - **Spelling in other languages than English.** The format is the common one, but each dictionary has a licence of its own.
-- **Forms in PDF files.**
 - **Portable mode**: all data in the program's folder.
 - **Real printing.**

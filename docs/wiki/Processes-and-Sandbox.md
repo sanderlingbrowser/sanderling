@@ -77,6 +77,8 @@ For people who work on the engine, this has consequences:
 - **A global variable set by the browser doesn't exist in a page's process.** Whatever a page needs to know travels with its start.
 - **Messages on different channels arrive in any order.**
 - **Claims about a click** are checked against clicks that the browser itself has passed on. [Pop-ups](Browser-Shell.md#pop-ups) and the clipboard rely on that.
+- **A name isn't a right.** Messages name tabs, pages, drawings, states of the history. Since preview.33 the browser checks that each [belongs to the process](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-constellation/constellation.rs) that names it.
+- **What a page may not have doesn't reach its process.** If another site hasn't allowed an answer, [it stays in the browser](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-net/kept_back.rs).
 - **Handles and shared memory** go through the browser, which checks what they are. Memory that a page's process could still change or shrink is copied before use.
 
 ## Helpers that know one thing
@@ -125,7 +127,11 @@ Security work here means going through what goes wrong in other browsers. For ea
 
 None of this replaces a review by somebody else.
 
-**A scan by a machine.** We also let Daybreak, an automated AI review, look for faults in preview.20, preview.22 and preview.30. It found 10, 58 and 37, some of them counted more than once, and five of those in preview.30 are rated High. The [release notes](https://github.com/sanderlingbrowser/sanderling/releases/tag/v0.1.0-preview.32) say how many are repaired. They don't describe what is still open. It is no replacement for people who look at it.
+**A scan by a machine.** We also let Daybreak, an automated AI review, look for faults in preview.20, preview.22 and preview.30. It found 10, 58 and 37, some of them counted more than once. The [release notes of preview.33](https://github.com/sanderlingbrowser/sanderling/releases/tag/v0.1.0-preview.33) list all of them that are repaired, and the version that did it.
+
+The most useful lesson is about [the guard](#the-guard-at-the-door). All five findings of the scan of preview.30 that are rated High, and 25 of the 37 altogether, are about one case: an attacker has already taken over the process of a page. The browser then believed too much of what it said. We had checked who may send *which kind* of message, and too seldom whether the thing it was about belonged to the sender. All five are repaired in preview.33. Four of the 37 are open, none of them High.
+
+A scan by a machine is no replacement for people who look at it.
 
 ## What is left
 

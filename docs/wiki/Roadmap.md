@@ -53,7 +53,6 @@ What is on disk is [encrypted](Networking-Cookies-and-Storage.md#encrypted-on-di
 
 Besides the above:
 
-- Forms in [PDF files](Browser-Shell.md#pdf-files-in-a-tab)
 - Saving and filling in passwords
 - [Passkeys](Networking-Cookies-and-Storage.md#passkeys) that have proved themselves with real keys and phones
 - Portable mode, with all data in the program's folder
@@ -63,7 +62,7 @@ Besides the above:
 
 ## After 1.0
 
-Profiles, sync, translation, hardware video on Linux, phones, and perhaps protected video, if there is a way that we can stand behind.
+Sync, translation, hardware video on Linux, phones, and perhaps protected video, if there is a way that we can stand behind.
 
 [WebGPU](WebGL-on-wgpu.md#webgpu-which-is-off) is in the program and off. It goes on when it has run on enough graphics cards.
 
