@@ -79,6 +79,14 @@ def evidence(builds, recoveries, folder, verified):
             with ZipFile(path) as z, ZipFile(verified) as checks:
                 observed = json.loads(checks.read("filter-images.json"))[label]
                 verify_filter_image(source, digest, z.read("filter-image.sha256"), observed)
+                for name, required in (
+                    ("filter-unit.log", ("bundled_index_preserves_every_rule",
+                                         "an_old_or_damaged_index_falls_back_to_the_selected_lists")),
+                    ("ad_blocking.log", ("ads_are_blocked_and_hidden",)),
+                ):
+                    log = z.read(name).decode()
+                    check(re.search(r"test result: ok\. [1-9]\d* passed; 0 failed;", log) and
+                          all(test + " ... ok" in log for test in required), "Filter coverage " + name)
             outcome["filter_image"] = source["filter_image"]
         outcome.update(revision=revision, sha256=digest, suites=checked_suites(path))
         result[label] = outcome

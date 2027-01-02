@@ -80,6 +80,11 @@ jobs:
           export PROFILE_USE="$PWD/target/profile/often.profdata"
           suites=(agent line_clamp root_container debugger recording selectors stylesheets moves)
           if [[ "$RELEASE" == 28 ]]; then suites+=(fixed_tables resting_tabs); fi
+          if [[ -f output/filter-image.sha256 ]]; then
+            suites+=(ad_blocking)
+            cargo test --profile preview --locked --lib ad_block:: | tee output/filter-unit.log
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed;' output/filter-unit.log
+          fi
           test_args=()
           for suite in "${suites[@]}"; do test_args+=(--test "$suite"); done
           export TEST_SUITES="${suites[*]}"
