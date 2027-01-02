@@ -40,5 +40,34 @@
   catch (e) { same(e, marker); }
   same(false && (17 % operand("X", 4)), false);
   same(order, "LRlr");
+
+  function and(x, emit) { return x > 17 % 4 && emit(); }
+  function or(x, emit) { return x <= 17 % 4 || emit(); }
+  const payload = {};
+  let calls = 0;
+  const emit = () => { ++calls; return payload; };
+  for (let i = 0; i < 2200; ++i) {
+    same(and(0, emit), false);
+    same(or(1, emit), true);
+    same(and(2n, emit), payload);
+    same(or(NaN, emit), payload);
+  }
+  same(calls, 4400);
+  const box = { get x() { order += "P"; return {valueOf() { order += "p"; return 2; }}; } };
+  same(box.x > 1 && (order += "R", payload), payload);
+  same(order, "LRlrPpR");
+  try { and({valueOf() { throw marker; }}, emit); throw Error("missing comparison throw"); }
+  catch (e) { same(e, marker); }
+  try { or(Symbol(), emit); throw Error("missing Symbol error"); }
+  catch (e) { if (!(e instanceof TypeError)) throw e; }
+  same(calls, 4400);
+  same((null === 1 + 0) ?? payload, false);
+  same((0 !== -2 + 2) && payload, false);
+  same((5 > 32767 + 1) && payload, false);
+  same("x" + (1 + 2), "x3");
+  let minusZero = 0;
+  minusZero += -0 * 4;
+  same(minusZero, 0);
+  same(1 / (0 / -4), -Infinity);
   return "literal arithmetic ok";
 })()

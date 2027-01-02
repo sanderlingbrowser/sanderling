@@ -5,7 +5,7 @@ use j8bytecode::{Amid, ArrayBoilerplate, Constant, LiteralValue, ObjectBoilerpla
 use j8framework::{BinaryOp, Error, Numbers};
 use oxc_ast::ast::{
     ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentOperator, AssignmentTarget, BinaryExpression, BinaryOperator, ChainElement,
-    ComputedMemberExpression, Expression, LogicalOperator, MemberExpression, MethodDefinitionKind, ObjectExpression, ObjectPropertyKind, PropertyKind, SimpleAssignmentTarget, StaticMemberExpression, TemplateElement, TemplateLiteral,
+    ComputedMemberExpression, Expression, LogicalExpression, LogicalOperator, MemberExpression, MethodDefinitionKind, ObjectExpression, ObjectPropertyKind, PropertyKind, SimpleAssignmentTarget, StaticMemberExpression, TemplateElement, TemplateLiteral,
     UnaryOperator, UpdateExpression, UpdateOperator,
 };
 use oxc_span::{GetSpan, Span};
@@ -212,12 +212,16 @@ impl<'a> Compiler<'a, '_> {
         }
     }
 
-    /// The literal as a 16-bit immediate.
-    fn small_int(e: &Expression<'_>) -> Option<i16> {
-        let Expression::NumericLiteral(n) = e else { return None };
+    /// A number the immediate operand represents exactly, including its sign at zero.
+    fn small_int(&self, e: &Expression<'_>) -> Option<i16> {
+        let value = match e {
+            Expression::NumericLiteral(n) => n.value,
+            _ if self.debug == super::DebugInfo::Omit && let Expression::BinaryExpression(b) = e.without_parentheses() => Self::arithmetic_literal(b)?,
+            _ => return None,
+        };
         #[expect(clippy::cast_possible_truncation, reason = "checked to round-trip exactly")]
-        let i = n.value as i16;
-        (f64::from(i).to_bits() == n.value.to_bits()).then_some(i)
+        let i = value as i16;
+        (f64::from(i).to_bits() == value.to_bits()).then_some(i)
     }
 
     /// Whether no script can run while `e` is evaluated.
@@ -332,7 +336,7 @@ impl<'a> Compiler<'a, '_> {
             }
             Expression::BinaryExpression(b) if let Some(Binary::Compare(_, branch)) = Self::binary_op(b.operator) => {
                 let a = self.value_before(&b.left, &b.right)?;
-                let (op, rhs) = match Self::small_int(&b.right) {
+                let (op, rhs) = match self.small_int(&b.right) {
                     Some(i) => (Self::with_imm(branch), i.cast_unsigned()),
                     None => (branch, self.value(&b.right)?.0),
                 };
@@ -434,9 +438,14 @@ impl<'a> Compiler<'a, '_> {
             },
             Expression::BinaryExpression(b) => self.binary(b, d)?,
             Expression::LogicalExpression(l) => {
-                self.expr(&l.left, d)?;
                 let mut end = Label::default();
-                self.logical_skip(l.operator, d, &mut end);
+                if let Some(short) = self.short_comparison(l) {
+                    self.boolean(d, short);
+                    self.test(&l.left, short, &mut end)?;
+                } else {
+                    self.expr(&l.left, d)?;
+                    self.logical_skip(l.operator, d, &mut end);
+                }
                 self.expr(&l.right, d)?;
                 self.bind(&mut end);
             }
@@ -584,6 +593,17 @@ impl<'a> Compiler<'a, '_> {
         Ok(())
     }
 
+    /// A comparison that short-circuits an AND can only yield false there. For OR it can only yield true.
+    /// The immediate compare-and-branch tests the operands without materializing a second boolean.
+    fn short_comparison(&self, l: &LogicalExpression<'_>) -> Option<bool> {
+        if self.debug != super::DebugInfo::Omit || l.operator == LogicalOperator::Coalesce {
+            return None;
+        }
+        let Expression::BinaryExpression(b) = l.left.without_parentheses() else { return None };
+        let Binary::Compare(..) = Self::binary_op(b.operator)? else { return None };
+        self.small_int(&b.right).map(|_| l.operator == LogicalOperator::Or)
+    }
+
     /// Jumps to `end` when `v` already is the value of `v op …`.
     fn logical_skip(&mut self, op: LogicalOperator, v: Reg, end: &mut Label) {
         let jump = match op {
@@ -631,7 +651,7 @@ impl<'a> Compiler<'a, '_> {
         }
         let op = Self::binary_op(b.operator).expect("every binary operator");
         let a = self.value_before(&b.left, &b.right)?;
-        if let (Binary::Imm(_, imm), Some(i)) = (op, Self::small_int(&b.right)) {
+        if let (Binary::Imm(_, imm), Some(i)) = (op, self.small_int(&b.right)) {
             self.at(b.span.start);
             self.op_n(imm, d, a, i.cast_unsigned());
             return Ok(());
@@ -717,7 +737,7 @@ impl<'a> Compiler<'a, '_> {
             op => {
                 let op = Self::binary_op(Self::compound(op).expect("a compound assignment")).expect("every binary operator");
                 self.target_load(&t, d);
-                match (op, Self::small_int(&a.right)) {
+                match (op, self.small_int(&a.right)) {
                     (Binary::Imm(_, imm), Some(i)) => self.op_n(imm, d, d, i.cast_unsigned()),
                     _ => {
                         let mark = self.mark();
@@ -764,7 +784,7 @@ impl<'a> Compiler<'a, '_> {
                 self.store_dead(name, false, id.span.start, t);
             }
             op => match Self::compound(op).and_then(Self::binary_op) {
-                Some(Binary::Imm(_, imm)) if let Some(i) = Self::small_int(&a.right) => self.op_n(imm, r, r, i.cast_unsigned()),
+                Some(Binary::Imm(_, imm)) if let Some(i) = self.small_int(&a.right) => self.op_n(imm, r, r, i.cast_unsigned()),
                 Some(op) if Self::cannot_assign(&a.right) => {
                     let v = self.value(&a.right)?;
                     self.binary_into(op, r, r, v);
