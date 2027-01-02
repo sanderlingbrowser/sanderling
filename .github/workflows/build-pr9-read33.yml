@@ -1,0 +1,15 @@
+name: Build PR 9 named property read feedback
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/build-pr9-read33.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '33'
+      revision: 1a2a40a1699d8a8e1d2599d49b96869e168baec9
+      artifact: linux-pr9-read33
+      linux_profile: 3dc26160db332153f8a411c10d9668c2c80dbeb7a59b93bbbd2e4069ba0f89e1
