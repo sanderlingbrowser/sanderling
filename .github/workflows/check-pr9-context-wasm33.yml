@@ -1,0 +1,76 @@
+name: Run the mixed JavaScript and WebAssembly page checks on the native context build
+on:
+  push:
+    branches: [bench/pr9-cpu33]
+    paths: [.github/workflows/check-pr9-context-wasm33.yml]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 1a92267a4cb2fba8fd3f2c3474270c7162df8622
+          sparse-checkout: |
+            tests/pages
+            lists
+            packaging
+          persist-credentials: false
+      - name: Obtain the exact product executable from its native build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir results app
+          for i in {1..100}; do
+            gh api repos/$GITHUB_REPOSITORY/actions/runs/53252124698/artifacts > results/artifacts.json
+            if jq -e '.artifacts[] | select(.name=="linux-pr9-context33" and .expired==false)' results/artifacts.json > results/selected.json; then break; fi
+            state=$(gh api repos/$GITHUB_REPOSITORY/actions/runs/53252124698 -q '.conclusion')
+            case "$state" in ""|"success") sleep 30;; *) echo "$state"; exit 1;; esac
+          done
+          id=$(jq -er '.id' results/selected.json)
+          gh api repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip > app.zip
+          echo "$(jq -r '.digest | sub("^sha256:";"")' results/selected.json)  app.zip" | sha256sum -c -
+          unzip -q app.zip -d app
+          test "$(cat app/revision.txt)" = "$(git rev-parse HEAD)"
+          (cd app && sha256sum -c builds.sha256)
+          cp app/builds.sha256 app/revision.txt results/
+          cp -a lists app/
+          mkdir -p app/extensions
+          cp packaging/extensions.txt app/extensions/README.txt
+          chmod +x app/sanderling
+      - name: Check guest loops, host calls, SIMD, streaming and page policy
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+          for page in webassembly webassembly_forbidden; do
+            SANDERLING_MACHINE_CODE_COUNTS=1 SANDERLING_PAGE_ERRORS="$PWD/results/$page-pages.log" xvfb-run -a -s '-screen 0 1440x1000x24' timeout 60 app/sanderling --measure "file://$PWD/tests/pages/$page.html" > "results/$page.json" 2> "results/$page-browser.log"
+          done
+          jq -e '.title=="webassembly ready"' results/webassembly.json
+          jq -e '.title=="webassembly forbidden"' results/webassembly_forbidden.json
+          python3 - <<'PY'
+          from pathlib import Path
+          import json
+          root=Path("results")
+          latest={}
+          for log in root.glob("webassembly-*.log"):
+              for line in log.read_text(errors="replace").splitlines():
+                  assert "panicked at" not in line, line
+                  if "machine code counts: " in line:
+                      record=json.loads(line.split("machine code counts: ",1)[1])
+                      latest[record["pid"]]=record["counts"]
+          cpu=sum(row["wasm_cpu_ns"] for row in latest.values())
+          assert cpu>0, "no native WebAssembly compiler work recorded"
+          (root/"wasm-cpu-ns.txt").write_text(str(cpu)+"\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr9-context33-native-wasm
+          path: results/
+          retention-days: 14
