@@ -1,0 +1,17 @@
+name: Verify the original plain binary on a fresh VM
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/recover-pr9-plain33.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  test:
+    uses: ./.github/workflows/check-archived-preview28.yml
+    with:
+      revision: 4718ab0cd35b6c95b354b792460b8c771018e6a8
+      archive_id: '18452111205'
+      archive_sha256: ad3b4188592b065ecd536d8689a8b8c66372be9b2f3daf9c7f9e9c19655ddc92
+      binary_sha256: 2f9ca132b4b0d8952b9ba31e3785de5b12d93ea0cfafba3fff8d053e75925c59
+      artifact: linux-pr9-plain33-recovered
