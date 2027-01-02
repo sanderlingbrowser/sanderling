@@ -2514,6 +2514,16 @@ pub(crate) fn start_webrender(
             .expect("Unable to initialize WebRender worker pool."),
     ));
 
+    // Allocate smaller shared texture pages on demand. The cache can add pages
+    // as it fills. Standalone images and the maximum texture size are unchanged.
+    let mut defaults = webrender::WebRenderOptions::default();
+    if std::env::var_os("SANDERLING_SMALL_ATLASES").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        let cache = &mut defaults.texture_cache_config;
+        cache.color8_linear_texture_size = 1024;
+        cache.color8_glyph_texture_size = 1024;
+        cache.alpha8_glyph_texture_size = 1024;
+    }
+
     webrender::create_webrender_instance(
         gl,
         notifier,
@@ -2545,7 +2555,7 @@ pub(crate) fn start_webrender(
             scene_builder_hooks: Some(Box::new(BoostWebRenderThread)),
             shared_font_namespace: Some(painter_id.into()),
             cached_programs,
-            ..Default::default()
+            ..defaults
         },
         None,
     )
