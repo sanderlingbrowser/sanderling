@@ -19,6 +19,8 @@ PREVIEW33_INPUTS = {
     "resources": PREVIEW28_INPUTS["resources"],
 }
 REVISIONS33 = {
+    "a": "e7f9060dfab9c86a7d6d5be956e9946bfef52e42",
+    "y": "ef17b04355d86a52d38dcb531d4f912fd917c7dc",
     "x": "b094b0e3d63f5ca8dbfb8cd0765787b3b29c6a5c",
     "z": "4826689ef2ad1128538e965518b45b15c0b1fc34",
     "O": "ed9708e776a0eeb71cdc7ce7a7ed3b3972124dde",
@@ -34,6 +36,8 @@ REVISIONS33 = {
     "X": "1ad955cee212ed056e0666e54e1c7f52713c2bf2",
 }
 LINUX_PROFILES = {
+    "a": "3dc26160db332153f8a411c10d9668c2c80dbeb7a59b93bbbd2e4069ba0f89e1",
+    "y": "3dc26160db332153f8a411c10d9668c2c80dbeb7a59b93bbbd2e4069ba0f89e1",
     "z": "3dc26160db332153f8a411c10d9668c2c80dbeb7a59b93bbbd2e4069ba0f89e1",
     "1": "3dc26160db332153f8a411c10d9668c2c80dbeb7a59b93bbbd2e4069ba0f89e1",
     "2": "3dc26160db332153f8a411c10d9668c2c80dbeb7a59b93bbbd2e4069ba0f89e1",

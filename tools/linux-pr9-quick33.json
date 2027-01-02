@@ -1,0 +1,70 @@
+{
+  "cases": [
+    [
+      "dom-live-ledger.js",
+      "live ledger ok"
+    ],
+    [
+      "dom-parser-style.js",
+      "CSS1Compat / BackCompat 7px unset 5px / CSS1Compat 7px unset 5px"
+    ]
+  ],
+  "snapshots": [
+    [
+      "stacking-mutations.js",
+      "stacking mutations ok",
+      18
+    ]
+  ],
+  "servo_parity": true,
+  "preview27_parity": true,
+  "description": "quick native call feedback on latest Preview 33 and the current PR",
+  "cycles": 1,
+  "builds": {
+    "W": {
+      "run": 52978640310,
+      "artifact": "linux-linux-blended-package25",
+      "revision": "5ad306456edb9e5407ea2d3be5456102018d737c",
+      "sha256": "3950059e83441a9f2bad4223b75efb2b973ddc3117cc8ac8a24eca77f0b045c6"
+    },
+    "3": {
+      "tag": "v0.1.0-preview.33",
+      "revision": "e67034cf5ce1c70aa956dec955122d30c4c7eb5c",
+      "asset": "sanderling-0.1.0-preview.33-linux-x64.tar.xz",
+      "asset_id": 987553547,
+      "archive_sha256": "52c6e0e3d5a2fd4d1a1a4ea3019d588ba6e9ebccd514b5545a5f44babd52368f",
+      "sha256": "15c88771a7751cea666f944a4a5e81a75e6630afba2b104617c286f77e4de0d9",
+      "checksums_sha256": "ef65fca58019a3526ee503c98f4b231035ba8aeada6361c91b3be376d741699d"
+    },
+    "0": {
+      "run": 53248145475,
+      "revision": "c7c8cb551d60ea53be5d2e0e5adff9bd6ed862bd",
+      "artifact": "linux-pr9-main33"
+    },
+    "X": {
+      "run": 53248145570,
+      "revision": "1ad955cee212ed056e0666e54e1c7f52713c2bf2",
+      "artifact": "linux-pr9-merge33"
+    },
+    "y": {
+      "run": 53256411123,
+      "revision": "ef17b04355d86a52d38dcb531d4f912fd917c7dc",
+      "artifact": "linux-pr9-quick33"
+    }
+  },
+  "extra_references": {
+    "0": [
+      "3"
+    ],
+    "X": [
+      "3",
+      "0"
+    ],
+    "y": [
+      "3",
+      "0",
+      "X"
+    ]
+  },
+  "build_wait_minutes": 105
+}
