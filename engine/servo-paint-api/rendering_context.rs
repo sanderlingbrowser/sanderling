@@ -33,6 +33,11 @@ use webrender_api::units::{DeviceIntRect, DevicePixel};
 /// management, and destruction of the rendering context and its associated
 /// resources.
 pub trait RenderingContext {
+    /// Whether this offscreen client only consumes pixels through screenshots.
+    fn defer_composite(&self) -> bool {
+        false
+    }
+
     /// Prepare this [`RenderingContext`] to be rendered upon by Servo. For instance,
     /// by binding a framebuffer to the current OpenGL context.
     fn prepare_for_rendering(&self) {}
@@ -252,12 +257,19 @@ impl SurfmanRenderingContext {
 ///
 /// The results of the render can be accessed via [`RenderingContext::read_to_image`].
 pub struct SoftwareRenderingContext {
+    defer_composite: bool,
     size: Cell<PhysicalSize<u32>>,
     surfman_rendering_info: SurfmanRenderingContext,
     swap_chain: SwapChain<Device>,
 }
 
 impl SoftwareRenderingContext {
+    /// Opt in only if no one reads the surface directly before the first screenshot.
+    pub fn defer_until_screenshot(mut self) -> Self {
+        self.defer_composite = true;
+        self
+    }
+
     pub fn new(size: PhysicalSize<u32>) -> Result<Self, Error> {
         Self::new_with_optional_refresh_driver(size, None)
     }
@@ -293,6 +305,7 @@ impl SoftwareRenderingContext {
 
         let swap_chain = surfman_rendering_info.create_attached_swap_chain()?;
         Ok(SoftwareRenderingContext {
+            defer_composite: false,
             size: Cell::new(size),
             surfman_rendering_info,
             swap_chain,
@@ -309,6 +322,10 @@ impl Drop for SoftwareRenderingContext {
 }
 
 impl RenderingContext for SoftwareRenderingContext {
+    fn defer_composite(&self) -> bool {
+        self.defer_composite
+    }
+
     fn prepare_for_rendering(&self) {
         self.surfman_rendering_info.prepare_for_rendering();
     }
