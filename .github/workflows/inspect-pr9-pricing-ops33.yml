@@ -1,0 +1,41 @@
+name: Inspect the ordinary bytecode of every original pricing rule
+on:
+  push:
+    branches: [bench/pr9-keys-sites33]
+    paths: [.github/workflows/inspect-pr9-pricing-ops33.yml, tools/inspect_pr9_pricing_ops.rs]
+permissions:
+  contents: read
+jobs:
+  sites:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Compile the pinned page source and dump its original bytecode
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          git fetch --depth=1 origin 4718ab0cd35b6c95b354b792460b8c771018e6a8
+          git diff --exit-code 4718ab0cd35b6c95b354b792460b8c771018e6a8 -- js metrics pages Cargo.lock tools/bench_engine.py tools/bench_jit.py
+          mkdir -p evidence js/crates/j8compiler/examples
+          cp tools/inspect_pr9_pricing_ops.rs js/crates/j8compiler/examples/pricing_ops.rs
+          PYTHONPATH=tools python3 - <<'PY'
+          from pathlib import Path
+          import bench_engine as e
+          from hashlib import sha256
+          html = e.workload("pricing")[0]
+          assert html.count(b"<script>") == html.count(b"</script>") == 1
+          Path("evidence/page.sha256").write_text(sha256(html).hexdigest() + "\n")
+          Path("evidence/input.js").write_bytes(html.partition(b"<script>")[2].partition(b"</script>")[0])
+          PY
+          cp Cargo.lock js/Cargo.lock
+          cargo run --manifest-path js/Cargo.toml -p j8compiler --features j8framework/whole,hashbrown/default-hasher --example pricing_ops -- evidence/input.js | tee evidence/bytecode.txt
+          rustc -Vv > evidence/rust.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pr9-pricing-ops33
+          path: evidence
+          retention-days: 14
