@@ -33,3 +33,16 @@ A normal browser then visited each page three times in one process, using a same
 | Reports | Separate | 15 | 6 | 0 | 0 |
 
 Returning to the same page reused compiled code on both workloads. A change in background scheduling should preserve that benefit. The separate-process comparison used loopback HTTP and measured a short session. The upstream HTTPS integration test covers persistent code across browser sessions. [Persistent-cache test](https://github.com/sanderlingbrowser/sanderling/blob/1ad955cee212ed056e0666e54e1c7f52713c2bf2/tests/lasting_code.rs)
+
+### Reusing compiler scratch between JavaScript functions
+
+The candidate gives each compiler worker a Cranelift context for JavaScript and clears it after a successful compile. A job producing 64 KiB of machine code or more releases its context. Failed compilation discards the partial context. The product's WebAssembly entry points still allocate their own context. [Candidate](https://github.com/sanderlingbrowser/sanderling/commit/1a92267a4cb2fba8fd3f2c3474270c7162df8622)
+
+A diagnostic build ran every script compiler job twice on the same input, alternating which implementation ran first. Both implementations emitted identical machine-code bytes and entry offsets on all six visits. The time columns cover jobs that reused a context. They measure compiler thread CPU and exclude a worker's first job. [Comparison and raw per-job logs](https://github.com/sanderlingbrowser/sanderling/actions/runs/53252444382)
+
+| Page, three fresh visits | Jobs compared | Identical bytes | Identical entry offsets | Jobs reusing a context | Fresh context, core-ms | Reused context, core-ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Pricing | 2,232 | 6,755,784 | 4,960 | 2,226 | 2,358.9 | 2,340.8 |
+| Reports | 27 | 313,944 | 123 | 21 | 85.9 | 80.5 |
+
+The inputs, return values and CPU clocks come from normal browser navigations. Double compilation changes the timing of the worker queue. Ordinary product builds supply the end-to-end benchmark. [Product build](https://github.com/sanderlingbrowser/sanderling/actions/runs/53252124698) · [Matched product comparison](https://github.com/sanderlingbrowser/sanderling/actions/runs/53252482620)
