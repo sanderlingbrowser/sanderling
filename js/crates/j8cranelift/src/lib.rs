@@ -545,6 +545,8 @@ fn convention(isa: &OwnedTargetIsa) -> CallConv {
 #[derive(Default)]
 struct Compiler {
     frontend: FunctionBuilderContext,
+    /// Cleared between script jobs on this worker. Cranelift retains its register-allocation scratch.
+    script_context: Option<Box<Context>>,
 }
 
 impl Compiler {
@@ -570,7 +572,7 @@ impl Compiler {
 
     /// The machine code of a function of JavaScript, and the instructions it can be entered at.
     fn script(&mut self, isa: &OwnedTargetIsa, job: &MachineJob) -> Option<(Vec<u8>, Box<[u32]>)> {
-        let mut context = Context::new();
+        let mut context = self.script_context.take().unwrap_or_else(|| Box::new(Context::new()));
         let entries = script::Script::new(&mut context.func, &mut self.frontend, job, convention(isa), isa.frontend_config()).and_then(script::Script::run);
         let Some((entries, marks)) = entries else {
             // It may have been left in the middle of a function.
@@ -583,7 +585,13 @@ impl Compiler {
         whole::whole(&mut context.func, counts);
         tidy::tidy(&mut context.func);
         tidy::unload(&mut context.func);
-        Some((Self::finish(isa, &mut context)?, entries))
+        let code = Self::finish(isa, &mut context)?;
+        // A function large enough to fill a batch shouldn't set the worker's memory use for all the jobs after it.
+        if code.len() < Batch::FULL {
+            context.clear();
+            self.script_context = Some(context);
+        }
+        Some((code, entries))
     }
 
     /// As that, only to be kept: see [`MachineJob::for_later`].
