@@ -1,0 +1,18 @@
+name: Verify the original selected binary on a fresh VM
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/recover-pr9-selected33.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  test:
+    uses: ./.github/workflows/check-archived-preview28.yml
+    with:
+      revision: 5c91c81605473a7e04cefaab649ec891e25ad4b3
+      archive_id: '18461665200'
+      archive_sha256: 9e08dca12d207fa128e4b9169a91341f3beb182882717d6b9b103210c082b574
+      binary_sha256: 15da39697d78ff8d2007cca9e3667feff7274bcba93c9b41b2cc9706369e46e4
+      artifact: linux-pr9-selected33-recovered
+      suite_timeout: 180
