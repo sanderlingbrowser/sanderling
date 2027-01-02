@@ -7,7 +7,7 @@ import subprocess
 
 ROOT = Path.cwd()
 OUT = ROOT / "receipt"
-REVISIONS = {"old":"4718ab0cd35b6c95b354b792460b8c771018e6a8","new":"9701ee582e1f660271a0f2a113e5c8842d79b56c"}
+REVISIONS = {"old":"4718ab0cd35b6c95b354b792460b8c771018e6a8","new":"81c223fbeaa55adc6fbc4f1a35da9b2accf82df6"}
 
 TEST = r"""
 #[cfg(test)]

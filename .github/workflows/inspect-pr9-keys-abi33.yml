@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          ref: 9701ee582e1f660271a0f2a113e5c8842d79b56c
+          ref: 81c223fbeaa55adc6fbc4f1a35da9b2accf82df6
           path: new
       - name: Verify both production cache readers and every preexisting helper offset
         run: |
@@ -32,6 +32,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: pr9-enumeration-cache-abi33
+          name: pr9-weak-enumeration-cache-abi33
           path: receipt
           retention-days: 14
