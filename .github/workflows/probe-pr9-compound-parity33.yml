@@ -1,7 +1,7 @@
-name: Compare compound assignment results on the ordinary releases with Node
+name: Qualify the installed integration against the selected component and Node
 on:
   push:
-    branches: [bench/pr9-compound-parity33]
+    branches: [bench/pr9-compound-installed33]
     paths: [.github/workflows/probe-pr9-compound-parity33.yml, tools/pr9-compound-parity.js, tools/probe_pr9_compound_parity.py]
 permissions:
   contents: read
@@ -21,6 +21,12 @@ jobs:
             pages
             tests
             metrics
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: selected-source
+          ref: 5c91c81605473a7e04cefaab649ec891e25ad4b3
+          sparse-checkout: packaging
       - name: Install the packaged browser runtime
         run: |
           set -euo pipefail
@@ -30,10 +36,51 @@ jobs:
       - name: Compare results, stored values, exception identities and coercion order
         env:
           GH_TOKEN: ${{ github.token }}
-        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -Bu tools/probe_pr9_compound_parity.py
+        run: |
+          set -euo pipefail
+          export PYTHONPATH=tools
+          xvfb-run -a -s '-screen 0 1440x1000x24' python3 -Bu - <<'PY'
+          from zipfile import ZipFile
+          import json,shutil
+          from pathlib import Path
+          from hashlib import sha256
+          import probe_pr9_compound_parity as p
+          p.CASES.pop("parent90cb")
+          p.PINS.pop("parent90cb")
+          p.CASES["installed5c91"]=("53284230135","linux-pr9-selected33","5c91c81605473a7e04cefaab649ec891e25ad4b3")
+          p.PINS["installed5c91"]=(18461665200,"9e08dca12d207fa128e4b9169a91341f3beb182882717d6b9b103210c082b574")
+          regular_stage=p.stage
+          def stage(label,run,artifact,revision):
+              app=regular_stage(label,run,artifact,revision)
+              if label=="installed5c91":
+                  with ZipFile(artifact+".zip") as packaged:
+                      manifest=packaged.read("filter-image.sha256")
+                      hashes={f:h for h,f in [row.split() for row in manifest.decode().splitlines()]}
+                      assert set(hashes)=={"sanderling","lists/easylist.txt","lists/easyprivacy.txt","lists/compiled-v1.bin"}
+                      assert hashes["sanderling"]=="15da39697d78ff8d2007cca9e3667feff7274bcba93c9b41b2cc9706369e46e4"
+                      for name,h in hashes.items():
+                          target=app.parent/name
+                          if name!="sanderling":target.write_bytes(packaged.read(name))
+                          assert sha256(target.read_bytes()).hexdigest()==h
+                      image=(app.parent/"lists/compiled-v1.bin").read_bytes()
+                      assert image[:8]==b"SLRULE1\0" and image[40:72]==sha256(image[72:]).digest()
+                      seal=sha256(image[:72]).digest()
+                      with app.open("rb") as f:
+                          f.seek(-48,2);assert f.read()==b"SanderlingRules1"+seal
+                      assert packaged.read("filter-seal.txt").decode().strip()==seal.hex()
+                      (p.OUT/"installed-filter-manifest.sha256").write_bytes(manifest)
+                      (p.OUT/"installed-filter-seal.txt").write_text(seal.hex()+"\n")
+                      shutil.copyfile("selected-source/packaging/extensions.txt",app.parent/"extensions/README.txt")
+              return app
+          p.stage=stage
+          p.main()
+          summary=json.loads((p.OUT/"summary.json").read_text())
+          old=json.loads(Path("tools/pr9-compound-parity33-receipt.json").read_text())
+          assert summary["fixture_sha256"]==old["fixture_sha256"] and summary["oracle_sha256"]==old["matching_result_sha256"]
+          PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: pr9-compound-parity33
+          name: pr9-installed-compound-parity33
           path: receipt
           retention-days: 30
