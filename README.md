@@ -19,6 +19,11 @@ Most new browsers are Chromium with a different coat of paint. Sanderling is not
 > [!WARNING]
 > **This is an early preview, not for banking, passwords or anything private yet.** Nobody outside the project has reviewed its security, and the sandbox for web pages is new.
 
+<p align="center">
+  <a href="https://youtu.be/UCg8Ro8ljn8"><img src="docs/pictures/0.2/film.jpg" width="720" alt="Watch the film about Sanderling 0.2, 58 seconds"></a><br>
+  <sub><a href="https://youtu.be/UCg8Ro8ljn8">Watch Sanderling 0.2 in 58 seconds</a></sub>
+</p>
+
 ![The page of the Servo project on GitHub in Sanderling 0.2](docs/pictures/0.2/browser.webp)
 
 <p align="center"><sub>GitHub, opened in Sanderling. The scripts on it run in our own JavaScript engine.</sub></p>
