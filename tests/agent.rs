@@ -321,6 +321,9 @@ fn javascript_property_and_call_feedback() {
     let script = include_str!("j8-object-keys-length.js");
     let answer = agent.call("evaluate", json!({ "script": script })).unwrap();
     has(&answer, &["keys length ok"]);
+    let types = include_str!("j8-type-tests.js");
+    let answer = agent.call("evaluate", json!({ "script": types })).unwrap();
+    has(&answer, &["type comparisons ok"]);
 }
 
 #[test]

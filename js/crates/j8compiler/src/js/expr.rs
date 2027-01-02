@@ -330,6 +330,13 @@ impl<'a> Compiler<'a, '_> {
                 }
                 return Ok(());
             }
+            Expression::BinaryExpression(b) if let Some((argument, kind, negate)) = self.scalar_type_test(b) => {
+                let test = self.temp();
+                let value = self.typeof_operand(argument, test)?;
+                self.at(b.span.start);
+                self.op_n(Op::TestTypeOf, test, value, kind);
+                self.branch_if(if when != negate { Op::JumpIfTrue } else { Op::JumpIfFalse }, test, label);
+            }
             Expression::BinaryExpression(b) if let Some(Binary::Compare(_, branch)) = Self::binary_op(b.operator) => {
                 let a = self.value_before(&b.left, &b.right)?;
                 let (op, rhs) = match Self::small_int(&b.right) {
@@ -401,14 +408,7 @@ impl<'a> Compiler<'a, '_> {
             Expression::UnaryExpression(u) => match u.operator {
                 UnaryOperator::Delete => self.delete(&u.argument, d)?,
                 UnaryOperator::Typeof => {
-                    // `typeof (x)` reads the same reference as `typeof x`, so an unresolvable name gives "undefined"
-                    let v = match u.argument.without_parentheses() {
-                        Expression::Identifier(id) => {
-                            self.load_typeof(id.name.as_str(), d);
-                            d
-                        }
-                        a => self.value(a)?,
-                    };
+                    let v = self.typeof_operand(&u.argument, d)?;
                     self.op(Op::TypeOf, d, v, Reg(0));
                 }
                 UnaryOperator::Void => {
@@ -594,7 +594,46 @@ impl<'a> Compiler<'a, '_> {
         self.branch_if(jump, v, end);
     }
 
+    fn typeof_operand(&mut self, argument: &'a Expression<'a>, d: Reg) -> Result<Reg, Error> {
+        // An unresolvable identifier is allowed here, including inside parentheses.
+        if let Expression::Identifier(id) = argument.without_parentheses() {
+            self.load_typeof(id.name.as_str(), d);
+            Ok(d)
+        } else {
+            self.value(argument)
+        }
+    }
+
+    /// A comparison with a literal type name needs only the value's type tag.
+    fn scalar_type_test(&self, b: &'a BinaryExpression<'a>) -> Option<(&'a Expression<'a>, u16, bool)> {
+        if self.debug != super::DebugInfo::Omit {
+            return None;
+        }
+        let negate = match b.operator {
+            BinaryOperator::StrictEquality | BinaryOperator::Equality => false,
+            BinaryOperator::StrictInequality | BinaryOperator::Inequality => true,
+            _ => return None,
+        };
+        let (left, right) = (b.left.without_parentheses(), b.right.without_parentheses());
+        let (u, name) = match (left, right) {
+            (Expression::UnaryExpression(u), Expression::StringLiteral(s)) |
+            (Expression::StringLiteral(s), Expression::UnaryExpression(u)) if u.operator == UnaryOperator::Typeof => (u, s.value.as_str()?),
+            _ => return None,
+        };
+        let kind = j8bytecode::TYPE_TEST_NAMES[..5].iter().position(|&t| t == name)?;
+        Some((&u.argument, u16::try_from(kind).ok()?, negate))
+    }
+
     fn binary(&mut self, b: &'a BinaryExpression<'a>, d: Reg) -> Result<(), Error> {
+        if let Some((argument, kind, negate)) = self.scalar_type_test(b) {
+            let value = self.typeof_operand(argument, d)?;
+            self.at(b.span.start);
+            self.op_n(Op::TestTypeOf, d, value, kind);
+            if negate {
+                self.op(Op::LogicalNot, d, d, Reg(0));
+            }
+            return Ok(());
+        }
         let op = Self::binary_op(b.operator).expect("every binary operator");
         let a = self.value_before(&b.left, &b.right)?;
         if let (Binary::Imm(_, imm), Some(i)) = (op, Self::small_int(&b.right)) {
