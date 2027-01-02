@@ -1,0 +1,16 @@
+name: Build PR 9 selected pricing update on the signed release
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/build-pr9-selected33.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '33'
+      revision: 5c91c81605473a7e04cefaab649ec891e25ad4b3
+      artifact: linux-pr9-selected33
+      bundle_filter_image: true
+      seal_filter_image: true
