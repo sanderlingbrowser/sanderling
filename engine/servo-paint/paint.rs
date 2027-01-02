@@ -1063,6 +1063,17 @@ impl Paint {
             .notify_input_event(webview_id, event)
     }
 
+    /// Sanderling: call this for a key, which has no place and does not come with the other events.
+    pub fn stop_coasting(&self, webview_id: WebViewId) {
+        if self.shutdown_state() == ShutdownState::NotShuttingDown &&
+            let Some(webview_renderer) = self
+                .painter_mut(self.painter_of(webview_id))
+                .webview_renderer_mut(webview_id)
+        {
+            webview_renderer.glide.stop_coasting();
+        }
+    }
+
     /// Sanderling: the mouse is not over the page any more.
     pub fn mouse_left(&self, webview_id: WebViewId) {
         if self.shutdown_state() == ShutdownState::NotShuttingDown {

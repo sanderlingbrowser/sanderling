@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::Sender;
 use embedder_traits::{
     AnimationState, IS_AUTOMATED, InputEvent, InputEventAndId, InputEventId, InputEventResult,
-    PaintHitTestResult, Scroll, TouchEvent, TouchEventType, ViewportDetails, WebViewPoint,
-    WheelEvent, WheelMode, blocking_wheel, opacities, transforms,
+    PaintHitTestResult, REDUCES_MOTION, Scroll, TouchEvent, TouchEventType, ViewportDetails,
+    WebViewPoint, WheelEvent, WheelMode, blocking_wheel, opacities, transforms,
 };
 use euclid::{Box2D, Rect, Scale, Size2D, Vector2D};
 use log::{debug, warn};
@@ -50,6 +50,17 @@ use crate::touch::{
     PanPolicyInput, PendingTouchInputEvent, TouchHandler, TouchIdMoveTracking, TouchMoveAllowed,
     TouchSequenceState,
 };
+
+/// Whether the user does something, and not just moves the mouse.
+fn is_action(event: &InputEvent) -> bool {
+    matches!(
+        event,
+        InputEvent::MouseButton(..) |
+            InputEvent::Wheel(..) |
+            InputEvent::Keyboard(..) |
+            InputEvent::Touch(..)
+    )
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct ScrollEvent {
@@ -114,7 +125,8 @@ pub(crate) struct WebViewRenderer {
     /// A map of pending wheel events. These are events that have been sent to script,
     /// but are waiting for processing. When they are handled by script, they may trigger
     /// scroll events depending on whether `preventDefault()` was called on the event.
-    pending_wheel_events: FxHashMap<InputEventId, WheelEvent>,
+    /// With the time at which they came.
+    pending_wheel_events: FxHashMap<InputEventId, (WheelEvent, Instant)>,
     /// Changed for Sanderling: scrolling that is going on.
     pub glide: Glide,
     /// Changed for Sanderling: what the mouse does with scroll bars.
@@ -287,6 +299,8 @@ impl WebViewRenderer {
     /// Set whether this [`WebViewRenderer`] is in the hidden state or not. Return `true` if the
     /// value changed or `false` otherwise.
     pub(crate) fn set_hidden(&mut self, new_value: bool) -> bool {
+        // A page must not be found somewhere else than where it was left.
+        self.glide.stop_coasting();
         let old_value = std::mem::replace(&mut self.hidden, new_value);
         if new_value == old_value {
             return false;
@@ -451,17 +465,10 @@ impl WebViewRenderer {
     /// Whoever scrolls or types wants to see what happens. Shows as much of the new page as there
     /// is.
     fn stop_holding_page_for(&mut self, event: &InputEvent) {
-        let is_action = matches!(
-            event,
-            InputEvent::MouseButton(..) |
-                InputEvent::Wheel(..) |
-                InputEvent::Keyboard(..) |
-                InputEvent::Touch(..)
-        );
         let has_content = self
             .root_pipeline_id
             .is_some_and(|new| self.has_content(new));
-        if is_action &&
+        if is_action(event) &&
             has_content &&
             let Some(held_page) = &mut self.held_page
         {
@@ -809,9 +816,10 @@ impl WebViewRenderer {
             let Some(hit) = &hit_test_result
         {
             if blocking_wheel::contains(hit.pipeline_id) {
-                self.pending_wheel_events.insert(event.id, wheel_event);
+                self.pending_wheel_events
+                    .insert(event.id, (wheel_event, Instant::now()));
             } else {
-                self.scroll_with_wheel(wheel_event);
+                self.scroll_with_wheel(wheel_event, Instant::now());
             }
         }
 
@@ -832,6 +840,9 @@ impl WebViewRenderer {
         event_and_id: InputEventAndId,
     ) -> bool {
         self.stop_holding_page_for(&event_and_id.event);
+        if is_action(&event_and_id.event) {
+            self.glide.stop_coasting();
+        }
         if let InputEvent::Touch(touch_event) = event_and_id.event {
             return self.on_touch_event(render_api, repaint_reason, touch_event, event_and_id.id);
         }
@@ -1561,21 +1572,29 @@ impl WebViewRenderer {
                 );
         }
 
-        if let Some(wheel_event) = self.pending_wheel_events.remove(&id) &&
+        if let Some((wheel_event, time)) = self.pending_wheel_events.remove(&id) &&
             !result.contains(InputEventResult::DefaultPrevented)
         {
-            self.scroll_with_wheel(wheel_event);
+            self.scroll_with_wheel(wheel_event, time);
         }
     }
 
-    fn scroll_with_wheel(&mut self, wheel_event: WheelEvent) {
+    fn scroll_with_wheel(&mut self, wheel_event: WheelEvent, time: Instant) {
         // A scroll delta for a wheel event is the inverse of the wheel delta.
         let scroll_delta =
             DeviceVector2D::new(-wheel_event.delta.x as f32, -wheel_event.delta.y as f32);
         // Touchpads send many small steps, which are smooth already.
         if wheel_event.delta.mode == WheelMode::DeltaPixel || self.is_pinch_zoomed() {
             self.glide.stop();
-            self.notify_scroll_event(Scroll::Delta(scroll_delta.into()), wheel_event.point);
+            if !wheel_event.fingers_lifted {
+                self.glide.note_swipe(scroll_delta, time);
+                self.notify_scroll_event(Scroll::Delta(scroll_delta.into()), wheel_event.point);
+            } else if !self.is_pinch_zoomed() && !REDUCES_MOTION.load(Ordering::Relaxed) {
+                let point = wheel_event
+                    .point
+                    .as_device_point(self.device_pixels_per_page_pixel());
+                self.glide.coast(point, time);
+            }
         } else {
             let point = wheel_event
                 .point
@@ -1591,6 +1610,9 @@ impl WebViewRenderer {
 
     /// Scrolls by the next step of the [`Glide`].
     fn continue_glide(&mut self, render_api: &Api) -> Option<ScrollResult> {
+        if self.is_pinch_zoomed() {
+            self.glide.stop_coasting();
+        }
         let step = self.glide.step(Instant::now())?;
         let result = match self.glide.target.clone() {
             Some(target) => self.scroll_target(target, step),

@@ -804,6 +804,9 @@ impl WebView {
             if matches!(event.event, InputEvent::MouseLeftViewport(..)) {
                 servo.paint().mouse_left(webview_id);
             }
+            if matches!(event.event, InputEvent::Keyboard(..)) {
+                servo.paint().stop_coasting(webview_id);
+            }
             servo
                 .constellation_proxy()
                 .send(EmbedderToConstellationMessage::ForwardInputEvent(

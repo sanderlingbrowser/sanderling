@@ -481,6 +481,9 @@ pub struct WheelDelta {
 pub struct WheelEvent {
     pub delta: WheelDelta,
     pub point: WebViewPoint,
+    /// Sanderling: the fingers have left the touchpad, and the page is to glide on. Only for
+    /// systems that do not do so themselves.
+    pub fingers_lifted: bool,
 }
 
 impl WheelEvent {
@@ -494,7 +497,11 @@ impl WheelEvent {
         if modifiers.contains(Modifiers::SHIFT) && delta.x == 0. && delta.z == 0. {
             std::mem::swap(&mut delta.x, &mut delta.y);
         }
-        WheelEvent { delta, point }
+        WheelEvent {
+            delta,
+            point,
+            fingers_lifted: false,
+        }
     }
 }
 
