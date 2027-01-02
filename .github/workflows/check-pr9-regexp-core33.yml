@@ -1,0 +1,107 @@
+name: Compare regexp match spans and run the original matcher suite
+on:
+  push:
+    branches: [bench/pr9-regexp-check33]
+    paths: [.github/workflows/check-pr9-regexp-core33.yml, tools/pr9-regexp-compare.rs]
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: tools
+          path: study
+      - uses: actions/checkout@v4
+        with:
+          ref: 1ad955cee212ed056e0666e54e1c7f52713c2bf2
+          persist-credentials: false
+          sparse-checkout: js/vendor/regress
+          path: before
+      - uses: actions/checkout@v4
+        with:
+          ref: 03c75cef68563517104c413c90b3af34ae44c05b
+          persist-credentials: false
+          sparse-checkout: js/vendor/regress
+          path: after
+      - name: Build matching copies of the vendored standard-library matcher
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir output
+          for ref in before after; do
+            mkdir -p "$RUNNER_TEMP/$ref"
+            cp -a "$ref/js/vendor/regress/." "$RUNNER_TEMP/$ref/"
+            cp "$ref/Cargo.lock" "$ref/rust-toolchain.toml" "$RUNNER_TEMP/$ref/"
+            git -C "$ref" rev-parse HEAD > "output/$ref-revision.txt"
+            mkdir -p "$RUNNER_TEMP/$ref/examples"
+            cp study/tools/pr9-regexp-compare.rs "$RUNNER_TEMP/$ref/examples/measure.rs"
+            export dir="$RUNNER_TEMP/$ref"
+            python3 - <<'PY'
+          from pathlib import Path
+          import os
+          p = Path(os.environ['dir'], 'Cargo.toml')
+          s = p.read_text().replace('[features]', '[features]\nbench_span = []').replace('autoexamples = false', 'autoexamples = true')
+          p.write_text(s)
+          PY
+            (
+              cd "$RUNNER_TEMP/$ref"
+              rustc -vV
+              if [[ "$ref" == after ]]; then cargo build --example measure --features utf16,bench_span --release; else cargo build --example measure --features utf16 --release; fi
+            )
+          done
+          python3 - <<'PY'
+          import os,tomllib
+          from pathlib import Path
+          def deps(path):
+              return {(p['name'],p['version'],p.get('checksum')) for p in tomllib.loads(path.read_text())['package'] if p.get('source')}
+          for ref in ['before','after']:
+              selected = deps(Path(os.environ['RUNNER_TEMP'], ref, 'Cargo.lock'))
+              assert not selected - deps(Path(ref, 'Cargo.lock')), selected
+          PY
+      - name: Measure interleaved matcher calls on an isolated CPU
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import itertools, json, os, platform, statistics, subprocess
+          from pathlib import Path
+          from statistics import median
+          cpu=min(os.sched_getaffinity(0))
+          os.sched_setaffinity(0, {cpu})
+          modes={'parent': ('before','full'), 'candidate-full': ('after','full'), 'candidate-span':('after','span')}
+          schedule=list(itertools.permutations(modes))
+          raw=[]
+          for block in range(12):
+              for task in ('versions','mixed','backref'):
+                  answers=[]
+                  for label in schedule[block % len(schedule)]:
+                      ref,mode=modes[label]
+                      exe=Path(os.environ['RUNNER_TEMP'],ref,'target/release/examples/measure')
+                      ns,checksum,n=map(int,subprocess.check_output([exe,task,mode],text=True).split())
+                      answers.append((checksum,n))
+                      raw.append(dict(block=block,task=task,label=label,total_ns=ns,checksum=checksum,calls=n))
+                  assert len(set(answers)) == 1 and answers[0][0] > 0, answers
+          Path('output/measurements.json').write_text(json.dumps(dict(cpu=cpu,kernel=platform.release(),rows=raw),indent=1))
+          for task in ('versions','mixed','backref'):
+              d={(r['block'],r['label']):r['total_ns']/r['calls'] for r in raw if r['task']==task}
+              p=median(d[i,'parent'] for i in range(12))
+              for label in ('candidate-full','candidate-span'):
+                  q=median(d[i,label] for i in range(12))
+                  delta=median((d[i,label]/d[i,'parent']-1)*100 for i in range(12))
+                  print(f'{task} {label} {p:.2f} -> {q:.2f} ns/match, paired median {delta:+.2f}%')
+          PY
+      - name: Run the candidate matcher unit and differential tests
+        working-directory: ${{ runner.temp }}/after
+        run: |
+          set -euo pipefail
+          cargo test --features utf16 --locked --release --lib 2>&1 | tee "$GITHUB_WORKSPACE/output/vendor-tests.log"
+          grep -Eq 'span_preserves_captures_when_referenced_and_obeys_the_same_limits \.\.\. ok' "$GITHUB_WORKSPACE/output/vendor-tests.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: paired-pr9-regexp33
+          path: output/
+          retention-days: 14
