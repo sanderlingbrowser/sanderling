@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          ref: 7349e5eca3e490e0616e2be5e71dd8c0f09515b3
+          ref: 3334d2d841590006072028e72b0426dfcb011815
           path: candidate
       - name: Compare ordinary instructions and all debug tables
         run: |
