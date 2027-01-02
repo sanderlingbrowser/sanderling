@@ -1,0 +1,31 @@
+{
+  "run": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53286769721/job/165021898902",
+  "runner": "GitHub-hosted Ubuntu 24.04",
+  "workflow_revision": "05664bd91bd2f59f12d8eaf164685f16f52b5048",
+  "full_results_artifact": 18461945239,
+  "full_results_archive_sha256": "94b45bf29782818eaa59b2ed8dc983679c8478ee284889d29f848a5e96ede02e",
+  "component_parent_receipt": "https://github.com/sanderlingbrowser/sanderling/blob/b89eef87ee4d7c0759a487e54b3287e3fa6a6bd9/tools/pr9-compound-parity33-receipt.json",
+  "fixture": "tools/pr9-compound-parity.js",
+  "fixture_sha256": "f1949b5f81d0cfd1a5e0df5653a9fb13ca98c3a4e6964a400d5f044946685459",
+  "oracle": "Node.js v22.23.5",
+  "cases": 672,
+  "matching_result_sha256": "cfd89e9f8ba96a61ddbc194aa15d30d2de8ede6d9072d2a799a039b42d5fea23",
+  "comparisons": [
+    {
+      "revision": "3334d2d841590006072028e72b0426dfcb011815",
+      "package_artifact": 18458626776,
+      "package_sha256": "cfee44ea570eab734cdc1d4d6604527d902c90d1c67a809ce9e3f0f8ce0cced2",
+      "elf_sha256": "c1ca9f01d30c63900c3b6d783ccc24e9c9dcc5d9f84e8a6fbf6c43ead646fe09",
+      "different_from_oracle": 0
+    },
+    {
+      "revision": "5c91c81605473a7e04cefaab649ec891e25ad4b3",
+      "package_artifact": 18461665200,
+      "package_sha256": "9e08dca12d207fa128e4b9169a91341f3beb182882717d6b9b103210c082b574",
+      "elf_sha256": "15da39697d78ff8d2007cca9e3667feff7274bcba93c9b41b2cc9706369e46e4",
+      "filter_image_sha256": "7e961a24dbda4eed36a2327e08f2511c709feb3c5d555104b05a7b5c1f4db698",
+      "filter_header_seal_sha256": "eddd9d63b5f60983fa731482dbc1383b08a22b345320bfbfcc36aa8859bfe242",
+      "different_from_oracle": 0
+    }
+  ]
+}
