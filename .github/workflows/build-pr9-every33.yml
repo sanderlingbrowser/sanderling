@@ -1,0 +1,14 @@
+name: Build PR 9 native array every value callbacks
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/build-pr9-every33.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '33'
+      revision: dc2930fe09e2e50e0d48304d973e8e6dfdf3e859
+      artifact: linux-pr9-every33
