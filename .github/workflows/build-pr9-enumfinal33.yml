@@ -1,0 +1,14 @@
+name: Build PR 9 versioned enumeration count and observable fallbacks
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/build-pr9-enumfinal33.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '33'
+      revision: 9701ee582e1f660271a0f2a113e5c8842d79b56c
+      artifact: linux-pr9-enumfinal33
