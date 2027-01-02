@@ -206,6 +206,10 @@ name = "late_names"
 path = "tests/late_names.rs"
 
 [[test]]
+name = "object_keys_lifetime"
+path = "tests/object_keys_lifetime.rs"
+
+[[test]]
 name = "held_texts"
 path = "tests/held_texts.rs"
 required-features = ["held"]
