@@ -8,6 +8,15 @@
     }
     function direct(fn, a, b) { return fn(a, b); }
     function named(obj, a, b) { return obj.run(a, b); }
+    const inputs = [false, true, null, undefined, -0, "2", 3n];
+    const numbers = [0, 1, 0, NaN, -0, 2, 3];
+    function convert(value) { return Number(value, 17); }
+    for (let i = 0; i < 4200; ++i) {
+        const j = i % inputs.length;
+        check(Object.is(convert(inputs[j]), numbers[j]), "Number primitive call");
+    }
+    check(Number() === 0 && new Number(true).valueOf() === 1, "Number call and construct");
+    check(caught(() => Number(Symbol())) instanceof TypeError, "Number rejects a symbol");
     const token = {}, row = { x: token };
     const read = Object.getOwnPropertyDescriptor;
     const box = { run: read, visible: 1 };
