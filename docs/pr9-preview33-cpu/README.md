@@ -18,3 +18,18 @@ On the merge, the pricing script spent an estimated 32.67 core-ms per visit in t
 Across those 250 ms, the three largest resolved compiler leaf functions on pricing were Ion register allocation (74.25 core-ms per visit), allocator initialization (30.46), and live-range construction (22.04). Their reports equivalents were 8.75, 3.88, and 2.67 core-ms. The busiest identified reports script leaf was the JSON parser's value routine at 1.33 core-ms. Native symbol names were available for the merge only. Library calls, anonymous machine code, and gaps in the symbol table remain in the thread totals. [Matched native symbols](https://github.com/sanderlingbrowser/sanderling/actions/runs/53248145570/artifacts/18446875419)
 
 One GitHub Linux VM with four logical processors ran six reversed pairs per workload. The 24 normal `--measure` processes loaded the original page bytes, returned the expected JS totals and yielded 70,003 user CPU samples, taken every 250,001 ns of CPU time. The browser ran as the ordinary runner user. These measurements include sampling overhead and activity after the browser's load event. The first endpoint is when the HTTP server began returning the page. CPU summed across threads may exceed wall time. The reported pricing loads ranged from 151 to 276 ms, and reports from 78 to 103 ms. These timings describe this host. The separate matched benchmark establishes the performance comparison. [Full thread windows](windows.csv) · [Offline replay](../../tools/review_pr9_cpu_windows33.py)
+
+### Repeated visits and the code cache
+
+On three standalone visits to pricing, the merge built an average of 722.3 functions per process. The 390 jobs producing code eligible for another page used 439.3 of the 1,014.7 compiler core-ms. Reports built nine functions, with five eligible jobs using 24.2 of the 47.8 core-ms. Neither fresh workload obtained code from the cache. These counters include eligible jobs initially needed by the active page. [Fresh-process counters](https://github.com/sanderlingbrowser/sanderling/actions/runs/53251115937)
+
+A normal browser then visited each page three times in one process, using a same-origin controller. An alternate controller put each visit in a separate site process. The inner pages and expected JS answers were identical in both cases. Each row represents three visits. Two independent trials produced the listed counts on each workload. [Workflow and raw logs](https://github.com/sanderlingbrowser/sanderling/actions/runs/53251889233) · [Controller](../../tools/return_pr9_shelf33.py)
+
+| Page | Site process | Functions compiled for reuse | Cache lookups | Hits used | Bytes shared |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Pricing | Shared | 390 | 948 | 944 | 1,090,022 |
+| Pricing | Separate | 1,170 | 0 | 0 | 0 |
+| Reports | Shared | 5 | 20 | 10 | 63,544 |
+| Reports | Separate | 15 | 6 | 0 | 0 |
+
+Returning to the same page reused compiled code on both workloads. A change in background scheduling should preserve that benefit. The separate-process comparison used loopback HTTP and measured a short session. The upstream HTTPS integration test covers persistent code across browser sessions. [Persistent-cache test](https://github.com/sanderlingbrowser/sanderling/blob/1ad955cee212ed056e0666e54e1c7f52713c2bf2/tests/lasting_code.rs)
