@@ -1,0 +1,15 @@
+name: Build PR 9 whole-program linking with stock-profile JSON
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/build-pr9-whole33.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '33'
+      revision: b094b0e3d63f5ca8dbfb8cd0765787b3b29c6a5c
+      artifact: linux-pr9-whole33
+      whole_program_link: true
