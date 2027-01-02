@@ -1116,7 +1116,8 @@ impl Inner {
                     Op::Call | Op::CallNamed | Op::CallGlobal | Op::Construct => u32::try_from(pc).is_ok_and(|pc| source.idle.contains(&pc)),
                     // These end in an error.
                     Op::Return | Op::Throw | Op::Unreachable => true,
-                    Op::JumpLoop | Op::LoopInc | Op::JumpTable | Op::Exp | Op::TestTypeOf | Op::CheckSuperCalled => false,
+                    Op::TestTypeOf => w.b() < 5,
+                    Op::JumpLoop | Op::LoopInc | Op::JumpTable | Op::Exp | Op::CheckSuperCalled => false,
                     Op::LoadGlobalTypeof | Op::LoadModule | Op::StoreModule => false,
                     Op::NewClosure | Op::NewObject | Op::NewObjectEmpty | Op::NewArray | Op::NewArrayEmpty => false,
                     Op::DefineNamed | Op::DefineKeyed | Op::DefineInLiteral | Op::SetInArrayLiteral => false,
@@ -7080,6 +7081,18 @@ impl<'a> Script<'a> {
                 let (_, is) = self.address(x, ValueTag::OBJECT);
                 let is = is.unwrap_or_else(|| self.b.ins().iconst(I8, 1));
                 self.branch(is, to?)?;
+            }
+            Op::TestTypeOf if w.b() < 5 => {
+                let word = self.word(x);
+                let truth = match j8bytecode::TYPE_TEST_NAMES[usize::from(w.b())] {
+                    "number" => self.b.ins().icmp_imm_s(IntCC::UnsignedLessThan, word, ValueBits::BOXED_MIN.cast_signed()),
+                    "string" => self.is_tag(word, ValueTag::STRING),
+                    "symbol" => self.is_tag(word, ValueTag::SYMBOL),
+                    "boolean" => self.is_tag(word, ValueTag::BOOL),
+                    "bigint" => self.is_tag(word, ValueTag::BIGINT),
+                    _ => unreachable!("only the five scalar types"),
+                };
+                self.put_truth(d, truth);
             }
             Op::TestNull | Op::TestUndefined => {
                 let word = self.word(x);

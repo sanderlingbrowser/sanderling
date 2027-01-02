@@ -10,8 +10,7 @@ use j8framework::{Accessor, BinaryOp, CompareOp, ContextKind, ContextShape, Env,
 
 use crate::{Args, Budget, ExecutionData, Executor, Flow, Found, Frame, Halt, Loaded, State, ic, lookups, machine};
 
-/// The kinds `istype` tests, by its immediate.
-const TYPE_NAMES: [&str; 8] = ["number", "string", "symbol", "boolean", "bigint", "undefined", "function", "object"];
+use j8bytecode::TYPE_TEST_NAMES;
 
 impl Executor<'_> {
     /// Runs one instruction of the running frame, operation `OP`; `f.insn` is its index and `f.pc` the next one.
@@ -514,7 +513,7 @@ impl Executor<'_> {
             Op::TypeOf => st.regs[d] = a.unary(UnaryOp::Typeof, st.regs[x])?,
             Op::TestTypeOf => {
                 let t = a.type_of(st.regs[x]);
-                st.regs[d] = Value::Bool(TYPE_NAMES.get(usize::from(w.b())).is_some_and(|want| *want == t));
+                st.regs[d] = Value::Bool(TYPE_TEST_NAMES.get(usize::from(w.b())).is_some_and(|want| *want == t));
             }
             Op::TestNull => st.regs[d] = Value::Bool(matches!(st.regs[x].kind(), ValueKind::Null)),
             Op::TestUndefined => st.regs[d] = Value::Bool(st.regs[x].is_undefined()),
