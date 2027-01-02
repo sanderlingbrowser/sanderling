@@ -1,0 +1,13 @@
+name: Verify the original agent suite on JSON names consumed once
+on:
+  push:
+    branches: [bench/pr9-exact-agent33]
+    paths: [.github/workflows/check-pr9-json-consume-agent33.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  agent:
+    uses: ./.github/workflows/check-pr9-exact-agent33.yml
+    with:
+      cases: '{"include":[{"label":"json-consume","revision":"e7f9060dfab9c86a7d6d5be956e9946bfef52e42","run":"53256436299","archive":"linux-pr9-consume33"}]}'
