@@ -1,0 +1,14 @@
+name: Build PR 9 array callback target checks
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/build-pr9-callback33.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '33'
+      revision: 914f7008652503fa6a5fa9525a55a9e006b48c94
+      artifact: linux-pr9-callback33
