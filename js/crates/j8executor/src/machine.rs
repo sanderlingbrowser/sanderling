@@ -1088,7 +1088,7 @@ impl Site {
             let closure = (*regs.add(caller.base + win as usize)).as_object().and_then(|o| o.closure()).expect("a function");
             let loaded = crate::LoadedRef(closure.code.expect("it has machine code"));
             let callee = loaded.get().prepared();
-            let registers = u32::from(callee.registers).max(2 + u32::from(callee.params));
+            let registers = callee.frame_registers;
             let opens = Opens { win, argc, ret, construct: code.insns[self.pc as usize].op() == Some(Op::Construct), registers: core::num::NonZero::new(registers) };
             self.opens.set(Some(opens));
             opens
@@ -2495,8 +2495,7 @@ impl Executor<'_> {
                 }
                 heat.enter.set(Some(machine.enter));
                 self.launcher.set(Some(machine.launcher));
-                let registers = prepared.params.checked_add(2).map(|n| n.max(prepared.registers));
-                heat.registers.set(registers.unwrap_or(0));
+                heat.registers.set(u16::try_from(prepared.frame_registers).unwrap_or(0));
                 // Those since it was asked for are of the older code, and say nothing of this.
                 heat.misses.set(0);
                 heat.strays.set(0);
@@ -3687,7 +3686,7 @@ impl Executor<'_> {
                     let closure = (*st.regs.as_ptr().add(base)).as_object().and_then(|o| o.closure()).expect("the site's function");
                     let loaded = exe.code(&closure);
                     callee = loaded.prepared();
-                    let top = base + usize::from(callee.registers).max(2 + usize::from(callee.params));
+                    let top = base + callee.frame_registers as usize;
                     st.regs.set_len(top.max(st.regs.len()));
                     st.frames.push(Frame { func: closure.func, loaded: loaded.into(), pc: 0, insn: 0, base, registers: top - base, ret: ret as usize, side: Frame::NO_HEADER, argc: argc as usize, note: Frame::noted(construct), construct });
                 }

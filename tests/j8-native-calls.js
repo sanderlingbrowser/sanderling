@@ -8,6 +8,16 @@
     }
     function direct(fn, a, b) { return fn(a, b); }
     function named(obj, a, b) { return obj.run(a, b); }
+    const receiver = Function("return this");
+    const method = { run: receiver };
+    function capture(value) { return function(a, b, missing) { return missing === undefined && value; }; }
+    const expected = [{}, {}];
+    const captures = expected.map(value => capture(value));
+    for (let i = 0; i < 96; ++i) {
+        check(direct(receiver, 1, 2) === globalThis, "ordinary sloppy call");
+        check(named(method, 1, 2) === method, "sloppy method");
+        check(direct(captures[i & 1], 1, 2) === expected[i & 1], "current closure and missing argument");
+    }
     const token = {}, row = { x: token };
     const read = Object.getOwnPropertyDescriptor;
     const box = { run: read, visible: 1 };

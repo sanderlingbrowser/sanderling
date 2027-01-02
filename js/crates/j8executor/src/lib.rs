@@ -100,6 +100,14 @@ const PROXY_KIND: u8 = u8::MAX - 1;
 /// A frame whose result nobody reads: the bottom frame of an execution.
 const NO_RESULT: usize = usize::MAX;
 
+/// Receiver handling for an ordinary call that reuses the caller's register window.
+#[derive(Clone, Copy)]
+enum ShortReceiver {
+    InPlace,
+    Sloppy,
+    FullFrame,
+}
+
 /// Interpreter data and feedback, built the first time a function runs or is inspected.
 #[repr(C)]
 struct ExecutionData {
@@ -112,7 +120,11 @@ struct ExecutionData {
     /// It is a derived constructor that only calls its parent.
     forwards: bool,
     params: u16,
-    registers: u16,
+    /// Includes the callee, receiver and formal parameters, even when the bytecode names fewer registers.
+    frame_registers: u32,
+    short_receiver: ShortReceiver,
+    /// Destination of a leading `ContextOf r0`. Its current handler still decides if it can be folded.
+    entry_context: Option<u16>,
     /// What this is made for, which goes at the same time.
     code: Arc<j8bytecode::Code>,
     ics: Table<ic::Ic>,
@@ -164,7 +176,7 @@ impl ExecutionData {
     }
 
     #[cold]
-    fn new(code: &Arc<j8bytecode::Code>) -> Self {
+    fn new(code: &Arc<j8bytecode::Code>, loaded: &Loaded) -> Self {
         let (mut properties, mut globals, mut types, mut loops, mut kinds, mut imports, mut images) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
         let mut calls = 0u32;
         let (mut asks_target, mut forwards_args) = (false, false);
@@ -236,7 +248,15 @@ impl ExecutionData {
             forwards,
             asks_target,
             params: code.params,
-            registers: code.registers,
+            frame_registers: u32::from(code.registers).max(2 + u32::from(code.params)),
+            short_receiver: if keeps_args || loaded.class_constructor {
+                ShortReceiver::FullFrame
+            } else if loaded.wraps_this.get() {
+                ShortReceiver::Sloppy
+            } else {
+                ShortReceiver::InPlace
+            },
+            entry_context: code.insns.first().filter(|w| w.op() == Some(Op::ContextOf) && w.a() == 0).map(|w| w.d()),
             module: Cell::new(None),
             generator,
             given: OnceCell::new(),
@@ -616,7 +636,7 @@ impl Loaded {
             if self.wraps_this.get() && !code.insns.iter().any(|w| w.names(Self::THIS)) {
                 self.wraps_this.set(false);
             }
-            ExecutionData::new(code).into()
+            ExecutionData::new(code, self).into()
         })
     }
 
@@ -1613,7 +1633,7 @@ impl Executor<'_> {
             self.warm(loaded, prepared);
         }
         let params = usize::from(prepared.params);
-        let top = base + usize::from(prepared.registers).max(2 + params);
+        let top = base + prepared.frame_registers as usize;
         let filled = base + 2 + argc.min(params);
         let regs = &mut st.regs;
         regs[base + 1] = receiver;
@@ -1664,23 +1684,29 @@ impl Executor<'_> {
     fn call_short<'scope, const NAMED: bool>(&self, a: &Scope<'scope, '_>, st: &mut State<'scope>, prepared: &ExecutionData, w: j8bytecode::Insn, caller: &Frame, window: &interp::Window<'scope>, callee: Value<'scope>, budget: &mut Budget<'_>) -> bool {
         let insn = caller.insn;
         let (argc, base) = (usize::from(w.a()), caller.base + usize::from(w.b()));
-        let this = window.get(w.b() + 1);
         let Some(closure) = callee.as_object().filter(|o| o.get().owner() == a.mc.owner()).and_then(|o| o.closure()) else { return false };
         let Some(code) = closure.code else { return false };
         // SAFETY: the code of a function that is alive is, and nothing here collects.
         let loaded: &Loaded = unsafe { code.get() };
         let Some(own) = loaded.prepared.get() else { return false };
-        let receiver = if !loaded.wraps_this.get() || this.as_object().is_some() {
-            this
-        } else if this.is_nullish() {
-            Value::Object(a.context.global_this())
-        } else {
-            return false;
+        let use_global_this = match own.short_receiver {
+            ShortReceiver::InPlace => false,
+            ShortReceiver::Sloppy => {
+                let this = window.get(w.b() + 1);
+                if this.as_object().is_some() {
+                    false
+                } else if this.is_nullish() {
+                    true
+                } else {
+                    return false;
+                }
+            }
+            ShortReceiver::FullFrame => return false,
         };
         let params = usize::from(own.params);
-        let registers = usize::from(own.registers).max(2 + params);
+        let registers = own.frame_registers as usize;
         let room = st.regs.capacity() >= base + registers && st.frames.len() < st.frames.capacity();
-        if loaded.class_constructor || own.keeps_args || !room || Self::at_the_end(st) || a.profiler.is_enabled() || !self.stays_cold(own) {
+        if !room || Self::at_the_end(st) || a.profiler.is_enabled() || !self.stays_cold(own) {
             return false;
         }
         if let Some(calls) = prepared.calls.get() {
@@ -1694,7 +1720,9 @@ impl Executor<'_> {
         if NAMED {
             window.set(w.b(), callee);
         }
-        window.set(w.b() + 1, receiver);
+        if use_global_this {
+            window.set(w.b() + 1, Value::Object(a.context.global_this()));
+        }
         st.regs.truncate(base + 2 + argc.min(params));
         // These are ordinary calls with no saved arguments. Frame::new_target and
         // Frame::constructed already supply the two defaults for a missing header.
@@ -1706,10 +1734,10 @@ impl Executor<'_> {
         // closure we just resolved. Only fold the ordinary handler, never
         // an entry into machine code, first-run tracking or type recording.
         let mut pc = 0;
-        if let Some(&first) = own.code.insns.first()
-            && first.a() == 0 && own.handlers[0].get() == interp::HandlerIndex::CONTEXT_OF
+        if let Some(dst) = own.entry_context
+            && own.handlers[0].get() == interp::HandlerIndex::CONTEXT_OF
         {
-            st.regs[base + usize::from(first.d())] = closure.env.map_or(Value::Undefined, Value::context);
+            st.regs[base + usize::from(dst)] = closure.env.map_or(Value::Undefined, Value::context);
             budget.tick -= 1;
             pc = 1;
         }
@@ -3818,7 +3846,7 @@ impl Executor<'_> {
             self.warm(loaded, prepared);
         }
         let mut st = self.state(a);
-        let top = usize::from(prepared.registers).max(2 + usize::from(prepared.params));
+        let top = prepared.frame_registers as usize;
         st.regs.reserve(top);
         st.side.extend_from_slice(&[co.into(), Value::Uninit]);
         let argc = Self::coroutine(co, |c| {
