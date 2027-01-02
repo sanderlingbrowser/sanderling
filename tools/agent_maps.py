@@ -79,12 +79,12 @@ class Hold(BaseHTTPRequestHandler):
         pass
 
 
-def measure(binary):
+def measure(binary, sample=snapshot):
     with subprocess.Popen([binary, '--mcp'], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, start_new_session=True) as proc:
         try:
             time.sleep(2)
-            snapshot(proc.pid, 'idle-mcp')
+            sample(proc.pid, 'idle-mcp')
         finally:
             proc.stdin.close()
             try:
@@ -105,7 +105,7 @@ def measure(binary):
                     if not server.reached.wait(5):
                         raise RuntimeError('fixture did not request script')
                     time.sleep(.1)
-                    snapshot(proc.pid, 'pending-script')
+                    sample(proc.pid, 'pending-script')
                 finally:
                     server.release.set()
                     try:
@@ -121,3 +121,4 @@ def measure(binary):
 
 if __name__ == '__main__':
     measure(sys.argv[1])
+
