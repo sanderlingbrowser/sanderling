@@ -163,7 +163,9 @@ def observe(root, server, *, traced=False):
     require("/normal-hello.js" in server.hits and "/ad_header.js" not in server.hits, str(server.hits))
     require(("/sanderling-proof-original.js" in server.hits)==(CASES[case]=="bundled"), str(server.hits))
     if not traced:
-        return dict(case=case, load=records[0]["load_ms"], wall=wall, answer=answer)
+        record=records[0]
+        return dict(case=case, startup=record["startup_ms"], load=record["load_ms"],
+                    startup_and_load=record["startup_ms"] + record["load_ms"], wall=wall, answer=answer)
     readers=[]
     for path in trace_folder.glob("sys.*"):
         text = path.read_text(errors="replace")
@@ -225,7 +227,7 @@ def main():
                 for mode in (("raw","indexed") if b%2==0 else ("indexed","raw")):
                     rows.append(dict(block=b,**observe(ROOT/mode,server)))
             save("startup.json",rows)
-            for metric in ("load","wall"):
+            for metric in ("startup","load","startup_and_load","wall"):
                 left=[r[metric] for r in rows if r["case"]=="raw"]
                 right=[r[metric] for r in rows if r["case"]=="indexed"]
                 print(metric, "raw/indexed medians",median(left),median(right),"mean paired ms",mean(b-a for a,b in zip(left,right)))
