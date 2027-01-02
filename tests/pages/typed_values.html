@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<title>values loading</title>
+<style>
+#rule { width: 50%; transition-duration: 1s, 2s; margin: 1px 2px; color: var(--ink, red) }
+</style>
+<div id="box" style="width: 10px; --own: 3px"></div>
+<div id="rule"></div>
+<script>
+const failed = [];
+function check(name, run, expected) {
+  let found;
+  try { found = String(run()); } catch (error) { found = error.name; }
+  if (found !== String(expected)) failed.push(`${name}: ${found} instead of ${expected}`);
+}
+const inline = box.attributeStyleMap;
+const declared = document.styleSheets[0].cssRules[0].styleMap;
+
+check('read', () => inline.get('width').value + inline.get('width').unit, '10px');
+check('same object', () => inline === box.attributeStyleMap, true);
+check('set', () => (inline.set('width', CSS.px(20)), box.style.width), '20px');
+check('wrong type', () => inline.set('width', CSS.deg(3)), 'TypeError');
+check('unknown property', () => inline.get('lemon'), 'TypeError');
+check('unchanged', () => box.style.width, '20px');
+check('number for a length', () => inline.set('width', CSS.number(0)), 'TypeError');
+check('out of range', () => (inline.set('width', CSS.px(-1)), box.style.width), 'calc(-1px)');
+check('missing', () => inline.get('height'), undefined);
+check('own property', () => inline.get('--own').constructor.name, 'CSSUnparsedValue');
+check('delete', () => (inline.delete('width'), inline.has('width')), false);
+
+check('rule', () => declared.get('width'), '50%');
+check('list', () => declared.getAll('transition-duration').join('|'), '1s|2s');
+check('append', () => (declared.append('transition-duration', CSS.ms(5)),
+  declared.getAll('transition-duration').join('|')), '1s|2s|5ms');
+check('variable', () => declared.get('color')[0].variable, '--ink');
+check('fallback', () => declared.get('color')[0].fallback, ' red');
+check('shorthand', () => declared.get('margin').constructor.name, 'CSSStyleValue');
+check('computed', () => rule.computedStyleMap().get('margin-left'), '2px');
+check('computed sum', () => {
+  box.style.fontSize = '10px';
+  box.style.height = 'calc(1em + 5px)';
+  return box.computedStyleMap().get('height');
+}, '15px');
+check('not in the document', () =>
+  document.createElement('p').computedStyleMap().get('width'), undefined);
+
+check('sum', () => CSS.px(1).add(CSS.percent(2)), 'calc(1px + 2%)');
+check('same unit', () => CSS.px(1).add(CSS.px(2)), '3px');
+check('product', () => CSS.px(2).mul(3), '6px');
+check('conversion', () => CSS.in(1).to('px'), '96px');
+check('no conversion', () => CSS.px(1).to('s'), 'TypeError');
+check('no sum', () => CSS.px(1).add(CSS.s(1)), 'TypeError');
+check('deep', () => {
+  let value = CSS.px(1);
+  for (let index = 0; index < 100000; index++) value = new CSSMathNegate(value);
+  return value;
+}, 'RangeError');
+check('wide', () => {
+  let value = CSS.px(1);
+  for (let index = 0; index < 64; index++) value = new CSSMathSum(value, value);
+  return value;
+}, 'RangeError');
+check('a value in itself', () => {
+  const value = new CSSUnparsedValue(['a']);
+  value[1] = new CSSVariableReferenceValue('--a', value);
+  inline.set('--own', value);
+}, 'TypeError');
+
+check('nested variables', () => {
+  for (const depth of [100, 3000]) {
+    box.style.setProperty('--nested', 'var(--a,'.repeat(depth) + ')'.repeat(depth));
+    String(inline.get('--nested'));
+  }
+  return 'fine';
+}, 'fine');
+
+const turned = new CSSTransformValue([new CSSTranslate(CSS.px(3), CSS.px(4)),
+  new CSSRotate(CSS.deg(90))]);
+check('transform', () => (inline.set('transform', turned), box.style.transform),
+  'translate(3px, 4px) rotate(90deg)');
+check('transform back', () => inline.get('transform')[1].angle, '90deg');
+check('matrix', () => turned.toMatrix().e, 3);
+check('empty transform', () => new CSSTransformValue([]), 'TypeError');
+
+check('parse', () => CSSStyleValue.parse('width', '3em').unit, 'em');
+check('parse nonsense', () => CSSStyleValue.parse('width', 'much'), 'TypeError');
+check('clear', () => (inline.clear(), inline.size), 0);
+document.title = failed.length ? failed.join('; ') : 'values ready';
+</script>

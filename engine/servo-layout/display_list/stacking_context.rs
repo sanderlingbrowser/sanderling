@@ -4,7 +4,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use app_units::Au;
 use embedder_traits::ViewportDetails;
@@ -295,6 +295,12 @@ pub(crate) struct StackingContextTree {
     #[ignore_malloc_size_of = "Always empty but while this is built"]
     pub scrollers: Vec<Scroller>,
 
+    /// Sanderling: the boxes whose contents are left out now, see `skipping`.
+    pub skipped: Vec<Weak<BoxFragment>>,
+
+    /// Sanderling: the boxes whose sizes have to be remembered, see `skipping`.
+    pub remembered: Vec<Weak<BoxFragment>>,
+
     /// Sanderling: cached `container_timing_enabled` preference for this tree build.
     container_timing_enabled: bool,
 
@@ -422,6 +428,8 @@ impl StackingContextTree {
             },
             hidden_at: Default::default(),
             scrollers: Vec::new(),
+            skipped: Vec::new(),
+            remembered: Vec::new(),
             container_timing_enabled: pref!(container_timing_enabled),
             may_have_repaired_styles: false,
             captures,
@@ -1376,6 +1384,12 @@ impl BoxFragment {
                         .push((id, Arc::downgrade(self)));
                 }
             }
+        }
+
+        if self.base.flags.contains(FragmentFlags::SKIPS_CONTENTS) {
+            stacking_context_tree.skipped.push(Arc::downgrade(self));
+        } else if sf.contains(BoxStyleFlags::REMEMBERS_SIZE) {
+            stacking_context_tree.remembered.push(Arc::downgrade(self));
         }
 
         // Sanderling: leaf early-exit — with no children, no perspective node, descendant

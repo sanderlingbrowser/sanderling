@@ -8,17 +8,9 @@ const SIDE: usize = 384;
 const PATCHES: usize = SIDE / 16;
 const WIDE: usize = 192;
 
-pub struct Seen {
-    /// From 0 to 1.
-    pub adult: f32,
-    /// What the model notes about the whole picture, and the middle of what it notes about its
-    /// parts.
-    notes: Vec<f32>,
-}
-
-/// The picture is a square of RGB rows, 0 to 1.
-pub fn look(model: &Model, picture: &[f32]) -> Result<Seen, Stopped> {
-    let picture = resize(picture);
+/// From 0 to 1. The picture is a square of RGB rows, 0 to 1.
+pub fn adult(model: &Model, picture: &[f32]) -> Result<f32, Stopped> {
+    let picture = small(picture, SIDE);
     let mut patches = Vec::with_capacity(picture.len());
     for i in 0..PATCHES * PATCHES {
         for j in 0..3 * 256 {
@@ -44,19 +36,15 @@ pub fn look(model: &Model, picture: &[f32]) -> Result<Seen, Stopped> {
         each(&mut y, gelu);
         add(&mut x, &model.linear(&name("mlp.fc2"), &y, WIDE * 4));
     }
-    let all = model.level("norm", &x, 1e-6);
-    let y = model.linear("head", &all[..WIDE], WIDE);
-    let mut notes = all[..WIDE].to_vec();
-    notes.extend((0..WIDE).map(|i| {
-        all[WIDE..].iter().skip(i).step_by(WIDE).sum::<f32>() / (PATCHES * PATCHES) as f32
-    }));
-    Ok(Seen { adult: crate::numbers::sigmoid(y[0] - y[1]), notes })
+    let y = model.level("norm", &x[..WIDE], 1e-6);
+    let y = model.linear("head", &y, WIDE);
+    Ok(crate::numbers::sigmoid(y[0] - y[1]))
 }
 
 /// Each new pixel is the middle of what it covers.
-fn resize(picture: &[f32]) -> Vec<f32> {
+pub fn small(picture: &[f32], to: usize) -> Vec<f32> {
     let side = (picture.len() / 3).isqrt();
-    let step = side as f32 / SIDE as f32;
+    let step = side as f32 / to as f32;
     let span = |i: usize| {
         let (from, to) = (i as f32 * step, (i + 1) as f32 * step);
         let last = ((to.ceil() as usize).max(from as usize + 1)).min(side);
@@ -64,11 +52,11 @@ fn resize(picture: &[f32]) -> Vec<f32> {
             (p, ((p + 1) as f32).min(to) - (p as f32).max(from))
         })
     };
-    let mut out = Vec::with_capacity(SIDE * SIDE * 3);
-    for i in 0..SIDE * SIDE {
+    let mut out = Vec::with_capacity(to * to * 3);
+    for i in 0..to * to {
         let (mut sum, mut all) = ([0.0; 3], 0.0);
-        for (y, a) in span(i / SIDE) {
-            for (x, b) in span(i % SIDE) {
+        for (y, a) in span(i / to) {
+            for (x, b) in span(i % to) {
                 let share = (a * b).max(1e-6);
                 let from = (y * side + x) * 3;
                 for (s, v) in sum.iter_mut().zip(&picture[from..from + 3]) {
@@ -90,7 +78,7 @@ mod tests {
     fn any_size_becomes_the_right_one() {
         for side in [1, 100, 384, 512, 1000] {
             let picture: Vec<f32> = [0.25, 0.5, 1.0].repeat(side * side);
-            let small = resize(&picture);
+            let small = small(&picture, SIDE);
             assert_eq!(small.len(), SIDE * SIDE * 3);
             assert!(small.as_chunks::<3>().0.iter().all(|p| (p[1] - 0.5).abs() < 1e-5));
         }

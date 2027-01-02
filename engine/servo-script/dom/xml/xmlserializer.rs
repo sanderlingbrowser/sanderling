@@ -6,15 +6,14 @@ use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::rust::HandleObject;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
-use xml5ever::serialize::{SerializeOpts, TraversalScope, serialize};
 
 use crate::dom::bindings::codegen::Bindings::XMLSerializerBinding::XMLSerializerMethods;
-use crate::dom::bindings::error::{Error, Fallible};
+use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::node::Node;
-use crate::dom::servoparser::html::HtmlSerialize;
 use crate::dom::window::Window;
+use crate::dom::xml::serialization::serialize_as_xml;
 
 #[dom_struct]
 pub(crate) struct XMLSerializer {
@@ -55,19 +54,7 @@ impl XMLSerializerMethods<crate::DomTypeHolder> for XMLSerializer {
     }
 
     /// <https://w3c.github.io/DOM-Parsing/#the-xmlserializer-interface>
-    fn SerializeToString(&self, root: &Node) -> Fallible<DOMString> {
-        let mut writer = vec![];
-        match serialize(
-            &mut writer,
-            &HtmlSerialize::new(root),
-            SerializeOpts {
-                traversal_scope: TraversalScope::IncludeNode,
-            },
-        ) {
-            Ok(_) => Ok(DOMString::from(String::from_utf8(writer).unwrap())),
-            Err(_) => Err(Error::Type(
-                c"root must be a Node or an Attr object".to_owned(),
-            )),
-        }
+    fn SerializeToString(&self, cx: &mut JSContext, root: &Node) -> Fallible<DOMString> {
+        serialize_as_xml(cx, root, false, false)
     }
 }

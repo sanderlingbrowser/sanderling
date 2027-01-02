@@ -128,6 +128,63 @@ pub(crate) trait CspReporting {
     fn concatenate(self, new_csp_list: Option<CspList>) -> Option<CspList>;
 }
 
+/// Sanderling: `content-security-policy` cuts samples to 40 bytes and panics if that is inside a
+/// letter of several bytes. This is the part before that letter, or the whole text if it is shorter.
+fn cut_to_sample(text: &str) -> &str {
+    let mut end = text.len().min(40);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Sanderling: whether `content-security-policy` can cut a sample from this text.
+fn can_be_cut_to_sample(text: &str) -> bool {
+    text.is_char_boundary(text.len().min(40))
+}
+
+/// Sanderling: [`CspList::should_elements_inline_type_behavior_be_blocked`] for any text. The whole
+/// text is needed for its hash, so if it cannot be cut, each policy first decides without taking a
+/// sample. Only for one that is violated, the cut text then gives the violation to report.
+fn check_inline(
+    csp_list: &CspList,
+    element: &CspElement,
+    type_: InlineCheckType,
+    source: &str,
+) -> (CheckResult, Vec<Violation>) {
+    if can_be_cut_to_sample(source) {
+        return csp_list.should_elements_inline_type_behavior_be_blocked(element, type_, source);
+    }
+    let mut result = CheckResult::Allowed;
+    let mut all_violations = Vec::new();
+    for policy in &csp_list.0 {
+        let mut without_sample = policy.clone();
+        for directive in &mut without_sample.directive_set {
+            directive.value.retain(|value| value != "'report-sample'");
+        }
+        let (policy_result, violations) = CspList(vec![without_sample])
+            .should_elements_inline_type_behavior_be_blocked(element, type_, source);
+        if violations.is_empty() {
+            continue;
+        }
+        if policy_result == CheckResult::Blocked {
+            result = CheckResult::Blocked;
+        }
+        let (_, with_sample) = CspList(vec![policy.clone()])
+            .should_elements_inline_type_behavior_be_blocked(
+                element,
+                type_,
+                cut_to_sample(source),
+            );
+        all_violations.extend(if with_sample.is_empty() {
+            violations
+        } else {
+            with_sample
+        });
+    }
+    (result, all_violations)
+}
+
 impl CspReporting for Option<CspList> {
     /// <https://www.w3.org/TR/CSP/#can-compile-strings>
     fn is_js_evaluation_allowed(
@@ -144,7 +201,9 @@ impl CspReporting for Option<CspList> {
         }
 
         let source = source.str();
-        let (is_js_evaluation_allowed, violations) = csp_list.is_js_evaluation_allowed(&source);
+        let (is_js_evaluation_allowed, violations) = 
+            // Sanderling: the text is only used for the sample.
+            csp_list.is_js_evaluation_allowed(cut_to_sample(&source));
 
         global.report_csp_violations(cx, violations, None, None);
 
@@ -300,17 +359,17 @@ impl CspReporting for Option<CspList> {
             el.downcast::<HTMLScriptElement>()
                 .is_some_and(|script| !script.is_parser_inserted());
         let (result, violations) = if by_script {
-            CspList(
+            let others = CspList(
                 csp_list
                     .0
                     .iter()
                     .filter(|policy| !trusts_added_scripts(policy))
                     .cloned()
                     .collect(),
-            )
-            .should_elements_inline_type_behavior_be_blocked(&element, type_, source)
+            );
+            check_inline(&others, &element, type_, source)
         } else {
-            csp_list.should_elements_inline_type_behavior_be_blocked(&element, type_, source)
+            check_inline(csp_list, &element, type_, source)
         };
 
         let source_position = el.compute_source_position(current_line.saturating_sub(2).max(1));
@@ -332,8 +391,20 @@ impl CspReporting for Option<CspList> {
             return true;
         };
 
-        let (allowed_by_csp, violations) =
-            csp_list.is_trusted_type_policy_creation_allowed(policy_name, created_policy_names);
+        let (allowed_by_csp, violations) = if can_be_cut_to_sample(policy_name) {
+            csp_list.is_trusted_type_policy_creation_allowed(policy_name, created_policy_names)
+        } else {
+            // Sanderling: a name with letters outside of ASCII is never one that a policy can allow.
+            // Neither is a space, which stands in for it here.
+            let (result, mut violations) =
+                csp_list.is_trusted_type_policy_creation_allowed(" ", &[]);
+            for violation in &mut violations {
+                violation.resource = ViolationResource::TrustedTypePolicy {
+                    sample: cut_to_sample(policy_name).to_owned(),
+                };
+            }
+            (result, violations)
+        };
 
         global.report_csp_violations(cx, violations, None, None);
 
@@ -365,6 +436,22 @@ impl CspReporting for Option<CspList> {
         let Some(csp_list) = self else {
             return false;
         };
+
+        // Sanderling: the text is only used for the sample, without the start that is left out of it.
+        let start = if sink == "Function" {
+            [
+                "function anonymous",
+                "async function anonymous",
+                "function* anonymous",
+                "async function* anonymous",
+            ]
+            .iter()
+            .find(|start| source.starts_with(**start))
+            .map_or(0, |start| start.len())
+        } else {
+            0
+        };
+        let source = &source[..start + cut_to_sample(&source[start..]).len()];
 
         let (allowed_by_csp, violations) = csp_list
             .should_sink_type_mismatch_violation_be_blocked_by_csp(sink, sink_group, source);

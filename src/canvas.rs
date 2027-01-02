@@ -161,6 +161,16 @@ impl Canvas {
         }
     }
 
+    /// The picture on the graphics card, for laying it over something. Its first row is at the top.
+    pub fn texture(&self) -> Option<glow::Texture> {
+        self.picture.map(|(_, texture)| texture)
+    }
+
+    /// Its width and height in pixels.
+    pub fn picture_size(&self) -> (i32, i32) {
+        self.size
+    }
+
     /// Puts the picture on the window, given the place of its top left.
     pub fn show(&self, left: i32, top: i32) {
         self.show_in((left, top, self.size.0, self.size.1));

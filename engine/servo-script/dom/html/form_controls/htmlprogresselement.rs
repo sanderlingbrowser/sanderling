@@ -128,7 +128,7 @@ impl HTMLProgressElementMethods<crate::DomTypeHolder> for HTMLProgressElement {
         // return Err on inf and nan
         self.upcast::<Element>()
             .get_string_attribute(&local_name!("value"))
-            .parse_floating_point_number()
+            .parse_start_as_floating_point_number()
             .map_or(Finite::wrap(0.0), |v| {
                 if v < 0.0 {
                     Finite::wrap(0.0)
@@ -155,7 +155,7 @@ impl HTMLProgressElementMethods<crate::DomTypeHolder> for HTMLProgressElement {
         // these cases are handeled by `map_or`
         self.upcast::<Element>()
             .get_string_attribute(&local_name!("max"))
-            .parse_floating_point_number()
+            .parse_start_as_floating_point_number()
             .map_or(Finite::wrap(1.0), |m| {
                 if m <= 0.0 {
                     Finite::wrap(1.0)

@@ -390,7 +390,7 @@ impl<'a> Reader<'a> {
     fn attribute(&mut self, first: usize) -> Option<()> {
         let name = self.take_all(IN_ATTRIBUTE_NAMES);
         // Event handlers, custom elements and nonces have rules of their own.
-        if name.is_empty() || name.starts_with("on") || matches!(name, "is" | "nonce") {
+        if name.is_empty() || name.starts_with("on") || matches!(name, "is" | "nonce" | "customelementregistry") {
             return None;
         }
         if self.output.attributes[first..].iter().any(|(other, _)| *other == name) {

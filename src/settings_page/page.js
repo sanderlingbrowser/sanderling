@@ -720,6 +720,19 @@ function profiles() {
   ];
 }
 
+function nameField() {
+  const input = make("input", {
+    "data-name": "name",
+    "aria-label": "Your name",
+    maxlength: 40,
+    value: state.name,
+    placeholder: "None",
+    spellcheck: false,
+  });
+  input.onchange = () => set("name", input.value);
+  return row("Your name", "New tabs greet you with it. It stays on this computer, and sites do not see it. Empty it to remove it.", input);
+}
+
 function appearance() {
   const sizes = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300];
   const percent = (zoom) => `${Math.round(zoom * 100)}%`;
@@ -728,6 +741,12 @@ function appearance() {
   const interfaceSizes = zooms.filter(([, size]) => size >= 0.75 && size <= 2);
   return [
     card(
+      toggle(
+        "mood",
+        "Ask how I am in a new tab",
+        "Your answer sets the colors and the shore for the day. It stays on this computer, is never saved, and sites do not see it.",
+      ),
+      nameField(),
       choice("appearance", "Light or dark", "Also tells sites which one you like.", [
         ["Same as the system", null],
         ["Light", "light"],
@@ -762,7 +781,7 @@ function appearance() {
     ),
     space(),
     list("own_words", "My words", "They are never marked.", "A word"),
-    heading("Reading aloud"),
+    heading("Listen Mode"),
     card(
       choice(
         "reading_voice",

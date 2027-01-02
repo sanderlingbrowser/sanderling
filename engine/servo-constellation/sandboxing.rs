@@ -22,8 +22,10 @@ use std::process;
     )
 ))]
 use gaol::profile::{Operation, PathPattern, Profile};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{self, GenericReceiver};
+use servo_base::id::ScriptEventLoopId;
 use servo_config::opts::Opts;
 use servo_config::prefs::Preferences;
 
@@ -44,16 +46,28 @@ pub const NETWORK_PROCESS: &str = "--network-process";
 /// Sanderling: waits until the process has ended.
 struct Ended(crate::process_manager::Process);
 
+/// Sanderling: the processes without pages, and the event loop that those with decoders are for.
+static HELPERS: Mutex<Vec<(u32, Option<ScriptEventLoopId>)>> = Mutex::new(Vec::new());
+
+/// Sanderling: see [`HELPERS`].
+pub(crate) fn helpers() -> Vec<(u32, Option<ScriptEventLoopId>)> {
+    HELPERS.lock().clone()
+}
+
 impl Drop for Ended {
     fn drop(&mut self) {
+        // First, as the system can give its number to another program once it has ended.
+        let id = self.0.pid();
+        HELPERS.lock().retain(|(helper, _)| *helper != id);
         self.0.wait();
     }
 }
 
-/// Sanderling: starts a process with decoders. It ends with the result.
-pub fn start_decoders() -> Option<sanderling_media::Decoders> {
+/// Sanderling: starts a process with decoders for the pages of this event loop. It ends with the
+/// result.
+pub(crate) fn start_decoders(event_loop: ScriptEventLoopId) -> Option<sanderling_media::Decoders> {
     let (sender, jobs) = generic_channel::channel()?;
-    let process = start_helper(|opts, prefs| {
+    let process = start_helper(Some(event_loop), |opts, prefs| {
         UnprivilegedContent::Decoders(DecodersContent { opts, prefs, jobs })
     })?;
     let process = Box::new(process);
@@ -63,7 +77,7 @@ pub fn start_decoders() -> Option<sanderling_media::Decoders> {
 /// Sanderling: starts a process with WebGL. Whoever drops the result waits for its end.
 #[cfg(feature = "webgl")]
 pub fn start_graphics(content: webgl::apart::Content) -> Option<Box<dyn Send>> {
-    start_helper(|opts, prefs| {
+    start_helper(None, |opts, prefs| {
         UnprivilegedContent::Graphics(GraphicsContent { opts, prefs, content })
     })
     .map(|process| Box::new(process) as _)
@@ -72,7 +86,7 @@ pub fn start_graphics(content: webgl::apart::Content) -> Option<Box<dyn Send>> {
 /// Sanderling: starts a process with WebGPU. Whoever drops the result waits for its end.
 #[cfg(feature = "webgpu")]
 pub fn start_webgpu(content: webgpu::apart::Content) -> Option<Box<dyn Send>> {
-    start_helper(|opts, prefs| {
+    start_helper(None, |opts, prefs| {
         UnprivilegedContent::WebGpu(WebGpuContent { opts, prefs, content })
     })
     .map(|process| Box::new(process) as _)
@@ -81,7 +95,7 @@ pub fn start_webgpu(content: webgpu::apart::Content) -> Option<Box<dyn Send>> {
 /// Sanderling: starts a process that draws pages. Whoever drops the result waits for its end.
 #[cfg(feature = "webgl")]
 pub fn start_drawing(content: paint::apart::Content) -> Option<Box<dyn Send>> {
-    start_helper(|opts, prefs| {
+    start_helper(None, |opts, prefs| {
         UnprivilegedContent::Drawing(DrawingContent { opts, prefs, content })
     })
     .map(|process| Box::new(process) as _)
@@ -89,7 +103,7 @@ pub fn start_drawing(content: paint::apart::Content) -> Option<Box<dyn Send>> {
 
 /// Sanderling: starts the process that reads what servers send, and returns its number as well.
 pub fn start_network(content: net::apart::Content) -> Option<(Box<dyn Send>, u32)> {
-    let process = start_helper(|opts, prefs| {
+    let process = start_helper(None, |opts, prefs| {
         UnprivilegedContent::Network(NetworkContent { opts, prefs, content })
     })?;
     let number = process.0.pid();
@@ -97,6 +111,7 @@ pub fn start_network(content: net::apart::Content) -> Option<(Box<dyn Send>, u32
 }
 
 fn start_helper(
+    event_loop: Option<ScriptEventLoopId>,
     content: impl FnOnce(Opts, Box<Preferences>) -> UnprivilegedContent,
 ) -> Option<Ended> {
     let content = content(
@@ -105,7 +120,10 @@ fn start_helper(
     );
     let argument = content.argument();
     match spawn_multiprocess(content) {
-        Ok(process) => Some(Ended(process)),
+        Ok(process) => {
+            HELPERS.lock().push((process.pid(), event_loop));
+            Some(Ended(process))
+        },
         Err(error) => {
             log::error!("Could not start a process ({argument}): {error}");
             None
@@ -445,7 +463,7 @@ pub fn spawn_multiprocess(
     ipc_channel::ipc::expect_untrusted_messages();
     let (server, token) = IpcOneShotServer::<Result<IpcSender<UnprivilegedContent>, String>>::new()?;
     // Programs can have secrets in their environment. A page must not find them there.
-    let environment = ["RUST_BACKTRACE", "RUST_LOG", "LD_LIBRARY_PATH", "LD_PRELOAD"]
+    let environment = ["RUST_BACKTRACE", "RUST_LOG", "SANDERLING_SLOW_STEPS", "LD_LIBRARY_PATH", "LD_PRELOAD"]
         .into_iter()
         .chain(content.variables().iter().copied())
         .filter_map(|name| Some((name.into(), env::var_os(name)?)))

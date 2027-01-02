@@ -4,7 +4,7 @@
 
 //! Invalidation of element styles relative selectors.
 
-use crate::FxHashMap;
+use crate::{FxHashMap, FxHashSet};
 use crate::data::ElementData;
 use crate::dom::{TElement, TNode};
 use crate::invalidation::element::element_wrapper::{ElementWrapper, Snapshots};
@@ -34,6 +34,7 @@ use selectors::matching::{
 };
 use selectors::parser::SelectorKey;
 use smallvec::{SmallVec, smallvec};
+use std::cell::RefCell;
 use std::ops::DerefMut;
 
 /// Kind of DOM mutation this relative selector invalidation is being carried out in.
@@ -1058,6 +1059,11 @@ where
             // If it was never a relative selector anchor, don't bother.
             return;
         }
+        // Sanderling: see `HANDLED`.
+        let handled = (element.opaque(), std::ptr::from_ref(outer_dependency).addr());
+        if HANDLED.with_borrow(|all| all.contains(&handled)) {
+            return;
+        }
         let mut selector_caches = SelectorCaches::default();
         let matching_context = MatchingContext::<'_, E::Impl>::new_for_visited(
             MatchingMode::Normal,
@@ -1079,8 +1085,12 @@ where
             dependency: outer_dependency,
             matching_context,
             traversal_map: &self.sibling_traversal_map,
+            has_told_descendants_only: false,
         };
         let result = TreeStyleInvalidator::new(element, None, &mut processor).invalidate();
+        if processor.has_told_descendants_only {
+            HANDLED.with_borrow_mut(|all| all.insert(handled));
+        }
         (self.invalidated)(element, &result);
     }
 
@@ -1129,6 +1139,20 @@ pub struct RelativeSelectorOuterInvalidationProcessor<'a, 'b, E: TElement> {
     pub matching_context: MatchingContext<'a, E::Impl>,
     /// Traversal map for this invalidation.
     pub traversal_map: &'a SiblingTraversalMap<E>,
+    /// Sanderling: whether the element matched, and nothing but what is inside of it can change.
+    pub has_told_descendants_only: bool,
+}
+
+thread_local! {
+    /// Sanderling: the anchors and the selectors (by address) for which everything inside of the
+    /// anchor is marked already since styles were last computed. A script that takes a thousand
+    /// elements out of a list with a `:has()` around it would search the whole list each time.
+    static HANDLED: RefCell<FxHashSet<(OpaqueElement, usize)>> = RefCell::default();
+}
+
+/// Sanderling: has to be called before styles are computed, as the marks are gone then.
+pub fn forget_handled_anchors() {
+    HANDLED.with_borrow_mut(|all| all.clear());
 }
 
 impl<'a, 'b: 'a, E: 'a> InvalidationProcessor<'b, 'a, E>
@@ -1177,6 +1201,7 @@ where
         // outside and to the left of `:has` in question.
         // e.g. Element under consideration can only be the anchor to `:has` in
         // `.foo .bar ~ .baz:has()`, iff it matches `.foo .bar ~ .baz`.
+        let mut has_told_descendants = false;
         let invalidated_self = {
             let mut invalidated = false;
             let mut dependencies_to_invalidate: SmallVec<[&Dependency; 1]> =
@@ -1247,9 +1272,12 @@ where
                     descendant_invalidations,
                     sibling_invalidations,
                 );
+                has_told_descendants = true;
             }
             invalidated
         };
+        self.has_told_descendants_only =
+            has_told_descendants && !invalidated_self && sibling_invalidations.is_empty();
 
         if invalidated_self {
             self.data.hint.insert(RestyleHint::RESTYLE_SELF);

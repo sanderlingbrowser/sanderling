@@ -201,6 +201,13 @@ pub(crate) fn enqueue(cx: &JSContext, task: Box<dyn MicrotaskRunnable>) {
     assert!(unsafe { EnqueueMicroTask(cx, &PrivateValue(raw as *const c_void)) });
 }
 
+/// Sanderling: whether the microtasks are running at this moment.
+#[expect(unsafe_code)]
+pub(crate) fn is_in_microtask_checkpoint(cx: &JSContext) -> bool {
+    let job_queue: *const RustJobQueue = unsafe { GetJobQueue(cx) } as _;
+    unsafe { (*job_queue).draining }
+}
+
 /// <https://html.spec.whatwg.org/multipage/#perform-a-microtask-checkpoint>
 /// Perform a microtask checkpoint, executing all queued microtasks until the queue is empty.
 #[expect(unsafe_code)]

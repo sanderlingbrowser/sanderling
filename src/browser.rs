@@ -25,6 +25,7 @@ mod interface_tree;
 mod keyboard;
 mod leaving;
 mod main_menu;
+mod memory_page;
 mod moving_tabs;
 pub mod own_key;
 mod making_models;
@@ -47,6 +48,7 @@ mod starting;
 mod suggesting;
 mod switching;
 mod tab_menu;
+mod touching;
 mod updating;
 mod welcoming;
 mod window_frame;
@@ -88,7 +90,7 @@ use vello_cpu::Pixmap;
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{
-    ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent,
+    ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, StartCause, TouchPhase, WindowEvent,
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
@@ -126,6 +128,7 @@ use crate::editor::Editor;
 use crate::files;
 use crate::find_bar::FindBar;
 use crate::focus::Focus;
+use crate::listening::Ear;
 use crate::frame::{self, Frame};
 use crate::full_screen_note::FullScreenNote;
 use crate::history::History;
@@ -162,7 +165,7 @@ use crate::side::Side;
 use crate::side_panel::{Part, SidePanel};
 use crate::small_window::{self, SmallWindow};
 use crate::sign_in::SignIn;
-use crate::start_page::StartPage;
+use crate::start_page::{Shore, StartPage};
 use crate::strip::{
     self, BookmarksView, ButtonView, DownloadsView, DropPlace, FocusView, ShieldView, SiteView, Strip, Target,
     UpdateView, View,
@@ -450,6 +453,14 @@ struct Browser {
     sandbox_note: Option<PageNote>,
     /// What an empty tab shows otherwise. None while no such tab is in front.
     start_page: Option<StartPage>,
+    /// The first tab after the welcome, and what it says came of the answers.
+    arrival: Option<(TabId, String)>,
+    /// What draws its background, from the first empty tab on.
+    shore: Option<Shore>,
+    /// The number of the colours that the window shows, see `mood`.
+    mood: u32,
+    /// What pages are told. A mood changes only the browser itself: a site would otherwise see it.
+    page_theme: Theme,
     full_screen_note: FullScreenNote,
     /// None while it is turned off, and until the first page has loaded.
     companion: Option<Companion>,
@@ -587,6 +598,7 @@ struct Browser {
     /// Where the mouse was when it left the window, until it moves in it again.
     left_from: Option<DevicePoint>,
     is_mouse_on_page: bool,
+    touching: touching::Touching,
     pressed: Option<Pressed>,
     frame_press: FramePress,
     /// Whether the left button is down in place of the right one, see `meant_button`.
@@ -792,6 +804,7 @@ impl Browser {
             shared.notifications.clone(),
             servo_theme(theme),
         );
+        crate::mood::turn(settings.mood.unwrap_or(true));
         pop_ups::choose(&tabs, &settings);
         permissions::choose(&tabs, &settings);
         tabs.devtools_wanted.set(settings.devtools_width);
@@ -870,6 +883,10 @@ impl Browser {
             }),
             sandbox_note: None,
             start_page: None,
+            shore: None,
+            mood: 0,
+            arrival: None,
+            page_theme: theme,
             full_screen_note: FullScreenNote::new(context_of_full_screen_note),
             companion: None,
             shortcuts: extensions.shortcuts(),
@@ -954,6 +971,7 @@ impl Browser {
             cursor: DevicePoint::zero(),
             left_from: None,
             is_mouse_on_page: false,
+            touching: Default::default(),
             pressed: None,
             frame_press: FramePress::default(),
             is_control_click: false,
@@ -1044,11 +1062,16 @@ impl Browser {
         }
         if self.settings.appearance.is_none() {
             let theme = self.shared.system_theme.get(&self.window);
-            if theme != self.theme {
+            if theme != self.page_theme {
                 self.apply_appearance();
             }
         }
+        // Said in another window, or the day is over.
+        if crate::mood::number() != self.mood {
+            self.follow_mood();
+        }
         self.tabs.clean_up();
+        self.follow_bookmarks_bar();
         self.update_controls();
         self.update_app_links();
         self.update_leaving();
@@ -1230,7 +1253,14 @@ impl Browser {
         self.tabs.last_input.set(Some(Instant::now()));
         self.extensions.note_input(Instant::now());
         if let Some(downloads) = &self.downloads {
-            downloads.note_input();
+            downloads.note_input(self.tabs.page().map(|page| page.id()));
+        }
+    }
+
+    /// The same for a click or a key that goes to a page.
+    fn note_page_input(&self, page: servo::WebViewId) {
+        if let Some(downloads) = &self.downloads {
+            downloads.note_page_input(page);
         }
     }
 
@@ -1695,11 +1725,6 @@ impl Browser {
 
     fn set_theme(&mut self, theme: Theme) {
         self.theme = theme;
-        self.tabs.set_theme(servo_theme(theme));
-        if let Some(popup) = &self.popup {
-            popup.set_theme(servo_theme(theme));
-        }
-        self.side_panel.set_theme(servo_theme(theme));
         // What is open now was drawn in the old colours.
         self.overlays.iter_mut().for_each(Overlay::theme_changed);
         self.password_windows
@@ -1814,11 +1839,13 @@ impl Browser {
     }
 
     fn update_ime(&mut self) {
+        self.update_answering();
         let is_wanted = self.is_address_focused
             || self.page_input.is_some()
             || self.editor.is_some()
             || self.devtools_focused()
             || self.is_finding()
+            || self.is_answering()
             || self.shown_password_window().is_some()
             || self.shown_passkey_window().is_some_and(|window| window.has_field());
         if self.is_ime_on != is_wanted {
@@ -1873,7 +1900,7 @@ impl Browser {
             corner,
         ));
         if let Some(popup) = &self.popup {
-            popup.set_theme(servo_theme(self.theme));
+            popup.set_theme(servo_theme(self.page_theme));
         }
         self.tabs.is_popup_open.set(true);
     }
@@ -2167,9 +2194,12 @@ impl Browser {
                     let scale = self.window.scale_factor() as f32;
                     next.moved(point.x / scale, point.y / scale);
                 }
-                page.notify_input_event(InputEvent::MouseMove(
-                    MouseMoveEvent::new(point.into()).on_screen(on_screen),
-                ));
+                // A page makes its own mouse events out of a tap.
+                if !self.touching.is_for_page() {
+                    page.notify_input_event(InputEvent::MouseMove(
+                        MouseMoveEvent::new(point.into()).on_screen(on_screen),
+                    ));
+                }
             } else if self.is_mouse_on_page {
                 page.notify_input_event(InputEvent::MouseLeftViewport(
                     MouseLeftViewportEvent::default(),
@@ -2190,6 +2220,7 @@ impl Browser {
                 Some(Target::Address) => CursorIcon::Text,
                 Some(Target::SideEdge) => CursorIcon::EwResize,
                 None if self.picking_element() && !self.on_devtools() => CursorIcon::Crosshair,
+                None if self.start_page.as_ref().is_some_and(StartPage::is_dragging) => CursorIcon::Grabbing,
                 None if self.is_on_text() => CursorIcon::Text,
                 None if is_on_companion && !is_covered => CursorIcon::Pointer,
                 _ => CursorIcon::Default,
@@ -2208,7 +2239,9 @@ impl Browser {
             .shown_password_window()
             .is_some_and(|index| self.password_windows[index].is_on_text(self.cursor))
             || (self.shown_passkey_window()).is_some_and(|window| window.is_on_text(self.cursor));
-        self.menus.is_empty() && (is_on_editor || is_on_find_bar || is_on_password_window)
+        let is_on_answer = self.start_page.as_ref().is_some_and(StartPage::is_on_text);
+        self.menus.is_empty()
+            && (is_on_editor || is_on_find_bar || is_on_password_window || is_on_answer)
     }
 
     fn mouse_left(&mut self) {
@@ -2233,13 +2266,15 @@ impl Browser {
         self.alt_since = None;
         let is_down = state == ElementState::Pressed;
         let focus = self.focus.filter(|_| is_down);
-        if focus.is_some() && self.is_on_page_area() {
+        let has_left = focus.is_some() && self.is_on_page_area();
+        if has_left {
             // Before the page hears of the click.
             self.leave_focus();
         }
         self.use_mouse_button(state, button);
-        // Only now, as a tab that has the keys can be elsewhere without them.
-        if self.focus.is_some() && self.focus == focus {
+        // Only now, as a tab that has the keys can be elsewhere without them. If it was before, the
+        // click has given them back, as in the text box of the start page.
+        if !has_left && self.focus.is_some() && self.focus == focus {
             self.leave_focus();
         }
     }
@@ -2449,11 +2484,16 @@ impl Browser {
                 if is_down {
                     self.focus_panel(true);
                 }
+                if let Some(panel) = self.side_panel.page_id() {
+                    self.note_page_input(panel);
+                }
                 self.send_to_panel(event);
             }
             Some(Pressed::Page) if self.start_page.is_some() => {
                 if is_down {
                     self.click_start_page(button);
+                } else if button == MouseButton::Left {
+                    self.release_start_page();
                 }
             }
             Some(Pressed::Page) => {
@@ -2475,11 +2515,17 @@ impl Browser {
                     && Some(&link) == self.tabs.link.borrow().as_ref()
                 {
                     self.tabs.note_click(&link);
+                    if let Some(next) = self.tabs.next_page.get() {
+                        next.released();
+                    }
                 }
-                self.click_page(state, button, event(self.tabs.on_page(self.cursor)));
+                if !self.touching.is_for_page() {
+                    self.click_page(state, button, event(self.tabs.on_page(self.cursor)));
+                }
             }
             Some(Pressed::Popup) => {
                 if let (Some(popup), Some(point)) = (&self.popup, on_popup) {
+                    self.note_page_input(popup.id());
                     popup.notify_input_event(event(point));
                 }
             }
@@ -2509,6 +2555,7 @@ impl Browser {
     /// Tells the page that a button is up which it knows to be down, when a list has opened in
     /// between.
     fn release(&mut self) {
+        self.cancel_touches();
         let pressed = self.pressed.take();
         if pressed == Some(Pressed::Panel) {
             self.side_panel.mouse_left();
@@ -2542,6 +2589,7 @@ impl Browser {
             _ => false,
         };
         if !is_new_tab {
+            self.note_page_input(page.id());
             let id = page.notify_input_event(event);
             let link = self.tabs.link.borrow().clone();
             (self.tabs).note_page_input(id, state == ElementState::Pressed, link);
@@ -2628,6 +2676,7 @@ impl Browser {
             (Target::Shield, _) => self.open_shield_menu(),
             (Target::Site, _) => self.open_site_menu(),
             (Target::Film, _) => self.tabs.toggle_small_window(),
+            (Target::Map, _) => self.walk_in_map(),
             (Target::Profile, _) => self.open_profile_menu(),
             (Target::Reader, _) => self.toggle_reader(),
             (Target::Menu, _) => self.open_main_menu(),
@@ -2781,6 +2830,9 @@ impl Browser {
         }
         let keyboard_event = keys::keyboard_event(event, self.modifiers);
         if let Some(popup) = &self.popup {
+            if is_down {
+                self.note_page_input(popup.id());
+            }
             popup.notify_input_event(InputEvent::Keyboard(keyboard_event));
         } else if self.is_address_focused {
             if is_down {
@@ -2804,9 +2856,16 @@ impl Browser {
             if is_down {
                 self.passkey_key(event);
             }
+        } else if self.is_answering() {
+            if is_down {
+                self.answer_key(event);
+            }
         } else if self.focus.is_some() {
             // It has used the key already if it could.
         } else if self.side_panel.is_focused() {
+            if is_down && let Some(panel) = self.side_panel.page_id() {
+                self.note_page_input(panel);
+            }
             self.side_panel
                 .notify_input_event(InputEvent::Keyboard(keyboard_event));
         } else if let Some(page) = self.tabs.page() {
@@ -2823,6 +2882,9 @@ impl Browser {
                 && self.modifiers.difference(ModifiersState::SHIFT).is_empty();
             let event = InputEvent::Keyboard(keyboard_event);
             let is_down = is_press(&event);
+            if is_down == Some(true) {
+                self.note_page_input(page.id());
+            }
             let id = page.notify_input_event(event);
             if is_tab {
                 self.tabs.tab_key.set(Some((id, !self.modifiers.shift_key())));
@@ -3038,6 +3100,10 @@ impl Browser {
                 field.insert(&text);
                 self.window.request_redraw();
             }
+        } else if self.is_answering() {
+            if let Ime::Commit(text) = event {
+                self.answer_text(&text);
+            }
         } else if self.side_panel.is_focused() {
             for event in keys::ime_events(event, &mut self.is_composing) {
                 self.side_panel.notify_input_event(InputEvent::Ime(event));
@@ -3222,10 +3288,12 @@ impl Browser {
         let side = self.tick_side();
         let pop_ups = self.tick_pop_ups();
         let usage_note = self.tick_usage_note();
+        let shore = self.tick_start_page();
         let menus = self.tick_menus();
         let companion = self.tick_companion();
         let focus = self.tick_focus();
         let film = self.tick_film();
+        let press = self.look_for_long_press();
         self.draw_if_overdue();
         let tabs = self.tabs.clone();
         let session = (self.session.as_mut()).and_then(|session| session.tick(|| tabs.saved()));
@@ -3239,10 +3307,12 @@ impl Browser {
             .chain(printing)
             .chain(pop_ups)
             .chain(usage_note)
+            .chain(shore)
             .chain(menus)
             .chain(companion)
             .chain(focus)
             .chain(film)
+            .chain(press)
             .min()
     }
 }
@@ -3315,6 +3385,7 @@ impl App {
         // Whoever starts now waits for the end of this one, and does not hand anything to it.
         self.requests = mpsc::channel().1;
         let restart = (self.shared.as_ref()).and_then(|shared| shared.restart.take());
+        crate::start_page::film::close();
         // Saves the cookies, which the next one reads.
         self.close();
         // Page processes have given theirs by now, or are gone.
@@ -3468,7 +3539,7 @@ impl App {
             }
         }
         self.update_locations();
-        self.answer_settings_pages(&shared, changes.has_update_news);
+        self.answer_settings_pages(event_loop, &shared, changes.has_update_news);
         self.share_changes(&shared);
         self.fulfil_wishes(event_loop, &shared);
         let travel_needs = self.travel(event_loop, &shared);
@@ -3897,6 +3968,7 @@ impl ApplicationHandler<Wake> for App {
                 | WindowEvent::CursorMoved { .. }
                 | WindowEvent::MouseInput { .. }
                 | WindowEvent::MouseWheel { .. }
+                | WindowEvent::Touch(_)
                 | WindowEvent::Focused(true)
         ) {
             // The memory that is given back while nobody uses the browser is that of all windows.
@@ -3910,6 +3982,13 @@ impl ApplicationHandler<Wake> for App {
                 ElementState::Released => self.is_front_due = self.front.is_some(),
             }
         }
+        if let WindowEvent::Touch(touch) = &event {
+            match touch.phase {
+                TouchPhase::Started => self.front = None,
+                TouchPhase::Ended => self.is_front_due = self.front.is_some(),
+                TouchPhase::Moved | TouchPhase::Cancelled => {}
+            }
+        }
         if self.travel_takes(&event) {
             return self.turn(event_loop);
         }
@@ -3919,6 +3998,7 @@ impl ApplicationHandler<Wake> for App {
             event,
             WindowEvent::KeyboardInput { .. }
                 | WindowEvent::MouseInput { .. }
+                | WindowEvent::Touch(_)
                 | WindowEvent::DroppedFile(_)
                 | WindowEvent::Focused(true)
         ) {
@@ -3940,6 +4020,7 @@ impl ApplicationHandler<Wake> for App {
                 }
                 browser.refresh_profiles();
                 browser.focus_frame(true);
+                browser.watch_start_page(true);
                 browser.refresh_bookmarks();
                 browser.shared.text_size.refresh(&browser.window);
                 browser.shared.system_theme.refresh();
@@ -3959,9 +4040,11 @@ impl ApplicationHandler<Wake> for App {
             }
             WindowEvent::Focused(false) => {
                 browser.focus_frame(false);
+                browser.watch_start_page(false);
                 browser.tabs.stop_cycling();
                 browser.close_suggestions();
                 browser.alt_since = None;
+                browser.forget_fingers();
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 browser.modifiers = modifiers.state();
@@ -3981,6 +4064,8 @@ impl ApplicationHandler<Wake> for App {
                 browser.key(&event);
             }
             WindowEvent::Ime(event) => browser.ime(event),
+            // X11 moves the mouse along with a finger.
+            WindowEvent::CursorMoved { .. } if browser.touching.is_for_page() => {}
             WindowEvent::CursorMoved { position, .. } => browser.mouse_moved(position),
             WindowEvent::CursorLeft { .. } => browser.mouse_left(),
             WindowEvent::MouseInput { state, button, .. } => {
@@ -3988,6 +4073,10 @@ impl ApplicationHandler<Wake> for App {
                 let button = browser.meant_button(state, button);
                 browser.mouse_button(state, button);
                 // Afterwards, so that a note does not come up under the mouse.
+                browser.note_usage();
+            }
+            WindowEvent::Touch(touch) => {
+                browser.touch(&touch);
                 browser.note_usage();
             }
             // Only from the touchpads of Macs.
@@ -4072,6 +4161,7 @@ fn view<'a>(
         capture,
         is_bookmarked,
         film: tabs.film(),
+        has_map: !private::is_private() && page.is_some_and(|page| tabs.has_map(&page)),
         reader: tabs.reader(),
         drop,
         hovered,
@@ -4151,6 +4241,7 @@ fn start_engine(
         servo::turn_off_stored_machine_code();
     }
     crate::appearance::read_reduced_motion();
+    touching::look_for_touch_screen();
     // Not for measurements of a single page and agents: their profile goes with them.
     if let Some(profile) = profile.as_ref().filter(|_| !private::is_private()) {
         keep_machine_code(profile, &settings);
@@ -4193,6 +4284,7 @@ fn start_engine(
         extensions.local_host_allower(),
     );
     proxies.set_waker(waker.clone_box());
+    crate::start_page::film::set_waker(waker.clone_box());
     if private::is_private()
         && let Some(files) = &files
     {
@@ -4209,7 +4301,7 @@ fn start_engine(
     let push_relay = push::relay(private::is_private());
     servo::HAS_PUSH.store(push_relay.is_some(), Ordering::Relaxed);
     let mut protocols = extensions.protocols();
-    let (settings_page, questions) = SettingsPage::new(waker.clone_box());
+    let (settings_page, questions) = SettingsPage::new(waker.clone_box(), ad_blocker.clone());
     if protocols.register(page::SCHEME, settings_page).is_err() {
         unreachable!("the scheme is allowed and there is no other handler");
     }
@@ -4220,6 +4312,7 @@ fn start_engine(
         .protocol_registry(protocols)
         .build();
     servo.setup_logging();
+    ad_blocker.maps.set_up(servo.network_manager().downloader(), shared_folder().ok());
     locating::prepare(waker.clone());
     let notifications = Rc::new(WebNotifications::new(
         std::env::temp_dir().join("sanderling-notifications"),
@@ -4327,10 +4420,11 @@ fn start_engine(
         travelling: Default::default(),
         focus: {
             let waker = waker.clone();
-            let folder = data.filter(|_| !options.is_hidden());
+            let folder = data.as_ref().filter(|_| !options.is_hidden());
             let models = shared_folder().ok();
-            Focus::new(folder.as_deref(), models.as_deref(), move || waker.wake())
+            Focus::new(folder.map(PathBuf::as_path), models.as_deref(), move || waker.wake())
         },
+        ear: Ear::new(data.filter(|_| !options.is_hidden()).and(shared_folder().ok())),
     }))
 }
 

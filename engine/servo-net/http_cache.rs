@@ -261,6 +261,10 @@ pub struct CachedResource {
     #[ignore_malloc_size_of = "Tiny"]
     #[serde(skip)]
     last_used: AtomicU64,
+    /// Added for Sanderling: the host, if it was in the local network. Once its name leads to the
+    /// internet, pages from there must not read this.
+    #[serde(skip)]
+    local_host: Option<String>,
 }
 
 /// Added for Sanderling: how many bytes of files are kept in memory. Servo only limited their
@@ -434,7 +438,14 @@ impl CachedResource {
 
     pub(crate) fn may_be_saved(&self) -> bool {
         // What was cut off or stopped is not whole.
-        self.is_done() && !self.is_for_one_use && !self.aborted.load(Ordering::Acquire)
+        self.is_done() &&
+            !self.is_for_one_use &&
+            self.local_host.is_none() &&
+            !self.aborted.load(Ordering::Acquire)
+    }
+
+    fn has_moved(&self) -> bool {
+        (self.local_host.as_deref()).is_some_and(request_filter::has_moved)
     }
 
     /// Whether this was fetched early for just this request, which may use it even if it is out of
@@ -483,7 +494,7 @@ impl CachedResource {
     ///    has a `Range` header the caller is expected to decide which part of the resource to use.
     fn can_be_used_to_answer(&self, request: &Request) -> bool {
         self.last_used.store(next_use(), Ordering::Relaxed);
-        if self.aborted.load(Ordering::Acquire) {
+        if self.aborted.load(Ordering::Acquire) || self.has_moved() {
             return false;
         }
         if self.is_for_one_use && !self.was_fetched_for(request) {
@@ -1120,6 +1131,7 @@ fn create_resource_with_bytes_from_resource(
         fetched_early: Default::default(),
         is_for_one_use: resource.is_for_one_use,
         last_used: next_use().into(),
+        local_host: resource.local_host.clone(),
     }
 }
 
@@ -1766,6 +1778,9 @@ impl<'a> CachedResourcesOrGuard<'a> {
             fetched_early: StdArc::new(ParkingLotMutex::new(asked_again_by)),
             is_for_one_use,
             last_used: next_use().into(),
+            local_host: (request.current_url().host_str())
+                .filter(|host| request_filter::is_local(host) == Some(true))
+                .map(str::to_owned),
         };
 
         match self {

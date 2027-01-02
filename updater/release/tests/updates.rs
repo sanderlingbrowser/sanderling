@@ -529,3 +529,45 @@ fn updates_an_app() {
     assert!(only_file(&folder.join("Applications")));
     assert!(!copy.root().join("failed").exists());
 }
+
+/// What comes after the last preview of 0.1 reaches everybody, and can be taken back.
+#[test]
+fn goes_on_to_the_next_number() {
+    for (number, next) in ["0.2.0", "0.2.0-preview.1"].into_iter().enumerate() {
+        for old in ["0.1.0-preview.2", "0.1.0-preview.9", "0.1.0-preview.32"] {
+            let folder = Folder::new(&format!("next-{number}-{old}"));
+            let installation = Installation::new(folder.join("installed"));
+            folder.install(&installation, old);
+            installation.has_started(&v(old)).unwrap();
+
+            let package = folder.package(next);
+            let safe = Urgency {
+                is_urgent: false,
+                oldest_safe: v("0.1.0-preview.2"),
+            };
+            let place = "https://example.com/files/";
+            let (key, public) = key();
+            let notice = announce(&v(next), place, &[&package], safe).unwrap();
+            let text = signed(&key, &notice);
+            let notice = source(&[&public]).read(text.as_bytes()).unwrap();
+            installation.has_read(&notice).unwrap();
+            assert!(installation.wants(&notice.version), "{old} to {next}");
+            let content = fs::File::open(&package).unwrap();
+            installation.install(&notice.version, content).unwrap();
+            let program = |version: &str| Some(installation.folder(&v(version)).join(PROGRAM));
+            // It never starts well.
+            for _ in 0..3 {
+                assert_eq!(installation.choose(), program(next));
+            }
+            assert_eq!(installation.choose(), program(old), "{next} to {old}");
+            assert!(!installation.wants(&v(next)));
+            // Its repair does.
+            folder.install(&installation, "0.2.1");
+            assert_eq!(installation.choose(), program("0.2.1"));
+            installation.has_started(&v("0.2.1")).unwrap();
+            for older in ["0.1.0-preview.33", "0.2.0-preview.9", "0.2.0"] {
+                assert!(!installation.wants(&v(older)), "{older}");
+            }
+        }
+    }
+}

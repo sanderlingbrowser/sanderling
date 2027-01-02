@@ -13,7 +13,7 @@ use script_bindings::str::USVString;
 
 use crate::dom::bindings::codegen::Bindings::CSSKeywordValueBinding::CSSKeywordValueMethods;
 use crate::dom::cssstylevalue::CSSStyleValue;
-use crate::dom::window::Window;
+use crate::dom::globalscope::GlobalScope;
 
 /// <https://drafts.css-houdini.org/css-typed-om-1/#csskeywordvalue>
 #[dom_struct]
@@ -23,6 +23,27 @@ pub(crate) struct CSSKeywordValue {
 }
 
 impl CSSKeywordValue {
+    pub(crate) fn new(
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        proto: Option<HandleObject>,
+        value: String,
+    ) -> DomRoot<Self> {
+        reflect_dom_object_with_proto(
+            cx,
+            Box::new(Self {
+                style_value: CSSStyleValue::new_inherited(String::new()),
+                value: DomRefCell::new(value),
+            }),
+            global,
+            proto,
+        )
+    }
+
+    pub(crate) fn value(&self) -> String {
+        self.value.borrow().clone()
+    }
+
     /// As a stylesheet writes it.
     pub(crate) fn text(&self) -> String {
         let mut text = String::new();
@@ -35,22 +56,14 @@ impl CSSKeywordValueMethods<crate::DomTypeHolder> for CSSKeywordValue {
     /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-csskeywordvalue-csskeywordvalue>
     fn Constructor(
         cx: &mut JSContext,
-        window: &Window,
+        global: &GlobalScope,
         proto: Option<HandleObject>,
         value: USVString,
     ) -> Fallible<DomRoot<Self>> {
         if value.0.is_empty() {
             return Err(Error::Type(c"A keyword cannot be empty".to_owned()));
         }
-        Ok(reflect_dom_object_with_proto(
-            cx,
-            Box::new(Self {
-                style_value: CSSStyleValue::new_inherited(String::new()),
-                value: DomRefCell::new(value.0),
-            }),
-            window,
-            proto,
-        ))
+        Ok(Self::new(cx, global, proto, value.0))
     }
 
     /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-csskeywordvalue-value>

@@ -55,6 +55,7 @@ use crate::dom::window::Window;
 use crate::dom::windowproxy::WindowProxy;
 use crate::event_loop::script_thread::ScriptThread;
 use crate::messaging::MainThreadScriptMsg;
+use crate::url::hold_blob_for_navigation;
 
 #[derive(Clone)]
 pub struct NavigationListener {
@@ -557,6 +558,7 @@ pub(crate) fn navigate(
     source: NavigateSource,
 ) {
     let document = window.Document();
+    hold_blob_for_navigation(window.upcast(), &load_data);
 
     // <https://html.spec.whatwg.org/multipage/#process-a-navigate-fetch>
     if force_reload {
@@ -567,7 +569,9 @@ pub(crate) fn navigate(
     // Step 2. Let sourceSnapshotParams be the result of snapshotting source snapshot params given sourceDocument.
     // TODO: Fully implement 'sourceSnaphotParams'. For now, we only store the parameters that we
     // care about directly in 'LoadData'.
-    load_data.has_transient_activation = window.has_transient_activation();
+    // Sanderling: `window` is the one that is sent elsewhere. Who sends a frame or a window of
+    // another document has noted whether the user acted there.
+    load_data.has_transient_activation |= window.has_transient_activation();
 
     // Step 3. Let initiatorOriginSnapshot be sourceDocument's origin.
     let initiator_origin_snapshot = &load_data.load_origin;
@@ -861,6 +865,7 @@ pub(crate) fn navigate_elsewhere(
     }
     let window = source.window();
     load_data.has_transient_activation = window.has_transient_activation();
+    hold_blob_for_navigation(window.upcast(), &load_data);
     window.send_to_constellation(ScriptToConstellationMessage::NavigateWindow(
         target.browsing_context_id(),
         load_data,

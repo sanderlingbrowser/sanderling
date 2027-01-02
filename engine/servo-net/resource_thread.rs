@@ -24,7 +24,8 @@ use net_traits::opener_policy::{self, NewPlace};
 use net_traits::page_redirects;
 use net_traits::pub_domains::public_suffix_list_size_of;
 use net_traits::request::{
-    Destination, PreloadEntry, PreloadId, RequestBuilder, RequestId, RequestMode, ServiceWorkersMode,
+    Destination, Origin, PreloadEntry, PreloadId, RequestBuilder, RequestId, RequestMode,
+    ServiceWorkersMode,
 };
 use net_traits::response::{Response, ResponseInit};
 use net_traits::{
@@ -1069,7 +1070,17 @@ impl CoreResourceManager {
                     log::warn!(
                         "Failed to claim blob URL entry of valid blob URL before passing it to `net`. This causes race conditions."
                     );
-                    (self.filemanager.get_token_for_file(&id, false), Some(id))
+                    // Sanderling: see `FileManagerThreadMsg::HoldForNavigation`.
+                    let token = if request.mode == RequestMode::Navigate {
+                        let origin = match (&request.origin, &request.client) {
+                            (Origin::Client, Some(client)) => &client.origin,
+                            (origin, _) => origin,
+                        };
+                        self.filemanager.get_token_for_navigation(&id, origin)
+                    } else {
+                        self.filemanager.get_token_for_file(&id, false)
+                    };
+                    (token, Some(id))
                 } else {
                     (FileTokenCheck::ShouldFail, None)
                 }

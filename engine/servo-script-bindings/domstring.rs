@@ -811,13 +811,68 @@ impl TracedDOMString {
         parse_floating_point_number(&self.str())
     }
 
+    /// Sanderling: the number that this starts with, whatever comes after it.
+    /// `parse_floating_point_number` is for what has to be a number as a whole.
+    ///
+    /// <https://html.spec.whatwg.org/multipage/#rules-for-parsing-floating-point-number-values>
+    pub fn parse_start_as_floating_point_number(&self) -> Option<f64> {
+        let value = self.str();
+        let input = value.trim_start_matches(HTML_SPACE_CHARACTERS);
+        let bytes = input.as_bytes();
+        let digits_end = |start: usize| {
+            start +
+                bytes[start..]
+                    .iter()
+                    .take_while(|byte| byte.is_ascii_digit())
+                    .count()
+        };
+
+        let start = usize::from(matches!(bytes.first(), Some(b'+' | b'-')));
+        let mut end = digits_end(start);
+        let mut has_digits = end > start;
+        if bytes.get(end) == Some(&b'.') {
+            let fraction_end = digits_end(end + 1);
+            if fraction_end > end + 1 {
+                has_digits = true;
+                end = fraction_end;
+            } else if has_digits {
+                // As in "1.e2".
+                end += 1;
+            }
+        }
+        if !has_digits {
+            return None;
+        }
+        if matches!(bytes.get(end), Some(b'e' | b'E')) {
+            let sign = usize::from(matches!(bytes.get(end + 1), Some(b'+' | b'-')));
+            let exponent_start = end + 1 + sign;
+            let exponent_end = digits_end(exponent_start);
+            if exponent_end > exponent_start {
+                end = exponent_end;
+            }
+        }
+        input[..end]
+            .parse::<f64>()
+            .ok()
+            .filter(|number| number.is_finite())
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#best-representation-of-the-number-as-a-floating-point-number>
     pub fn set_best_representation_of_the_floating_point_number(&mut self) {
         if let Some(val) = self.parse_floating_point_number() {
             // [tc39] Step 2: If x is either +0 or -0, return "0".
             let parsed_value = if val.is_zero() { 0.0_f64 } else { val };
 
-            *self.0.borrow_mut() = DOMStringType::Rust(parsed_value.to_string());
+            // Sanderling: very large and very small numbers get an exponent, as in scripts.
+            let magnitude = parsed_value.abs();
+            let text = if magnitude >= 1e21 {
+                format!("{parsed_value:e}").replace('e', "e+")
+            } else if magnitude != 0.0 && magnitude < 1e-6 {
+                format!("{parsed_value:e}")
+            } else {
+                parsed_value.to_string()
+            };
+            *self.0.borrow_mut() = DOMStringType::Rust(text);
         }
     }
 

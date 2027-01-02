@@ -38,12 +38,13 @@ fn run(script: &str) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
-fn pin(path: &Path, target: &Path) {
+fn pin(path: &Path, target: &Path, arguments: &str) {
     run(&format!(
         "$link = (New-Object -ComObject WScript.Shell).CreateShortcut('{}'); \
-         $link.TargetPath = '{}'; $link.Arguments = '--kept'; $link.Save()",
+         $link.TargetPath = '{}'; $link.Arguments = '{}'; $link.Save()",
         path.display(),
-        target.display()
+        target.display(),
+        arguments
     ));
 }
 
@@ -75,22 +76,25 @@ fn pins_lead_to_the_launcher() {
     fs::write(&other, "other").unwrap();
     let pins = folder.join("TaskBar");
     fs::create_dir(&pins).unwrap();
-    pin(&pins.join("old.lnk"), &version.join("sanderling.exe"));
-    pin(&pins.join("gone.lnk"), &gone);
-    pin(&pins.join("good.lnk"), &launcher);
-    pin(&pins.join("other.lnk"), &other);
+    pin(
+        &pins.join("old.lnk"),
+        &version.join("sanderling.exe"),
+        "--kept",
+    );
+    let restarted = r#"--reopen "C:\Some where\reopen-1.json" --kept"#;
+    pin(&pins.join("gone.lnk"), &gone, restarted);
+    pin(&pins.join("good.lnk"), &launcher, "--kept");
+    pin(&pins.join("restarted.lnk"), &launcher, restarted);
+    pin(&pins.join("other.lnk"), &other, restarted);
     fs::write(pins.join("damaged.lnk"), "nothing").unwrap();
 
-    assert_eq!(repair_shortcuts(&installation, &pins), 2);
+    assert_eq!(repair_shortcuts(&installation, &pins), 3);
     let repaired = format!("{}|--kept", launcher.display()).to_lowercase();
-    for name in ["old.lnk", "gone.lnk", "good.lnk"] {
+    for name in ["old.lnk", "gone.lnk", "good.lnk", "restarted.lnk"] {
         assert_eq!(target(&pins.join(name)).to_lowercase(), repaired, "{name}");
     }
-    assert!(
-        target(&pins.join("other.lnk"))
-            .to_lowercase()
-            .contains("other.exe")
-    );
+    let untouched = target(&pins.join("other.lnk")).to_lowercase();
+    assert!(untouched.contains("other.exe|--reopen"), "{untouched}");
     assert_eq!(repair_shortcuts(&installation, &pins), 0);
 }
 

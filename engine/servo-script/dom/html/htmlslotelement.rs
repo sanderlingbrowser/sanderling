@@ -441,7 +441,15 @@ impl Slottable {
         // Step 5. If shadow’s slot assignment is "manual", then return the slot in shadow’s descendants whose
         // manually assigned nodes contains slottable, if any; otherwise null.
         if shadow_root.SlotAssignment() == SlotAssignmentMode::Manual {
-            return self.assigned_slot_unrooted(no_gc);
+            // Sanderling: the slottable can have been elsewhere since it was given to the slot.
+            return self
+                .node()
+                .manual_slot_assignment_unrooted(no_gc)
+                .filter(|slot| {
+                    slot.upcast::<Node>()
+                        .containing_shadow_root_unrooted(no_gc)
+                        .is_some_and(|root| **root == **shadow_root)
+                });
         }
 
         // Step 6. Return the first slot in tree order in shadow’s descendants whose
@@ -466,13 +474,6 @@ impl Slottable {
 
     pub(crate) fn assigned_slot(&self) -> Option<DomRoot<HTMLSlotElement>> {
         self.node().assigned_slot()
-    }
-
-    pub(crate) fn assigned_slot_unrooted<'a>(
-        &self,
-        no_gc: &'a NoGC,
-    ) -> Option<UnrootedDom<'a, HTMLSlotElement>> {
-        self.node().assigned_slot_unrooted(no_gc)
     }
 
     pub(crate) fn set_assigned_slot(&self, no_gc: &NoGC, assigned_slot: Option<&HTMLSlotElement>) {

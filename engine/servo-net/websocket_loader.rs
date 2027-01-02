@@ -363,7 +363,7 @@ fn address(request: &net_traits::request::Request) -> ServoUrl {
 async fn connect_directly(domain: &str, port: u16) -> std::io::Result<ProxyStream> {
     let found = tokio::net::lookup_host((domain, port)).await?;
     let addresses = request_filter::allowed_addresses(domain, found)?;
-    Ok(ProxyStream::direct(TcpStream::connect(&*addresses).await?))
+    Ok(ProxyStream::direct(TcpStream::connect(&*addresses).await?, None))
 }
 
 /// Initiate a new async WS connection. Returns an error if the connection fails

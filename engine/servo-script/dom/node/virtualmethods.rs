@@ -9,6 +9,7 @@ use style::attr::AttrValue;
 
 use crate::dom::bindings::inheritance::{
     Castable, DocumentFragmentTypeId, ElementTypeId, HTMLElementTypeId, HTMLMediaElementTypeId,
+    MathMLElementTypeId,
     NodeTypeId, SVGAnimationElementTypeId,
     SVGComponentTransferFunctionElementTypeId, SVGElementTypeId, SVGGeometryElementTypeId, SVGGradientElementTypeId,
     SVGGraphicsElementTypeId, SVGTextContentElementTypeId, SVGTextPositioningElementTypeId,
@@ -32,6 +33,7 @@ use crate::dom::html::htmlembedelement::HTMLEmbedElement;
 use crate::dom::html::htmlfieldsetelement::HTMLFieldSetElement;
 use crate::dom::html::htmlfontelement::HTMLFontElement;
 use crate::dom::html::htmlformelement::HTMLFormElement;
+use crate::dom::html::htmlframesetelement::HTMLFrameSetElement;
 use crate::dom::html::htmlheadelement::HTMLHeadElement;
 use crate::dom::html::htmlhrelement::HTMLHRElement;
 use crate::dom::html::htmliframeelement::HTMLIFrameElement;
@@ -66,6 +68,7 @@ use crate::dom::html::htmltrackelement::HTMLTrackElement;
 use crate::dom::html::htmlvideoelement::HTMLVideoElement;
 use crate::dom::htmlbuttonelement::CommandState;
 use crate::dom::htmldialogelement::HTMLDialogElement;
+use crate::dom::mathmlanchorelement::MathMLAnchorElement;
 use crate::dom::mathmlelement::MathMLElement;
 use crate::dom::node::{
     BindContext, ChildrenMutation, CloneChildrenFlag, MoveContext, Node, UnbindContext,
@@ -315,6 +318,9 @@ pub(crate) fn vtable_for(node: &Node) -> &dyn VirtualMethods {
         NodeTypeId::Element(ElementTypeId::HTMLElement(HTMLElementTypeId::HTMLHRElement)) => {
             node.downcast::<HTMLHRElement>().unwrap() as &dyn VirtualMethods
         },
+        NodeTypeId::Element(ElementTypeId::HTMLElement(
+            HTMLElementTypeId::HTMLFrameSetElement,
+        )) => node.downcast::<HTMLFrameSetElement>().unwrap() as &dyn VirtualMethods,
         NodeTypeId::Element(ElementTypeId::HTMLElement(HTMLElementTypeId::HTMLImageElement)) => {
             node.downcast::<HTMLImageElement>().unwrap() as &dyn VirtualMethods
         },
@@ -410,7 +416,10 @@ pub(crate) fn vtable_for(node: &Node) -> &dyn VirtualMethods {
         NodeTypeId::Element(ElementTypeId::HTMLElement(HTMLElementTypeId::HTMLTrackElement)) => {
             node.downcast::<HTMLTrackElement>().unwrap() as &dyn VirtualMethods
         },
-        NodeTypeId::Element(ElementTypeId::MathMLElement) => {
+        NodeTypeId::Element(ElementTypeId::MathMLElement(
+            MathMLElementTypeId::MathMLAnchorElement,
+        )) => node.downcast::<MathMLAnchorElement>().unwrap() as &dyn VirtualMethods,
+        NodeTypeId::Element(ElementTypeId::MathMLElement(MathMLElementTypeId::MathMLElement)) => {
             node.downcast::<MathMLElement>().unwrap() as &dyn VirtualMethods
         },
         NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGGraphicsElement(

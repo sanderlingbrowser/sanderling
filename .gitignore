@@ -1,3 +1,6 @@
 /target
 /about
 __pycache__
+/js/target
+/js/Cargo.lock
+/js/servo/mozjs/target

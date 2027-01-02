@@ -363,6 +363,7 @@ pub(crate) fn Fetch(
         promise: promise.to_traced(),
         response: response.as_traced(),
         locally_aborted: Cell::new(false),
+        is_head: Cell::new(false),
     });
     let request_object =
         match Request::constructor(cx, global, None, input, init, Some(&fetch_call_state)) {
@@ -394,6 +395,10 @@ pub(crate) fn Fetch(
         // Step 4.2. Return p.
         return promise;
     }
+
+    fetch_call_state
+        .is_head
+        .set(request.method == http::Method::HEAD);
 
     // Step 5. Let globalObject be request’s client’s global object.
     // NOTE:   We already get the global object as an argument
@@ -621,6 +626,8 @@ pub(crate) struct FetchCallState {
     pub promise: TracedPromise,
     pub response: Dom<Response>,
     pub locally_aborted: Cell<bool>,
+    /// Sanderling: whether the request only asks for the headers.
+    pub is_head: Cell<bool>,
 }
 
 impl Rootable for FetchCallState {}
@@ -714,6 +721,9 @@ impl FetchCallState {
                 },
             },
         }
+
+        // The body of these is null, whatever the server says.
+        self.response.leave_out_null_body(self.is_head.get());
 
         // Step 12.5. Resolve p with responseObject.
         self.promise.resolve_native(cx, &*self.response);

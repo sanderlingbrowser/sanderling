@@ -18,28 +18,50 @@ use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::cssunitvalue::CSSUnitValue;
-use crate::dom::window::Window;
+use crate::dom::globalscope::GlobalScope;
 use crate::dom::worklet::Worklet;
+
+/// <https://drafts.css-houdini.org/css-typed-om-1/#numeric-factory>
+macro_rules! unit_factories(
+    ( $($name:ident,)* ) => (
+        $(
+            fn $name(
+                cx: &mut JSContext,
+                global: &GlobalScope,
+                value: Finite<f64>,
+            ) -> DomRoot<CSSUnitValue> {
+                CSSUnitValue::new(cx, global, None, *value, stringify!($name))
+            }
+        )*
+    );
+);
 
 #[expect(clippy::upper_case_acronyms)]
 pub(crate) struct CSS {}
 
 impl CSSMethods<crate::DomTypeHolder> for CSS {
+    unit_factories!(
+        Number, Percent, Cap, Ch, Em, Ex, Ic, Lh, Rcap, Rch, Rem, Rex, Ric, Rlh, Vw, Vh, Vi, Vb,
+        Vmin, Vmax, Svw, Svh, Svi, Svb, Svmin, Svmax, Lvw, Lvh, Lvi, Lvb, Lvmin, Lvmax, Dvw, Dvh,
+        Dvi, Dvb, Dvmin, Dvmax, Cqw, Cqh, Cqi, Cqb, Cqmin, Cqmax, Cm, Mm, Q, In, Pt, Pc, Px, Deg,
+        Grad, Rad, Turn, S, Ms, Hz, KHz, Dpi, Dpcm, Dppx, Fr,
+    );
+
     /// <https://drafts.csswg.org/cssom/#the-css.escape()-method>
-    fn Escape(_: &Window, ident: DOMString) -> Fallible<DOMString> {
+    fn Escape(_: &GlobalScope, ident: DOMString) -> Fallible<DOMString> {
         let mut escaped = String::new();
         serialize_identifier(&ident.str(), &mut escaped).unwrap();
         Ok(DOMString::from(escaped))
     }
 
     /// <https://drafts.csswg.org/css-conditional/#dom-css-supports>
-    fn Supports(win: &Window, property: DOMString, value: DOMString) -> bool {
+    fn Supports(global: &GlobalScope, property: DOMString, value: DOMString) -> bool {
         let mut decl = String::new();
         serialize_identifier(&property.str(), &mut decl).unwrap();
         decl.push_str(": ");
         decl.push_str(&value.str());
         let decl = Declaration(decl);
-        let url_data = UrlExtraData(win.Document().url().get_arc());
+        let url_data = UrlExtraData(global.as_window().Document().url().get_arc());
         let mut context = parser_context_for_anonymous_content(
             CssRuleType::Style,
             ParsingMode::DEFAULT,
@@ -49,7 +71,7 @@ impl CSSMethods<crate::DomTypeHolder> for CSS {
     }
 
     /// <https://drafts.csswg.org/css-conditional/#dom-css-supports>
-    fn Supports_(win: &Window, condition: DOMString) -> bool {
+    fn Supports_(global: &GlobalScope, condition: DOMString) -> bool {
         let condition = condition.str();
         let mut input = Parser::new(&condition);
         let cond = match parse_condition_or_declaration(&mut input) {
@@ -57,7 +79,7 @@ impl CSSMethods<crate::DomTypeHolder> for CSS {
             Err(..) => return false,
         };
 
-        let url_data = UrlExtraData(win.Document().url().get_arc());
+        let url_data = UrlExtraData(global.as_window().Document().url().get_arc());
         let mut context = parser_context_for_anonymous_content(
             CssRuleType::Style,
             ParsingMode::DEFAULT,
@@ -67,22 +89,17 @@ impl CSSMethods<crate::DomTypeHolder> for CSS {
     }
 
     /// <https://drafts.css-houdini.org/css-paint-api-1/#paint-worklet>
-    fn PaintWorklet(cx: &mut JSContext, win: &Window) -> DomRoot<Worklet> {
-        win.paint_worklet(cx)
-    }
-
-    /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-css-percent>
-    fn Percent(cx: &mut JSContext, window: &Window, value: Finite<f64>) -> DomRoot<CSSUnitValue> {
-        CSSUnitValue::new(cx, window, None, *value, "percent")
-    }
-
-    /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-css-px>
-    fn Px(cx: &mut JSContext, window: &Window, value: Finite<f64>) -> DomRoot<CSSUnitValue> {
-        CSSUnitValue::new(cx, window, None, *value, "px")
+    fn PaintWorklet(cx: &mut JSContext, global: &GlobalScope) -> DomRoot<Worklet> {
+        global.as_window().paint_worklet(cx)
     }
 
     /// <https://drafts.css-houdini.org/css-properties-values-api/#the-registerproperty-function>
-    fn RegisterProperty(no_gc: &NoGC, window: &Window, property_definition: &PropertyDefinition) -> Fallible<()> {
+    fn RegisterProperty(
+        no_gc: &NoGC,
+        global: &GlobalScope,
+        property_definition: &PropertyDefinition,
+    ) -> Fallible<()> {
+        let window = global.as_window();
         use RegisterCustomPropertyResult::*;
         let result = window.layout_mut().stylist_mut().register_custom_property(
             &UrlExtraData(window.get_url().get_arc()),

@@ -28,7 +28,8 @@ use style::values::computed::basic_shape::ClipPath;
 use style::values::computed::image::Image as ComputedImageLayer;
 use style::values::computed::motion::OffsetPath;
 use style::values::computed::{
-    BorderSideWidth, BorderStyle, Inset, ItemPlacement, LengthPercentage, Margin, SelfAlignment,
+    BorderSideWidth, BorderStyle, Contain, ContainIntrinsicSize, Inset, ItemPlacement,
+    LengthPercentage, Margin, SelfAlignment,
     TextWrapMode, TopLayer, WhiteSpaceCollapse,
 };
 use style::values::generics::box_::Perspective;
@@ -141,6 +142,8 @@ pub(crate) enum DisplayInside {
     Flex,
     Grid,
     Table,
+    /// Sanderling: formulas.
+    Math,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -374,6 +377,12 @@ pub(crate) trait ComputedValuesExt {
     fn z_index_applies(&self, fragment_flags: FragmentFlags) -> bool;
     fn effective_z_index(&self, fragment_flags: FragmentFlags) -> i32;
     fn effective_overflow(&self, fragment_flags: FragmentFlags) -> AxesOverflow;
+    /// Sanderling: the size that `contain-intrinsic-size` gives to a box whose contents don't count.
+    /// With `auto`, `remembered` comes first.
+    fn contain_intrinsic_size(
+        &self,
+        remembered: Option<PhysicalSize<Au>>,
+    ) -> LogicalVec2<Option<Au>>;
     fn used_transform_style(&self, fragment_flags: FragmentFlags) -> ComputedTransformStyle;
     fn establishes_block_formatting_context(&self, fragment_flags: FragmentFlags) -> bool;
     // Sanderling: superseded on hot paths by `BoxStyleFlags`, retained for reference.
@@ -721,10 +730,34 @@ impl ComputedValuesExt for ComputedValues {
             _ => false,
         };
         if ignores_overflow {
-            return AxesOverflow::default();
+            overflow = AxesOverflow::default();
         }
 
-        overflow
+        overflow.with_containment(self.used_containment())
+    }
+
+    fn contain_intrinsic_size(
+        &self,
+        remembered: Option<PhysicalSize<Au>>,
+    ) -> LogicalVec2<Option<Au>> {
+        let position = self.get_position();
+        let length = |size: &ContainIntrinsicSize, remembered: Option<Au>| match size {
+            ContainIntrinsicSize::Length(length) => Some(Au::from(length.0)),
+            ContainIntrinsicSize::AutoLength(length) => remembered.or(Some(Au::from(length.0))),
+            ContainIntrinsicSize::None => None,
+            ContainIntrinsicSize::AutoNone => remembered,
+        };
+        let size = PhysicalSize::new(
+            length(
+                &position.contain_intrinsic_width,
+                remembered.map(|size| size.width),
+            ),
+            length(
+                &position.contain_intrinsic_height,
+                remembered.map(|size| size.height),
+            ),
+        );
+        LogicalVec2::from_physical_size(&size, self.writing_mode)
     }
 
     /// Get the used `transform-style` value according to the the rules in
@@ -752,7 +785,7 @@ impl ComputedValuesExt for ComputedValues {
         //    used value of the contain property, such as content-visibility:
         //    hidden.
         //
-        // TODO: Support `mask-border-source` and `contain`.
+        // TODO: Support `mask-border-source`.
         let effects = self.get_effects();
         let overflow = self.effective_overflow(fragment_flags);
         if !matches!(overflow.x, Overflow::Visible | Overflow::Clip) ||
@@ -764,6 +797,7 @@ impl ComputedValuesExt for ComputedValues {
             self.has_mask() ||
             self.get_box().isolation == ComputedIsolation::Isolate ||
             effects.mix_blend_mode != ComputedMixBlendMode::Normal ||
+            self.used_containment().contains(Contain::PAINT) ||
             self.has_transition_name()
         {
             return ComputedTransformStyle::Flat;
@@ -810,9 +844,10 @@ impl ComputedValuesExt for ComputedValues {
             return true;
         }
 
-        // TODO: We need to handle CSS Contain here.
-        // Sanderling: containers for size queries do.
-        !self.used_container_type().is_empty()
+        // Sanderling: size containment alone should not, but the heights of other blocks are not
+        // looked at where it has to have an effect.
+        self.used_containment()
+            .intersects(Contain::LAYOUT | Contain::PAINT | Contain::SIZE)
     }
 
     /// Whether or not the `overflow` value of this style establishes a scroll container.
@@ -1013,6 +1048,14 @@ impl ComputedValuesExt for ComputedValues {
         // > must cause the element to generate a containing block for fixed positioned elements.
         let will_change_bits = self.get_will_change().bits;
 
+        // Sanderling: <https://drafts.csswg.org/css-contain-2/#containment-layout>
+        if self
+            .used_containment()
+            .intersects(Contain::LAYOUT | Contain::PAINT)
+        {
+            return true;
+        }
+
         // From <https://drafts.csswg.org/css-transforms-1/#transform-rendering>:
         // > any value other than `none` for the `transform` property also causes the element
         // > to establish a containing block for all descendants.
@@ -1069,7 +1112,7 @@ impl ComputedValuesExt for ComputedValues {
 
     /// Return true if this style indicates that a box should be in the top layer.
     fn in_top_layer(&self) -> bool {
-        *self.get__servo_top_layer() == TopLayer::Auto
+        *self.get_overlay() == TopLayer::Auto
     }
 
     fn writing_mode_of_sizes(&self) -> WritingMode {
@@ -1619,6 +1662,8 @@ impl From<stylo::Display> for Display {
             stylo::DisplayInside::TableFooterGroup |
             stylo::DisplayInside::TableRow |
             stylo::DisplayInside::TableCell => unreachable!("Internal DisplayInside found"),
+
+            stylo::DisplayInside::Math => DisplayInside::Math,
 
             stylo::DisplayInside::Ruby |
             stylo::DisplayInside::RubyBase |

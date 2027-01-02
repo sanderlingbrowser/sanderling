@@ -102,16 +102,17 @@ impl DataType {
             DataType::Length
             | DataType::LengthPercentage
             | DataType::TransformFunction
-            | DataType::TransformList => DependentDataTypes::LENGTH,
-            DataType::Color => DependentDataTypes::COLOR,
-            DataType::Number
+            | DataType::TransformList
+            // Sanderling: `tan(atan2(1em, 1px))` is a number made of a length.
+            | DataType::Number
             | DataType::Percentage
-            | DataType::Image
-            | DataType::Url
             | DataType::Integer
             | DataType::Angle
             | DataType::Time
-            | DataType::Resolution
+            | DataType::Resolution => DependentDataTypes::LENGTH,
+            DataType::Color => DependentDataTypes::COLOR,
+            DataType::Image
+            | DataType::Url
             | DataType::CustomIdent
             | DataType::String => DependentDataTypes::empty(),
         }

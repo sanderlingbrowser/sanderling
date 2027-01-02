@@ -29,6 +29,7 @@ use crate::address;
 use crate::focus_page;
 use crate::appearance::SystemTheme;
 use crate::focus::Focus;
+use crate::listening::Ear;
 use crate::history::{History, News};
 use crate::private;
 use crate::session::Saved;
@@ -109,7 +110,8 @@ pub struct Shared {
     pub problems: RefCell<Vec<(u64, Problem)>>,
     /// Stories that are read as books, and how.
     pub reading: RefCell<Reading>,
-    /// What pages with the settings ask, and those for reporting a problem.
+    /// What pages with the settings ask, those for reporting a problem, and those with the
+    /// memory of each site.
     pub questions: Receiver<Question>,
     /// Whether they show something that has changed since.
     pub are_settings_stale: Cell<bool>,
@@ -123,6 +125,8 @@ pub struct Shared {
     pub travelling: RefCell<Option<Travel>>,
     /// What the user wants to keep to.
     pub focus: Focus,
+    /// Lets the user speak instead of typing that.
+    pub ear: Ear,
 }
 
 pub enum Wish {

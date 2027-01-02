@@ -8,13 +8,13 @@
 //!
 //! It also serves the page with what is new, see `whats_new`, which cannot ask either, the one
 //! for reporting a problem, see `report_page`, the one for reading, see `reader`, the one for
-//! somebody new, see `welcome`, and the one of the focus mode, see `focus_page`, which ask questions
-//! of their own. The page with 3D models, see `model_page`, cannot ask.
+//! somebody new, see `welcome`, the one of the focus mode, see `focus_page`, and the one with the
+//! memory of each site, see `memory_page`, which ask questions of their own. The page with 3D models, see `model_page`, cannot ask.
 
 use std::future::{Future, ready};
 use std::pin::Pin;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE};
 use http::{HeaderValue, StatusCode};
@@ -26,10 +26,12 @@ use servo::protocol_handler::{
     Response, ResponseBody,
 };
 use servo::{EventLoopWaker, WebViewId};
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
 use url::Url;
 
-use crate::{focus_page, model_page, reader, report_page, welcome, whats_new};
+use sanderling::ad_block::AdBlocker;
+
+use crate::{focus_page, memory_page, model_page, reader, report_page, walk_page, welcome, whats_new};
 
 pub const SCHEME: &str = "sanderling";
 const HOST: &str = "settings";
@@ -72,6 +74,7 @@ pub enum Asker {
     Reader,
     Welcome,
     Focus,
+    Memory,
 }
 
 /// What the page wants to know or to change.
@@ -94,14 +97,20 @@ impl Question {
 pub struct SettingsPage {
     questions: Mutex<Sender<Question>>,
     waker: Mutex<Box<dyn EventLoopWaker>>,
+    /// Knows the maps that one can walk in.
+    ad_blocker: Arc<AdBlocker>,
 }
 
 impl SettingsPage {
-    pub fn new(waker: Box<dyn EventLoopWaker>) -> (Self, Receiver<Question>) {
+    pub fn new(
+        waker: Box<dyn EventLoopWaker>,
+        ad_blocker: Arc<AdBlocker>,
+    ) -> (Self, Receiver<Question>) {
         let (sender, questions) = channel();
         let page = Self {
             questions: Mutex::new(sender),
             waker: Mutex::new(waker),
+            ad_blocker,
         };
         (page, questions)
     }
@@ -143,9 +152,12 @@ impl ProtocolHandler for SettingsPage {
                 | report_page::HOST
                 | reader::HOST
                 | focus_page::HOST
+                | memory_page::HOST
                 | model_page::HOST
+                | walk_page::HOST
                 | welcome::HOST
         ) || (host == model_page::HOST && !model_page::IS_ON)
+            || (host == walk_page::HOST && !sanderling::maps::IS_ON)
             || !is_from(&request.origin, host) {
             return Box::pin(ready(failure("only the browser opens its own pages")));
         }
@@ -159,6 +171,25 @@ impl ProtocolHandler for SettingsPage {
                 Some((content, mime)) => respond(request, content, mime, whats_new::POLICY),
                 None => failure("there is no such file"),
             }));
+        }
+        if host == walk_page::HOST {
+            if is_page {
+                let page = walk_page::PAGE.as_bytes();
+                return Box::pin(ready(respond(request, page, HTML, walk_page::POLICY)));
+            }
+            let ad_blocker = self.ad_blocker.clone();
+            return Box::pin(async move {
+                let asked = url.as_url().clone();
+                // Pieces of maps come from the network, which this waits for. Only so many wait at
+                // once, as others need these threads too.
+                static WAITING: Semaphore = Semaphore::const_new(8);
+                let _place = WAITING.acquire().await;
+                let work = move || walk_page::file(&ad_blocker.maps, &asked);
+                match tokio::task::spawn_blocking(work).await {
+                    Ok(Some((content, mime))) => respond(request, &content, mime, walk_page::POLICY),
+                    _ => failure("there is no such file"),
+                }
+            });
         }
         if host == model_page::HOST {
             let file = match is_page {
@@ -190,6 +221,11 @@ impl ProtocolHandler for SettingsPage {
                 Asker::Focus,
                 focus_page::POLICY,
                 Some((focus_page::PAGE, focus_page::file as Files)),
+            ),
+            memory_page::HOST => (
+                Asker::Memory,
+                memory_page::POLICY,
+                Some((memory_page::PAGE, memory_page::file as Files)),
             ),
             _ => (Asker::Settings, POLICY, None),
         };

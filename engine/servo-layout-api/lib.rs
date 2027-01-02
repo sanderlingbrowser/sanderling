@@ -23,7 +23,7 @@ use std::any::Any;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -86,7 +86,7 @@ use style::stylesheets::{CssRule, DocumentStyleSheet, Stylesheet};
 use style::stylist::Stylist;
 #[cfg(debug_assertions)]
 use style::thread_state::{self, ThreadState};
-use style::values::computed::Overflow;
+use style::values::computed::{Contain, Overflow};
 use style::values::specified::color::ColorSchemeFlags;
 use style_traits::CSSPixel;
 use uuid::Uuid;
@@ -138,6 +138,98 @@ pub struct StyleData {
     /// Sanderling: whether a descendant has deferred layout damage from a style-only flush.
     /// Fits in existing struct alignment padding next to `ContainerQueryData`.
     pub has_dirty_layout_descendants: AtomicBool,
+
+    /// Sanderling: for `content-visibility`, see `skipping.rs` in the layout.
+    pub skipping: SkippingState,
+}
+
+/// Sanderling: whether the contents of an element have styles and boxes. Several threads compute
+/// styles, so it can be read and changed from all of them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum Skipping {
+    /// `content-visibility` is `visible`, or the element has had no style yet.
+    No,
+    /// `auto`, and it is too far away to be seen.
+    UntilNear,
+    /// `auto`, and it has been near once.
+    NoMore,
+    /// `hidden`
+    Always,
+    /// Like `UntilNear`, but a script has asked about something in there. So there are boxes, which
+    /// are not painted and have no influence on the size of the element.
+    MeasuredUntilNear,
+    /// The same with `hidden`.
+    MeasuredAlways,
+}
+
+#[derive(Default, MallocSizeOf)]
+pub struct SkippingState {
+    state: AtomicU8,
+    /// The size that the element had when its contents counted, for `contain-intrinsic-size: auto`.
+    /// <https://drafts.csswg.org/css-sizing-4/#last-remembered>
+    /// The width is in the lower half. The highest bit says that there is a size.
+    #[ignore_malloc_size_of = "No memory of its own"]
+    remembered: AtomicU64,
+    /// What the last `contentvisibilityautostatechange` said: 0 for none, or 1, or 2 for `skipped`.
+    told: AtomicU8,
+}
+
+impl SkippingState {
+    pub fn get(&self) -> Skipping {
+        match self.state.load(Ordering::Relaxed) {
+            1 => Skipping::UntilNear,
+            2 => Skipping::NoMore,
+            3 => Skipping::Always,
+            4 => Skipping::MeasuredUntilNear,
+            5 => Skipping::MeasuredAlways,
+            _ => Skipping::No,
+        }
+    }
+
+    pub fn set(&self, state: Skipping) {
+        self.state.store(state as u8, Ordering::Relaxed);
+    }
+
+    /// Whether what is in the element is not rendered.
+    pub fn skips(&self) -> bool {
+        !matches!(self.get(), Skipping::No | Skipping::NoMore)
+    }
+
+    /// Whether what is in the element has no styles and no boxes.
+    pub fn leaves_out(&self) -> bool {
+        matches!(self.get(), Skipping::UntilNear | Skipping::Always)
+    }
+
+    /// Whether the element has to come near before its contents are rendered.
+    pub fn waits(&self) -> bool {
+        matches!(
+            self.get(),
+            Skipping::UntilNear | Skipping::MeasuredUntilNear
+        )
+    }
+
+    /// Returns whether an event has to say something new.
+    pub fn tell(&self, is_skipped: bool) -> bool {
+        let new = is_skipped as u8 + 1;
+        self.told.swap(new, Ordering::Relaxed) != new
+    }
+
+    /// For when `content-visibility` is not `auto` any more.
+    pub fn forget_what_was_told(&self) {
+        self.told.store(0, Ordering::Relaxed);
+    }
+
+    pub fn remember(&self, width: Au, height: Au) {
+        let size = (height.0 as u32 as u64) << 32 | width.0 as u32 as u64 | 1 << 63;
+        self.remembered.store(size, Ordering::Relaxed);
+    }
+
+    pub fn remembered(&self) -> Option<(Au, Au)> {
+        let size = self.remembered.load(Ordering::Relaxed);
+        let height = (size >> 32) as u32 & !(1 << 31);
+        (size >> 63 == 1).then(|| (Au(size as u32 as i32), Au(height as i32)))
+    }
 }
 
 impl StyleData {
@@ -446,11 +538,31 @@ pub trait Layout {
         node: Option<TrustedNodeAddress>,
     ) -> Option<LayoutVector2D>;
 
+    /// Sanderling: gives elements whose contents are skipped boxes for them, with the next layout:
+    /// those that `node` is in, and with `inside` also those with `content-visibility: auto` that
+    /// are in `node`. Returns whether there are any.
+    fn show_skipped_contents(&self, node: TrustedNodeAddress, inside: bool) -> bool;
+
+    /// Sanderling: the elements with `content-visibility: auto` whose contents are skipped since the
+    /// last layout for the display, or are not any more. Nothing keeps these elements alive, so this
+    /// has to be asked right after each reflow, before any script runs.
+    fn take_skipping_changes(&self) -> Vec<(UntrustedNodeAddress, bool)>;
+
+    /// Sanderling: the same around `node`, if the value of a property depends on its box.
+    fn show_skipped_contents_for_style(
+        &self,
+        node: TrustedNodeAddress,
+        property: &PropertyId,
+    ) -> bool;
+
     /// Returns true if this layout needs to produce a new display list for rendering updates.
     fn needs_new_display_list(&self) -> bool;
 
     /// Marks that this layout needs to produce a new display list for rendering updates.
     fn set_needs_new_display_list(&self);
+
+    /// Sanderling: the page has loaded, so what is far from the shown part is painted too.
+    fn paint_whole_page(&self);
 
     /// Sanderling: returns true if a style-only flush deferred box/fragment tree layout.
     fn has_pending_layout_damage(&self) -> bool;
@@ -730,6 +842,22 @@ impl AxesOverflow {
         }
     }
 
+    /// Sanderling: with paint containment, nothing shows outside of the box.
+    /// <https://drafts.csswg.org/css-contain-2/#containment-paint>
+    pub fn with_containment(self, containment: Contain) -> Self {
+        if !containment.contains(Contain::PAINT) {
+            return self;
+        }
+        let clipped = |overflow| match overflow {
+            Overflow::Visible => Overflow::Clip,
+            _ => overflow,
+        };
+        Self {
+            x: clipped(self.x),
+            y: clipped(self.y),
+        }
+    }
+
     /// Whether or not the `overflow` value establishes a scroll container.
     pub fn establishes_scroll_container(&self) -> bool {
         // Checking one axis suffices, because the computed value ensures that
@@ -744,7 +872,7 @@ pub enum ScrollContainerResponse {
     Element(UntrustedNodeAddress, AxesOverflow, WritingMode),
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum QueryMsg {
     BoxArea,
     BoxAreas,

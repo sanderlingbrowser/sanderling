@@ -10,7 +10,7 @@ use http::Method;
 use log::debug;
 use net_traits::blob_url_store::{BlobURLStoreError, parse_blob_url};
 use net_traits::http_status::HttpStatus;
-use net_traits::request::Request;
+use net_traits::request::{Destination, Request};
 use net_traits::response::{Response, ResponseBody};
 use net_traits::{NetworkError, ResourceFetchTiming};
 use tokio::sync::mpsc::unbounded_channel;
@@ -36,6 +36,14 @@ impl ProtocolHandler for BlobProtocolHander {
             return Box::pin(ready(Response::network_error(NetworkError::InvalidMethod)));
         }
 
+        // Sanderling: a range that is none is an error for blobs, other than for servers.
+        let is_wrong = (request.headers.get(http::header::RANGE))
+            .is_some_and(|range| !is_single_range(range.as_bytes()));
+        if is_wrong {
+            return Box::pin(ready(Response::network_error(
+                NetworkError::ResourceLoadError("Invalid range".into()),
+            )));
+        }
         let range_header = request.headers.typed_get::<Range>();
         let is_range_request = range_header.is_some();
 
@@ -77,7 +85,8 @@ impl ProtocolHandler for BlobProtocolHander {
         ) {
             let _ = done_sender.send(Data::Done);
             let err = match err {
-                BlobURLStoreError::InvalidRange => {
+                // Sanderling: scripts get an error, but players may ask for what comes after the end.
+                BlobURLStoreError::InvalidRange if request.destination != Destination::None => {
                     range_not_satisfiable_error(&mut response);
                     return Box::pin(ready(response));
                 },
@@ -89,5 +98,45 @@ impl ProtocolHandler for BlobProtocolHander {
         };
 
         Box::pin(ready(response))
+    }
+}
+
+/// <https://fetch.spec.whatwg.org/#simple-range-header-value>, with spaces allowed.
+fn is_single_range(value: &[u8]) -> bool {
+    let parse = || {
+        let value = std::str::from_utf8(value).ok()?;
+        let is_space = |character: char| matches!(character, ' ' | '\t');
+        let value = value.strip_prefix("bytes")?.trim_start_matches(is_space);
+        let value = value.strip_prefix('=')?;
+        let (start, end) = value.split_once('-')?;
+        // None for what is no number, and for one that is not there.
+        let read = |part: &str| match part.trim_matches(is_space) {
+            "" => Some(None),
+            part if part.bytes().all(|byte| byte.is_ascii_digit()) => {
+                Some(Some(part.parse::<u64>().unwrap_or(u64::MAX)))
+            },
+            _ => None,
+        };
+        Some(match (read(start)?, read(end)?) {
+            (None, None) => false,
+            (Some(start), Some(end)) => start <= end,
+            _ => true,
+        })
+    };
+    parse().unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_single_range;
+
+    #[test]
+    fn ranges_of_blobs() {
+        for right in ["bytes=9-21", "bytes \t= \t9 - 21", "bytes=5-", "bytes=-8"] {
+            assert!(is_single_range(right.as_bytes()), "{right}");
+        }
+        for wrong in ["bytes=-", "bytes=10-5", "bytes=5", "5-", "bytes=+0-5", "bytes=0-5,7-8", ""] {
+            assert!(!is_single_range(wrong.as_bytes()), "{wrong}");
+        }
     }
 }

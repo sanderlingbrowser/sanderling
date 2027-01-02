@@ -15,7 +15,6 @@ use crate::custom_properties::{
     remove_and_insert_initial_value, substitute_references_if_needed_and_apply,
 };
 use crate::dom::{AttributeTracker, DummyElementContext, ElementContext, TElement};
-#[cfg(feature = "gecko")]
 use crate::font_metrics::FontMetricsOrientation;
 use crate::properties::{
     CASCADE_PROPERTY, CSSWideKeyword, ComputedValues, DeclarationImportanceIterator, LonghandId,
@@ -40,7 +39,6 @@ use crate::substitution::{
     SubstitutionFunctionKind, SubstitutionReplacementContext,
 };
 use crate::values::computed::ToComputedValue;
-#[cfg(feature = "gecko")]
 use crate::values::specified::length::FontBaseSize;
 use crate::values::specified::position::PositionTryFallbacksTryTactic;
 use crate::values::{computed, specified};
@@ -975,8 +973,8 @@ impl<'a> Cascade<'a> {
                 self.recompute_keyword_font_size_if_needed(context);
             },
             FontSize => {
-                if self.seen.longhands.contains(LonghandId::MathDepth) {
-                    #[cfg(feature = "gecko")]
+                // Sanderling: this must also happen without `math-depth`, see there.
+                if cfg!(feature = "servo") || self.seen.longhands.contains(LonghandId::MathDepth) {
                     Self::recompute_math_font_size_if_needed(context);
                 }
                 if self.seen.longhands.contains(LonghandId::XLang)
@@ -1092,6 +1090,17 @@ impl<'a> Cascade<'a> {
             && let Some(&(reverted_priority, revert_kind)) =
                 self.reverted.longhands.get(&longhand_id)
             && !reverted_priority.allows_when_reverted(&priority, revert_kind)
+        {
+            return;
+        }
+
+        // Sanderling: no page can put an element into the top layer, or keep it there, other than with a
+        // transition.
+        if longhand_id.is_overlay()
+            && !matches!(
+                priority.cascade_level().origin(),
+                CascadeOrigin::UA | CascadeOrigin::Transitions
+            )
         {
             return;
         }
@@ -1506,6 +1515,54 @@ impl<'a> Cascade<'a> {
         builder.mutate_font().set_font_size(new_size);
     }
 
+    /// Sanderling: `font-size: math`, with the algorithm of MathML Core only.
+    /// <https://w3c.github.io/mathml-core/#the-math-script-level-property>
+    #[cfg(feature = "servo")]
+    fn recompute_math_font_size_if_needed(context: &mut computed::Context) {
+        use crate::values::generics::NonNegative;
+        use crate::values::specified::font::QueryFontMetricsFlags;
+
+        let size = context.builder.get_font().slow_clone_font_size();
+        if !size.keyword_info.kw.is_math() {
+            return;
+        }
+        // Only the size is inherited, not the keyword. Otherwise `inherit` and percentages would
+        // scale too.
+        let keyword_info = specified::font::KeywordInfo::none();
+        let from = *context.builder.get_parent_font().get_math_depth();
+        let to = *context.builder.get_font().get_math_depth();
+        if from == to {
+            context
+                .builder
+                .mutate_font()
+                .set_font_size(computed::FontSize {
+                    keyword_info,
+                    ..size
+                });
+            return;
+        }
+        let metrics = context.query_font_metrics(
+            FontBaseSize::InheritedStyle,
+            FontMetricsOrientation::Horizontal,
+            QueryFontMetricsFlags::NEEDS_MATH_SCALES,
+        );
+        let scale = scale_factor_for_math_depth_change(
+            from as i32,
+            to as i32,
+            metrics.script_percent_scale_down,
+            metrics.script_script_percent_scale_down,
+        );
+        let new_size = NonNegative((size.computed_size() * scale).normalized());
+        context
+            .builder
+            .mutate_font()
+            .set_font_size(computed::FontSize {
+                computed_size: new_size,
+                used_size: new_size,
+                keyword_info,
+            });
+    }
+
     /// Special handling of font-size: math (used for MathML).
     /// https://w3c.github.io/mathml-core/#the-math-script-level-property
     /// TODO: Bug: 1548471: MathML Core also does not specify a script min size
@@ -1524,56 +1581,6 @@ impl<'a> Cascade<'a> {
             != specified::FontSizeKeyword::Math
         {
             return;
-        }
-
-        const SCALE_FACTOR_WHEN_INCREMENTING_MATH_DEPTH_BY_ONE: f32 = 0.71;
-
-        // Helper function that calculates the scale factor applied to font-size
-        // when math-depth goes from parent_math_depth to computed_math_depth.
-        // This function is essentially a modification of the MathML3's formula
-        // 0.71^(parent_math_depth - computed_math_depth) so that a scale factor
-        // of parent_script_percent_scale_down is applied when math-depth goes
-        // from 0 to 1 and parent_script_script_percent_scale_down is applied
-        // when math-depth goes from 0 to 2. This is also a straightforward
-        // implementation of the specification's algorithm:
-        // https://w3c.github.io/mathml-core/#the-math-script-level-property
-        fn scale_factor_for_math_depth_change(
-            parent_math_depth: i32,
-            computed_math_depth: i32,
-            parent_script_percent_scale_down: Option<f32>,
-            parent_script_script_percent_scale_down: Option<f32>,
-        ) -> f32 {
-            let mut a = parent_math_depth;
-            let mut b = computed_math_depth;
-            let c = SCALE_FACTOR_WHEN_INCREMENTING_MATH_DEPTH_BY_ONE;
-            let scale_between_0_and_1 = parent_script_percent_scale_down.unwrap_or(c);
-            let scale_between_0_and_2 = parent_script_script_percent_scale_down.unwrap_or(c * c);
-            let mut s = 1.0;
-            let mut invert_scale_factor = false;
-            if a == b {
-                return s;
-            }
-            if b < a {
-                std::mem::swap(&mut a, &mut b);
-                invert_scale_factor = true;
-            }
-            let mut e = b - a;
-            if a <= 0 && b >= 2 {
-                s *= scale_between_0_and_2;
-                e -= 2;
-            } else if a == 1 {
-                s *= scale_between_0_and_2 / scale_between_0_and_1;
-                e -= 1;
-            } else if b == 1 {
-                s *= scale_between_0_and_1;
-                e -= 1;
-            }
-            s *= c.powi(e);
-            if invert_scale_factor {
-                1.0 / s.max(f32::MIN_POSITIVE)
-            } else {
-                s
-            }
         }
 
         let (new_size, new_unconstrained_size) = {
@@ -2878,5 +2885,55 @@ fn substitute_all(
             &mut self_ref,
             &mut Default::default(),
         );
+    }
+}
+
+const SCALE_FACTOR_WHEN_INCREMENTING_MATH_DEPTH_BY_ONE: f32 = 0.71;
+
+// Helper function that calculates the scale factor applied to font-size
+// when math-depth goes from parent_math_depth to computed_math_depth.
+// This function is essentially a modification of the MathML3's formula
+// 0.71^(parent_math_depth - computed_math_depth) so that a scale factor
+// of parent_script_percent_scale_down is applied when math-depth goes
+// from 0 to 1 and parent_script_script_percent_scale_down is applied
+// when math-depth goes from 0 to 2. This is also a straightforward
+// implementation of the specification's algorithm:
+// https://w3c.github.io/mathml-core/#the-math-script-level-property
+fn scale_factor_for_math_depth_change(
+    parent_math_depth: i32,
+    computed_math_depth: i32,
+    parent_script_percent_scale_down: Option<f32>,
+    parent_script_script_percent_scale_down: Option<f32>,
+) -> f32 {
+    let mut a = parent_math_depth;
+    let mut b = computed_math_depth;
+    let c = SCALE_FACTOR_WHEN_INCREMENTING_MATH_DEPTH_BY_ONE;
+    let scale_between_0_and_1 = parent_script_percent_scale_down.unwrap_or(c);
+    let scale_between_0_and_2 = parent_script_script_percent_scale_down.unwrap_or(c * c);
+    let mut s = 1.0;
+    let mut invert_scale_factor = false;
+    if a == b {
+        return s;
+    }
+    if b < a {
+        std::mem::swap(&mut a, &mut b);
+        invert_scale_factor = true;
+    }
+    let mut e = b - a;
+    if a <= 0 && b >= 2 {
+        s *= scale_between_0_and_2;
+        e -= 2;
+    } else if a == 1 {
+        s *= scale_between_0_and_2 / scale_between_0_and_1;
+        e -= 1;
+    } else if b == 1 {
+        s *= scale_between_0_and_1;
+        e -= 1;
+    }
+    s *= c.powi(e);
+    if invert_scale_factor {
+        1.0 / s.max(f32::MIN_POSITIVE)
+    } else {
+        s
     }
 }

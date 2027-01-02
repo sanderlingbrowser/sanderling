@@ -2116,6 +2116,43 @@ impl ResourceCache {
         }
     }
 
+    /// Sanderling: whether the pool has such a render target free, or can take another one without
+    /// growing over `max_bytes`. Gives up those that this frame doesn't use, if that helps.
+    pub fn has_room_for_render_target(
+        &mut self,
+        size: DeviceIntSize,
+        format: ImageFormat,
+        max_bytes: usize,
+    ) -> bool {
+        let is_free = |target: &RenderTarget| {
+            target.size == size && target.format == format && !target.is_active
+        };
+        if self.render_target_pool.iter().any(is_free) {
+            return true;
+        }
+
+        let needed = size.width as usize * size.height as usize * format.bytes_per_pixel() as usize;
+        let mut bytes = needed + self.render_target_pool
+            .iter()
+            .map(|t| t.size_in_bytes())
+            .sum::<usize>();
+        if bytes <= max_bytes {
+            return true;
+        }
+
+        let current_frame_id = self.current_frame_id;
+        let texture_cache = &mut self.texture_cache;
+        self.render_target_pool.retain(|target| {
+            if bytes <= max_bytes || target.is_active || target.last_frame_used == current_frame_id {
+                return true;
+            }
+            bytes -= target.size_in_bytes();
+            texture_cache.free_render_target(target.texture_id);
+            false
+        });
+        bytes <= max_bytes
+    }
+
     /// Get a render target from the pool, or allocate a new one if none are
     /// currently available that match the requested parameters.
     pub fn get_or_create_render_target_from_pool(

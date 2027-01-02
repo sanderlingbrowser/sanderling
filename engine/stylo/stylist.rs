@@ -1706,7 +1706,8 @@ impl Stylist {
     where
         E: TElement,
     {
-        debug_assert!(pseudo.is_lazy());
+        // Sanderling: scripts also ask for the style of a `::before` that does not exist.
+        debug_assert!(!pseudo.is_precomputed());
 
         let mut selector_caches = SelectorCaches::default();
         // No need to bother setting the selector flags when we're computing
@@ -2336,11 +2337,14 @@ impl Stylist {
             None => None,
         };
 
-        if let Err(error) = PropertyRegistration::validate_initial_value(
-            PropertyIdRef::from(&name),
-            &syntax,
-            initial_value.as_deref(),
-        ) {
+        // Sanderling: without an initial value, the property has the guaranteed-invalid value.
+        if initial_value.is_some()
+            && let Err(error) = PropertyRegistration::validate_initial_value(
+                PropertyIdRef::from(&name),
+                &syntax,
+                initial_value.as_deref(),
+            )
+        {
             return match error {
                 PropertyRegistrationError::InitialValueNotComputationallyIndependent => {
                     InitialValueNotComputationallyIndependent

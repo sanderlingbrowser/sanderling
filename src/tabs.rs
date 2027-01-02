@@ -272,11 +272,35 @@ impl Tab {
     fn was_pressed(&self) -> bool {
         self.pressed_on.is_some() && self.pressed_on == self.url
     }
+
+    /// Whether the browser knows of nothing that keeps it awake. Its page has to be asked too.
+    fn can_sleep(&self) -> bool {
+        let is_site = (self.url.as_ref()).is_some_and(|url| url.scheme().starts_with("http"));
+        self.left_at.is_some()
+            && self.sleep == Sleep::Awake
+            && self.has_page
+            && is_site
+            && !self.is_loading
+            && !self.must_stay
+            && !self.captures.is_busy()
+            && !self.has_film_outside
+            && !self.is_lively
+    }
 }
 
 /// Stays the same while the tabs move and others close.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
 pub struct TabId(u64);
+
+/// What the page with the memory of each site shows of a tab.
+#[derive(Clone, Debug)]
+pub struct OpenTab {
+    pub id: TabId,
+    /// None if its page is not loaded.
+    pub page: Option<WebViewId>,
+    pub url: Option<Url>,
+    pub name: String,
+}
 
 #[derive(Default)]
 pub struct Tab {
@@ -684,6 +708,17 @@ impl Tabs {
         self.tabs.borrow().get(index)?.url.clone()
     }
 
+    pub fn list(&self) -> Vec<OpenTab> {
+        let tabs = self.tabs.borrow();
+        let tabs = tabs.iter().map(|tab| OpenTab {
+            id: tab.id,
+            page: tab.webview.as_ref().map(WebView::id),
+            url: tab.url.clone(),
+            name: name(tab),
+        });
+        tabs.collect()
+    }
+
     pub fn id_at(&self, index: usize) -> Option<TabId> {
         Some(self.tabs.borrow().get(index)?.id)
     }
@@ -878,6 +913,11 @@ impl Tabs {
             self.is_changed.set(true);
             self.window.request_redraw();
         }
+    }
+
+    /// Whether the page shows a map that one can walk in.
+    pub fn has_map(&self, page: &WebView) -> bool {
+        sanderling::maps::IS_ON && page.url().is_some_and(|url| self.ad_blocker.maps.has_map(page.id(), &url))
     }
 
     /// Whether the active tab has a film for the small window, and whether one of it is there now.
@@ -1355,17 +1395,7 @@ impl Tabs {
                 let (Some(left_at), Some(webview)) = (tab.left_at, &tab.webview) else {
                     continue;
                 };
-                let is_site =
-                    (tab.url.as_ref()).is_some_and(|url| url.scheme().starts_with("http"));
-                let can_sleep = tab.sleep == Sleep::Awake
-                    && tab.has_page
-                    && is_site
-                    && !tab.is_loading
-                    && !tab.must_stay
-                    && !tab.captures.is_busy()
-                    && !tab.has_film_outside
-                    && !tab.is_lively;
-                if !can_sleep {
+                if !tab.can_sleep() {
                     continue;
                 }
                 let (sleeps_at, look_at) = bedtime(left_at, sleep_after, is_short, now);
@@ -1383,14 +1413,7 @@ impl Tabs {
                 tired.push((webview.clone(), tab.was_pressed()));
             }
             for (webview, was_pressed) in tired {
-                let may_sleep = MAY_SLEEP.replace("PLACES", film_places::PLACES);
-                let this = self.this.clone();
-                let id = webview.id();
-                webview.evaluate_javascript(format!("{may_sleep}({was_pressed})"), move |answer| {
-                    if let Some(this) = this.upgrade() {
-                        this.sleep(id, answer.ok());
-                    }
-                });
+                self.ask_to_sleep(&webview, was_pressed, |_| {});
             }
         }
         if let Some(time) = self.look_ahead(now) {
@@ -1521,7 +1544,34 @@ impl Tabs {
         self.release_at.set(Some(Instant::now() + RELEASE_AFTER));
     }
 
-    fn sleep(&self, id: WebViewId, answer: Option<JSValue>) {
+    /// Lets a tab sleep now, if nothing keeps it awake. `done` learns whether it does.
+    pub fn put_to_sleep(&self, index: usize, done: impl FnOnce(bool) + 'static) {
+        let tired = self.tabs.borrow_mut().get_mut(index).and_then(|tab| {
+            let webview = tab.webview.clone().filter(|_| tab.can_sleep())?;
+            if self.servo.is_in_call(webview.id()) {
+                return None;
+            }
+            tab.sleep = Sleep::Asked;
+            Some((webview, tab.was_pressed()))
+        });
+        match tired {
+            Some((webview, was_pressed)) => self.ask_to_sleep(&webview, was_pressed, done),
+            None => done(false),
+        }
+    }
+
+    /// Its tab has to be `Asked`.
+    fn ask_to_sleep(&self, webview: &WebView, was_pressed: bool, done: impl FnOnce(bool) + 'static) {
+        let may_sleep = MAY_SLEEP.replace("PLACES", film_places::PLACES);
+        let this = self.this.clone();
+        let id = webview.id();
+        webview.evaluate_javascript(format!("{may_sleep}({was_pressed})"), move |answer| {
+            done(this.upgrade().is_some_and(|this| this.sleep(id, answer.ok())));
+        });
+    }
+
+    /// Returns whether the tab sleeps.
+    fn sleep(&self, id: WebViewId, answer: Option<JSValue>) -> bool {
         let is_heard = answer == Some(JSValue::String("later".into()));
         let (scrolled_to, films) = match answer {
             Some(JSValue::Array(place)) => match &place[..] {
@@ -1533,24 +1583,24 @@ impl Tabs {
             _ => (None, None),
         };
         let Some(index) = self.index(id) else {
-            return;
+            return false;
         };
         let webview = {
             let tab = &mut self.tabs.borrow_mut()[index];
             if tab.sleep != Sleep::Asked {
                 // It has been chosen or gone elsewhere in the meantime.
-                return;
+                return false;
             }
             if is_heard {
                 // As if the user had only left it now.
                 tab.sleep = Sleep::Awake;
                 tab.left_at = Some(Instant::now());
-                return;
+                return false;
             }
             if scrolled_to.is_none() {
                 tab.sleep = Sleep::Awake;
                 tab.must_stay = true;
-                return;
+                return false;
             }
             tab.sleep = Sleep::Falling;
             tab.scrolled_to = scrolled_to;
@@ -1560,6 +1610,7 @@ impl Tabs {
         if let (Some(webview), Ok(url)) = (webview, Url::parse(ASLEEP)) {
             webview.load(url);
         }
+        true
     }
 
     /// Notes that the user has typed something into the active page.
@@ -2263,7 +2314,7 @@ impl WebViewDelegate for Tabs {
         // The engine has looked at the rest.
         let link = link.filter(|(url, _)| {
             let is_same_site = from.as_ref().is_some_and(|from| from.origin() == url.origin());
-            is_same_site && url.query().is_none() && url.username().is_empty()
+            is_same_site && next_page::is_plain(url)
         });
         next.over(from, link);
         self.window.request_redraw();

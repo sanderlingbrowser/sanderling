@@ -23,7 +23,7 @@ use crate::values::generics::length::GenericAnchorSizeFunction;
 use crate::values::generics::position::{
     AnchorSideKeyword, GenericAnchorFunction, GenericAnchorSide, TreeScoped,
 };
-use crate::values::specified::length::{LengthPercentage, NoCalcLength};
+use crate::values::specified::length::{FontBaseSize, LengthPercentage, LineHeightBase, NoCalcLength};
 use crate::values::specified::random::RandomKey;
 use crate::values::specified::{
     NoCalcAngle, NoCalcNumber, NoCalcPercentage, NoCalcResolution, NoCalcTime, TreeCountingFunction,
@@ -157,6 +157,14 @@ impl Leaf {
         Ok(match self {
             Self::Length(l) => {
                 let px = match context {
+                    // Sanderling: see `Context::for_font_number`.
+                    Some(context) if context.for_font_number => l
+                        .to_computed_value_with_base_size(
+                            context,
+                            FontBaseSize::InheritedStyle,
+                            LineHeightBase::InheritedStyle,
+                        )
+                        .px(),
                     Some(context) => l.to_computed_value(context).px(),
                     None => l.to_computed_pixel_length_without_context()?,
                 };

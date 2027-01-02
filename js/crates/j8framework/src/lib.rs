@@ -8,6 +8,7 @@ mod semantics;
 mod storage;
 mod values;
 
+pub use backing::wait_async::WaitsBell;
 pub use backing::{Backing, External, SharedBytes, SharedMemory, WaitResult, keep_buffers};
 pub use j8macros::heap;
 pub use j8taskqueue::Quota;

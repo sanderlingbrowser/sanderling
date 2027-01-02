@@ -648,7 +648,6 @@ impl DocumentOverlayHandler {
     pub(crate) fn process_top_layer_removals(&self, cx: &mut JSContext) {
         // Step 1. For each element el in doc’s pending top layer removals: if el's computed value
         // of overlay is none, or el is not rendered, remove from the top layer immediately el.
-        // TODO: Check `overlay` once it is supported.
         let pending_removals: Vec<_> = self
             .pending_top_layer_removals
             .borrow()
@@ -656,7 +655,9 @@ impl DocumentOverlayHandler {
             .map(|element| DomRoot::from_ref(&**element))
             .collect();
         for element in pending_removals {
-            if !element.has_css_layout_box_deprecated(cx) {
+            let is_out = element.style(cx).is_none_or(|style| !style.get_box().slow_clone_overlay().is_auto()) ||
+                !element.has_css_layout_box_deprecated(cx);
+            if is_out {
                 self.remove_an_element_from_the_top_layer_immediately(&element, cx)
             }
         }

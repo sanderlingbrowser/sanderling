@@ -33,6 +33,16 @@ impl StyleSheetListOwner {
         }
     }
 
+    /// Adopted stylesheets, which come after all others, are in no list for scripts.
+    fn stylesheets_of_elements(&self) -> usize {
+        match *self {
+            StyleSheetListOwner::Document(ref doc) => doc.stylesheets_of_elements(),
+            StyleSheetListOwner::ShadowRoot(ref shadow_root) => {
+                shadow_root.stylesheets_of_elements()
+            },
+        }
+    }
+
     pub(crate) fn stylesheet_at(
         &self,
         cx: &mut JSContext,
@@ -125,13 +135,16 @@ impl StyleSheetList {
 impl StyleSheetListMethods<crate::DomTypeHolder> for StyleSheetList {
     /// <https://drafts.csswg.org/cssom/#dom-stylesheetlist-length>
     fn Length(&self) -> u32 {
-        self.document_or_shadow_root.stylesheet_count() as u32
+        self.document_or_shadow_root.stylesheets_of_elements() as u32
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-stylesheetlist-item>
     fn Item(&self, cx: &mut JSContext, index: u32) -> Option<DomRoot<StyleSheet>> {
         // XXXManishearth this  doesn't handle the origin clean flag and is a
         // cors vulnerability
+        if index as usize >= self.document_or_shadow_root.stylesheets_of_elements() {
+            return None;
+        }
         self.document_or_shadow_root
             .stylesheet_at(cx, index as usize)
             .map(DomRoot::upcast)

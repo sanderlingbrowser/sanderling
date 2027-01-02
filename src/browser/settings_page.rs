@@ -13,9 +13,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use servo::{EventLoopWaker as _, Sites};
 use url::Url;
+use winit::event_loop::ActiveEventLoop;
 
 use super::leaving::Leaving;
 use super::reading_aloud::reader_of;
+use super::starting;
 use super::updating::{MOVE_IT, status_line};
 use super::windows::Shared;
 use super::{App, Browser, own_key};
@@ -113,6 +115,9 @@ pub(super) enum Change {
     PrivacyControl(bool),
     KeepHistory(bool),
     GuessLinks(bool),
+    Mood(bool),
+    /// An empty one is none.
+    Name(String),
     GmailAhead(bool),
     MachineCodeOnDisk(bool),
     UsageReport(bool),
@@ -146,6 +151,7 @@ pub(super) fn is_for_welcome(change: &Change) -> bool {
             | Change::SleepAfterMinutes(_)
             | Change::LocationQuestions(_)
             | Change::NotificationQuestions(_)
+            | Change::Name(_)
     )
 }
 
@@ -181,8 +187,18 @@ fn passkeys() -> Value {
 
 impl App {
     /// Answers what pages with the settings have asked, and tells them if something has changed.
-    pub(super) fn answer_settings_pages(&mut self, shared: &Shared, has_update_news: bool) {
+    pub(super) fn answer_settings_pages(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        shared: &Shared,
+        has_update_news: bool,
+    ) {
         while let Ok(question) = shared.questions.try_recv() {
+            if question.from == Asker::Memory {
+                // About the tabs of all windows.
+                self.answer_memory(event_loop, shared, question);
+                continue;
+            }
             let window = self
                 .windows
                 .iter_mut()
@@ -229,6 +245,8 @@ impl Browser {
             Asker::Reader => return self.answer_reader(question),
             Asker::Welcome => return self.answer_welcome(question),
             Asker::Focus => return self.answer_focus(question),
+            // About all windows, so `App` has answered it.
+            Asker::Memory => return,
         }
         let answer = match Wish::deserialize(&question.content) {
             Ok(Wish::Get) => {
@@ -433,6 +451,18 @@ impl Browser {
                 self.save_settings();
             }
             Change::UsageReport(is_on) => self.count_usage(is_on),
+            Change::Mood(is_on) => {
+                self.settings.mood = (!is_on).then_some(false);
+                self.settings.mood_asked_on = None;
+                crate::mood::turn(is_on);
+                self.save_settings();
+                self.follow_mood();
+            }
+            Change::Name(name) => {
+                self.settings.name = starting::name_from(&name);
+                self.save_settings();
+                self.update_start_page();
+            }
             Change::GuessLinks(is_on) => {
                 self.settings.guess_links = (!is_on).then_some(false);
                 net::link_guesses::turn(is_on);
@@ -693,6 +723,8 @@ impl Browser {
             "keep_history": self.keeps_history(),
             "gmail_ahead": settings.gmail_ahead,
             "machine_code_on_disk": settings.machine_code_on_disk != Some(OnDisk::Nothing),
+            "mood": settings.mood.unwrap_or(true),
+            "name": settings.name.as_deref().unwrap_or_default(),
             "guess_links": settings.guess_links.unwrap_or(true),
             // Null in copies that do not count, which get no switch.
             "usage_report": self.can_count_usage().then(|| self.counts_usage()),

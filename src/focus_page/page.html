@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="en">
 <meta charset="utf-8">
-<title>Focus</title>
+<title>Focus Mode</title>
 <meta name="color-scheme" content="light dark">
 <meta name="referrer" content="no-referrer">
 <link rel="stylesheet" href="/settings.css">
@@ -15,9 +15,20 @@
       <textarea id="task" rows="3" maxlength="300" aria-labelledby="question" placeholder="My science fair report about rocket fuels"></textarea>
       <div class="bottom">
         <p id="hint" class="note"></p>
+        <button type="button" id="speak" aria-label="Say it" title="Say it">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M6 11.5a6 6 0 0 0 12 0M12 17.5V21"/></svg>
+        </button>
         <button type="submit" id="start" class="main">Start focusing</button>
       </div>
     </form>
+    <div id="ear" class="result" hidden>
+      <p id="ear-text" role="status"></p>
+      <progress id="ear-bar" max="100"></progress>
+      <div class="buttons">
+        <button type="button" id="ear-yes" class="main">Download</button>
+        <button type="button" id="ear-no">Not now</button>
+      </div>
+    </div>
     <p id="result" class="result" role="status" hidden></p>
   </section>
 

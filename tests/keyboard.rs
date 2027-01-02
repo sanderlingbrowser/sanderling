@@ -319,6 +319,25 @@ fn cases() -> Vec<Case> {
                 ("End", "a 13 13"),
             ],
         ),
+        // The page hears once of each change, at Enter or when the focus leaves, and of nothing else.
+        case(
+            "what fields tell",
+            "<input id=a value=ab maxlength=3><textarea id=b></textarea><input id=c><button id=d>d
+             </button><script>var heard = ''; for (const name of ['input', 'change', 'select'])
+               addEventListener(name, (event) => heard += event.target.id + name[0] + ',')</script>",
+            "[heard]",
+            &[
+                ("Tab End x", "a as,ai,"),
+                ("x", "a as,ai,"),
+                ("Shift+ArrowLeft", "a as,ai,as,"),
+                ("Tab", "b as,ai,as,ac,"),
+                ("Shift+Tab Tab", "b as,ai,as,ac,as,"),
+                ("y Backspace y", "b as,ai,as,ac,as,bi,bi,bi,"),
+                ("Tab", "c as,ai,as,ac,as,bi,bi,bi,bc,"),
+                ("z Enter", "c as,ai,as,ac,as,bi,bi,bi,bc,ci,cc,"),
+                ("Tab", "d as,ai,as,ac,as,bi,bi,bi,bc,ci,cc,"),
+            ],
+        ),
         // Up and Down go through the lines as they are shown.
         case(
             "text area",

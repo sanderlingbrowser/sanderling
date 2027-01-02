@@ -28,6 +28,7 @@ use crate::dom::mutationobserver::{Mutation, MutationObserver};
 use crate::dom::node::virtualmethods::vtable_for;
 use crate::dom::node::{ChildrenMutation, Node, NodeDamage};
 use crate::dom::processinginstruction::ProcessingInstruction;
+use crate::dom::servoparser::patch::note_marker_change;
 use crate::dom::text::Text;
 
 // https://dom.spec.whatwg.org/#characterdata
@@ -102,6 +103,8 @@ impl CharacterData {
             {
                 node.note_slot_text_changed_for_direction(cx.no_gc());
             }
+        } else if self.is::<ProcessingInstruction>() {
+            note_marker_change();
         }
     }
 
@@ -323,7 +326,7 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
 
         // Step 12: If node is a ProcessingInstruction node and piAttributesAlreadyUpdated
         // is false, then update attributes from data given node.
-        // TODO: Implement this.
+        // Sanderling: those are read from the data whenever a page asks for them.
 
         // Step 13: If node’s parent is non-null, then run the children changed steps for
         // node’s parent.
@@ -351,6 +354,8 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
     fn Remove(&self, cx: &mut JSContext) {
         self.upcast::<Node>().remove_self(cx);
     }
+
+    crate::dom::security::html_insertion::html_insertion_beside_node!();
 
     /// <https://dom.spec.whatwg.org/#dom-nondocumenttypechildnode-previouselementsibling>
     fn GetPreviousElementSibling(&self) -> Option<DomRoot<Element>> {

@@ -1,0 +1,92 @@
+# An old zinc watering can, a little dented. In metres, its spout to the left of the viewer's right.
+color zinc #c2cacb gloss .55 surface metal
+color band #a9b2b5 gloss .5 surface metal
+color inside #4d5557 gloss .3 surface metal
+color brass #b08d4a gloss .6 surface metal
+color water #35505a gloss .9
+part can loose at 0 0 0
+  limb 0 0.004 0 to 0 0.262 0 size 0.118 0.108 flat round 0.005 color zinc
+  cut -0.03 0.15 0.131 size 0.05 0.045 0.0215 blend 0.02
+  cut 0.05 0.09 0.123 size 0.03 0.03 0.014 blend 0.02
+  cut 0 0.02 0 to 0 0.3 0 size 0.104 0.096 flat
+part water loose at 0 0 0
+  limb 0 0.15 0 to 0 0.205 0 size 0.105 0.102 flat round 0.002 color water
+part rims loose at 0 0 0
+  ring 0 0.016 0 size 0.1185 .0045 color band
+  ring 0 0.258 0 size 0.1085 .0045 color band
+  ring 0 0.06 0 size 0.1165 .0045 color band
+part hood loose at 0 0 0
+  limb 0 0.258 0 to 0 0.266 0 size 0.108 0.104 flat round 0.002 color zinc
+  cut -0.2 0.26 0 size 0.2 0.1 0.2 round 0.004 square
+part spout loose at 0 0 0
+  limb 0.1 0.055 0 to 0.335 0.325 0 size 0.03 0.0145 flat color zinc
+  limb 0.085 0.055 0 to 0.118 0.076 0 size 0.044 0.031 flat round 0.004 color zinc blend 0.006
+  limb 0.33 0.319 0 to 0.372 0.367 0 size 0.016 0.05 flat round 0.003 color brass
+  limb 0.3655 0.3595 0 to 0.381 0.377 0 size 0.0535 0.0535 flat round 0.004 color brass
+part holes loose at 0 0 0
+  ball 0.3835 0.3798 0 size 0.0032 color inside
+  ball 0.3714 0.3904 0 size 0.0032 color inside
+  ball 0.3775 0.3851 0.0139 size 0.0032 color inside
+  ball 0.3895 0.3746 0.0139 size 0.0032 color inside
+  ball 0.3955 0.3693 0 size 0.0032 color inside
+  ball 0.3895 0.3746 -0.0139 size 0.0032 color inside
+  ball 0.3775 0.3851 -0.0139 size 0.0032 color inside
+  ball 0.3602 0.4002 0 size 0.0032 color inside
+  ball 0.3639 0.397 0.0168 size 0.0032 color inside
+  ball 0.3738 0.3883 0.0282 size 0.0032 color inside
+  ball 0.3868 0.3769 0.0307 size 0.0032 color inside
+  ball 0.3988 0.3665 0.0234 size 0.0032 color inside
+  ball 0.4059 0.3602 0.0087 size 0.0032 color inside
+  ball 0.4059 0.3602 -0.0087 size 0.0032 color inside
+  ball 0.3988 0.3665 -0.0234 size 0.0032 color inside
+  ball 0.3868 0.3769 -0.0307 size 0.0032 color inside
+  ball 0.3738 0.3883 -0.0282 size 0.0032 color inside
+  ball 0.3639 0.397 -0.0168 size 0.0032 color inside
+  ball 0.3504 0.4088 0 size 0.0032 color inside
+  ball 0.3529 0.4066 0.0168 size 0.0032 color inside
+  ball 0.3601 0.4003 0.0311 size 0.0032 color inside
+  ball 0.3708 0.3909 0.0407 size 0.0032 color inside
+  ball 0.3835 0.3798 0.044 size 0.0032 color inside
+  ball 0.3962 0.3687 0.0407 size 0.0032 color inside
+  ball 0.4069 0.3593 0.0311 size 0.0032 color inside
+  ball 0.4141 0.3531 0.0168 size 0.0032 color inside
+  ball 0.4166 0.3509 0 size 0.0032 color inside
+  ball 0.4141 0.3531 -0.0168 size 0.0032 color inside
+  ball 0.4069 0.3593 -0.0311 size 0.0032 color inside
+  ball 0.3962 0.3687 -0.0407 size 0.0032 color inside
+  ball 0.3835 0.3798 -0.044 size 0.0032 color inside
+  ball 0.3708 0.3909 -0.0407 size 0.0032 color inside
+  ball 0.3601 0.4003 -0.0311 size 0.0032 color inside
+  ball 0.3529 0.4066 -0.0168 size 0.0032 color inside
+part brace loose at 0 0 0
+  limb 0.085 0.262 0 to 0.262 0.243 0 size 0.0065 color band
+part top loose at 0 0 0
+  limb 0.088 0.258 0 to 0.0754 0.2986 0 size 0.0085 color band
+  limb 0.0754 0.2986 0 to 0.0629 0.3272 0 size 0.0085 color band
+  limb 0.0629 0.3272 0 to 0.0503 0.3505 0 size 0.0085 color band
+  limb 0.0503 0.3505 0 to 0.0377 0.3689 0 size 0.0085 color band
+  limb 0.0377 0.3689 0 to 0.0251 0.3822 0 size 0.0085 color band
+  limb 0.0251 0.3822 0 to 0.0126 0.3903 0 size 0.0085 color band
+  limb 0.0126 0.3903 0 to 0 0.393 0 size 0.0085 color band
+  limb 0 0.393 0 to -0.0126 0.3903 0 size 0.0085 color band
+  limb -0.0126 0.3903 0 to -0.0251 0.3822 0 size 0.0085 color band
+  limb -0.0251 0.3822 0 to -0.0377 0.3689 0 size 0.0085 color band
+  limb -0.0377 0.3689 0 to -0.0503 0.3505 0 size 0.0085 color band
+  limb -0.0503 0.3505 0 to -0.0629 0.3272 0 size 0.0085 color band
+  limb -0.0629 0.3272 0 to -0.0754 0.2986 0 size 0.0085 color band
+  limb -0.0754 0.2986 0 to -0.088 0.258 0 size 0.0085 color band
+part back loose at 0 0 0
+  limb -0.108 0.235 0 to -0.1497 0.2212 0 size 0.0085 color band
+  limb -0.1497 0.2212 0 to -0.1764 0.2075 0 size 0.0085 color band
+  limb -0.1764 0.2075 0 to -0.1967 0.1937 0 size 0.0085 color band
+  limb -0.1967 0.1937 0 to -0.2112 0.18 0 size 0.0085 color band
+  limb -0.2112 0.18 0 to -0.22 0.1662 0 size 0.0085 color band
+  limb -0.22 0.1662 0 to -0.223 0.1525 0 size 0.0085 color band
+  limb -0.223 0.1525 0 to -0.22 0.1387 0 size 0.0085 color band
+  limb -0.22 0.1387 0 to -0.2112 0.125 0 size 0.0085 color band
+  limb -0.2112 0.125 0 to -0.1967 0.1112 0 size 0.0085 color band
+  limb -0.1967 0.1112 0 to -0.1764 0.0975 0 size 0.0085 color band
+  limb -0.1764 0.0975 0 to -0.1497 0.0837 0 size 0.0085 color band
+  limb -0.1497 0.0837 0 to -0.108 0.07 0 size 0.0085 color band
+  ball -0.112 0.235 0 size 0.008 0.02 0.018 color band
+  ball -0.112 0.07 0 size 0.008 0.02 0.018 color band

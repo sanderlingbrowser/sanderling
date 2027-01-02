@@ -10,7 +10,7 @@ use bitflags::bitflags;
 use devtools_traits::{TimelineMarker, TimelineMarkerType};
 use dom_struct::dom_struct;
 use embedder_traits::InputEventResult;
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use keyboard_types::{Key, NamedKey};
 use script_bindings::cell::DomRefCell;
@@ -45,14 +45,17 @@ use crate::dom::eventtarget::{EventListeners, EventTarget, ListenerPhase};
 use crate::dom::focusevent::FocusEvent;
 use crate::event_loop::recording::{self, Kind};
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::html::form_controls::htmlinputelement::InputActivationState;
+use crate::dom::html::form_controls::htmlinputelement::{HTMLInputElement, InputActivationState};
+use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmllabelelement::HTMLLabelElement;
 use crate::dom::html::htmlslotelement::HTMLSlotElement;
 use crate::dom::mouseevent::MouseEvent;
 use crate::dom::node::virtualmethods::vtable_for;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::shadowroot::shadowroot::ShadowRoot;
-use crate::dom::types::{KeyboardEvent, PointerEvent, UserActivation};
+use crate::dom::types::{
+    HTMLAnchorElement, HTMLButtonElement, KeyboardEvent, PointerEvent, SVGAElement, UserActivation,
+};
 use crate::dom::window::Window;
 use crate::tasks::task::TaskOnce;
 
@@ -389,6 +392,23 @@ impl Event {
             .as_ref()
             .map(|related_target| related_target.retarget(&target));
 
+        // Sanderling: a click of the mouse on something inside of a disabled button ends there, as in
+        // Chromium: neither the button nor what is around it hears of it.
+        let ends_at_disabled_controls = self.is_trusted.get() &&
+            self.is::<MouseEvent>() &&
+            matches!(
+                &*self.type_(),
+                "mousedown" | "mouseup" | "click" | "dblclick"
+            );
+        let parent_of = |no_gc: &NoGC, target: &EventTarget| {
+            target.get_the_parent(self).filter(|parent| {
+                !ends_at_disabled_controls ||
+                    !parent
+                        .downcast::<HTMLElement>()
+                        .is_some_and(|element| element.is_form_element_disabled(no_gc))
+            })
+        };
+
         // Step 5. Let clearTargets be false.
         let mut clear_targets = false;
 
@@ -448,7 +468,8 @@ impl Event {
             // document. Only the document itself and a node that a shadow tree shows in a slot go through step 6.9.
             let mut parent_or_none = match target.downcast::<Node>() {
                 Some(node)
-                    if event_related_target.is_none() &&
+                    if !ends_at_disabled_controls &&
+                        event_related_target.is_none() &&
                         slottable.is_none() &&
                         node.is_connected() &&
                         !node.is_in_a_shadow_tree() &&
@@ -481,7 +502,7 @@ impl Event {
                     }
                     next.map(|node| DomRoot::from_ref(node.upcast::<EventTarget>()))
                 },
-                _ => target.get_the_parent(self),
+                _ => parent_of(cx.no_gc(), &target),
             };
             let mut done = false;
 
@@ -608,7 +629,7 @@ impl Event {
                 // Step 6.9.9. If parent is non-null, then set parent to the result of invoking parent’s
                 // get the parent with event
                 if !done {
-                    parent_or_none = parent.get_the_parent(self);
+                    parent_or_none = parent_of(cx.no_gc(), &parent);
                 } else {
                     parent_or_none = None;
                 }
@@ -753,6 +774,12 @@ impl Event {
             if let Some(index) = passed_over {
                 set_targets(&self.path.borrow()[index], target_indices[index], self);
             }
+        } else {
+            // Sanderling: there is no path, but the page must not get at what is in the shadow tree.
+            clear_targets = event_related_target
+                .as_ref()
+                .and_then(|target| target.downcast::<Node>())
+                .is_some_and(Node::is_in_a_shadow_tree);
         }
 
         // Step 7. Set event’s eventPhase attribute to NONE.
@@ -792,6 +819,17 @@ impl Event {
         // Step 8. Set event’s currentTarget attribute to null.
         self.current_target.set(None);
 
+        // Sanderling: see `activation_targets`. A checkbox has already changed, so it stays the one.
+        let activation_targets = if activation_target.is_some() &&
+            (pre_activation_result.is_some() || self.DefaultPrevented())
+        {
+            activation_target.into_iter().collect()
+        } else if self.is::<MouseEvent>() && self.type_() == atom!("click") {
+            self.activation_targets(activation_target.as_deref())
+        } else {
+            SmallVec::new()
+        };
+
         // Step 9. Set event’s path to the empty list.
         self.path.borrow_mut().clear();
 
@@ -813,7 +851,7 @@ impl Event {
         }
 
         // Step 12. If activationTarget is non-null:
-        if let Some(activation_target) = activation_target {
+        for activation_target in activation_targets {
             // NOTE: The activation target may have been disabled by an event handler
             if let Some(activatable) = activation_target.as_maybe_activatable() {
                 // Step 12.1. If event’s canceled flag is unset, then run activationTarget’s
@@ -834,13 +872,61 @@ impl Event {
                 // Step 12.2. Otherwise, if activationTarget has legacy-canceled-activation behavior, then run
                 // activationTarget’s legacy-canceled-activation behavior.
                 else {
-                    activatable.legacy_canceled_activation_behavior(cx, pre_activation_result);
+                    activatable.legacy_canceled_activation_behavior(cx, pre_activation_result.take());
                 }
             }
         }
 
         // Step 13. Return false if event’s canceled flag is set; otherwise true.
         !self.DefaultPrevented()
+    }
+
+    /// Sanderling: what does something for this click, now that the listeners have run. By the
+    /// standard it is the first button or link on the path, chosen before. But in all browsers a
+    /// button that has nothing to do leaves the click to the link around it, and many sites put
+    /// buttons into links.
+    /// <https://github.com/whatwg/html/issues/10032>
+    ///
+    /// What was `chosen` before the listeners ran stays the first one. If a listener disables it, only
+    /// a link can take its place, and no label or `<summary>` around it.
+    fn activation_targets(&self, chosen: Option<&Element>) -> SmallVec<[DomRoot<Element>; 2]> {
+        let mut targets = SmallVec::<[DomRoot<Element>; 2]>::new();
+        for segment in self.path.borrow().iter() {
+            if !self.bubbles.get() && segment.shadow_adjusted_target.is_none() {
+                continue;
+            }
+            let Some(element) = segment.invocation_target.downcast::<Element>() else {
+                continue;
+            };
+            if targets.is_empty() && chosen.is_some_and(|chosen| !std::ptr::eq(chosen, element)) {
+                continue;
+            }
+            let is_chosen = targets.is_empty() && chosen.is_some();
+            if !is_chosen && element.as_maybe_activatable().is_none() {
+                continue;
+            }
+            if !targets.is_empty() {
+                // A label or a `<summary>` in between keeps the click.
+                if element.is::<HTMLAnchorElement>() || element.is::<SVGAElement>() {
+                    targets.push(DomRoot::from_ref(element));
+                }
+                break;
+            }
+            targets.push(DomRoot::from_ref(element));
+            let leaves_click_to_link = if let Some(button) = element.downcast::<HTMLButtonElement>()
+            {
+                button.leaves_click_to_link()
+            } else if let Some(input) = element.downcast::<HTMLInputElement>() {
+                input.leaves_click_to_link()
+            } else {
+                false
+            };
+            // The controls of a film belong to the browser, and a click there is for them alone.
+            if !leaves_click_to_link || element.upcast::<Node>().is_in_ua_widget() {
+                break;
+            }
+        }
+        targets
     }
 
     #[inline]
@@ -909,7 +995,8 @@ impl Event {
             // > - "pointerup", provided the event's pointerType is not "mouse"; or
             "pointerup" => !self.downcast::<PointerEvent>().expect("`Event` with type `pointerup` should be a `PointerEvent` interface").PointerType().eq("mouse"),
             // > - "touchend".
-            "touchend" => true,
+            // Sanderling: not at the end of a scroll, which the page cannot prevent, as in Chromium.
+            "touchend" => self.Cancelable(),
             _ => false,
         )
     }

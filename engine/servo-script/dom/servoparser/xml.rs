@@ -43,6 +43,9 @@ impl Tokenizer {
             open_svg_script: Default::default(),
             parsing_algorithm: ParsingAlgorithm::Normal,
             custom_element_reaction_stack: document.custom_element_reaction_stack(),
+            patches: Default::default(),
+            is_xml: true,
+            has_null_registries: Cell::new(false),
         };
 
         let tb = XmlTreeBuilder::new(sink, Default::default());

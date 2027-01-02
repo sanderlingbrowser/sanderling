@@ -8,6 +8,7 @@ use std::ops::Index;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{self, AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use bytes::Bytes;
 use embedder_traits::{
@@ -24,6 +25,7 @@ use net_traits::filemanager_thread::{
     FileManagerResult, FileManagerThreadError, FileManagerThreadMsg, FileTokenCheck,
     GetTokenForFileReply, ReadFileProgress, RelativePos,
 };
+use net_traits::request::Origin;
 use net_traits::response::{Response, ResponseBody};
 use parking_lot::{Mutex, RwLock};
 use profile_traits::generic_callback::GenericCallback;
@@ -64,6 +66,20 @@ struct FileStoreEntry {
     outstanding_tokens: FxHashSet<Uuid>,
 }
 
+/// Sanderling: a file that waits for the request of a navigation, see
+/// [`FileManagerThreadMsg::HoldForNavigation`].
+struct Held {
+    origin: ImmutableOrigin,
+    id: Uuid,
+    token: Uuid,
+}
+
+/// How long one waits, and how many can: for one file, for one origin and for all.
+const HOLD: Duration = Duration::from_secs(10);
+const MOST_HELD: usize = 16;
+const MOST_HELD_BY_ORIGIN: usize = 256;
+const MOST_HELD_BY_ALL: usize = 4096;
+
 #[derive(Clone)]
 struct FileMetaData {
     path: PathBuf,
@@ -79,7 +95,8 @@ enum FileImpl {
     Memory(BlobBuf),
     /// A reference to parent entry in `FileManagerStore`,
     /// representing a sliced version of the parent entry data
-    Sliced(Uuid, RelativePos),
+    /// Sanderling: with the type of the part, which is not that of the whole.
+    Sliced(Uuid, RelativePos, String),
 }
 
 #[derive(Clone)]
@@ -117,6 +134,10 @@ impl FileManager {
 
     pub(crate) fn get_token_for_file(&self, file_id: &Uuid, allow_revoked: bool) -> FileTokenCheck {
         self.store.get_token_for_file(file_id, allow_revoked)
+    }
+
+    pub(crate) fn get_token_for_navigation(&self, file_id: &Uuid, origin: &Origin) -> FileTokenCheck {
+        self.store.get_token_for_navigation(file_id, origin)
     }
 
     pub(crate) fn invalidate_token(&self, token: &FileTokenCheck, file_id: &Uuid) {
@@ -177,14 +198,23 @@ impl FileManager {
             FileManagerThreadMsg::PromoteMemory(id, blob_buf, set_valid, origin) => {
                 self.promote_memory(id, blob_buf, set_valid, origin);
             },
-            FileManagerThreadMsg::AddSlicedURLEntry(id, rel_pos, sender, origin) => {
-                self.store.add_sliced_url_entry(id, rel_pos, sender, origin);
+            FileManagerThreadMsg::AddSlicedURLEntry(id, rel_pos, type_string, sender, origin) => {
+                self.store.add_sliced_url_entry(id, rel_pos, type_string, sender, origin);
             },
             FileManagerThreadMsg::DecRef(id, origin, sender) => {
                 let _ = sender.send(self.store.dec_ref(&id, &origin));
             },
             FileManagerThreadMsg::RevokeBlobURL(id, origin, sender) => {
                 let _ = sender.send(self.store.set_blob_url_validity(false, &id, &origin));
+            },
+            FileManagerThreadMsg::HoldForNavigation(id, origin) => {
+                if let Some(token) = self.store.hold(&id, &origin) {
+                    let store = self.store.clone();
+                    spawn_task(async move {
+                        tokio::time::sleep(HOLD).await;
+                        store.stop_holding(token);
+                    });
+                }
             },
             FileManagerThreadMsg::ActivateBlobURL(id, sender, origin) => {
                 let _ = sender.send(self.store.set_blob_url_validity(true, &id, &origin));
@@ -312,7 +342,7 @@ impl FileManager {
                 set_blob_response_headers(
                     &mut response.headers,
                     len,
-                    buf.type_string.parse().unwrap_or(mime::TEXT_PLAIN),
+                    buf.type_string.parse().ok(),
                     content_range,
                 );
 
@@ -373,9 +403,7 @@ impl FileManager {
                 set_blob_response_headers(
                     &mut response.headers,
                     length,
-                    mime_guess::from_path(metadata.path)
-                        .first()
-                        .unwrap_or(mime::TEXT_PLAIN),
+                    mime_guess::from_path(metadata.path).first(),
                     content_range,
                 );
 
@@ -396,7 +424,7 @@ impl FileManager {
 
                 Ok(())
             },
-            FileImpl::Sliced(parent_id, inner_rel_pos) => {
+            FileImpl::Sliced(parent_id, inner_rel_pos, type_string) => {
                 // Next time we don't need to check validity since
                 // we have already done that for requesting URL if necessary.
                 self.fetch_blob_buf(
@@ -407,7 +435,10 @@ impl FileManager {
                     origin_in,
                     BlobBounds::Part(inner_rel_pos),
                     response,
-                )
+                )?;
+                let mime = type_string.parse().ok();
+                set_blob_content_type(&mut response.headers, mime);
+                Ok(())
             },
         }
     }
@@ -424,12 +455,15 @@ enum BlobBounds {
 /// Access to the content is encapsulated as methods of this struct.
 struct FileManagerStore {
     entries: RwLock<FxHashMap<Uuid, FileStoreEntry>>,
+    /// Sanderling: in the order in which they came.
+    held: Mutex<Vec<Held>>,
 }
 
 impl FileManagerStore {
     fn new() -> Self {
         FileManagerStore {
             entries: RwLock::new(FxHashMap::default()),
+            held: Mutex::default(),
         }
     }
 
@@ -462,27 +496,89 @@ impl FileManagerStore {
     }
 
     fn invalidate_token(&self, token: &FileTokenCheck, file_id: &Uuid) {
-        if let FileTokenCheck::Required(token) = token {
-            let mut entries = self.entries.write();
-            if let Some(entry) = entries.get_mut(file_id) {
-                entry.outstanding_tokens.remove(token);
-
-                // Check if there are references left.
-                let zero_refs = entry.refs.load(Ordering::Acquire) == 0;
-
-                // Check if no other fetch has acquired a token for this file.
-                let no_outstanding_tokens = entry.outstanding_tokens.is_empty();
-
-                // Check if there is still a blob URL outstanding.
-                let valid = entry.is_valid_url.load(Ordering::Acquire);
-
-                // Can we remove this file?
-                let do_remove = zero_refs && no_outstanding_tokens && !valid;
-
-                if do_remove {
-                    entries.remove(file_id);
-                }
+        let FileTokenCheck::Required(token) = token else {
+            return;
+        };
+        let mut entries = self.entries.write();
+        let mut next = Some(*file_id);
+        // Sanderling: whether a part that held on to the next one is gone.
+        let mut drop_reference = false;
+        // Sanderling: first the part, then the whole.
+        while let Some(file_id) = next.take() {
+            let Some(entry) = entries.get_mut(&file_id) else {
+                return;
+            };
+            entry.outstanding_tokens.remove(token);
+            if drop_reference {
+                entry.refs.fetch_sub(1, Ordering::Release);
             }
+
+            // Check if there are references left.
+            let zero_refs = entry.refs.load(Ordering::Acquire) == 0;
+
+            // Check if no other fetch has acquired a token for this file.
+            let no_outstanding_tokens = entry.outstanding_tokens.is_empty();
+
+            // Check if there is still a blob URL outstanding.
+            let valid = entry.is_valid_url.load(Ordering::Acquire);
+
+            if let FileImpl::Sliced(parent_id, ..) = entry.file_impl {
+                next = Some(parent_id);
+            }
+
+            // Can we remove this file?
+            drop_reference = zero_refs && no_outstanding_tokens && !valid;
+            if drop_reference {
+                entries.remove(&file_id);
+            }
+        }
+    }
+
+    /// Sanderling: see [`FileManagerThreadMsg::HoldForNavigation`]. Only the origin of a file can have
+    /// it held.
+    fn hold(&self, id: &Uuid, origin: &ImmutableOrigin) -> Option<Uuid> {
+        if !self.entries.read().get(id).is_some_and(|entry| entry.origin == *origin) {
+            return None;
+        }
+        let mut held = self.held.lock();
+        if held.len() >= MOST_HELD_BY_ALL ||
+            held.iter().filter(|held| held.origin == *origin).count() >= MOST_HELD_BY_ORIGIN ||
+            held.iter().filter(|held| held.id == *id).count() >= MOST_HELD
+        {
+            return None;
+        }
+        let FileTokenCheck::Required(token) = self.get_token_for_file(id, false) else {
+            return None;
+        };
+        held.push(Held {
+            origin: origin.clone(),
+            id: *id,
+            token,
+        });
+        Some(token)
+    }
+
+    fn stop_holding(&self, token: Uuid) {
+        let mut held = self.held.lock();
+        let place = held.iter().position(|held| held.token == token);
+        let Some(Held { id, .. }) = place.map(|place| held.remove(place)) else {
+            return;
+        };
+        drop(held);
+        self.invalidate_token(&FileTokenCheck::Required(token), &id);
+    }
+
+    /// Sanderling: the request of a navigation takes what was held for it. From then on the token
+    /// ends with the request, as all others do.
+    fn get_token_for_navigation(&self, file_id: &Uuid, origin: &Origin) -> FileTokenCheck {
+        let is_from = |held: &Held| matches!(origin, Origin::Origin(origin) if held.origin == *origin);
+        let mut held = self.held.lock();
+        let place = held
+            .iter()
+            .position(|held| held.id == *file_id && is_from(held));
+        match place.map(|place| held.remove(place)) {
+            Some(held) => FileTokenCheck::Required(held.token),
+            None => self.get_token_for_file(file_id, false),
         }
     }
 
@@ -490,7 +586,7 @@ impl FileManagerStore {
         let mut entries = self.entries.write();
         let parent_id = match entries.get(file_id) {
             Some(entry) => {
-                if let FileImpl::Sliced(ref parent_id, _) = entry.file_impl {
+                if let FileImpl::Sliced(ref parent_id, ..) = entry.file_impl {
                     Some(*parent_id)
                 } else {
                     None
@@ -498,18 +594,23 @@ impl FileManagerStore {
             },
             None => return FileTokenCheck::ShouldFail,
         };
-        let file_id = parent_id.as_ref().unwrap_or(file_id);
-
+        // Changed for Sanderling: what counts for a part is its own address. The whole often has
+        // none. Both keep the token, as the part is read first and then the whole.
+        let token = Uuid::new_v4();
         if let Some(entry) = entries.get_mut(file_id) {
             if !allow_revoked && !entry.is_valid_url.load(Ordering::Acquire) {
                 log::warn!("Refusing to grant token for revoked blob url: {file_id:?}");
                 return FileTokenCheck::ShouldFail;
             }
-            let token = Uuid::new_v4();
             entry.outstanding_tokens.insert(token);
-            return FileTokenCheck::Required(token);
         }
-        FileTokenCheck::ShouldFail
+        if let Some(parent_id) = parent_id {
+            let Some(parent) = entries.get_mut(&parent_id) else {
+                return FileTokenCheck::ShouldFail;
+            };
+            parent.outstanding_tokens.insert(token);
+        }
+        FileTokenCheck::Required(token)
     }
 
     fn insert(&self, id: Uuid, entry: FileStoreEntry) {
@@ -538,13 +639,14 @@ impl FileManagerStore {
         &self,
         parent_id: Uuid,
         rel_pos: RelativePos,
+        type_string: String,
         sender: GenericSender<Result<Uuid, BlobURLStoreError>>,
         origin_in: ImmutableOrigin,
     ) {
         // Sanderling: a part of a part points to the whole, so that there is only one range to apply.
         let outer = match self.entries.read().get(&parent_id) {
             Some(entry) if entry.origin == origin_in => match entry.file_impl {
-                FileImpl::Sliced(whole_id, outer) => Some((whole_id, outer)),
+                FileImpl::Sliced(whole_id, outer, _) => Some((whole_id, outer)),
                 _ => None,
             },
             _ => None,
@@ -560,7 +662,7 @@ impl FileManagerStore {
                     new_id,
                     FileStoreEntry {
                         origin: origin_in,
-                        file_impl: FileImpl::Sliced(parent_id, rel_pos),
+                        file_impl: FileImpl::Sliced(parent_id, rel_pos, type_string),
                         refs: AtomicUsize::new(1),
                         // Valid here since AddSlicedURLEntry implies URL creation
                         // from a BlobImpl::Sliced
@@ -773,7 +875,7 @@ impl FileManagerStore {
                     Err(BlobURLStoreError::InvalidEntry)
                 }
             },
-            FileImpl::Sliced(parent_id, inner_rel_pos) => {
+            FileImpl::Sliced(parent_id, inner_rel_pos, _) => {
                 // Next time we don't need to check validity since
                 // we have already done that for requesting URL if necessary
                 Box::pin(self.get_blob_buf(
@@ -825,7 +927,7 @@ impl FileManagerStore {
                         // Can we remove this file?
                         let do_remove = !is_valid && no_outstanding_tokens;
 
-                        if let FileImpl::Sliced(ref parent_id, _) = entry.file_impl {
+                        if let FileImpl::Sliced(ref parent_id, ..) = entry.file_impl {
                             (do_remove, Some(*parent_id))
                         } else {
                             (do_remove, None)
@@ -894,7 +996,7 @@ impl FileManagerStore {
                         // Can we remove this file?
                         let do_remove = zero_refs && no_outstanding_tokens;
 
-                        if let FileImpl::Sliced(ref parent_id, _) = entry.file_impl {
+                        if let FileImpl::Sliced(ref parent_id, ..) = entry.file_impl {
                             (do_remove, Some(*parent_id), Ok(()))
                         } else {
                             (do_remove, None, Ok(()))
@@ -970,15 +1072,21 @@ async fn read_file_in_chunks(
 fn set_blob_response_headers(
     headers: &mut HeaderMap,
     content_length: u64,
-    mime: Mime,
+    mime: Option<Mime>,
     content_range: Option<ContentRange>,
 ) {
     headers.typed_insert(ContentLength(content_length));
     if let Some(content_range) = content_range {
         headers.typed_insert(content_range);
     }
+    set_blob_content_type(headers, mime);
+}
+
+fn set_blob_content_type(headers: &mut HeaderMap, mime: Option<Mime>) {
     // Changed for Sanderling: a page can give a Blob a type that no header can have.
-    if let Ok(value) = HeaderValue::from_str(mime.as_ref()) {
+    // One without a type has an empty one here.
+    let mime = mime.as_ref().map_or("", |mime| mime.as_ref());
+    if let Ok(value) = HeaderValue::from_str(mime) {
         headers.insert(CONTENT_TYPE, value);
     }
 }
@@ -1003,4 +1111,75 @@ fn walk_directory(root: &Path) -> Vec<(PathBuf, PathBuf)> {
         }
     }
     files
+}
+
+#[cfg(test)]
+mod tests {
+    use net_traits::blob_url_store::BlobBuf;
+    use net_traits::request::Origin;
+    use servo_url::{ImmutableOrigin, ServoUrl};
+    use uuid::Uuid;
+
+    use super::{FileManagerStore, FileTokenCheck, MOST_HELD, MOST_HELD_BY_ORIGIN};
+
+    #[test]
+    fn a_file_waits_for_one_navigation_of_its_origin() {
+        let origin = |url| ServoUrl::parse(url).unwrap().origin();
+        let (own, other) = (origin("https://a.com/"), origin("https://b.com/"));
+        let store = FileManagerStore::new();
+        let add = || {
+            let id = Uuid::new_v4();
+            let file = BlobBuf {
+                filename: None,
+                type_string: String::new(),
+                size: 1,
+                bytes: vec![1],
+            };
+            store.promote_memory(id, file, true, own.clone());
+            id
+        };
+        // The address is taken back, and the page has let go of the file.
+        let take_back = |id| {
+            store.set_blob_url_validity(false, &id, &own).unwrap();
+            store.dec_ref(&id, &own).unwrap();
+        };
+        let is_there = |id| store.entries.read().contains_key(&id);
+        let ask = |id, origin: &ImmutableOrigin| {
+            match store.get_token_for_navigation(&id, &Origin::Origin(origin.clone())) {
+                FileTokenCheck::Required(token) => Some(token),
+                _ => None,
+            }
+        };
+
+        let id = add();
+        assert!(store.hold(&id, &other).is_none());
+        store.hold(&id, &own).unwrap();
+        take_back(id);
+        assert!(is_there(id));
+        // Nothing else gets it, and it cannot be held again.
+        assert!(matches!(store.get_token_for_file(&id, false), FileTokenCheck::ShouldFail));
+        assert!(store.hold(&id, &own).is_none());
+        assert_eq!(ask(id, &other), None);
+        let token = ask(id, &own).unwrap();
+        assert_eq!(ask(id, &own), None);
+        // That it waited long enough means nothing for a request that has begun.
+        store.stop_holding(token);
+        assert!(is_there(id));
+        store.invalidate_token(&FileTokenCheck::Required(token), &id);
+        assert!(!is_there(id));
+
+        // A navigation that never comes.
+        let id = add();
+        let token = store.hold(&id, &own).unwrap();
+        take_back(id);
+        store.stop_holding(token);
+        assert!(!is_there(id));
+
+        // No page holds any number of files.
+        let id = add();
+        let count = (0..99).filter(|_| store.hold(&id, &own).is_some()).count();
+        assert_eq!(count, MOST_HELD);
+        let count = (0..999).filter(|_| store.hold(&add(), &own).is_some()).count();
+        assert_eq!(count, MOST_HELD_BY_ORIGIN - MOST_HELD);
+    }
 }

@@ -228,11 +228,11 @@ impl BoxTree {
 }
 
 /// Sanderling: whether the root element or the `<body>` has containment, as all containers for
-/// container queries do. The page then gets no writing mode and no `overflow` from the `<body>`.
+/// container queries and boxes with `contain` do. The page then gets no writing mode and no `overflow` from the `<body>`.
 ///
 /// <https://drafts.csswg.org/css-contain-2/#contain-property>
 fn is_contained(style: &ComputedValues) -> bool {
-    !style.used_container_type().is_empty()
+    !style.used_containment().is_empty()
 }
 
 fn construct_for_root_element(

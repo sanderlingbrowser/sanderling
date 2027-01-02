@@ -5,7 +5,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use embedder_traits::{InputEventId, PaintHitTestResult, Scroll, TouchEventType, TouchId};
+use embedder_traits::{InputEventId, InputEventResult, PaintHitTestResult, Scroll, TouchEventType, TouchId};
 use euclid::{Point2D, Scale, Vector2D};
 use log::{debug, error, warn};
 use paint_api::display_list::{ScrollType, TouchAction};
@@ -139,6 +139,9 @@ impl PanPolicyInput {
     fn to_pan_policy(self, dominant: PanAxis) -> PanPolicy {
         match self.touch_action {
             TouchAction::None => PanPolicy::NoScroll,
+            // Sanderling: as in Chromium, the other direction scrolls nothing around it either.
+            TouchAction::PanX if dominant == PanAxis::Vertical => PanPolicy::NoScroll,
+            TouchAction::PanY if dominant == PanAxis::Horizontal => PanPolicy::NoScroll,
             TouchAction::PanX | TouchAction::PanY => PanPolicy::Lock(dominant),
             TouchAction::Auto => {
                 if self.scrollable_x && self.scrollable_y {
@@ -194,6 +197,8 @@ pub struct TouchSequenceInfo {
     /// from the hit node's `touch-action` and scrollable axes. `None` until the
     /// down hit-test resolves the node under the finger.
     pub(crate) pan_policy_input: Option<PanPolicyInput>,
+    /// Sanderling: whether `touch-action` of everything that was touched allows zooming.
+    allows_pinch: bool,
 }
 
 impl TouchSequenceInfo {
@@ -300,6 +305,7 @@ impl TouchHandler {
             pending_touch_move_actions: vec![],
             hit_test_result_cache: None,
             pan_policy_input: None,
+            allows_pinch: true,
         };
         // We insert a simulated initial touch sequence, which is already finished,
         // so that we always have one element in the map, which simplifies creating
@@ -365,6 +371,20 @@ impl TouchHandler {
         self.touch_sequence_map
             .get(&sequence_id)
             .is_none_or(|sequence| sequence.prevent_move == TouchMoveAllowed::Allowed)
+    }
+
+    /// Sanderling: whether the fingers move the page right now, which it cannot prevent any more.
+    pub(crate) fn is_moving_page(&self) -> bool {
+        self.touch_sequence_map
+            .get(&self.current_sequence_id)
+            .is_some_and(|sequence| {
+                let is_moving = match sequence.state {
+                    Panning { policy, .. } => policy != PanPolicy::NoScroll,
+                    Pinching => true,
+                    _ => false,
+                };
+                is_moving && sequence.prevent_move == TouchMoveAllowed::Allowed
+            })
     }
 
     pub(crate) fn take_pending_touch_move_actions(
@@ -447,6 +467,7 @@ impl TouchHandler {
                     pending_touch_move_actions: vec![],
                     hit_test_result_cache: None,
                     pan_policy_input: None,
+                    allows_pinch: true,
                 },
             );
         } else {
@@ -615,6 +636,10 @@ impl TouchHandler {
                     // accumulate and merge into a larger move.
                     None
                 }
+            },
+            2 if !touch_sequence.allows_pinch => {
+                touch_sequence.active_touch_points[idx].point = point;
+                None
             },
             2 => {
                 if touch_sequence.state == Pinching ||
@@ -801,6 +826,53 @@ impl TouchHandler {
     pub(crate) fn set_pan_policy_input(&mut self, input: PanPolicyInput) {
         if let Some(sequence) = self.touch_sequence_map.get_mut(&self.current_sequence_id) {
             sequence.pan_policy_input = Some(input);
+        }
+    }
+
+    /// Sanderling: the page has answered to a finger that came down, with what `touch-action` of the
+    /// element below it allows. Before that, only the one of the scrolling box around it was known.
+    pub(crate) fn restrict_gestures(
+        &mut self,
+        sequence_id: TouchSequenceId,
+        result: InputEventResult,
+    ) {
+        let forbids_x = result.contains(InputEventResult::ForbidsPanX);
+        let forbids_y = result.contains(InputEventResult::ForbidsPanY);
+        let Some(sequence) = self.touch_sequence_map.get_mut(&sequence_id) else {
+            return;
+        };
+        if result.contains(InputEventResult::ForbidsPinchZoom) {
+            sequence.allows_pinch = false;
+        }
+        if !forbids_x && !forbids_y {
+            return;
+        }
+        let old = sequence.pan_policy_input;
+        let input = PanPolicyInput {
+            touch_action: match (forbids_x, forbids_y, old.map(|old| old.touch_action)) {
+                (true, true, _) | (_, _, Some(TouchAction::None)) => TouchAction::None,
+                (true, _, Some(TouchAction::PanX)) | (_, true, Some(TouchAction::PanY)) => {
+                    TouchAction::None
+                },
+                (true, ..) => TouchAction::PanY,
+                _ => TouchAction::PanX,
+            },
+            scrollable_x: old.is_none_or(|old| old.scrollable_x),
+            scrollable_y: old.is_none_or(|old| old.scrollable_y),
+        };
+        sequence.pan_policy_input = Some(input);
+
+        // The finger may have moved already.
+        if let Panning { policy, velocity } = &mut sequence.state {
+            let dominant = match *policy {
+                PanPolicy::Lock(axis) => axis,
+                _ if velocity.y.abs() > velocity.x.abs() => PanAxis::Vertical,
+                _ => PanAxis::Horizontal,
+            };
+            *policy = input.to_pan_policy(dominant);
+            if *policy == PanPolicy::NoScroll {
+                sequence.pending_touch_move_actions.clear();
+            }
         }
     }
 

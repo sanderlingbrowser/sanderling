@@ -154,6 +154,8 @@ pub enum FileManagerThreadMsg {
     AddSlicedURLEntry(
         Uuid,
         RelativePos,
+        /// Sanderling: the type of the part, which is not that of the whole.
+        String,
         GenericSender<Result<Uuid, BlobURLStoreError>>,
         ImmutableOrigin,
     ),
@@ -164,6 +166,10 @@ pub enum FileManagerThreadMsg {
         ImmutableOrigin,
         GenericSender<Result<(), BlobURLStoreError>>,
     ),
+
+    /// Sanderling: a page sends a window or a frame to this address. It can take the address back
+    /// before the request for it comes, which is made elsewhere.
+    HoldForNavigation(Uuid, ImmutableOrigin),
 
     /// Activate an internal FileID so it becomes valid as part of a Blob URL
     ActivateBlobURL(

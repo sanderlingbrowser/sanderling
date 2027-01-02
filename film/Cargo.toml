@@ -1,0 +1,21 @@
+[package]
+name = "sanderling-film"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Pictures of 3D scenes with the light, lens and color of an animated film."
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
+wgpu = { version = "31", default-features = false, features = ["std", "wgsl"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+wgpu = { version = "31", default-features = false, features = ["vulkan"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "31", default-features = false, features = ["metal"] }
+
+[dev-dependencies]
+png = "0.18"

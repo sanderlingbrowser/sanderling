@@ -19,7 +19,7 @@ use script_bindings::str::DOMString;
 use style::computed_values::animation_direction::single_value::T as AnimationDirection;
 use style::computed_values::animation_fill_mode::single_value::T as AnimationFillMode;
 use style::parser::Parse;
-use style::servo::scripted_animation::{GivenTimes, ScriptedTiming};
+use style::servo::scripted_animation::{GivenTimes, ScriptedTiming, SetByScript};
 use style::stylesheets::CssRuleType;
 use style::values::computed::ToComputedValue;
 use style::values::generics::easing::TimingKeyword;
@@ -170,10 +170,11 @@ impl AnimationEffect {
     }
 
     /// The styles may have changed the timing since the script asked.
-    fn follow_style(&self) {
+    fn follow_style(&self, cx: &mut JSContext) {
         if let Some(animation) = self.animation.get() &&
             animation.id_in_style().is_some()
         {
+            animation.update_styles(cx);
             let timing = animation.timing().read().clone();
             self.read_timing(&timing);
         }
@@ -182,6 +183,7 @@ impl AnimationEffect {
     /// <https://drafts.csswg.org/web-animations-1/#update-the-timing-properties-of-an-animation-effect>
     pub(crate) fn update_the_timing_properties(
         &self,
+        cx: &mut JSContext,
         input: &OptionalEffectTiming,
     ) -> Fallible<()> {
         // Step 1. If the iterationStart member of input exists and is less than zero,
@@ -261,7 +263,7 @@ impl AnimationEffect {
             ));
         };
 
-        self.follow_style();
+        self.follow_style(cx);
 
         // Step 5. Assign each member that exists in input to the corresponding timing property of effect as follows:
         // delay → start delay
@@ -310,9 +312,9 @@ impl AnimationEffect {
 
 impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
     /// <https://drafts.csswg.org/web-animations-1/#dom-animationeffect-gettiming>
-    fn GetTiming(&self) -> EffectTiming<crate::DomTypeHolder> {
+    fn GetTiming(&self, cx: &mut JSContext) -> EffectTiming<crate::DomTypeHolder> {
         // > Returns the specified timing properties for this animation effect.
-        self.follow_style();
+        self.follow_style(cx);
         let specified_timing_properties = self.specified_timing_properties.borrow();
         EffectTiming {
             delay: specified_timing_properties.start_delay,
@@ -335,7 +337,7 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
         cx: &mut JSContext,
     ) -> ComputedEffectTiming<crate::DomTypeHolder> {
         // > Returns the calculated timing properties for this animation effect.
-        self.follow_style();
+        self.follow_style(cx);
         let specified_timing_properties = self.specified_timing_properties.borrow().clone();
 
         // > while getTiming() can return the string auto, getComputedTiming() must return a number
@@ -366,7 +368,7 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
         let (local_time, progress) = (timing.current_time(now), timing.progress(now));
         let follows_progress = timing.follows_progress();
         let mut in_percent =
-            |time: f64| CSSUnitValue::new(cx, &self.window, None, time, "percent");
+            |time: f64| CSSUnitValue::new(cx, &*self.window, None, time, "percent");
         let mut time = |time: f64| {
             if follows_progress {
                 UnrestrictedDoubleOrCSSNumericValue::CSSNumericValue(DomRoot::upcast(in_percent(time)))
@@ -422,8 +424,18 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
         {
             return Err(Error::Type(c"The effect has to have an end".to_owned()));
         }
-        self.update_the_timing_properties(timing)?;
+        self.update_the_timing_properties(cx, timing)?;
         if let Some(animation) = self.animation.get() {
+            let is_set = [
+                (timing.duration.is_some(), SetByScript::DURATION),
+                (timing.delay.is_some(), SetByScript::DELAY),
+                (timing.iterations.is_some(), SetByScript::ITERATIONS),
+                (timing.direction.is_some(), SetByScript::DIRECTION),
+                (timing.fill.is_some(), SetByScript::FILL_MODE),
+            ];
+            for (_, what) in is_set.into_iter().filter(|(is_set, _)| *is_set) {
+                animation.set_by_script(what);
+            }
             animation.effect_changed(cx, false);
         }
         Ok(())

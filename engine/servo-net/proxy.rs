@@ -33,6 +33,7 @@ use tokio_rustls::client::TlsStream;
 use url::{Host, Url};
 
 use crate::connector::TlsConfig;
+use crate::request_filter::has_moved;
 
 /// How long it may take to reach a site through a proxy.
 const CONNECT_LIMIT: Duration = Duration::from_secs(30);
@@ -368,6 +369,8 @@ pub struct ProxyStream {
     inner: Inner,
     /// The proxy that gets whole requests over it, and not through a tunnel.
     taker: Option<Server>,
+    /// The name of the host, if it leads into the local network.
+    local_name: Option<String>,
 }
 
 enum Inner {
@@ -376,11 +379,16 @@ enum Inner {
 }
 
 impl ProxyStream {
-    pub(crate) fn direct(stream: TcpStream) -> Self {
+    pub(crate) fn direct(stream: TcpStream, local_name: Option<String>) -> Self {
         Self {
             inner: Inner::Plain(stream),
             taker: None,
+            local_name,
         }
+    }
+
+    fn has_moved(&self) -> bool {
+        self.local_name.as_deref().is_some_and(has_moved)
     }
 
     fn stream(self: Pin<&mut Self>) -> Pin<&mut (dyn Both + Unpin)> {
@@ -400,6 +408,9 @@ impl AsyncRead for ProxyStream {
         context: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if self.has_moved() {
+            return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+        }
         self.stream().poll_read(context, buffer)
     }
 }
@@ -410,6 +421,10 @@ impl AsyncWrite for ProxyStream {
         context: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
+        // As if the server had closed it, so that the request is sent again over a new one.
+        if self.has_moved() {
+            return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+        }
         self.stream().poll_write(context, bytes)
     }
 
@@ -426,6 +441,9 @@ impl AsyncWrite for ProxyStream {
         context: &mut Context<'_>,
         buffers: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
+        if self.has_moved() {
+            return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+        }
         self.stream().poll_write_vectored(context, buffers)
     }
 
@@ -521,7 +539,7 @@ pub(crate) async fn pass_through(
         Ok(Ok(inner)) => inner,
         _ => return Err(fail(Reason::Unreachable)),
     };
-    let mut stream = ProxyStream { inner, taker: None };
+    let mut stream = ProxyStream { inner, taker: None, local_name: None };
     if takes_requests && server.takes_requests() {
         stream.taker = Some(server.clone());
         return Ok(stream);

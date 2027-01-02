@@ -2,7 +2,7 @@
 // it comes once everything else is shown.
 "use strict";
 
-/** See `look` in scene.frag. The colors are those at the top of the sky, at the horizon, and so on. */
+/** The same as in src/mood/beach.rs, as the first tab goes on from here. See `look` in scene.frag. The colors are those at the top of the sky, at the horizon, and so on. */
 const SCENES = {
   morning: {
     high: "#5b87b8", low: "#ffd2ae", sun: "#ffe2b0", cloud: "#ffe9dc", deep: "#2c6279", shallow: "#7fb9bb",
@@ -11,16 +11,6 @@ const SCENES = {
   night: {
     high: "#0b1030", low: "#3a4470", sun: "#f6efd9", cloud: "#3c5074", deep: "#0b2038", shallow: "#2b5570",
     sand: "#5b5660", hills: "#26304f", cover: .18, stars: 1, size: .03, swell: .35, glow: .6, mist: .25, x: .14, y: .84, moon: 1,
-  },
-  lake: {
-    high: "#3c4a86", low: "#ffb98a", sun: "#ffcf8e", cloud: "#ffb39c", deep: "#1d3f58", shallow: "#4d8f96",
-    sand: "#8d8a66", hills: "#56566c", cover: .38, stars: .25, size: .03, swell: .08, glow: .8, mist: .35, x: .82, y: .47, rays: .4,
-    peaks: .55, rough: 1, snow: .35, trees: .85, meadow: .9, flowers: .3,
-  },
-  meadow: {
-    high: "#3f86c6", low: "#d9e9ee", sun: "#fff3d2", cloud: "#ffffff", deep: "#17606f", shallow: "#5cc3bd",
-    sand: "#b0b070", hills: "#5b6a6c", cover: .45, size: .03, swell: .4, glow: .6, mist: .25, x: .12, y: .8,
-    peaks: .6, rough: 1, snow: .28, trees: .9, dry: 1, meadow: 1, flowers: 1,
   },
 };
 
@@ -44,6 +34,8 @@ const scenery = {
   /** Of a picture's pixels to those of the screen. */
   sharpness: 1,
   moves: !matchMedia("(prefers-reduced-motion: reduce)").matches,
+  /** Milliseconds from picture to picture. */
+  interval: 30,
   name: "morning",
 
   async start() {
@@ -102,6 +94,21 @@ const scenery = {
     this.run();
   },
 
+  /** First coarser and with fewer pictures, and then one sharp picture that stays. */
+  slowDown() {
+    this.slow = 0;
+    this.moves = this.sharpness === 1;
+    this.sharpness = this.moves ? .6 : 1;
+    this.interval = 65;
+    this.prepare();
+    if (!this.moves) this.stopped?.();
+  },
+
+  /** How long it has moved. The first tab goes on from there. */
+  seconds() {
+    return 37 + (this.time ?? 0) / 1000;
+  },
+
   /** What does not move, and a first picture. */
   prepare() {
     const { gl, canvas } = this;
@@ -125,7 +132,7 @@ const scenery = {
     gl.useProgram(program);
     gl.viewport(0, 0, canvas.width, height);
     gl.uniform2f(gl.getUniformLocation(program, "size"), canvas.width, canvas.height);
-    gl.uniform1f(gl.getUniformLocation(program, "time"), 37 + (this.time ?? 0) / 1000);
+    gl.uniform1f(gl.getUniformLocation(program, "time"), this.seconds());
     gl.uniform4fv(gl.getUniformLocation(program, "look"), look(SCENES[this.name]));
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   },
@@ -140,20 +147,14 @@ const scenery = {
       return;
     }
     const since = now - (this.last ?? now);
-    if (this.last === undefined || since >= 30) {
-      this.slow = since > 50 ? (this.slow ?? 0) + 1 : Math.max(0, (this.slow ?? 0) - .2);
+    if (this.last === undefined || since >= this.interval) {
+      this.slow = since > this.interval + 20 ? (this.slow ?? 0) + 1 : Math.max(0, (this.slow ?? 0) - .2);
       this.last = now;
       if (this.slow > 8) {
-        if (this.sharpness < 1) {
-          this.moves = false;
-          this.stopped?.();
-          return;
-        }
-        this.sharpness = .6;
-        this.slow = 0;
-        this.prepare();
+        this.slowDown();
+        if (!this.moves) return;
       }
-      this.time = (this.time ?? 0) + Math.min(since, 50);
+      this.time = (this.time ?? 0) + Math.min(since, this.interval + 20);
       this.draw(this.whole, this.canvas.height);
     }
     requestAnimationFrame((next) => this.move(next));

@@ -243,6 +243,20 @@ impl RequestFilter for Requests {
         }
     }
 
+    fn is_local(&self, host: &str) -> Option<bool> {
+        if let Ok(address) = host.trim_matches(['[', ']']).parse() {
+            return Some(is_local(address));
+        }
+        if is_localhost(host) {
+            return Some(true);
+        }
+        match lock(&self.names).get(&name_of(host))? {
+            Standing::Local => Some(true),
+            Standing::Public => Some(false),
+            Standing::Open => None,
+        }
+    }
+
     fn watch(&self, moment: Moment) -> Option<Wait> {
         let request = moment.request;
         let webview = request.target_webview_id?;

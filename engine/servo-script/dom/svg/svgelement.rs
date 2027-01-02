@@ -27,6 +27,7 @@ use style::values::specified;
 use style_traits::ParsingMode;
 use stylo_dom::ElementState;
 
+use crate::dom::stylepropertymap::StylePropertyMap;
 use crate::dom::bindings::codegen::Bindings::HTMLOrSVGOrMathMLElementBinding::FocusOptions;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::SVGElementBinding::SVGElementMethods;
@@ -408,6 +409,13 @@ impl SVGElementMethods<crate::DomTypeHolder> for SVGElement {
     fn ClassName(&self, cx: &mut JSContext) -> DomRoot<SVGAnimatedString> {
         self.class_name
             .or_init(|| SVGAnimatedString::new(cx, self, local_name!("class")))
+    }
+
+    /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-elementcssinlinestyle-attributestylemap>
+    fn AttributeStyleMap(&self, cx: &mut JSContext) -> DomRoot<StylePropertyMap> {
+        let declaration = self.Style(cx);
+        self.upcast::<Element>()
+            .attribute_style_map(cx, &declaration)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#the-style-attribute>

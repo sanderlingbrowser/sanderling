@@ -2,12 +2,14 @@ use alloc::alloc::{Layout, alloc_zeroed};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::any::Any;
 use core::fmt;
 use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 
+mod alarms;
 pub(crate) mod wait_async;
 pub(crate) mod waiters;
 pub use waiters::WaitResult;
@@ -253,8 +255,8 @@ impl fmt::Debug for Backing {
 pub struct External {
     ptr: NonNull<u8>,
     len: usize,
-    #[expect(dead_code, reason = "only dropped along with the buffer")]
-    owner: Box<dyn Send>,
+    /// Dropped along with the buffer.
+    owner: Box<dyn Any + Send>,
 }
 
 unsafe impl Send for External {}
@@ -269,8 +271,13 @@ impl External {
         Self { ptr, len, owner }
     }
 
-    pub unsafe fn from_raw(ptr: *mut u8, len: usize, owner: Box<dyn Send>) -> Self {
+    pub unsafe fn from_raw(ptr: *mut u8, len: usize, owner: Box<dyn Any + Send>) -> Self {
         Self { ptr: NonNull::new(ptr).unwrap_or(NonNull::dangling()), len, owner }
+    }
+
+    /// What the bytes belong to, if it is a `T`. For the embedder that knows how to get them back.
+    pub fn owner_mut<T: 'static>(&mut self) -> Option<&mut T> {
+        (*self.owner).downcast_mut()
     }
 }
 

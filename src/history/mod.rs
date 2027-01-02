@@ -411,9 +411,16 @@ pub fn matches(text: &str, query: &Query) -> Vec<Range<usize>> {
     found
 }
 
+/// What the start page offers to somebody in danger. It finds people to talk to in every country.
+pub const HELPLINE: &str = "findahelpline.com";
+
 /// The address to keep for a page. None for those that are not worth it, or that would not open.
 fn keepable(url: &Url) -> Option<String> {
     if !matches!(url.scheme(), "http" | "https" | "file") || url.as_str().len() > LONGEST_URL {
+        return None;
+    }
+    // Others may use the same computer, and it is offered to somebody in danger.
+    if url.host_str().is_some_and(|host| host == HELPLINE || host.strip_suffix(HELPLINE).is_some_and(|rest| rest.ends_with('.'))) {
         return None;
     }
     let mut url = url.clone();
@@ -487,6 +494,8 @@ mod tests {
         history.visit(&url("https://a.example/"), "", "", false);
         history.describe(&url("https://a.example/"), "Alpha", "first of all");
         history.describe(&url("https://never.example/"), "Never", "");
+        history.visit(&url("https://findahelpline.com/countries/us"), "Nothing", "", true);
+        history.visit(&url("https://www.findahelpline.com/"), "Nothing", "", false);
         history.visit(&url("about:blank"), "Nothing", "", true);
         history.visit(&url("data:text/html,x"), "Nothing", "", true);
         drop(history);

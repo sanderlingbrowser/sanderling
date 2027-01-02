@@ -7,18 +7,18 @@ use std::collections::{HashMap, VecDeque};
 use std::convert::TryFrom;
 use std::error::Error;
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{fmt, io};
 
 use futures::task::{Context, Poll};
 use futures::{Future, TryFutureExt};
 use http::uri::{Authority, Uri as Destination};
-use http_body_util::BodyExt;
+use http_body_util::{BodyExt, Empty, Full};
 use http_body_util::combinators::BoxBody;
-use hyper::body::Bytes;
+use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
 use hyper::rt::Executor;
 use hyper_rustls::{HttpsConnector as HyperRustlsHttpsConnector, MaybeHttpsStream};
-use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::{Client, Error as ClientError};
 use hyper_util::client::legacy::connect::{
     Connected, Connection, HttpConnector as HyperHttpConnector,
 };
@@ -42,7 +42,7 @@ use crate::hosts::replace_host;
 use crate::preconnect::{EarlyConnector, companion};
 use crate::proxy::{self, Failure, ProxyStream, Route, Routes};
 use crate::inspector::Meter;
-use crate::request_filter::Resolver;
+use crate::request_filter::{Resolver, leads_here};
 
 pub const BUF_SIZE: usize = 32768;
 
@@ -132,6 +132,8 @@ impl<T> From<HyperRustlsHttpsConnector<T>> for InstrumentedConnector<T> {
 pub struct InstrumentedStream<T> {
     inner: MaybeHttpsStream<T>,
     tls_info: RefCell<Option<TlsHandshakeInfo>>,
+    /// Sanderling: when it was made.
+    since: Instant,
 }
 
 impl<T: Unpin> Unpin for InstrumentedStream<T> {}
@@ -192,6 +194,7 @@ where
             MaybeHttpsStream::Http(inner) => Self {
                 inner: MaybeHttpsStream::Http(inner),
                 tls_info: RefCell::new(None),
+                since: Instant::now(),
             },
             MaybeHttpsStream::Https(tls_stream) => {
                 let (_tcp, tls) = tls_stream.inner().get_ref();
@@ -200,6 +203,7 @@ where
                 Self {
                     inner: MaybeHttpsStream::Https(tls_stream),
                     tls_info: RefCell::new(Some(tls_info)),
+                    since: Instant::now(),
                 }
             },
         }
@@ -233,6 +237,7 @@ where
                 }
             },
         };
+        let connected = connected.extra(ConnectedSince(self.since));
         if let Some(info) = self.tls_info.borrow_mut().take() {
             connected.extra(info)
         } else {
@@ -714,8 +719,10 @@ impl Service<Destination> for ProxyConnector {
             for route in proxy::in_order(&this.routes) {
                 let server = match route {
                     Route::Direct => {
-                        let stream = this.client.call(req).await?;
-                        return Ok(TokioIo::new(ProxyStream::direct(stream.into_inner())));
+                        let host = req.host().unwrap_or_default().to_owned();
+                        let stream = this.client.call(req).await?.into_inner();
+                        let local_name = leads_here(&stream, &host).then_some(host);
+                        return Ok(TokioIo::new(ProxyStream::direct(stream, local_name)));
                     },
                     Route::Through(server) => server,
                 };
@@ -807,6 +814,111 @@ impl Clients {
     }
 }
 
+/// Sanderling: see [`InstrumentedStream::since`].
+#[derive(Clone, Copy)]
+struct ConnectedSince(Instant);
+
+/// The longest body of a request that is kept to send it again.
+const MOST_KEPT: u64 = 4 << 20;
+
+/// Sanderling: sends a request, and again if its connection was an older one that the server has
+/// closed. Servers close a connection that nobody has used for some seconds. They may do that while
+/// the next request is on its way, and then nobody reads it. Other browsers send it again as well,
+/// whatever its method, as long as no answer has come.
+pub(crate) async fn send(
+    client: &ServoClient,
+    request: hyper::Request<BoxedBody>,
+) -> Result<hyper::Response<Incoming>, ClientError> {
+    let (head, body) = request.into_parts();
+    let length = body.size_hint().exact();
+    let Some(length) = length.filter(|length| *length <= MOST_KEPT) else {
+        return client.request(hyper::Request::from_parts(head, body)).await;
+    };
+    let bytes = match body.collect().await {
+        Ok(body) => body.to_bytes(),
+        Err(_) => Bytes::new(),
+    };
+    if bytes.len() as u64 != length {
+        // Its sender has stopped. The server must not take the next request for the rest of it.
+        let body = BoxedBody::new(Stopped(length));
+        return client.request(hyper::Request::from_parts(head, body)).await;
+    }
+    let make = || {
+        let body = match length {
+            0 => Empty::new().map_err(|error| match error {}).boxed(),
+            _ => Full::new(bytes.clone()).map_err(|error| match error {}).boxed(),
+        };
+        hyper::Request::from_parts(head.clone(), body)
+    };
+    let mut tries = 0;
+    loop {
+        let begin = Instant::now();
+        let error = match client.request(make()).await {
+            Ok(response) => return Ok(response),
+            Err(error) => error,
+        };
+        tries += 1;
+        if tries == MOST_TRIES || !was_closed_before(&error, begin) {
+            return Err(error);
+        }
+    }
+}
+
+/// A body that ends before its length. hyper then ends the connection.
+struct Stopped(u64);
+
+impl Body for Stopped {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+        Poll::Ready(None)
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.0)
+    }
+}
+
+/// A server can have closed several connections at once.
+const MOST_TRIES: usize = 4;
+
+/// Whether the connection was older than `begin` and ended without an answer.
+fn was_closed_before(error: &ClientError, begin: Instant) -> bool {
+    let Some(connected) = error.connect_info() else {
+        return false;
+    };
+    let mut extensions = http::Extensions::new();
+    connected.get_extras(&mut extensions);
+    let is_older = extensions
+        .get::<ConnectedSince>()
+        .is_some_and(|ConnectedSince(since)| *since < begin);
+    let mut cause = error.source();
+    while let Some(error) = cause.filter(|_| is_older) {
+        if error
+            .downcast_ref::<hyper::Error>()
+            .is_some_and(|error| error.is_incomplete_message())
+        {
+            return true;
+        }
+        if let Some(error) = error.downcast_ref::<io::Error>() {
+            use io::ErrorKind::{
+                BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected, UnexpectedEof,
+            };
+            // The last is what rustls says if the server ends TLS without a word.
+            return matches!(
+                error.kind(),
+                BrokenPipe | ConnectionAborted | ConnectionReset | NotConnected | UnexpectedEof
+            );
+        }
+        cause = error.source();
+    }
+    false
+}
+
 /// Sanderling: what talks to servers, in this process or in one of its own.
 pub enum Network {
     Here(Clients),
@@ -832,7 +944,7 @@ impl Network {
             },
         };
         let meter = request.extensions().get::<Meter>().cloned();
-        match clients.client(routes).request(request).await {
+        match send(&clients.client(routes), request).await {
             Ok(mut response) => {
                 if let Some(meter) = meter {
                     response.extensions_mut().insert(meter);
@@ -920,5 +1032,98 @@ mod tests {
             manager.refuse("c.test", vec![1]);
         }
         assert!(!manager.allow_refused(&second));
+    }
+
+    /// Reads one request with its body.
+    fn read_request(stream: &mut std::net::TcpStream) -> Option<String> {
+        use std::io::Read;
+        let mut text = String::new();
+        loop {
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let head = head.to_lowercase();
+                let length = head.split("content-length: ").nth(1);
+                let length = length.and_then(|rest| rest.lines().next()?.parse().ok());
+                if body.len() >= length.unwrap_or(0) {
+                    return Some(text);
+                }
+            }
+            let mut part = [0; 1024];
+            let length = stream.read(&mut part).ok().filter(|length| *length != 0)?;
+            text.push_str(std::str::from_utf8(&part[..length]).unwrap());
+        }
+    }
+
+    #[test]
+    fn requests_on_a_connection_that_was_just_closed_are_sent_again() {
+        use std::io::Write;
+
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/", server.local_addr().unwrap());
+        let (sender, requests) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // Answers the first request of each connection, and ends at the second. The fourth
+            // connection ends at once.
+            for (number, stream) in server.incoming().enumerate() {
+                let sender = sender.clone();
+                let mut stream = stream.unwrap();
+                std::thread::spawn(move || {
+                    let Some(request) = read_request(&mut stream) else {
+                        return;
+                    };
+                    sender.send((number, request)).unwrap();
+                    if number == 3 {
+                        return;
+                    }
+                    let answer = format!("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{number}");
+                    stream.write_all(answer.as_bytes()).unwrap();
+                    if let Some(request) = read_request(&mut stream) {
+                        sender.send((number, request)).unwrap();
+                    }
+                });
+            }
+        });
+
+        let manager = CertificateErrorOverrideManager::new();
+        let config = create_tls_config(CACertificates::Default, false, manager);
+        let clients = Clients::new(config);
+        let _runtime = crate::async_runtime::init_async_runtime();
+        let ask = |method: &str, body: &'static str| {
+            let body = Full::new(Bytes::from_static(body.as_bytes()));
+            let request = hyper::Request::builder()
+                .method(method)
+                .uri(&address)
+                .body(body.map_err(|error| match error {}).boxed())
+                .unwrap();
+            let client = clients.client(&proxy::direct());
+            crate::async_runtime::spawn_blocking_task(async move {
+                let response = send(&client, request).await.ok()?;
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                // The connection is free again only then.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Some(String::from_utf8(body.to_vec()).unwrap())
+            })
+        };
+        let numbers = || requests.try_iter().map(|(number, _)| number).collect::<Vec<_>>();
+
+        assert_eq!(ask("GET", "").as_deref(), Some("0"));
+        assert_eq!(numbers(), [0]);
+        assert_eq!(ask("GET", "").as_deref(), Some("1"));
+        assert_eq!(numbers(), [0, 1]);
+        assert_eq!(ask("POST", "a message").as_deref(), Some("2"));
+        let posts = requests.try_iter().collect::<Vec<_>>();
+        assert_eq!(posts.iter().map(|(number, _)| *number).collect::<Vec<_>>(), [1, 2]);
+        assert!(posts.iter().all(|(_, request)| request.ends_with("\r\n\r\na message")));
+        // A body that stops early never reaches the server as a whole request.
+        let request = hyper::Request::builder().method("POST").uri(&address);
+        let request = request.body(BoxedBody::new(Stopped(9))).unwrap();
+        let client = clients.client(&proxy::direct());
+        assert!(
+            crate::async_runtime::spawn_blocking_task(async move { send(&client, request).await })
+                .is_err()
+        );
+        assert_eq!(numbers(), [0; 0]);
+        // A new connection that ends without an answer is an error.
+        assert_eq!(ask("POST", ""), None);
+        assert_eq!(numbers(), [3]);
     }
 }

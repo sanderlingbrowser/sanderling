@@ -24,6 +24,28 @@ textarea::placeholder { color: var(--soft); }
 button.main, .buttons button { height: 2.5rem; padding: 0 1.25rem; border-radius: 1.25rem; white-space: nowrap; }
 button.main { font-weight: 600; }
 button.main:hover { background: var(--accent); opacity: .9; }
+#hint { flex: 1; }
+#speak {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 2.5rem;
+  height: 2.5rem;
+  padding: 0;
+  border-radius: 50%;
+}
+#speak svg { width: 1.25rem; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; }
+#speak rect { fill: currentColor; stroke: none; }
+/* The ring follows the voice. */
+#speak.hears {
+  border-color: transparent;
+  background: #c8552b;
+  box-shadow: 0 0 0 calc(var(--level, 0) * .875rem) rgb(200 85 43 / .25);
+  color: #fff;
+  transition: box-shadow .12s;
+}
+#speak.thinks { opacity: .6; }
+#ear .buttons { margin-top: .75rem; }
 .buttons { display: flex; flex-wrap: wrap; gap: .625rem; }
 
 .result, #model { margin-top: 1.25rem; padding: 1rem; border: 1px solid var(--line); border-radius: 1rem; background: var(--card); }

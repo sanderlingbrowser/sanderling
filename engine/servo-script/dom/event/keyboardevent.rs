@@ -224,10 +224,14 @@ impl KeyboardEventMethods<crate::DomTypeHolder> for KeyboardEvent {
         view_arg: Option<&Window>,
         key_arg: DOMString,
         location_arg: u32,
-        _modifiers_list_arg: DOMString,
-        repeat: bool,
-        _locale: DOMString,
+        ctrl_key: bool,
+        alt_key: bool,
+        shift_key: bool,
+        meta_key: bool,
     ) {
+        if self.upcast::<Event>().dispatching() {
+            return;
+        }
         self.init_event(
             event_type.into(),
             can_bubble_arg,
@@ -235,8 +239,15 @@ impl KeyboardEventMethods<crate::DomTypeHolder> for KeyboardEvent {
             view_arg,
             key_arg,
             location_arg,
-            repeat,
+            false,
         );
+        // Sanderling: these took the place of a list of modifiers in the standard.
+        let mut modifiers = Modifiers::empty();
+        modifiers.set(Modifiers::CONTROL, ctrl_key);
+        modifiers.set(Modifiers::ALT, alt_key);
+        modifiers.set(Modifiers::SHIFT, shift_key);
+        modifiers.set(Modifiers::META, meta_key);
+        self.modifiers.set(modifiers);
     }
 
     /// <https://w3c.github.io/uievents/#dom-keyboardevent-initkeyboardevent>

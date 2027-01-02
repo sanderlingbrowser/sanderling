@@ -626,47 +626,47 @@ affects = "layout"
 type = "Contain"
 initial = "specified::Contain::empty()"
 struct = "box"
-servo_pref = "layout.css.contain.enabled"
 animation_type = "none"
 spec = "https://drafts.csswg.org/css-contain/#contain-property"
+servo_restyle_damage = "rebuild_box"
 affects = "layout"
 
 [contain-intrinsic-block-size]
 type = "ContainIntrinsicSize"
 initial = "computed::ContainIntrinsicSize::None"
 struct = "position"
-engine = "gecko"
 logical_group = "contain-intrinsic-size"
 logical = true
 spec = "https://drafts.csswg.org/css-sizing-4/#intrinsic-size-override"
+servo_restyle_damage = "rebuild_box"
 affects = "layout"
 
 [contain-intrinsic-height]
 type = "ContainIntrinsicSize"
 initial = "computed::ContainIntrinsicSize::None"
 struct = "position"
-engine = "gecko"
 logical_group = "contain-intrinsic-size"
 spec = "https://drafts.csswg.org/css-sizing-4/#intrinsic-size-override"
+servo_restyle_damage = "rebuild_box"
 affects = "layout"
 
 [contain-intrinsic-inline-size]
 type = "ContainIntrinsicSize"
 initial = "computed::ContainIntrinsicSize::None"
 struct = "position"
-engine = "gecko"
 logical_group = "contain-intrinsic-size"
 logical = true
 spec = "https://drafts.csswg.org/css-sizing-4/#intrinsic-size-override"
+servo_restyle_damage = "rebuild_box"
 affects = "layout"
 
 [contain-intrinsic-width]
 type = "ContainIntrinsicSize"
 initial = "computed::ContainIntrinsicSize::None"
 struct = "position"
-engine = "gecko"
 logical_group = "contain-intrinsic-size"
 spec = "https://drafts.csswg.org/css-sizing-4/#intrinsic-size-override"
+servo_restyle_damage = "rebuild_box"
 affects = "layout"
 
 [container-name]
@@ -700,8 +700,8 @@ affects = "layout"
 type = "ContentVisibility"
 initial = "computed::ContentVisibility::Visible"
 struct = "box"
-engine = "gecko"
 spec = "https://drafts.csswg.org/css-contain/#content-visibility"
+servo_restyle_damage = "rebuild_box"
 affects = "layout"
 
 [counter-increment]
@@ -3711,12 +3711,12 @@ affects = "paint"
 type = "NativeWidget"
 initial = "computed::NativeWidget::None"
 
-[-servo-top-layer]
+# Sanderling: pages can read and transition it, but only UA sheets give it a value (`cascade.rs`).
+[overlay]
 struct = "box"
 engine = "servo"
-spec = "Internal (not web-exposed)"
-animation_type = "none"
-enabled_in = "ua"
+spec = "https://drafts.csswg.org/css-position-4/#overlay"
+servo_restyle_damage = "rebuild_box"
 affects = "layout"
 type = "TopLayer"
 initial = "computed::TopLayer::None"
@@ -3877,7 +3877,7 @@ initial = "computed::MathStyle::Normal"
 
 [math-shift]
 struct = "font"
-engine = "gecko"
+servo_pref = "layout.css.math-properties.enabled"
 spec = "https://w3c.github.io/mathml-core/#the-math-shift"
 animation_type = "discrete"
 affects = "layout"

@@ -59,6 +59,13 @@ const WORKER: &str = r#"
             Atomics.store(data.ints, 1, 7);
             postMessage(answer);
         }
+        if (data.later) {
+            const { async, value } = Atomics.waitAsync(data.later, 0, 0, data.timeout);
+            postMessage('later');
+            const answer = await value;
+            Atomics.store(data.later, 1, 7);
+            postMessage([async, answer].join());
+        }
     };
     onmessageerror = () => postMessage('error');
 "#;
@@ -493,6 +500,17 @@ fn where_it_does_not_go(browser: &Browser) {
         for (const to of [port1, port]) for (const what of [it, module]) answers.push(await ask(to, what));
         return [...answers, seen[0]].join();";
     assert_eq!(browser.ask(&view, ports), "0,module,error,error,5");
+    // In a stream that a shared worker was given, it ends the stream there, and not the worker.
+    let stream = "
+        const source = `onconnect = ({ ports: [port] }) => port.onmessage = ({ data }) =>
+            data.getReader().read().then(() => 'read', (error) => error.name).then((it) => port.postMessage(it));`;
+        const { port } = new SharedWorker(URL.createObjectURL(new Blob([source])));
+        const answer = new Promise((resolve) => port.onmessage = ({ data }) => resolve(data));
+        const module = new WebAssembly.Module(MODULE);
+        const stream = new ReadableStream({ start: (it) => it.enqueue(module) });
+        port.postMessage(stream, [stream]);
+        return answer;";
+    assert_eq!(browser.ask(&view, stream), "DataCloneError");
 
     // A frame of another site is told that it could not be read, whatever process it is in.
     let other = browser.at("localhost", "/frame?coep=require-corp&corp=cross-origin");
@@ -541,8 +559,76 @@ fn waiting(browser: &Browser) {
         await new Promise((resolve) => setTimeout(resolve, 200));
         return [Atomics.notify(ints, 0), ints[1]].join();";
     assert_eq!(browser.ask(&view, &format!("{long}{ended}")), "0,0");
+    waiting_without_standing_still(browser, &view);
     // So it does not keep the page either.
     browser.ask(&view, &long);
     browser.run(&view, "location = '/plain'; ''");
     browser.wait_for(&view, "/plain");
+}
+
+/// `Atomics.waitAsync`, by which programs with threads send each other messages.
+fn waiting_without_standing_still(browser: &Browser, view: &WebView) {
+    let here = "
+        const ints = new Int32Array(new SharedArrayBuffer(16));
+        const wait = (at, value, time) => { const it = Atomics.waitAsync(ints, at, value, time); return Promise.resolve(it.value).then((value) => it.async + ' ' + value); };
+        const said = [await wait(0, 1), await wait(0, 0, 0), await wait(0, 0, 20)];
+        // The first is woken first, and one that is over is not counted.
+        const order = [], two = [wait(0, 0).then(() => order.push(1)), wait(0, 0, 100000).then(() => order.push(2)), wait(1, 0)];
+        said.push(Atomics.notify(ints, 0, 1));
+        await two[0];
+        said.push(order.join('+'), Atomics.notify(ints, 0), Atomics.notify(ints, 0));
+        await two[1];
+        said.push(order.join('+'), Atomics.notify(ints, 1), await two[2]);
+        return said.join();";
+    assert_eq!(
+        browser.ask(view, here),
+        "false not-equal,false timed-out,true timed-out,1,1,1,0,1+2,1,true ok"
+    );
+    let start = "
+        const ints = new Int32Array(new SharedArrayBuffer(8)), worker = new Worker('/worker?coep=require-corp');
+        const starts = next(worker);
+        worker.postMessage({ later: ints, timeout: TIMEOUT });
+        await starts;";
+    let long = start.replace("TIMEOUT", "Infinity");
+    // The worker goes on with other things meanwhile.
+    let woken = "
+        const state = next(worker);
+        worker.postMessage({ state: 1 });
+        const said = [await state], answer = next(worker);
+        said.push(Atomics.notify(ints, 0), await answer, ints[1]);
+        return said.join();";
+    assert_eq!(
+        browser.ask(view, &format!("{long}{woken}")),
+        format!("{SHARED},1,true,ok,7")
+    );
+    let short = start.replace("TIMEOUT", "5");
+    assert_eq!(
+        browser.ask(view, &format!("{short}return next(worker);")),
+        "true,timed-out"
+    );
+    // A worker wakes the page, which does not stand still for it.
+    let other_way = "
+        const ints = new Int32Array(new SharedArrayBuffer(8)), { value } = Atomics.waitAsync(ints, 0, 0);
+        const worker = new Worker(URL.createObjectURL(new Blob(['onmessage = ({ data }) => Atomics.notify(data, 0)'])));
+        worker.postMessage(ints);
+        return value;";
+    assert_eq!(browser.ask(view, other_way), "ok");
+    // Many at once, of which each is answered.
+    let many = "
+        const ints = new Int32Array(new SharedArrayBuffer(8)), workers = [];
+        const all = Array.from({ length: 2000 }, (_, i) => Atomics.waitAsync(ints, 0, 0, i % 2 ? 1 + i % 40 : undefined).value);
+        const code = 'onmessage = ({ data }) => { for (let i = 0; i < 400; i++) Atomics.notify(data, 0, 3); }';
+        for (let i = 0; i < 4; i++) (workers[i] = new Worker(URL.createObjectURL(new Blob([code])))).postMessage(ints);
+        const said = await Promise.all(all);
+        return [said.length, said.every((it) => it === 'ok' || it === 'timed-out'), Atomics.notify(ints, 0)].join();";
+    assert_eq!(browser.ask(view, many), "2000,true,0");
+    // A worker that is gone does not wait any longer, and nothing is sent to it.
+    let ended = "
+        worker.terminate();
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        return [Atomics.notify(ints, 0), ints[1]].join();";
+    assert_eq!(browser.ask(view, &format!("{long}{ended}")), "0,0");
+    let ended = ended.replace("200", "300");
+    let soon = start.replace("TIMEOUT", "250");
+    assert_eq!(browser.ask(view, &format!("{soon}{ended}")), "0,0");
 }

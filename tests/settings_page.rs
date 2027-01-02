@@ -49,6 +49,8 @@ const element = (name, set) => new Promise((done, fail) => {
     try { if (open("sanderling://reader/?https://example.com/")) failures.push("window for reading"); } catch {}
     await refused("focus", async () => (await fetch("sanderling://focus/_ask?%22get%22")).text());
     try { if (open("sanderling://focus/")) failures.push("window for focusing"); } catch {}
+    await refused("memory", async () => (await fetch("sanderling://memory/_ask?%22list%22")).text());
+    try { if (open("sanderling://memory/")) failures.push("window for memory"); } catch {}
     await refused("what is new", async () => (await fetch("sanderling://whats-new/notes.json")).text());
     await refused("model", async () => (await fetch("sanderling://model/data/water-molecule")).text());
     await refused("welcome", async () => (await fetch(WELCOME + "_ask?%22get%22")).text());
@@ -159,9 +161,26 @@ fn the_browser_opens_no_model_yet() {
     assert_ne!(title.as_deref(), Some("Water molecule in 3D"));
 }
 
+/// Off until then too, see `IS_ON` in `src/maps.rs`.
+#[test]
+fn the_browser_opens_no_walk_yet() {
+    let browser = Path::new(env!("CARGO_BIN_EXE_sanderling"));
+    let result = bench::measure(browser, "sanderling://walk/?map=1");
+    let title = result.ok().and_then(|result| result.title);
+    assert_ne!(title.as_deref(), Some("Walk in a map"));
+}
+
 #[test]
 fn the_browser_opens_the_welcome() {
     let browser = Path::new(env!("CARGO_BIN_EXE_sanderling"));
     let result = bench::measure(browser, "sanderling://welcome/").unwrap();
     assert_eq!(result.title.as_deref(), Some("Welcome to Sanderling"));
+}
+
+/// It only gets its title once the browser has answered it.
+#[test]
+fn the_browser_opens_the_memory_of_sites() {
+    let browser = Path::new(env!("CARGO_BIN_EXE_sanderling"));
+    let result = bench::measure(browser, "sanderling://memory/").unwrap();
+    assert_eq!(result.title.as_deref(), Some("Memory used by sites"));
 }

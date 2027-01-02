@@ -228,6 +228,8 @@ pub enum WebDriverScriptCommand {
     GetKnownWindow(String, GenericSender<Result<(), ErrorStatus>>),
     GetActiveElement(GenericSender<Option<String>>),
     GetComputedRole(String, GenericSender<Result<Option<String>, ErrorStatus>>),
+    /// Sanderling: <https://w3c.github.io/webdriver/#get-computed-label>
+    GetComputedLabel(String, GenericSender<Result<Option<String>, ErrorStatus>>),
     GetElementAttribute(
         String,
         String,

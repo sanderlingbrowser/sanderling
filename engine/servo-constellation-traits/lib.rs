@@ -53,6 +53,44 @@ use webrender_api::{ExternalScrollId, ImageKey};
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct NavigationRequestId(pub u64);
 
+/// Added for Sanderling: a process that the browser has started, for saying what takes memory. All of
+/// this is what the browser knows, and nothing that the process says about itself.
+#[derive(Clone, Debug)]
+pub struct ProcessUse {
+    /// The number that the system has given it.
+    pub id: u32,
+    pub owner: ProcessOwner,
+    /// The tabs that it has pages in, also those that were left and can be gone back to.
+    pub pages: Vec<(WebViewId, PageRole)>,
+}
+
+/// Added for Sanderling: whose pages a process has.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ProcessOwner {
+    /// A site, such as `example.com`.
+    Site(String),
+    /// The extension with this id.
+    Extension(String),
+    /// Files of this computer.
+    Files,
+    /// The browser itself: its own pages, what all pages share, or a process that waits for a site.
+    Browser,
+    /// Pages without a site, such as those of `data:` addresses.
+    Nobody,
+}
+
+/// Added for Sanderling: what a page is in its tab.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PageRole {
+    /// What the tab shows.
+    Top,
+    Frame,
+    /// The user has left it, and can go back.
+    Left,
+    /// The empty page of a tab that sleeps.
+    Asleep,
+}
+
 /// Messages to the Constellation from the embedding layer, whether from `ServoRenderer` or
 /// from `libservo` itself.
 #[derive(IntoStaticStr)]
@@ -137,6 +175,8 @@ pub enum EmbedderToConstellationMessage {
     EvaluateJavaScript(WebViewId, JavaScriptEvaluationId, String),
     /// Create a memory report and return it via the [`GenericCallback`]
     CreateMemoryReport(GenericCallback<MemoryReportResult>),
+    /// Added for Sanderling: says which processes there are.
+    ListProcesses(std::sync::mpsc::Sender<Vec<ProcessUse>>),
     /// Sends the generated image key to the image cache associated with this pipeline.
     SendImageKeysForPipeline(PipelineId, Vec<ImageKey>),
     /// A set of preferences were updated with the given new values.

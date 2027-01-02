@@ -14,7 +14,10 @@ use crate::parser::{Parse, ParserContext};
 use crate::properties::declaration_block::{
     DeclarationParserState, PropertyDeclarationBlock, parse_property_declaration_list,
 };
-use crate::properties_and_values::rule::{PropertyRuleName, parse_property_block};
+use crate::properties_and_values::registry::PropertyRegistration;
+use crate::properties_and_values::rule::{
+    PropertyRuleName, SyntaxDescriptor, parse_property_block, parse_property_statement,
+};
 use crate::selector_parser::{SelectorImpl, SelectorParser};
 use crate::shared_lock::{Locked, SharedRwLock};
 use crate::stylesheets::container_rule::{ContainerCondition, ContainerConditions, ContainerRule};
@@ -360,6 +363,8 @@ pub enum AtRulePrelude {
     Page(PageSelectors),
     /// A @property rule prelude.
     Property(PropertyRuleName),
+    /// Sanderling: a whole `@property --name <length>: 10px;`, which has no block.
+    PropertyStatement(Box<PropertyRegistration>),
     /// A @document rule, with its conditional.
     Document(DocumentCondition),
     /// A @import rule prelude.
@@ -664,7 +669,16 @@ impl<'a, 'i> NestedRuleParser<'a, 'i> {
                 let name = input.expect_ident_cloned()?;
                 let name = parse_custom_property_name(&name)
                     .map_err(|_| ParseError::custom(StyleParseErrorKind::UnexpectedIdent))?;
-                AtRulePrelude::Property(PropertyRuleName(Atom::from(name)))
+                let name = PropertyRuleName(Atom::from(name));
+                if input.is_exhausted() {
+                    AtRulePrelude::Property(name)
+                } else {
+                    AtRulePrelude::PropertyStatement(Box::new(parse_property_statement(
+                        &self.context,
+                        input,
+                        name,
+                    )?))
+                }
             },
             AtRuleType::Document => {
                 let cond = DocumentCondition::parse(&self.context, input)?;
@@ -746,6 +760,7 @@ impl<'a, 'i> NestedRuleParser<'a, 'i> {
             | AtRulePrelude::Keyframes(..)
             | AtRulePrelude::Page(..)
             | AtRulePrelude::Property(..)
+            | AtRulePrelude::PropertyStatement(..)
             | AtRulePrelude::Import(..)
             | AtRulePrelude::PositionTry(..)
             | AtRulePrelude::Function(..)
@@ -1062,6 +1077,7 @@ impl<'a, 'i> AtRuleParser<'i> for NestedRuleParser<'a, 'i> {
                 }))
             },
             AtRulePrelude::CustomMedia(..)
+            | AtRulePrelude::PropertyStatement(..)
             | AtRulePrelude::Import(..)
             | AtRulePrelude::Namespace(..) => {
                 // These rules don't have blocks.
@@ -1126,6 +1142,19 @@ impl<'a, 'i> AtRuleParser<'i> for NestedRuleParser<'a, 'i> {
                     condition,
                     source_location,
                 }))
+            },
+            AtRulePrelude::Property(name) => CssRule::Property(Arc::new(
+                PropertyRegistration::of_statement(
+                    name,
+                    SyntaxDescriptor::universal(),
+                    None,
+                    &self.context,
+                    source_location,
+                ),
+            )),
+            AtRulePrelude::PropertyStatement(mut registration) => {
+                registration.source_location = source_location;
+                CssRule::Property(Arc::new(*registration))
             },
             AtRulePrelude::Layer(names) => {
                 if names.is_empty() {

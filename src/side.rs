@@ -9,7 +9,7 @@ use winit::window::Theme;
 
 use crate::canvas::Canvas;
 use crate::strip::{
-    PLUS, TabLook, TabView, Target, close_button, colors, draw_lines, draw_tab, mix, rounded, scaled,
+    PLUS, TabLook, TabView, Target, close_button, colors, draw_lines, draw_ring, draw_tab, mix, rounded, scaled,
 };
 use crate::text::Fonts;
 
@@ -489,6 +489,9 @@ impl Side {
             let back = back.or(is_tile.then(|| colors.hover.multiply_alpha(0.25)));
             if let Some(color) = back {
                 canvas.fill(&rounded(place, 7.0, scale), color);
+            }
+            if let Some(color) = look.ring(tab.color, colors) {
+                draw_ring(canvas, place, 7.0, scale, color);
             }
             draw_tab(canvas, fonts, colors, tab, place, look, scale);
             if !is_fixed {

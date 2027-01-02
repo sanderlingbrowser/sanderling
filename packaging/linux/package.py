@@ -21,6 +21,7 @@ That does not write the source again, which is the same.
 """
 
 import hashlib
+import lzma
 import os
 import re
 import shutil
@@ -213,7 +214,12 @@ def make_archive(files, name):
         entry.uname = entry.gname = "root"
         return entry
 
-    with tarfile.open(archive, "w:xz") as output:
+    # About 4 % smaller than what `w:xz` makes. Unpacking takes 64 MB of memory instead of 8.
+    filters = [{"id": lzma.FILTER_LZMA2, "preset": 9 | lzma.PRESET_EXTREME}]
+    if KIND == "x64":
+        # Makes calls of the same function look the same. That for ARM64 needs xz 5.4, which Ubuntu 22.04 doesn't have.
+        filters.insert(0, {"id": lzma.FILTER_X86})
+    with lzma.open(archive, "w", filters=filters) as packed, tarfile.open(fileobj=packed, mode="w") as output:
         output.add(folder, name, filter=without_owner)
     shutil.rmtree(folder)
     return archive
@@ -320,7 +326,7 @@ def make_deb(root, version, libraries):
     )
     package = OUT / f"sanderling_{version.replace('~', '-')}_{PROCESSOR['deb']}.deb"
     # Debian 11 and others cannot read zstd, which is what Ubuntu would use.
-    run("dpkg-deb", "--root-owner-group", "-Zxz", "--build", str(folder), str(package))
+    run("dpkg-deb", "--root-owner-group", "-Zxz", "-z9", "-Sextreme", "--build", str(folder), str(package))
     shutil.rmtree(folder)
     return package
 
@@ -338,7 +344,7 @@ def make_rpm(root, version):
         f"{requires}Requires: ca-certificates\nRequires: xdg-utils\nRequires: fontconfig\n{recommends}"
         # The program is stripped already, and has no parts for debugging.
         "%global debug_package %{nil}\n%global __strip /bin/true\n%global _build_id_links none\n"
-        "%global _binary_payload w19T8.zstdio\n"
+        "%global _binary_payload w9.xzdio\n"
         f"%description\n{DESCRIPTION}\n%install\ncp -a {root}/. %{{buildroot}}/\n"
         "%files\n%defattr(-,root,root,-)\n/usr/bin/sanderling\n/usr/lib/sanderling\n"
         "%doc /usr/share/doc/sanderling\n/usr/share/applications/sanderling.desktop\n"

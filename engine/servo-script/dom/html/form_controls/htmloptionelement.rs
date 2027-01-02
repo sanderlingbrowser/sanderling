@@ -25,12 +25,16 @@ use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
+use crate::dom::customelementregistry::RegistryState;
 use crate::dom::characterdata::CharacterData;
 use crate::dom::document::Document;
 use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, CustomElementCreationMode, Element, ElementCreator};
+use crate::dom::html::htmldatalistelement::HTMLDataListElement;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlformelement::HTMLFormElement;
+use crate::dom::html::htmlhrelement::HTMLHRElement;
+use crate::dom::html::htmloptgroupelement::HTMLOptGroupElement;
 use crate::dom::html::htmlscriptelement::HTMLScriptElement;
 use crate::dom::html::htmlselectelement::HTMLSelectElement;
 use crate::dom::iterators::ShadowIncluding;
@@ -108,6 +112,10 @@ impl HTMLOptionElement {
         self.selectedness.set(selected);
         self.upcast::<Element>()
             .set_state(no_gc, ElementState::CHECKED, selected);
+        // Sanderling: the select counts its selected options.
+        if let Some(select) = self.cached_nearest_ancestor_select.get() {
+            select.option_selectedness_changed(self, selected);
+        }
         // Bump the tree version so that any live HTMLCollection (e.g. selectedOptions)
         // rooted at an ancestor invalidates its cached length and cursor.
         self.upcast::<Node>().rev_version(no_gc);
@@ -207,15 +215,17 @@ impl HTMLOptionElement {
             .filter_map(DomRoot::downcast::<Element>)
         {
             // Step 2.1 If ancestor is a datalist, hr, or option element, then return null.
-            if matches!(
-                ancestor.local_name(),
-                &local_name!("datalist") | &local_name!("hr") | &local_name!("option")
-            ) {
+            // Sanderling: only those of HTML, as in `HTMLSelectElement::list_of_options`. The select
+            // would otherwise count other options than it lists.
+            if ancestor.is::<HTMLDataListElement>() ||
+                ancestor.is::<HTMLHRElement>() ||
+                ancestor.is::<HTMLOptionElement>()
+            {
                 return None;
             }
 
             // Step 2.2 If ancestor is an optgroup element
-            if ancestor.local_name() == &local_name!("optgroup") {
+            if ancestor.is::<HTMLOptGroupElement>() {
                 // Step 2.1 If ancestorOptgroup is not null, then return null.
                 if did_see_ancestor_optgroup {
                     return None;
@@ -265,7 +275,13 @@ impl HTMLOptionElement {
         // Step 2. For each child of option's children:
         for child in self.upcast::<Node>().children() {
             // Step 2.1 Let childClone be the result of running clone given child with subtree set to true.
-            let child_clone = Node::clone(cx, &child, None, CloneChildrenFlag::CloneChildren, None);
+            let child_clone = Node::clone(
+                cx,
+                &child,
+                None,
+                CloneChildrenFlag::CloneChildren,
+                &RegistryState::Null { kept: false },
+            );
 
             // Step 2.2 Append childClone to documentFragment.
             let _ = document_fragment
@@ -301,11 +317,19 @@ impl HTMLOptionElement {
             return Vec::new();
         }
 
+        // Sanderling: the selects count their options.
+        if let Some(select) = &old_select {
+            select.option_was_removed(self);
+        }
+        if let Some(select) = &new_select {
+            select.option_was_added(self);
+        }
+
         // Step 5. Let result be « ».
         let mut result = Vec::new();
 
         // Step 6. For each select of « oldSelect, newSelect »:
-        for select in [old_select, new_select] {
+        for (select, is_new) in [(old_select, false), (new_select, true)] {
             // Step 6.1. If select is null, then continue.
             let Some(select) = select else {
                 continue;
@@ -313,7 +337,12 @@ impl HTMLOptionElement {
 
             // Step 6.2. Let hasChanged be the result of running the selectedness setting algorithm
             // given select.
-            let has_changed = select.selectedness_setting_algorithm(cx.no_gc());
+            // Sanderling: without going through all options where that would change nothing.
+            let has_changed = if is_new {
+                select.update_selectedness_after_adding(cx.no_gc(), self)
+            } else {
+                select.update_selectedness_by_count(cx.no_gc())
+            };
 
             // This is not specified, but Servo needs to update the cached validity state and shadow
             // tree of select elements when their descendants change.
@@ -617,6 +646,10 @@ impl VirtualMethods for HTMLOptionElement {
         // Step 2. For each select of selects: queue a microtask to update a select's descendant
         // selectedcontent elements given select.
         for select in selects {
+            // Sanderling: one update is enough for any number of options.
+            if select.set_selectedcontent_update_queued(true) {
+                continue;
+            }
             self.global().enqueue_microtask(
                 cx,
                 Box::new(UpdateSelectedContentMicrotask {
@@ -637,9 +670,9 @@ impl VirtualMethods for HTMLOptionElement {
             .upcast::<Element>()
             .has_attribute(&local_name!("label")) &&
             let Some(owner_select) = self.cached_nearest_ancestor_select() &&
-            owner_select
-                .selected_option(cx.no_gc())
-                .is_some_and(|selected_option| *self == **selected_option)
+            // Sanderling: the label of an option is only shown if no other is selected.
+            self.Selected() &&
+            owner_select.selected_option_count() == 1
         {
             owner_select.update_shadow_tree(cx);
         }
@@ -666,6 +699,10 @@ impl VirtualMethods for HTMLOptionElement {
         // Step 2. For each select of selects: queue a microtask to update a select's descendant
         // selectedcontent elements given select.
         for select in selects {
+            // Sanderling: one update is enough for any number of options.
+            if select.set_selectedcontent_update_queued(true) {
+                continue;
+            }
             self.global().enqueue_microtask(
                 cx,
                 Box::new(UpdateSelectedContentMicrotask {
@@ -686,6 +723,7 @@ impl MicrotaskRunnable for UpdateSelectedContentMicrotask {
     fn handler(&self, cx: &mut JSContext) {
         let mut realm = enter_auto_realm(cx, &*self.select);
         let cx = &mut realm;
+        self.select.set_selectedcontent_update_queued(false);
         self.select
             .update_a_selects_descendant_selectedcontent_elements(cx);
     }

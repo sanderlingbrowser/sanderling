@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use data_url::DataUrl;
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name, ns};
 use js::context::{JSContext, NoGC};
@@ -22,7 +23,9 @@ use stylo_atoms::Atom;
 use crate::dom::svg::svganimatedstring::SVGAnimatedString;
 use crate::dom::bindings::codegen::Bindings::SVGImageElementBinding::SVGImageElementMethods;
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::refcounted::Trusted;
+use crate::dom::bindings::error::Error;
+use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::csp::{GlobalCspReporting, Violation};
@@ -36,6 +39,8 @@ use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{BindContext, Node, NodeTraits};
+use crate::dom::promise::Promise;
+use crate::dom::{RootedPromise, TracedPromise};
 use crate::dom::performance::performanceresourcetiming::InitiatorType;
 use crate::dom::svg::svganimatedlength::{SVGAnimatedLength, svg_length_attributes};
 use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
@@ -80,6 +85,8 @@ pub(crate) struct SVGImageElement {
     picture: DomRefCell<Picture>,
     /// Counts the changes of the address, to know the answers that are out of date.
     generation: Cell<u32>,
+    /// What `decode()` has returned while the picture is on its way.
+    decode_promises: DomRefCell<Vec<TracedPromise>>,
     href: MutNullableDom<SVGAnimatedString>,
     preserve_aspect_ratio: MutNullableDom<SVGAnimatedPreserveAspectRatio>,
 }
@@ -98,6 +105,7 @@ impl SVGImageElement {
             height: Default::default(),
             picture: Default::default(),
             generation: Default::default(),
+            decode_promises: Default::default(),
             href: Default::default(),
             preserve_aspect_ratio: Default::default(),
         }
@@ -153,7 +161,10 @@ impl SVGImageElement {
     }
 
     /// <https://svgwg.org/svg2-draft/linking.html#processingURL>
-    fn update_picture(&self) {
+    fn update_picture(&self, cx: &mut JSContext) {
+        // These were for the old address.
+        self.settle_decode_promises(cx, false);
+
         let generation = self.generation.get().wrapping_add(1);
         self.generation.set(generation);
         *self.picture.borrow_mut() = Picture::None;
@@ -207,6 +218,32 @@ impl SVGImageElement {
         document.fetch_blocking(LoadType::Image(url), request, listener);
     }
 
+    fn settle_decode_promises(&self, cx: &mut JSContext, is_loaded: bool) {
+        if self.decode_promises.borrow().is_empty() {
+            return;
+        }
+        let promises: Vec<TrustedPromise> = self
+            .decode_promises
+            .borrow()
+            .iter()
+            .map(|promise| TrustedPromise::from(&promise.root(cx)))
+            .collect();
+        self.decode_promises.safe_borrow_mut(cx.no_gc()).clear();
+        self.owner_global()
+            .task_manager()
+            .dom_manipulation_task_source()
+            .queue(task!(settle_decode_promises: move |cx| {
+                for promise in promises {
+                    let promise = promise.root(cx);
+                    if is_loaded {
+                        promise.resolve_native(cx, &());
+                    } else {
+                        promise.reject_error(cx, decode_error());
+                    }
+                }
+            }));
+    }
+
     fn queue_event(&self, name: Atom) {
         self.owner_global()
             .task_manager()
@@ -236,6 +273,15 @@ impl SVGImageElement {
         }
         is_loaded
     }
+}
+
+fn decode_error() -> Error {
+    Error::Encoding(Some("The image could not be decoded".into()))
+}
+
+/// The file in a `data:` URL.
+fn data_of_url(url: &ServoUrl) -> Option<Vec<u8>> {
+    Some(DataUrl::process(url.as_str()).ok()?.decode_to_vec().ok()?.0)
 }
 
 fn has_scheme(address: &str, scheme: &str) -> bool {
@@ -296,7 +342,9 @@ impl FetchResponseListener for PictureListener {
         if image.generation.get() == self.generation {
             let data = std::mem::take(&mut self.data);
             let data = (response.is_ok() && !self.is_too_large).then_some(data);
-            let event = if image.finish_picture(cx.no_gc(), data) {
+            let is_loaded = image.finish_picture(cx.no_gc(), data);
+            image.settle_decode_promises(cx, is_loaded);
+            let event = if is_loaded {
                 atom!("load")
             } else {
                 atom!("error")
@@ -344,6 +392,43 @@ impl SVGImageElementMethods<crate::DomTypeHolder> for SVGImageElement {
     // <https://svgwg.org/svg2-draft/embedded.html#__svg__SVGImageElement__referrerPolicy>
     make_setter!(SetReferrerPolicy, "referrerpolicy");
 
+    /// As for `<img>`: <https://html.spec.whatwg.org/multipage/#dom-img-decode>
+    fn Decode(&self, cx: &mut JSContext) -> RootedPromise {
+        let promise = Promise::new(cx, &self.global());
+        let document = self.owner_document();
+        let is_loaded = if !document.is_active() {
+            Some(false)
+        } else {
+            match *self.picture.borrow() {
+                Picture::Loading(_) => None,
+                Picture::Loaded(..) => Some(true),
+                Picture::Failed => Some(false),
+                // The drawing reads `data:` URLs by itself, so nobody knows yet.
+                Picture::None => Some(
+                    self.address()
+                        .filter(|address| has_scheme(address, "data:"))
+                        .and_then(|address| document.encoding_parse_a_url(&address).ok())
+                        .and_then(|url| data_of_url(&url))
+                        .is_some_and(|data| {
+                            self.owner_window()
+                                .image_cache()
+                                .add_inline_svg_picture(&Arc::new(data))
+                                .is_some()
+                        }),
+                ),
+            }
+        };
+        match is_loaded {
+            Some(true) => promise.resolve_native(cx, &()),
+            Some(false) => promise.reject_error(cx, decode_error()),
+            None => self
+                .decode_promises
+                .safe_borrow_mut(cx.no_gc())
+                .push(promise.to_traced()),
+        }
+        promise
+    }
+
     /// <https://svgwg.org/svg2-draft/embedded.html#__svg__SVGImageElement__preserveAspectRatio>
     fn PreserveAspectRatio(&self, cx: &mut JSContext) -> DomRoot<SVGAnimatedPreserveAspectRatio> {
         self.preserve_aspect_ratio
@@ -383,7 +468,7 @@ impl VirtualMethods for SVGImageElement {
             // Without an address there is nothing to stop either.
             (matches!(mutation, AttributeMutation::Set(_)) || self.fetches_picture())
         {
-            self.update_picture();
+            self.update_picture(cx);
         }
     }
 
@@ -396,7 +481,7 @@ impl VirtualMethods for SVGImageElement {
             self.address()
                 .is_some_and(|address| !has_scheme(&address, "data:"))
         {
-            self.update_picture();
+            self.update_picture(cx);
         }
     }
 
@@ -406,7 +491,7 @@ impl VirtualMethods for SVGImageElement {
         }
         // The drawings of the new document do not know the picture.
         if self.fetches_picture() {
-            self.update_picture();
+            self.update_picture(cx);
         }
     }
 

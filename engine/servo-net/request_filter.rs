@@ -5,9 +5,10 @@
 //! Sanderling: lets the embedder block and change requests where they are made, on the network's own
 //! threads. Asking the embedder's main thread would hold up every request.
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::mem;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -25,9 +26,12 @@ use net_traits::request::{
     BodyChunkRequest, BodyChunkResponse, Destination, Request, create_request_body_with_bytes,
 };
 use servo_url::ServoUrl;
+use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tower::Service;
 pub use tokio::sync::oneshot::Sender;
+
+use crate::hosts::replace_host;
 
 use crate::http_cache::is_early_page;
 
@@ -148,6 +152,11 @@ pub trait RequestFilter: Send + Sync {
         true
     }
 
+    /// Whether a host is in the local network, as far as it is known since the start.
+    fn is_local(&self, _host: &str) -> Option<bool> {
+        Some(false)
+    }
+
     /// The same for a page which is fetched before anybody has opened it. The tab still shows
     /// another page, and may never go to this one.
     fn check_early_page(&self, request: &Request) -> Verdict;
@@ -222,6 +231,45 @@ pub(crate) fn check_kept(url: &ServoUrl) -> bool {
     let filter = FILTER.read().unwrap_or_else(PoisonError::into_inner);
     (filter.as_ref())
         .is_none_or(|filter| url.host_str().is_none_or(|host| filter.check_kept(host)))
+}
+
+/// Whether a host is in the local network, as far as it is known since the start.
+pub(crate) fn is_local(host: &str) -> Option<bool> {
+    let filter = FILTER.read().unwrap_or_else(PoisonError::into_inner);
+    filter.as_ref().map_or(Some(false), |filter| filter.is_local(host))
+}
+
+/// Whether a connection that was made for this host leads into the local network although the host
+/// has a name, which can lead elsewhere later.
+pub(crate) fn leads_here(stream: &TcpStream, host: &str) -> bool {
+    let host = host.trim_matches(['[', ']']);
+    if host.parse::<IpAddr>().is_ok() || *replace_host(host) != *host {
+        return false;
+    }
+    stream.peer_addr().is_ok_and(|address| {
+        let address = match address.ip() {
+            IpAddr::V4(address) => address.to_string(),
+            IpAddr::V6(address) => format!("[{address}]"),
+        };
+        is_local(&address) == Some(true)
+    })
+}
+
+/// In the process for the network: names that led into the local network and lead to the internet
+/// by now. There is no filter to ask, so the browser says it.
+static MOVED: RwLock<BTreeSet<String>> = RwLock::new(BTreeSet::new());
+
+pub(crate) fn set_moved(host: String) {
+    MOVED.write().unwrap_or_else(PoisonError::into_inner).insert(host);
+}
+
+/// Whether the name of a host leads to the internet by now. A page from there must not get a
+/// connection into the local network that is still open from before.
+pub(crate) fn has_moved(host: &str) -> bool {
+    match &*FILTER.read().unwrap_or_else(PoisonError::into_inner) {
+        Some(filter) => filter.is_local(host) == Some(false),
+        None => MOVED.read().unwrap_or_else(PoisonError::into_inner).contains(host),
+    }
 }
 
 /// Leaves only the addresses that the filter allows for a host.

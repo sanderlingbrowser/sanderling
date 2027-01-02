@@ -169,9 +169,9 @@ impl ExtendableMessageEvent {
             },
         };
         rooted!(&in(cx) let mut message = UndefinedValue());
-        let (type_, ports) = match structuredclone::read(cx, global, data, message.handle_mut()) {
-            Ok(ports) => (atom!("message"), ports),
-            Err(_) => {
+        let (type_, ports) = match structuredclone::read_for_event(cx, global, data, message.handle_mut()) {
+            Some(ports) => (atom!("message"), ports),
+            None => {
                 message.set(NullValue());
                 (atom!("messageerror"), Vec::new())
             },

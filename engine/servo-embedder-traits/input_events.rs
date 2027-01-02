@@ -40,6 +40,13 @@ bitflags! {
         /// is sent while Servo is shutting down or when it is in an intermediate state.
         /// Typically these events should be considered to be consumed.
         const DispatchFailed = 1 << 2;
+        /// Sanderling: for the start of a touch: `touch-action` of what was touched says that
+        /// moving sideways does not scroll.
+        const ForbidsPanX = 1 << 3;
+        /// Sanderling: as above, for moving up and down.
+        const ForbidsPanY = 1 << 4;
+        /// Sanderling: as above, for zooming with two fingers.
+        const ForbidsPinchZoom = 1 << 5;
     }
 }
 

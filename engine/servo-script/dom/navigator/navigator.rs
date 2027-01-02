@@ -729,8 +729,9 @@ impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
 
     /// <https://w3c.github.io/pointerevents/#dom-navigator-maxtouchpoints>
     fn MaxTouchPoints(&self) -> i32 {
-        // The window does not pass on touches yet.
-        0
+        embedder_traits::TOUCH_POINTS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .into()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-navigator-useractivation>

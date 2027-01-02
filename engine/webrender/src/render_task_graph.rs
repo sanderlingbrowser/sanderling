@@ -38,6 +38,68 @@ use crate::frame_allocator::FrameAllocator;
 /// this target is changing each frame.
 const TEXTURE_DIMENSION_MASK: i32 = 0xFF;
 
+/// Sanderling: how many bytes the surfaces of one frame may take, for a screen of this size.
+///
+/// Everything that one surface is put together from lives until that surface is drawn, so a page
+/// with 1,500 layers as large as the window, which takes a few lines of CSS, asked for more memory
+/// than computers have. Usual pages need a few megabytes. This leaves room for more than a hundred
+/// layers as large as a usual screen, and for more than sixty on a 4K screen. What goes beyond it
+/// is not drawn.
+pub fn max_surface_bytes(screen: DeviceIntSize) -> usize {
+    let pixels = screen.width.max(0) as usize * screen.height.max(0) as usize;
+    (1 << 30) + 32 * 4 * pixels
+}
+
+/// Sanderling: an empty, transparent surface for all tasks of a frame for which there is no room.
+struct EmptySurface {
+    texture_id: CacheTextureId,
+    size: DeviceIntSize,
+}
+
+impl EmptySurface {
+    /// `tasks` are those of the whole frame: each that has no place yet fits.
+    fn new(tasks: &[RenderTask], resource_cache: &mut ResourceCache) -> Self {
+        let mut size = DeviceIntSize::zero();
+        for task in tasks {
+            if let RenderTaskLocation::Unallocated { size: needed } = task.location {
+                size = size.max(needed);
+            }
+        }
+        let size = rounded_up(size);
+        EmptySurface {
+            texture_id: resource_cache.get_or_create_render_target_from_pool(size, ImageFormat::RGBA8),
+            size,
+        }
+    }
+
+    /// Nothing is drawn into it, so it is only cleared.
+    fn sub_pass(&self, memory: &FrameMemory) -> SubPass {
+        SubPass {
+            surface: SubPassSurface::Dynamic {
+                texture_id: self.texture_id,
+                target_kind: RenderTargetKind::Color,
+                used_rect: DeviceIntRect::from_size(self.size),
+            },
+            task_ids: memory.new_vec(),
+        }
+    }
+
+    fn location(&self, size: DeviceIntSize) -> RenderTaskLocation {
+        RenderTaskLocation::Dynamic {
+            texture_id: self.texture_id,
+            rect: DeviceIntRect::from_size(size),
+        }
+    }
+}
+
+/// Rounds up a size to avoid constant re-allocs during resizing.
+fn rounded_up(size: DeviceIntSize) -> DeviceIntSize {
+    DeviceIntSize::new(
+        (size.width + TEXTURE_DIMENSION_MASK) & !TEXTURE_DIMENSION_MASK,
+        (size.height + TEXTURE_DIMENSION_MASK) & !TEXTURE_DIMENSION_MASK,
+    )
+}
+
 /// Allows initializing a render task directly into the render task buffer.
 ///
 /// See utils::VecHelpers. RenderTask is fairly large so avoiding the move when
@@ -405,6 +467,11 @@ impl RenderTaskGraphBuilder {
         }
     }
 
+    /// Sanderling: how many tasks this frame has so far.
+    pub fn task_count(&self) -> usize {
+        self.tasks.len()
+    }
+
     pub fn begin_sub_tasks(&self) -> SubTaskRange {
         let first = self.sub_tasks.len() as u32;
         SubTaskRange(first..first)
@@ -456,6 +523,7 @@ impl RenderTaskGraphBuilder {
         gpu_buffers: &mut GpuBufferBuilder,
         deferred_resolves: &mut FrameVec<DeferredResolve>,
         max_shared_surface_size: i32,
+        max_surface_bytes: usize,
         memory: &FrameMemory,
     ) -> RenderTaskGraph {
         // Copy the render tasks over to the immutable graph output
@@ -542,8 +610,27 @@ impl RenderTaskGraphBuilder {
         // the last task that has this as an input. This must be done in top-down
         // pass order to ensure that RenderTaskLocation::Existing references are
         // visited in the correct order
+        //
+        // Sanderling: what is drawn into the texture cache outlives this frame, and other pages use
+        // it too, such as the blurred shadow of a box. So the tasks that it comes from are always
+        // drawn. A picture in there is a page's own.
+        let mut fills_cache = vec![false; task_count];
         for pass in passes {
             for task_id in pass {
+                let task = &graph.tasks[task_id.index as usize];
+                let is_cached = matches!(
+                    task.location,
+                    RenderTaskLocation::Static {
+                        surface: StaticRenderTaskSurface::TextureCache { .. },
+                        ..
+                    }
+                ) && !matches!(task.kind, RenderTaskKind::Picture(..));
+                if is_cached || fills_cache[task_id.index as usize] {
+                    for child_id in &task.children {
+                        fills_cache[child_id.index as usize] = true;
+                    }
+                }
+
                 assign_free_pass(
                     task_id,
                     &mut graph,
@@ -572,12 +659,15 @@ impl RenderTaskGraphBuilder {
         // can go through each pass and create sub-passes, assigning each task
         // to a target and destination rect.
         assert!(self.active_surfaces.is_empty());
+        let mut empty_surface: Option<EmptySurface> = None;
 
         for (pass_id, pass) in graph.passes.iter_mut().enumerate().rev() {
             assert!(self.textures_to_free.is_empty());
 
             let shared_sizes =
                 shared_surface_sizes(&graph.tasks, &pass.task_ids, max_shared_surface_size);
+
+            let had_empty_surface = empty_surface.is_some();
 
             // Phase 1: Allocate all tasks in this pass to surfaces, incrementing
             // pending_frees on each surface for every task (including Existing).
@@ -587,9 +677,8 @@ impl RenderTaskGraphBuilder {
 
                 match task_location {
                     RenderTaskLocation::Unallocated { size } => {
-                        let task = &mut graph.tasks[task_id.index as usize];
-
                         let mut location = None;
+                        let task = &graph.tasks[task_id.index as usize];
                         let kind = task.kind.target_kind();
 
                         let can_use_shared_surface =
@@ -631,11 +720,7 @@ impl RenderTaskGraphBuilder {
                                 };
                                 DeviceIntSize::new(side, side)
                             } else {
-                                // Round up size here to avoid constant re-allocs during resizing
-                                DeviceIntSize::new(
-                                    (size.width + TEXTURE_DIMENSION_MASK) & !TEXTURE_DIMENSION_MASK,
-                                    (size.height + TEXTURE_DIMENSION_MASK) & !TEXTURE_DIMENSION_MASK,
-                                )
+                                rounded_up(size)
                             };
 
                             if surface_size.is_empty() {
@@ -649,6 +734,23 @@ impl RenderTaskGraphBuilder {
                                 RenderTargetKind::Color => ImageFormat::RGBA8,
                                 RenderTargetKind::Alpha => ImageFormat::R8,
                             };
+
+                            // Sanderling: without room for it, the task isn't drawn, and what would
+                            // have used it finds nothing there.
+                            if !fills_cache[task_id.index as usize] &&
+                                !resource_cache.has_room_for_render_target(
+                                    surface_size,
+                                    format,
+                                    max_surface_bytes,
+                                )
+                            {
+                                let tasks = &graph.tasks;
+                                let location = empty_surface
+                                    .get_or_insert_with(|| EmptySurface::new(tasks, resource_cache))
+                                    .location(size);
+                                graph.tasks[task_id.index as usize].location = location;
+                                continue;
+                            }
 
                             // Get render target of appropriate size and format from resource cache
                             let texture_id = resource_cache.get_or_create_render_target_from_pool(
@@ -703,7 +805,7 @@ impl RenderTaskGraphBuilder {
 
                         // By now, we must have allocated a surface and rect for this task, so assign it!
                         assert!(location.is_some());
-                        task.location = RenderTaskLocation::Dynamic {
+                        graph.tasks[task_id.index as usize].location = RenderTaskLocation::Dynamic {
                             texture_id: location.unwrap().0,
                             rect: DeviceIntRect::from_origin_and_size(location.unwrap().1, size),
                         };
@@ -719,6 +821,12 @@ impl RenderTaskGraphBuilder {
                             }
                             RenderTaskLocation::Dynamic { texture_id, rect, .. } => {
                                 assert_eq!(existing_size, rect.size());
+
+                                // Sanderling: what isn't drawn isn't drawn upon either.
+                                if empty_surface.as_ref().is_some_and(|e| e.texture_id == texture_id) {
+                                    graph.tasks[task_id.index as usize].location = parent_task_location;
+                                    continue;
+                                }
 
                                 let surface = self.active_surfaces.get_mut(&texture_id).unwrap();
                                 surface.pending_frees += 1;
@@ -766,6 +874,16 @@ impl RenderTaskGraphBuilder {
                 }
             }
 
+            // Sanderling: cleared once, in the first pass that needs it.
+            if let (false, Some(empty_surface)) = (had_empty_surface, &empty_surface) {
+                pass.sub_passes.push(empty_surface.sub_pass(memory));
+                #[cfg(test)]
+                {
+                    graph.surface_count += 1;
+                    graph.unique_surfaces.insert(empty_surface.texture_id);
+                }
+            }
+
             // Phase 2: For each child task whose free_after matches this pass,
             // decrement the pending_frees on its surface. When pending_frees
             // reaches 0, the surface can be returned to the pool.
@@ -779,6 +897,7 @@ impl RenderTaskGraphBuilder {
                         RenderTaskLocation::Existing { .. } => panic!("bug: must be allocated"),
                         RenderTaskLocation::Dynamic { texture_id, .. } => {
                             if child_task.free_after == PassId(pass_id) &&
+                               !empty_surface.as_ref().is_some_and(|e| e.texture_id == texture_id) &&
                                self.freed_tasks.insert(*child_id)
                             {
                                 let surface = self.active_surfaces.get_mut(&texture_id).unwrap();
@@ -802,6 +921,10 @@ impl RenderTaskGraphBuilder {
                 self.active_surfaces.remove(&texture_id).unwrap();
                 pass.textures_to_invalidate.push(texture_id);
             }
+        }
+
+        if let Some(empty_surface) = empty_surface {
+            resource_cache.return_render_target_to_pool(empty_surface.texture_id);
         }
 
         if !self.active_surfaces.is_empty() {
@@ -1325,11 +1448,21 @@ fn pc_target(
 #[cfg(test)]
 impl RenderTaskGraphBuilder {
     fn test_expect(
-        mut self,
+        self,
         pass_count: usize,
         total_surface_count: usize,
         unique_surfaces: &[(i32, i32, ImageFormat)],
     ) {
+        self.test_expect_within(usize::MAX, pass_count, total_surface_count, unique_surfaces);
+    }
+
+    fn test_expect_within(
+        mut self,
+        max_surface_bytes: usize,
+        pass_count: usize,
+        total_surface_count: usize,
+        unique_surfaces: &[(i32, i32, ImageFormat)],
+    ) -> RenderTaskGraph {
         use crate::{internal_types::FrameStamp, renderer::{GpuBufferBuilderF, GpuBufferBuilderI}};
         use api::{DocumentId, IdNamespace};
 
@@ -1343,13 +1476,14 @@ impl RenderTaskGraphBuilder {
             f32: GpuBufferBuilderF::new(&frame_memory, 0, FrameId::first()),
             i32: GpuBufferBuilderI::new(&frame_memory, 0, FrameId::first()),
         };
-        let g = self.end_frame(&mut rc, &mut gpu_buffers, &mut frame_memory.new_vec(), 2048, &frame_memory);
+        let g = self.end_frame(&mut rc, &mut gpu_buffers, &mut frame_memory.new_vec(), 2048, max_surface_bytes, &frame_memory);
         g.print();
 
         assert_eq!(g.passes.len(), pass_count);
         assert_eq!(g.surface_counts(), (total_surface_count, unique_surfaces.len()));
 
         rc.validate_surfaces(unique_surfaces);
+        g
     }
 }
 
@@ -1392,7 +1526,7 @@ fn fg_test_1() {
     gb.add_dependency(content, mix_blend_content);
 
     gb.test_expect(3, 1, &[
-        (2048, 2048, ImageFormat::RGBA8),
+        (512, 512, ImageFormat::RGBA8),
     ]);
 }
 
@@ -1412,7 +1546,7 @@ fn fg_test_3() {
     gb.add_dependency(pc_root, child_pic_1);
 
     gb.test_expect(2, 2, &[
-        (2048, 2048, ImageFormat::RGBA8),
+        (512, 512, ImageFormat::RGBA8),
         (3072, 3072, ImageFormat::RGBA8),
     ]);
 }
@@ -1435,8 +1569,8 @@ fn fg_test_4() {
     gb.add_dependency(child_pic_1, child_pic_2);
 
     gb.test_expect(4, 3, &[
-        (2048, 2048, ImageFormat::RGBA8),
-        (2048, 2048, ImageFormat::RGBA8),
+        (512, 512, ImageFormat::RGBA8),
+        (512, 512, ImageFormat::RGBA8),
     ]);
 }
 
@@ -1462,9 +1596,9 @@ fn fg_test_5() {
     gb.add_dependency(pc_root, child_pic_3);
 
     gb.test_expect(5, 4, &[
-        (2048, 2048, ImageFormat::RGBA8),
-        (2048, 2048, ImageFormat::RGBA8),
-        (2048, 2048, ImageFormat::RGBA8),
+        (512, 512, ImageFormat::RGBA8),
+        (512, 512, ImageFormat::RGBA8),
+        (512, 512, ImageFormat::RGBA8),
     ]);
 }
 
@@ -1484,7 +1618,7 @@ fn fg_test_6() {
     gb.add_dependency(pc_root_2, child_pic);
 
     gb.test_expect(2, 1, &[
-        (2048, 2048, ImageFormat::RGBA8),
+        (512, 512, ImageFormat::RGBA8),
     ]);
 }
 
@@ -1511,8 +1645,99 @@ fn fg_test_7() {
     gb.add_dependency(child2, child3);
 
     gb.test_expect(3, 3, &[
-        (2048, 2048, ImageFormat::RGBA8),
-        (2048, 2048, ImageFormat::RGBA8),
-        (2048, 2048, ImageFormat::RGBA8),
+        (512, 512, ImageFormat::RGBA8),
+        (512, 512, ImageFormat::RGBA8),
+        (512, 512, ImageFormat::RGBA8),
     ]);
+}
+
+/// The ids of all tasks that are drawn.
+#[cfg(test)]
+fn drawn(graph: &RenderTaskGraph) -> Vec<u32> {
+    let mut drawn: Vec<u32> = graph
+        .passes
+        .iter()
+        .flat_map(|pass| pass.sub_passes.iter())
+        .flat_map(|sub_pass| sub_pass.task_ids.iter().map(|id| id.index))
+        .collect();
+    drawn.sort();
+    drawn
+}
+
+#[test]
+fn layers_end_with_the_memory() {
+    const ONE: usize = 3072 * 3072 * 4;
+
+    // Ten large layers next to one another, with room for three.
+    let mut gb = RenderTaskGraphBuilder::new();
+    let root = gb.add().init(task_location(pc_target(0, 0, 0)));
+    for _ in 0 .. 10 {
+        let layer = gb.add().init(task_dynamic(3000));
+        gb.add_dependency(root, layer);
+    }
+    let graph = gb.test_expect_within(3 * ONE, 2, 4, &[
+        (3072, 3072, ImageFormat::RGBA8),
+        (3072, 3072, ImageFormat::RGBA8),
+        (3072, 3072, ImageFormat::RGBA8),
+        // The empty one.
+        (3072, 3072, ImageFormat::RGBA8),
+    ]);
+    assert_eq!(drawn(&graph), [0, 1, 2, 3]);
+
+    // The others all read the empty one, which is cleared once and nothing else.
+    let empty: Vec<_> = graph.passes.iter()
+        .flat_map(|pass| pass.sub_passes.iter())
+        .filter(|sub_pass| sub_pass.task_ids.is_empty())
+        .collect();
+    assert_eq!(empty.len(), 1);
+    let SubPassSurface::Dynamic { texture_id, used_rect, .. } = empty[0].surface else { panic!() };
+    assert_eq!(used_rect, DeviceIntRect::from_size(DeviceIntSize::new(3072, 3072)));
+    for task in &graph.tasks[4 ..] {
+        assert_eq!(task.get_texture_source(), TextureSource::TextureCache(texture_id, crate::internal_types::Swizzle::default()));
+        assert_eq!(task.get_target_rect(), DeviceIntRect::from_size(DeviceIntSize::new(3000, 3000)));
+    }
+
+    // Layers within one another take the surfaces of those that are done.
+    let mut gb = RenderTaskGraphBuilder::new();
+    let mut parent = gb.add().init(task_location(pc_target(0, 0, 0)));
+    for _ in 0 .. 10 {
+        let layer = gb.add().init(task_dynamic(3000));
+        gb.add_dependency(parent, layer);
+        parent = layer;
+    }
+    let graph = gb.test_expect_within(2 * ONE, 11, 10, &[
+        (3072, 3072, ImageFormat::RGBA8),
+        (3072, 3072, ImageFormat::RGBA8),
+    ]);
+    assert_eq!(drawn(&graph).len(), 11);
+}
+
+#[test]
+fn what_is_kept_for_other_pages_is_always_drawn() {
+    // A layer takes all there is, and a shadow goes into the texture cache.
+    let mut gb = RenderTaskGraphBuilder::new();
+    let root = gb.add().init(task_location(pc_target(0, 0, 0)));
+    for _ in 0 .. 2 {
+        let layer = gb.add().init(task_dynamic(3000));
+        gb.add_dependency(root, layer);
+    }
+    let shadow = gb.add().init(task_location(RenderTaskLocation::Static {
+        surface: StaticRenderTaskSurface::TextureCache {
+            texture: CacheTextureId(7),
+            target_kind: RenderTargetKind::Color,
+        },
+        rect: DeviceIntRect::from_size(DeviceIntSize::new(100, 100)),
+    }));
+    gb.add_dependency(root, shadow);
+    let blurred = gb.add().init(task_dynamic(100));
+    gb.add_dependency(shadow, blurred);
+    let shape = gb.add().init(task_dynamic(100));
+    gb.add_dependency(blurred, shape);
+
+    let graph = gb.test_expect_within(1, 4, 3, &[
+        (512, 512, ImageFormat::RGBA8),
+        (512, 512, ImageFormat::RGBA8),
+        (3072, 3072, ImageFormat::RGBA8),
+    ]);
+    assert_eq!(drawn(&graph), [0, 3, 4, 5]);
 }

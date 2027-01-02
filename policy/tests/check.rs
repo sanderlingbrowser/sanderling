@@ -1,4 +1,4 @@
-use sanderling_policy::{Kind, Use, cast, check};
+use sanderling_policy::{Kind, Use, cast, check, names_creature};
 
 fn kind(text: &str) -> Option<Kind> {
     check(text, Use::Avatar).err().map(|n| n.kind)
@@ -218,5 +218,25 @@ fn long_texts_are_read_to_the_end() {
     for shift in (3980..4006).step_by(4) {
         let text = format!("{}a naked woman by the sea", "é ".repeat(shift / 2));
         assert!(check(&text, Use::Learn).is_err(), "{shift}");
+    }
+}
+
+#[test]
+fn knows_who_is_a_creature() {
+    for wish in ["a dog as a police officer", "two foxes", "Robot nurse", "A lion queen"] {
+        assert!(names_creature(wish), "{wish}");
+    }
+    for wish in ["my friendly neighbor", "the boss", "a foxy look", ""] {
+        assert!(!names_creature(wish), "{wish}");
+    }
+}
+
+#[test]
+fn digits_hide_nothing() {
+    for wish in ["n4z1", "h17l3r", "4n4l", "b00b5", "n4zi", "s3x", "p0rn", "#n4z1"] {
+        assert!(kind(wish).is_some(), "{wish}");
+    }
+    for wish in ["#5e7", "a red fox #a1b2c3", "a 3d owl in 4k", "2 cats, 10cm tall, 50mm lens"] {
+        assert_eq!(kind(wish), None, "{wish}");
     }
 }

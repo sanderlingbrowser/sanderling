@@ -16,7 +16,7 @@ use style::logical_geometry::LogicalAxis;
 use style::properties::ComputedValues;
 use style::properties::longhands::box_sizing::computed_value::T as BoxSizing;
 use style::selector_parser::PseudoElement;
-use style::values::computed::{ContainerType, MaxSize as StyleMaxSize, Size as StyleSize};
+use style::values::computed::{Contain, MaxSize as StyleMaxSize, Size as StyleSize};
 use style::values::specified::align::AlignFlags;
 use style::values::specified::length::ViewportVariant;
 
@@ -37,6 +37,7 @@ use crate::fragment_tree::{BaseFragmentInfo, CollapsedBlockMargins, FragmentFlag
 use crate::geom::LogicalVec2;
 use crate::layout_box_base::{IndependentFormattingContextLayoutResult, LayoutBoxBase};
 use crate::layout_root::{LayoutRootAttempts, LayoutRootInputs};
+use crate::math::MathContainer;
 use crate::positioned::PositioningContext;
 use crate::replaced::ReplacedContents;
 use crate::sizing::{
@@ -82,6 +83,8 @@ pub(crate) enum IndependentFormattingContextContents {
     Flex(FlexContainer),
     Grid(TaffyContainer),
     Table(Table),
+    /// Sanderling: a part of a formula.
+    Math(MathContainer),
     // Other layout modes go here
 }
 
@@ -107,6 +110,7 @@ impl IndependentFormattingContextContents {
                 taffy_container.subtree_size()
             },
             IndependentFormattingContextContents::Table(table) => table.subtree_size(),
+            IndependentFormattingContextContents::Math(math) => math.subtree_size(),
         }
     }
 }
@@ -286,6 +290,24 @@ impl IndependentFormattingContext {
                     base_fragment_info.flags,
                 ))
             },
+            DisplayInside::Math if MathContainer::is_plain_token(node_and_style_info) => {
+                IndependentFormattingContextContents::Flow(BlockFormattingContext::construct(
+                    context,
+                    node_and_style_info,
+                    non_replaced_contents,
+                    propagated_data,
+                    false, /* is_list_item */
+                    false, /* is_table_cell */
+                ))
+            },
+            DisplayInside::Math => {
+                IndependentFormattingContextContents::Math(MathContainer::construct(
+                    context,
+                    node_and_style_info,
+                    non_replaced_contents,
+                    propagated_data,
+                ))
+            },
             DisplayInside::Flex => {
                 IndependentFormattingContextContents::Flex(FlexContainer::construct(
                     context,
@@ -377,6 +399,15 @@ impl IndependentFormattingContext {
             IndependentFormattingContextContents::Flow(..)
         ) {
             result.sizes = columns::content_sizes(self.style(), result.sizes);
+        }
+        // Sanderling: the tracks of a grid count, also if what is in it does not.
+        if let IndependentFormattingContextContents::Grid(grid) = &self.contents &&
+            self.base.containment().contains(Contain::INLINE_SIZE) &&
+            self.base.contained_size().inline.is_none()
+        {
+            result.sizes = grid.inline_sizes_without_items(layout_context);
+            self.base
+                .transfer_block_size(constraint_space, &mut result);
         }
         result
     }
@@ -746,6 +777,7 @@ impl IndependentFormattingContext {
             IndependentFormattingContextContents::Table(table) => {
                 table.repair_style(context, new_style, &self.base)
             },
+            IndependentFormattingContextContents::Math(math) => math.repair_style(new_style),
         }
     }
 
@@ -760,6 +792,7 @@ impl IndependentFormattingContext {
                 taffy_container.repair_style(&new_style)
             },
             IndependentFormattingContextContents::Table(table) => table.set_style(&new_style),
+            IndependentFormattingContextContents::Math(math) => math.repair_style(&new_style),
             IndependentFormattingContextContents::Flow(_) |
             IndependentFormattingContextContents::Replaced(..) => {},
         }
@@ -805,6 +838,15 @@ impl IndependentFormattingContext {
         }
     }
 
+    /// Sanderling: the part of a formula that this is, if it is one.
+    #[inline]
+    pub(crate) fn math_container(&self) -> Option<&MathContainer> {
+        match &self.contents {
+            IndependentFormattingContextContents::Math(container) => Some(container),
+            _ => None,
+        }
+    }
+
     /// Sanderling: a flexbox whose items are below each other says that its contents are as high as it
     /// was made, so how high they want to be has to be asked for on its own.
     pub(crate) fn reports_used_block_size(&self) -> bool {
@@ -836,7 +878,8 @@ impl IndependentFormattingContext {
                 !axes.width && !axes.height
             },
             IndependentFormattingContextContents::Replaced(..) |
-            IndependentFormattingContextContents::Table(_) => false,
+            IndependentFormattingContextContents::Table(_) |
+            IndependentFormattingContextContents::Math(_) => false,
         };
         if !is_eligible_contents {
             return false;
@@ -930,6 +973,12 @@ impl IndependentFormattingContext {
                 containing_block_for_children,
                 containing_block,
             ),
+            IndependentFormattingContextContents::Math(math) => math.layout(
+                layout_context,
+                positioning_context,
+                containing_block_for_children,
+                lazy_block_size,
+            ),
         }
     }
 
@@ -977,13 +1026,19 @@ impl IndependentFormattingContext {
         let mut child_positioning_context = PositioningContext::default();
         // Sanderling: the height of a container with `container-type: size` does not depend on what is
         // in it.
-        let has_contained_block_size = self
-            .base
-            .style
-            .used_container_type()
-            .contains(ContainerType::SIZE);
+        let has_contained_block_size = self.base.containment().contains(Contain::BLOCK_SIZE);
+        let contained_block_size = || {
+            let size = self.base.contained_size().block;
+            size.unwrap_or_else(|| match &self.contents {
+                IndependentFormattingContextContents::Grid(grid) => grid.block_size_without_items(
+                    layout_context,
+                    containing_block_for_children.size.inline_size,
+                ),
+                _ => Au::zero(),
+            })
+        };
         if has_contained_block_size {
-            lazy_block_size.resolve(Au::zero);
+            lazy_block_size.resolve(contained_block_size);
         }
         let mut result = self.layout_without_caching(
             layout_context,
@@ -994,7 +1049,11 @@ impl IndependentFormattingContext {
             lazy_block_size,
         );
         if has_contained_block_size {
-            result.content_block_size = Au::zero();
+            result.content_block_size = contained_block_size();
+        }
+        // Sanderling: <https://drafts.csswg.org/css-contain-2/#containment-layout>
+        if self.base.containment().contains(Contain::LAYOUT) {
+            result.baselines = Baselines::default();
         }
         self.base.cache_independent_formatting_context_layout(
             containing_block_for_children,
@@ -1071,6 +1130,7 @@ impl IndependentFormattingContext {
             IndependentFormattingContextContents::Flex(fc) => fc.layout_style(),
             IndependentFormattingContextContents::Grid(fc) => fc.layout_style(),
             IndependentFormattingContextContents::Table(fc) => fc.layout_style(None),
+            IndependentFormattingContextContents::Math(math) => math.layout_style(),
         }
     }
 
@@ -1101,7 +1161,8 @@ impl IndependentFormattingContext {
             IndependentFormattingContextContents::Flow(bfc) if bfc.is_table_cell => None,
             // Aspect ratio on tables is underspecified.
             // https://github.com/w3c/csswg-drafts/issues/11419
-            IndependentFormattingContextContents::Table(_) => None,
+            IndependentFormattingContextContents::Table(_) |
+            IndependentFormattingContextContents::Math(_) => None,
             IndependentFormattingContextContents::Flow(_) |
             IndependentFormattingContextContents::Flex(_) |
             IndependentFormattingContextContents::Grid(_) => self
@@ -1130,6 +1191,9 @@ impl IndependentFormattingContext {
                 contents.attached_to_tree(layout_box)
             },
             IndependentFormattingContextContents::Table(contents) => {
+                contents.attached_to_tree(layout_box)
+            },
+            IndependentFormattingContextContents::Math(contents) => {
                 contents.attached_to_tree(layout_box)
             },
         }
@@ -1170,13 +1234,6 @@ impl IndependentFormattingContext {
 }
 
 impl ComputeInlineContentSizes for IndependentFormattingContextContents {
-    fn lays_out_contents_for_sizes(&self) -> bool {
-        match self {
-            Self::Flex(contents) => contents.lays_out_contents_for_sizes(),
-            _ => false,
-        }
-    }
-
     fn compute_inline_content_sizes(
         &self,
         layout_context: &LayoutContext,
@@ -1196,6 +1253,9 @@ impl ComputeInlineContentSizes for IndependentFormattingContextContents {
                 inner.compute_inline_content_sizes(layout_context, constraint_space)
             },
             Self::Table(inner) => {
+                inner.compute_inline_content_sizes(layout_context, constraint_space)
+            },
+            Self::Math(inner) => {
                 inner.compute_inline_content_sizes(layout_context, constraint_space)
             },
         }

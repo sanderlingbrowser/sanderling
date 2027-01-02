@@ -12,6 +12,7 @@ interface SVGImageElement : SVGGraphicsElement {
   [SameObject] readonly attribute SVGAnimatedPreserveAspectRatio preserveAspectRatio;
   attribute DOMString? crossOrigin;
   attribute DOMString referrerPolicy;
+  Promise<undefined> decode();
 
   // From SVGURIReference.
   [SameObject] readonly attribute SVGAnimatedString href;

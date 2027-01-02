@@ -5,7 +5,7 @@
 // https://drafts.csswg.org/cssom/#the-cssstylesheet-interface
 [Exposed=Window]
 interface CSSStyleSheet : StyleSheet {
-  constructor(optional CSSStyleSheetInit options = {});
+  [Throws] constructor(optional CSSStyleSheetInit options = {});
 
   readonly attribute CSSRule? ownerRule;
   [Throws, SameObject] readonly attribute CSSRuleList cssRules;

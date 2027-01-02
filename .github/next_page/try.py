@@ -229,7 +229,8 @@ def try_all(is_posted):
         shown = wait_for("/shown/false/visible", limit=5)
         check("is shown by the click", shown)
         check("the beacon goes", wait_for("/beacon", limit=5))
-        check("was asked for once", len(every("/next")) == 1, str([line[2:4] for line in every("/next")]))
+        # Today's early fetch can come first, if the mouse is over the link before the model is sure.
+        check("the click asks for nothing", not every("/next", False), str([line[3] for line in every("/next")]))
         time.sleep(0.7)
         if not is_posted:
             back(browser.window)

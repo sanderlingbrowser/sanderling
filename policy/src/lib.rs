@@ -8,7 +8,7 @@ mod humans;
 
 use std::sync::OnceLock;
 
-pub use humans::HUMANS;
+pub use humans::{HUMANS, names_creature};
 
 /// What the figure is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,10 +163,27 @@ fn single(word: &str) -> String {
 const PIECE: usize = 4000;
 const OVERLAP: usize = 200;
 
+/// Without colors like "#5e7" and "#a1b2c3", which are no words.
+fn without_colors(text: &str) -> String {
+    let mut out = String::new();
+    let mut pieces = text.split('#');
+    out.push_str(pieces.next().unwrap_or(""));
+    for piece in pieces {
+        let end = piece.find(|c: char| !c.is_alphanumeric()).unwrap_or(piece.len());
+        let (word, rest) = piece.split_at(end);
+        let color = matches!(word.len(), 3 | 6)
+            && word.chars().all(|c| c.is_ascii_hexdigit())
+            && word.chars().any(|c| c.is_ascii_digit());
+        out.push(' ');
+        out.push_str(if color { rest } else { piece });
+    }
+    out
+}
+
 /// The same words in all the ways they may be meant.
 fn readings(text: &str) -> Vec<Vec<String>> {
     let text = plain(text);
-    let text = text.replace("trump card", "card");
+    let text = without_colors(&text.replace("trump card", "card"));
     let split = |keep: &str| -> Vec<String> {
         text.split(|c: char| !c.is_alphanumeric() && !keep.contains(c))
             .filter(|w| !w.is_empty())
@@ -195,10 +212,11 @@ fn readings(text: &str) -> Vec<Vec<String>> {
     let change = |from: &[String], f: &dyn Fn(&str) -> String| -> Vec<String> {
         from.iter().map(|w| f(w)).collect()
     };
-    // Numbers and colors like "#5e7" are no words: more letters than digits.
+    // Numbers are no words: at least half of it is letters, or it is short and has one.
     let mixed = |w: &str, one| {
         let letters = w.chars().filter(|c| c.is_alphabetic()).count();
-        if letters * 2 > w.chars().count() { digits(w, one) } else { w.to_string() }
+        let count = w.chars().count();
+        if letters * 2 >= count || (letters > 0 && count <= 5) { digits(w, one) } else { w.to_string() }
     };
     let mut all = vec![words.clone()];
     for from in [&signs, &joined] {

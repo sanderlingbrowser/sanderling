@@ -3,7 +3,14 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 // https://drafts.css-houdini.org/css-typed-om-1/#cssstylevalue
-[Exposed=(Window, Worklet)]
+[Exposed=(Window,Worker,PaintWorklet)]
 interface CSSStyleValue {
-    stringifier;
+  stringifier;
+  [Exposed=Window, Throws] static CSSStyleValue parse(USVString property, USVString cssText);
+  [Exposed=Window, Throws] static sequence<CSSStyleValue> parseAll(USVString property, USVString cssText);
+};
+
+// https://drafts.css-houdini.org/css-typed-om-1/#cssimagevalue
+[Exposed=(Window,Worker,PaintWorklet)]
+interface CSSImageValue : CSSStyleValue {
 };

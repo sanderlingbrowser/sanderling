@@ -23,6 +23,7 @@ use crate::container_queries::{children_await_layout, has_to_await_layout, note_
 use crate::context::LayoutContext;
 use crate::dom::{DOMLayoutData, NodeExt};
 use crate::layout_root::LayoutRoot;
+use crate::skipping::has_to_skip_contents;
 
 pub struct RecalcStyle<'a> {
     context: &'a LayoutContext<'a>,
@@ -278,7 +279,14 @@ where
     }
 
     fn leaves_out_children(&self, element: E, data: &ElementData) -> bool {
-        has_to_await_layout(element, data.styles.primary())
+        let style = data.styles.primary();
+        if has_to_skip_contents(element, style, self.context.may_skip_contents) {
+            self.context
+                .has_skipped_contents
+                .store(true, Ordering::Relaxed);
+            return true;
+        }
+        has_to_await_layout(element, style)
     }
 
     #[inline]

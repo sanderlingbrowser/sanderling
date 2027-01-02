@@ -71,6 +71,7 @@ use profile_traits::time::TimerMetadataFrameType;
 use profile_traits::{generic_channel as profile_generic_channel, path};
 use regex::bytes::Regex;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use script_bindings::trace::RootedTraceableBox;
 use script_bindings::callback::{RootedCallback, ThisReflector};
 use script_bindings::cell::{DomRefCell, Ref, RefMut};
 use script_bindings::domstring::TracedDOMString;
@@ -121,7 +122,7 @@ use crate::dom::bindings::callback::{ExceptionHandling, TracedCallback};
 use crate::dom::bindings::codegen::Bindings::AnimationFrameProviderBinding::FrameRequestCallback;
 use crate::dom::bindings::codegen::Bindings::BeforeUnloadEventBinding::BeforeUnloadEvent_Binding::BeforeUnloadEventMethods;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
-    CaretPositionFromPointOptions, DocumentMethods, DocumentReadyState, DocumentVisibilityState, ElementCreationOptions,
+    CaretPositionFromPointOptions, DocumentMethods, DocumentReadyState, DocumentVisibilityState,
     NamedPropertyValue,
 };
 use crate::dom::bindings::codegen::Bindings::ElementBinding::ScrollLogicalPosition;
@@ -145,7 +146,8 @@ use crate::dom::bindings::codegen::Bindings::WindowBinding::{ScrollBehavior, Win
 use crate::dom::bindings::codegen::Bindings::XPathEvaluatorBinding::XPathEvaluatorMethods;
 use crate::dom::bindings::codegen::Bindings::XPathNSResolverBinding::XPathNSResolver;
 use crate::dom::bindings::codegen::UnionTypes::{
-    BooleanOrImportNodeOptions, NodeOrString, StringOrElementCreationOptions, TrustedHTMLOrString,
+    BooleanOrImportNodeOptions, NodeOrString, ParseHTMLUnsafeOptionsOrTrustedHTMLParserOptions,
+    StringOrElementCreationOptions, TrustedHTMLOrString,
     ViewTransitionUpdateCallbackOrStartViewTransitionOptions,
 };
 use crate::dom::bindings::domname::{
@@ -161,15 +163,17 @@ use crate::dom::bindings::root::{
 };
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::bindings::trace::{HashMapTracedValues, NoTrace};
-use crate::dom::bindings::weakref::DOMTracker;
-use crate::dom::bindings::xmlname::matches_name_production;
+use crate::dom::bindings::weakref::{DOMTracker, WeakRef, WeakRefVec};
 use crate::dom::cdatasection::CDATASection;
 use crate::dom::comment::Comment;
 use crate::dom::compositionevent::CompositionEvent;
 use crate::dom::css::cssstylesheet::CSSStyleSheet;
 use crate::dom::css::fontfaceset::FontFaceSet;
 use crate::dom::css::stylesheetlist::{StyleSheetList, StyleSheetListOwner};
-use crate::dom::customelementregistry::{CustomElementReactionStack, CustomElementRegistry};
+use crate::dom::customelementregistry::{
+    CustomElementReactionStack, CustomElementRegistry, RegistryState,
+};
+use crate::dom::element::create::create_element_for;
 use crate::dom::customevent::CustomEvent;
 use crate::dom::document::accessibility_data::AccessibilityData;
 use crate::dom::document::animation_manager::AnimationManager;
@@ -202,6 +206,7 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::hashchangeevent::HashChangeEvent;
 use crate::dom::history::History;
 use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
+use crate::dom::htmlstreamparser::{HTMLStreamParser, parse_sanitized_document};
 use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
 use crate::dom::html::htmlareaelement::HTMLAreaElement;
 use crate::dom::html::htmlbaseelement::HTMLBaseElement;
@@ -214,6 +219,7 @@ use crate::dom::html::htmlheadelement::HTMLHeadElement;
 use crate::dom::html::htmlhtmlelement::HTMLHtmlElement;
 use crate::dom::html::htmliframeelement::HTMLIFrameElement;
 use crate::dom::html::htmlimageelement::HTMLImageElement;
+use crate::dom::html::htmlobjectelement::HTMLObjectElement;
 use crate::dom::html::htmlmediaelement::HTMLMediaElement;
 use crate::dom::wakelock::wakelocksentinel::WakeLockSentinel;
 use crate::dom::html::htmlscriptelement::{HTMLScriptElement, ScriptResult, TracedScriptResult};
@@ -256,6 +262,7 @@ use crate::dom::textevent::TextEvent;
 use crate::dom::touchevent::TouchEvent as DomTouchEvent;
 use crate::dom::touchlist::TouchList;
 use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
+use crate::dom::trustedtypes::trustedhtmlparseroptions::UnvettedParserOptions;
 use crate::dom::types::{HTMLCanvasElement, VisibilityStateEntry};
 use crate::dom::uievent::UIEvent;
 use crate::dom::navigationactivation::NavigationActivation;
@@ -494,6 +501,16 @@ pub(crate) struct NavigationTiming {
     pub(crate) top_level_dom_complete: Cell<Option<CrossProcessInstant>>,
 }
 
+/// Added for Sanderling: how far a page that is loading has come with the fragment of its address.
+#[derive(Clone, Copy, Default, MallocSizeOf, PartialEq)]
+enum FragmentScroll {
+    #[default]
+    Waiting,
+    /// It was scrolled to here.
+    At(f32, f32),
+    Done,
+}
+
 /// <https://dom.spec.whatwg.org/#document>
 #[dom_struct]
 pub(crate) struct Document {
@@ -713,6 +730,10 @@ pub(crate) struct Document {
     /// Sanderling: the scripts in inline `<svg>` elements that the parser has read to their end,
     /// and that have not run yet.
     finished_svg_scripts: DomRefCell<Vec<Dom<SVGScriptElement>>>,
+    /// Sanderling: the open streams of `streamHTML()` and its relatives, which end with this.
+    #[no_trace]
+    html_streams: DomRefCell<WeakRefVec<HTMLStreamParser>>,
+    is_destroyed: Cell<bool>,
     /// Whether or not animated images need to have their contents updated.
     has_pending_animated_image_update: Cell<bool>,
     /// <https://w3c.github.io/slection-api/#dfn-selection>
@@ -761,6 +782,8 @@ pub(crate) struct Document {
     is_initial_about_blank: Cell<bool>,
     /// <https://dom.spec.whatwg.org/#document-allow-declarative-shadow-roots>
     allow_declarative_shadow_roots: Cell<bool>,
+    /// Sanderling: whether this is only there for the parser to put a fragment in.
+    is_for_parsed_fragment: Cell<bool>,
     /// <https://w3c.github.io/webappsec-upgrade-insecure-requests/#insecure-requests-policy>
     #[no_trace]
     inherited_insecure_requests_policy: Cell<Option<InsecureRequestsPolicy>>,
@@ -992,6 +1015,9 @@ pub(crate) struct Document {
     is_edited: Cell<bool>,
     /// Added for Sanderling: how far to scroll once it is loaded, if the user has come back to it.
     scroll_to: Cell<Option<(f32, f32)>>,
+    /// Added for Sanderling.
+    #[no_trace]
+    fragment_scroll: Cell<FragmentScroll>,
 
     /// A vector of weak references to Range instances that are live on
     /// this document.
@@ -1969,6 +1995,78 @@ impl Document {
 
     /// <https://html.spec.whatwg.org/multipage/#scroll-to-the-fragment-identifier>
     pub(crate) fn scroll_to_the_fragment(&self, cx: &mut JSContext, fragment: &str) {
+        self.scroll_to_the_fragment_with(cx, fragment, ScrollBehavior::Auto);
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#try-to-scroll-to-the-fragment>
+    ///
+    /// Sanderling: as soon as the element is there, and again while what loads moves it, until the
+    /// user or a script scrolls. Servo did it once, after all pictures were there. `is_last` is for
+    /// the last time, just before the `load` event.
+    pub(crate) fn scroll_to_the_fragment_while_loading(&self, cx: &mut JSContext, is_last: bool) {
+        let state = self.fragment_scroll.get();
+        if state == FragmentScroll::Done {
+            return;
+        }
+        let url = self.url();
+        let Some(fragment) = url.fragment() else {
+            if is_last {
+                self.fragment_scroll.set(FragmentScroll::Done);
+            }
+            return;
+        };
+        if is_last {
+            self.fragment_scroll.set(FragmentScroll::Done);
+        }
+        // Where the user has left the page is more.
+        if self.scroll_to.get().is_some() {
+            return;
+        }
+        let part = self.select_indicated_part(cx, fragment);
+        if part.is_none() && !is_last {
+            return;
+        }
+        let window = DomRoot::from_ref(self.window());
+        let now = window.scroll_offset(cx);
+        match state {
+            FragmentScroll::Waiting if now == Default::default() => {
+                self.scroll_to_the_fragment_with(cx, fragment, ScrollBehavior::Instant);
+            },
+            FragmentScroll::At(x, y) if (now.x, now.y) == (x, y) => {
+                if let Some(target) = part.as_deref().and_then(|part| part.downcast::<Element>()) {
+                    Self::scroll_to_start_of(cx, target, ScrollBehavior::Instant);
+                }
+            },
+            _ => {
+                let target = part.as_deref().and_then(|part| part.downcast::<Element>());
+                self.set_target_element(cx.no_gc(), target);
+                self.fragment_scroll.set(FragmentScroll::Done);
+                return;
+            },
+        }
+        if !is_last {
+            let now = window.scroll_offset(cx);
+            self.fragment_scroll.set(FragmentScroll::At(now.x, now.y));
+        }
+    }
+
+    fn scroll_to_start_of(cx: &mut JSContext, target: &Element, behavior: ScrollBehavior) {
+        target.scroll_into_view_with_options(
+            cx,
+            behavior,
+            ScrollAxisState::new_always_scroll_position(ScrollLogicalPosition::Start),
+            ScrollAxisState::new_always_scroll_position(ScrollLogicalPosition::Nearest),
+            None,
+            None,
+        );
+    }
+
+    fn scroll_to_the_fragment_with(
+        &self,
+        cx: &mut JSContext,
+        fragment: &str,
+        behavior: ScrollBehavior,
+    ) {
         // Step 1. If document's indicated part is null, then set document's target element to null.
         //
         // > For an HTML document document, its indicated part is the result of
@@ -2000,14 +2098,7 @@ impl Document {
         // Step 3.4. Run the ancestor revealing algorithm on target.
         Self::reveal_ancestors(cx, target.upcast());
         // Step 3.5. Scroll target into view, with behavior set to "auto", block set to "start", and inline set to "nearest". [CSSOMVIEW]
-        target.scroll_into_view_with_options(
-            cx,
-            ScrollBehavior::Auto,
-            ScrollAxisState::new_always_scroll_position(ScrollLogicalPosition::Start),
-            ScrollAxisState::new_always_scroll_position(ScrollLogicalPosition::Nearest),
-            None,
-            None,
-        );
+        Self::scroll_to_start_of(cx, target, behavior);
 
         // Step 3.6. Run the focusing steps for target, with the Document's viewport as the fallback
         // target.
@@ -3296,6 +3387,8 @@ impl Document {
                     return;
                 }
 
+                document.scroll_to_the_fragment_while_loading(cx, true);
+
                 // Step 9.4. Set the Document's load timing info's load event start time to the current high resolution time given window.
                 update_with_current_instant(&document.navigation_timing.load_event_start);
 
@@ -3348,7 +3441,7 @@ impl Document {
                 );
                 let page_show_event = page_show_event.upcast::<Event>();
                 page_show_event.set_trusted(true);
-                page_show_event.fire(cx, window.upcast());
+                window.dispatch_event_with_target_override(cx, page_show_event);
 
                 // Step 9.12. Completely finish loading the Document.
                 document.completely_finish_loading();
@@ -3356,9 +3449,13 @@ impl Document {
                 // Step 9.13. Queue the navigation timing entry for the Document.
                 document.global().performance(cx).queue_navigation_entry();
 
-                if document.return_to_scroll_position(cx, true) {
-                    // The user was there last, and not at the fragment.
-                } else if let Some(fragment) = document.url().fragment() {
+                // If there was one, the user was there last, and not at the fragment.
+                if !document.return_to_scroll_position(cx, true) &&
+                    document.target_element.get().is_none() &&
+                    window.scroll_offset(cx) == Default::default() &&
+                    let Some(fragment) = document.url().fragment()
+                {
+                    // Scripts may have added it only now.
                     document.scroll_to_the_fragment(cx, fragment);
                 }
             }));
@@ -3586,6 +3683,7 @@ impl Document {
                 recording::moment(Kind::Moment, || "DOMContentLoaded".into());
                 document.upcast::<EventTarget>().fire_bubbling_event(cx, atom!("DOMContentLoaded"));
                 document.return_to_scroll_position(cx, false);
+                document.scroll_to_the_fragment_while_loading(cx, false);
                 // Sanderling: content scripts for `document_end`, then those for `document_idle`.
                 let window = DomRoot::from_ref(document.window());
                 window.run_user_scripts(cx, UserScriptRunAt::DocumentEnd);
@@ -3728,6 +3826,16 @@ impl Document {
     /// <https://html.spec.whatwg.org/multipage/#destroy-a-document>
     pub(crate) fn destroy(&self, cx: &mut JSContext) {
         let exited_window = self.window();
+        self.is_destroyed.set(true);
+        let streams: Vec<_> = self
+            .html_streams
+            .borrow()
+            .iter()
+            .filter_map(WeakRef::root)
+            .collect();
+        for stream in streams {
+            stream.destroy(cx);
+        }
         // Step 2. Abort document.
         self.abort(cx, AbortReason::Destroy);
         // Step 3. Set document's salvageable state to false.
@@ -4115,6 +4223,58 @@ impl Document {
             .set_custom_element_registry(Some(registry));
     }
 
+    /// Sanderling: the same for scripts. Windows make theirs when it is first asked for.
+    pub(crate) fn registry_for_script(
+        &self,
+        cx: &mut JSContext,
+    ) -> Option<DomRoot<CustomElementRegistry>> {
+        if self.has_browsing_context && *self.window.Document() == *self {
+            return Some(self.window.CustomElements(cx));
+        }
+        self.custom_element_registry()
+    }
+
+    /// Sanderling: whether the effective global registry is not null, for scripts.
+    pub(crate) fn has_global_registry(&self) -> bool {
+        match self.custom_element_registry() {
+            Some(registry) => !registry.is_scoped(),
+            None => self.has_browsing_context,
+        }
+    }
+
+    /// Sanderling: what new elements and shadow roots in this get.
+    pub(crate) fn registry_state(&self) -> RegistryState {
+        match self.custom_element_registry() {
+            Some(registry) if registry.is_scoped() => RegistryState::Scoped(registry),
+            _ => RegistryState::OfDocument,
+        }
+    }
+
+    /// Sanderling: reads the option `customElementRegistry` of the methods that take one. The
+    /// outer `Option` is None if it is not given.
+    pub(crate) fn registry_from_option(
+        &self,
+        registry: &Option<Option<Dom<CustomElementRegistry>>>,
+    ) -> Fallible<Option<RegistryState>> {
+        match registry {
+            None => Ok(None),
+            Some(None) => Ok(Some(RegistryState::Null { kept: false })),
+            Some(Some(registry)) if registry.is_scoped() => {
+                Ok(Some(RegistryState::Scoped(registry.as_rooted())))
+            },
+            Some(Some(registry))
+                if self
+                    .custom_element_registry()
+                    .is_some_and(|own| *own == **registry) =>
+            {
+                Ok(Some(RegistryState::OfDocument))
+            },
+            _ => Err(Error::NotSupported(Some(
+                "The customElementRegistry is neither scoped nor that of the document".into(),
+            ))),
+        }
+    }
+
     /// <https://dom.spec.whatwg.org/#effective-global-custom-element-registry>
     pub(crate) fn effective_global_custom_element_registry(
         &self,
@@ -4200,6 +4360,22 @@ impl Document {
     /// Sanderling: an inline `<svg>` has a new image, and nothing else may have changed.
     pub(crate) fn set_has_redrawn_inline_svg(&self, value: bool) {
         self.has_redrawn_inline_svg.set(value);
+    }
+
+    pub(crate) fn is_destroyed(&self) -> bool {
+        self.is_destroyed.get()
+    }
+
+    pub(crate) fn add_html_stream(&self, parser: &HTMLStreamParser) {
+        let mut streams = self.html_streams.borrow_mut();
+        streams.retain_alive();
+        streams.push(WeakRef::new(parser));
+    }
+
+    pub(crate) fn remove_html_stream(&self, parser: &HTMLStreamParser) {
+        self.html_streams
+            .borrow_mut()
+            .retain(|other| other.root().is_some_and(|other| *other != *parser));
     }
 
     pub(crate) fn add_finished_svg_script(&self, script: &SVGScriptElement) {
@@ -5465,6 +5641,7 @@ impl Document {
             has_protected_film: Default::default(),
             is_edited: Cell::default(),
             scroll_to: Cell::default(),
+            fragment_scroll: Cell::default(),
             appropriate_template_contents_owner_document: Default::default(),
             pending_restyles: DomRefCell::new(FxHashMap::default()),
             late_shadow_trees: Default::default(),
@@ -5505,6 +5682,8 @@ impl Document {
             undrawn_inline_svgs: Default::default(),
             sized_inline_svgs: Default::default(),
             finished_svg_scripts: Default::default(),
+            html_streams: DomRefCell::new(WeakRefVec::new()),
+            is_destroyed: Cell::new(false),
             has_pending_animated_image_update: Cell::new(false),
             selection: MutNullableDom::new(None),
             timeline: Dom::from_ref(timeline),
@@ -5524,6 +5703,7 @@ impl Document {
             status_code,
             is_initial_about_blank: Cell::new(is_initial_about_blank),
             allow_declarative_shadow_roots: Cell::new(allow_declarative_shadow_roots),
+            is_for_parsed_fragment: Cell::new(false),
             inherited_insecure_requests_policy: Cell::new(inherited_insecure_requests_policy),
             has_trustworthy_ancestor_origin: Cell::new(has_trustworthy_ancestor_origin),
             intersection_observer_task_queued: Cell::new(false),
@@ -6257,7 +6437,7 @@ impl Document {
             .set(self.ignore_opens_during_unload_counter.get() - 1);
     }
 
-    fn reset_form_owner_for_listeners(&self, cx: &mut JSContext, id: &Atom) {
+    pub(crate) fn reset_form_owner_for_listeners(&self, cx: &mut JSContext, id: &Atom) {
         let map = self.form_id_listener_map.borrow();
         if let Some(listeners) = map.get(id) {
             for listener in listeners {
@@ -6318,6 +6498,14 @@ impl Document {
 
     pub(crate) fn stylesheet_count(&self) -> usize {
         self.stylesheets.borrow().len()
+    }
+
+    pub(crate) fn stylesheets_of_elements(&self) -> usize {
+        let stylesheets = self.stylesheets.borrow();
+        (0..stylesheets.len())
+            .filter_map(|index| stylesheets.get(Origin::Author, index))
+            .take_while(|sheet| !sheet.owner.is_constructed())
+            .count()
     }
 
     pub(crate) fn stylesheet_at(
@@ -6863,6 +7051,14 @@ impl Document {
         self.allow_declarative_shadow_roots.get()
     }
 
+    pub(crate) fn is_for_parsed_fragment(&self) -> bool {
+        self.is_for_parsed_fragment.get()
+    }
+
+    pub(crate) fn set_is_for_parsed_fragment(&self) {
+        self.is_for_parsed_fragment.set(true);
+    }
+
     pub(crate) fn has_trustworthy_ancestor_origin(&self) -> bool {
         self.has_trustworthy_ancestor_origin.get()
     }
@@ -7138,11 +7334,8 @@ impl Document {
     }
 
     pub(crate) fn create_element(&self, cx: &mut JSContext, name: &str) -> DomRoot<Element> {
-        let element_options =
-            StringOrElementCreationOptions::ElementCreationOptions(ElementCreationOptions {
-                is: None,
-            });
-        self.CreateElement(cx, name.into(), element_options)
+        let options = StringOrElementCreationOptions::String(DOMString::new());
+        self.CreateElement(cx, name.into(), options)
             .expect("Must always be able to create element")
     }
 
@@ -7403,12 +7596,13 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         cx: &mut JSContext,
         window: &Window,
         s: TrustedHTMLOrString,
-        options: &SetHTMLUnsafeOptions,
+        options: ParseHTMLUnsafeOptionsOrTrustedHTMLParserOptions,
     ) -> Fallible<DomRoot<Self>> {
         // Step 1. Let compliantHTML be the result of invoking the
         // Get Trusted Type compliant string algorithm with TrustedHTML, the current global object,
         // html, "Document parseHTMLUnsafe", and "script".
-        let compliant_html = TrustedHTML::get_trusted_type_compliant_string(
+        // Sanderling: and the same for the options.
+        let (compliant_html, options) = UnvettedParserOptions::from(options).vet_with_html(
             cx,
             window.as_global_scope(),
             s,
@@ -7447,15 +7641,13 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
             doc.pipeline_id(),
             doc.image_cache(),
         );
-        // Step 4. Parse HTML from string given document and compliantHTML.
-        ServoParser::parse_html_document(cx, &document, Some(compliant_html), url, None, None);
-
-        // Step 5. Let sanitizer be the result of calling get a sanitizer instance from options with
-        // options and false.
-        let sanitizer = Sanitizer::get_sanitizer_instance_from_options(cx, window, options, false)?;
-
-        // Step 6. Call sanitize on document with sanitizer and false.
-        sanitizer.sanitize(cx, document.upcast(), false)?;
+        // Steps 4 to 6.
+        // Sanderling: a sanitizer needs the parser of streams, others are fastest with this one.
+        if options.sanitizer.is_some() {
+            parse_sanitized_document(cx, window, &document, compliant_html, &options, false)?;
+        } else {
+            ServoParser::parse_html_document(cx, &document, Some(compliant_html), url, None, None);
+        }
 
         // Step 7. Return document.
         document.update_the_current_document_readiness(cx, DocumentReadyState::Complete);
@@ -7471,7 +7663,6 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     ) -> Fallible<DomRoot<Document>> {
         // Step 1. Let document be a new Document, whose content type is "text/html".
         // Step 2. Set document's allow declarative shadow roots to true.
-        let url = window.get_url();
         let doc = window.Document();
         let loader = DocumentLoader::new(&doc.loader());
         let content_type = "text/html"
@@ -7501,15 +7692,9 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
             doc.image_cache(),
         );
 
-        // Step 3. Parse HTML from a string given document and html.
-        ServoParser::parse_html_document(cx, &document, Some(html), url, None, None);
-
-        // Step 4. Let sanitizer be the result of calling get a sanitizer instance from options with
-        // options and true.
-        let sanitizer = Sanitizer::get_sanitizer_instance_from_options(cx, window, options, true)?;
-
-        // Step 5. Call sanitize on document with sanitizer and true.
-        sanitizer.sanitize(cx, document.upcast(), true)?;
+        // Steps 3 to 5.
+        parse_sanitized_document(cx, window, &document, html, &options.into(), true)?;
+        document.update_the_current_document_readiness(cx, DocumentReadyState::Complete);
 
         // Step 6. Return document.
         Ok(document)
@@ -7543,8 +7728,11 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     }
 
     /// <https://dom.spec.whatwg.org/#dom-documentorshadowroot-customelementregistry>
-    fn GetCustomElementRegistry(&self) -> Option<DomRoot<CustomElementRegistry>> {
-        self.custom_element_registry()
+    fn GetCustomElementRegistry(
+        &self,
+        cx: &mut JSContext,
+    ) -> Option<DomRoot<CustomElementRegistry>> {
+        self.registry_for_script(cx)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#designMode>
@@ -7721,6 +7909,11 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         self.upcast::<Node>().child_elements().next()
     }
 
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__Document__rootElement>
+    fn GetRootElement(&self) -> Option<DomRoot<SVGSVGElement>> {
+        self.GetDocumentElement().and_then(DomRoot::downcast)
+    }
+
     /// <https://dom.spec.whatwg.org/#dom-document-getelementsbytagname>
     fn GetElementsByTagName(
         &self,
@@ -7824,13 +8017,14 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         };
         let name = QualName::new(None, ns, LocalName::from(local_name));
 
-        let is = match options {
-            StringOrElementCreationOptions::String(_) => None,
-            StringOrElementCreationOptions::ElementCreationOptions(options) => {
-                options.is.as_ref().map(LocalName::from)
-            },
+        let (is, registry) = match options {
+            StringOrElementCreationOptions::String(_) => (None, None),
+            StringOrElementCreationOptions::ElementCreationOptions(options) => (
+                options.is.as_ref().map(LocalName::from),
+                self.registry_from_option(&options.customElementRegistry)?,
+            ),
         };
-        Ok(Element::create(
+        Ok(create_element_for(
             cx,
             name,
             is,
@@ -7838,6 +8032,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
             ElementCreator::ScriptCreated,
             CustomElementCreationMode::Synchronous,
             None,
+            registry,
         ))
     }
 
@@ -7858,15 +8053,16 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         // Step 2. Let is be null.
         // Step 3. If options is a dictionary and options["is"] exists, then set is to it.
         let name = QualName::new(prefix, namespace, local_name);
-        let is = match options {
-            StringOrElementCreationOptions::String(_) => None,
-            StringOrElementCreationOptions::ElementCreationOptions(options) => {
-                options.is.as_ref().map(LocalName::from)
-            },
+        let (is, registry) = match options {
+            StringOrElementCreationOptions::String(_) => (None, None),
+            StringOrElementCreationOptions::ElementCreationOptions(options) => (
+                options.is.as_ref().map(LocalName::from),
+                self.registry_from_option(&options.customElementRegistry)?,
+            ),
         };
 
         // Step 4. Return the result of creating an element given document, localName, namespace, prefix, is, and true.
-        Ok(Element::create(
+        Ok(create_element_for(
             cx,
             name,
             is,
@@ -7874,6 +8070,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
             ElementCreator::ScriptCreated,
             CustomElementCreationMode::Synchronous,
             None,
+            registry,
         ))
     }
 
@@ -7981,22 +8178,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         target: DOMString,
         data: DOMString,
     ) -> Fallible<DomRoot<ProcessingInstruction>> {
-        // Step 1. If target does not match the Name production, then throw an "InvalidCharacterError" DOMException.
-        if !matches_name_production(&target.str()) {
-            return Err(Error::InvalidCharacter(Some(
-                "Target name provided is invalid".into(),
-            )));
-        }
-
-        // Step 2. If data contains the string "?>", then throw an "InvalidCharacterError" DOMException.
-        if data.contains("?>") {
-            return Err(Error::InvalidCharacter(Some(
-                "Processing instruction's data cannot contain `>?`".into(),
-            )));
-        }
-
-        // Step 3.
-        Ok(ProcessingInstruction::new(cx, target, data, self))
+        ProcessingInstruction::create(cx, target, data, self, None)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-document-importnode>
@@ -8040,12 +8222,14 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         };
         // Step 6. If registry is null, then set registry to the
         // result of looking up a custom element registry given this.
-        let registry = registry
-            .or_else(|| CustomElementRegistry::lookup_a_custom_element_registry(self.upcast()));
+        let registry = match registry {
+            Some(registry) if registry.is_scoped() => RegistryState::Scoped(registry),
+            _ => self.registry_state(),
+        };
 
         // Step 7. Return the result of cloning a node given node with
         // document set to this, subtree set to subtree, and fallbackRegistry set to registry.
-        Ok(Node::clone(cx, node, Some(self), subtree, registry))
+        Ok(Node::clone(cx, node, Some(self), subtree, &registry))
     }
 
     /// <https://dom.spec.whatwg.org/#dom-document-adoptnode>
@@ -8755,9 +8939,14 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
                         name == *self.name ||
                             !name.is_empty() && elem.get_id().as_ref() == Some(&self.name)
                     }),
-                    // TODO handle <embed> and <object>; these depend on whether the element is
-                    // “exposed”, a concept that doesn’t fully make sense until embed/object
-                    // behaviour is actually implemented
+                    // Sanderling: <embed> and <object>, wherever they are.
+                    HTMLElementTypeId::HTMLEmbedElement => {
+                        elem.get_name().as_ref() == Some(&self.name)
+                    },
+                    HTMLElementTypeId::HTMLObjectElement => {
+                        elem.get_name().as_ref() == Some(&self.name) ||
+                            elem.get_id().as_ref() == Some(&self.name)
+                    },
                     _ => false,
                 }
             }
@@ -9438,16 +9627,16 @@ impl AnimationFrameCallback {
 
 #[derive(Default, JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
-struct PendingInOrderScriptVec {
+pub(crate) struct PendingInOrderScriptVec {
     scripts: DomRefCell<VecDeque<PendingScript>>,
 }
 
 impl PendingInOrderScriptVec {
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.scripts.borrow().is_empty()
     }
 
-    fn push(&self, element: &HTMLScriptElement) {
+    pub(crate) fn push(&self, element: &HTMLScriptElement) {
         self.scripts
             .borrow_mut()
             .push_back(PendingScript::new(element));
@@ -9462,7 +9651,25 @@ impl PendingInOrderScriptVec {
         entry.loaded(result);
     }
 
-    fn take_next_ready_to_be_executed(&self) -> Option<(DomRoot<HTMLScriptElement>, ScriptResult)> {
+    /// Sanderling: for a list that can have been emptied since.
+    pub(crate) fn loaded_if_there(&self, element: &HTMLScriptElement, result: ScriptResult) {
+        let mut scripts = self.scripts.borrow_mut();
+        if let Some(entry) = scripts.iter_mut().find(|entry| &*entry.element == element) {
+            entry.loaded(result);
+        }
+    }
+
+    pub(crate) fn take_all(&self) -> Vec<DomRoot<HTMLScriptElement>> {
+        let scripts = self.scripts.take();
+        scripts
+            .iter()
+            .map(|script| script.element.as_rooted())
+            .collect()
+    }
+
+    pub(crate) fn take_next_ready_to_be_executed(
+        &self,
+    ) -> Option<(DomRoot<HTMLScriptElement>, ScriptResult)> {
         let mut scripts = self.scripts.borrow_mut();
         let pair = scripts.front_mut()?.take_result()?;
         scripts.pop_front();
@@ -9514,21 +9721,19 @@ fn is_named_element_with_name_attribute(elem: &Element) -> bool {
         _ => return false,
     };
     match type_ {
+        // Sanderling: also <embed> and <object>, wherever they are.
+        HTMLElementTypeId::HTMLEmbedElement |
         HTMLElementTypeId::HTMLFormElement |
         HTMLElementTypeId::HTMLIFrameElement |
-        HTMLElementTypeId::HTMLImageElement => true,
-        // TODO handle <embed> and <object>; these depend on whether the element is
-        // “exposed”, a concept that doesn’t fully make sense until embed/object
-        // behaviour is actually implemented
+        HTMLElementTypeId::HTMLImageElement |
+        HTMLElementTypeId::HTMLObjectElement => true,
         _ => false,
     }
 }
 
 fn is_named_element_with_id_attribute(elem: &Element) -> bool {
-    // TODO handle <embed> and <object>; these depend on whether the element is
-    // “exposed”, a concept that doesn’t fully make sense until embed/object
-    // behaviour is actually implemented
-    elem.is::<HTMLImageElement>() && elem.get_name().is_some_and(|name| !name.is_empty())
+    elem.is::<HTMLObjectElement>() ||
+        elem.is::<HTMLImageElement>() && elem.get_name().is_some_and(|name| !name.is_empty())
 }
 
 impl DocumentHelpers for Document {

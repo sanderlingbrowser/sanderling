@@ -31,6 +31,8 @@ use crate::event_loop::script_thread::ScriptThread;
 thread_local! {
     /// Sanderling: whether a page of this thread has ever made an observer.
     static ANY_OBSERVER: Cell<bool> = const { Cell::new(false) };
+    /// Sanderling: how many observers this thread has made.
+    static OBSERVERS_MADE: Cell<u64> = const { Cell::new(0) };
 }
 
 #[dom_struct]
@@ -39,6 +41,13 @@ pub(crate) struct MutationObserver {
     callback: TracedCallback<MutationCallback>,
     record_queue: DomRefCell<Vec<Dom<MutationRecord>>>,
     node_list: DomRefCell<Vec<Dom<Node>>>,
+    /// Sanderling: the nodes that were removed from observed trees and are observed until the
+    /// observers are told of it.
+    transient_nodes: DomRefCell<Vec<Dom<Node>>>,
+    /// Sanderling: which one it is, as observers are told in the order in which they were made.
+    number: u64,
+    /// Sanderling: whether it is in the list of those that are told next.
+    is_pending: Cell<bool>,
 }
 
 pub(crate) enum Mutation<'a> {
@@ -63,9 +72,12 @@ pub(crate) enum Mutation<'a> {
 pub(crate) struct RegisteredObserver {
     pub(crate) observer: Dom<MutationObserver>,
     options: ObserverOptions,
+    /// Sanderling: for a transient one, the node that the page observes.
+    /// <https://dom.spec.whatwg.org/#transient-registered-observer>
+    source: Option<Dom<Node>>,
 }
 
-#[derive(JSTraceable, MallocSizeOf)]
+#[derive(Clone, JSTraceable, MallocSizeOf)]
 pub(crate) struct ObserverOptions {
     attribute_old_value: bool,
     attributes: bool,
@@ -94,6 +106,86 @@ impl MutationObserver {
             callback: callback.to_traced(),
             record_queue: DomRefCell::new(vec![]),
             node_list: DomRefCell::new(vec![]),
+            transient_nodes: DomRefCell::new(vec![]),
+            number: OBSERVERS_MADE.replace(OBSERVERS_MADE.get() + 1),
+            is_pending: Cell::new(false),
+        }
+    }
+
+    pub(crate) fn number(&self) -> u64 {
+        self.number
+    }
+
+    /// Marks it as one that is told next, or no longer. Returns what it was.
+    pub(crate) fn set_pending(&self, is_pending: bool) -> bool {
+        self.is_pending.replace(is_pending)
+    }
+
+    /// Sanderling: goes on observing `node`, which was just removed from `parent`, until the
+    /// observers are told of it.
+    /// <https://dom.spec.whatwg.org/#concept-node-remove> Step 15
+    pub(crate) fn keep_observing_removed_node(cx: &mut JSContext, node: &Node, parent: &Node) {
+        if !ANY_OBSERVER.get() ||
+            !parent
+                .owner_doc_unrooted(cx.no_gc())
+                .window()
+                .get_exists_mut_observer()
+         {
+            return;
+        }
+        let mut is_observed = false;
+        for ancestor in parent.inclusive_ancestors_unrooted(cx.no_gc(), ShadowIncluding::No) {
+            let Some(registered) = ancestor.registered_mutation_observers() else {
+                continue;
+            };
+            for registered in registered.iter().filter(|one| one.options.subtree) {
+                let source = match &registered.source {
+                    Some(source) => &**source,
+                    None => &**ancestor,
+                };
+                registered
+                    .observer
+                    .add_transient(node, source, &registered.options);
+                is_observed = true;
+            }
+        }
+        if is_observed {
+            ScriptThread::mutation_observers().queue_mutation_observer_microtask(cx);
+        }
+    }
+
+    fn add_transient(&self, node: &Node, source: &Node, options: &ObserverOptions) {
+        {
+            let mut registered = node.registered_mutation_observers_mut();
+            let is_there = registered.iter().any(|one| {
+                &*one.observer == self && one.source.as_ref().is_some_and(|own| &**own == source)
+            });
+            if is_there {
+                return;
+            }
+            registered.push(RegisteredObserver {
+                observer: Dom::from_ref(self),
+                options: options.clone(),
+                source: Some(Dom::from_ref(source)),
+            });
+        }
+        self.transient_nodes.borrow_mut().push(Dom::from_ref(node));
+        ScriptThread::mutation_observers().add_mutation_observer(self);
+    }
+
+    /// Sanderling: stops observing removed nodes, or only those that were observed because of
+    /// `source`.
+    pub(crate) fn remove_transients(&self, source: Option<&Node>) {
+        for node in self.transient_nodes.borrow().iter() {
+            node.registered_mutation_observers_mut().retain(|one| {
+                &*one.observer != self ||
+                    one.source
+                        .as_ref()
+                        .is_none_or(|own| source.is_some_and(|source| &**own != source))
+            });
+        }
+        if source.is_none() {
+            self.transient_nodes.borrow_mut().clear();
         }
     }
 
@@ -120,7 +212,7 @@ impl MutationObserver {
         }
 
         // Sanderling: this runs for each change, and many pages have no observers at all.
-        if !ANY_OBSERVER.get() || !target.global().as_window().get_exists_mut_observer() {
+        if !ANY_OBSERVER.get() || !document.window().get_exists_mut_observer() {
             return;
         }
         // Step 1 Let interestedObservers be an empty map.
@@ -212,6 +304,11 @@ impl MutationObserver {
                     },
                 }
             }
+        }
+
+        // Sanderling: without them there is no need for a microtask.
+        if interested_observers.is_empty() {
+            return;
         }
 
         // Step 4 For each observer → mappedOldValue of interestedObservers:
@@ -331,10 +428,9 @@ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
         let add_new_observer = {
             let mut replaced = false;
             for registered in &mut *target.registered_mutation_observers_mut() {
-                if registered.observer != self {
+                if registered.observer != self || registered.source.is_some() {
                     continue;
                 }
-                // TODO: remove matching transient registered observers
                 registered.options.attribute_old_value = attribute_old_value;
                 registered.options.attributes = attributes;
                 registered.options.character_data = character_data;
@@ -350,6 +446,13 @@ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
             !replaced
         };
 
+        if !add_new_observer {
+            self.remove_transients(Some(target));
+        }
+
+        // Sanderling: it can be in another window than the one that the observer was made in.
+        target.owner_doc().window().set_exists_mut_observer();
+
         // Step 8
         if add_new_observer {
             target.add_mutation_observer(RegisteredObserver {
@@ -363,6 +466,7 @@ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
                     attribute_filter,
                     child_list,
                 },
+                source: None,
             });
 
             self.node_list.borrow_mut().push(Dom::from_ref(target));
@@ -397,6 +501,7 @@ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
         for node in nodes {
             node.remove_mutation_observer(self);
         }
+        self.remove_transients(None);
 
         // Step 2
         self.record_queue.borrow_mut().clear();

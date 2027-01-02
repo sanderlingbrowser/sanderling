@@ -487,6 +487,14 @@ impl Overlay {
         }
     }
 
+    /// The button that Enter goes to first then.
+    pub fn first_button(&self) -> usize {
+        match &self.content {
+            Some(Content::Question(asked)) => asked.first_button(),
+            _ => 0,
+        }
+    }
+
     /// The same only about devices and screens.
     pub fn asks_for_devices(&self) -> bool {
         match &self.content {
@@ -1398,7 +1406,7 @@ fn add_searches(rows: &mut Vec<Row>, info: &ContextMenuElementInformation) {
     let searches = [
         (Action::SearchPicture, label(picture_search(info))),
         // Below the search, as each goes right after what it is about.
-        (Action::ReadAloud, can_read.then(|| "Read aloud".to_owned())),
+        (Action::ReadAloud, can_read.then(|| "Listen Mode".to_owned())),
         (Action::SearchText, label(text_search(info))),
         // Ends up above the search, since each goes right after copying.
         (Action::ShowModel, label(model_of(info)).or_else(make)),
@@ -1693,7 +1701,7 @@ mod tests {
             ..Default::default()
         };
         let search = "Search Brave for “two words”";
-        assert_eq!(labels(&info), ["Copy", search, "Read aloud", "Paste"]);
+        assert_eq!(labels(&info), ["Copy", search, "Listen Mode", "Paste"]);
         info.selection = Some("a".repeat(99));
         let search = format!("Search Brave for “{}…”", "a".repeat(LONGEST_SEARCH));
         assert_eq!(labels(&info)[1], search);

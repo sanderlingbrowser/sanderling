@@ -53,7 +53,7 @@ pub(crate) fn key(node: OpaqueNode, pseudo_element: Option<&PseudoElement>) -> O
         Some(_) => return None,
         None => 0,
     };
-    // Nodes lie at multiples of eight, and there are five such pseudo-elements.
+    // Nodes lie at multiples of eight, and there are six such pseudo-elements.
     Some(node.0 as u64 | index as u64)
 }
 

@@ -68,7 +68,7 @@ use servo_base::id::{
 use servo_config::pref;
 use servo_constellation_traits::{
     BlobData, BlobImpl, BroadcastChannelMsg, ConstellationInterest, FileBlob, MessagePortImpl,
-    PortMessageTask, ScriptToConstellationChan, ScriptToConstellationMessage,
+    NextWaiting, PortMessageTask, ScriptToConstellationChan, ScriptToConstellationMessage,
     ScriptToConstellationSender,
 };
 use servo_url::origin::EXTENSION_SCHEME;
@@ -545,7 +545,6 @@ impl GlobalScope {
     /// Complete the transfer of a message-port.
     pub(super) fn complete_port_transfer(
         &self,
-        cx: &mut JSContext,
         port_id: MessagePortId,
         tasks: VecDeque<PortMessageTask>,
         disentangled: bool,
@@ -577,14 +576,14 @@ impl GlobalScope {
             panic!("complete_port_transfer called for an unknown port.");
         };
         if should_start {
-            self.start_message_port(cx, &port_id);
+            self.start_message_port(&port_id);
         }
     }
 
     /// The closing of `otherPort`, if it is in a different global.
     /// <https://html.spec.whatwg.org/multipage/#disentangle>
     pub(super) fn try_complete_disentanglement(&self, cx: &mut JSContext, port_id: MessagePortId) {
-        let dom_port = if let MessagePortState::Managed(_id, message_ports) =
+        let (dom_port, was_entangled) = if let MessagePortState::Managed(_id, message_ports) =
             &mut *self.message_port_state.borrow_mut()
         {
             if let Some(managed_port) = message_ports.get_mut(&port_id) {
@@ -595,8 +594,13 @@ impl GlobalScope {
                     .port_impl
                     .as_mut()
                     .expect("managed-port has no port-impl.");
-                port_impl.disentangle();
-                managed_port.dom_port.as_rooted()
+                let was_entangled = port_impl.disentangle().is_some();
+                // Sanderling: what was sent before the other end was closed comes first.
+                if port_impl.is_handing_on() {
+                    managed_port.dom_port.disentangle();
+                    return;
+                }
+                (managed_port.dom_port.as_rooted(), was_entangled)
             } else {
                 // Note: this, and the other return below,
                 // can happen if the port has already been transferred out of this global,
@@ -607,15 +611,11 @@ impl GlobalScope {
             return;
         };
 
-        // Fire an event named close at otherPort.
-        dom_port.upcast().fire_event(cx, atom!("close"));
-
-        let res = self.script_to_constellation_chan().send(
-            ScriptToConstellationMessage::DisentanglePorts(port_id, None),
-        );
-        if res.is_err() {
-            warn!("Sending DisentanglePorts failed");
+        // Sanderling: if the other end was in this global too, the port has had its event.
+        if was_entangled {
+            dom_port.upcast().fire_event(cx, atom!("close"));
         }
+        self.forget_closed_port(port_id);
     }
 
     /// Clean-up DOM related resources
@@ -701,7 +701,9 @@ impl GlobalScope {
                         managed_port.dom_port.disentangle();
                         port_impl.disentangle();
 
-                        if **port_id == other_port {
+                        // Sanderling: what was sent before comes first, and `close` after it, see
+                        // `hand_on_next_port_message`.
+                        if **port_id == other_port && !port_impl.is_handing_on() {
                             dom_port = Some(managed_port.dom_port.as_rooted())
                         }
                     },
@@ -786,40 +788,75 @@ impl GlobalScope {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-messageport-start>
-    pub(crate) fn start_message_port(&self, cx: &mut JSContext, port_id: &MessagePortId) {
-        let (message_buffer, dom_port) = if let MessagePortState::Managed(_id, message_ports) =
+    pub(crate) fn start_message_port(&self, port_id: &MessagePortId) {
+        let has_waiting = if let MessagePortState::Managed(_id, message_ports) =
             &mut *self.message_port_state.borrow_mut()
         {
-            let (message_buffer, dom_port) = match message_ports.get_mut(port_id) {
+            match message_ports.get_mut(port_id) {
                 None => panic!("start_message_port called on a unknown port."),
                 Some(managed_port) => {
                     if let Some(port_impl) = managed_port.port_impl.as_mut() {
-                        (port_impl.start(), managed_port.dom_port.as_rooted())
+                        port_impl.start()
                     } else {
                         panic!("managed-port has no port-impl.");
                     }
                 },
-            };
-            (message_buffer, dom_port)
+            }
         } else {
             return warn!("start_message_port called on a global not managing any ports.");
         };
-        if let Some(message_buffer) = message_buffer {
-            for task in message_buffer {
-                self.route_task_to_port(cx, *port_id, task);
-            }
-            if dom_port.disentangled() {
-                // <https://html.spec.whatwg.org/multipage/#disentangle>
-                // Fire an event named close at otherPort.
-                dom_port.upcast().fire_event(cx, atom!("close"));
+        if has_waiting {
+            self.hand_on_next_port_message(*port_id);
+        }
+    }
 
-                let res = self.script_to_constellation_chan().send(
-                    ScriptToConstellationMessage::DisentanglePorts(*port_id, None),
-                );
-                if res.is_err() {
-                    warn!("Sending DisentanglePorts failed");
+    /// Added for Sanderling: hands on what waited for the port to be enabled, each message in a task
+    /// of its own, as the specification has it. Upstream dispatches them while the script is still
+    /// setting `onmessage`, so handlers that it sets after that miss them.
+    fn hand_on_next_port_message(&self, port_id: MessagePortId) {
+        let this = Trusted::new(self);
+        self.task_manager()
+            .port_message_queue()
+            .queue(task!(hand_on_port_message: move |cx| {
+                let global = this.root();
+                let (next, dom_port) = {
+                    let MessagePortState::Managed(_id, message_ports) =
+                        &mut *global.message_port_state.borrow_mut()
+                    else {
+                        return;
+                    };
+                    // The port can have been transferred, with what waits, or closed.
+                    let Some(managed_port) = message_ports.get_mut(&port_id) else {
+                        return;
+                    };
+                    let Some(port_impl) = managed_port.port_impl.as_mut() else {
+                        return;
+                    };
+                    (port_impl.next_waiting(), managed_port.dom_port.as_rooted())
+                };
+                match next {
+                    NextWaiting::Message(task) => {
+                        global.dispatch_port_message(cx, port_id, task);
+                        global.hand_on_next_port_message(port_id);
+                    },
+                    NextWaiting::WasLast if dom_port.disentangled() => {
+                        // <https://html.spec.whatwg.org/multipage/#disentangle>
+                        // Fire an event named close at otherPort.
+                        dom_port.upcast().fire_event(cx, atom!("close"));
+                        global.forget_closed_port(port_id);
+                    },
+                    NextWaiting::WasLast | NextWaiting::Nothing => {},
                 }
-            }
+            }));
+    }
+
+    /// Tells the constellation that a port whose other end is closed is done here too.
+    fn forget_closed_port(&self, port_id: MessagePortId) {
+        let res = self.script_to_constellation_chan().send(
+            ScriptToConstellationMessage::DisentanglePorts(port_id, None),
+        );
+        if res.is_err() {
+            warn!("Sending DisentanglePorts failed");
         }
     }
 
@@ -975,7 +1012,7 @@ impl GlobalScope {
                         rooted!(&in(cx) let mut message = UndefinedValue());
 
                         // Step 10.3 StructuredDeserialize(serialized, targetRealm).
-                        if let Ok(ports) = structuredclone::read(cx, &global, data, message.handle_mut()) {
+                        if let Some(ports) = structuredclone::read_for_event(cx, &global, data, message.handle_mut()) {
                             // Step 10.4, Fire an event named message at destination.
                             MessageEvent::dispatch_jsval(
                                 cx,
@@ -1064,8 +1101,6 @@ impl GlobalScope {
         port_id: MessagePortId,
         task: PortMessageTask,
     ) {
-        rooted!(&in(cx) let mut cross_realm_transform = None);
-
         let should_dispatch = if let MessagePortState::Managed(_id, message_ports) =
             &mut *self.message_port_state.borrow_mut()
         {
@@ -1079,11 +1114,7 @@ impl GlobalScope {
                     // If the port is not enabled yet, or if is awaiting the completion of it's transfer,
                     // the task will be buffered and dispatched upon enablement or completion of the transfer.
                     if let Some(port_impl) = managed_port.port_impl.as_mut() {
-                        let to_dispatch = port_impl.handle_incoming(task).map(|to_dispatch| {
-                            (DomRoot::from_ref(&*managed_port.dom_port), to_dispatch)
-                        });
-                        cross_realm_transform.set(managed_port.cross_realm_transform.clone());
-                        to_dispatch
+                        port_impl.handle_incoming(task)
                     } else {
                         panic!("managed-port has no port-impl.");
                     }
@@ -1094,92 +1125,118 @@ impl GlobalScope {
             return;
         };
 
+        if let Some(task) = should_dispatch {
+            self.dispatch_port_message(cx, port_id, task);
+        }
+    }
+
+    /// The task steps of <https://html.spec.whatwg.org/multipage/#message-port-post-message-steps>,
+    /// for a port of this global.
+    fn dispatch_port_message(
+        &self,
+        cx: &mut JSContext,
+        port_id: MessagePortId,
+        PortMessageTask { data, .. }: PortMessageTask,
+    ) {
+        rooted!(&in(cx) let mut cross_realm_transform = None);
+
         // Add a task that runs the following steps to the port message queue of targetPort:
         // Note: we are in the task, and running the relevant steps.
 
         // Let finalTargetPort be the MessagePort in whose port message queue the task now finds itself.
-        if let Some((dom_port, PortMessageTask { data, .. })) = should_dispatch {
-            // Let messageEventTarget be finalTargetPort's message event target.
-            let message_event_target = dom_port.upcast();
+        let dom_port = {
+            let MessagePortState::Managed(_id, message_ports) = &*self.message_port_state.borrow()
+            else {
+                return;
+            };
+            let Some(managed_port) = message_ports.get(&port_id) else {
+                return;
+            };
+            cross_realm_transform.set(managed_port.cross_realm_transform.clone());
+            managed_port.dom_port.as_rooted()
+        };
 
-            // Let targetRealm be finalTargetPort's relevant realm.
-            // Done via the routing logic here and in the constellation: `self` is the target realm.
+        // Let messageEventTarget be finalTargetPort's message event target.
+        let message_event_target = dom_port.upcast();
 
-            // Let messageClone be deserializeRecord.[[Deserialized]].
-            // Re-ordered because we need to pass it to `structuredclone::read`.
-            rooted!(&in(cx) let mut message_clone = UndefinedValue());
+        // Let targetRealm be finalTargetPort's relevant realm.
+        // Done via the routing logic here and in the constellation: `self` is the target realm.
 
-            let mut realm = enter_auto_realm(cx, self);
-            let cx = &mut realm.current_realm();
+        // Let messageClone be deserializeRecord.[[Deserialized]].
+        // Re-ordered because we need to pass it to `structuredclone::read`.
+        rooted!(&in(cx) let mut message_clone = UndefinedValue());
 
-            // Note: this is necessary, on top of entering the realm above,
-            // for the call to `GlobalScope::incumbent`,
-            // in `MessagePort::post_message_impl` to succeed.
-            run_a_script::<DomTypeHolder, _, _>(cx, self, |cx| {
-                // Let deserializeRecord be StructuredDeserializeWithTransfer(serializeWithTransferResult, targetRealm).
-                // Let newPorts be a new frozen array
-                // consisting of all MessagePort objects in deserializeRecord.[[TransferredValues]],
-                // if any, maintaining their relative order.
-                // Note: both done in `structuredclone::read`.
-                if let Ok(ports) = structuredclone::read(cx, self, data, message_clone.handle_mut())
-                {
-                    // Note: if this port is used to transfer a stream, we handle the events in Rust.
-                    if let Some(transform) = cross_realm_transform.deref().as_ref() {
-                        match transform {
-                            // Add a handler for port’s message event with the following steps:
-                            // from <https://streams.spec.whatwg.org/#abstract-opdef-setupcrossrealmtransformreadable>
-                            CrossRealmTransform::Readable(readable) => {
-                                readable.handle_message(
-                                    cx,
-                                    self,
-                                    &dom_port,
-                                    message_clone.handle(),
-                                );
-                            },
-                            // Add a handler for port’s message event with the following steps:
-                            // from <https://streams.spec.whatwg.org/#abstract-opdef-setupcrossrealmtransformwritable>
-                            CrossRealmTransform::Writable(writable) => {
-                                writable.handle_message(cx, self, message_clone.handle());
-                            },
-                        }
-                    } else {
-                        // Fire an event named message at messageEventTarget,
-                        // using MessageEvent,
-                        // with the data attribute initialized to messageClone
-                        // and the ports attribute initialized to newPorts.
-                        MessageEvent::dispatch_jsval(
-                            cx,
-                            message_event_target,
-                            self,
-                            message_clone.handle(),
-                            // Sanderling: these events have no origin, as in other browsers. The one in
-                            // the task comes from the sender, which could claim any.
-                            None,
-                            None,
-                            ports,
-                        );
-                    }
-                } else if let Some(transform) = cross_realm_transform.deref().as_ref() {
+        let mut realm = enter_auto_realm(cx, self);
+        let cx = &mut realm.current_realm();
+
+        // Note: this is necessary, on top of entering the realm above,
+        // for the call to `GlobalScope::incumbent`,
+        // in `MessagePort::post_message_impl` to succeed.
+        run_a_script::<DomTypeHolder, _, _>(cx, self, |cx| {
+            // Let deserializeRecord be StructuredDeserializeWithTransfer(serializeWithTransferResult, targetRealm).
+            // Let newPorts be a new frozen array
+            // consisting of all MessagePort objects in deserializeRecord.[[TransferredValues]],
+            // if any, maintaining their relative order.
+            // Note: both done in `structuredclone::read`.
+            if let Some(ports) =
+                structuredclone::read_for_event(cx, self, data, message_clone.handle_mut())
+            {
+                // Note: if this port is used to transfer a stream, we handle the events in Rust.
+                if let Some(transform) = cross_realm_transform.deref().as_ref() {
                     match transform {
-                        // Add a handler for port’s messageerror event with the following steps:
+                        // Add a handler for port’s message event with the following steps:
                         // from <https://streams.spec.whatwg.org/#abstract-opdef-setupcrossrealmtransformreadable>
                         CrossRealmTransform::Readable(readable) => {
-                            readable.handle_error(cx, self, &dom_port);
+                            readable.handle_message(
+                                cx,
+                                self,
+                                &dom_port,
+                                message_clone.handle(),
+                            );
                         },
-                        // Add a handler for port’s messageerror event with the following steps:
+                        // Add a handler for port’s message event with the following steps:
                         // from <https://streams.spec.whatwg.org/#abstract-opdef-setupcrossrealmtransformwritable>
                         CrossRealmTransform::Writable(writable) => {
-                            writable.handle_error(cx, self, &dom_port);
+                            writable.handle_message(cx, self, message_clone.handle());
                         },
                     }
                 } else {
-                    // If this throws an exception, catch it,
-                    // fire an event named messageerror at messageEventTarget,
-                    // using MessageEvent, and then return.
-                    MessageEvent::dispatch_error(cx, message_event_target, self);
+                    // Fire an event named message at messageEventTarget,
+                    // using MessageEvent,
+                    // with the data attribute initialized to messageClone
+                    // and the ports attribute initialized to newPorts.
+                    MessageEvent::dispatch_jsval(
+                        cx,
+                        message_event_target,
+                        self,
+                        message_clone.handle(),
+                        // Sanderling: these events have no origin, as in other browsers. The one in
+                        // the task comes from the sender, which could claim any.
+                        None,
+                        None,
+                        ports,
+                    );
                 }
-            });
-        }
+            } else if let Some(transform) = cross_realm_transform.deref().as_ref() {
+                match transform {
+                    // Add a handler for port’s messageerror event with the following steps:
+                    // from <https://streams.spec.whatwg.org/#abstract-opdef-setupcrossrealmtransformreadable>
+                    CrossRealmTransform::Readable(readable) => {
+                        readable.handle_error(cx, self, &dom_port);
+                    },
+                    // Add a handler for port’s messageerror event with the following steps:
+                    // from <https://streams.spec.whatwg.org/#abstract-opdef-setupcrossrealmtransformwritable>
+                    CrossRealmTransform::Writable(writable) => {
+                        writable.handle_error(cx, self, &dom_port);
+                    },
+                }
+            } else {
+                // If this throws an exception, catch it,
+                // fire an event named messageerror at messageEventTarget,
+                // using MessageEvent, and then return.
+                MessageEvent::dispatch_error(cx, message_event_target, self);
+            }
+        });
     }
 
     /// Check all ports that have been transfer-received in the previous task,
@@ -1725,7 +1782,14 @@ impl GlobalScope {
         let range = RelativePos::from_opts(Some(range.start as i64), Some(range.end as i64));
 
         let (tx, rx) = profile_generic_channel::channel(self.time_profiler_chan().clone()).unwrap();
-        let msg = FileManagerThreadMsg::AddSlicedURLEntry(*parent_file_id, range, tx, origin);
+        let type_string = blob_info.blob_impl.type_string();
+        let msg = FileManagerThreadMsg::AddSlicedURLEntry(
+            *parent_file_id,
+            range,
+            type_string,
+            tx,
+            origin,
+        );
         self.send_to_file_manager(msg);
         match rx.recv().expect("File manager thread is down.") {
             Ok(new_id) => {

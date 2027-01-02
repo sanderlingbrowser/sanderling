@@ -1,0 +1,27 @@
+[package]
+name = "sanderling-walk"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Lays a flat map over the shape of the land, and lets a figure walk on it."
+
+[dependencies]
+# For scanned maps. The version that the engine uses.
+zune-jpeg = { version = "0.5", default-features = false, features = ["std"] }
+bytemuck = { version = "1", features = ["derive"] }
+glam = { version = "0.30", features = ["bytemuck"] }
+wgpu = { version = "31", default-features = false, features = ["std", "wgsl"] }
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+pollster = "0.4"
+
+[target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "macos")))'.dependencies]
+wgpu = { version = "31", default-features = false, features = ["vulkan"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "31", default-features = false, features = ["metal"] }
+
+[workspace]
+exclude = ["page"]

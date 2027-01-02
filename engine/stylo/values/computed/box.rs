@@ -40,6 +40,11 @@ pub type ScrollbarInset = GenericScrollbarInset<NonNegativeLength>;
 pub type ContainIntrinsicSize = GenericContainIntrinsicSize<NonNegativeLength>;
 
 impl ContainIntrinsicSize {
+    /// Sanderling: whether the last size of the element comes first.
+    pub fn is_auto(&self) -> bool {
+        matches!(self, Self::AutoNone | Self::AutoLength(..))
+    }
+
     /// Converts contain-intrinsic-size to auto style.
     pub fn add_auto_if_needed(&self) -> Option<Self> {
         Some(match *self {

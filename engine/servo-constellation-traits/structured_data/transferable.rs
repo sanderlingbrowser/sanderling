@@ -53,6 +53,15 @@ enum MessagePortState {
     Disabled(bool),
 }
 
+/// Sanderling: what a port has to hand on next, of what waited for it to be enabled.
+#[derive(Debug)]
+pub enum NextWaiting {
+    Message(PortMessageTask),
+    /// All of them have been handed on. From now on messages are dispatched as they come.
+    WasLast,
+    Nothing,
+}
+
 #[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
 /// The data and logic backing the DOM managed MessagePort.
 pub struct MessagePortImpl {
@@ -66,6 +75,10 @@ pub struct MessagePortImpl {
     #[serde(deserialize_with = "servo_base::nesting::read")]
     message_buffer: Option<VecDeque<PortMessageTask>>,
 
+    /// Sanderling: how many of these the port had when it was transferred. They are older than what
+    /// came while it was on its way.
+    carried: usize,
+
     /// The UUID of this port.
     message_port_id: MessagePortId,
 }
@@ -77,6 +90,7 @@ impl MessagePortImpl {
             state: MessagePortState::Disabled(false),
             entangled_port: None,
             message_buffer: None,
+            carried: 0,
             message_port_id: port_id,
         }
     }
@@ -114,6 +128,7 @@ impl MessagePortImpl {
     /// Mark this port as having been shipped.
     /// <https://html.spec.whatwg.org/multipage/#has-been-shipped>
     pub fn set_has_been_shipped(&mut self) {
+        self.carried = self.message_buffer.as_ref().map_or(0, VecDeque::len);
         match self.state {
             MessagePortState::Detached => {
                 panic!("Messageport set_has_been_shipped called in detached state")
@@ -125,7 +140,7 @@ impl MessagePortImpl {
 
     /// Handle the completion of the transfer,
     /// this is data received from the constellation.
-    pub fn complete_transfer(&mut self, mut tasks: VecDeque<PortMessageTask>) {
+    pub fn complete_transfer(&mut self, tasks: VecDeque<PortMessageTask>) {
         match self.state {
             MessagePortState::Detached => return,
             MessagePortState::Enabled(_) => self.state = MessagePortState::Enabled(false),
@@ -133,14 +148,15 @@ impl MessagePortImpl {
         }
 
         // Note: these are the tasks that were buffered while the transfer was ongoing,
-        // hence they need to execute first.
+        // hence they need to execute before the ones that arrived here since.
         // The global will call `start` if we are enabled,
         // which will add tasks on the event-loop to dispatch incoming messages.
         match self.message_buffer {
             Some(ref mut incoming_buffer) => {
-                while let Some(task) = tasks.pop_back() {
-                    incoming_buffer.push_front(task);
-                }
+                let carried = std::mem::take(&mut self.carried).min(incoming_buffer.len());
+                let newer = incoming_buffer.split_off(carried);
+                incoming_buffer.extend(tasks);
+                incoming_buffer.extend(newer);
             },
             None => self.message_buffer = Some(tasks),
         }
@@ -151,7 +167,8 @@ impl MessagePortImpl {
     pub fn handle_incoming(&mut self, task: PortMessageTask) -> Option<PortMessageTask> {
         let should_dispatch = match self.state {
             MessagePortState::Detached => return None,
-            MessagePortState::Enabled(in_transfer) => !in_transfer,
+            // Sanderling: what is still waiting goes first.
+            MessagePortState::Enabled(in_transfer) => !in_transfer && self.message_buffer.is_none(),
             MessagePortState::Disabled(_) => false,
         };
 
@@ -173,19 +190,34 @@ impl MessagePortImpl {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-messageport-start>
-    /// returns an optional queue of tasks that were buffered while the port was disabled.
-    pub fn start(&mut self) -> Option<VecDeque<PortMessageTask>> {
-        match self.state {
-            MessagePortState::Detached => return None,
-            MessagePortState::Enabled(_) => {},
-            MessagePortState::Disabled(in_transfer) => {
-                self.state = MessagePortState::Enabled(in_transfer);
-            },
+    ///
+    /// Changed for Sanderling: returns whether there is something to hand on with `next_waiting`.
+    /// That happens in tasks of its own, so that a script can first set its other handlers.
+    pub fn start(&mut self) -> bool {
+        if let MessagePortState::Disabled(in_transfer) = self.state {
+            self.state = MessagePortState::Enabled(in_transfer);
         }
-        if let MessagePortState::Enabled(true) = self.state {
-            return None;
+        matches!(self.state, MessagePortState::Enabled(false)) && self.message_buffer.is_some()
+    }
+
+    /// Sanderling: whether messages are still to be handed on, without the script doing anything.
+    pub fn is_handing_on(&self) -> bool {
+        self.enabled() && self.message_buffer.is_some()
+    }
+
+    /// Sanderling: takes the oldest of the messages that waited for the port to be enabled.
+    pub fn next_waiting(&mut self) -> NextWaiting {
+        if !matches!(self.state, MessagePortState::Enabled(false)) {
+            return NextWaiting::Nothing;
         }
-        self.message_buffer.take()
+        let Some(waiting) = &mut self.message_buffer else {
+            return NextWaiting::Nothing;
+        };
+        if let Some(task) = waiting.pop_front() {
+            return NextWaiting::Message(task);
+        }
+        self.message_buffer = None;
+        NextWaiting::WasLast
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-messageport-close>
@@ -205,4 +237,51 @@ pub struct TransferableOffscreenCanvas {
     /// Added for Sanderling: what the placeholder canvas element shows, if there is one, and the proof
     /// with which WebGPU may draw there.
     pub placeholder_key: Option<(ImageKey, u64)>,
+}
+
+#[cfg(test)]
+mod tests {
+    use servo_base::id::{Index, PipelineNamespaceId};
+    use servo_url::ImmutableOrigin;
+
+    use super::*;
+    use crate::StructuredSerializedData;
+
+    fn message(number: u8) -> PortMessageTask {
+        PortMessageTask {
+            origin: ImmutableOrigin::new_opaque(),
+            data: StructuredSerializedData {
+                serialized: vec![number],
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn a_port_keeps_the_order_of_its_messages() {
+        let mut port = MessagePortImpl::new(MessagePortId {
+            namespace_id: PipelineNamespaceId(7),
+            index: Index::new(1).unwrap(),
+        });
+        assert!(port.handle_incoming(message(1)).is_none());
+        port.set_has_been_shipped();
+        assert!(port.handle_incoming(message(3)).is_none());
+        assert!(!port.start());
+        port.complete_transfer([message(2)].into());
+        assert!(port.start());
+        // Nothing overtakes what is still to be handed on.
+        assert!(port.handle_incoming(message(4)).is_none());
+        for number in 1..=4 {
+            let NextWaiting::Message(task) = port.next_waiting() else {
+                panic!("{number} is missing");
+            };
+            assert_eq!(task.data.serialized, [number]);
+        }
+        assert!(port.handle_incoming(message(5)).is_none());
+        assert!(matches!(port.next_waiting(), NextWaiting::Message(_)));
+        assert!(matches!(port.next_waiting(), NextWaiting::WasLast));
+        assert!(matches!(port.next_waiting(), NextWaiting::Nothing));
+        assert!(port.handle_incoming(message(6)).is_some());
+        assert!(!port.start());
+    }
 }

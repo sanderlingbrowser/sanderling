@@ -30,6 +30,7 @@ use crate::formatting_contexts::{
 };
 use crate::fragment_tree::BaseFragmentInfo;
 use crate::layout_box_base::LayoutBoxBase;
+use crate::math::MathContainer;
 use crate::style_ext::{DisplayGeneratingBox, DisplayLayoutInternal};
 use crate::{PropagatedBoxTreeData, SharedStyle};
 
@@ -1290,14 +1291,25 @@ impl<'dom> TraversalHandler<'dom> for TableRowBuilder<'_, '_, 'dom, '_> {
                             .non_replaced_contents()
                             .expect("Replaced should not have a LayoutInternal display type.");
 
-                        let contents = BlockFormattingContext::construct(
-                            self.table_traversal.context,
-                            info,
-                            non_replaced_contents,
-                            propagated_data,
-                            false, /* is_list_item */
-                            true,  /* is_table_cell */
-                        );
+                        let context = self.table_traversal.context;
+                        // Sanderling: formulas in a cell are in a row.
+                        let contents = match MathContainer::info_for_cell(context, info) {
+                            Some(anonymous_info) => MathContainer::construct_cell(
+                                context,
+                                info,
+                                &anonymous_info,
+                                non_replaced_contents,
+                                propagated_data,
+                            ),
+                            None => BlockFormattingContext::construct(
+                                context,
+                                info,
+                                non_replaced_contents,
+                                propagated_data,
+                                false, /* is_list_item */
+                                true,  /* is_table_cell */
+                            ),
+                        };
 
                         ArcRefCell::new(TableSlotCell {
                             context: IndependentFormattingContext::new(

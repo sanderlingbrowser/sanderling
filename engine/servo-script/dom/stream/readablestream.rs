@@ -27,7 +27,7 @@ use servo_constellation_traits::MessagePortImpl;
 
 use crate::dom::bindings::codegen::Bindings::QueuingStrategyBinding::QueuingStrategy;
 use crate::dom::bindings::codegen::Bindings::ReadableStreamBinding::{
-    ReadableStreamGetReaderOptions, ReadableStreamMethods, ReadableStreamReaderMode,
+    ReadableStreamGetReaderOptions, ReadableStreamIteratorOptions, ReadableStreamMethods, ReadableStreamReaderMode,
     ReadableWritablePair, StreamPipeOptions,
 };
 use script_bindings::str::DOMString;
@@ -52,6 +52,7 @@ use crate::dom::bindings::root::{DomRoot, MutNullableDom, Dom};
 use crate::dom::bindings::trace::RootedTraceableBox;
 use crate::dom::stream::byteteeunderlyingsource::{ByteTeeCancelAlgorithm, ByteTeePullAlgorithm, ByteTeeUnderlyingSource};
 use crate::dom::stream::countqueuingstrategy::{extract_high_water_mark, extract_size_algorithm};
+use crate::dom::stream::readablestreamasynciterator::ReadableStreamAsyncIterator;
 use crate::dom::stream::readablestreamgenericreader::ReadableStreamGenericReader;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::{wait_for_all_promise, Promise, RootedPromise, TracedPromise};
@@ -2249,6 +2250,21 @@ impl ReadableStreamMethods<crate::DomTypeHolder> for ReadableStream {
         // 3. Return ? AcquireReadableStreamBYOBReader(this).
         Ok(ReadableStreamReader::ReadableStreamBYOBReader(
             self.acquire_byob_reader(cx)?,
+        ))
+    }
+
+    /// <https://streams.spec.whatwg.org/#rs-asynciterator>
+    fn Values(
+        &self,
+        cx: &mut JSContext,
+        options: &ReadableStreamIteratorOptions,
+    ) -> Fallible<DomRoot<ReadableStreamAsyncIterator>> {
+        let reader = self.acquire_default_reader(cx)?;
+        Ok(ReadableStreamAsyncIterator::new(
+            cx,
+            &self.global(),
+            &reader,
+            options.preventCancel,
         ))
     }
 

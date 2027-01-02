@@ -56,7 +56,7 @@ use style::stylesheets::UrlExtraData;
 use style::values::computed::{Inert, Interactivity};
 use style_traits::CSSPixel;
 use uuid::Uuid;
-use xml5ever::{local_name, serialize as xml_serialize};
+use xml5ever::local_name;
 
 use crate::dom::ChildrenMutation;
 use crate::dom::attr::Attr;
@@ -95,11 +95,12 @@ use crate::dom::context::{BindContext, IsShadowTree, MoveContext, UnbindContext}
 use crate::dom::css::cssstylesheet::CSSStyleSheet;
 use crate::dom::css::stylesheetlist::StyleSheetListOwner;
 use crate::dom::customelementregistry::{
-    CallbackReaction, CustomElementRegistry, try_upgrade_element,
+    CallbackReaction, RegistryState, try_upgrade_element,
 };
 use crate::dom::document::{Document, HasBrowsingContext, IsHTMLDocument};
 use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::documenttype::DocumentType;
+use crate::dom::element::create::create_element_for;
 use crate::dom::element::element::{parse_a_selector_with, subtree_filter_bits};
 use crate::dom::element::{CustomElementCreationMode, Element, ElementCreator};
 use crate::dom::event::{Event, EventBubbles, EventCancelable, EventFlags};
@@ -126,13 +127,14 @@ use crate::dom::node::nodelist::NodeList;
 use crate::dom::node::virtualmethods::{VirtualMethods, vtable_for};
 use crate::dom::pointerevent::{PointerEvent, PointerId};
 use crate::dom::raredata::NodeRareData;
-use crate::dom::servoparser::html::HtmlSerialize;
 use crate::dom::servoparser::serialize_html_fragment;
+use crate::dom::servoparser::patch::note_marker_change;
 use crate::dom::shadowroot::shadowroot::{IsUserAgentWidget, ShadowRoot};
 use crate::dom::text::Text;
 use crate::dom::traversal::LightDomNoGcTraversal;
 use crate::dom::types::{CDATASection, KeyboardEvent, ProcessingInstruction};
 use crate::dom::window::Window;
+use crate::dom::xml::serialization::serialize_as_xml;
 use crate::event_loop::document_loader::DocumentLoader;
 use crate::event_loop::script_thread::ScriptThread;
 use crate::layout_dom::{ServoDangerousStyleElement, ServoDangerousStyleNode};
@@ -455,7 +457,14 @@ impl Node {
     ) -> bool {
         match self.downcast::<Element>() {
             Some(element) => element.bind_quickly(no_gc, is_in_tree, is_outside_of_forms),
-            None => matches!(self.type_id(), NodeTypeId::CharacterData(_)),
+            None => match self.type_id() {
+                NodeTypeId::CharacterData(CharacterDataTypeId::ProcessingInstruction) => {
+                    note_marker_change();
+                    true
+                },
+                NodeTypeId::CharacterData(_) => true,
+                _ => false,
+            },
         }
     }
 
@@ -568,11 +577,13 @@ impl Node {
         let context = LazyCell::new(|| BindContext::new(self, IsShadowTree::No));
 
         // Sanderling: what is new in a text that is looked at for misspelled words counts as changed.
-        let version = {
+        let version = if parent_is_connected {
             let document = self.owner_doc_unrooted(cx.no_gc());
-            (parent_is_connected && document.spelling().looks_at_something()).then(|| {
+            document.spelling().looks_at_something().then(|| {
                 UnrootedDom::upcast::<Node>(document).inclusive_descendants_version() + 1
             })
+        } else {
+            None
         };
 
         let is_in_tree = parent_is_in_a_document_tree || parent_in_shadow_tree;
@@ -599,6 +610,11 @@ impl Node {
         };
 
         match operation {
+            // Sanderling: texts and comments have nothing below them, and nothing else to do.
+            MoveOrInsert::Insert if new_child.is::<CharacterData>() => {
+                move_into_tree(new_child);
+                new_child.bind_quickly(cx.no_gc(), is_in_tree, || false)
+            },
             MoveOrInsert::Insert => {
                 // Asked for the first form control, and no longer true after the first form.
                 let is_outside_of_forms = Cell::new(None);
@@ -633,6 +649,7 @@ impl Node {
                 has_nothing_left_to_do.get()
             },
             MoveOrInsert::Move => {
+                note_marker_change();
                 for node in new_child.traverse_preorder(ShadowIncluding::No) {
                     move_into_tree(&node);
 
@@ -989,8 +1006,8 @@ impl Node {
             None,                               // related_target
             None,                               // point_in_target
             PointerId::NonPointerDevice as i32, // pointer_id
-            1,                                  // width
-            1,                                  // height
+            1.0,                                  // width
+            1.0,                                  // height
             0.5,                                // pressure
             0.0,                                // tangential_pressure
             0,                                  // tilt_x
@@ -1982,7 +1999,7 @@ impl Node {
         }
 
         // Step 17. Add transient registered observers given node and oldParent.
-        // TODO: Implement this.
+        MutationObserver::keep_observing_removed_node(cx, node, &old_parent);
 
         // Step 18. If child is non-null:
         if let Some(child) = child {
@@ -2048,10 +2065,6 @@ impl Node {
         for descendant in node.traverse_preorder(ShadowIncluding::Yes) {
             // Step 25.1. Let isSubtreeRoot be true if inclusiveDescendant is node; otherwise false.
             let is_subtree_root = descendant.deref() == node;
-            // Step 25.2. Run the moving steps with inclusiveDescendant, isSubtreeRoot, and oldParent.
-            vtable_for(&descendant)
-                .moving_steps(cx, &MoveContext::new(&old_parent, is_subtree_root));
-
             // Step 25.3. If inclusiveDescendant is custom and newParent is connected,
             if let Some(descendant) = descendant.downcast::<Element>() &&
                 descendant.is_custom() &&
@@ -2067,6 +2080,22 @@ impl Node {
                     None,
                 );
             }
+            // Step 25.2. Run the moving steps with inclusiveDescendant, isSubtreeRoot, and oldParent.
+            // Sanderling: after the step above, as the steps of a form field tell it of its form, and
+            // other browsers do that later.
+            vtable_for(&descendant)
+                .moving_steps(cx, &MoveContext::new(&old_parent, node, is_subtree_root));
+        }
+
+        // Added for Sanderling: controls name their form by its `id`, and the first element that has
+        // it may be another one now.
+        let ids: Vec<_> = node
+            .traverse_preorder_unrooted(cx.no_gc(), ShadowIncluding::No)
+            .filter_map(|descendant| descendant.downcast::<Element>()?.get_id())
+            .collect();
+        for id in ids {
+            node.owner_document()
+                .reset_form_owner_for_listeners(cx, &id);
         }
 
         // Step 26. Queue a tree mutation record for oldParent with « », « node »,
@@ -2661,6 +2690,19 @@ impl Node {
         self.ensure_rare_data().slottable_data.assigned_slot = assigned_slot.map(Dom::from_ref);
     }
 
+    pub(crate) fn manual_slot_assignment_unrooted<'a>(
+        &self,
+        no_gc: &'a NoGC,
+    ) -> Option<UnrootedDom<'a, HTMLSlotElement>> {
+        let rare_data = self.rare_data.borrow();
+        let slot = rare_data
+            .as_ref()?
+            .slottable_data
+            .manual_slot_assignment
+            .as_ref()?;
+        Some(UnrootedDom::from_ref(slot, no_gc))
+    }
+
     pub(crate) fn manual_slot_assignment(&self) -> Option<DomRoot<HTMLSlotElement>> {
         let manually_assigned_slot = self
             .rare_data
@@ -3106,6 +3148,16 @@ impl Node {
         // of node’s shadow-including inclusive descendants, in shadow-including
         // tree order:
         if &*old_doc != document {
+            // Sanderling: an observer stays with its nodes.
+            if old_doc.window().get_exists_mut_observer() {
+                document.window().set_exists_mut_observer();
+            }
+            // Sanderling: what was parsed for an element without a registry has none either.
+            let keeps_null = old_doc.is_for_parsed_fragment();
+            // Sanderling: so what says that it has the one of its document has none.
+            let gains_global = !old_doc.has_global_registry() && document.has_global_registry();
+            // Whether there may be parents with another registry than that of the document.
+            let has_other_registries = Cell::new(false);
             let adopt_one = |cx: &mut JSContext, descendant: &Node| {
                 // Step 3.1. Set inclusiveDescendant’s node document to document.
                 descendant.set_owner_doc(document);
@@ -3119,19 +3171,14 @@ impl Node {
                 // then set inclusiveDescendant’s custom element registry to document’s
                 // effective global custom element registry.
                 //
-                // Note: `keep custom element registry null` is not yet implemented in servo.
+                // Sanderling: the latter needs nothing, see `RegistryState`.
                 if let Some(shadow_root) = descendant.downcast::<ShadowRoot>() {
-                    if shadow_root
-                        .custom_element_registry()
-                        .is_none_or(|registry| {
-                            CustomElementRegistry::is_a_global_element_registry(Some(&*registry))
-                        })
-                    {
-                        shadow_root.set_custom_element_registry(
-                            document
-                                .effective_global_custom_element_registry()
-                                .as_deref(),
-                        );
+                    has_other_registries.set(true);
+                    if matches!(
+                        shadow_root.registry_state(),
+                        RegistryState::Null { kept: false }
+                    ) {
+                        shadow_root.set_registry_state(&RegistryState::OfDocument);
                     }
                 }
                 // Step 3.3. Otherwise, if inclusiveDescendant is an element:
@@ -3149,16 +3196,34 @@ impl Node {
                     // registry’s is scoped is false, then set inclusiveDescendant’s
                     // custom element registry to document’s effective global
                     // custom element registry.
-                    if element
-                        .custom_element_registry()
-                        .is_none_or(|registry| !registry.is_scoped())
-                    {
-                        element.set_custom_element_registry(
-                            document
-                                .effective_global_custom_element_registry()
-                                .as_deref(),
-                            cx.no_gc(),
-                        );
+                    // Sanderling: the latter needs nothing, see `RegistryState`. Without one, it
+                    // does not get the global one below a parent that has another or none.
+                    match element.registry_state() {
+                        RegistryState::Null { kept: false } => {
+                            if !keeps_null &&
+                                descendant.GetParentNode().is_none_or(|parent| {
+                                    RegistryState::of(&parent).is_of_document()
+                                })
+                            {
+                                element.set_registry_state(&RegistryState::OfDocument, cx.no_gc());
+                            } else {
+                                has_other_registries.set(true);
+                            }
+                        },
+                        RegistryState::OfDocument => {
+                            if gains_global &&
+                                has_other_registries.get() &&
+                                descendant.GetParentNode().is_some_and(|parent| {
+                                    !RegistryState::of(&parent).is_of_document()
+                                })
+                            {
+                                element.set_registry_state(
+                                    &RegistryState::Null { kept: false },
+                                    cx.no_gc(),
+                                );
+                            }
+                        },
+                        _ => has_other_registries.set(true),
                     }
 
                     // Step 3.3.3. If inclusiveDescendant is custom, then enqueue a custom element
@@ -3182,12 +3247,14 @@ impl Node {
             };
 
             // Sanderling: for most nodes only the document changes.
-            let has_no_registry = document.effective_global_custom_element_registry().is_none();
             node.visit_subtree(
                 cx,
                 |_, descendant| {
                     let is_quick = match descendant.downcast::<Element>() {
-                        Some(element) => has_no_registry && element.is_adopted_quickly(),
+                        Some(element) => {
+                            !(gains_global && has_other_registries.get()) &&
+                                element.is_adopted_quickly()
+                        },
                         None => descendant.is::<CharacterData>(),
                     };
                     if is_quick {
@@ -3600,7 +3667,9 @@ impl Node {
             // Step 7.4 If parent is a shadow host whose shadow root’s slot assignment is "named"
             // and node is a slottable, then assign a slot for node.
             if let Some(ref shadow_root) = parent_shadow_root &&
-                shadow_root.SlotAssignment() == SlotAssignmentMode::Named &&
+                // Sanderling: a script can have chosen the slot before this.
+                (shadow_root.SlotAssignment() == SlotAssignmentMode::Named ||
+                    kid.manual_slot_assignment().is_some()) &&
                 (kid.is::<Element>() || kid.is::<Text>())
             {
                 rooted!(&in(cx) let slottable = Slottable(Dom::from_ref(kid)));
@@ -3673,15 +3742,13 @@ impl Node {
                     {
                         if is_connected {
                             // and inclusiveDescendant’s custom element registry is non-null:
-                            if let Some(registry) = element.custom_element_registry() {
+                            if let Some(registry) = element.scoped_registry() {
                                 // Step 7.7.3.1. If inclusiveDescendant’s custom element
                                 // registry’s is scoped is true, then append
                                 // inclusiveDescendant’s node document to inclusiveDescendant’s
                                 // custom element registry’s scoped document set.
-                                if registry.is_scoped() {
-                                    registry
-                                        .add_scoped_document(&element.owner_document_unrooted(no_gc));
-                                }
+                                registry
+                                    .add_scoped_document(&element.owner_document_unrooted(no_gc));
                             }
                         }
                         // Step 7.7.3.2, 7.7.3.3 & <https://github.com/whatwg/dom/issues/833>:
@@ -3704,8 +3771,7 @@ impl Node {
                     // scoped document set.
                     else if is_connected &&
                         let Some(shadow_root) = descendant.downcast::<ShadowRoot>() &&
-                        let Some(custom_element_registry) = shadow_root.custom_element_registry() &&
-                        custom_element_registry.is_scoped()
+                        let Some(custom_element_registry) = shadow_root.scoped_registry()
                     {
                         custom_element_registry
                             .add_scoped_document(&shadow_root.owner_document_unrooted(no_gc));
@@ -3964,6 +4030,9 @@ impl Node {
             document
                 .event_handler()
                 .node_will_be_removed(cx.no_gc(), node);
+            document
+                .event_handler()
+                .release_captures_inside(cx.no_gc(), node);
         }
 
         // Step 5 and 6. Only for those who are told of this.
@@ -4001,7 +4070,10 @@ impl Node {
             node.assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Force);
         }
 
-        // TODO: Step 15. transient registered observers
+        // Step 15. For each inclusive ancestor inclusiveAncestor of parent, and then for each
+        // registered of inclusiveAncestor’s registered observer list, if registered’s options’
+        // subtree is true, then append a new transient registered observer.
+        MutationObserver::keep_observing_removed_node(cx, node, parent);
 
         // Step 16.
         if let SuppressObserver::Unsuppressed = suppress_observers {
@@ -4034,7 +4106,7 @@ impl Node {
         node: &Node,
         maybe_doc: Option<&Document>,
         clone_children: CloneChildrenFlag,
-        registry: Option<DomRoot<CustomElementRegistry>>,
+        fallback_registry: &RegistryState,
     ) -> DomRoot<Node> {
         /// A node whose children are being cloned.
         struct Open {
@@ -4045,19 +4117,22 @@ impl Node {
             target: DomRoot<Node>,
             next_child: Option<DomRoot<Node>>,
             part: Part,
+            /// The fallback registry for the children.
+            registry: RegistryState,
         }
         enum Part {
             Template,
             Children,
             ShadowRoot,
         }
-        let open = |cx: &mut JSContext, node: &Node, copy: DomRoot<Node>, clone_children| {
+        let open = |cx: &mut JSContext, node: &Node, copy: DomRoot<Node>, clone_children, registry| {
             let mut open = Open {
                 node: DomRoot::from_ref(node),
                 target: copy.clone(),
                 copy,
                 next_child: None,
                 part: Part::Children,
+                registry,
             };
             if clone_children == CloneChildrenFlag::CloneChildren {
                 open.next_child = node.GetFirstChild();
@@ -4074,8 +4149,14 @@ impl Node {
             open
         };
 
-        let copy = Self::clone_without_children(cx, node, maybe_doc, clone_children, registry);
-        let mut innermost = open(cx, node, copy, clone_children);
+        let copy = Self::clone_without_children(
+            cx,
+            node,
+            maybe_doc,
+            clone_children,
+            fallback_registry,
+        );
+        let mut innermost = open(cx, node, copy, clone_children, fallback_registry.clone());
         let mut ancestors = Vec::new();
         loop {
             // Step 6. If the clone children flag is set, then for each child child of node, in tree order: append the
@@ -4084,9 +4165,19 @@ impl Node {
                 innermost.next_child = child.GetNextSibling();
                 let document = innermost.target.owner_doc();
                 let clone_children = CloneChildrenFlag::CloneChildren;
-                let copy =
-                    Self::clone_without_children(cx, &child, Some(&document), clone_children, None);
-                let child = open(cx, &child, copy, clone_children);
+                // What is in a template has none.
+                let registry = match innermost.part {
+                    Part::Template => RegistryState::Null { kept: false },
+                    _ => innermost.registry.clone(),
+                };
+                let copy = Self::clone_without_children(
+                    cx,
+                    &child,
+                    Some(&document),
+                    clone_children,
+                    &registry,
+                );
+                let child = open(cx, &child, copy, clone_children, registry);
                 ancestors.push(mem::replace(&mut innermost, child));
                 continue;
             }
@@ -4107,6 +4198,7 @@ impl Node {
                     // Step 7.4 For each child child of node’s shadow root, in tree order: append the result of
                     // cloning child with document and the clone children flag set, to copy’s shadow root.
                     innermost.next_child = shadow_root.upcast::<Node>().GetFirstChild();
+                    innermost.registry = RegistryState::of(shadow_root.upcast());
                     innermost.target = DomRoot::upcast(copy);
                     continue;
                 }
@@ -4128,7 +4220,7 @@ impl Node {
         node: &Node,
         maybe_doc: Option<&Document>,
         clone_children: CloneChildrenFlag,
-        registry: Option<DomRoot<CustomElementRegistry>>,
+        fallback_registry: &RegistryState,
     ) -> DomRoot<Node> {
         // Step 1. If document is not given, let document be node’s node document.
         let document = match maybe_doc {
@@ -4207,9 +4299,6 @@ impl Node {
                     document.pipeline_id(),
                     document.image_cache(),
                 );
-                // Step 2. If node’s custom element registry’s is scoped is true,
-                // then set copy’s custom element registry to node’s custom element registry.
-                // TODO
                 DomRoot::upcast::<Node>(document)
             },
             // Step 2. If node is an element:
@@ -4217,15 +4306,11 @@ impl Node {
                 let element = node.downcast::<Element>().unwrap();
                 // Step 2.1. Let registry be node’s custom element registry.
                 // Step 2.2. If registry is null, then set registry to fallbackRegistry.
-                let registry = element.custom_element_registry().or(registry);
                 // Step 2.3. If registry is a global custom element registry, then
                 // set registry to document’s effective global custom element registry.
-                let registry =
-                    if CustomElementRegistry::is_a_global_element_registry(registry.as_deref()) {
-                        document.effective_global_custom_element_registry()
-                    } else {
-                        registry
-                    };
+                let registry = element
+                    .registry_state()
+                    .for_copy(&element.owner_document(), fallback_registry);
                 // Step 2.4. Set copy to the result of creating an element,
                 // given document, node’s local name, node’s namespace,
                 // node’s namespace prefix, node’s is value, false, and registry.
@@ -4234,7 +4319,7 @@ impl Node {
                     ns: element.namespace().clone(),
                     local: element.local_name().clone(),
                 };
-                let element = Element::create(
+                let element = create_element_for(
                     cx,
                     name,
                     element.get_is(),
@@ -4242,9 +4327,8 @@ impl Node {
                     ElementCreator::ScriptCreated,
                     CustomElementCreationMode::Asynchronous,
                     None,
+                    Some(registry),
                 );
-                // TODO: Move this into `Element::create`
-                element.set_custom_element_registry(registry.as_deref(), cx.no_gc());
                 DomRoot::upcast::<Node>(element)
             },
         };
@@ -4264,6 +4348,11 @@ impl Node {
                 let copy_doc = copy.downcast::<Document>().unwrap();
                 copy_doc.set_encoding(node_doc.encoding());
                 copy_doc.set_quirks_mode(node_doc.quirks_mode());
+                // Step 2. If node’s custom element registry’s is scoped is true,
+                // then set copy’s custom element registry to node’s custom element registry.
+                if let RegistryState::Scoped(registry) = node_doc.registry_state() {
+                    copy_doc.set_custom_element_registry(&registry);
+                }
             },
             NodeTypeId::Element(..) => {
                 let node_elem = node.downcast::<Element>().unwrap();
@@ -4312,12 +4401,15 @@ impl Node {
                 shadow_root.DelegatesFocus(),
                 shadow_root.SlotAssignment(),
             )
-            .expect(
-                "placement of attached shadow root must be valid, as this is a copy of an existing one",
-            );
+            // Sanderling: a definition that came after the original can forbid shadow roots.
+            .ok()?;
 
         // Step 7.3 Set copy’s shadow root’s declarative to node’s shadow root’s declarative.
         copy_shadow_root.set_declarative(shadow_root.is_declarative());
+        copy_shadow_root.set_registry_state(&shadow_root.registry_state());
+        copy_shadow_root.set_available_to_element_internals(
+            shadow_root.is_available_to_element_internals(),
+        );
 
         Some((shadow_root, copy_shadow_root))
     }
@@ -4429,6 +4521,10 @@ impl Node {
             &mut writer,
             html_serialize::SerializeOpts {
                 traversal_scope: traversal_scope.clone(),
+                // Sanderling: where scripts cannot run, `<noscript>` has elements, and its texts
+                // are as any other.
+                scripting_enabled: !self.is::<HTMLTemplateElement>() &&
+                    self.owner_doc().scripting_enabled(),
                 ..Default::default()
             },
         );
@@ -4445,31 +4541,6 @@ impl Node {
 
         // FIXME(ajeffrey): Directly convert UTF8 to DOMString
         DOMString::from(String::from_utf8(writer).unwrap())
-    }
-
-    /// <https://w3c.github.io/DOM-Parsing/#dfn-xml-serialization>
-    pub(crate) fn xml_serialize(
-        &self,
-        traversal_scope: xml_serialize::TraversalScope,
-    ) -> Fallible<DOMString> {
-        let mut writer = vec![];
-        xml_serialize::serialize(
-            &mut writer,
-            &HtmlSerialize::new(self),
-            xml_serialize::SerializeOpts { traversal_scope },
-        )
-        .map_err(|error| {
-            error!("Cannot serialize node: {error}");
-            Error::InvalidState(Some("Cannot serialize node".into()))
-        })?;
-
-        // FIXME(ajeffrey): Directly convert UTF8 to DOMString
-        let string = DOMString::from(String::from_utf8(writer).map_err(|error| {
-            error!("Cannot serialize node: {error}");
-            Error::InvalidState(Some("Cannot serialize node".into()))
-        })?);
-
-        Ok(string)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#fragment-serializing-algorithm-steps>
@@ -4493,9 +4564,7 @@ impl Node {
         }
 
         // Step 3. Return the XML serialization of node given require well-formed.
-        // TODO: xml5ever doesn't seem to want require_well_formed
-        let _ = require_well_formed;
-        self.xml_serialize(xml_serialize::TraversalScope::ChildrenOnly(None))
+        serialize_as_xml(cx, self, true, require_well_formed)
     }
 
     pub(crate) fn get_next_sibling_unrooted<'a>(
@@ -5097,7 +5166,7 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
             } else {
                 CloneChildrenFlag::DoNotCloneChildren
             },
-            None,
+            &RegistryState::Null { kept: false },
         );
         Ok(result)
     }

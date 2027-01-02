@@ -179,3 +179,31 @@ fn figures_of_all_materials_can_be_seen() {
         assert_eq!(Scene::parse(&text).unwrap_err().line, 3);
     }
 }
+
+/// Limbs with flat ends, and cuts like a box.
+#[test]
+fn flat_and_square_shapes() {
+    let figure = |more: &str| {
+        let text = format!("color c #ffffff\npart a at 0 0 0\n  limb 0 0 0 to 0 1 0 size .2 flat color c\n{more}");
+        Sculpture::new(Scene::parse(&text).unwrap(), 60).posed(&Pose::default())
+    };
+    let highest = |p: sanderling_sculpt::Posed| p.points.iter().map(|p| p.at.y).fold(0.0, f32::max);
+    assert!((highest(figure("")) - 1.0).abs() < 0.02);
+    assert!((highest(figure("  cut 0 1 0 size 1 .5 1 square")) - 0.5).abs() < 0.03);
+    let bad = "color c #ffffff\npart a at 0 0 0\n  limb 0 0 0 to 0 0 0 size .2 flat color c";
+    assert_eq!(Scene::parse(bad).unwrap_err().line, 3);
+}
+
+#[test]
+fn things_can_be_read() {
+    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/scenes/things");
+    let mut count = 0;
+    for file in std::fs::read_dir(folder).unwrap() {
+        let path = file.unwrap().path();
+        if let Err(error) = Scene::parse(&std::fs::read_to_string(&path).unwrap()) {
+            panic!("{}: {error}", path.display());
+        }
+        count += 1;
+    }
+    assert_eq!(count, 13);
+}

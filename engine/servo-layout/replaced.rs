@@ -30,7 +30,7 @@ use style::properties::ComputedValues;
 use style::url::ComputedUrl;
 use style::values::CSSFloat;
 use style::values::computed::image::Image as ComputedImage;
-use style::values::computed::{Content, Overflow};
+use style::values::computed::{Contain, Content, ContentVisibility, Overflow};
 use style::values::generics::counters::{GenericContentItem, GenericContentItems};
 use style::values::specified::length::LengthPercentage;
 use url::Url;
@@ -278,7 +278,34 @@ impl ReplacedContents {
             }
         };
 
-        let natural_size = natural_size.zoomed(node, context);
+        let mut natural_size = natural_size.zoomed(node, context);
+        // Sanderling: with size containment, its own size does not count.
+        // <https://drafts.csswg.org/css-contain-2/#containment-size>
+        let style = node.style(&context.style_context);
+        let box_style = style.get_box();
+        let mut contain = box_style.contain;
+        if box_style.content_visibility == ContentVisibility::Hidden {
+            contain |= Contain::SIZE;
+        }
+        if contain.intersects(Contain::SIZE) {
+            let size = style.contain_intrinsic_size(None);
+            let is_horizontal = style.writing_mode.is_horizontal();
+            let (width, height) = match is_horizontal {
+                true => (size.inline, size.block),
+                false => (size.block, size.inline),
+            };
+            let (contains_width, contains_height) = match is_horizontal {
+                true => (Contain::INLINE_SIZE, Contain::BLOCK_SIZE),
+                false => (Contain::BLOCK_SIZE, Contain::INLINE_SIZE),
+            };
+            if contain.contains(contains_width) {
+                natural_size.width = Some(width.unwrap_or_default());
+            }
+            if contain.contains(contains_height) {
+                natural_size.height = Some(height.unwrap_or_default());
+            }
+            natural_size.ratio = None;
+        }
         if let ReplacedContentKind::Image(ImageInfo {
             image: Some(Image::Raster(ref image)),
             ..
@@ -543,6 +570,10 @@ impl ReplacedContents {
         style: &ServoArc<ComputedValues>,
         size: PhysicalSize<Au>,
     ) -> Vec<FragmentAndLogicalRect> {
+        // Sanderling
+        if style.get_box().content_visibility == ContentVisibility::Hidden {
+            return Vec::new();
+        }
         let (object_fit_size, mut rect) = self.calculate_fragment_rect(style, size);
         let clip = PhysicalRect::new(PhysicalPoint::origin(), size);
 

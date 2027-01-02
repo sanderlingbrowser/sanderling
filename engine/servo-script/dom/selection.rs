@@ -1537,6 +1537,12 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
         self.document
             .window()
             .layout_reflow(cx, QueryMsg::BoxTreeQuery);
+        // What is selected may be far out of sight.
+        if !self.IsCollapsed(cx) {
+            self.document
+                .window()
+                .layout_reflow_inside(cx, None, QueryMsg::BoxTreeQuery);
+        }
 
         // > The stringification must return the string, which is the concatenation of the
         // > rendered text if there is a range associated with this.

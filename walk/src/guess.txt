@@ -1,0 +1,203 @@
+// What is built where nobody has described the town: an American one of about 1900.
+paints #c9bfa4 #a7a392 #b59a6a #7d8471 #8a5d47 #d2cbb9 #7c8891 #6b5744
+
+// Painted on side walls. None of these firms existed.
+adverts "HALLORAN'S/STOMACH BITTERS" "KELP & CO/FINE BISCUITS" "CHEW/OLD ANCHOR/PLUG TOBACCO" "MERIDIAN/BICYCLES/$35" "LARKSPUR SOAP/WASHES ALL" "GOLDEN HEN/BAKING POWDER" "DR. PELL'S/COUGH SYRUP/25 CENTS" "SMOKE/LA PALOMITA/5 CENT CIGAR" "BRANNOCK BROS/OVERCOATS/$10" "SEA LION/CANNED SALMON" "ORION/OPERA HOUSE/EVERY NIGHT" "TIDEWATER/COAL & WOOD"
+
+building italianate
+  front 6.6..8
+  base 0.7..1.7
+  floors 2|2|3 high 3.3..3.9
+  wall boards paint
+  trim white|white|cream|paint
+  roof flat
+  crown 0.5..1.3
+  cornice 0.35..0.6 brackets 5..11
+  windows hooded|arched|plain wide 0.85..1.05 high 1.9..2.3 every 2.1..2.6
+  75% bay slanted wide 2.6..3.3 deep 0.75..1 at -0.24|-0.24|0.24 from 0|0|1
+  door at 0.27|0.3|-0.28 double|plain|plain hooded|pediment|plain
+  chimney count 1..2
+  pipes
+  15% bills
+
+building stick
+  front 6.8..8
+  base 0.9..1.9
+  floors 2|2|3 high 3.3..3.8
+  wall boards paint
+  trim white|cream|paint|darker
+  roof flat
+  crown 0.7..1.6
+  cornice 0.4..0.65 brackets 7..14
+  windows plain|hooded wide 0.8..1 high 1.9..2.2 every 2..2.5
+  bay square wide 2.5..3.2 deep 0.7..0.95 at -0.25|0.25
+  35% pediment wide 0.36..0.5 high 0.8..1.5 at -0.25|0.25
+  60% bands
+  door at 0.3|-0.3 plain|double hooded|pediment
+  chimney count 1..2
+  pipes
+  12% bills
+
+building queenanne
+  front 7.2..9
+  base 0.8..1.6
+  floors 2 high 3.1..3.5
+  wall boards|shingles paint
+  trim white|cream|paint
+  roof gable pitch 38..52
+  windows plain|hooded wide 0.8..1.1 high 1.7..2 every 2.1..2.7
+  bay slanted|round|square wide 2.6..3.3 deep 0.8..1 at -0.24|0.24 to 0|0|1
+  30% turret right|left wide 2.4..3 high 1..2.2 pitch 55..68
+  65% porch wide 0.45 at 0.27|-0.27 deep 1.2..1.8 posts 2..3
+  door at 0.28|-0.28 plain
+  bands
+  chimney count 1..2
+
+building cottage
+  front 6..8
+  base 0.4..1.2
+  floors 1 high 3..3.6
+  wall boards|boards|bare paint
+  trim white|cream|darker
+  roof gable|gable|hip|along pitch 28..44
+  windows plain wide 0.8..1 high 1.5..1.9 every 2..2.6
+  55% porch wide 0.5|1|1 deep 1.3..2 posts 2..5
+  25% bay slanted wide 2.2..2.7 deep 0.7 at -0.25|0.25
+  door at 0|0.25|-0.25
+  60% chimney
+  35% fence 1 picket deep 1.5..3
+  10% bills
+
+building villa
+  front 9..13
+  base 0.7..1.5
+  floors 2 high 3.4..3.9
+  wall boards|shingles paint
+  trim white|cream
+  roof cross|hip|mansard|along pitch 30..42
+  cornice 0.45..0.7 brackets 8..16
+  windows hooded|arched|plain wide 0.9..1.1 high 1.9..2.3 every 2.3..2.9
+  side windows
+  60% bay slanted|round|square wide 2.6..3.6 deep 0.9..1.2 at -0.28|0.28 to 0|1
+  30% turret right|left wide 2.8..3.8 high 1.5..3 pitch 50..66
+  50% dormers count 1..3
+  75% porch wide 0.5|1 deep 1.8..2.6 posts 4..7
+  door at 0|0.1|-0.1 double|plain
+  chimney count 2..3
+  50% fence 1 picket|hedge deep 2..5
+
+building shophouse
+  front 6.4..8.2
+  base 0.15
+  floors 2|3|3 high 3.5..4
+  wall boards|boards|brick paint
+  trim white|cream|darker
+  roof flat
+  crown 0.5..1.2
+  cornice 0.35..0.55 brackets 4..9
+  shop count 2..4 awning|plain
+  70% bay slanted|square wide 2.3..2.9 deep 0.7..0.95 at -0.25|0.25|0 from 1
+  windows plain|hooded|arched wide 0.9..1.1 high 1.9..2.2 every 1.9..2.5
+  sign "GROCERIES" "HARDWARE" "DRY GOODS" "BAKERY" "SALOON" "TAILOR" "BUTCHER" "HAIR CUTTING" "LAUNDRY" "FISH & OYSTERS" "STOVES & TINWARE" "HAY & GRAIN" "BOOTS & SHOES" "PAINTS & OILS"
+  40% advert
+  chimney count 1..2
+  pipes
+  50% bills
+
+building brickshop
+  front 6.5..9.5
+  base 0.15
+  floors 2|3|3|4 high 3.6..4.3
+  wall brick|brick|brick|plaster
+  trim cream|#8f8878|#6d6658
+  roof flat
+  crown 0.6..1.5
+  cornice 0.35..0.6 brackets 0|7|11
+  shop count 2..4 awning|plain
+  windows arched|hooded|plain wide 0.95..1.25 high 2..2.5 every 1.8..2.6
+  35% bands
+  30% pilasters count 3..5
+  sign "WHOLESALE LIQUORS" "CIGARS" "PRINTING" "CROCKERY" "MUSLIN & LACE" "HATS" "WATCHMAKER" "SADDLERY" "OYSTER HOUSE" "RESTAURANT" "FURNITURE" "TEAS & COFFEES" "SHIP CHANDLERS" "DRUGS"
+  55% advert
+  20% tank wide 2.2..3.2
+  chimney count 1..2
+  pipes
+  50% bills
+
+building offices
+  front 12..18
+  base 0.2
+  floors 4..7 high 3.7..4.1
+  wall brick|brick|stone|plaster
+  trim #a39a87|#8a8272|cream
+  roof flat
+  crown 1..2
+  cornice 0.7..1.2 brackets 12..26
+  shop count 4..7
+  windows arched|hooded|plain|plain wide 1..1.3 high 2..2.4 every 1.9..2.6
+  60% bands
+  70% pilasters count 4..7
+  30% bay square|slanted wide 2.8..3.6 deep 0.8 at -0.3|0|0.3 from 1
+  sign "BANK" "ASSURANCE COMPANY" "SAFE DEPOSIT" "STEAMSHIP OFFICE"
+  35% tank wide 2.6..3.6
+  12% flag high 7..10
+  pipes
+
+building warehouse
+  front 11..18
+  base 0.3
+  floors 1..3 high 4..4.8
+  wall brick|brick|iron|bare
+  trim #6d6658|darker|cream
+  roof flat|flat|gable|along pitch 16..24 iron|tar
+  crown 0.5..1.2
+  windows plain|arched wide 1..1.3 high 1.5..2 every 2.8..3.8
+  gates count 1..3 wide 2.4..3.2 high 2.9..3.4
+  sign "STORAGE" "WOOL" "GRAIN" "LUMBER" "COAL" "FOUNDRY"
+  advert
+  pipes
+  bills
+
+building church
+  size 11..13 22..27
+  base 0.8..1.4
+  floors 1 high 6.5..7.5
+  wall boards white|white|cream|#b9b2a0
+  trim white|#8d8068
+  roof gable pitch 48..56
+  windows pointed|pointed|arched wide 1.1 high 3.6 every 3.4
+  side windows
+  door at 0 double pediment
+  part at 0|-4.5|4.5 -10.5 size 4.4 4.4
+  base 1
+  floors 3 high 5..5.6
+  wall boards white
+  windows pointed wide 0.9 high 2.4 every 3
+  side windows
+  cornice 0.4 back
+  roof spire pitch 74..78
+
+elsewhere dense 0.1
+  6 cottage
+  3 queenanne
+  3 villa
+  0.03 church
+elsewhere dense 0.3
+  4 queenanne
+  4 italianate
+  3 stick
+  3 cottage
+  1 shophouse
+  0.03 church
+elsewhere dense 0.55
+  4 italianate
+  4 stick
+  2 queenanne
+  3 shophouse
+  2 brickshop
+  0.03 church
+elsewhere dense 0.85
+  6 brickshop
+  2 offices
+  2 shophouse
+  1 warehouse

@@ -14,8 +14,8 @@ use servo_arc::Arc;
 use servo_url::ServoUrl;
 use style::attr::AttrValue;
 use style::properties::{
-    Importance, LonghandId, PropertyDeclarationBlock, PropertyId, ShorthandId,
-    SourcePropertyDeclaration, parse_one_declaration_into, parse_style_attribute,
+    Importance, LonghandId, PropertyDeclarationBlock, PropertyDeclarationId, PropertyId,
+    ShorthandId, SourcePropertyDeclaration, parse_one_declaration_into, parse_style_attribute,
 };
 use style::selector_parser::PseudoElement;
 use style::shared_lock::Locked;
@@ -24,6 +24,8 @@ use style::stylesheets::{CssRuleType, Origin, StylesheetInDocument, UrlExtraData
 use style_traits::ParsingMode;
 
 use super::cssrule::CSSRule;
+use super::cssstylevalue::StyleValueSource;
+use super::stylepropertymap::is_whole_value;
 use crate::dom::bindings::codegen::Bindings::CSSStyleDeclarationBinding::CSSStyleDeclarationMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
@@ -336,6 +338,77 @@ impl CSSStyleDeclaration {
             let declaration = pdb.declarations().get(index as usize)?;
             Some(DOMString::from(declaration.id().name()))
         })
+    }
+
+    /// Sanderling: what the typed object model needs of the declarations. None of these are for
+    /// computed styles.
+    pub(super) fn declared_property_id(&self, index: usize) -> Option<PropertyId> {
+        self.owner.with_block(|pdb| {
+            Some(match pdb.declarations().get(index)?.id() {
+                PropertyDeclarationId::Longhand(longhand) => PropertyId::NonCustom(longhand.into()),
+                PropertyDeclarationId::Custom(name) => PropertyId::Custom(name.clone()),
+            })
+        })
+    }
+
+    pub(super) fn declared_value(&self, property: &PropertyId) -> Option<StyleValueSource> {
+        self.owner
+            .with_block(|pdb| StyleValueSource::from_block(pdb, property))
+    }
+
+    /// The text of a list that more can be added to. An error if that is not possible.
+    pub(super) fn declared_list(&self, property: &PropertyId) -> Result<Option<String>, ()> {
+        self.owner.with_block(|pdb| {
+            let Err(id) = property.as_shorthand() else {
+                return Err(());
+            };
+            let Some((declaration, _)) = pdb.get(id) else {
+                return Ok(None);
+            };
+            if is_whole_value(declaration) {
+                return Err(());
+            }
+            let mut text = String::new();
+            declaration.to_css(&mut text).map_err(|_| ())?;
+            Ok(Some(text))
+        })
+    }
+
+    /// Returns whether the text is a valid value of the property.
+    pub(super) fn parse_value(
+        &self,
+        property: &PropertyId,
+        text: &str,
+        declarations: &mut SourcePropertyDeclaration,
+    ) -> bool {
+        let rule_type = self.owner.rule_type();
+        property.allowed_in_rule(rule_type.into()) &&
+            parse_one_declaration_into(
+                declarations,
+                property.clone(),
+                text,
+                Origin::Author,
+                &UrlExtraData(self.owner.base_url().get_arc()),
+                None,
+                ParsingMode::DEFAULT,
+                self.owner.window().Document().quirks_mode(),
+                rule_type,
+            )
+            .is_ok()
+    }
+
+    pub(super) fn set_declarations(
+        &self,
+        cx: &mut JSContext,
+        declarations: &mut SourcePropertyDeclaration,
+    ) {
+        self.owner.mutate_associated_block(cx, |pdb, changed| {
+            let mut updates = Default::default();
+            *changed = pdb.prepare_for_update(declarations, Importance::Normal, &mut updates);
+            if *changed {
+                pdb.update(declarations.drain(), Importance::Normal, &mut updates);
+            }
+        });
     }
 
     pub(crate) fn update_property_declaration_block(

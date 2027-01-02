@@ -20,7 +20,7 @@ use url::Url;
 const PROVEN_AFTER: Duration = Duration::from_secs(10);
 /// So that pages come first when the browser starts.
 const START_DELAY: Duration = Duration::from_secs(60);
-const CHECK_EVERY: Duration = Duration::from_secs(4 * 3600);
+const CHECK_EVERY: Duration = Duration::from_secs(3600);
 /// How long to wait after a failure.
 const RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
 /// How often to look at the clock, which goes on while the computer sleeps and timers do not.

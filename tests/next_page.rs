@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,8 @@ const HOME: &str = "<!DOCTYPE html><title>Home</title><style>
 a, button { position: absolute; left: 400px; width: 160px; height: 30px; background: #fd4 }
 </style>
 <a href=/next style='top: 300px'>Next</a>
+<a href='/next?ref=home' style='top: 30px'>Says where it is</a>
+<a href=/swap style='top: 250px' onclick='history.pushState(0, ``, `/${Math.random()}`); return false'>Swap</a>
 <a href=/logout style='top: 400px'>Sign out</a>
 <a href='/next?id=1' style='top: 500px'>With a parameter</a>
 <a href=/file style='top: 600px'>A file</a>
@@ -112,7 +114,11 @@ fn answer(mut stream: TcpStream, asked: &Asked) -> std::io::Result<()> {
     )
 }
 
+/// There is one mouse and one screen for all tests.
+static SCREEN: Mutex<()> = Mutex::new(());
+
 struct Browser {
+    _screen: MutexGuard<'static, ()>,
     folder: PathBuf,
     asked: Asked,
     child: Child,
@@ -124,6 +130,7 @@ impl Browser {
     }
 
     fn start_with(name: &str, page: &str, variables: &[(&str, &str)]) -> Self {
+        let screen = SCREEN.lock().unwrap_or_else(|error| error.into_inner());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}/{page}", listener.local_addr().unwrap());
         let asked = Asked::default();
@@ -148,12 +155,14 @@ impl Browser {
             .envs(variables.iter().copied())
             .spawn()
             .unwrap();
-        let browser = Self { folder, asked, child };
+        let browser = Self { _screen: screen, folder, asked, child };
         browser.wait_for("GET /sees/");
         let windows = xdotool(&["search", "--onlyvisible", "--name", "Home"]);
         let window = windows.lines().last().expect("a window").to_owned();
         xdotool(&["windowmove", "--sync", &window, "0", "0"]);
         xdotool(&["windowsize", "--sync", &window, "1200", "850"]);
+        // Without a window manager nobody else gives it the keyboard.
+        xdotool(&["windowfocus", "--sync", &window]);
         thread::sleep(Duration::from_millis(500));
         browser
     }
@@ -299,6 +308,30 @@ fn leaves_others_alone() {
     // A file is no page. The click asks for it in the ordinary way.
     xdotool(&["click", "1"]);
     browser.wait_for("GET /file [] ");
+}
+
+/// Some sites only change the page that is there when a link is clicked. Then no page is prepared after
+/// the second time.
+#[test]
+fn learns_that_a_site_swaps() {
+    let browser = Browser::start("swaps");
+    let prepared = || browser.all("GET /swap [prefetch;prerender]").len();
+    for times in 1..=2 {
+        move_to_link(250.0);
+        thread::sleep(Duration::from_millis(700));
+        assert_eq!(prepared(), times);
+        xdotool(&["click", "1"]);
+        thread::sleep(Duration::from_secs(1));
+    }
+    move_to_link(250.0);
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(prepared(), 2);
+
+    // A parameter that only says where the link was does nothing else.
+    drop(browser);
+    let browser = Browser::start("where");
+    move_to_link(30.0);
+    browser.wait_for("GET /next?ref=home [prefetch;prerender]");
 }
 
 #[test]

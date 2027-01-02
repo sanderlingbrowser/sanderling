@@ -216,6 +216,9 @@ impl WaitQueues {
                     } else {
                         // Publish in the order of the list; wake the destination after the walk.
                         key.post(WaitResult::Ok);
+                        if !notification.posted.iter().any(|inbox| key.is_of(inbox)) {
+                            notification.posted.push(Arc::clone(&key.inbox));
+                        }
                     }
                     notification.wakes.extend(ready.borrow_mut().take());
                 }

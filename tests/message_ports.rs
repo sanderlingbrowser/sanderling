@@ -93,6 +93,45 @@ port1.onmessage = event => {
 port2.postMessage("x");
 </script>"#;
 
+/// What waited in a port comes after the script that listens, not in the middle of it, in the order in
+/// which it was sent, also if the port was given away meanwhile, and before the port is closed.
+const WAITING: &str = r#"<!DOCTYPE html><title>started</title><script>
+const wait = ms => new Promise(done => setTimeout(done, ms));
+(async () => {
+    const seen = [];
+    const { port1, port2 } = new MessageChannel();
+    port2.postMessage(1);
+    port2.postMessage(2);
+    await wait(50);
+    port2.postMessage(3);
+    const moved = new Promise(done => { onmessage = event => done(event.ports[0]); });
+    postMessage("port", "*", [port1]);
+    port2.postMessage(4);
+    const port = await moved;
+    port2.postMessage(5);
+    await wait(50);
+    const closed = new Promise(done => port.onclose = () => { seen.push("closed"); done(); });
+    port.onmessage = ({ data }) => {
+        seen.push(data);
+        Promise.resolve().then(() => seen.push("then"));
+        if (data === 1) { port2.postMessage(6); port2.close(); }
+    };
+    seen.push("listens");
+    await Promise.race([closed, wait(5000)]);
+    // Only once.
+    await wait(100);
+    document.title = seen.join();
+})();
+</script>"#;
+
+/// An exception of any name can be sent.
+const EXCEPTION: &str = r#"<!DOCTYPE html><title>started</title><script>
+const { port1, port2 } = new MessageChannel();
+port1.onmessage = ({ data }) => { document.title = data.name + ":" + data.message; };
+port1.onmessageerror = () => { document.title = "not read"; };
+port2.postMessage(new DOMException("why", "MyError"));
+</script>"#;
+
 /// A broadcast from a same-origin worker reaches the page.
 const BROADCAST: &str = r#"<!DOCTYPE html><title>started</title><script>
 const channel = new BroadcastChannel("c");
@@ -197,6 +236,11 @@ fn messages_arrive() {
     assert_eq!(run(FRAME_EXIT), "survived");
     assert_eq!(run(ORIGIN), "no origin");
     assert_eq!(run(BROADCAST), "broadcast");
+    assert_eq!(run(EXCEPTION), "MyError:why");
+    assert_eq!(
+        run(WAITING),
+        "listens,1,then,2,then,3,then,4,then,5,then,6,then,closed"
+    );
     // Waits for the shared worker without end, as all runs in one process here.
     std::mem::forget(servo);
 }

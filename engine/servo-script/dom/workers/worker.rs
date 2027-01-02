@@ -126,7 +126,7 @@ impl Worker {
         let mut realm = enter_auto_realm(cx, target);
         let cx = &mut realm.current_realm();
         rooted!(&in(cx) let mut message = UndefinedValue());
-        if let Ok(ports) = structuredclone::read(cx, &global, data, message.handle_mut()) {
+        if let Some(ports) = structuredclone::read_for_event(cx, &global, data, message.handle_mut()) {
             MessageEvent::dispatch_jsval(cx, target, &global, message.handle(), None, None, ports);
         } else {
             // Step 4 of the "port post message steps" of the implicit messageport, fire messageerror.

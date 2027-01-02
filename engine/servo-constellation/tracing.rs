@@ -78,6 +78,7 @@ mod from_embedder {
                 Self::PaintMetric(..) => target!("PaintMetric"),
                 Self::EvaluateJavaScript(..) => target!("EvaluateJavaScript"),
                 Self::CreateMemoryReport(..) => target!("CreateMemoryReport"),
+                Self::ListProcesses(..) => target!("ListProcesses"),
                 Self::SendImageKeysForPipeline(..) => target!("SendImageKeysForPipeline"),
                 Self::PreferencesUpdated(..) => target!("PreferencesUpdated"),
                 Self::SpellingChanged => target!("SpellingChanged"),

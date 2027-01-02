@@ -510,6 +510,10 @@ impl RequestFilter for Routes {
         self.requests.check_addresses(host, addresses);
     }
 
+    fn is_local(&self, host: &str) -> Option<bool> {
+        self.requests.is_local(host)
+    }
+
     fn wants_body(&self, request: &Request) -> bool {
         let state = lock(&self.state);
         let wishes = request.target_webview_id.and_then(|tab| state.tabs.get(&tab));

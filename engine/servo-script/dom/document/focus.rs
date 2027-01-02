@@ -33,7 +33,6 @@ use crate::dom::document_embedder_controls::ControlElement;
 use crate::dom::focusevent::FocusEventType;
 use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
 use crate::dom::html::htmltextareaelement::HTMLTextAreaElement;
-use crate::dom::input_type::ValueChangeEvents;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::focus::{FocusNavigationScopeOwner, FocusTrigger};
 use crate::dom::types::{Element, EventTarget, FocusEvent, HTMLElement, HTMLIFrameElement, Window};
@@ -590,15 +589,16 @@ impl DocumentFocusHandler {
             // focused without committing that change (such that it is different to what it was
             // when the control was first focused), then:
             if let Some(element) = entry.element() &&
-                let Some(input) = element.downcast::<HTMLInputElement>() &&
-                input.does_change_event_apply() &&
-                !input.has_defined_activation_behavior() &&
-                input.changed_by_user_while_focused()
+                let Some(input) = element.downcast::<HTMLInputElement>()
             {
                 // Step 2.1.1: Set entry's user validity to true.
-                input.set_user_validity(cx.no_gc(), true);
                 // Step 2.1.2: Fire an event named change at the element, with the bubbles attribute initialized to true.
-                input.fire_value_change_events(cx, ValueChangeEvents::Change);
+                input.commit_change_of_user(cx);
+            } else if let Some(element) = entry.element() &&
+                let Some(textarea) = element.downcast::<HTMLTextAreaElement>()
+            {
+                // Added for Sanderling: the standard only names inputs, browsers do it here too.
+                textarea.commit_change_of_user(cx);
             }
 
             // Step 2.2:

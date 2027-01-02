@@ -7,13 +7,12 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 
 use dom_struct::dom_struct;
-use html5ever::{LocalName, Namespace, local_name, ns};
+use html5ever::{Attribute, LocalName, Namespace, local_name, ns};
 use js::context::JSContext;
 use js::rust::HandleObject;
 use script_bindings::cell::DomRefCell;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
-use style::attr::AttrValue;
 use url::Url;
 
 use crate::dom::Node;
@@ -23,25 +22,30 @@ use crate::dom::bindings::codegen::Bindings::SanitizerBinding::{
     SanitizerAttribute, SanitizerAttributeNamespace, SanitizerConfig, SanitizerElement,
     SanitizerElementNamespace, SanitizerElementNamespaceWithAttributes,
     SanitizerElementWithAttributes, SanitizerMethods, SanitizerPI, SanitizerPresets,
-    SanitizerProcessingInstruction, SetHTMLOptions, SetHTMLUnsafeOptions,
+    SanitizerProcessingInstruction,
 };
 use crate::dom::bindings::codegen::UnionTypes::{
     SanitizerConfigOrSanitizerPresets, SanitizerOrSanitizerConfigOrSanitizerPresets,
 };
 use crate::dom::bindings::domname::is_custom_data_attribute;
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
-use crate::dom::bindings::inheritance::{Castable, CharacterDataTypeId, NodeTypeId};
+use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::console::Console;
+use crate::dom::customelementregistry::RegistryState;
 use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::element::Element;
 use crate::dom::eventtarget::CONTENT_EVENT_HANDLER_NAMES;
+use crate::dom::htmlstreamparser::parse_sanitized_fragment;
+use crate::dom::html::htmlscriptelement::HTMLScriptElement;
 use crate::dom::html::htmltemplateelement::HTMLTemplateElement;
+use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::node::NodeTraits;
-use crate::dom::processinginstruction::ProcessingInstruction;
 use crate::dom::servoparser::ServoParser;
+use crate::dom::svg::svgscriptelement::SVGScriptElement;
+use crate::dom::trustedtypes::trustedhtmlparseroptions::ParserOptions;
 use crate::dom::window::Window;
 
 #[dom_struct]
@@ -77,14 +81,14 @@ impl Sanitizer {
     pub(crate) fn get_sanitizer_instance_from_options(
         cx: &mut JSContext,
         window: &Window,
-        options: &impl SanitizerMember,
+        sanitizer: &SanitizerOrSanitizerConfigOrSanitizerPresets,
         safe: bool,
     ) -> Fallible<DomRoot<Sanitizer>> {
         // Step 1. Let sanitizerSpec be "default".
         // Step 2. If options["sanitizer"] exists, then set sanitizerSpec to options["sanitizer"].
         //
-        // NOTE: options["sanitizer"] always exists.
-        let mut sanitizer_spec = options.sanitizer().clone();
+        // NOTE: callers only get here if options["sanitizer"] exists.
+        let mut sanitizer_spec = sanitizer.clone();
 
         // Step 3. Assert: sanitizerSpec is either a Sanitizer instance, a SanitizerPresets member,
         // or a SanitizerConfig dictionary.
@@ -155,425 +159,453 @@ impl Sanitizer {
         Ok(())
     }
 
+    /// Sanderling: a new object with the same configuration.
+    pub(crate) fn copy(&self, cx: &mut JSContext, window: &Window) -> DomRoot<Sanitizer> {
+        let configuration = self.configuration.borrow().clone();
+        Sanitizer::new_with_proto(cx, window, None, configuration)
+    }
+
     /// <https://wicg.github.io/sanitizer-api/#set-and-filter-html>
-    pub(crate) fn set_and_filter_html(
+    ///
+    /// Sanderling: also the methods that leave what is already in `target`.
+    pub(crate) fn filter_and_insert_html(
         cx: &mut JSContext,
         target: &Node,
         context_element: &Element,
         html: DOMString,
-        options: &impl SanitizerMember,
+        options: &ParserOptions,
         safe: bool,
+        place: HTMLPlace<'_>,
     ) -> ErrorResult {
         // Step 1. If safe and contextElement’s local name is "script" and contextElement’s
         // namespace is the HTML namespace or the SVG namespace, then return.
-        if safe &&
-            context_element.local_name() == &local_name!("script") &&
-            (context_element.namespace() == &ns!(html) ||
-                context_element.namespace() == &ns!(svg))
-        {
+        if safe && is_script(context_element) {
             return Ok(());
         }
 
-        // Step 2. Let sanitizer be the result of calling get a sanitizer instance from options with
-        // options and safe.
-        let sanitizer = Sanitizer::get_sanitizer_instance_from_options(
-            cx,
-            &target.owner_window(),
-            options,
-            safe,
-        )?;
+        // Steps 2 to 6.
+        let fragment =
+            Sanitizer::parse_and_filter_html(
+                cx,
+                context_element,
+                html,
+                options,
+                safe,
+                true,
+                &RegistryState::of(target),
+            )?;
 
-        // Step 3. Let newChildren be the result of the HTML fragment parsing algorithm given
-        // contextElement, html, and true.
-        let new_children = ServoParser::parse_html_fragment(cx, context_element, html, true);
-
-        // Step 4. Let fragment be a new DocumentFragment whose node document is contextElement’s
-        // node document.
-        let context_document = context_element.owner_document();
-        let fragment = DomRoot::upcast::<Node>(DocumentFragment::new(cx, &context_document));
-
-        // Step 5. For each node in newChildren, append node to fragment.
-        for child in new_children {
-            fragment
-                .AppendChild(cx, &child)
-                .expect("Must be able to append child to node");
+        // No script of the page has run since the caller looked at the tree, but these would
+        // return an error if it were otherwise.
+        match place {
+            // Step 7. Replace all with fragment within target.
+            HTMLPlace::All => Node::replace_all(cx, Some(&fragment), target),
+            HTMLPlace::Start => {
+                let first_child = target.GetFirstChild();
+                Node::pre_insert(cx, &fragment, target, first_child.as_deref())?;
+            },
+            HTMLPlace::End => {
+                Node::pre_insert(cx, &fragment, target, None)?;
+            },
+            HTMLPlace::Before(node) => {
+                Node::pre_insert(cx, &fragment, target, Some(node))?;
+            },
+            HTMLPlace::After(node) => {
+                let next_sibling = node.GetNextSibling();
+                Node::pre_insert(cx, &fragment, target, next_sibling.as_deref())?;
+            },
+            HTMLPlace::InsteadOf(node) => {
+                target.ReplaceChild(cx, &fragment, node)?;
+            },
         }
-
-        // Step 6. Run sanitize on fragment using sanitizer and safe.
-        sanitizer.sanitize(cx, &fragment, safe)?;
-
-        // Step 7. Replace all with fragment within target.
-        Node::replace_all(cx, Some(&fragment), target);
-
         Ok(())
     }
 
-    /// <https://html.spec.whatwg.org/multipage/#sanitize>
-    pub(crate) fn sanitize(&self, cx: &mut JSContext, node: &Node, safe: bool) -> ErrorResult {
-        // Step 1. Let configuration be sanitizer's configuration.
-        {
-            let mut configuration = self.configuration.borrow_mut();
+    /// Steps 2 to 6 of <https://wicg.github.io/sanitizer-api/#set-and-filter-html>
+    ///
+    /// Sanderling: the fragment stays in the document of the parser, where nothing loads, until
+    /// it has been sanitized and the caller inserts it.
+    pub(crate) fn parse_and_filter_html(
+        cx: &mut JSContext,
+        context_element: &Element,
+        html: DOMString,
+        options: &ParserOptions,
+        safe: bool,
+        allow_declarative_shadow_roots: bool,
+        registry: &RegistryState,
+    ) -> Fallible<DomRoot<Node>> {
+        // Step 2. Let sanitizer be the result of calling get a sanitizer instance from options with
+        // options and safe.
+        let sanitizer = Sanitizer::for_parser(cx, &context_element.owner_window(), options, safe)?;
 
-            // Step 2. Assert: configuration is valid.
-            debug_assert!(configuration.is_valid());
-
-            // Step 3. If safe is true, then remove unsafe from configuration.
-            if safe {
-                configuration.remove_unsafe();
+        // Sanderling: then the parser sanitizes, as some things can't be undone afterwards.
+        if let Some(sanitizer) = sanitizer {
+            let fragment = parse_sanitized_fragment(
+                cx,
+                context_element,
+                html,
+                &sanitizer,
+                allow_declarative_shadow_roots,
+                registry,
+            );
+            if options.run_scripts && !safe {
+                let_scripts_run(cx, &fragment);
             }
+            return Ok(fragment);
         }
 
-        let configuration = self.configuration.borrow();
-        // Step 4. Run the inner sanitize steps given node and configuration.
-        inner_sanitize_steps(cx, node, &configuration)
+        // Step 3. Let newChildren be the result of the HTML fragment parsing algorithm given
+        // contextElement, html, and true.
+        let mut new_children = ServoParser::parse_html_fragment(
+            cx,
+            context_element,
+            html,
+            allow_declarative_shadow_roots,
+            registry,
+        )
+        .peekable();
+
+        // Step 4. Let fragment be a new DocumentFragment.
+        let document = match new_children.peek() {
+            Some(child) => child.owner_document(),
+            None => context_element.owner_document(),
+        };
+        let fragment = DomRoot::upcast::<Node>(DocumentFragment::new(cx, &document));
+
+        // Step 5. For each node in newChildren, append node to fragment.
+        for child in new_children {
+            fragment.AppendChild(cx, &child)?;
+        }
+
+        if options.run_scripts && !safe {
+            let_scripts_run(cx, &fragment);
+        }
+        Ok(fragment)
     }
 }
 
-/// <https://html.spec.whatwg.org/multipage/#inner-sanitize-steps>
-fn inner_sanitize_steps(
-    cx: &mut JSContext,
-    node: &Node,
+/// Sanderling: for the parser of streams, which sanitizes before it makes anything.
+impl Sanitizer {
+    /// The sanitizer that the options want, as an object that no page has, as it must not change
+    /// while markup is parsed.
+    pub(crate) fn for_parser(
+        cx: &mut JSContext,
+        window: &Window,
+        options: &ParserOptions,
+        safe: bool,
+    ) -> Fallible<Option<DomRoot<Sanitizer>>> {
+        if !safe {
+            return options.own_sanitizer(cx, window);
+        }
+        let Some(sanitizer) = &options.sanitizer else {
+            unreachable!("The safe methods have a sanitizer by default");
+        };
+        let sanitizer =
+            Sanitizer::get_sanitizer_instance_from_options(cx, window, sanitizer, true)?;
+        let sanitizer = sanitizer.copy(cx, window);
+        sanitizer.configuration.borrow_mut().remove_unsafe();
+        Ok(Some(sanitizer))
+    }
+
+    pub(crate) fn verdict_on(&self, local_name: &LocalName, namespace: &Namespace) -> Verdict {
+        verdict_on(
+            &self.configuration.borrow(),
+            &element_name(local_name, namespace),
+        )
+    }
+
+    pub(crate) fn filter_attributes(
+        &self,
+        local_name: &LocalName,
+        namespace: &Namespace,
+        attributes: &mut Vec<Attribute>,
+    ) {
+        if attributes.is_empty() {
+            return;
+        }
+        let configuration = self.configuration.borrow();
+        let element_name = element_name(local_name, namespace);
+        let element_with_local_attributes =
+            element_with_local_attributes(&configuration, &element_name);
+        attributes.retain(|attribute| {
+            !must_remove_attribute(
+                &configuration,
+                namespace,
+                &element_name,
+                &element_with_local_attributes,
+                &attribute.name.local,
+                &attribute.name.ns,
+                &attribute.value,
+            )
+        });
+    }
+
+    pub(crate) fn allows_comments(&self) -> bool {
+        self.configuration.borrow().comments == Some(true)
+    }
+
+    pub(crate) fn allows_processing_instruction(&self, target: DOMString) -> bool {
+        allows_processing_instruction(&self.configuration.borrow(), target)
+    }
+}
+
+/// Sanderling: where [`Sanitizer::filter_and_insert_html`] puts the new nodes in its target.
+pub(crate) enum HTMLPlace<'a> {
+    All,
+    Start,
+    End,
+    Before(&'a Node),
+    After(&'a Node),
+    InsteadOf(&'a Node),
+}
+
+pub(crate) fn is_script(element: &Element) -> bool {
+    *element.local_name() == local_name!("script") &&
+        matches!(*element.namespace(), ns!(html) | ns!(svg))
+}
+
+/// Sanderling: for `runScripts`. The parser of fragments has marked all of the scripts as already
+/// started, also those in templates and shadow roots.
+fn let_scripts_run(cx: &mut JSContext, fragment: &Node) {
+    let mut roots = vec![DomRoot::from_ref(fragment)];
+    while let Some(root) = roots.pop() {
+        for node in root.traverse_preorder(ShadowIncluding::Yes) {
+            if let Some(script) = node.downcast::<HTMLScriptElement>() {
+                script.start_as_if_added();
+                // The parser wrote this text, so Trusted Types don't have to look at it.
+                script.set_initial_script_text();
+            } else if let Some(script) = node.downcast::<SVGScriptElement>() {
+                script.may_run_again(cx);
+            } else if let Some(template) = node.downcast::<HTMLTemplateElement>() {
+                roots.push(DomRoot::upcast(template.Content(cx)));
+            }
+        }
+    }
+}
+
+/// Sanderling: what the steps below do with an element. The parser of streams asks before it makes
+/// one.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Verdict {
+    Keep,
+    Remove,
+    ReplaceWithChildren,
+}
+
+fn element_name(local_name: &LocalName, namespace: &Namespace) -> SanitizerElement {
+    SanitizerElement::SanitizerElementNamespace(SanitizerElementNamespace {
+        name: TracedDOMString::from(local_name.clone()).root(),
+        namespace: Some(TracedDOMString::from(namespace.clone()).root()),
+    })
+}
+
+/// Steps 1.5.2 to 1.5.4 of <https://html.spec.whatwg.org/multipage/#inner-sanitize-steps>
+fn verdict_on(configuration: &SanitizerConfig, element_name: &SanitizerElement) -> Verdict {
+    if configuration
+        .replaceWithChildrenElements
+        .as_ref()
+        .is_some_and(|elements| elements.contains_item(element_name))
+    {
+        return Verdict::ReplaceWithChildren;
+    }
+    let is_removed = match &configuration.elements {
+        Some(elements) => !elements.contains_item(element_name),
+        None => configuration
+            .removeElements
+            .as_ref()
+            .is_some_and(|elements| elements.contains_item(element_name)),
+    };
+    if is_removed {
+        Verdict::Remove
+    } else {
+        Verdict::Keep
+    }
+}
+
+/// Step 1.4 of <https://html.spec.whatwg.org/multipage/#inner-sanitize-steps>
+fn allows_processing_instruction(configuration: &SanitizerConfig, target: DOMString) -> bool {
+    // Step 1.4.1. Let piTarget be child's target.
+    let target = SanitizerPI::String(target);
+
+    // Step 1.4.2. If configuration["processingInstructions"] exists:
+    // Step 1.4.2.1. If configuration["processingInstructions"] does not contain
+    // piTarget, then remove child.
+    // Step 1.4.3. Otherwise:
+    // Step 1.4.3.1. If configuration["removeProcessingInstructions"] contains
+    // piTarget, then remove child.
+    configuration
+        .processingInstructions
+        .as_ref()
+        .is_none_or(|allowed| allowed.contains_target(&target)) &&
+        configuration
+            .removeProcessingInstructions
+            .as_ref()
+            .is_none_or(|removed| !removed.contains_target(&target))
+}
+
+/// Steps 1.5.7 and 1.5.8 of <https://html.spec.whatwg.org/multipage/#inner-sanitize-steps>
+fn element_with_local_attributes(
     configuration: &SanitizerConfig,
-) -> ErrorResult {
-    // Step 1. For each child of node’s children:
-    for child in node.children() {
-        // Step 1.1. Assert: child is a Text, Comment, Element, ProcessingInstruction, or
-        // DocumentType node.
-        assert!(matches!(
-            child.type_id(),
-            NodeTypeId::CharacterData(CharacterDataTypeId::Text(_)) |
-                NodeTypeId::CharacterData(CharacterDataTypeId::Comment) |
-                NodeTypeId::Element(_) |
-                NodeTypeId::CharacterData(CharacterDataTypeId::ProcessingInstruction) |
-                NodeTypeId::DocumentType
-        ));
+    element_name: &SanitizerElement,
+) -> SanitizerElementWithAttributes {
+    // Step 1.5.8. If configuration["elements"] exists and configuration["elements"]
+    // contains elementName, then set elementWithLocalAttributes to
+    // configuration["elements"][elementName].
+    configuration
+        .elements
+        .iter()
+        .flatten()
+        .find(|entry| {
+            entry.name() == element_name.name() && entry.namespace() == element_name.namespace()
+        })
+        .cloned()
+        // Step 1.5.7. Let elementWithLocalAttributes be « [] ».
+        .unwrap_or_else(|| SanitizerElementWithAttributes::String(DOMString::new()))
+}
 
-        match child.type_id() {
-            // Step 1.2. If child is a DocumentType or Text node, then continue.
-            NodeTypeId::DocumentType | NodeTypeId::CharacterData(CharacterDataTypeId::Text(_)) => {
-                continue;
+/// Step 1.5.9 of <https://html.spec.whatwg.org/multipage/#inner-sanitize-steps>
+fn must_remove_attribute(
+    configuration: &SanitizerConfig,
+    element_namespace: &Namespace,
+    element_name: &SanitizerElement,
+    element_with_local_attributes: &SanitizerElementWithAttributes,
+    attribute_local_name: &LocalName,
+    attribute_namespace: &Namespace,
+    attribute_value: &str,
+) -> bool {
+    // Step 1. Let attrName be a SanitizerAttributeNamespace with attribute’s
+    // local name and namespace.
+    let attribute_name =
+        SanitizerAttribute::SanitizerAttributeNamespace(SanitizerAttributeNamespace {
+            name: TracedDOMString::from(attribute_local_name.clone()).root(),
+            namespace: if attribute_namespace.is_empty() {
+                None
+            } else {
+                Some(TracedDOMString::from(attribute_namespace.clone()).root())
             },
+        });
 
-            // Step 1.3. If child is a Comment node:
-            NodeTypeId::CharacterData(CharacterDataTypeId::Comment) => {
-                // Step 1.3.1. If configuration["comments"] is not true, then remove child.
-                if configuration.comments != Some(true) {
-                    child.remove_self(cx);
-                }
-                // Step 1.3.2. Continue.
-                continue;
-            },
-
-            // Step 1.4. If child is a ProcessingInstruction node:
-            //
-            // FIXME: <https://github.com/whatwg/html/pull/12118>
-            // Currently, processing instructions are parsed as comments, since HTML parsing has not
-            // yet supported processing instructions. This will be resolved once the PR
-            // <https://github.com/whatwg/html/pull/12118> at HTML specification is merged and the
-            // relavent changes are implemented in html5ever.
-            NodeTypeId::CharacterData(CharacterDataTypeId::ProcessingInstruction) => {
-                // Step 1.4.1. Let piTarget be child's target.
-                let pi_target = SanitizerPI::String(
-                    child
-                        .downcast::<ProcessingInstruction>()
-                        .expect("Guaranteed by pattern matching of child.type_id()")
-                        .target()
-                        .clone()
-                        .root(),
-                );
-
-                // Step 1.4.2. If configuration["processingInstructions"] exists:
-                // Step 1.4.2.1. If configuration["processingInstructions"] does not contain
-                // piTarget, then remove child.
-                // Step 1.4.3. Otherwise:
-                // Step 1.4.3.1. If configuration["removeProcessingInstructions"] contains
-                // piTarget, then remove child.
-                if configuration.processingInstructions.as_ref().is_some_and(
-                    |configuration_processing_instructions| {
-                        !configuration_processing_instructions.contains_target(&pi_target)
-                    },
-                ) || configuration
-                    .removeProcessingInstructions
-                    .as_ref()
-                    .is_some_and(|configuration_remove_processing_instructions| {
-                        configuration_remove_processing_instructions.contains_target(&pi_target)
-                    })
-                {
-                    child.remove_self(cx);
-                }
-            },
-
-            // Step 1.5. Otherwise:
-            _ => {
-                // Step 1.5.1. Let elementName be a SanitizerElementNamespace with child’s local
-                // name and namespace.
-                let child = DomRoot::downcast::<Element>(child).expect("Guaranteed by Step 1.1");
-                let element_name =
-                    SanitizerElement::SanitizerElementNamespace(SanitizerElementNamespace {
-                        name: TracedDOMString::from(child.local_name().clone()).root(),
-                        namespace: Some(TracedDOMString::from(child.namespace().clone()).root()),
-                    });
-
-                // Step 1.5.2. If configuration["replaceWithChildrenElements"] exists and if
-                // configuration["replaceWithChildrenElements"] contains elementName:
-                if configuration
-                    .replaceWithChildrenElements
-                    .as_ref()
-                    .is_some_and(|configuration_replace_with_children_elements| {
-                        configuration_replace_with_children_elements.contains_item(&element_name)
-                    })
-                {
-                    // Step 1.5.2.1. Assert: node does not implement Document.
-                    assert!(!matches!(node.type_id(), NodeTypeId::Document(_)));
-
-                    // Step 1.5.2.2. Call sanitize core on child with configuration and
-                    // handleJavascriptNavigationUrls.
-                    inner_sanitize_steps(cx, child.upcast(), configuration)?;
-
-                    // Step 1.5.2.3. Let fragment be the result of creating a document fragment
-                    // given node's node document.
-                    let fragment = DocumentFragment::new(cx, &node.owner_document());
-
-                    // Step 1.5.2.4. For each innerChild of child’s children, append innerChild to
-                    // fragment.
-                    let child = DomRoot::upcast::<Node>(child);
-                    let fragment = DomRoot::upcast::<Node>(fragment);
-                    for inner_child in child.children() {
-                        fragment.AppendChild(cx, &inner_child)?;
-                    }
-
-                    // Step 1.5.2.5. Replace child with fragment within node.
-                    // Assert that this did not throw.
-                    node.ReplaceChild(cx, &fragment, &child)
-                        .expect("Replacing child with fragment within node should not fail.");
-
-                    // Step 1.5.2.6. Continue.
-                    continue;
-                }
-
-                // Step 1.5.3. If configuration["elements"] exists:
-                if let Some(configuration_elements) = configuration.elements.as_ref() {
-                    // Step 1.5.3.1. If configuration["elements"] does not contain elementName,
-                    // then remove child and continue.
-                    if !configuration_elements.contains_item(&element_name) {
-                        child.upcast::<Node>().remove_self(cx);
-                        continue;
-                    }
-                }
-                // Step 1.5.4. Otherwise:
-                else {
-                    // Step 1.5.4.1. If configuration["removeElements"] contains elementName,
-                    // then remove child and continue.
-                    if configuration.removeElements.as_ref().is_some_and(
-                        |configuration_remove_elements| {
-                            configuration_remove_elements.contains_item(&element_name)
-                        },
-                    ) {
-                        child.upcast::<Node>().remove_self(cx);
-                        continue;
-                    }
-                }
-
-                // Step 1.5.5. If elementName["name"] is "template" and elementName["namespace"]
-                // is the HTML namespace, then run the inner sanitize steps given child's template
-                // contents and configuration.
-                if element_name.name().str() == "template" &&
-                    element_name
-                        .namespace()
-                        .is_some_and(|namespace| *namespace.str() == ns!(html))
-                {
-                    let template_contents = child
-                        .downcast::<HTMLTemplateElement>()
-                        .expect("Guaranteed by elementName's name being \"template\"")
-                        .Content(cx);
-                    inner_sanitize_steps(cx, template_contents.upcast(), configuration)?;
-                }
-
-                // Step 1.5.6. If child is a shadow host, then run the inner sanitize steps given
-                // child's shadow root and configuration.
-                if let Some(shadow_root) = child.shadow_root() {
-                    inner_sanitize_steps(cx, shadow_root.upcast(), configuration)?;
-                }
-
-                // Step 1.5.7. Let elementWithLocalAttributes be « [] ».
-                let mut element_with_local_attributes =
-                    SanitizerElementWithAttributes::String(DOMString::new());
-
-                // Step 1.5.8. If configuration["elements"] exists and configuration["elements"]
-                // contains elementName, then set elementWithLocalAttributes to
-                // configuration["elements"][elementName].
-                if let Some(configuration_elements) = &configuration.elements &&
-                    let Some(found) = configuration_elements.iter().find(|entry| {
-                        entry.name() == element_name.name() &&
-                            entry.namespace() == element_name.namespace()
-                    })
-                {
-                    element_with_local_attributes = found.clone();
-                }
-
-                // Step 1.5.9. For each attribute in child's attribute list:
-                //
-                // NOTE: We will modify the attribute list in the "for" block. So, we clone the
-                // attribute list first to avoid holding an immutable reference to the attribute
-                // list.
-                let attribute_list = child
-                    .attrs()
-                    .borrow()
-                    .iter()
-                    .map(|attribute| {
-                        (
-                            attribute.local_name().clone(),
-                            attribute.namespace().clone(),
-                            attribute.value().clone(),
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                for (attribute_local_name, attribute_namespace, attribute_value) in
-                    attribute_list.iter()
-                {
-                    // Step 1.5.9.1. Let attrName be a SanitizerAttributeNamespace with attribute’s
-                    // local name and namespace.
-                    let attribute_name = SanitizerAttribute::SanitizerAttributeNamespace(
-                        SanitizerAttributeNamespace {
-                            name: TracedDOMString::from(attribute_local_name.clone()).root(),
-                            namespace: if attribute_namespace.is_empty() {
-                                None
-                            } else {
-                                Some(TracedDOMString::from(attribute_namespace.clone()).root())
-                            },
-                        },
-                    );
-
-                    // Step 1.5.9.2. If elementWithLocalAttributes["removeAttributes"] exists and
-                    // elementWithLocalAttributes["removeAttributes"] contains attrName,
-                    // then remove attribute.
-                    if element_with_local_attributes
-                        .remove_attributes()
-                        .is_some_and(|remove_attributes| {
-                            remove_attributes.contains_item(&attribute_name)
-                        })
-                    {
-                        child.remove_attribute(cx, attribute_namespace, attribute_local_name);
-                    }
-                    // Step 1.5.9.3. Otherwise, if configuration["attributes"] exists:
-                    else if let Some(configuration_attributes) = configuration.attributes.as_ref()
-                    {
-                        // Step 1.5.9.3.1. If configuration["attributes"] does not contain attrName
-                        // and elementWithLocalAttributes["attributes"] with default « » does not
-                        // contain attrName, and if "data-" is not a code unit prefix of attribute's
-                        // local name or attribute's namespace is not null or
-                        // configuration["dataAttributes"] is not true, then remove attribute.
-                        if (!configuration_attributes.contains_item(&attribute_name) &&
-                            !element_with_local_attributes
-                                .attributes()
-                                .unwrap_or_default()
-                                .contains_item(&attribute_name)) &&
-                            (!attribute_local_name.starts_with("data-") ||
-                                !attribute_namespace.is_empty() ||
-                                configuration.dataAttributes != Some(true))
-                        {
-                            child.remove_attribute(cx, attribute_namespace, attribute_local_name);
-                        }
-                    }
-                    // Step 1.5.9.4. Otherwise:
-                    else {
-                        // Step 1.5.9.4.1. If elementWithLocalAttributes["attributes"] exists and
-                        // elementWithLocalAttributes["attributes"] does not contain attrName, then
-                        // remove attribute.
-                        // Step 1.5.9.4.2. Otherwise, if configuration["removeAttributes"] contains
-                        // attrName, then remove attribute.
-                        if element_with_local_attributes.attributes().is_some_and(
-                            |local_attributes| !local_attributes.contains_item(&attribute_name),
-                        ) || configuration.removeAttributes.as_ref().is_some_and(
-                            |configuration_remove_attributes| {
-                                configuration_remove_attributes.contains_item(&attribute_name)
-                            },
-                        ) {
-                            child.remove_attribute(cx, attribute_namespace, attribute_local_name);
-                        }
-                    }
-
-                    // Step 1.5.9.5. If configuration["javascriptURLs"] is not true:
-                    if configuration.javascriptURLs != Some(true) {
-                        // Step 1.5.9.5.1. If the pair (elementName, attrName) matches an entry in
-                        // the built-in navigating URL attributes list, and if attribute contains a
-                        // javascript: URL, then remove attribute.
-                        if BUILT_IN_NAVIGATING_URL_ATTRIBUTES_LIST.iter().any(
-                            |(
-                                entry_element_name,
-                                entry_element_namespace,
-                                entry_attribute_name,
-                                entry_attribute_namespace,
-                            )| {
-                                (
-                                    entry_element_name.as_ref(),
-                                    entry_element_namespace.as_deref(),
-                                    entry_attribute_name.as_ref(),
-                                    entry_attribute_namespace.as_deref(),
-                                ) == (
-                                    element_name.name().str().as_ref(),
-                                    element_name.namespace().map(DOMString::str).as_deref(),
-                                    attribute_name.name().str().as_ref(),
-                                    attribute_name.namespace().map(DOMString::str).as_deref(),
-                                )
-                            },
-                        ) && contains_javascript_url(attribute_value)
-                        {
-                            child.remove_attribute(cx, attribute_namespace, attribute_local_name);
-                        }
-
-                        // Step 1.5.9.5.2. If child’s namespace is the MathML Namespace and attr’s
-                        // local name is "href" and attr’s namespace is null or the XLink namespace
-                        // and attr contains a javascript: URL, then remove attribute.
-                        if child.namespace() == &ns!(mathml) &&
-                            attribute_local_name == &local_name!("href") &&
-                            (attribute_namespace.is_empty() ||
-                                attribute_namespace == &ns!(xlink)) &&
-                            contains_javascript_url(attribute_value)
-                        {
-                            child.remove_attribute(cx, attribute_namespace, attribute_local_name);
-                        }
-
-                        // Step 1.5.9.5.3. If the built-in animating URL attributes list contains
-                        // the pair (elementName, attrName) and attr’s value is "href" or
-                        // "xlink:href", then remove attribute.
-                        if BUILT_IN_ANIMATING_URL_ATTRIBUTES_LIST.iter().any(
-                            |(
-                                entry_element_name,
-                                entry_element_namespace,
-                                entry_attribute_name,
-                                entry_attribute_namespace,
-                            )| {
-                                (
-                                    entry_element_name.as_ref(),
-                                    entry_element_namespace.as_deref(),
-                                    entry_attribute_name.as_ref(),
-                                    entry_attribute_namespace.as_deref(),
-                                ) == (
-                                    element_name.name().str().as_ref(),
-                                    element_name.namespace().map(DOMString::str).as_deref(),
-                                    attribute_name.name().str().as_ref(),
-                                    attribute_name.namespace().map(DOMString::str).as_deref(),
-                                )
-                            },
-                        ) && matches!(attribute_value.as_ref(), "href" | "xlink:href")
-                        {
-                            child.remove_attribute(cx, attribute_namespace, attribute_local_name);
-                        }
-                    }
-                }
-
-                // Step 1.5.10. Run the inner sanitize steps given child and configuration.
-                inner_sanitize_steps(cx, child.upcast(), configuration)?;
-            },
+    // Step 2. If elementWithLocalAttributes["removeAttributes"] exists and
+    // elementWithLocalAttributes["removeAttributes"] contains attrName,
+    // then remove attribute.
+    if element_with_local_attributes
+        .remove_attributes()
+        .is_some_and(|remove_attributes| remove_attributes.contains_item(&attribute_name))
+    {
+        return true;
+    }
+    // Step 3. Otherwise, if configuration["attributes"] exists:
+    else if let Some(configuration_attributes) = configuration.attributes.as_ref() {
+        // Step 3.1. If configuration["attributes"] does not contain attrName
+        // and elementWithLocalAttributes["attributes"] with default « » does not
+        // contain attrName, and if "data-" is not a code unit prefix of attribute's
+        // local name or attribute's namespace is not null or
+        // configuration["dataAttributes"] is not true, then remove attribute.
+        if (!configuration_attributes.contains_item(&attribute_name) &&
+            !element_with_local_attributes
+                .attributes()
+                .unwrap_or_default()
+                .contains_item(&attribute_name)) &&
+            (!attribute_local_name.starts_with("data-") ||
+                !attribute_namespace.is_empty() ||
+                configuration.dataAttributes != Some(true))
+        {
+            return true;
+        }
+    }
+    // Step 4. Otherwise:
+    else {
+        // Step 4.1. If elementWithLocalAttributes["attributes"] exists and
+        // elementWithLocalAttributes["attributes"] does not contain attrName, then
+        // remove attribute.
+        // Step 4.2. Otherwise, if configuration["removeAttributes"] contains
+        // attrName, then remove attribute.
+        if element_with_local_attributes
+            .attributes()
+            .is_some_and(|local_attributes| !local_attributes.contains_item(&attribute_name)) ||
+            configuration.removeAttributes.as_ref().is_some_and(
+                |configuration_remove_attributes| {
+                    configuration_remove_attributes.contains_item(&attribute_name)
+                },
+            )
+        {
+            return true;
         }
     }
 
-    Ok(())
+    // Step 5. If configuration["javascriptURLs"] is not true:
+    if configuration.javascriptURLs != Some(true) {
+        // Step 5.1. If the pair (elementName, attrName) matches an entry in
+        // the built-in navigating URL attributes list, and if attribute contains a
+        // javascript: URL, then remove attribute.
+        if BUILT_IN_NAVIGATING_URL_ATTRIBUTES_LIST.iter().any(
+            |(
+                entry_element_name,
+                entry_element_namespace,
+                entry_attribute_name,
+                entry_attribute_namespace,
+            )| {
+                (
+                    entry_element_name.as_ref(),
+                    entry_element_namespace.as_deref(),
+                    entry_attribute_name.as_ref(),
+                    entry_attribute_namespace.as_deref(),
+                ) == (
+                    element_name.name().str().as_ref(),
+                    element_name.namespace().map(DOMString::str).as_deref(),
+                    attribute_name.name().str().as_ref(),
+                    attribute_name.namespace().map(DOMString::str).as_deref(),
+                )
+            },
+        ) && contains_javascript_url(attribute_value)
+        {
+            return true;
+        }
+
+        // Step 5.2. If child’s namespace is the MathML Namespace and attr’s
+        // local name is "href" and attr’s namespace is null or the XLink namespace
+        // and attr contains a javascript: URL, then remove attribute.
+        if element_namespace == &ns!(mathml) &&
+            attribute_local_name == &local_name!("href") &&
+            (attribute_namespace.is_empty() || attribute_namespace == &ns!(xlink)) &&
+            contains_javascript_url(attribute_value)
+        {
+            return true;
+        }
+
+        // Step 5.3. If the built-in animating URL attributes list contains
+        // the pair (elementName, attrName) and attr’s value is "href", with
+        // any prefix, then remove attribute.
+        if BUILT_IN_ANIMATING_URL_ATTRIBUTES_LIST.iter().any(
+            |(
+                entry_element_name,
+                entry_element_namespace,
+                entry_attribute_name,
+                entry_attribute_namespace,
+            )| {
+                (
+                    entry_element_name.as_ref(),
+                    entry_element_namespace.as_deref(),
+                    entry_attribute_name.as_ref(),
+                    entry_attribute_namespace.as_deref(),
+                ) == (
+                    element_name.name().str().as_ref(),
+                    element_name.namespace().map(DOMString::str).as_deref(),
+                    attribute_name.name().str().as_ref(),
+                    attribute_name.namespace().map(DOMString::str).as_deref(),
+                )
+            },
+        ) && (attribute_value == "href" || attribute_value.ends_with(":href"))
+        {
+            return true;
+        }
+    }
+
+    false
 }
 
 /// <https://wicg.github.io/sanitizer-api/#contains-a-javascript-url>
-fn contains_javascript_url(attribute_value: &AttrValue) -> bool {
+fn contains_javascript_url(attribute_value: &str) -> bool {
     // Step 1. Let url be the result of running the basic URL parser on attribute’s value.
     // Step 2. If url is failure, then return false.
     let Ok(url) = Url::parse(attribute_value) else {
@@ -2732,27 +2764,10 @@ where
     }
 }
 
-/// Helper functions for accessing the "sanitizer" members of [`SetHTMLOptions`] and
-/// [`SetHTMLUnsafeOptions`].
-pub(crate) trait SanitizerMember {
-    fn sanitizer(&self) -> &SanitizerOrSanitizerConfigOrSanitizerPresets;
-}
-
-impl SanitizerMember for SetHTMLOptions {
-    fn sanitizer(&self) -> &SanitizerOrSanitizerConfigOrSanitizerPresets {
-        &self.sanitizer
-    }
-}
-
-impl SanitizerMember for SetHTMLUnsafeOptions {
-    fn sanitizer(&self) -> &SanitizerOrSanitizerConfigOrSanitizerPresets {
-        &self.sanitizer
-    }
-}
-
 /// <https://html.spec.whatwg.org/multipage/#built-in-safe-default-configuration>
 fn built_in_safe_default_configuration() -> SanitizerConfig {
     const ELEMENTS: &[(&str, &Namespace, &[&str])] = &[
+        ("a", &ns!(mathml), &["href", "hreflang", "type"]),
         ("math", &ns!(mathml), &[]),
         ("merror", &ns!(mathml), &[]),
         ("mfrac", &ns!(mathml), &[]),
@@ -3060,6 +3075,7 @@ fn built_in_safe_default_configuration() -> SanitizerConfig {
 /// <https://wicg.github.io/sanitizer-api/#built-in-safe-baseline-configuration>
 fn built_in_safe_baseline_configuration() -> SanitizerConfig {
     const REMOVE_ELEMENTS: &[(&str, &Namespace)] = &[
+        ("base", &ns!(html)),
         ("embed", &ns!(html)),
         ("frame", &ns!(html)),
         ("iframe", &ns!(html)),

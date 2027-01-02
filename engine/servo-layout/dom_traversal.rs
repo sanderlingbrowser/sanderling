@@ -18,6 +18,7 @@ use style::values::generics::counters::{Content, ContentItem};
 use web_atoms::{local_name, ns};
 
 use crate::container_queries::children_await_layout;
+use crate::skipping::leaves_out_contents;
 use crate::context::LayoutContext;
 use crate::dom::{BoxSlot, LayoutBox, NodeExt};
 use crate::flow::inline::SharedInlineStyles;
@@ -182,6 +183,9 @@ fn traverse_children_of<'dom>(
         .set_uses_content_attribute_with_attr(false);
 
     let is_element = parent_element_info.pseudo_element_chain().is_empty();
+    if is_element && leaves_out_contents(parent_element_info.node) {
+        return;
+    }
     if is_element {
         traverse_eager_pseudo_element(PseudoElement::Before, parent_element_info, context, handler);
     }

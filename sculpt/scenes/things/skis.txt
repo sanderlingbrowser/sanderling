@@ -1,0 +1,118 @@
+# A pair of skis with poles, standing in the snow.
+color red #b3282d gloss .7
+color base #e9e4d8 gloss .6
+color stripe #f0c43a gloss .7
+color steel #a8afb3 gloss .7 surface metal
+color dark #26292c gloss .5
+color grip #3b2a20 surface leather
+color snow #f4f8fc surface stone
+color pole #c9ced1 gloss .7 surface metal
+camera 1.5 1.3 4.2 to 0 .88 0 lens 30
+part skil loose at 0 0 0
+  web 0.108 -0.0021 0 to 0.202 0.0021 0 to 0.1853 0.3017 -0.015 size 0.0105 color red blend 0.004
+  web 0.108 -0.0021 0 to 0.202 0.0021 0 to 0.0974 0.2977 -0.015 size 0.0105 color red blend 0.004
+  web 0.108 -0.0021 0 to 0.1853 0.3017 -0.015 to 0.0974 0.2977 -0.015 size 0.0105 color red blend 0.004
+  web 0.0974 0.2977 -0.015 to 0.1853 0.3017 -0.015 to 0.1609 0.751 -0.0375 size 0.0105 color red blend 0.004
+  web 0.0974 0.2977 -0.015 to 0.1853 0.3017 -0.015 to 0.081 0.7474 -0.0375 size 0.0105 color red blend 0.004
+  web 0.0974 0.2977 -0.015 to 0.1609 0.751 -0.0375 to 0.081 0.7474 -0.0375 size 0.0105 color red blend 0.004
+  web 0.081 0.7474 -0.0375 to 0.1609 0.751 -0.0375 to 0.1445 1.2008 -0.06 size 0.0105 color red blend 0.004
+  web 0.081 0.7474 -0.0375 to 0.1609 0.751 -0.0375 to 0.0566 1.1968 -0.06 size 0.0105 color red blend 0.004
+  web 0.081 0.7474 -0.0375 to 0.1445 1.2008 -0.06 to 0.0566 1.1968 -0.06 size 0.0105 color red blend 0.004
+  web 0.0566 1.1968 -0.06 to 0.1445 1.2008 -0.06 to 0.1339 1.5006 -0.075 size 0.0105 color red blend 0.004
+  web 0.0566 1.1968 -0.06 to 0.1445 1.2008 -0.06 to 0.04 1.4963 -0.075 size 0.0105 color red blend 0.004
+  web 0.0566 1.1968 -0.06 to 0.1339 1.5006 -0.075 to 0.04 1.4963 -0.075 size 0.0105 color red blend 0.004
+  web 0.04 1.4963 -0.075 to 0.1339 1.5006 -0.075 to 0.1274 1.6004 -0.07 size 0.0105 color red blend 0.004
+  web 0.04 1.4963 -0.075 to 0.1339 1.5006 -0.075 to 0.0375 1.5963 -0.07 size 0.0105 color red blend 0.004
+  web 0.04 1.4963 -0.075 to 0.1274 1.6004 -0.07 to 0.0375 1.5963 -0.07 size 0.0105 color red blend 0.004
+  web 0.0375 1.5963 -0.07 to 0.1274 1.6004 -0.07 to 0.1187 1.6801 -0.049 size 0.0105 color red blend 0.004
+  web 0.0375 1.5963 -0.07 to 0.1274 1.6004 -0.07 to 0.0388 1.6765 -0.049 size 0.0105 color red blend 0.004
+  web 0.0375 1.5963 -0.07 to 0.1187 1.6801 -0.049 to 0.0388 1.6765 -0.049 size 0.0105 color red blend 0.004
+  web 0.0388 1.6765 -0.049 to 0.1187 1.6801 -0.049 to 0.1055 1.7295 -0.0215 size 0.0105 color red blend 0.004
+  web 0.0388 1.6765 -0.049 to 0.1187 1.6801 -0.049 to 0.0476 1.7269 -0.0215 size 0.0105 color red blend 0.004
+  web 0.0388 1.6765 -0.049 to 0.1055 1.7295 -0.0215 to 0.0476 1.7269 -0.0215 size 0.0105 color red blend 0.004
+  web 0.0476 1.7269 -0.0215 to 0.1055 1.7295 -0.0215 to 0.0869 1.7637 0.0068 size 0.0105 color red blend 0.004
+  web 0.0476 1.7269 -0.0215 to 0.1055 1.7295 -0.0215 to 0.0629 1.7626 0.0068 size 0.0105 color red blend 0.004
+  web 0.0476 1.7269 -0.0215 to 0.0869 1.7637 0.0068 to 0.0629 1.7626 0.0068 size 0.0105 color red blend 0.004
+  paint 0.1015 1.1788 -0.059 size .2 0.05 .2 turn 0 0 2.6 square color stripe soft .002
+  paint 0.096 1.2987 -0.065 size .2 0.012 .2 turn 0 0 2.6 square color stripe soft .002
+  paint 0.1359 0.4196 -0.021 size .2 0.012 .2 turn 0 0 2.6 square color stripe soft .002
+part bindingl loose at 0 0 0
+  box 0.116 0.8591 -0.021 size 0.03 0.045 0.018 round 0.006 turn 0 0 2.6 color dark
+  box 0.126 0.6393 -0.008 size 0.03 0.035 0.022 round 0.006 turn 0 0 2.6 color dark
+  box 0.121 0.7492 -0.0235 size 0.018 0.11 0.006 round 0.003 turn 0 0 2.6 color steel
+  limb 0.0842 0.8977 -0.01 to 0.1441 0.9004 -0.01 size 0.007 color steel
+part skir loose at 0 0 0
+  web -0.202 0.0021 0 to -0.108 -0.0021 0 to -0.0974 0.2977 -0.015 size 0.0105 color red blend 0.004
+  web -0.202 0.0021 0 to -0.108 -0.0021 0 to -0.1853 0.3017 -0.015 size 0.0105 color red blend 0.004
+  web -0.202 0.0021 0 to -0.0974 0.2977 -0.015 to -0.1853 0.3017 -0.015 size 0.0105 color red blend 0.004
+  web -0.1853 0.3017 -0.015 to -0.0974 0.2977 -0.015 to -0.081 0.7474 -0.0375 size 0.0105 color red blend 0.004
+  web -0.1853 0.3017 -0.015 to -0.0974 0.2977 -0.015 to -0.1609 0.751 -0.0375 size 0.0105 color red blend 0.004
+  web -0.1853 0.3017 -0.015 to -0.081 0.7474 -0.0375 to -0.1609 0.751 -0.0375 size 0.0105 color red blend 0.004
+  web -0.1609 0.751 -0.0375 to -0.081 0.7474 -0.0375 to -0.0566 1.1968 -0.06 size 0.0105 color red blend 0.004
+  web -0.1609 0.751 -0.0375 to -0.081 0.7474 -0.0375 to -0.1445 1.2008 -0.06 size 0.0105 color red blend 0.004
+  web -0.1609 0.751 -0.0375 to -0.0566 1.1968 -0.06 to -0.1445 1.2008 -0.06 size 0.0105 color red blend 0.004
+  web -0.1445 1.2008 -0.06 to -0.0566 1.1968 -0.06 to -0.04 1.4963 -0.075 size 0.0105 color red blend 0.004
+  web -0.1445 1.2008 -0.06 to -0.0566 1.1968 -0.06 to -0.1339 1.5006 -0.075 size 0.0105 color red blend 0.004
+  web -0.1445 1.2008 -0.06 to -0.04 1.4963 -0.075 to -0.1339 1.5006 -0.075 size 0.0105 color red blend 0.004
+  web -0.1339 1.5006 -0.075 to -0.04 1.4963 -0.075 to -0.0375 1.5963 -0.07 size 0.0105 color red blend 0.004
+  web -0.1339 1.5006 -0.075 to -0.04 1.4963 -0.075 to -0.1274 1.6004 -0.07 size 0.0105 color red blend 0.004
+  web -0.1339 1.5006 -0.075 to -0.0375 1.5963 -0.07 to -0.1274 1.6004 -0.07 size 0.0105 color red blend 0.004
+  web -0.1274 1.6004 -0.07 to -0.0375 1.5963 -0.07 to -0.0388 1.6765 -0.049 size 0.0105 color red blend 0.004
+  web -0.1274 1.6004 -0.07 to -0.0375 1.5963 -0.07 to -0.1187 1.6801 -0.049 size 0.0105 color red blend 0.004
+  web -0.1274 1.6004 -0.07 to -0.0388 1.6765 -0.049 to -0.1187 1.6801 -0.049 size 0.0105 color red blend 0.004
+  web -0.1187 1.6801 -0.049 to -0.0388 1.6765 -0.049 to -0.0476 1.7269 -0.0215 size 0.0105 color red blend 0.004
+  web -0.1187 1.6801 -0.049 to -0.0388 1.6765 -0.049 to -0.1055 1.7295 -0.0215 size 0.0105 color red blend 0.004
+  web -0.1187 1.6801 -0.049 to -0.0476 1.7269 -0.0215 to -0.1055 1.7295 -0.0215 size 0.0105 color red blend 0.004
+  web -0.1055 1.7295 -0.0215 to -0.0476 1.7269 -0.0215 to -0.0629 1.7626 0.0068 size 0.0105 color red blend 0.004
+  web -0.1055 1.7295 -0.0215 to -0.0476 1.7269 -0.0215 to -0.0869 1.7637 0.0068 size 0.0105 color red blend 0.004
+  web -0.1055 1.7295 -0.0215 to -0.0629 1.7626 0.0068 to -0.0869 1.7637 0.0068 size 0.0105 color red blend 0.004
+  paint -0.1015 1.1788 -0.059 size .2 0.05 .2 turn 0 0 -2.6 square color stripe soft .002
+  paint -0.096 1.2987 -0.065 size .2 0.012 .2 turn 0 0 -2.6 square color stripe soft .002
+  paint -0.1359 0.4196 -0.021 size .2 0.012 .2 turn 0 0 -2.6 square color stripe soft .002
+part bindingr loose at 0 0 0
+  box -0.116 0.8591 -0.021 size 0.03 0.045 0.018 round 0.006 turn 0 0 -2.6 color dark
+  box -0.126 0.6393 -0.008 size 0.03 0.035 0.022 round 0.006 turn 0 0 -2.6 color dark
+  box -0.121 0.7492 -0.0235 size 0.018 0.11 0.006 round 0.003 turn 0 0 -2.6 color steel
+  limb -0.1441 0.9004 -0.01 to -0.0842 0.8977 -0.01 size 0.007 color steel
+part polel0 loose at 0 0 0
+  limb 0.42 0.02 0.14 to 0.393 0.38 0.098 size 0.0085 color pole
+part polel1 loose at 0 0 0
+  limb 0.393 0.38 0.098 to 0.366 0.74 0.056 size 0.0085 color pole
+part polel2 loose at 0 0 0
+  limb 0.366 0.74 0.056 to 0.339 1.1 0.014 size 0.0085 color pole
+part gripl loose at 0 0 0
+  limb 0.3408 1.076 0.0168 to 0.33 1.22 0 size 0.0155 0.018 flat round 0.006 color grip
+  ball 0.3296 1.226 -0.0007 size 0.021 color dark
+  limb 0.33 1.18 0.02 to 0.3618 1.1595 0.02 size 0.0065 color grip
+  limb 0.3618 1.1595 0.02 to 0.375 1.11 0.02 size 0.0065 color grip
+  limb 0.375 1.11 0.02 to 0.3618 1.0605 0.02 size 0.0065 color grip
+  limb 0.3618 1.0605 0.02 to 0.33 1.04 0.02 size 0.0065 color grip
+  limb 0.33 1.04 0.02 to 0.2982 1.0605 0.02 size 0.0065 color grip
+  limb 0.2982 1.0605 0.02 to 0.285 1.11 0.02 size 0.0065 color grip
+  limb 0.285 1.11 0.02 to 0.2982 1.1595 0.02 size 0.0065 color grip
+  limb 0.2982 1.1595 0.02 to 0.33 1.18 0.02 size 0.0065 color grip
+part basketl loose at 0 0 0
+  ring 0.4083 0.176 0.1218 size .05 .006 color dark
+  limb 0.3583 0.176 0.1218 to 0.4583 0.176 0.1218 size 0.005 color dark
+  limb 0.4083 0.176 0.0718 to 0.4083 0.176 0.1718 size 0.005 color dark
+part poler0 loose at 0 0 0
+  limb -0.42 0.02 0.14 to -0.393 0.38 0.098 size 0.0085 color pole
+part poler1 loose at 0 0 0
+  limb -0.393 0.38 0.098 to -0.366 0.74 0.056 size 0.0085 color pole
+part poler2 loose at 0 0 0
+  limb -0.366 0.74 0.056 to -0.339 1.1 0.014 size 0.0085 color pole
+part gripr loose at 0 0 0
+  limb -0.3408 1.076 0.0168 to -0.33 1.22 0 size 0.0155 0.018 flat round 0.006 color grip
+  ball -0.3296 1.226 -0.0007 size 0.021 color dark
+  limb -0.33 1.18 0.02 to -0.3618 1.1595 0.02 size 0.0065 color grip
+  limb -0.3618 1.1595 0.02 to -0.375 1.11 0.02 size 0.0065 color grip
+  limb -0.375 1.11 0.02 to -0.3618 1.0605 0.02 size 0.0065 color grip
+  limb -0.3618 1.0605 0.02 to -0.33 1.04 0.02 size 0.0065 color grip
+  limb -0.33 1.04 0.02 to -0.2982 1.0605 0.02 size 0.0065 color grip
+  limb -0.2982 1.0605 0.02 to -0.285 1.11 0.02 size 0.0065 color grip
+  limb -0.285 1.11 0.02 to -0.2982 1.1595 0.02 size 0.0065 color grip
+  limb -0.2982 1.1595 0.02 to -0.33 1.18 0.02 size 0.0065 color grip
+part basketr loose at 0 0 0
+  ring -0.4083 0.176 0.1218 size .05 .006 color dark
+  limb -0.4583 0.176 0.1218 to -0.3583 0.176 0.1218 size 0.005 color dark
+  limb -0.4083 0.176 0.0718 to -0.4083 0.176 0.1718 size 0.005 color dark

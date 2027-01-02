@@ -41,6 +41,7 @@ use crate::dom::animation::Animation as ScriptedAnimation;
 use crate::dom::animationevent::AnimationEvent;
 use crate::dom::bindings::codegen::Bindings::AnimationEventBinding::AnimationEventInit;
 use crate::dom::bindings::codegen::Bindings::EventBinding::EventInit;
+use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::TransitionEventBinding::TransitionEventInit;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::num::Finite;
@@ -55,7 +56,7 @@ use crate::dom::scrolltimeline::ScrollTimeline;
 use crate::dom::svg::drawing_animations::DrawingAnimations;
 use crate::dom::svg::svgelement::SVGElement;
 use crate::dom::transitionevent::TransitionEvent;
-use crate::dom::types::{CSSTransition, Element, KeyframeEffect};
+use crate::dom::types::{CSSTransition, Document, Element, KeyframeEffect};
 use crate::dom::viewtransition::transition_part_of;
 use crate::dom::window::Window;
 use crate::event_loop::script_thread::with_script_thread;
@@ -251,6 +252,7 @@ impl AnimationManager {
             Some(PseudoElement::Marker) => 1,
             Some(PseudoElement::Before) => 2,
             Some(PseudoElement::After) => 4,
+            Some(PseudoElement::Backdrop) => 5,
             Some(_) => 3,
         };
         let place = |animation: &ScriptedAnimation| {
@@ -967,7 +969,12 @@ impl AnimationManager {
             return;
         }
         let mut sets = self.sets.sets.write();
-        for pseudo_element in [None, Some(PseudoElement::Before), Some(PseudoElement::After)] {
+        for pseudo_element in [
+            None,
+            Some(PseudoElement::Before),
+            Some(PseudoElement::After),
+            Some(PseudoElement::Backdrop),
+        ] {
             let key = AnimationSetKey::new(node.to_opaque(), pseudo_element);
             if let Some(set) = sets.get_mut(&key) {
                 set.style_attribute_changed = true;
@@ -986,6 +993,7 @@ impl AnimationManager {
             AnimationSetKey::new_for_non_pseudo(opaque_node),
             AnimationSetKey::new_for_pseudo(opaque_node, PseudoElement::Before),
             AnimationSetKey::new_for_pseudo(opaque_node, PseudoElement::After),
+            AnimationSetKey::new_for_pseudo(opaque_node, PseudoElement::Backdrop),
         ];
 
         let mut animations = self.sets.sets.write();
@@ -1034,7 +1042,10 @@ impl AnimationManager {
             for (key, set) in sets.iter_mut() {
                 if rooted_nodes
                     .get(&NoTrace(key.node))
-                    .is_some_and(|node| !is_shown(node, key.pseudo_element))
+                    .is_some_and(|node| {
+                        !is_shown(node, key.pseudo_element) &&
+                            !(set.animates_display() && is_in_shown_element(node, key.pseudo_element))
+                    })
                 {
                     set.cancel_all_animations();
                 }
@@ -1225,6 +1236,12 @@ impl AnimationManager {
         ));
     }
 
+    /// Sanderling: whether the next frame has to come although nothing else asks for it. The count
+    /// below knows nothing of the animations that scripts make.
+    pub(crate) fn needs_next_frame(&self) -> bool {
+        self.has_running_animations.get() || self.running_animation_count() != 0
+    }
+
     pub(crate) fn running_animation_count(&self) -> usize {
         self.sets
             .sets
@@ -1309,6 +1326,7 @@ impl AnimationManager {
                 animation.has_ended(now)
             {
                 animation.state = AnimationState::Finished;
+                set.dirty = true;
                 self.add_animation_event(
                     key,
                     animation,
@@ -1361,8 +1379,13 @@ impl AnimationManager {
 
         for animation in &set.animations {
             if animation.state == AnimationState::Canceled {
-                if animation.script.is_known {
+                // One that is over and leaves nothing behind stays so for scripts.
+                let is_gone = animation.was_over && !animation.fills_forwards();
+                if animation.script.is_known && !is_gone {
                     known_to_scripts.push(animation.id);
+                }
+                if animation.was_over {
+                    continue;
                 }
                 self.add_animation_event(
                     key,
@@ -1740,6 +1763,16 @@ fn root_node_and_mark_as_having_animated(
         node.set_flag(NodeFlags::HAS_EVER_ANIMATED, true);
         node.as_traced()
     });
+}
+
+/// Sanderling: whether an element would have a box, if its own `display` let it. An animation that sets
+/// `display: none` goes on.
+fn is_in_shown_element(node: &Node, pseudo_element: Option<PseudoElement>) -> bool {
+    if pseudo_element.is_some() {
+        return is_shown(node, None);
+    }
+    node.GetParentNode()
+        .is_some_and(|parent| parent.is::<Document>() || is_shown(&parent, None))
 }
 
 /// Sanderling: elements inside an inline `<svg>` have no boxes. They are shown if the outermost

@@ -1,0 +1,804 @@
+// San Francisco, Oakland, Berkeley and Alameda in 1899. Written by AI. The districts are general
+// knowledge of the city in the 1890s, not records of single houses. What the single buildings are
+// taken from stands beside them. Places are where this map has them, which is about 150 metres
+// south-west of where they really are.
+paints #c9bfa4 #a7a392 #b59a6a #7d8471 #8a5d47 #d2cbb9 #7c8891 #6b5744
+
+// Painted on side walls and pasted on fences. None of these firms existed.
+adverts "HALLORAN'S/STOMACH BITTERS" "KELP & CO/FINE BISCUITS" "CHEW/OLD ANCHOR/PLUG TOBACCO" "MERIDIAN/BICYCLES/$35" "LARKSPUR SOAP/WASHES ALL" "GOLDEN HEN/BAKING POWDER" "DR. PELL'S/COUGH SYRUP/25 CENTS" "SMOKE/LA PALOMITA/5 CENT CIGAR" "BRANNOCK BROS/OVERCOATS/$10" "SEA LION/CANNED SALMON" "ORION/OPERA HOUSE/EVERY NIGHT" "TIDEWATER/COAL & WOOD" "FOGHORN/STEAM BEER" "STEAMERS/TO THE KLONDIKE/PIER 9" "GRAND CIRCUS/TWO RINGS/JULY 1"
+
+lettering -122.43797 37.80537 -122.42841 37.80703
+lettering -122.44147 37.80371 -122.42981 37.805
+lettering -122.41069 37.80647 -122.40112 37.80795
+lettering -122.40276 37.80039 -122.39203 37.80205
+lettering -122.44824 37.77827 -122.44264 37.77993
+lettering -122.45244 37.7768 -122.44357 37.77827
+lettering -122.45383 37.77422 -122.44824 37.77569
+lettering -122.455 37.78215 -122.44894 37.78362
+lettering -122.455 37.79155 -122.45267 37.79284
+lettering -122.455 37.75375 -122.43634 37.75541
+lettering -122.40346 37.7543 -122.39553 37.75781
+lettering -122.41185 37.76389 -122.40905 37.76684
+lettering -122.40602 37.76371 -122.40299 37.76647
+lettering -122.40042 37.76371 -122.39716 37.76647
+lettering -122.42305 37.76647 -122.42002 37.76906
+lettering -122.43891 37.77201 -122.43541 37.77551
+lettering -122.455 37.78768 -122.45244 37.79007
+
+building flats
+  front 7.2..8.2
+  base 0.5..1.4
+  floors 3 high 3.1..3.5
+  wall boards paint
+  trim white|cream|paint|darker
+  roof flat
+  crown 0.5..1.1
+  cornice 0.4..0.6 brackets 6..12
+  windows plain|hooded wide 0.85..1 high 1.8..2.1 every 2.1..2.5
+  bay slanted|square wide 2.4..2.9 deep 0.7..0.95 at -0.25
+  60% bay slanted|square wide 2.4..2.9 deep 0.7..0.95 at 0.25 from 1
+  door at 0.25 double|plain hooded|plain
+  40% bands
+  chimney count 1..3
+  pipes
+  20% advert
+  20% bills
+
+building secondempire
+  front 8..11
+  base 0.9..1.8
+  floors 2 high 3.6..4
+  wall boards paint
+  trim white|cream
+  roof mansard slate
+  cornice 0.5..0.7 brackets 8..14
+  windows arched|hooded wide 0.95..1.1 high 2.1..2.4 every 2.3..2.7
+  dormers count 2..3
+  70% bay slanted wide 2.8..3.3 deep 0.95 at -0.25
+  door at 0.27 double pediment
+  chimney count 2..3
+
+building chinatown
+  front 6.2..8.5
+  base 0.15
+  floors 3|3|4 high 3.3..3.7
+  wall brick|brick|plaster
+  trim #6f7a5c|#8a4a3a|#a08a5a
+  roof flat
+  crown 0.5..1
+  cornice 0.3..0.5 brackets 0|6
+  shop count 3..4 awning
+  balcony from 1|2 deep 1..1.3 #55664a|#8a3a2c|#6b5a3a
+  60% balcony from 2|3 deep 1..1.3 #55664a|#8a3a2c
+  windows plain|arched wide 0.9..1.1 high 1.9..2.2 every 1.7..2.1
+  pipes
+  25% advert
+  60% bills
+
+building shack
+  front 4.5..6.5
+  base 0.2..0.9
+  floors 1 high 2.6..3
+  wall bare|boards|bare paint
+  trim #8d8068|white
+  roof gable|along|shed pitch 14..36
+  windows plain wide 0.7..0.9 high 1.1..1.4 every 2..2.6
+  door at 0.2|-0.2 plain
+  pipes
+  30% bills
+
+building stable
+  front 8..12
+  base 0.2
+  floors 2 high 3.2..3.7
+  wall boards|bare|brick paint
+  trim cream|darker
+  roof gable|flat|gable pitch 24..36
+  crown 0.9..1.7
+  gates count 1|2 wide 2.8..3.3 high 3
+  windows plain wide 0.9 high 1.5 every 2.4..3
+  sign "LIVERY & BOARDING STABLE" "HAY & GRAIN" "HORSESHOEING"
+  bills
+  50% advert
+
+building foundry
+  front 16..22
+  base 0.2
+  floors 1|2 high 5
+  wall iron|brick|bare
+  trim darker
+  roof gable|along pitch 20..28 iron
+  gates count 1|2 wide 3.4 high 3.8
+  windows arched|plain wide 1.5 high 2.6 every 3.2
+  sign "IRON WORKS" "BOILERS" "BRASS FOUNDRY"
+  bills
+
+building church
+  size 11..13 22..27
+  base 0.8..1.4
+  floors 1 high 6.5..7.5
+  wall boards white|white|cream|#b9b2a0
+  trim white|#8d8068
+  roof gable pitch 48..56
+  windows pointed|pointed|arched wide 1.1 high 3.6 every 3.4
+  side windows
+  door at 0 double pediment
+  part at 0|-4.5|4.5 -10.5 size 4.4 4.4
+  base 1
+  floors 3 high 5..5.6
+  wall boards white
+  windows pointed wide 0.9 high 2.4 every 3
+  side windows
+  cornice 0.4 back
+  roof spire pitch 74..78
+
+// The blocks of Battery, Front and Davis Street between Commercial and Washington Street, as sheet
+// 10 of the Sanborn insurance map of 1899 has them (Library of Congress, g4364sm.g4364sm_g00813189901):
+// brick, one to three floors, iron shutters, wooden roofs over the walks, and what was sold there.
+// Which house had which trade is not kept here.
+building commission
+  front 6.5..9.5
+  base 0.15
+  floors 2|2|2|3|1 high 4.2..4.9
+  wall brick
+  trim #6d6658|#8f8878|#57604f
+  roof flat
+  crown 0.5..1.2
+  cornice 0.3..0.5 brackets 0|0|8
+  shop count 2..3 awning|awning|plain
+  windows arched|plain wide 1..1.2 high 2.2..2.6 every 2.2..2.9
+  sign "COMMISSION MERCHANTS" "WHOLESALE LIQUORS" "COLD STORAGE" "PORK PACKING" "LEATHER" "PRODUCE" "PROVISIONS" "PAINTS" "CIGAR FACTORY" "BICYCLES" "WINE" "OYSTERS" "SALOON"
+  40% advert
+  50% bills
+
+district "Banks and offices around Montgomery and California Street" at -122.4015 37.7925 reach 480
+  6 offices
+  4 brickshop
+  1 warehouse
+
+district "Shops and hotels around Market, Kearny and Union Square" at -122.406 37.787 reach 520
+  4 offices
+  6 brickshop
+  2 shophouse
+
+district "Chinatown" at -122.407 37.795 reach 330
+  7 chinatown
+  3 brickshop
+
+district "Produce and warehouse blocks behind the piers" at -122.3985 37.7975 reach 420
+  9 commission
+  2 warehouse
+  1 shophouse
+
+district "Barbary Coast and Jackson Square" at -122.4035 37.7968 reach 260
+  7 brickshop
+  2 shophouse
+  1 warehouse
+
+district "Telegraph Hill" at -122.4058 37.8027 reach 380
+  7 cottage
+  3 shack
+  2 italianate
+  1 flats
+  0.03 church
+
+district "North Beach" at -122.411 37.802 reach 560
+  4 italianate
+  3 flats
+  3 shophouse
+  2 cottage
+  1 brickshop
+  0.03 church
+
+district "Russian Hill" at -122.418 37.801 reach 560
+  4 italianate
+  4 cottage
+  2 queenanne
+  2 stick
+  1 villa
+  0.03 church
+
+district "Nob Hill" at -122.4125 37.7925 reach 520
+  3 italianate
+  3 flats
+  2 stick
+  1 villa
+  1 secondempire
+
+district "Tenderloin and lower Geary Street" at -122.415 37.785 reach 560
+  4 flats
+  3 italianate
+  2 shophouse
+  2 stick
+  1 brickshop
+  1 secondempire
+
+district "South of Market, near the harbour: foundries and warehouses" at -122.3945 37.788 reach 560
+  5 warehouse
+  4 brickshop
+  1 shophouse
+  1 foundry
+
+district "South of Market: lodging houses and workers' homes" at -122.404 37.78 reach 800
+  4 flats
+  3 italianate
+  3 shophouse
+  2 cottage
+  1 brickshop
+  1 stable
+  0.03 church
+
+district "City Hall and Hayes Valley" at -122.422 37.7775 reach 620
+  4 italianate
+  4 stick
+  2 flats
+  2 shophouse
+  1 brickshop
+  0.03 church
+
+district "Van Ness Avenue and Pacific Heights" at -122.429 37.792 reach 800
+  4 queenanne
+  3 stick
+  3 italianate
+  3 villa
+  1 secondempire
+  0.03 church
+
+district "Western Addition" at -122.433 37.7835 reach 950
+  5 italianate
+  5 stick
+  2 queenanne
+  1 shophouse
+  1 flats
+  0.03 church
+
+district "Cow Hollow" at -122.433 37.7985 reach 700
+  5 cottage
+  3 italianate
+  2 queenanne
+  2 stable
+  1 shack
+  0.03 church
+
+district "Haight and Panhandle" at -122.444 37.7725 reach 900
+  7 queenanne
+  3 stick
+  2 italianate
+  1 shophouse
+  0.03 church
+
+district "Mission" at -122.419 37.762 reach 1200
+  4 italianate
+  4 stick
+  3 cottage
+  2 queenanne
+  2 shophouse
+  0.03 church
+
+district "Potrero" at -122.398 37.76 reach 900
+  8 cottage
+  2 shack
+  1 italianate
+  1 warehouse
+  0.03 church
+
+district "Oakland, Broadway" at -122.2725 37.803 reach 520
+  6 brickshop
+  3 shophouse
+  1 offices
+  2 italianate
+
+district "Oakland, homes" at -122.28 37.81 reach 2200
+  6 queenanne
+  5 cottage
+  2 stick
+  2 villa
+  0.03 church
+
+district "Alameda" at -122.255 37.768 reach 2000
+  6 queenanne
+  5 cottage
+  2 villa
+  1 stick
+  0.03 church
+
+district "Berkeley" at -122.268 37.868 reach 2000
+  6 cottage
+  4 queenanne
+  2 villa
+  0.03 church
+
+// ---- Fort Mason: a wooden army post. Which buildings there were and from when is in the National
+// Register's form (npgallery.nps.gov, 59ce3146). Where they stand is the map's. Which of the map's
+// shapes is which, their size, height and colours are guessed.
+
+building general
+  size 15 14
+  base 0.9
+  floors 2 high 3.8
+  wall boards #e4dfd0
+  trim white
+  roof hip pitch 24 #5f5a52
+  cornice 0.5 brackets 14
+  windows hooded wide 1 high 2.1 every 2.5
+  side windows
+  bay slanted wide 3.2 deep 1.1 at -0.3 to 0
+  porch wide 0.55 at 0.2 deep 2.6 posts 4
+  door at 0.2 double
+  chimney count 3
+  fence 0.9 hedge deep 6 wide 5
+  part at 0 11 size 9 8
+  floors 2 high 3.3
+  roof hip pitch 22
+
+building officers
+  size 13 11
+  base 0.5..0.9
+  floors 2 high 3.2..3.5
+  wall boards #ddd8c8|#d8cfb6|#cfcab8
+  trim white
+  roof along|cross|hip pitch 32..38
+  windows plain|hooded wide 0.95 high 1.8 every 2.4
+  side windows
+  porch wide 1 deep 2.2 posts 5..6 floors 1|1|2
+  door at 0|0.12 plain
+  40% bay slanted wide 2.8 deep 0.9 at -0.3 to 0
+  chimney count 2
+  fence 1 picket deep 5 wide 3.5
+  70% dormers count 2
+  part at -2|2 8 size 6 7
+  floors 1 high 3
+  roof shed pitch 14
+
+building barracks
+  size 42 9
+  base 0.6
+  floors 2 high 3.3
+  wall boards #ddd8c8
+  trim white
+  roof along pitch 30
+  windows plain wide 0.95 high 1.8 every 2.9
+  side windows
+  porch wide 1 deep 2.4 floors 2 posts 15
+  door at 0 double
+  door at -0.3 plain
+  door at 0.3 plain
+  chimney count 4
+  part at 0 9 size 9 10
+  floors 1 high 3.2
+  roof gable pitch 28
+
+building headquarters
+  size 24 8.5
+  base 0.5
+  floors 1 high 3.5
+  wall boards #ddd8c8
+  trim white
+  roof along pitch 32
+  windows plain wide 0.95 high 1.8 every 2.6
+  side windows
+  porch wide 0.5 deep 2 posts 5
+  door at 0 double
+  chimney count 2
+
+building hospital
+  size 22 9
+  base 0.8
+  floors 2 high 3.5
+  wall boards #e0dccd
+  trim white
+  roof hip pitch 26
+  windows plain wide 1 high 2 every 2.5
+  side windows
+  porch wide 1 deep 2.4 floors 2 posts 9
+  door at 0 double
+  chimney count 2
+  part at 0 0 size 2.6 2.6 from 11
+  floors 1 high 1.6
+  roof cone pitch 40
+
+building sergeant
+  size 8.5 9
+  base 0.4
+  floors 1 high 3.1
+  wall boards #ddd8c8|#d6cfbd
+  trim white
+  roof gable|along pitch 34
+  windows plain wide 0.85 high 1.6 every 2.2
+  side windows
+  porch wide 1 deep 1.5 posts 4
+  door at 0
+  chimney
+  fence 1 picket deep 3 wide 1.5
+
+building storehouse
+  size 18 8
+  base 0.4
+  floors 1 high 3.6
+  wall boards|bare #d3cdbb
+  trim white
+  roof along pitch 28
+  gates count 2 wide 2.4 high 2.7
+  windows plain wide 0.8 high 1 every 3.5
+
+building guardhouse
+  size 9 8
+  base 0.4
+  floors 1 high 3.3
+  wall boards #ddd8c8
+  trim white
+  roof hip pitch 28
+  windows plain wide 0.8 high 1.4 every 2.4
+  porch wide 1 deep 2 posts 4
+  door at 0
+  part at 6.5 -3 size 1 1
+  roof none
+  floors 1 high 0.3
+  flag high 18
+
+// Earth with a wall of brick in front, guns behind it. Most of its guns were gone by 1899.
+building battery
+  size 46 11
+  floors 1 high 1.3
+  base 0
+  wall grass
+  roof none
+  part at 0 -6.2 size 46 1
+  floors 1 high 1.9
+  wall brick
+  roof none
+  part at 0 4 size 44 2
+  floors 1 high 0.35
+  wall stone
+  roof none
+  gun count 2 wide 3.8
+  part at -11.5 1 size 3 13
+  floors 1 high 2.7
+  wall grass pitch 24
+  roof none
+  part at 0 1 size 3 13
+  floors 1 high 2.7
+  wall grass pitch 24
+  roof none
+  part at 11.5 1 size 3 13
+  floors 1 high 2.7
+  wall grass pitch 24
+  roof none
+
+place "Fort Mason" at -122.42814 37.80380 reach 190 grounds
+  2 sergeant
+  2 storehouse
+  one general at -122.42776 37.80440 turn 261
+  one officers at -122.42762 37.80400 turn 261
+  one officers at -122.42750 37.80376 turn 261
+  one officers at -122.42715 37.80383 turn 81
+  one officers at -122.42703 37.80338 turn 261
+  one barracks at -122.42815 37.80340 turn 81
+  one headquarters at -122.42817 37.80400 turn 81
+  one hospital at -122.42859 37.80323 turn 81
+  one storehouse at -122.42855 37.80366 turn 171
+  one guardhouse at -122.42786 37.80301 turn 171
+  one sergeant at -122.42958 37.80410 turn 81
+  one sergeant at -122.42954 37.80382 turn 81
+  one battery at -122.42864 37.80480 turn 351
+  one battery at -122.42814 37.80463 turn 31
+
+// ---- The Ferry Building, opened in 1898. Its length of 659 feet, the tower of 235 feet, the
+// clock of 23 feet and the stone are in the National Register's form (npgallery.nps.gov, c61103ba).
+building ferry
+  size 200.9 46
+  base 0.4
+  floors 2 high 7.4
+  wall stone #a8a294
+  trim #b3ad9f
+  roof flat tar
+  crown 1.2
+  cornice 1 brackets 70
+  arcade count 41 high 6.6 from 0
+  windows arched wide 2.4 high 4.6 every 4.8 from 1
+  pilasters count 42
+  skylight
+  part at 0 2 size 190 15 from 15.2
+  floors 1 high 3.4
+  wall plaster #a8a294
+  windows plain wide 2.2 high 1.8 every 4
+  side none
+  roof along pitch 22 iron
+  part at 0 -18.5 size 42 14
+  base 0.4
+  floors 2 high 8.4
+  wall stone #aaa496
+  roof flat
+  crown 1.3
+  cornice 1.1 brackets 18
+  arcade count 5 high 7.4 from 0
+  windows arched wide 3.2 high 5.6 every 8 from 1
+  pilasters count 6
+  part at 0 -14 size 10.4 10.4 from 16
+  floors 3 high 9
+  wall stone #aaa496
+  windows arched wide 1.3 high 4.5 every 3
+  side windows
+  roof none
+  cornice 0.7 back
+  part at 0 -14 size 10.8 10.8 from 43
+  floors 1 high 8.6
+  wall stone #aaa496
+  windows none
+  clock wide 7
+  roof none
+  cornice 0.9 back
+  part at 0 -14 size 8.2 8.2 from 51.6
+  floors 1 high 7
+  wall stone #aaa496
+  windows arched wide 1.4 high 5 every 2.4
+  side windows
+  roof none
+  cornice 0.5 back
+  part round at 0 -14 size 5.6 5.6 from 58.6
+  floors 1 high 5.4
+  wall stone #aaa496
+  windows none
+  roof dome
+  flag high 5
+
+place "Ferry Building" at -122.39436 37.79365 reach 95
+  one ferry at -122.39436 37.79365 turn 228
+
+// ---- The old City Hall, built from 1870 to 1897 on the triangle of Larkin and McAllister Street
+// and City Hall Avenue. The dome was 335 feet high (calisphere.org, hb096nb16b), with a figure of
+// zinc on top. All else about its looks is guessed.
+building cityhall
+  size 118 40
+  base 2.4
+  floors 3 high 5.9
+  wall plaster #b8ae98
+  trim #c6bda8
+  roof mansard slate
+  cornice 1.1 brackets 50
+  windows arched wide 1.5 high 3.5 every 3.7
+  side windows
+  bands back
+  pilasters count 30
+  columns count 8 high 11.5 wide 0.24 deep 4.5
+  part at 0 0 size 34 34 from 18
+  floors 1 high 11
+  wall plaster #b8ae98
+  windows arched wide 1.8 high 6 every 5
+  side windows
+  cornice 1 back
+  roof flat
+  part round at 0 0 size 22 22 from 29
+  floors 1 high 15
+  wall plaster #bdb39d
+  windows arched wide 1.6 high 8 every 4.3
+  columns count 24 deep 2.6
+  roof none
+  part round at 0 0 size 29.5 29.5 from 44
+  floors 1 high 1.8
+  windows none
+  roof none
+  part round at 0 0 size 23 23 from 45.8
+  floors 1 high 7
+  wall plaster #bdb39d
+  windows arched wide 1.5 high 3.6 every 4.5
+  roof none
+  part round at 0 0 size 24.5 24.5 from 52.8
+  floors 1 high 1
+  windows none
+  roof none
+  part round at 0 0 size 22.5 22.5 from 53.8
+  floors 1 high 1
+  windows none
+  roof dome high 22 copper
+  part round at 0 0 size 5 5 from 75
+  floors 1 high 7.5
+  wall plaster #c6bda8
+  windows arched wide 0.8 high 4 every 2
+  columns count 10 deep 0.7
+  roof dome high 4 copper
+  figure high 9
+  part at -50 -6 size 20 34
+  base 2.4
+  floors 3 high 6.3
+  wall plaster #b8ae98
+  windows arched wide 1.5 high 3.6 every 3.6
+  side windows
+  cornice 1 back brackets 12
+  roof mansard high 5 slate
+  part at 50 -6 size 20 34
+  base 2.4
+  floors 3 high 6.3
+  wall plaster #b8ae98
+  windows arched wide 1.5 high 3.6 every 3.6
+  side windows
+  cornice 1 back brackets 12
+  roof mansard high 5 slate
+
+building records
+  size 30 30
+  base 2
+  floors 1 high 2
+  wall plaster #b8ae98
+  roof none
+  windows none
+  part round at 0 0 size 29 29 from 2
+  floors 2 high 6
+  wall plaster #b8ae98
+  windows none
+  roof none
+  part round at 0 0 size 31 31 from 13.5
+  floors 1 high 1
+  windows none
+  roof none
+  part round at 0 0 size 20 20 from 14
+  floors 1 high 6
+  windows none
+  roof dome high 9 copper
+
+place "City Hall" at -122.41677 37.77787 reach 95
+  1 offices
+  one cityhall at -122.41670 37.77799 turn 133
+  one records at -122.41764 37.77715 turn 133
+
+// ---- Churches. That they stood at these corners, and what they were built of, is general
+// knowledge; their exact place on the map, size and look are guessed.
+
+// Saint Mary's of 1854: red brick on granite, one square tower with a clock.
+building oldstmary
+  size 17 36
+  base 1.2
+  floors 1 high 11
+  wall brick
+  trim #a8a294
+  roof gable pitch 32 slate
+  windows pointed wide 1.5 high 6 every 4.2
+  side windows
+  pilasters count 4
+  part at 0 -17 size 7.5 7.5
+  base 1.2
+  floors 3 high 7.6
+  wall brick
+  trim #a8a294
+  windows pointed wide 1.5 high 4 every 4
+  side windows
+  cornice 0.5 back
+  door at 0 double pointed
+  roof none
+  crown 1.2
+  part at 0 -17 size 7.7 7.7 from 17
+  floors 1 high 3.4
+  wall brick
+  windows none
+  clock wide 2.2
+  roof none
+
+// Temple Emanu-El of 1866: brick, two towers of about 165 feet with round caps.
+building emanuel
+  size 24 36
+  base 1.5
+  floors 1 high 15
+  wall brick #8d6a50
+  trim #b0a58e
+  roof gable pitch 34 slate
+  windows pointed wide 1.7 high 9 every 4.4
+  side windows
+  door at 0 double pointed
+  part at -9.5 -16.5 size 6.4 6.4
+  base 1.5
+  floors 3 high 9.5
+  wall brick #8d6a50
+  trim #b0a58e
+  windows pointed wide 1.2 high 5 every 2.9
+  side windows
+  cornice 0.5 back
+  roof none
+  part at 9.5 -16.5 size 6.4 6.4
+  base 1.5
+  floors 3 high 9.5
+  wall brick #8d6a50
+  trim #b0a58e
+  windows pointed wide 1.2 high 5 every 2.9
+  side windows
+  cornice 0.5 back
+  roof none
+  part round at -9.5 -16.5 size 5 5 from 30
+  floors 1 high 9
+  wall stone #b0a58e
+  windows arched wide 1 high 6 every 2
+  roof dome high 6.5 copper
+  part round at 9.5 -16.5 size 5 5 from 30
+  floors 1 high 9
+  wall stone #b0a58e
+  windows arched wide 1 high 6 every 2
+  roof dome high 6.5 copper
+
+building stpatrick
+  size 24 48
+  base 1.2
+  floors 1 high 14
+  wall brick
+  trim #a8a294
+  roof gable pitch 42 slate
+  windows pointed wide 1.7 high 7.5 every 4.6
+  side windows
+  door at -0.3 double pointed
+  door at 0.3 double pointed
+  part at 0 -23 size 8.5 8.5
+  base 1.2
+  floors 4 high 8.5
+  wall brick
+  trim #a8a294
+  windows pointed wide 1.6 high 5 every 4
+  side windows
+  cornice 0.6 back
+  door at 0 double pointed
+  roof spire pitch 79
+
+building stmarycathedral
+  size 27 55
+  base 2
+  floors 1 high 16
+  wall brick
+  trim #a8a294
+  roof gable pitch 40 slate
+  windows arched wide 1.8 high 9 every 4.8
+  side windows
+  door at 0 double arched
+  part at -12 -25.5 size 8 8
+  base 2
+  floors 4 high 8.4
+  wall brick
+  trim #a8a294
+  windows arched wide 1.4 high 5 every 3.4
+  side windows
+  cornice 0.6 back
+  roof spire pitch 72
+  part at 12 -25.5 size 8 8
+  base 2
+  floors 3 high 8.4
+  wall brick
+  trim #a8a294
+  windows arched wide 1.4 high 5 every 3.4
+  side windows
+  cornice 0.6 back
+  roof spire pitch 66
+
+building stignatius
+  size 30 60
+  base 1.5
+  floors 1 high 19
+  wall plaster #b9ae98
+  trim #c6bda8
+  roof gable pitch 26 slate
+  windows arched wide 2 high 8 every 4.8
+  side windows
+  pilasters count 5
+  door at 0 double arched
+  part at -12 -27.5 size 8.4 8.4
+  base 1.5
+  floors 4 high 9
+  wall plaster #b9ae98
+  windows arched wide 1.5 high 5.4 every 3.6
+  side windows
+  cornice 0.8 back
+  roof dome high 6 slate
+  part at 12 -27.5 size 8.4 8.4
+  base 1.5
+  floors 4 high 9
+  wall plaster #b9ae98
+  windows arched wide 1.5 high 5.4 every 3.6
+  side windows
+  cornice 0.8 back
+  roof dome high 6 slate
+
+place "Old Saint Mary's" at -122.40696 37.79058 reach 5
+  one oldstmary at -122.40696 37.79058 turn 171
+place "Temple Emanu-El" at -122.40884 37.78735 reach 5
+  one emanuel at -122.40884 37.78735 turn 171
+place "Saint Patrick's" at -122.40454 37.78336 reach 5
+  one stpatrick at -122.40454 37.78336 turn 136
+place "Saint Mary's Cathedral" at -122.42300 37.78295 reach 5
+  one stmarycathedral at -122.42300 37.78295 turn 81
+place "Saint Ignatius" at -122.42091 37.77557 reach 5
+  one stignatius at -122.42091 37.77557 turn 171

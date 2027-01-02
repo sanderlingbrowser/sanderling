@@ -47,6 +47,7 @@ use crate::dom::bindings::codegen::Bindings::EventTargetBinding::{
 };
 use crate::dom::bindings::codegen::Bindings::NodeBinding::GetRootNodeOptions;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::Node_Binding::NodeMethods;
+use crate::dom::bindings::codegen::Bindings::ObservableBinding::ObservableEventListenerOptions;
 use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::ShadowRoot_Binding::ShadowRootMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::codegen::GenericBindings::DocumentBinding::Document_Binding::DocumentMethods;
@@ -72,6 +73,7 @@ use crate::dom::indexeddb::idbtransaction::IDBTransaction;
 use crate::dom::mediastreamtrack::MediaStreamTrack;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{Node, NodeTraits};
+use crate::dom::observable::Observable;
 use crate::dom::pointerevent::PointerEvent;
 use crate::dom::shadowroot::shadowroot::ShadowRoot;
 use crate::dom::window::Window;
@@ -1263,6 +1265,16 @@ impl EventTargetMethods<crate::DomTypeHolder> for EventTarget {
         proto: Option<HandleObject>,
     ) -> Fallible<DomRoot<EventTarget>> {
         Ok(EventTarget::new(cx, global, proto))
+    }
+
+    /// Sanderling: <https://wicg.github.io/observable/#dom-eventtarget-when>
+    fn When(
+        &self,
+        cx: &mut JSContext,
+        type_: DOMString,
+        options: &ObservableEventListenerOptions,
+    ) -> DomRoot<Observable> {
+        Observable::from_events(cx, self, type_, options)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-eventtarget-addeventlistener>

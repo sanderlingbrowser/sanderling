@@ -15,6 +15,7 @@ pub mod flatpak;
 pub mod identity;
 pub mod large_model;
 pub mod local_network;
+pub mod maps;
 pub mod measure;
 pub mod memory;
 pub mod resources;

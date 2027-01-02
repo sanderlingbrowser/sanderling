@@ -246,7 +246,17 @@ impl Asked {
         let is_grant = |choice: &Choice| matches!(choice, Choice::Grant(_));
         self.asks_for_devices()
             || self.permission().is_some()
+            || opens_app(&self.choices)
             || self.choices.iter().any(|(_, choice)| is_grant(choice))
+    }
+
+    /// The button that Enter goes to first if this is a consent. What another program does with a
+    /// link cannot be taken back, so there it is the one that says no.
+    pub fn first_button(&self) -> usize {
+        match opens_app(&self.choices) {
+            true => self.choices.len() - 1,
+            false => 0,
+        }
     }
 
     pub fn asks_for_devices(&self) -> bool {
@@ -435,6 +445,10 @@ pub const MICROPHONE: &[&[(f64, f64)]] = &[
     &[(0.0, 4.0), (0.0, 7.0)],
 ];
 
+fn opens_app(choices: &[(&str, Choice)]) -> bool {
+    choices.iter().any(|(_, choice)| matches!(choice, Choice::OpenApp(_)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -459,6 +473,22 @@ mod tests {
             ],
         };
         Asked::new(question, &mut Fonts::new(), room(1280.0))
+    }
+
+    #[test]
+    fn enter_alone_opens_no_app() {
+        let url = Url::parse("some-app://sign-in").unwrap();
+        let question = Question {
+            title: "Open Some App?".into(),
+            text: "example.com wants to open a link in Some App.".into(),
+            groups: Vec::new(),
+            choices: vec![("Open", Choice::OpenApp(url)), ("Cancel", Choice::KeepHere)],
+        };
+        let (asked, _) = Asked::new(question, &mut Fonts::new(), room(1280.0));
+        assert!(asked.is_consent());
+        let first = asked.first_button();
+        assert!(matches!(asked.answer(None, first), Outcome::Closed));
+        assert_eq!(ask(1, 1).0.first_button(), 0);
     }
 
     #[test]

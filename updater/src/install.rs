@@ -357,12 +357,21 @@ impl Installation {
 
     /// Whether a path leads to the browser of one version, there or not, instead of to the launcher.
     #[cfg(any(windows, test))]
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn is_of_one_version(&self, program: &Path) -> bool {
         let lower = |path: &Path| PathBuf::from(path.as_os_str().to_ascii_lowercase());
         let program = lower(program);
         let rest = program.strip_prefix(lower(&self.versions()));
         let name = rest.ok().and_then(|rest| rest.file_name());
         name.is_some_and(|name| name == PROGRAM) && program != lower(&self.launcher())
+    }
+
+    /// Whether `program` is the one that starts the current version.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn is_launcher(&self, program: &Path) -> bool {
+        program
+            .as_os_str()
+            .eq_ignore_ascii_case(self.launcher().as_os_str())
     }
 
     /// Removes what is not needed any more. What still runs goes another time.
@@ -437,6 +446,25 @@ impl Installation {
         let _ = fs::remove_dir(&self.root);
         Ok(())
     }
+}
+
+/// Takes `--reopen FILE` out of the arguments of a pin. The browser passes it once, when it restarts
+/// for an update, and a pin that is made then keeps it. None if it is not there.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn without_reopening(arguments: &str) -> Option<String> {
+    const OPTION: &str = "--reopen";
+    let (before, rest) = arguments.split_once(OPTION)?;
+    let is_whole = before.is_empty() || before.ends_with(' ');
+    let file = rest.strip_prefix(' ').filter(|_| is_whole)?.trim_start();
+    let after = match file.strip_prefix('"') {
+        Some(quoted) => quoted.split_once('"').map_or("", |(_, after)| after),
+        None => file.split_once(' ').map_or("", |(_, after)| after),
+    };
+    Some(
+        format!("{before}{}", after.trim_start())
+            .trim_end()
+            .to_owned(),
+    )
 }
 
 /// Unpacks a compressed tar file into a new folder.
@@ -542,4 +570,29 @@ pub(crate) fn make_executable(path: &Path) -> io::Result<()> {
 #[cfg(not(unix))]
 pub(crate) fn make_executable(_: &Path) -> io::Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::without_reopening;
+
+    #[test]
+    fn only_the_restart_leaves_the_arguments() {
+        let without = |arguments| without_reopening(arguments);
+        assert_eq!(without(r#"--reopen "C:\a b\1.json""#).unwrap(), "");
+        assert_eq!(
+            without(r"--reopen C:\a\1.json --private").unwrap(),
+            "--private"
+        );
+        let between = r#"--left-monitor --reopen "C:\a b\1.json" --private"#;
+        assert_eq!(without(between).unwrap(), "--left-monitor --private");
+        for other in [
+            "",
+            "--private",
+            "--reopened x",
+            "https://a.test/?--reopen x",
+        ] {
+            assert_eq!(without(other), None, "{other}");
+        }
+    }
 }

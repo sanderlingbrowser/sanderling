@@ -29,7 +29,7 @@ use style::computed_values::visibility::T as Visibility;
 use style::logical_geometry::{PhysicalSide, WritingMode};
 use style::properties::ComputedValues;
 use style::servo::selector_parser::PseudoElement;
-use style::values::computed::{NativeWidget, TextDecorationLine};
+use style::values::computed::{Contain, NativeWidget, TextDecorationLine};
 use style::values::computed::basic_shape::ClipPath;
 use style::values::computed::image::Image as ComputedImageLayer;
 use style::values::computed::motion::OffsetPath;
@@ -82,6 +82,8 @@ bitflags! {
         const IN_TOP_LAYER                = 1 << 19;
         const HAS_COLLAPSED_TABLE_BORDERS = 1 << 20;
         const ESTABLISHES_SCROLL_CONTAINER = 1 << 21;
+        /// Sanderling: it has `contain-intrinsic-size: auto`, also because of `content-visibility: auto`.
+        const REMEMBERS_SIZE              = 1 << 22;
         const VALID                       = 1 << 31;
     }
 }
@@ -112,6 +114,8 @@ pub(crate) enum SpecificLayoutInfo {
     TableCellWithCollapsedBorders,
     TableGridWithCollapsedBorders(Box<SpecificTableGridInfo>),
     TableWrapper,
+    /// Sanderling: lines and glyphs of a formula.
+    Math(Box<crate::math::MathDrawing>),
 }
 
 #[derive(Clone, MallocSizeOf)]
@@ -465,6 +469,8 @@ impl BoxFragment {
         let has_perspective_style = box_style.perspective != Perspective::None;
         let has_transform_or_perspective_style = has_transform_style || has_perspective_style;
 
+        let containment = style.used_containment();
+        let is_contained = containment.intersects(Contain::LAYOUT | Contain::PAINT);
         let overflow = if flags.contains(FragmentFlags::PROPAGATED_OVERFLOW_TO_VIEWPORT) {
             AxesOverflow::default()
         } else {
@@ -507,6 +513,7 @@ impl BoxFragment {
                 } else {
                     overflow
                 }
+                .with_containment(containment)
             }
         };
 
@@ -542,6 +549,7 @@ impl BoxFragment {
             !has_mask &&
             box_style.isolation != ComputedIsolation::Isolate &&
             !has_mix_blend_mode &&
+            !containment.contains(Contain::PAINT) &&
             !style.has_transition_name();
 
         let extends_3d = is_transformable && used_preserve_3d;
@@ -573,11 +581,13 @@ impl BoxFragment {
             box_style.isolation == ComputedIsolation::Isolate ||
             is_root ||
             style.has_transition_name() ||
+            is_contained ||
             in_top_layer;
 
         let is_stacking_container = !establishes_sc && position != ComputedPosition::Static;
 
         let cb_for_all = transform_cb_or_sc ||
+            is_contained ||
             (!is_root &&
                 (has_filter ||
                     has_backdrop_filter ||
@@ -627,12 +637,22 @@ impl BoxFragment {
                 has_non_root_bg ||
                 box_style._servo_native_widget != NativeWidget::None ||
                 has_box_shadow ||
+                matches!(
+                    self.specific_layout_info().as_deref(),
+                    Some(SpecificLayoutInfo::Math(_))
+                ) ||
                 (!has_any_collapsed_borders && self.sides.border != PhysicalSides::zero()) ||
                 (scrolls_via_input &&
                     style.get_inherited_ui().pointer_events != PointerEvents::None)
         };
 
         let mut sf = BoxStyleFlags::VALID;
+        let sizes = style.get_position();
+        sf.set(
+            BoxStyleFlags::REMEMBERS_SIZE,
+            (sizes.contain_intrinsic_width.is_auto() ||
+                sizes.contain_intrinsic_height.is_auto()),
+        );
         if position == ComputedPosition::Absolute {
             sf.insert(BoxStyleFlags::IS_ABS_POS);
         } else if position == ComputedPosition::Fixed {
@@ -723,6 +743,10 @@ impl BoxFragment {
     /// If they are not compatible, [`Baselines::default()`] is returned.
     pub(crate) fn baselines(&self, writing_mode: WritingMode) -> Baselines {
         let style = self.style();
+        // Sanderling: <https://drafts.csswg.org/css-contain-2/#containment-layout>
+        if style.used_containment().contains(Contain::LAYOUT) {
+            return Baselines::default();
+        }
         let mut baselines = if writing_mode.is_horizontal() == style.writing_mode.is_horizontal() {
             self.baselines
         } else {
@@ -740,7 +764,12 @@ impl BoxFragment {
         //
         // This applies even if there is no baseline set, so we unconditionally set the value here
         // and ignore anything that is set via [`Self::with_baselines`].
-        if style.establishes_scroll_container(self.base.flags) {
+        //
+        // Changed for Sanderling: not to the text of an `<input>`, as in other browsers. It stands
+        // on the line of the texts beside it. What is in there is clipped only as we draw it so.
+        let is_text_of_input =
+            self.base.flags.contains(FragmentFlags::IS_INPUT_ELEMENT) && baselines.last.is_some();
+        if !is_text_of_input && style.establishes_scroll_container(self.base.flags) {
             let content_rect_size =
                 LogicalVec2::from_physical_size(&self.content_rect().size, writing_mode);
             let padding = LogicalSides::from_physical(&self.sides.padding, writing_mode);
@@ -1306,7 +1335,10 @@ impl<'a> BoxFragmentWithStyle<'a> {
         let style = self.style();
         let sf = self.ensure_style_flags_with_style(style);
         let mut overflow = self.border_rect();
-        if !sf.contains(BoxStyleFlags::ESTABLISHES_SCROLL_CONTAINER) {
+        // Sanderling: with layout containment, nobody can scroll to what is outside.
+        if !sf.contains(BoxStyleFlags::ESTABLISHES_SCROLL_CONTAINER) &&
+            !style.used_containment().contains(Contain::LAYOUT)
+        {
             // https://www.w3.org/TR/css-overflow-3/#scrollable
             // Only include the scrollable overflow of a child box if it has overflow: visible.
             let scrollable_overflow = self.scrollable_overflow();

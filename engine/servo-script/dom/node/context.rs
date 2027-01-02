@@ -94,15 +94,22 @@ impl<'a> UnbindContext<'a> {
 pub(crate) struct MoveContext<'a> {
     /// The old ancestor, i.e. the old parent of the root of the moved subtree.
     pub(crate) old_ancestor: &'a Node,
+    /// Sanderling: the root of the moved subtree.
+    pub(crate) subtree_root: &'a Node,
     /// Whether this node is the subtree root during a move.
     pub(crate) is_subtree_root: bool,
 }
 
 impl<'a> MoveContext<'a> {
     /// Create a new `MoveContext` value.
-    pub(crate) fn new(old_ancestor: &'a Node, is_subtree_root: bool) -> Self {
+    pub(crate) fn new(
+        old_ancestor: &'a Node,
+        subtree_root: &'a Node,
+        is_subtree_root: bool,
+    ) -> Self {
         MoveContext {
             old_ancestor,
+            subtree_root,
             is_subtree_root,
         }
     }

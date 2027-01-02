@@ -9,6 +9,7 @@ pub(crate) mod beforeunloadevent;
 pub(crate) mod closeevent;
 pub(crate) mod commandevent;
 pub(crate) mod compositionevent;
+pub(crate) mod contentvisibilityautostatechangeevent;
 pub(crate) mod customevent;
 pub(crate) mod dragevent;
 pub(crate) mod errorevent;

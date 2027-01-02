@@ -13,7 +13,6 @@ use euclid::default::Size2D;
 use html5ever::{LocalName, Prefix, local_name};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
-use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::fetch::fetch_controller::FetchController;
 use net_traits::request::{CredentialsMode, Destination, RequestBuilder, RequestId};
 use net_traits::{FetchMetadata, NetworkError, ResourceFetchTiming};
@@ -60,6 +59,7 @@ use crate::dom::windowproxy::WindowProxy;
 use crate::event_loop::document_loader::{LoadBlocker, LoadType};
 use crate::fetch::fetch::RequestWithGlobalScope;
 use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
+use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
 
 #[dom_struct]
 pub(crate) struct HTMLObjectElement {
@@ -236,7 +236,7 @@ impl HTMLObjectElement {
         let global = self.owner_global();
         let request = RequestBuilder::new(
             Some(document.webview_id()),
-            UrlWithBlobClaim::from_url_without_having_claimed_blob(url.clone()),
+            ensure_blob_referenced_by_url_is_kept_alive(&global, url.clone()),
             global.get_referrer(),
         )
         .destination(Destination::Object)

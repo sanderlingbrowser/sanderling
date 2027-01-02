@@ -519,13 +519,13 @@ window.heard = (news) => {
   };
   const icon = (wish, label) => button(wish, label, drawing(ICONS[wish]));
   const buttons = {
-    needs_download: () => [element("span", {}, `Reading aloud needs a voice (${news.size} MB). It runs on this computer.`),
+    needs_download: () => [element("span", {}, `Listen Mode needs a voice (${news.size} MB). It runs on this computer.`),
       button("download", "Download", null, "main"), button("stop", "Not now")],
     downloading: () => [element("span", {}, `Getting the voice… ${news.percent} %`), button("stop", "Cancel")],
     failed: () => [element("span", {}, news.error), button("stop", "OK", null, "main")],
   }[news?.phase] ?? (() => news ? [
     icon("previous", "Previous paragraph"), news.phase === "paused" ? icon("resume", "Go on") : icon("pause", "Pause"),
-    icon("next", "Next paragraph"), button("speed", `Speed ${news.speed}×`, `${news.speed}×`, "speed"), icon("stop", "Stop reading aloud"),
+    icon("next", "Next paragraph"), button("speed", `Speed ${news.speed}×`, `${news.speed}×`, "speed"), icon("stop", "Stop listening"),
   ] : []);
   player.replaceChildren(...buttons());
   if (focused) player.querySelector(`[data-aloud="${focused}"]`)?.focus();

@@ -41,7 +41,9 @@ mod inspect;
 mod keys;
 #[cfg(target_os = "macos")]
 mod mac;
+mod memory_page;
 mod menu;
+mod mood;
 mod moving;
 mod next_page;
 mod no_sandbox;
@@ -67,6 +69,7 @@ mod model_page;
 mod report_page;
 mod focus;
 mod focus_page;
+mod listening;
 mod running;
 mod saving;
 mod screen_chooser;
@@ -90,8 +93,10 @@ mod tabs;
 mod text;
 mod text_field;
 mod text_size;
+mod todo;
 mod updates;
 mod usage;
+mod walk_page;
 mod welcome;
 mod whats_new;
 mod web_notifications;
@@ -221,7 +226,11 @@ fn start(started: Instant) -> Result<(), Box<dyn Error>> {
             }
             "--extension" => extensions.push(PathBuf::from(arguments.next().ok_or(USAGE)?)),
             // Passed by the browser itself when it restarts for an update.
-            "--reopen" => reopen = Some(PathBuf::from(arguments.next().ok_or(USAGE)?)),
+            // A pin that was made then has it too, long after the file is gone.
+            "--reopen" => {
+                let file = PathBuf::from(arguments.next().ok_or(USAGE)?);
+                reopen = Some(file).filter(|file| file.is_file());
+            }
             _ if argument.starts_with(profiles::OPTION) => {
                 profile = Some(argument[profiles::OPTION.len()..].to_owned());
             }

@@ -18,6 +18,7 @@ use style::computed_value_flags::ComputedValueFlags;
 use style::computed_values::position::T as Position;
 use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
+use style::values::computed::Contain;
 use style::values::specified::align::AlignFlags;
 use style_traits::CSSPixel;
 
@@ -30,16 +31,26 @@ use crate::flow::CollapsibleWithParentStartMargin;
 use crate::formatting_contexts::Baselines;
 use crate::fragment_tree::{
     BaseFragmentInfo, BoxFragment, CollapsedBlockMargins, Fragment, FragmentChildren,
-    FragmentStatus, SpecificLayoutInfo, WithLogicalRect,
+    FragmentFlags, FragmentStatus, SpecificLayoutInfo, WithLogicalRect,
 };
-use crate::geom::{LogicalRect, LogicalSides1D};
+use crate::geom::{LogicalRect, LogicalSides1D, LogicalVec2};
 use crate::positioned::{PositioningContext, relative_adjustement};
 use crate::sizing::{
     ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, SizeConstraint,
     TransferredInlineSize,
 };
+use crate::skipping::remembered_size;
 use crate::style_ext::ComputedValuesExt;
 use crate::traversal::ElementDamageSet;
+
+/// Sanderling: how often finding an inline size has laid out what is in a box. After that, the boxes
+/// in there no longer have the places of an earlier layout, so none of the boxes around them may use
+/// one that it has kept. What another thread lays out meanwhile counts too, which does no harm.
+static LAYOUTS_FOR_SIZES: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn note_layout_for_sizes() {
+    LAYOUTS_FOR_SIZES.fetch_add(1, Ordering::Relaxed);
+}
 
 /// A box tree node that handles containing information about style and the original DOM
 /// node or pseudo-element that it is based on. This also handles caching of layout values
@@ -96,6 +107,36 @@ impl LayoutBoxBase {
         }
     }
 
+    /// Sanderling: the containment of this box, now.
+    pub(crate) fn containment(&self) -> Contain {
+        let contain = self.style.used_containment();
+        match self
+            .base_fragment_info
+            .flags
+            .contains(FragmentFlags::SKIPS_CONTENTS)
+        {
+            true => contain | Contain::SIZE,
+            false => contain,
+        }
+    }
+
+    /// Sanderling: the size that takes the place of that of the contents, if they don't count.
+    /// Without one, the box has the size that it has when it is empty.
+    pub(crate) fn contained_size(&self) -> LogicalVec2<Option<Au>> {
+        let position = self.style.get_position();
+        let remembered = self
+            .base_fragment_info
+            .tag
+            .filter(|_| {
+                let flags = self.base_fragment_info.flags;
+                flags.contains(FragmentFlags::SKIPS_CONTENTS) &&
+                    (position.contain_intrinsic_width.is_auto() ||
+                        position.contain_intrinsic_height.is_auto())
+            })
+            .and_then(|tag| remembered_size(tag.node));
+        self.style.contain_intrinsic_size(remembered)
+    }
+
     /// Sanderling: whether the lines in this box are perpendicular to those of its container.
     pub(crate) fn is_orthogonal(&self) -> bool {
         self.style
@@ -135,9 +176,9 @@ impl LayoutBoxBase {
         layout_box: &impl ComputeInlineContentSizes,
     ) -> InlineContentSizesResult {
         // Sanderling: the size of a container does not depend on what is in it.
-        if !self.style.used_container_type().is_empty() {
+        if self.containment().contains(Contain::INLINE_SIZE) {
             let mut result = InlineContentSizesResult {
-                sizes: ContentSizes::zero(),
+                sizes: self.contained_size().inline.unwrap_or_default().into(),
                 depends_on_block_constraints: false,
             };
             self.transfer_block_size(constraint_space, &mut result);
@@ -157,9 +198,11 @@ impl LayoutBoxBase {
             // TODO: Should we keep multiple caches for various block sizes?
         }
 
+        let layouts_for_sizes = LAYOUTS_FOR_SIZES.load(Ordering::Relaxed);
         let mut result =
             layout_box.compute_inline_content_sizes_with_fixup(layout_context, constraint_space);
-        if layout_box.lays_out_contents_for_sizes() {
+        // Sanderling: see `LAYOUTS_FOR_SIZES`.
+        if LAYOUTS_FOR_SIZES.load(Ordering::Relaxed) != layouts_for_sizes {
             self.cached_layout_result_dirty
                 .store(true, Ordering::Relaxed);
         }
@@ -379,7 +422,7 @@ impl LayoutBoxBase {
         self.cached_layout_result_dirty
             .store(false, Ordering::Relaxed);
         let recorded_dependence = take_last_layout_block_size_dependence(&self.style);
-        let block_size_dependence = if self.style.used_container_type().is_empty() {
+        let block_size_dependence = if !self.containment().intersects(Contain::SIZE) {
             recorded_dependence
         } else {
             BlockSizeDependence::Full

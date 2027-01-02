@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>properties running</title>
+<!-- The expected values are those of the specifications. The page shows "properties ready". -->
+<style>
+    @property --size <length>: 1in;
+    @property --count <integer>;
+    @property --kind type(small | large): small;
+    @property --bad <length> { }
+    @property --after: one, two;
+    @property --ratio { syntax: "<number>"; inherits: false; initial-value: 0 }
+    #parent { font-size: 30px }
+    #box { font-size: 10px; --count: red; width: var(--count, 7px); --ratio: tan(atan2(1em, 1px)) }
+    #heavy { font-size: 10px; font-weight: calc(10 * tan(atan2(1em, 1px))) }
+</style>
+<div id="parent"><div id="box"></div><div id="heavy"></div></div>
+<script>
+const box = document.getElementById("box"), errors = [];
+const expect = (what, found, wanted) => {
+    if (found !== wanted) errors.push(`${what}: ${found} instead of ${wanted}`);
+};
+const value = (name, element = box) => getComputedStyle(element).getPropertyValue(name);
+const rules = [...document.styleSheets[0].cssRules];
+expect("the rules", rules.filter(rule => rule instanceof CSSPropertyRule).map(rule => rule.name).join(),
+    "--size,--count,--kind,--after,--ratio");
+expect("the text of a rule", rules[2].cssText,
+    '@property --kind { syntax: "small | large"; inherits: true; initial-value: small; }');
+expect("no initial value", rules[1].initialValue, null);
+expect("an initial value", value("--size"), "96px");
+expect("without a type", value("--after"), "one, two");
+expect("a wrong value", value("width"), "7px");
+expect("a number made of a length", Math.round(value("--ratio")), 10);
+expect("a font property", value("font-weight", document.getElementById("heavy")), "300");
+
+CSS.registerProperty({ name: "--script", syntax: "<length>" });
+document.getElementById("parent").style.setProperty("--script", "calc(1px + 1in)");
+expect("inherits by default", value("--script"), "97px");
+CSS.registerProperty({ name: "--wide", syntax: "<length>", initialValue: "1in", inherits: false });
+expect("registered after the first styles", value("--wide"), "96px");
+for (const wrong of ["1em", "red", "var(--size)"]) {
+    try {
+        CSS.registerProperty({ name: "--wrong", syntax: "<length>", initialValue: wrong });
+        errors.push(`${wrong} was taken`);
+    } catch (error) {
+        expect(wrong, error.name, "SyntaxError");
+    }
+}
+
+const play = (keyframes, options) => {
+    const animation = box.animate(keyframes, { duration: 1000, iterations: 4, ...options });
+    animation.pause();
+    animation.currentTime = 2500;
+    return animation;
+};
+const builds = { iterationComposite: "accumulate" };
+let animation = play({ marginLeft: ["0px", "10px"] }, builds);
+expect("building up", value("margin-left"), "25px");
+animation.effect.iterationComposite = "replace";
+expect("no longer", value("margin-left"), "5px");
+animation.cancel();
+animation = play({ "--wide": ["0px", "10px"] }, { ...builds, composite: "add" });
+expect("added to the element's own", value("--wide"), "121px");
+animation.currentTime = 1e12;
+value("--wide");
+animation.cancel();
+animation = play({ transform: ["none", "translateX(10px)"] }, { ...builds, iterations: Infinity });
+animation.currentTime = 1e15;
+value("transform");
+animation.cancel();
+
+document.title = errors.length ? errors.join("; ") : "properties ready";
+</script>

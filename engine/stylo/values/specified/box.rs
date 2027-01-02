@@ -176,6 +176,8 @@ pub enum DisplayInside {
     RubyText,
     RubyTextContainer,
     WebkitBox,
+    /// Sanderling: of formulas.
+    Math,
 }
 
 impl DisplayInside {
@@ -192,7 +194,7 @@ impl DisplayInside {
     ///     — except for ruby, which defaults to inline.
     fn default_display_outside(self) -> DisplayOutside {
         match self {
-            DisplayInside::Ruby => DisplayOutside::Inline,
+            DisplayInside::Ruby | DisplayInside::Math => DisplayOutside::Inline,
             _ => DisplayOutside::Block,
         }
     }
@@ -273,6 +275,11 @@ impl Display {
     pub const WebkitInlineBox: Self = Self(
         ((DisplayOutside::Inline as u16) << Self::OUTSIDE_SHIFT) | DisplayInside::WebkitBox as u16,
     );
+
+    pub const Math: Self =
+        Self(((DisplayOutside::Block as u16) << Self::OUTSIDE_SHIFT) | DisplayInside::Math as u16);
+    pub const InlineMath: Self =
+        Self(((DisplayOutside::Inline as u16) << Self::OUTSIDE_SHIFT) | DisplayInside::Math as u16);
 
     // Internal table boxes.
 
@@ -529,6 +536,7 @@ impl DisplayKeyword {
             "grid" => Inside(DisplayInside::Grid),
             "grid-lanes" if is_display_grid_lanes_enabled() => Inside(DisplayInside::GridLanes),
             "ruby" if is_display_ruby_enabled() => Inside(DisplayInside::Ruby),
+            "math" => Inside(DisplayInside::Math),
         })
     }
 }
@@ -553,6 +561,7 @@ impl ToCss for Display {
                 (DisplayOutside::Inline, DisplayInside::Flex) => dest.write_str("inline-flex"),
                 (DisplayOutside::Inline, DisplayInside::Table) => dest.write_str("inline-table"),
                 (DisplayOutside::Block, DisplayInside::Ruby) => dest.write_str("block ruby"),
+                (DisplayOutside::Block, DisplayInside::Math) => dest.write_str("block math"),
                 (_, inside) => {
                     if self.is_list_item() {
                         if outside != DisplayOutside::Block {
@@ -584,7 +593,9 @@ impl ToTyped for Display {
         let outside = self.outside();
         let inside = self.inside();
 
-        if outside == DisplayOutside::Block && inside == DisplayInside::Ruby {
+        if outside == DisplayOutside::Block
+            && matches!(inside, DisplayInside::Ruby | DisplayInside::Math)
+        {
             return Err(());
         }
 
@@ -666,6 +677,7 @@ impl SpecifiedValueInfo for Display {
             "list-item",
             "none",
             "block ruby",
+            "math",
             "ruby",
             "ruby-base",
             "ruby-base-container",
@@ -2256,6 +2268,7 @@ pub use crate::values::generics::box_::PositionProperty;
     PartialEq,
     Serialize,
     SpecifiedValueInfo,
+    ToAnimatedValue,
     ToComputedValue,
     ToCss,
     ToResolvedValue,
@@ -2266,6 +2279,13 @@ pub use crate::values::generics::box_::PositionProperty;
 pub enum TopLayer {
     None,
     Auto,
+}
+
+impl TopLayer {
+    /// Whether the box is in the top layer.
+    pub fn is_auto(self) -> bool {
+        self == Self::Auto
+    }
 }
 
 /// Sanderling: which form control layout draws itself, unless the page turns that off with

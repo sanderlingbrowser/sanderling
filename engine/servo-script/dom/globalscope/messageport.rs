@@ -327,11 +327,11 @@ impl MessagePortMethods<crate::DomTypeHolder> for MessagePort {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-messageport-start>
-    fn Start(&self, cx: &mut JSContext) {
+    fn Start(&self, _cx: &mut JSContext) {
         if self.detached.get() {
             return;
         }
-        self.global().start_message_port(cx, self.message_port_id());
+        self.global().start_message_port(self.message_port_id());
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-messageport-close>
@@ -366,7 +366,7 @@ impl MessagePortMethods<crate::DomTypeHolder> for MessagePort {
         }
         self.set_onmessage(cx, listener);
         // Note: we cannot use the event_handler macro, due to the need to start the port.
-        self.global().start_message_port(cx, self.message_port_id());
+        self.global().start_message_port(self.message_port_id());
     }
 
     // <https://html.spec.whatwg.org/multipage/#handler-messageport-onmessageerror>

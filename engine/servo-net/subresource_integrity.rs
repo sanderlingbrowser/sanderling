@@ -80,7 +80,8 @@ fn parse_token<'a>(token: &'a str) -> Option<SriEntry<'a>> {
     let algorithm_expression = expression_and_option.next()?;
 
     // Step 2.4. Let algorithm-and-value be the result of splitting algorithm-expression on U+002D (-).
-    let mut algorithm_and_value = algorithm_expression.split('-');
+    // Sanderling: only at the first, as a value in the form for addresses can have more of them.
+    let mut algorithm_and_value = algorithm_expression.splitn(2, '-');
 
     // Step 2.5. Let algorithm be algorithm-and-value[0].
     let algorithm = algorithm_and_value.next()?;
@@ -204,12 +205,24 @@ pub fn is_response_integrity_valid(integrity_metadata: &str, response: &Response
 
         let hashed = apply_algorithm_to_response(vec, item.algorithm);
 
-        if hashed == digest {
+        if is_same_digest(&hashed, digest) {
             return true;
         }
     }
 
     false
+}
+
+/// Sanderling: whether `digest` is `hashed`. Pages may write it in the form of base64 for addresses,
+/// with `-` and `_`, and leave out the `=` at the end.
+fn is_same_digest(hashed: &str, digest: &str) -> bool {
+    let plain = |byte| match byte {
+        b'-' => b'+',
+        b'_' => b'/',
+        byte => byte,
+    };
+    let hashed = hashed.trim_end_matches('=').bytes();
+    hashed.eq(digest.trim_end_matches('=').bytes().map(plain))
 }
 
 pub fn split_html_space_chars(s: &str) -> Filter<Split<'_, StaticCharVec>, fn(&&str) -> bool> {
@@ -218,4 +231,22 @@ pub fn split_html_space_chars(s: &str) -> Filter<Split<'_, StaticCharVec>, fn(&&
     }
     s.split(HTML_SPACE_CHARACTERS)
         .filter(not_empty as fn(&&str) -> bool)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digests_can_be_written_in_two_ways() {
+        let hashed = "a+b/c+A=";
+        for digest in ["a+b/c+A=", "a-b_c-A=", "a+b/c+A", "a-b_c-A"] {
+            assert!(is_same_digest(hashed, digest), "{digest}");
+            let token = format!("sha256-{digest}?option");
+            assert_eq!(parse_token(&token).unwrap().val, digest);
+        }
+        for digest in ["a", "a+b/c", "a+b/c+B=", "A+b/c+A=", ""] {
+            assert!(!is_same_digest(hashed, digest), "{digest}");
+        }
+    }
 }

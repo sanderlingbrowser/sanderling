@@ -80,6 +80,9 @@ sanderling-policy = { path = "policy" }
 # Whether a page fits what the user works on.
 sanderling-focus = { path = "focus" }
 sanderling-media = { path = "media" }
+# Traces the scene of an empty tab.
+fontsan = { path = "engine/fontsan" }
+sanderling-film = { path = "film" }
 # 3D models for words that are selected on a page.
 sanderling-models = { path = "models" }
 serde = { version = "1", features = ["derive"] }
@@ -259,6 +262,7 @@ members = [
     "crypto",
     "engine/font-glyphs",
     "engine/servo-webvtt",
+    "film",
     "focus",
     "installed-fonts",
     "large-model",
@@ -299,6 +303,8 @@ accesskit_windows = { path = "vendor/accesskit_windows" }
 wayland-backend = { path = "vendor/wayland-backend" }
 # str0m 0.26.0 without its tests, changed so that empty messages of data channels arrive.
 str0m = { path = "vendor/str0m" }
+# ocb3 0.2.0, which pages reach through Web Crypto: one copy of its code for each kind of AES, not 30.
+ocb3 = { path = "vendor/ocb3" }
 # The voice that reads aloud, Phonon: ptts 0.10.2 and xn 0.2.17, which does its arithmetic. Only what
 # a processor needs is there. Changed so that it takes its weights from memory, and so that it uses
 # AVX2 where there is one.
@@ -356,6 +362,8 @@ resvg = { path = "engine/resvg" }
 tiny-skia = { path = "engine/tiny-skia" }
 # Lays out CSS grids, changed for `subgrid`.
 taffy = { path = "engine/taffy" }
+# The HTML parser, changed so that it knows processing instructions.
+html5ever = { path = "engine/html5ever" }
 selectors = { path = "engine/selectors" }
 stylo = { path = "engine/stylo" }
 stylo_atoms = { path = "engine/stylo_atoms" }

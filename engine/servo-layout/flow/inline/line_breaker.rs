@@ -12,6 +12,8 @@ use servo_base::text::Utf8CodeUnits;
 pub(crate) struct LineBreaker {
     linebreaks: Vec<Utf8CodeUnits>,
     current_linebreak_offset: usize,
+    /// Sanderling: where the last range ended that asked for its breaks.
+    last_range_end: Utf8CodeUnits,
     /// Whether or not the line breaker should include a break at this starting index.
     additional_break_at_start: Option<Utf8CodeUnits>,
 }
@@ -21,6 +23,7 @@ impl LineBreaker {
         Self {
             linebreaks: find_breaks(string, options),
             current_linebreak_offset: 0,
+            last_range_end: Utf8CodeUnits(0),
             additional_break_at_start: None,
         }
     }
@@ -50,10 +53,36 @@ impl LineBreaker {
         self.linebreaks.splice(start..end.max(start), breaks);
     }
 
+    /// Sanderling: whether there is a break before the characters for the direction that come right
+    /// before `start`. Boxes with `unicode-bidi`, as all `<li>` are, have some around them which
+    /// belong to no text, so nobody else asks for the break.
+    pub(crate) fn has_break_before_direction_marks(
+        &self,
+        string: &str,
+        start: Utf8CodeUnits,
+    ) -> bool {
+        let before = &string[Utf8CodeUnits::to_usize_range(&(self.last_range_end.min(start)..start))];
+        let marks = before.len() -
+            before
+                .trim_end_matches(|character| {
+                    matches!(character, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+                })
+                .len();
+        if marks == 0 {
+            return false;
+        }
+        let first_mark = start - Utf8CodeUnits(marks as u32);
+        let index = self
+            .linebreaks
+            .partition_point(|offset| *offset < first_mark);
+        self.linebreaks.get(index).is_some_and(|offset| *offset < start)
+    }
+
     pub(crate) fn advance_to_linebreaks_in_range(
         &mut self,
         text_range: Range<Utf8CodeUnits>,
     ) -> &[Utf8CodeUnits] {
+        self.last_range_end = text_range.end;
         let linebreaks_in_range = self.linebreaks_in_range_after_current_offset(text_range);
         self.current_linebreak_offset = linebreaks_in_range.end;
         &self.linebreaks[linebreaks_in_range]

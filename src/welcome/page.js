@@ -36,13 +36,10 @@ const MISSING = { fun: "a more playful look" };
 
 /** What needs no setting, only to be known. */
 const TIPS = {
-  focus: "To stay on task, choose Homework and focus mode in the menu. It asks when a page doesn't seem to fit what you work on.",
+  focus: "To stay on task, choose Focus Mode in the menu. It asks when a page doesn't seem to fit what you work on.",
   reading: "Press F9 on a long article. Read Mode opens it like a book, and can read it to you.",
-  listen: "Read Mode reads stories aloud: press F9 on a long article, then the loudspeaker. For a few lines, select them, right-click and choose Read aloud. The first time, that gets a voice, if you agree.",
+  listen: "Listen Mode reads to you: press F9 on a long article, then the loudspeaker. For a few lines, select them, right-click and choose Listen Mode. The first time, that gets a voice, if you agree.",
 };
-
-/** Where each wish is at home, the first one that fits. */
-const PLACES = [["dark", "night"], ["focus", "meadow"], ["quiet", "lake"], ["reading", "lake"], ["calm_page", "lake"], ["fun", "meadow"]];
 
 const SEARCH_WORDS = /\b(?:search\w*(?: \w+)? (?:with|on|in|using|through)|(?:use|prefer|want|like)) (duckduckgo|google|bing|ecosia|startpage|brave)( search| for search\w*| to search)?\b/i;
 
@@ -142,7 +139,10 @@ function make(tag, properties = {}, ...children) {
 }
 
 const exists = (setup) => Object.keys(setup.set).every((name) => before[name] !== undefined && before[name] !== null || name === "appearance");
-const isSet = (setup) => Object.entries(setup.set).every(([name, value]) => before[name] === value);
+/** Before anything was changed here. */
+const wasDark = matchMedia("(prefers-color-scheme: dark)").matches;
+const isAlready = (name, value) => before[name] === value || (name === "appearance" && !before[name] && value === (wasDark ? "dark" : "light"));
+const isSet = (setup) => Object.entries(setup.set).every(([name, value]) => isAlready(name, value));
 
 function searchWish(text) {
   const [all, engine, suffix] = text.match(SEARCH_WORDS) ?? [];
@@ -166,15 +166,32 @@ function row(setup, why) {
   return make("li", {}, make("label", {}, make("div", {}, make("b", {}, setup.title), make("span", {}, setup.text)), box));
 }
 
+/** What they already have. There is nothing to switch, but it should not look as if nobody had listened. */
+function already(setup) {
+  const text = make("div", {}, make("b", {}, setup.title), make("span", {}, setup.text));
+  return make("li", {}, make("div", { className: "had" }, text, make("span", {}, "Already on")));
+}
+
 const list = (words) => (words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} or ${words.at(-1)}`);
 
-function answer(text) {
+/** The answer that counts, and the settings that were already as it wants them. */
+let said = "";
+let had = [];
+
+async function answer(text) {
+  said = text;
+  had = [];
+  // Settings are not what matters then. The first tab shows who can help, at once.
+  if ((await ask({ needs_help: text })).help) return finish();
   const found = understand(text);
   const isWanted = (setup) => setup.for.some((name) => name in found) && !setup.not?.some((name) => name in found);
-  const setups = SETUPS.filter((setup) => exists(setup) && isWanted(setup) && !isSet(setup));
+  const setups = SETUPS.filter((setup) => exists(setup) && isWanted(setup));
   const search = searchWish(text);
-  if (search && !isSet(search)) setups.unshift(search);
-  const rows = setups.map((setup) => row(setup, setup.why ?? found[setup.for.find((name) => name in found)]));
+  if (search) setups.unshift(search);
+  // First what changes.
+  setups.sort((one, other) => isSet(one) - isSet(other));
+  had = setups.filter(isSet).flatMap((setup) => Object.keys(setup.set));
+  const rows = setups.map((setup) => isSet(setup) ? already(setup) : row(setup, setup.why ?? found[setup.for.find((name) => name in found)]));
   byId("rows").replaceChildren(...rows);
   byId("rows").hidden = !rows.length;
 
@@ -184,22 +201,19 @@ function answer(text) {
   let title = "Here’s your Sanderling";
   if (!rows.length) title = "fast" in found || notes.length || (wasHeard && !missing.length) ? "You’re all set" : "Let’s keep it simple";
   byId("result").textContent = title;
-  byId("said").firstElementChild.textContent = text;
   if (missing.length) notes.push(`There's nothing for ${list(missing.map((name) => MISSING[name]))} yet.`);
   if (!wasHeard) notes.push("I found no setting for that, so everything stays as it comes.");
   byId("missing").textContent = notes.join(" ");
   byId("missing").hidden = !notes.length;
 
-  const already = [];
-  if (before.ad_blocking) already.push("ads and trackers are blocked");
-  if (before.pop_up_blocking) already.push("so are pop-ups");
-  byId("already").textContent = already.length ? `Already on: ${already.join(", and ")}.` : "";
-
-  scenery.go(PLACES.find(([name]) => name in found)?.[1] ?? usual());
   byId("ask").hidden = true;
   byId("answer").hidden = false;
   document.documentElement.classList.add("answered");
   byId("result").focus({ preventScroll: true });
+  // After the settings: the browser takes its new colors, and once that can be seen, it gets their
+  // first tab ready.
+  enqueue(() => ask("heard"));
+  setTimeout(() => enqueue(() => text === said && ask("prepare")), 600);
 }
 
 /** Back to the question, with everything as it was. */
@@ -210,11 +224,70 @@ function again() {
     }
     await change("search", before.search);
   });
+  said = "";
   byId("answer").hidden = true;
   byId("ask").hidden = false;
   document.documentElement.classList.remove("answered");
   byId("words").focus();
-  scenery.go(usual());
+}
+
+const wait = (time) => new Promise((done) => setTimeout(done, matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : time));
+
+/** The second question, in the place of the first. */
+async function meet() {
+  const root = document.documentElement.classList;
+  if (now.name) {
+    // Their greeting, as every new tab will have it.
+    byId("name").value = now.name;
+    measure();
+    byId("name").blur();
+    root.add("met");
+    await wait(1100);
+  }
+  root.add("leaving");
+  await wait(300);
+  byId("who").hidden = true;
+  byId("ask").hidden = false;
+  root.remove("met", "leaving", "meeting");
+  byId("words").focus();
+}
+
+/** The gap in the greeting is as wide as the name. */
+function measure() {
+  const name = byId("name");
+  const ruler = byId("ruler");
+  ruler.textContent = name.value;
+  const size = parseFloat(getComputedStyle(ruler).fontSize);
+  const isMet = now?.name && name.value === now.name;
+  name.style.width = `${Math.max(ruler.offsetWidth + 4, isMet ? 0 : size * 4.6)}px`;
+  byId("who").classList.toggle("typed", name.value.trim() !== "");
+}
+
+/** As many lines as the words need. */
+function grow() {
+  const words = byId("words");
+  words.style.height = "48px";
+  words.style.height = `${Math.min(150, words.scrollHeight)}px`;
+  byId("ask").classList.toggle("typed", words.value.trim() !== "");
+}
+
+/** The same as the new tab says, see start_page/mod.rs. */
+function hello() {
+  const hour = new Date().getHours();
+  if (hour >= 4 && hour < 12) return "Good morning,";
+  return hour >= 12 && hour < 18 ? "Good afternoon," : "Good evening,";
+}
+
+/** The first tab takes over, on the same beach. */
+async function finish() {
+  const sets = Object.keys(before).filter((name) => name !== "engines" && now[name] !== before[name]);
+  document.documentElement.classList.add("leaving");
+  try {
+    await ask({ done: { words: said, sets: said ? sets : [], had: said ? had : [], time: scenery.seconds() } });
+  } catch (error) {
+    document.documentElement.classList.remove("leaving");
+    throw error;
+  }
 }
 
 function offers() {
@@ -239,38 +312,37 @@ window.refresh = () => enqueue(async () => {
 
 // What it takes
 
-const METER_SECONDS = 2;
+/** The share of all processors from which on the scene takes too much: without a graphics card. */
+const TOO_MUCH = .15;
+const WATCH_SECONDS = 1.5;
 
-/** Shows what the whole browser takes, as the system counts it, and how little draws the scene. */
-function meter() {
+/** The scene is there for the look only. Where it is work for the processor, it moves less, and then
+ * not at all. */
+function watch() {
   const pause = byId("pause");
-  const label = () => (pause.textContent = scenery.moves ? "Pause scene" : "Play scene");
+  const label = () => (pause.textContent = scenery.moves ? "Pause" : "Play");
+  let isAsked = false;
   pause.addEventListener("click", () => {
+    isAsked = true;
     scenery.pause(scenery.moves);
     label();
   });
   scenery.stopped = label;
   label();
+  pause.hidden = false;
   let last;
-  const measure = async () => {
-    const all = { ...(await ask("resources")), at: performance.now() };
-    const parts = [`Scene: ${Math.round(all.scene_bytes / 1000)} KB of code, no video`];
-    if (all.memory_bytes) parts.push(`Sanderling: ${Math.round(all.memory_bytes / 1e6)} MB`);
-    if (last && all.processor_seconds >= last.processor_seconds) {
-      const share = (all.processor_seconds - last.processor_seconds) / ((all.at - last.at) / 1000) / all.processors;
-      parts.push(`${(share * 100).toFixed(share < .1 ? 1 : 0)}% CPU`);
+  const look = async () => {
+    if (isAsked || !scenery.moves) return;
+    if (document.hidden || scenery.rests) last = undefined;
+    else {
+      const all = { ...(await ask("resources")), at: performance.now() };
+      const seconds = all.processor_seconds - last?.processor_seconds;
+      if (seconds / ((all.at - last?.at) / 1000) / all.processors > TOO_MUCH) scenery.slowDown();
+      last = all;
     }
-    last = all;
-    byId("takes").textContent = parts.join(" · ");
-    byId("takes").title = `All ${all.processes} processes together, without the graphics card. CPU is the share of the whole processor.`;
-    byId("meter").hidden = false;
+    setTimeout(() => look().catch(() => {}), WATCH_SECONDS * 1000);
   };
-  const again = async () => {
-    // Measuring should cost nothing that nobody sees.
-    if (!document.hidden && !scenery.rests) await measure().catch(() => {});
-    setTimeout(again, METER_SECONDS * 1000);
-  };
-  again();
+  look().catch(() => {});
 }
 
 function usual() {
@@ -279,10 +351,14 @@ function usual() {
 }
 
 async function show() {
-  const dark = matchMedia("(prefers-color-scheme: dark)");
-  const follow = () => document.documentElement.classList.toggle("dark", dark.matches);
-  dark.addEventListener("change", follow);
-  follow();
+  document.documentElement.classList.add("meeting");
+  byId("hello").textContent = hello();
+  const name = byId("name");
+  name.addEventListener("input", measure);
+  addEventListener("resize", measure);
+  measure();
+  // It would be too wide or too narrow in the letters of before.
+  document.fonts?.ready.then(measure);
   scenery.go(usual());
 
   const words = byId("words");
@@ -295,6 +371,7 @@ async function show() {
     event.preventDefault();
     submit();
   });
+  words.addEventListener("input", grow);
   words.addEventListener("keydown", (event) => {
     if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
     event.preventDefault();
@@ -304,20 +381,35 @@ async function show() {
     const button = make("button", { type: "button" }, text);
     button.addEventListener("click", () => {
       words.value = text;
+      grow();
       submit();
     });
     return button;
   }));
   byId("again").addEventListener("click", again);
-  for (const id of ["skip", "done"]) byId(id).addEventListener("click", () => enqueue(() => ask("done")));
+  for (const id of ["skip", "done"]) byId(id).addEventListener("click", () => enqueue(finish));
+  byId("who").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const typed = name.value.trim();
+    enqueue(async () => {
+      if (typed) await change("name", typed);
+      await meet();
+    });
+  });
+  byId("nameless").addEventListener("click", () => enqueue(async () => {
+    await change("name", "");
+    await meet();
+  }));
 
   before = now = await ask("get");
+  if (now.name) name.value = now.name;
+  measure();
   offers();
   document.body.dataset.ready = "";
   // After the first picture, which should not wait for it.
   requestAnimationFrame(() => setTimeout(async () => {
     await scenery.start().catch(() => {});
-    if (scenery.isReady) meter();
+    if (scenery.isReady) watch();
   }, 60));
 }
 

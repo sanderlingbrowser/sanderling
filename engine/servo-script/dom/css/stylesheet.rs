@@ -8,7 +8,6 @@ use script_bindings::domstring::TracedDOMString;
 use script_bindings::reflector::Reflector;
 use xml5ever::local_name;
 
-use super::cssrule::CSSRule;
 use super::cssstylesheet::CSSStyleSheet;
 use crate::dom::Node;
 use crate::dom::bindings::codegen::Bindings::StyleSheetBinding::StyleSheetMethods;
@@ -54,10 +53,9 @@ impl StyleSheetMethods<crate::DomTypeHolder> for StyleSheet {
 
     /// <https://drafts.csswg.org/cssom/#dom-stylesheet-parentstylesheet>
     fn GetParentStyleSheet(&self) -> Option<DomRoot<StyleSheet>> {
-        let rule = self.downcast::<CSSStyleSheet>()?.owner_rule()?;
-        Some(DomRoot::from_ref(
-            rule.upcast::<CSSRule>().parent_stylesheet().upcast(),
-        ))
+        self.downcast::<CSSStyleSheet>()
+            .and_then(|sheet| sheet.importing_sheet())
+            .map(DomRoot::upcast)
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-stylesheet-media>

@@ -32,9 +32,12 @@ dictionary TrustedTypePolicyOptions {
    CreateHTMLCallback createHTML;
    CreateScriptCallback createScript;
    CreateScriptURLCallback createScriptURL;
+   CreateParserOptionsCallback createParserOptions;
 };
 callback CreateHTMLCallback = DOMString? (DOMString input, any... arguments);
 callback CreateScriptCallback = DOMString? (DOMString input, any... arguments);
 callback CreateScriptURLCallback = USVString? (DOMString input, any... arguments);
+// Sanderling: returns `SetHTMLUnsafeOptions?`. As `any`, null can be told from an empty dictionary.
+callback CreateParserOptionsCallback = any (SetHTMLUnsafeOptions options, any... arguments);
 
 typedef (TrustedHTML or TrustedScript or TrustedScriptURL) TrustedType;

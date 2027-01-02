@@ -40,7 +40,7 @@ use crate::fragment_tree::{
 };
 use crate::geom::{AuOrAuto, LogicalRect, LogicalSides, LogicalVec2, starts_at_same_side};
 use crate::layout_box_base::{
-    BlockSizeDependence, IndependentFormattingContextLayoutResult,
+    BlockSizeDependence, IndependentFormattingContextLayoutResult, note_layout_for_sizes,
     record_last_layout_block_size_dependence,
 };
 use crate::layout_root::{InFlowBlockSizePolicy, InFlowLayoutRootInputs, LayoutRootInputs};
@@ -599,10 +599,6 @@ struct FlexItemBoxInlineContentSizesInfo {
 }
 
 impl ComputeInlineContentSizes for FlexContainer {
-    fn lays_out_contents_for_sizes(&self) -> bool {
-        self.is_column() && !self.config.container_is_single_line
-    }
-
     #[servo_tracing::instrument(name = "FlexContainer::compute_inline_content_sizes", skip_all)]
     fn compute_inline_content_sizes(
         &self,
@@ -719,6 +715,7 @@ impl FlexContainer {
             ),
         };
 
+        note_layout_for_sizes();
         let mut width = Au::zero();
         let mut column_width = Au::zero();
         let mut column_height: Option<Au> = None;
@@ -1027,7 +1024,8 @@ impl FlexContainer {
             if fallback_is_needed {
                 (resolved_align_content, is_safe) = match resolved_align_content {
                     AlignFlags::STRETCH => (AlignFlags::FLEX_START, false),
-                    AlignFlags::SPACE_BETWEEN => (AlignFlags::FLEX_START, true),
+                    // Sanderling: this one isn't safe in other browsers.
+                    AlignFlags::SPACE_BETWEEN => (AlignFlags::FLEX_START, false),
                     AlignFlags::SPACE_AROUND => (AlignFlags::CENTER, true),
                     AlignFlags::SPACE_EVENLY => (AlignFlags::CENTER, true),
                     _ => (resolved_align_content, is_safe),
@@ -2094,17 +2092,17 @@ impl InitialFlexLineLayout<'_> {
                 // https://drafts.csswg.org/css-align/#valdef-justify-content-left
                 AlignFlags::LEFT if inline_axis_is_main_axis => {
                     if line_left_is_inline_start {
-                        AlignFlags::FLEX_START
+                        AlignFlags::START
                     } else {
-                        AlignFlags::FLEX_END
+                        AlignFlags::END
                     }
                 },
                 // https://drafts.csswg.org/css-align/#valdef-justify-content-right
                 AlignFlags::RIGHT if inline_axis_is_main_axis => {
                     if line_left_is_inline_start {
-                        AlignFlags::FLEX_END
+                        AlignFlags::END
                     } else {
-                        AlignFlags::FLEX_START
+                        AlignFlags::START
                     }
                 },
                 // Sanderling: columns of vertical boxes are side by side.
@@ -2119,7 +2117,7 @@ impl InitialFlexLineLayout<'_> {
                 },
                 // On the block axis these keywords are not parallel with the
                 // left-right axis, so they behave as `start`.
-                AlignFlags::LEFT | AlignFlags::RIGHT => AlignFlags::FLEX_START,
+                AlignFlags::LEFT | AlignFlags::RIGHT => AlignFlags::START,
                 justify_content => justify_content,
             };
             let mut is_safe = justify_content_style.flags() == AlignFlags::SAFE;
@@ -2130,8 +2128,9 @@ impl InitialFlexLineLayout<'_> {
             //    https://www.w3.org/TR/css-align-3/#distribution-values
             if item_count <= 1 || free_space_in_main_axis <= Au::zero() {
                 (resolved_justify_content, is_safe) = match resolved_justify_content {
-                    AlignFlags::STRETCH => (AlignFlags::FLEX_START, true),
-                    AlignFlags::SPACE_BETWEEN => (AlignFlags::FLEX_START, true),
+                    AlignFlags::STRETCH => (AlignFlags::FLEX_START, false),
+                    // Sanderling: this one isn't safe in other browsers.
+                    AlignFlags::SPACE_BETWEEN => (AlignFlags::FLEX_START, false),
                     AlignFlags::SPACE_AROUND => (AlignFlags::CENTER, true),
                     AlignFlags::SPACE_EVENLY => (AlignFlags::CENTER, true),
                     _ => (resolved_justify_content, is_safe),
@@ -2148,20 +2147,15 @@ impl InitialFlexLineLayout<'_> {
 
         // Implement "unsafe" alignment. "safe" alignment is handled by the fallback process above.
         let main_start_position = match resolved_justify_content {
-            AlignFlags::START => Au::zero(),
-            AlignFlags::FLEX_START => {
-                if flex_context.config.flex_direction_is_reversed {
-                    free_space_in_main_axis
-                } else {
-                    Au::zero()
-                }
-            },
-            AlignFlags::END => free_space_in_main_axis,
-            AlignFlags::FLEX_END => {
-                if flex_context.config.flex_direction_is_reversed {
-                    Au::zero()
-                } else {
-                    free_space_in_main_axis
+            // Sanderling: positions count from where the main axis starts. That is the end of the
+            // inline or block axis if the direction is reversed, which `start` and `end` go by.
+            AlignFlags::FLEX_START => Au::zero(),
+            AlignFlags::FLEX_END => free_space_in_main_axis,
+            AlignFlags::START | AlignFlags::END => {
+                let is_start = resolved_justify_content == AlignFlags::START;
+                match is_start == flex_context.config.flex_direction_is_reversed {
+                    true => free_space_in_main_axis,
+                    false => Au::zero(),
                 }
             },
             AlignFlags::CENTER => free_space_in_main_axis / 2,

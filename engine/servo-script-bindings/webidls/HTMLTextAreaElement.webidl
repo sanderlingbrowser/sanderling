@@ -9,7 +9,7 @@ interface HTMLTextAreaElement : HTMLElement {
 
   // [CEReactions]
   //          attribute DOMString autocomplete;
-  [CEReactions, SetterThrows]
+  [CEReactions]
            attribute unsigned long cols;
   [CEReactions]
            attribute DOMString dirName;
@@ -30,7 +30,7 @@ interface HTMLTextAreaElement : HTMLElement {
            attribute boolean readOnly;
   [CEReactions]
            attribute boolean required;
-  [CEReactions, SetterThrows]
+  [CEReactions]
            attribute unsigned long rows;
   [CEReactions]
            attribute DOMString wrap;

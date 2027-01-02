@@ -199,6 +199,7 @@ pub(crate) unsafe fn JS_NewContext(
 
 pub(crate) unsafe fn JS_DestroyContext(cx: *mut root::JSContext) {
     let cx = cx as *mut Cx;
+    stop_event_loop_dispatch(&*cx);
     (*cx).drop_roots();
     (*cx).realms.borrow_mut().clear();
     (*cx).tasks.clear();

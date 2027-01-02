@@ -31,7 +31,7 @@ impl Browser {
             content: self.content.clone(),
             extensions: self.extensions.clone(),
             tabs: &self.tabs,
-            theme: servo_theme(self.theme),
+            theme: servo_theme(self.page_theme),
         };
         let place = self.panel_place();
         self.side_panel.show(wanted, &surroundings, place);

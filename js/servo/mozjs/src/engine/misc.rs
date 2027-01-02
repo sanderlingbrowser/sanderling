@@ -197,19 +197,46 @@ pub(crate) unsafe fn SetPreserveWrapperCallbacks(
 
 pub(crate) unsafe fn SetProcessBuildIdOp(_: root::JS::BuildIdOp) {}
 
+/// For `Atomics.waitAsync`, the only thing here that ends on another thread: the callback has the event loop call `DispatchableRun`, which settles all
+/// waits that are over. Not called any more once the context is destroyed (see `stop_event_loop_dispatch`).
 pub(crate) unsafe fn SetUpEventLoopDispatch(
-    _: *mut root::JSContext,
-    _: crate::glue::RustDispatchToEventLoopCallback,
+    cx: *mut root::JSContext,
+    callback: crate::glue::RustDispatchToEventLoopCallback,
     _: root::JS::AsyncTaskStartedCallback,
     _: root::JS::AsyncTaskFinishedCallback,
-    _: *mut c_void,
-) {}
+    closure: *mut c_void,
+) {
+    /// The embedder keeps it until the context is gone, and lets any thread use it.
+    struct Closure(*mut c_void);
+    unsafe impl Send for Closure {}
+
+    let closure = Closure(closure);
+    let bell = callback.map(|callback| -> f::WaitsBell {
+        Box::new(move || {
+            let closure = &closure;
+            // There is nothing to tell apart, so the embedder gets no address of ours.
+            unsafe { callback(closure.0, ptr::null_mut()) };
+        })
+    });
+    Cx::from_raw(cx).scope().set_waits_bell(bell);
+}
+
+/// Returns once no other thread uses the callback any more.
+pub(super) fn stop_event_loop_dispatch(cx: &Cx) {
+    cx.scope().set_waits_bell(None);
+}
 
 pub(crate) unsafe fn DispatchableRun(
-    _: *mut root::JSContext,
+    cx: *mut root::JSContext,
     _: *mut crate::glue::DispatchablePointer,
-    _: root::JS::Dispatchable_MaybeShuttingDown,
-) {}
+    shutting_down: root::JS::Dispatchable_MaybeShuttingDown,
+) {
+    if shutting_down == root::JS::Dispatchable_MaybeShuttingDown::NotShuttingDown {
+        let cx = Cx::from_raw(cx);
+        let settled = cx.scope().settle_waits(is_there);
+        cx.checked(settled);
+    }
+}
 
 pub(crate) unsafe fn StreamConsumerNoteResponseURLs(
     _: *mut root::JS::StreamConsumer,

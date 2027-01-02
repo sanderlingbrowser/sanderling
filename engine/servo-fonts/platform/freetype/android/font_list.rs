@@ -583,7 +583,7 @@ pub(crate) fn default_system_generic_font_family(
         GenericFontFamily::SansSerif => "sans-serif",
         GenericFontFamily::Monospace => "monospace",
         GenericFontFamily::Cursive => "cursive",
-        GenericFontFamily::Fantasy => "serif",
+        GenericFontFamily::Fantasy | GenericFontFamily::Math => "serif",
         GenericFontFamily::SystemUi => "Droid Sans",
     }
     .into()

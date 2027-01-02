@@ -16,7 +16,7 @@ use std::sync::Arc;
 use app_units::Au;
 use style::properties::ComputedValues;
 use style::values::CustomIdent;
-use style::values::computed::GridTemplateAreas;
+use style::values::computed::{Contain, GridTemplateAreas};
 use style::values::generics::grid::{
     GridTemplateComponent, LineNameList, LineNameListValue, RepeatCount,
 };
@@ -110,7 +110,9 @@ pub(crate) fn subgridded_axes(style: &ComputedValues) -> taffy::Size<bool> {
     // A grid that has to be independent of what is around it is not a subgrid.
     if style.get_box().display.inside() != DisplayInside::Grid ||
         style.get_box().position.is_absolutely_positioned() ||
-        !style.used_container_type().is_empty()
+        style
+            .used_containment()
+            .intersects(Contain::LAYOUT | Contain::SIZE)
     {
         return none;
     }

@@ -292,6 +292,8 @@ pub(crate) mod navigator;
 pub(crate) use self::navigator::*;
 pub(crate) mod node;
 pub(crate) use self::node::*;
+pub(crate) mod observables;
+pub(crate) use self::observables::{observable, subscriber};
 pub(crate) mod performance;
 pub(crate) use self::performance::*;
 pub(crate) mod permission;

@@ -329,11 +329,32 @@ macro_rules! make_clamped_uint_setter(
             let value = if value > UNSIGNED_LONG_MAX {
                 $default
             } else {
-                value.clamp($min, $max)
+                value
             };
 
+            // Sanderling: the attribute gets the number as it is. Only what it means is clamped.
             let element = self.upcast::<Element>();
-            element.set_attribute(cx, &html5ever::local_name!($htmlname), value.into())
+            let value = style::attr::AttrValue::UInt(value.to_string().into(), value.clamp($min, $max));
+            element.set_attribute(cx, &html5ever::local_name!($htmlname), value)
+        }
+    );
+);
+
+/// Sanderling: as `make_limited_uint_setter`, for numbers "with fallback", where 0 is not an error.
+#[macro_export]
+macro_rules! make_limited_uint_setter_with_fallback(
+    ($attr:ident, $htmlname:tt, $default:expr) => (
+        fn $attr(&self, cx: &mut js::context::JSContext, value: u32) {
+            use $crate::dom::bindings::inheritance::Castable;
+            use $crate::dom::element::Element;
+            use $crate::dom::values::UNSIGNED_LONG_MAX;
+            let value = if value == 0 || value > UNSIGNED_LONG_MAX {
+                $default
+            } else {
+                value
+            };
+            let element = self.upcast::<Element>();
+            element.set_attribute(cx, &html5ever::local_name!($htmlname), value.into());
         }
     );
 );
@@ -690,6 +711,7 @@ macro_rules! global_event_handlers(
         event_handler!(ratechange, GetOnratechange, SetOnratechange);
         event_handler!(reset, GetOnreset, SetOnreset);
         event_handler!(scrollend, GetOnscrollend, SetOnscrollend);
+        event_handler!(contentvisibilityautostatechange, GetOncontentvisibilityautostatechange, SetOncontentvisibilityautostatechange);
         event_handler!(scrollsnapchange, GetOnscrollsnapchange, SetOnscrollsnapchange);
         event_handler!(scrollsnapchanging, GetOnscrollsnapchanging, SetOnscrollsnapchanging);
         event_handler!(securitypolicyviolation, GetOnsecuritypolicyviolation, SetOnsecuritypolicyviolation);
@@ -788,5 +810,170 @@ macro_rules! window_event_handlers(
         window_owned_event_handler!(gamepadconnected, GetOngamepadconnected, SetOngamepadconnected);
         #[cfg(feature = "gamepad")]
         window_owned_event_handler!(gamepaddisconnected, GetOngamepaddisconnected, SetOngamepaddisconnected);
+    );
+);
+
+/// Sanderling: what links in drawings and in formulas share with `HTMLAnchorElement`. The element
+/// needs a `rel_list`, and the traits for hyperlinks in scope.
+macro_rules! link_outside_html_methods(
+    () => (
+        // https://html.spec.whatwg.org/multipage/#dom-a-download
+        make_getter!(Download, "download");
+
+        // https://html.spec.whatwg.org/multipage/#dom-a-download
+        make_setter!(SetDownload, "download");
+
+        // https://html.spec.whatwg.org/multipage/#dom-a-rel
+        make_getter!(Rel, "rel");
+
+        /// <https://html.spec.whatwg.org/multipage/#dom-a-rel>
+        fn SetRel(&self, cx: &mut JSContext, rel: DOMString) {
+            self.upcast::<Element>()
+                .set_tokenlist_attribute(cx, &local_name!("rel"), rel);
+        }
+
+        /// <https://html.spec.whatwg.org/multipage/#dom-a-rellist>
+        fn RelList(&self, cx: &mut JSContext) -> DomRoot<DOMTokenList> {
+            self.rel_list.or_init(|| {
+                DOMTokenList::new(
+                    cx,
+                    self.upcast(),
+                    &local_name!("rel"),
+                    Some(vec![
+                        Atom::from("noopener"),
+                        Atom::from("noreferrer"),
+                        Atom::from("opener"),
+                    ]),
+                )
+            })
+        }
+
+        // https://html.spec.whatwg.org/multipage/#dom-a-hreflang
+        make_getter!(Hreflang, "hreflang");
+
+        // https://html.spec.whatwg.org/multipage/#dom-a-hreflang
+        make_setter!(SetHreflang, "hreflang");
+
+        // https://html.spec.whatwg.org/multipage/#dom-a-type
+        make_getter!(Type, "type");
+
+        // https://html.spec.whatwg.org/multipage/#dom-a-type
+        make_setter!(SetType, "type");
+
+        /// <https://html.spec.whatwg.org/multipage/#dom-a-ping>
+        // TODO: This is only for scripts, nothing is sent there.
+        fn Ping(&self) -> USVString {
+            let element = self.upcast::<Element>();
+            USVString(element.get_string_attribute(&LocalName::from("ping")).into())
+        }
+
+        /// <https://html.spec.whatwg.org/multipage/#dom-a-ping>
+        fn SetPing(&self, cx: &mut JSContext, value: USVString) {
+            let element = self.upcast::<Element>();
+            element.set_string_attribute(cx, &LocalName::from("ping"), value.0.into());
+        }
+
+        /// <https://html.spec.whatwg.org/multipage/#dom-hyperlink-origin>
+        fn Origin(&self, no_gc: &NoGC) -> USVString {
+            self.get_origin(no_gc)
+        }
+
+        /// <https://html.spec.whatwg.org/multipage/#dom-hyperlink-protocol>
+        fn Protocol(&self, no_gc: &NoGC) -> USVString {
+            self.get_protocol(no_gc)
+        }
+
+        /// <https://html.spec.whatwg.org/multipage/#dom-hyperlink-protocol>
+        fn SetProtocol(&self, cx: &mut JSContext, value: USVString) {
+            self.set_protocol(cx, value);
+        }
+
+        /// <https://html.spec.whatwg.org/multipage/#dom-hyperlink-password>
+        fn Password(&self, no_gc: &NoGC) -> USVString {
+            self.get_password(no_gc)
+        }
+
+        /// <https://html.spec.whatwg.org/multipage/#dom-hyperlink-password>
+        fn SetPassword(&self, cx: &mut JSContext, value: USVString) {
+            self.set_password(cx, value);
+        }
+
+        /// <https://html.spec.whatwg.org/multipage/#dom-hyperlink-hash>
+        fn Hash(&self, no_gc: &NoGC) -> USVString {
+            self.get_hash(no_gc)
+        }
+
+        /// <https://html.spec.whatwg.org/multipage/#dom-hyperlink-hash>
+        fn SetHash(&self, cx: &mut JSContext, value: USVString) {
+            self.set_hash(cx, value);
+        }
+
+        /// <https://html.spec.whatwg.org/multipage/#dom-hyperlink-host>
+        fn Host(&self, no_gc: &NoGC) -> USVString {
+            self.get_host(no_gc)
+        }
+
+        /// <https://html.spec.whatwg.org/multipage/#dom-hyperlink-host>
+        fn SetHost(&self, cx: &mut JSContext, value: USVString) {
+            self.set_host(cx, value);
+        }
+
+        /// <https://html.spec.whatwg.org/multipage/#dom-hyperlink-hostname>
+        fn Hostname(&self, no_gc: &NoGC) -> USVString {
+            self.get_hostname(no_gc)
+        }
+
+        /// <https://html.spec.whatwg.org/multipage/#dom-hyperlink-hostname>
+        fn SetHostname(&self, cx: &mut JSContext, value: USVString) {
+            self.set_hostname(cx, value);
+        }
+
+        /// <https://html.spec.whatwg.org/multipage/#dom-hyperlink-port>
+        fn Port(&self, no_gc: &NoGC) -> USVString {
+            self.get_port(no_gc)
+        }
+
+        /// <https://html.spec.whatwg.org/multipage/#dom-hyperlink-port>
+        fn SetPort(&self, cx: &mut JSContext, value: USVString) {
+            self.set_port(cx, value);
+        }
+
+        /// <https://html.spec.whatwg.org/multipage/#dom-hyperlink-pathname>
+        fn Pathname(&self, no_gc: &NoGC) -> USVString {
+            self.get_pathname(no_gc)
+        }
+
+        /// <https://html.spec.whatwg.org/multipage/#dom-hyperlink-pathname>
+        fn SetPathname(&self, cx: &mut JSContext, value: USVString) {
+            self.set_pathname(cx, value);
+        }
+
+        /// <https://html.spec.whatwg.org/multipage/#dom-hyperlink-search>
+        fn Search(&self, no_gc: &NoGC) -> USVString {
+            self.get_search(no_gc)
+        }
+
+        /// <https://html.spec.whatwg.org/multipage/#dom-hyperlink-search>
+        fn SetSearch(&self, cx: &mut JSContext, value: USVString) {
+            self.set_search(cx, value);
+        }
+
+        /// <https://html.spec.whatwg.org/multipage/#dom-hyperlink-username>
+        fn Username(&self, no_gc: &NoGC) -> USVString {
+            self.get_username(no_gc)
+        }
+
+        /// <https://html.spec.whatwg.org/multipage/#dom-hyperlink-username>
+        fn SetUsername(&self, cx: &mut JSContext, value: USVString) {
+            self.set_username(cx, value);
+        }
+
+        /// <https://html.spec.whatwg.org/multipage/#dom-a-referrerpolicy>
+        fn ReferrerPolicy(&self) -> DOMString {
+            reflect_referrer_policy_attribute(self.upcast::<Element>())
+        }
+
+        // https://html.spec.whatwg.org/multipage/#dom-a-referrerpolicy
+        make_setter!(SetReferrerPolicy, "referrerpolicy");
     );
 );

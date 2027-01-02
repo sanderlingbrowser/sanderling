@@ -23,12 +23,18 @@ struct File {
 }
 
 /// The largest ones come last.
-const ALL: [File; 5] = [
+const ALL: [File; 6] = [
     File {
         name: "words.txt",
         from: "avatar-words-1.txt",
         size: 647_339,
         sha256: "8313187ee1d59bd1f0d27a0ffbe567cf2e0b441386b6d7953836c8c5f285cb54",
+    },
+    File {
+        name: "people.sand",
+        from: "avatar-people-1.bin",
+        size: 8_837_895,
+        sha256: "cb97af4724619c894fe4653d70c74d8562a50336598d0cd8c252b2f8900fb4a7",
     },
     File {
         name: "eye.sand",
@@ -71,6 +77,11 @@ impl Files {
 
     pub fn are_there(&self) -> bool {
         ALL.iter().all(|file| self.has(file))
+    }
+
+    /// How many bytes are still to be fetched.
+    pub fn missing(&self) -> u64 {
+        ALL.iter().filter(|file| !self.has(file)).map(|file| file.size as u64).sum()
     }
 
     /// Takes away what has been damaged since, so that it can be fetched again.
@@ -156,10 +167,11 @@ mod tests {
         // A damaged one goes, so that it comes again.
         fs::write(folder.join(ALL[0].name), vec![0; ALL[0].size]).unwrap();
         assert!(files.has(&ALL[0]));
+        assert_eq!(files.missing(), size() - ALL[0].size as u64);
         files.mend();
-        assert!(!files.has(&ALL[0]));
+        assert!(!files.has(&ALL[0]) && files.missing() == size());
         fs::remove_dir_all(folder).unwrap();
-        assert_eq!(size() / 1_000_000, 490);
+        assert_eq!(size() / 1_000_000, 499);
         assert!(ALL.iter().all(|file| crate::FILES.contains(&file.name)));
     }
 }

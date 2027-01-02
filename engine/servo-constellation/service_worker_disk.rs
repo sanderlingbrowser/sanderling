@@ -28,6 +28,10 @@ const REGISTRATIONS: TableDefinition<Key, &[u8]> = TableDefinition::new("registr
 /// The scripts by worker and number.
 const SCRIPTS: TableDefinition<(Key, u32), &[u8]> = TableDefinition::new("scripts");
 
+/// The workers whose scripts came from the internet. Not a part of [`SavedWorker`], so that those
+/// of older versions can still be read.
+const FROM_INTERNET: TableDefinition<Key, ()> = TableDefinition::new("from-internet");
+
 /// The most memory for what was read, in bytes.
 const CACHE_SIZE: usize = 1 << 20;
 
@@ -59,6 +63,9 @@ pub(crate) struct SavedWorker {
     pub(crate) policies: Vec<(String, Vec<u8>)>,
     /// The address and hash of each script.
     pub(crate) hashes: Vec<(String, u64)>,
+    /// See [`StoredScript::is_from_internet`]. Stored by itself.
+    #[serde(skip)]
+    pub(crate) is_from_internet: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -88,6 +95,8 @@ impl SavedScript {
             headers: WireHeaders(self.headers),
             body: self.body,
             is_opaque: self.is_opaque,
+            // That of the worker counts.
+            is_from_internet: false,
         })
     }
 }
@@ -229,6 +238,12 @@ fn run(store: &Arc<Store>, task: Task) -> Result<(), Error> {
             change
                 .open_table(REGISTRATIONS)?
                 .insert(key, &*packed(&*registration))?;
+            let mut from_internet = change.open_table(FROM_INTERNET)?;
+            for worker in registration.waiting.iter().chain(&registration.active) {
+                if worker.is_from_internet {
+                    from_internet.insert(worker.key, ())?;
+                }
+            }
         },
         Task::SaveScripts(worker, scripts) => {
             let all: Vec<_> = scripts.lock().by_url.values().cloned().collect();
@@ -244,6 +259,7 @@ fn run(store: &Arc<Store>, task: Task) -> Result<(), Error> {
         Task::RemoveScripts(worker) => {
             let mut table = change.open_table(SCRIPTS)?;
             table.retain_in((worker, 0)..=(worker, u32::MAX), |_, _| false)?;
+            change.open_table(FROM_INTERNET)?.remove(worker)?;
         },
         Task::Finish(_) => {},
     }
@@ -278,16 +294,21 @@ fn load_scripts(store: &Store, worker: Key) -> Result<Vec<StoredScript>, Error> 
 }
 
 fn load(store: &Arc<Store>) -> Result<Vec<(Key, SavedRegistration)>, Error> {
-    // So that both tables are there.
+    // So that all tables are there.
     let change = store.change()?;
     change.open_table(SCRIPTS)?;
+    let from_internet = change.open_table(FROM_INTERNET)?;
     let mut all = vec![];
     for row in change.open_table(REGISTRATIONS)?.iter()? {
         let (key, value) = row?;
-        if let Ok(registration) = postcard::from_bytes(value.value()) {
+        if let Ok(mut registration) = postcard::from_bytes::<SavedRegistration>(value.value()) {
+            for worker in registration.waiting.iter_mut().chain(&mut registration.active) {
+                worker.is_from_internet = from_internet.get(worker.key)?.is_some();
+            }
             all.push((key.value(), registration));
         }
     }
+    drop(from_internet);
     store.commit(change)?;
     Ok(all)
 }

@@ -134,17 +134,11 @@ impl Touch {
         };
 
         // <https://w3c.github.io/pointerevents/#the-button-property>
-        // For pointermove, pointerover, pointerenter, pointerout, pointerleave: button is -1
-        // For pointerdown, pointerup, pointercancel: button is 0 (primary button)
-        let button = if event_type == "pointermove" ||
-            event_type == "pointerover" ||
-            event_type == "pointerenter" ||
-            event_type == "pointerout" ||
-            event_type == "pointerleave"
-        {
-            MouseButton::None
-        } else {
-            MouseButton::Primary
+        // Changed for Sanderling: without hovering, all but `pointermove` come from the finger going
+        // down or up.
+        let button = match event_type {
+            "pointermove" => MouseButton::None,
+            _ => MouseButton::Primary,
         };
 
         // Buttons: Primary if a button is pressed during the event, empty otherwise.
@@ -175,17 +169,17 @@ impl Touch {
             cancelable,
             Some(window),
             0, // detail
-            Point2D::new(*self.ScreenX() as i32, *self.ScreenY() as i32),
-            Point2D::new(*self.ClientX() as i32, *self.ClientY() as i32),
-            Point2D::new(*self.PageX() as i32, *self.PageY() as i32),
+            Point2D::new(*self.ScreenX(), *self.ScreenY()),
+            Point2D::new(*self.ClientX(), *self.ClientY()),
+            Point2D::new(*self.PageX(), *self.PageY()),
             modifiers,
             button,
             buttons,
             None, // related_target
             point_in_node,
             pointer_id,
-            1, // width (TODO: could get from touch if available)
-            1, // height (TODO: could get from touch if available)
+            1.0, // width (TODO: could get from touch if available)
+            1.0, // height (TODO: could get from touch if available)
             pressure,
             0.0,      // tangential_pressure
             0,        // tilt_x

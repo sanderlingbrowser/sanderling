@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 // https://drafts.css-houdini.org/css-typed-om-1/#cssunitvalue
-[Exposed=Window]
+[Exposed=(Window,Worker,PaintWorklet)]
 interface CSSUnitValue : CSSNumericValue {
   [Throws] constructor(double value, USVString unit);
   attribute double value;

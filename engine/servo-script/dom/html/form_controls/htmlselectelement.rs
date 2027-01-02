@@ -136,6 +136,19 @@ pub(crate) struct HTMLSelectElement {
     user_validity: Cell<bool>,
     validity_state: MutNullableDom<ValidityState>,
     shadow_tree: DomRefCell<Option<ShadowTree>>,
+    /// Sanderling: how many options have this as their cached nearest ancestor select, and how many
+    /// of those are selected. Kept up to date by the options, so that adding or removing one does
+    /// not have to go through all the others.
+    option_count: Cell<u32>,
+    selected_option_count: Cell<u32>,
+    /// Sanderling: one of the selected options, if known. It is forgotten when it is no longer
+    /// selected or leaves.
+    known_selected_option: MutNullableDom<HTMLOptionElement>,
+    /// Sanderling: while a subtree with several options is added, the last of those that the
+    /// selectedness setting algorithm has already taken into account.
+    last_option_being_added: MutNullableDom<HTMLOptionElement>,
+    /// Sanderling: whether a microtask will update the `selectedcontent` elements.
+    is_selectedcontent_update_queued: Cell<bool>,
 }
 
 /// Holds handles to all elements in the UA shadow tree
@@ -215,6 +228,11 @@ impl HTMLSelectElement {
             user_validity: Cell::new(false),
             validity_state: Default::default(),
             shadow_tree: Default::default(),
+            option_count: Cell::new(0),
+            selected_option_count: Cell::new(0),
+            known_selected_option: Default::default(),
+            last_option_being_added: Default::default(),
+            is_selectedcontent_update_queued: Cell::new(false),
         }
     }
 
@@ -404,6 +422,144 @@ impl HTMLSelectElement {
         has_changed
     }
 
+    /// Sanderling: how many options there are, without counting them.
+    pub(crate) fn option_count(&self) -> u32 {
+        self.option_count.get()
+    }
+
+    /// Sanderling: how many of them are selected.
+    pub(crate) fn selected_option_count(&self) -> u32 {
+        self.selected_option_count.get()
+    }
+
+    /// Sanderling: this is now the cached nearest ancestor select of `option`.
+    pub(crate) fn option_was_added(&self, option: &HTMLOptionElement) {
+        self.option_count.set(self.option_count.get() + 1);
+        if option.Selected() {
+            self.option_selectedness_changed(option, true);
+        }
+    }
+
+    /// Sanderling: this is no longer the cached nearest ancestor select of `option`.
+    pub(crate) fn option_was_removed(&self, option: &HTMLOptionElement) {
+        self.option_count
+            .set(self.option_count.get().saturating_sub(1));
+        if option.Selected() {
+            self.option_selectedness_changed(option, false);
+        }
+        if self.last_option_being_added.get().as_deref() == Some(option) {
+            self.last_option_being_added.set(None);
+        }
+    }
+
+    /// Sanderling: one of the counted options has become selected, or is not any more.
+    pub(crate) fn option_selectedness_changed(&self, option: &HTMLOptionElement, selected: bool) {
+        let count = self.selected_option_count.get();
+        if selected {
+            self.selected_option_count.set(count + 1);
+            self.known_selected_option.set(Some(option));
+        } else {
+            self.selected_option_count.set(count.saturating_sub(1));
+            if self.known_selected_option.get().as_deref() == Some(option) {
+                self.known_selected_option.set(None);
+            }
+        }
+    }
+
+    /// Sanderling: the selected option, if exactly one is selected.
+    fn only_selected_option(&self, no_gc: &NoGC) -> Option<DomRoot<HTMLOptionElement>> {
+        if self.selected_option_count.get() != 1 {
+            return None;
+        }
+        if let Some(option) = self.known_selected_option.get() {
+            return Some(option);
+        }
+        let option = self
+            .list_of_options(no_gc)
+            .find(|option| option.Selected())
+            .map(|option| option.as_rooted());
+        self.known_selected_option.set(option.as_deref());
+        option
+    }
+
+    /// Sanderling: the selectedness setting algorithm after `option` was added. The options of a
+    /// subtree are told one after the other, when all of them are in the tree already. The first
+    /// one settles it for all.
+    pub(crate) fn update_selectedness_after_adding(
+        &self,
+        no_gc: &NoGC,
+        option: &HTMLOptionElement,
+    ) -> bool {
+        if self.Multiple() {
+            return false;
+        }
+
+        if let Some(last) = self.last_option_being_added.get() {
+            if *last == *option {
+                self.last_option_being_added.set(None);
+                return false;
+            }
+            if last.cached_nearest_ancestor_select().as_deref() != Some(self) &&
+                last.nearest_ancestor_select().as_deref() == Some(self)
+            {
+                return false;
+            }
+        }
+
+        // Those that are not told yet come right after this one.
+        let mut last = None;
+        let mut is_another_selected = false;
+        for node in option.upcast::<Node>().following_nodes_unrooted(
+            no_gc,
+            self.upcast(),
+            ShadowIncluding::No,
+        ) {
+            let Some(other) = node.downcast::<HTMLOptionElement>() else {
+                continue;
+            };
+            if other.cached_nearest_ancestor_select().as_deref() == Some(self) {
+                break;
+            }
+            if other.nearest_ancestor_select().as_deref() == Some(self) {
+                is_another_selected |= other.Selected();
+                last = Some(DomRoot::from_ref(other));
+            }
+        }
+        self.last_option_being_added.set(last.as_deref());
+
+        if is_another_selected {
+            self.selectedness_setting_algorithm(no_gc)
+        } else {
+            self.update_selectedness_by_count(no_gc)
+        }
+    }
+
+    /// Sanderling: the selectedness setting algorithm when all selected options are counted. It only
+    /// goes through the options if it has to change something.
+    pub(crate) fn update_selectedness_by_count(&self, no_gc: &NoGC) -> bool {
+        if self.Multiple() {
+            return false;
+        }
+        match self.selected_option_count.get() {
+            0 if self.display_size() != 1 => false,
+            0 => {
+                let first_enabled = self
+                    .list_of_options(no_gc)
+                    .find(|option| !option.is_option_disabled(no_gc))
+                    .map(|option| option.as_rooted());
+                first_enabled.is_some_and(|option| option.set_selectedness(no_gc, true))
+            },
+            1 => false,
+            _ => self.selectedness_setting_algorithm(no_gc),
+        }
+    }
+
+    /// Sanderling: returns whether an update of the `selectedcontent` elements was queued before, and
+    /// notes whether one is now.
+    pub(crate) fn set_selectedcontent_update_queued(&self, is_queued: bool) -> bool {
+        self.is_selectedcontent_update_queued.replace(is_queued)
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#constructing-the-form-data-set>
     /// Step 5.6 (specific to HTMLSelectElement)
     pub(crate) fn push_form_data(&self, no_gc: &NoGC, data_set: &mut Vec<FormDatum>) {
@@ -450,46 +606,19 @@ impl HTMLSelectElement {
             .note_for_accessibility(AccessibilityDamage::Node);
         let shadow_tree = self.shadow_tree(cx);
 
-        let selected_options = self.selected_options(cx.no_gc());
-        let selected_options_count = selected_options.len();
-
-        let displayed_text = if selected_options_count == 1 {
-            let first_selected_option = self
-                .selected_option(cx.no_gc())
-                .or_else(|| self.list_of_options(cx.no_gc()).next());
-
-            let first_selected_option_text = first_selected_option
-                .map(|option| option.displayed_label())
-                .unwrap_or_default();
-
+        // Sanderling: this does not go through the options, as it is done for each one added.
+        let displayed_text = if let Some(option) = self.only_selected_option(cx.no_gc()) {
             // Replace newlines with whitespace, then collapse and trim whitespace
-            itertools::join(first_selected_option_text.str().split_whitespace(), " ")
+            itertools::join(option.displayed_label().str().split_whitespace(), " ")
         } else {
-            format!("{selected_options_count} selected")
+            format!("{} selected", self.selected_option_count.get())
         };
 
-        shadow_tree
-            .selected_option
-            .upcast::<CharacterData>()
-            .SetData(cx, displayed_text.trim().into());
-    }
-
-    pub(crate) fn selected_option<'b>(
-        &self,
-        no_gc: &'b NoGC,
-    ) -> Option<UnrootedDom<'b, HTMLOptionElement>> {
-        self.list_of_options(no_gc)
-            .find(|opt_elem| opt_elem.Selected())
-            .or_else(|| self.list_of_options(no_gc).next())
-    }
-
-    pub(crate) fn selected_options<'b>(
-        &self,
-        no_gc: &'b NoGC,
-    ) -> Vec<UnrootedDom<'b, HTMLOptionElement>> {
-        self.list_of_options(no_gc)
-            .filter(|opt_elem| opt_elem.Selected())
-            .collect()
+        let text = shadow_tree.selected_option.upcast::<CharacterData>();
+        let displayed_text = DOMString::from(displayed_text.trim());
+        if text.Data() != displayed_text {
+            text.SetData(cx, displayed_text);
+        }
     }
 
     /// Sanderling: whether this shows one option, and the others when it is opened.
@@ -1165,13 +1294,12 @@ impl Validatable for HTMLSelectElement {
         // https://html.spec.whatwg.org/multipage/#the-select-element%3Asuffering-from-being-missing
         if validate_flags.contains(ValidationFlags::VALUE_MISSING) && self.Required() {
             let placeholder = self.get_placeholder_label_option(cx.no_gc());
-            let is_value_missing = !self.list_of_options(cx.no_gc()).any(|e| {
-                e.Selected() &&
-                    placeholder
-                        .as_ref()
-                        .map(|placeholder| **placeholder != **e)
-                        .unwrap_or(true)
-            });
+            // Sanderling: counted, as this is done for each option added.
+            let is_value_missing = match self.selected_option_count.get() {
+                0 => true,
+                1 => placeholder.is_some_and(|placeholder| placeholder.Selected()),
+                _ => false,
+            };
             failed_flags.set(ValidationFlags::VALUE_MISSING, is_value_missing);
         }
 

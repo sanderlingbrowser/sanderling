@@ -16,6 +16,7 @@ use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use layout_api::BoxAreaType;
 use mime::{self, Mime};
+use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::image_cache::{
     Image, ImageCache, ImageCacheResult, ImageOrMetadataAvailable, ImageResponse, PendingImageId,
     VectorImage, VectorImageId,
@@ -75,12 +76,13 @@ use crate::dom::window::Window;
 use crate::dom::{RootedPromise, TracedPromise};
 use crate::event_loop::document_loader::{LoadBlocker, LoadType};
 use crate::event_loop::script_thread::ScriptThread;
-use crate::fetch::fetch::{RequestWithGlobalScope, create_a_potential_cors_request};
+use crate::fetch::fetch::{RequestWithGlobalScope, create_a_potential_cors_request_with_claim};
 use crate::fetch::network_listener::{
     self, FetchResponseListener, ImageToLoad, ResourceTimingListener,
 };
 use crate::realms::enter_auto_realm;
 use crate::runtime::job_queue::MicrotaskRunnable;
+use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
 
 /// <https://html.spec.whatwg.org/multipage/#img-req-state>
 #[derive(Clone, Copy, Default, JSTraceable, MallocSizeOf)]
@@ -143,6 +145,9 @@ pub(crate) struct HTMLImageElement {
     /// Added for Sanderling: whether this waits until it comes near the visible part of the page,
     /// the "lazy load resumption steps".
     is_waiting_to_be_near: Cell<bool>,
+    /// Sanderling: pages take the address of a blob back right after they gave it to an image.
+    #[no_trace]
+    claimed_blob: DomRefCell<Option<UrlWithBlobClaim>>,
     /// Added for Sanderling: how wide the image was on the page when a source was last picked, for
     /// `sizes=auto`.
     auto_width: Cell<Option<f64>>,
@@ -360,7 +365,10 @@ impl HTMLImageElement {
             ImageCacheResult::Available(ImageOrMetadataAvailable::ImageAvailable {
                 image,
                 url,
-            }) => self.process_image_response(cx, ImageResponse::Loaded(image, url)),
+            }) => {
+                self.show_early(cx.no_gc(), &image, self.generation_id());
+                self.process_known_response(ImageResponse::Loaded(image, url));
+            },
             ImageCacheResult::Available(ImageOrMetadataAvailable::MetadataAvailable(
                 metadata,
                 id,
@@ -376,9 +384,26 @@ impl HTMLImageElement {
                 self.register_image_cache_callback(id, ChangeType::Element);
             },
             ImageCacheResult::FailedToLoadOrDecode => {
-                self.process_image_response(cx, ImageResponse::FailedToLoadOrDecode)
+                self.process_known_response(ImageResponse::FailedToLoadOrDecode)
             },
         };
+    }
+
+    /// Added for Sanderling: tells the page in a task of its own about an image that the cache knows
+    /// already, as if it had just arrived. This runs in a microtask. If a page sets `src` again for
+    /// each `load` or `error`, it would not get out of its microtasks.
+    fn process_known_response(&self, response: ImageResponse) {
+        let trusted_node = Trusted::new(self);
+        let generation = self.generation_id();
+        self.owner_global()
+            .task_manager()
+            .networking_task_source()
+            .queue(task!(process_known_response: move |cx| {
+                let element = trusted_node.root();
+                if generation == element.generation_id() {
+                    element.process_image_response(cx, response);
+                }
+            }));
     }
 
     fn register_image_cache_callback(&self, id: PendingImageId, change_type: ChangeType) {
@@ -439,9 +464,13 @@ impl HTMLImageElement {
         // https://html.spec.whatwg.org/multipage/#update-the-image-data steps 17-20
         // This function is also used to prefetch an image in `script::dom::servoparser::prefetch`.
         let global = document.global();
-        let mut request = create_a_potential_cors_request(
+        let claimed = self.claimed_blob.borrow().clone();
+        let url = claimed.filter(|claimed| claimed.url() == *img_url).unwrap_or_else(|| {
+            UrlWithBlobClaim::from_url_without_having_claimed_blob(img_url.clone())
+        });
+        let mut request = create_a_potential_cors_request_with_claim(
             Some(window.webview_id()),
-            img_url.clone(),
+            url,
             Destination::Image,
             cors_setting_for_element(self.upcast()),
             None,
@@ -1155,6 +1184,8 @@ impl HTMLImageElement {
 
                     // Step 7.4.2. Abort the image request for the current request and the pending
                     // request.
+                    // Sanderling: who waits for the old picture does not get the new one instead.
+                    self.reject_image_decode_promises(cx);
                     self.abort_request(cx, State::CompletelyAvailable, ImageRequestPhase::Current);
                     self.abort_request(cx, State::Unavailable, ImageRequestPhase::Pending);
 
@@ -1209,6 +1240,12 @@ impl HTMLImageElement {
                 }
             }
         }
+
+        let blob = self.last_selected_source.borrow().as_ref().and_then(|source| {
+            let url = source.trim_start().starts_with("blob:").then(|| ServoUrl::parse(source))?;
+            Some(ensure_blob_referenced_by_url_is_kept_alive(&self.owner_global(), url.ok()?))
+        });
+        *self.claimed_blob.safe_borrow_mut(cx.no_gc()) = blob;
 
         // Step 8. Queue a microtask to perform the rest of this algorithm, allowing the task that
         // invoked this algorithm to continue.
@@ -1380,8 +1417,12 @@ impl HTMLImageElement {
             self.current_request.borrow().state,
             State::CompletelyAvailable
         ) {
-            // this doesn't follow the spec, but it's been discussed in <https://github.com/whatwg/html/issues/4217>
-            promise.resolve_native(cx, &());
+            // Sanderling: in a task of its own, as the specification says. Otherwise a page that
+            // sets `src` and waits for this again and again gets to do nothing else.
+            self.image_decode_promises
+                .safe_borrow_mut(cx.no_gc())
+                .push(promise.to_traced());
+            self.resolve_image_decode_promises(cx);
         } else if matches!(self.current_request.borrow().state, State::Unavailable) &&
             self.current_request.borrow().source_url.is_none()
         {
@@ -1543,6 +1584,7 @@ impl HTMLImageElement {
             htmlelement: HTMLElement::new_inherited(local_name, prefix, document),
             image_request: Cell::new(ImageRequestPhase::Current),
             is_waiting_to_be_near: Default::default(),
+            claimed_blob: Default::default(),
             auto_width: Default::default(),
             is_reacting_to_environment_change: Default::default(),
             drawn_vector_image: Default::default(),
@@ -1594,25 +1636,25 @@ impl HTMLImageElement {
         let elem = self.upcast::<Element>();
         let value = elem.get_attribute_string_value(&local_name!("usemap"))?;
 
-        if value.is_empty() || !value.is_char_boundary(1) {
+        // Sanderling: as the standard has it, what counts is what comes after the first `#`, and a
+        // map can also be found by its id.
+        // <https://html.spec.whatwg.org/multipage/#rules-for-parsing-a-hash-name-reference>
+        let (_, name) = value.split_once('#')?;
+        if name.is_empty() {
             return None;
         }
 
-        let (first, last) = value.split_at(1);
-
-        if first != "#" || last.is_empty() {
-            return None;
-        }
-
-        let useMapElements = self
-            .owner_document()
-            .upcast::<Node>()
+        let scope = match self.upcast::<Node>().containing_shadow_root() {
+            Some(shadow_root) => DomRoot::upcast::<Node>(shadow_root),
+            None => DomRoot::upcast::<Node>(self.owner_document()),
+        };
+        let useMapElements = scope
             .traverse_preorder(ShadowIncluding::No)
             .filter_map(DomRoot::downcast::<HTMLMapElement>)
-            .find(|n| {
-                n.upcast::<Element>()
-                    .get_name()
-                    .is_some_and(|n| *n == *last)
+            .find(|map| {
+                let map = map.upcast::<Element>();
+                map.get_id().is_some_and(|id| *id == *name) ||
+                    map.get_name().is_some_and(|map_name| *map_name == *name)
             });
 
         useMapElements.map(|mapElem| mapElem.get_area_elements())
@@ -1834,6 +1876,7 @@ impl MicrotaskRunnable for ImageElementMicrotask {
                 // after this instance (even if it aborted and is no longer running), then return.
                 if elem.generation.get() == *generation {
                     elem.update_the_image_data_sync_steps(cx);
+                    elem.claimed_blob.safe_borrow_mut(cx.no_gc()).take();
                 }
             },
             ImageElementMicrotask::EnvironmentChanges {

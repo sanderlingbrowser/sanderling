@@ -251,7 +251,8 @@ impl GlobalScope {
         }
         let mut source = transform_str_to_source_text(&script_source.source);
 
-        // TODO Step 1. If mutedErrors is true, then set baseURL to about:blank.
+        // Step 1. If mutedErrors is true, then set baseURL to about:blank.
+        // Sanderling: below, as errors still need the address.
 
         // TODO Step 2. If scripting is disabled for settings, then set source to the empty string.
 
@@ -297,7 +298,11 @@ impl GlobalScope {
 
         // Step 5. Set script's base URL to baseURL.
         // Step 6. Set script's fetch options to options.
-        maybe_associate_with_script(cx, result.handle(), url, fetch_options);
+        let base_url = match options.contains(ScriptOptions::MutedErrors) {
+            true => ServoUrl::parse("about:blank").expect("This address is valid"),
+            false => url,
+        };
+        maybe_associate_with_script(cx, result.handle(), base_url, fetch_options);
 
         // Step 12. Set script's record to result.
         script.record = Some(Heap::default());

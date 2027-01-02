@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>flex sides running</title>
+<!-- The expected places are Chromium's, which "flex_sides.html#print" shows there. -->
+<style>
+    body { margin: 0 }
+    body > div { position: absolute; left: 0; top: 0; display: flex; width: 200px; height: 100px }
+    p { margin: 0; width: 20px; height: 10px }
+</style>
+<body>
+<script>
+const contents = {
+    one: "<p></p>",
+    two: "<p></p><p style='width:30px;height:15px'></p>",
+    large: "<p style='flex:none;width:500px;height:150px'></p>",
+    lines: "<p style='width:180px;height:80px;flex:none'></p><p style='width:170px;height:70px;flex:none'></p>",
+};
+const expected = {
+    "row normal": "0 0 / 0 0, 20 0 / 0 0 / 0 0, 180 0",
+    "row flex-start": "0 0 / 0 0, 20 0 / 0 0 / 0 0, 180 0",
+    "row flex-end": "180 0 / 150 0, 170 0 / -300 0 / -150 0, 30 0",
+    "row start": "0 0 / 0 0, 20 0 / 0 0 / 0 0, 180 0",
+    "row end": "180 0 / 150 0, 170 0 / -300 0 / -150 0, 30 0",
+    "row left": "0 0 / 0 0, 20 0 / 0 0 / 0 0, 180 0",
+    "row right": "180 0 / 150 0, 170 0 / -300 0 / -150 0, 30 0",
+    "row center": "90 0 / 75 0, 95 0 / -150 0 / -75 0, 105 0",
+    "row stretch": "0 0 / 0 0, 20 0 / 0 0 / 0 0, 180 0",
+    "row space-between": "0 0 / 0 0, 170 0 / 0 0 / 0 0, 180 0",
+    "row space-around": "90 0 / 38 0, 133 0 / 0 0 / 0 0, 180 0",
+    "row space-evenly": "90 0 / 50 0, 120 0 / 0 0 / 0 0, 180 0",
+    "row safe end": "180 0 / 150 0, 170 0 / 0 0 / 0 0, 180 0",
+    "row safe flex-end": "180 0 / 150 0, 170 0 / 0 0 / 0 0, 180 0",
+    "row safe center": "90 0 / 75 0, 95 0 / 0 0 / 0 0, 180 0",
+    "row-reverse normal": "180 0 / 180 0, 150 0 / -300 0 / 20 0, -150 0",
+    "row-reverse flex-start": "180 0 / 180 0, 150 0 / -300 0 / 20 0, -150 0",
+    "row-reverse flex-end": "0 0 / 30 0, 0 0 / 0 0 / 170 0, 0 0",
+    "row-reverse start": "0 0 / 30 0, 0 0 / 0 0 / 170 0, 0 0",
+    "row-reverse end": "180 0 / 180 0, 150 0 / -300 0 / 20 0, -150 0",
+    "row-reverse left": "0 0 / 30 0, 0 0 / 0 0 / 170 0, 0 0",
+    "row-reverse right": "180 0 / 180 0, 150 0 / -300 0 / 20 0, -150 0",
+    "row-reverse center": "90 0 / 105 0, 75 0 / -150 0 / 95 0, -75 0",
+    "row-reverse stretch": "180 0 / 180 0, 150 0 / -300 0 / 20 0, -150 0",
+    "row-reverse space-between": "180 0 / 180 0, 0 0 / -300 0 / 20 0, -150 0",
+    "row-reverse space-around": "90 0 / 143 0, 38 0 / 0 0 / 170 0, 0 0",
+    "row-reverse space-evenly": "90 0 / 130 0, 50 0 / 0 0 / 170 0, 0 0",
+    "row-reverse safe end": "180 0 / 180 0, 150 0 / 0 0 / 170 0, 0 0",
+    "row-reverse safe flex-end": "0 0 / 30 0, 0 0 / 0 0 / 170 0, 0 0",
+    "row-reverse safe center": "90 0 / 105 0, 75 0 / 0 0 / 170 0, 0 0",
+    "column normal": "0 0 / 0 0, 0 10 / 0 0 / 0 0, 0 80",
+    "column flex-start": "0 0 / 0 0, 0 10 / 0 0 / 0 0, 0 80",
+    "column flex-end": "0 90 / 0 75, 0 85 / 0 -50 / 0 -50, 0 30",
+    "column start": "0 0 / 0 0, 0 10 / 0 0 / 0 0, 0 80",
+    "column end": "0 90 / 0 75, 0 85 / 0 -50 / 0 -50, 0 30",
+    "column left": "0 0 / 0 0, 0 10 / 0 0 / 0 0, 0 80",
+    "column right": "0 0 / 0 0, 0 10 / 0 0 / 0 0, 0 80",
+    "column center": "0 45 / 0 38, 0 48 / 0 -25 / 0 -25, 0 55",
+    "column stretch": "0 0 / 0 0, 0 10 / 0 0 / 0 0, 0 80",
+    "column space-between": "0 0 / 0 0, 0 85 / 0 0 / 0 0, 0 80",
+    "column space-around": "0 45 / 0 19, 0 66 / 0 0 / 0 0, 0 80",
+    "column space-evenly": "0 45 / 0 25, 0 60 / 0 0 / 0 0, 0 80",
+    "column safe end": "0 90 / 0 75, 0 85 / 0 0 / 0 0, 0 80",
+    "column safe flex-end": "0 90 / 0 75, 0 85 / 0 0 / 0 0, 0 80",
+    "column safe center": "0 45 / 0 38, 0 48 / 0 0 / 0 0, 0 80",
+    "column-reverse normal": "0 90 / 0 90, 0 75 / 0 -50 / 0 20, 0 -50",
+    "column-reverse flex-start": "0 90 / 0 90, 0 75 / 0 -50 / 0 20, 0 -50",
+    "column-reverse flex-end": "0 0 / 0 15, 0 0 / 0 0 / 0 70, 0 0",
+    "column-reverse start": "0 0 / 0 15, 0 0 / 0 0 / 0 70, 0 0",
+    "column-reverse end": "0 90 / 0 90, 0 75 / 0 -50 / 0 20, 0 -50",
+    "column-reverse left": "0 0 / 0 15, 0 0 / 0 0 / 0 70, 0 0",
+    "column-reverse right": "0 0 / 0 15, 0 0 / 0 0 / 0 70, 0 0",
+    "column-reverse center": "0 45 / 0 53, 0 38 / 0 -25 / 0 45, 0 -25",
+    "column-reverse stretch": "0 90 / 0 90, 0 75 / 0 -50 / 0 20, 0 -50",
+    "column-reverse space-between": "0 90 / 0 90, 0 0 / 0 -50 / 0 20, 0 -50",
+    "column-reverse space-around": "0 45 / 0 71, 0 19 / 0 0 / 0 70, 0 0",
+    "column-reverse space-evenly": "0 45 / 0 65, 0 25 / 0 0 / 0 70, 0 0",
+    "column-reverse safe end": "0 90 / 0 90, 0 75 / 0 0 / 0 70, 0 0",
+    "column-reverse safe flex-end": "0 0 / 0 15, 0 0 / 0 0 / 0 70, 0 0",
+    "column-reverse safe center": "0 45 / 0 53, 0 38 / 0 0 / 0 70, 0 0",
+    "row;direction:rtl normal": "180 0 / 180 0, 150 0 / -300 0 / 20 0, -150 0",
+    "row;direction:rtl flex-start": "180 0 / 180 0, 150 0 / -300 0 / 20 0, -150 0",
+    "row;direction:rtl flex-end": "0 0 / 30 0, 0 0 / 0 0 / 170 0, 0 0",
+    "row;direction:rtl start": "180 0 / 180 0, 150 0 / -300 0 / 20 0, -150 0",
+    "row;direction:rtl end": "0 0 / 30 0, 0 0 / 0 0 / 170 0, 0 0",
+    "row;direction:rtl left": "0 0 / 30 0, 0 0 / 0 0 / 170 0, 0 0",
+    "row;direction:rtl right": "180 0 / 180 0, 150 0 / -300 0 / 20 0, -150 0",
+    "row;direction:rtl center": "90 0 / 105 0, 75 0 / -150 0 / 95 0, -75 0",
+    "row;direction:rtl stretch": "180 0 / 180 0, 150 0 / -300 0 / 20 0, -150 0",
+    "row;direction:rtl space-between": "180 0 / 180 0, 0 0 / -300 0 / 20 0, -150 0",
+    "row;direction:rtl space-around": "90 0 / 143 0, 38 0 / -300 0 / 20 0, -150 0",
+    "row;direction:rtl space-evenly": "90 0 / 130 0, 50 0 / -300 0 / 20 0, -150 0",
+    "row;direction:rtl safe end": "0 0 / 30 0, 0 0 / -300 0 / 20 0, -150 0",
+    "row;direction:rtl safe flex-end": "0 0 / 30 0, 0 0 / -300 0 / 20 0, -150 0",
+    "row;direction:rtl safe center": "90 0 / 105 0, 75 0 / -300 0 / 20 0, -150 0",
+    "row-reverse;direction:rtl normal": "0 0 / 0 0, 20 0 / 0 0 / 0 0, 180 0",
+    "row-reverse;direction:rtl flex-start": "0 0 / 0 0, 20 0 / 0 0 / 0 0, 180 0",
+    "row-reverse;direction:rtl flex-end": "180 0 / 150 0, 170 0 / -300 0 / -150 0, 30 0",
+    "row-reverse;direction:rtl start": "180 0 / 150 0, 170 0 / -300 0 / -150 0, 30 0",
+    "row-reverse;direction:rtl end": "0 0 / 0 0, 20 0 / 0 0 / 0 0, 180 0",
+    "row-reverse;direction:rtl left": "0 0 / 0 0, 20 0 / 0 0 / 0 0, 180 0",
+    "row-reverse;direction:rtl right": "180 0 / 150 0, 170 0 / -300 0 / -150 0, 30 0",
+    "row-reverse;direction:rtl center": "90 0 / 75 0, 95 0 / -150 0 / -75 0, 105 0",
+    "row-reverse;direction:rtl stretch": "0 0 / 0 0, 20 0 / 0 0 / 0 0, 180 0",
+    "row-reverse;direction:rtl space-between": "0 0 / 0 0, 170 0 / 0 0 / 0 0, 180 0",
+    "row-reverse;direction:rtl space-around": "90 0 / 38 0, 133 0 / -300 0 / -150 0, 30 0",
+    "row-reverse;direction:rtl space-evenly": "90 0 / 50 0, 120 0 / -300 0 / -150 0, 30 0",
+    "row-reverse;direction:rtl safe end": "0 0 / 0 0, 20 0 / -300 0 / -150 0, 30 0",
+    "row-reverse;direction:rtl safe flex-end": "180 0 / 150 0, 170 0 / -300 0 / -150 0, 30 0",
+    "row-reverse;direction:rtl safe center": "90 0 / 75 0, 95 0 / -300 0 / -150 0, 30 0",
+    "row wrap lines normal": "0 0 / 0 0, 20 0 / 0 0 / 0 0, 0 80",
+    "row wrap lines flex-start": "0 0 / 0 0, 20 0 / 0 0 / 0 0, 0 80",
+    "row wrap lines flex-end": "0 90 / 0 85, 20 85 / 0 -50 / 0 -50, 0 30",
+    "row wrap lines start": "0 0 / 0 0, 20 0 / 0 0 / 0 0, 0 80",
+    "row wrap lines end": "0 90 / 0 85, 20 85 / 0 -50 / 0 -50, 0 30",
+    "row wrap lines center": "0 45 / 0 43, 20 43 / 0 -25 / 0 -25, 0 55",
+    "row wrap lines stretch": "0 0 / 0 0, 20 0 / 0 0 / 0 0, 0 80",
+    "row wrap lines space-between": "0 0 / 0 0, 20 0 / 0 0 / 0 0, 0 80",
+    "row wrap lines space-around": "0 45 / 0 43, 20 43 / 0 0 / 0 0, 0 80",
+    "row wrap lines space-evenly": "0 45 / 0 43, 20 43 / 0 0 / 0 0, 0 80",
+    "row wrap lines safe end": "0 90 / 0 85, 20 85 / 0 0 / 0 0, 0 80",
+    "row wrap lines safe flex-end": "0 90 / 0 85, 20 85 / 0 0 / 0 0, 0 80",
+    "row wrap lines safe center": "0 45 / 0 43, 20 43 / 0 0 / 0 0, 0 80",
+    "row wrap-reverse lines normal": "0 90 / 0 90, 20 85 / 0 -50 / 0 20, 0 -50",
+    "row wrap-reverse lines flex-start": "0 90 / 0 90, 20 85 / 0 -50 / 0 20, 0 -50",
+    "row wrap-reverse lines flex-end": "0 0 / 0 5, 20 0 / 0 0 / 0 70, 0 0",
+    "row wrap-reverse lines start": "0 0 / 0 5, 20 0 / 0 0 / 0 70, 0 0",
+    "row wrap-reverse lines end": "0 90 / 0 90, 20 85 / 0 -50 / 0 20, 0 -50",
+    "row wrap-reverse lines center": "0 45 / 0 48, 20 43 / 0 -25 / 0 45, 0 -25",
+    "row wrap-reverse lines stretch": "0 90 / 0 90, 20 85 / 0 -50 / 0 20, 0 -50",
+    "row wrap-reverse lines space-between": "0 90 / 0 90, 20 85 / 0 -50 / 0 20, 0 -50",
+    "row wrap-reverse lines space-around": "0 45 / 0 48, 20 43 / 0 0 / 0 70, 0 0",
+    "row wrap-reverse lines space-evenly": "0 45 / 0 48, 20 43 / 0 0 / 0 70, 0 0",
+    "row wrap-reverse lines safe end": "0 90 / 0 90, 20 85 / 0 0 / 0 70, 0 0",
+    "row wrap-reverse lines safe flex-end": "0 0 / 0 5, 20 0 / 0 0 / 0 70, 0 0",
+    "row wrap-reverse lines safe center": "0 45 / 0 48, 20 43 / 0 0 / 0 70, 0 0",
+    "column wrap lines normal": "0 0 / 0 0, 0 10 / 0 0 / 0 0, 180 0",
+    "column wrap lines flex-start": "0 0 / 0 0, 0 10 / 0 0 / 0 0, 180 0",
+    "column wrap lines flex-end": "180 0 / 170 0, 170 10 / -300 0 / -150 0, 30 0",
+    "column wrap lines start": "0 0 / 0 0, 0 10 / 0 0 / 0 0, 180 0",
+    "column wrap lines end": "180 0 / 170 0, 170 10 / -300 0 / -150 0, 30 0",
+    "column wrap lines center": "90 0 / 85 0, 85 10 / -150 0 / -75 0, 105 0",
+    "column wrap lines stretch": "0 0 / 0 0, 0 10 / 0 0 / 0 0, 180 0",
+    "column wrap lines space-between": "0 0 / 0 0, 0 10 / 0 0 / 0 0, 180 0",
+    "column wrap lines space-around": "90 0 / 85 0, 85 10 / 0 0 / 0 0, 180 0",
+    "column wrap lines space-evenly": "90 0 / 85 0, 85 10 / 0 0 / 0 0, 180 0",
+    "column wrap lines safe end": "180 0 / 170 0, 170 10 / 0 0 / 0 0, 180 0",
+    "column wrap lines safe flex-end": "180 0 / 170 0, 170 10 / 0 0 / 0 0, 180 0",
+    "column wrap lines safe center": "90 0 / 85 0, 85 10 / 0 0 / 0 0, 180 0",
+    "column wrap-reverse lines normal": "180 0 / 180 0, 170 10 / -300 0 / 20 0, -150 0",
+    "column wrap-reverse lines flex-start": "180 0 / 180 0, 170 10 / -300 0 / 20 0, -150 0",
+    "column wrap-reverse lines flex-end": "0 0 / 10 0, 0 10 / 0 0 / 170 0, 0 0",
+    "column wrap-reverse lines start": "0 0 / 10 0, 0 10 / 0 0 / 170 0, 0 0",
+    "column wrap-reverse lines end": "180 0 / 180 0, 170 10 / -300 0 / 20 0, -150 0",
+    "column wrap-reverse lines center": "90 0 / 95 0, 85 10 / -150 0 / 95 0, -75 0",
+    "column wrap-reverse lines stretch": "180 0 / 180 0, 170 10 / -300 0 / 20 0, -150 0",
+    "column wrap-reverse lines space-between": "180 0 / 180 0, 170 10 / -300 0 / 20 0, -150 0",
+    "column wrap-reverse lines space-around": "90 0 / 95 0, 85 10 / 0 0 / 170 0, 0 0",
+    "column wrap-reverse lines space-evenly": "90 0 / 95 0, 85 10 / 0 0 / 170 0, 0 0",
+    "column wrap-reverse lines safe end": "180 0 / 180 0, 170 10 / 0 0 / 170 0, 0 0",
+    "column wrap-reverse lines safe flex-end": "0 0 / 10 0, 0 10 / 0 0 / 170 0, 0 0",
+    "column wrap-reverse lines safe center": "90 0 / 95 0, 85 10 / 0 0 / 170 0, 0 0"
+};
+const room = document.body.appendChild(document.createElement("div"));
+const found = {}, faults = [];
+const check = (name, style) => {
+    room.style.cssText = style;
+    found[name] = Object.values(contents).map(items => {
+        room.innerHTML = items;
+        return [...room.children].map(item => {
+            const place = item.getBoundingClientRect();
+            return `${Math.round(place.x)} ${Math.round(place.y)}`;
+        }).join(", ");
+    }).join(" / ");
+    if (found[name] != expected[name])
+        faults.push(`${name}: ${found[name]} not ${expected[name]}`);
+};
+for (const direction of ["row", "row-reverse", "column", "column-reverse", "row;direction:rtl", "row-reverse;direction:rtl"])
+    for (const side of ["normal", "flex-start", "flex-end", "start", "end", "left", "right", "center", "stretch", "space-between", "space-around", "space-evenly", "safe end", "safe flex-end", "safe center"])
+        check(`${direction} ${side}`, `flex-direction:${direction};justify-content:${side}`);
+for (const flow of ["row wrap", "row wrap-reverse", "column wrap", "column wrap-reverse"])
+    for (const side of ["normal", "flex-start", "flex-end", "start", "end", "center", "stretch", "space-between", "space-around", "space-evenly", "safe end", "safe flex-end", "safe center"])
+        check(`${flow} lines ${side}`, `flex-flow:${flow};align-content:${side}`);
+if (location.hash == "#print")
+    document.body.innerText = JSON.stringify(found, null, 4);
+document.title = faults.length ? `flex sides failed: ${faults.join(" | ")}` : "flex sides ready";
+</script>

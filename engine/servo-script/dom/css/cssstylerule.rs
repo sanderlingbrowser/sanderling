@@ -18,6 +18,7 @@ use style::stylesheets::{CssRuleType, CssRules, Origin, StyleRule, StylesheetInD
 use super::cssrule::SpecificCSSRule;
 use super::cssstyledeclaration::{CSSModificationAccess, CSSStyleDeclaration, CSSStyleOwner};
 use super::cssstylesheet::CSSStyleSheet;
+use super::stylepropertymap::StylePropertyMap;
 use crate::dom::bindings::codegen::Bindings::CSSStyleRuleBinding::CSSStyleRuleMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::reflector::DomGlobal;
@@ -34,6 +35,8 @@ pub(crate) struct CSSStyleRule {
     #[no_trace]
     style_rule: RefCell<Arc<Locked<StyleRule>>>,
     style_declaration: MutNullableDom<CSSStyleDeclaration>,
+    /// Sanderling: <https://drafts.css-houdini.org/css-typed-om-1/#dom-cssstylerule-stylemap>
+    style_map: MutNullableDom<StylePropertyMap>,
 }
 
 impl CSSStyleRule {
@@ -46,6 +49,7 @@ impl CSSStyleRule {
             css_grouping_rule: CSSGroupingRule::new_inherited(parent_rule, parent_stylesheet),
             style_rule: RefCell::new(stylerule),
             style_declaration: Default::default(),
+            style_map: Default::default(),
         }
     }
 
@@ -121,6 +125,13 @@ impl SpecificCSSRule for CSSStyleRule {
 }
 
 impl CSSStyleRuleMethods<crate::DomTypeHolder> for CSSStyleRule {
+    /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-cssstylerule-stylemap>
+    fn StyleMap(&self, cx: &mut JSContext) -> DomRoot<StylePropertyMap> {
+        let declaration = self.Style(cx);
+        self.style_map
+            .or_init(|| StylePropertyMap::new(cx, &declaration))
+    }
+
     /// <https://drafts.csswg.org/cssom/#dom-cssstylerule-style>
     fn Style(&self, cx: &mut JSContext) -> DomRoot<CSSStyleDeclaration> {
         self.style_declaration.or_init(|| {

@@ -197,7 +197,9 @@ input::color-swatch {
   box-sizing: border-box;
   border: 1px solid grey;
   border-radius: 2px;
-  display: inline-block;
+  /* Sanderling: not inline-block. The line around it would be the baseline of the button, which
+     stands on its lower edge in other browsers. */
+  display: block;
   height: 100%;
   width: 100%;
 }

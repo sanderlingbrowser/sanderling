@@ -10,6 +10,7 @@ pub mod font_feature_values;
 mod font_store;
 mod fonts_on_demand;
 mod glyph;
+mod math;
 #[cfg_attr(not(windows), expect(unsafe_code))]
 pub mod platform; // Public because integration tests need this
 mod shaped_words;
@@ -33,6 +34,7 @@ pub use fonts_traits::*;
 pub(crate) use glyph::*;
 pub use glyph::{GlyphInfo, ShapedText, ShapedTextSlice, ShapedTextSlicer, TrailingWhiteSpace};
 use icu_locale_core::subtags::Language;
+pub use math::{MathConstant, MathTable, StretchAxis, StretchedGlyph};
 pub use platform::font_list::fallback_font_families;
 pub use read_fonts::model::glyph::outline::PathSink;
 pub(crate) use shapers::*;

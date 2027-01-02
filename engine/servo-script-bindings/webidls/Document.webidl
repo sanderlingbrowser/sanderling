@@ -28,15 +28,19 @@ interface Document : Node {
   readonly attribute DocumentType? doctype;
   [Pure]
   readonly attribute Element? documentElement;
+  // https://svgwg.org/svg2-draft/struct.html#InterfaceDocumentExtensions
+  [Pure]
+  readonly attribute SVGSVGElement? rootElement;
   HTMLCollection getElementsByTagName(DOMString qualifiedName);
   HTMLCollection getElementsByTagNameNS(DOMString? namespace, DOMString qualifiedName);
   HTMLCollection getElementsByClassName(DOMString classNames);
 
+  // Sanderling: the default is {} in the standard. This means the same and needs no dictionary.
   [CEReactions, NewObject, Throws]
-  Element createElement(DOMString localName, optional (DOMString or ElementCreationOptions) options = {});
+  Element createElement(DOMString localName, optional (DOMString or ElementCreationOptions) options = "");
   [CEReactions, NewObject, Throws]
   Element createElementNS(DOMString? namespace, DOMString qualifiedName,
-                          optional (DOMString or ElementCreationOptions) options = {});
+                          optional (DOMString or ElementCreationOptions) options = "");
   [NewObject]
   DocumentFragment createDocumentFragment();
   [NewObject]
@@ -80,6 +84,7 @@ enum DocumentReadyState { "loading", "interactive", "complete" };
 enum DocumentVisibilityState { "visible", "hidden" };
 
 dictionary ElementCreationOptions {
+  CustomElementRegistry? customElementRegistry;
   DOMString is;
 };
 
@@ -92,7 +97,7 @@ dictionary ImportNodeOptions {
 // [LegacyOverrideBuiltIns]
 partial /*sealed*/ interface Document {
   [NewObject, Throws]
-  static Document parseHTMLUnsafe((TrustedHTML or DOMString) html, optional SetHTMLUnsafeOptions options = {});
+  static Document parseHTMLUnsafe((TrustedHTML or DOMString) html, optional (ParseHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
 
   // resource metadata management
   [PutForwards=href, LegacyUnforgeable]

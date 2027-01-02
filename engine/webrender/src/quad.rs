@@ -342,7 +342,10 @@ pub fn prepare_repeatable_quad(
     let num_repetitions = local_rect.area() / stretch_size.area();
     let repeat_using_a_shader = src_task_id.is_some()
         || (num_repetitions > 16.0 && surface_rect.width() < 1024.0 && surface_rect.height() < 1024.0)
-        || (num_repetitions > 64.0 && surface_rect.area() < 1024.0 * 1024.0);
+        || (num_repetitions > 64.0 && surface_rect.area() < 1024.0 * 1024.0)
+        // Sanderling: a tile can be very long and far lower than a pixel. Those are so many that they
+        // are never taken apart here, in the process of the browser.
+        || (num_repetitions > 64.0 && surface_rect.width().min(surface_rect.height()) < 4.0);
 
     if repeat_using_a_shader {
         let (src_task_id, base_color) = match src_task_id {

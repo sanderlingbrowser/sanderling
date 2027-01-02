@@ -14,52 +14,48 @@ use script_bindings::root::DomRoot;
 use script_bindings::str::USVString;
 
 use crate::dom::bindings::codegen::Bindings::CSSUnitValueBinding::CSSUnitValueMethods;
+use crate::dom::bindings::conversions::DerivedFrom;
 use crate::dom::cssnumericvalue::CSSNumericValue;
-use crate::dom::window::Window;
+use crate::dom::globalscope::GlobalScope;
+use crate::dom::typed_numeric::{NumericType, Unit};
 
 /// <https://drafts.css-houdini.org/css-typed-om-1/#cssunitvalue>
 #[dom_struct]
 pub(crate) struct CSSUnitValue {
     numeric_value: CSSNumericValue,
+    /// Never infinite, as scripts cannot be given that.
     value: Cell<f64>,
-    unit: String,
+    #[ignore_malloc_size_of = "Static"]
+    unit: &'static str,
 }
 
 impl CSSUnitValue {
     pub(crate) fn new(
         cx: &mut JSContext,
-        window: &Window,
+        global: &impl DerivedFrom<GlobalScope>,
         proto: Option<HandleObject>,
         value: f64,
         unit: &str,
     ) -> DomRoot<Self> {
+        let unit = Unit::find(unit);
+        debug_assert!(unit.is_some());
+        let (unit, numeric_type) = unit.map_or(("number", NumericType::default()), |unit| {
+            (unit.name, unit.numeric_type())
+        });
+        let value = if value.is_nan() {
+            0.
+        } else {
+            value.clamp(f64::MIN, f64::MAX)
+        };
         reflect_dom_object_with_proto(
             cx,
             Box::new(Self {
-                numeric_value: CSSNumericValue::new_inherited(),
+                numeric_value: CSSNumericValue::new_inherited(numeric_type, 1, 1),
                 value: Cell::new(value),
-                unit: unit.to_owned(),
+                unit,
             }),
-            window,
+            global,
             proto,
-        )
-    }
-
-    /// Whether this is the name of a unit, in small letters.
-    pub(crate) fn is_unit(unit: &str) -> bool {
-        matches!(
-            unit,
-            "number" | "percent" |
-                "em" | "rem" | "ex" | "rex" | "cap" | "rcap" | "ch" | "rch" | "ic" | "ric" |
-                "lh" | "rlh" |
-                "vw" | "vh" | "vi" | "vb" | "vmin" | "vmax" |
-                "svw" | "svh" | "svi" | "svb" | "svmin" | "svmax" |
-                "lvw" | "lvh" | "lvi" | "lvb" | "lvmin" | "lvmax" |
-                "dvw" | "dvh" | "dvi" | "dvb" | "dvmin" | "dvmax" |
-                "cqw" | "cqh" | "cqi" | "cqb" | "cqmin" | "cqmax" |
-                "cm" | "mm" | "q" | "in" | "pt" | "pc" | "px" |
-                "deg" | "grad" | "rad" | "turn" |
-                "s" | "ms" | "hz" | "khz" | "dpi" | "dpcm" | "dppx" | "x" | "fr"
         )
     }
 
@@ -67,13 +63,13 @@ impl CSSUnitValue {
         self.value.get()
     }
 
-    pub(crate) fn unit(&self) -> &str {
-        &self.unit
+    pub(crate) fn unit(&self) -> &'static str {
+        self.unit
     }
 
     /// As a stylesheet writes it.
     pub(crate) fn text(&self) -> String {
-        let unit = match &*self.unit {
+        let unit = match self.unit {
             "number" => "",
             "percent" => "%",
             unit => unit,
@@ -86,16 +82,15 @@ impl CSSUnitValueMethods<crate::DomTypeHolder> for CSSUnitValue {
     /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-cssunitvalue-cssunitvalue>
     fn Constructor(
         cx: &mut JSContext,
-        window: &Window,
+        global: &GlobalScope,
         proto: Option<HandleObject>,
         value: Finite<f64>,
         unit: USVString,
     ) -> Fallible<DomRoot<Self>> {
-        let unit = unit.0.to_ascii_lowercase();
-        if !Self::is_unit(&unit) {
+        if Unit::find(&unit.0).is_none() {
             return Err(Error::Type(c"Not a unit of CSS".to_owned()));
         }
-        Ok(Self::new(cx, window, proto, *value, &unit))
+        Ok(Self::new(cx, global, proto, *value, &unit.0))
     }
 
     /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-cssunitvalue-value>
@@ -110,6 +105,6 @@ impl CSSUnitValueMethods<crate::DomTypeHolder> for CSSUnitValue {
 
     /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-cssunitvalue-unit>
     fn Unit(&self) -> USVString {
-        USVString(self.unit.clone())
+        USVString(self.unit.to_owned())
     }
 }

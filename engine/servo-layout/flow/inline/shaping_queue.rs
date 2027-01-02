@@ -91,7 +91,9 @@ impl BatchSlicer<'_> {
         let range = segment.byte_range.clone();
         let text_style = parent_style.get_inherited_text();
         let mut break_at_start =
-            self.line_breaker.take_additional_break_at_start() == Some(range.start);
+            self.line_breaker.take_additional_break_at_start() == Some(range.start) ||
+                self.line_breaker
+                    .has_break_before_direction_marks(self.text, range.start);
         let linebreaks = self
             .line_breaker
             .advance_to_linebreaks_in_range(segment.byte_range.clone());

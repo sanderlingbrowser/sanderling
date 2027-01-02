@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::Sender;
 use embedder_traits::{
     AnimationState, IS_AUTOMATED, InputEvent, InputEventAndId, InputEventId, InputEventResult,
-    PaintHitTestResult, Scroll, TouchEvent, TouchEventType, ViewportDetails, WebViewPoint,
+    MouseButtonAction, PaintHitTestResult, Scroll, TouchEvent, TouchEventType, ViewportDetails, WebViewPoint,
     WheelEvent, WheelMode, blocking_wheel, opacities, transforms,
 };
 use euclid::{Box2D, Rect, Scale, Size2D, Vector2D};
@@ -46,6 +46,7 @@ use crate::pinch_zoom::PinchZoom;
 use crate::pipeline_details::PipelineDetails;
 use crate::refresh_driver::BaseRefreshDriver;
 use crate::scroll_bars::BarMouse;
+use crate::slow_steps;
 use crate::touch::{
     PanPolicyInput, PendingTouchInputEvent, TouchHandler, TouchIdMoveTracking, TouchMoveAllowed,
     TouchSequenceState,
@@ -105,6 +106,8 @@ pub(crate) struct WebViewRenderer {
     held_page: Option<HeldPage>,
     /// Changed for Sanderling: the same for frames in a page.
     held_frames: HeldFrames,
+    /// Sanderling: what the mouse has pressed, and where, until it has let go of all buttons.
+    pub(crate) pressed_page: Option<(PaintHitTestResult, DevicePoint)>,
     /// The rectangle of the [`WebView`] in device pixels, which is the viewport.
     pub rect: DeviceRect,
     /// Tracks details about each active pipeline that `Paint` knows about.
@@ -158,6 +161,10 @@ pub(crate) struct WebViewRenderer {
 /// How long a page stays when the next one has nothing to show. The same as in Chrome.
 pub(crate) const HOLDING_LIMIT: Duration = Duration::from_millis(500);
 
+/// The same for a page that was prepared before the click. It is on its way already, and nothing
+/// says that a blank one would be better.
+pub(crate) const PREPARED_HOLDING_LIMIT: Duration = Duration::from_secs(3);
+
 /// How long a page that has something to show waits for the rest of what can be seen of it, so that
 /// it comes in one piece. From then on, [`HOLDING_LIMIT`] does not count any more.
 pub(crate) const COMPLETION_LIMIT: Duration = Duration::from_millis(100);
@@ -172,6 +179,8 @@ pub(crate) struct HeldPage {
     /// Whether it has more to see than a plain colour.
     has_content: bool,
     since: Instant,
+    /// How long it stays if the new page has nothing to show.
+    limit: Duration,
     /// Whether to let go of it in any case.
     is_over: bool,
     /// Whether the new page says that it has finished, as a screenshot asks for it. Even if there
@@ -213,6 +222,7 @@ impl WebViewRenderer {
             root_pipeline_id: None,
             held_page: None,
             held_frames: Default::default(),
+            pressed_page: None,
             rect,
             pipelines: Default::default(),
             touch_handler: TouchHandler::new(webview_id),
@@ -249,6 +259,7 @@ impl WebViewRenderer {
         self.glide.stop();
         self.glide.is_observing = false;
         self.bar_mouse = Default::default();
+        self.pressed_page = None;
         self.pending_scroll_zoom_events.clear();
     }
 
@@ -404,7 +415,10 @@ impl WebViewRenderer {
     pub(crate) fn hold_page_of(&mut self, before: HeldPage) {
         let has_content = self.root_pipeline_id.is_some_and(|new| self.has_content(new));
         if before.pipeline_id.is_some() && !has_content {
-            self.held_page = Some(before);
+            self.held_page = Some(HeldPage {
+                limit: PREPARED_HOLDING_LIMIT,
+                ..before
+            });
         }
     }
 
@@ -417,6 +431,7 @@ impl WebViewRenderer {
             }),
             has_content: shown.is_some_and(|old| self.has_content(old)),
             since: Instant::now(),
+            limit: HOLDING_LIMIT,
             is_over: false,
             is_new_finished: false,
             waits_for_list: false,
@@ -575,7 +590,7 @@ impl WebViewRenderer {
         let is_automated = IS_AUTOMATED.load(Ordering::Relaxed);
         let held_page = self.held_page.take_if(|held_page| {
             if held_page.waits_for_list {
-                return held_page.is_over || held_page.since.elapsed() >= HOLDING_LIMIT;
+                return held_page.is_over || held_page.since.elapsed() >= held_page.limit;
             }
             // With nothing to see before, there is no reason to wait for something to see. Until the
             // page shows, the wheel and the mouse do not reach it.
@@ -584,12 +599,13 @@ impl WebViewRenderer {
                 (held_page.is_new_finished || is_automated) && has_display_list ||
                 match has_content_since {
                     Some(since) => since.elapsed() >= limit,
-                    None => held_page.since.elapsed() >= HOLDING_LIMIT,
+                    None => held_page.since.elapsed() >= held_page.limit,
                 }
         });
         if held_page.is_none() {
             return false;
         }
+        slow_steps::tell("the page before goes");
         self.forget_unshown_pages(transaction);
         true
     }
@@ -739,6 +755,63 @@ impl WebViewRenderer {
         true
     }
 
+    /// Whether this page is the one in the tab, or in a frame of it. Pages that are kept for going back,
+    /// and those that a frame has left, are not.
+    fn is_shown(&self, mut pipeline_id: PipelineId) -> bool {
+        while Some(pipeline_id) != self.root_pipeline_id {
+            let Some((parent, _)) = self.parent_pipeline(pipeline_id) else {
+                return false;
+            };
+            pipeline_id = parent;
+        }
+        true
+    }
+
+    /// Sanderling: from the press of a button until all are released, the mouse is for the page or the
+    /// frame where that was, wherever it goes, also outside of the window. Otherwise, whoever drags
+    /// something across the edge and lets go there would still hold it, as far as the page knows.
+    fn hit_for_mouse(
+        &mut self,
+        event: &InputEvent,
+        point: DevicePoint,
+        hit: Option<PaintHitTestResult>,
+    ) -> Option<PaintHitTestResult> {
+        let is_press = match event {
+            InputEvent::MouseMove(event) if !event.is_compatibility_event_for_touch => false,
+            InputEvent::MouseButton(event) if !event.is_compatibility_event_for_touch => {
+                event.action == MouseButtonAction::Down
+            },
+            _ => return hit,
+        };
+        let scale = self.device_pixels_per_page_pixel();
+        // What came instead of that page must not tell it where the mouse is.
+        if self
+            .pressed_page
+            .as_ref()
+            .is_some_and(|(pressed, _)| !self.is_shown(pressed.pipeline_id))
+        {
+            self.pressed_page = None;
+        }
+        let hit = match &self.pressed_page {
+            Some((pressed, from))
+                if hit
+                    .as_ref()
+                    .is_none_or(|hit| hit.pipeline_id != pressed.pipeline_id) =>
+            {
+                let mut pressed = pressed.clone();
+                pressed.point_in_viewport += (point - *from) / scale;
+                Some(pressed)
+            },
+            _ => hit,
+        };
+        if self.bar_mouse.held_by_page == 0 {
+            self.pressed_page = None;
+        } else if is_press && self.pressed_page.is_none() {
+            self.pressed_page = hit.clone().map(|hit| (hit, point));
+        }
+        hit
+    }
+
     fn dispatch_input_event_with_hit_testing(
         &mut self,
         render_api: &Api,
@@ -770,6 +843,7 @@ impl WebViewRenderer {
                     _ => None,
                 }
                 .or_else(|| self.hit_test(render_api, point).into_iter().nth(0));
+                let hit_test_result = self.hit_for_mouse(&event.event, point, hit_test_result);
                 if hit_test_result.is_none() {
                     warn!("Empty hit test result for input event, ignoring.");
                     return false;
@@ -958,6 +1032,10 @@ impl WebViewRenderer {
         let point = event
             .point
             .as_device_point(self.device_pixels_per_page_pixel());
+        // Sanderling: the end of a scroll comes too late to prevent anything, and is no click either.
+        if self.touch_handler.is_moving_page() {
+            event.disable_cancelable();
+        }
         // Tag taps so script can generate the compatibility mouse events.
         if self.touch_handler.on_touch_up(event.touch_id, point) {
             event.can_synthesize_mouse_events = true;
@@ -988,6 +1066,10 @@ impl WebViewRenderer {
             event_type,
             touch_id,
         } = pending_touch_input_event;
+
+        if let TouchEventType::Down = event_type {
+            self.touch_handler.restrict_gestures(sequence_id, result);
+        }
 
         // A touch is left to the compositor only if neither script nor a user agent widget
         // process it.

@@ -267,13 +267,13 @@ impl History {
                     ..Default::default()
                 };
                 rooted!(&in(cx) let mut state = UndefinedValue());
-                if structuredclone::read(
+                if structuredclone::read_for_event(
                     cx,
                     self.window.as_global_scope(),
                     data,
                     state.handle_mut(),
                 )
-                .is_err()
+                .is_none()
                 {
                     warn!("Error reading structuredclone data");
                 }
@@ -491,8 +491,8 @@ impl History {
         // Step 11
         rooted!(&in(cx) let mut state = NullValue());
         if let Some(data) = serialized_data {
-            if structuredclone::read(cx, self.window.as_global_scope(), data, state.handle_mut())
-                .is_err()
+            if structuredclone::read_for_event(cx, self.window.as_global_scope(), data, state.handle_mut())
+                .is_none()
             {
                 warn!("Error reading structuredclone data");
             }

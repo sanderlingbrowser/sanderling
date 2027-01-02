@@ -25,6 +25,7 @@ pub use self::filters::Answer;
 use self::filters::Filters;
 use self::hiding::PageHiding;
 use crate::extensions::SCHEME;
+use crate::maps::{self, Maps};
 use crate::extensions::rules::{Facts, hash};
 
 /// Some pages ask for a new address again and again.
@@ -40,6 +41,8 @@ pub struct AdBlocker {
     /// Whether a count may have changed since this was last asked.
     has_blocked: AtomicBool,
     waker: Mutex<Option<Box<dyn EventLoopWaker>>>,
+    /// It hears of the same requests, whether ads are blocked or not.
+    pub maps: Maps,
 }
 
 /// What the user has chosen.
@@ -70,7 +73,8 @@ struct Page {
     blocked: FxHashSet<u64>,
 }
 
-/// What a site is called in the user's choices: `example.com` for `www.example.com`.
+/// What a site is called in the user's choices: `example.com` for `www.example.com`. An IP address
+/// stays whole.
 pub fn site(url: &Url) -> Option<String> {
     let host = url
         .host_str()
@@ -115,6 +119,7 @@ impl AdBlocker {
     }
 
     pub fn page_closed(&self, webview: WebViewId) {
+        self.maps.page_closed(webview);
         lock(&self.pages).remove(&webview);
     }
 
@@ -159,8 +164,15 @@ impl AdBlocker {
         if request.destination == Destination::Document {
             if let Some(webview) = webview {
                 self.page_opened(webview, url.as_url());
+                self.maps.page_opened(webview, url.as_url());
             }
             return Answer::Pass;
+        }
+        if let Some(webview) = webview
+            && maps::IS_ON
+            && self.maps.note(webview, url.as_url())
+        {
+            self.have_drawn();
         }
         if !self.is_on() || webview.is_some_and(|webview| self.is_allowed(webview)) {
             return Answer::Pass;
@@ -231,6 +243,11 @@ impl AdBlocker {
                 return;
             }
         }
+        self.have_drawn();
+    }
+
+    /// Has the buttons drawn again.
+    fn have_drawn(&self) {
         if !self.has_blocked.swap(true, Ordering::Relaxed)
             && let Some(waker) = &*lock(&self.waker)
         {
@@ -306,6 +323,21 @@ fn write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sites() {
+        for (url, name) in [
+            ("https://www.example.com/a", Some("example.com")),
+            ("https://a.b.example.co.uk/", Some("example.co.uk")),
+            ("http://localhost:8000/", Some("localhost")),
+            ("http://192.168.0.1/", Some("192.168.0.1")),
+            ("http://10.0.0.1:8080/", Some("10.0.0.1")),
+            ("http://[::1]/", Some("[::1]")),
+            ("file:///a.html", None),
+        ] {
+            assert_eq!(site(&Url::parse(url).unwrap()).as_deref(), name, "{url}");
+        }
+    }
 
     /// With the lists that come with the program.
     #[test]

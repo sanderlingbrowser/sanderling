@@ -31,7 +31,6 @@ use crate::dom::html::form_controls::input_type::radio_input_type::radio_group_i
 use crate::dom::html::form_controls::input_type::{InputType, ValueChangeEvents};
 use crate::dom::inputevent::HitTestResult;
 use crate::dom::node::NodeTraits;
-use crate::dom::svg::svgaelement::SVGAElement;
 use crate::dom::types::{Element, HTMLElement};
 
 /// Letters typed this close together look for one option.
@@ -418,7 +417,7 @@ pub(crate) fn clicking_keys(element: &Element) -> (bool, bool) {
     }
     if element.is::<HTMLAnchorElement>() ||
         element.is::<HTMLAreaElement>() ||
-        element.is::<SVGAElement>()
+        element.is_link_outside_html()
     {
         // The space bar scrolls the page.
         return (true, false);

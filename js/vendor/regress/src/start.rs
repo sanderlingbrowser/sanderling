@@ -4,6 +4,7 @@ use crate::codepointset::CodePointSet;
 use crate::ir::{self, AnchorType, Node};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
+use core::simd::{Mask, Simd, cmp::SimdPartialEq};
 
 /// What is known of the places where a match begins.
 #[derive(Debug, Clone, Default)]
@@ -142,13 +143,11 @@ impl Unit for u16 {
     const PARTS: bool = false;
 
     fn find(units: &[Self], unit: u8) -> Option<usize> {
-        let unit = Self::from(unit);
-        find_wide(units, |u| u == unit)
+        find_wide(units, [Self::from(unit)])
     }
 
     fn find_few(units: &[Self], few: [u8; 3]) -> Option<usize> {
-        let [a, b, c] = few.map(Self::from);
-        find_wide(units, |u| (u == a) | (u == b) | (u == c))
+        find_wide(units, few.map(Self::from))
     }
 }
 
@@ -165,13 +164,27 @@ impl Unit for u32 {
     }
 }
 
+/// Where one of the `few` is first.
 #[inline(always)]
-fn find_wide(units: &[u16], is: impl Fn(u16) -> bool) -> Option<usize> {
-    const AT_ONCE: usize = 32;
-    let (chunks, _) = units.as_chunks::<AT_ONCE>();
-    // Without an early way out of a chunk it is compared as a whole.
-    let without = chunks.iter().take_while(|c| !c.iter().fold(false, |has, &u| has | is(u))).count() * AT_ONCE;
-    units[without..].iter().position(|&u| is(u)).map(|at| without + at)
+fn find_wide<const N: usize>(units: &[u16], few: [u16; N]) -> Option<usize> {
+    const AT_ONCE: usize = 16;
+    let few_at_once = few.map(Simd::<u16, AT_ONCE>::splat);
+    let first_in = |chunk: &[u16; AT_ONCE]| {
+        let chunk = Simd::from_array(*chunk);
+        few_at_once.iter().fold(Mask::splat(false), |found, unit| found | chunk.simd_eq(*unit)).first_set()
+    };
+    let (chunks, rest) = units.as_chunks::<AT_ONCE>();
+    for (at, chunk) in chunks.iter().enumerate() {
+        if let Some(found) = first_in(chunk) {
+            return Some(at * AT_ONCE + found);
+        }
+    }
+    match units.last_chunk() {
+        _ if rest.is_empty() => None,
+        // Some are looked at twice, which is quicker than one after the other.
+        Some(last) => first_in(last).map(|found| units.len() - AT_ONCE + found),
+        None => rest.iter().position(|unit| few.contains(unit)),
+    }
 }
 
 impl Start {
@@ -231,11 +244,27 @@ impl Start {
 
 #[cfg(test)]
 mod tests {
+    use super::Unit;
     use crate::Regex;
 
     /// Matches by looking at each place on its own, with a lookbehind that hides where the match begins.
     fn slowly(pattern: &str, flags: &str) -> Regex {
         Regex::with_flags(&std::format!("(?:(?=[^])|$|(?=)){pattern}"), flags).expect("a pattern")
+    }
+
+    #[test]
+    fn wide_units_are_found_where_they_are_first() {
+        for len in 0..70 {
+            for at in 0..=len {
+                let mut units = vec![0x10Du16; len];
+                // Another one after it changes nothing.
+                units.iter_mut().skip(at).step_by(7).for_each(|unit| *unit = 13);
+                let first = (at < len).then_some(at);
+                assert_eq!(u16::find_few(&units, *b"\n\r\n"), first);
+                assert_eq!(u16::find(&units, b'\r'), first);
+                assert_eq!(u16::find(&units, b'\n'), None);
+            }
+        }
     }
 
     #[test]

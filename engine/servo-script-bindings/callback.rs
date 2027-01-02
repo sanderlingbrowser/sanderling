@@ -9,6 +9,7 @@ use std::ffi::CStr;
 use std::rc::Rc;
 
 use js::context::JSContext;
+use js::error::throw_type_error;
 use js::jsapi::{Heap, IsCallable, JSObject};
 use js::jsval::{JSVal, NullValue, ObjectValue, UndefinedValue};
 use js::rust::wrappers2::{EnterRealm, JS_WrapObject, LeaveRealm};
@@ -322,10 +323,15 @@ impl<D: DomTypes> CallbackInterface<D> {
             }
 
             if !callable.is_object() || !IsCallable(callable.to_object()) {
-                return Err(Error::Type(cformat!(
-                    "The value of the {} property is not callable",
-                    name.to_string_lossy()
-                )));
+                // Sanderling: as an exception, which the caller reports or hands on.
+                throw_type_error(
+                    cx,
+                    &cformat!(
+                        "The value of the {} property is not callable",
+                        name.to_string_lossy()
+                    ),
+                );
+                return Err(Error::JSFailed);
             }
         }
         Ok(callable.get())

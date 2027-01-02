@@ -3,26 +3,36 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
+use js::context::JSContext;
+use js::conversions::ConversionResult;
+use js::jsval::UndefinedValue;
 use js::rust::HandleValue;
 use script_bindings::callback::TracedCallback;
 use script_bindings::reflector::{DomObject, Reflector, reflect_dom_object};
 use strum::AsRefStr;
 
 use crate::dom::bindings::callback::ExceptionHandling;
+use crate::dom::bindings::codegen::Bindings::SanitizerBinding::SetHTMLUnsafeOptions;
 use crate::dom::bindings::codegen::Bindings::TrustedTypePolicyBinding::TrustedTypePolicyMethods;
 use crate::dom::bindings::codegen::Bindings::TrustedTypePolicyFactoryBinding::{
-    CreateHTMLCallback, CreateScriptCallback, CreateScriptURLCallback, TrustedTypePolicyOptions,
+    CreateHTMLCallback, CreateParserOptionsCallback, CreateScriptCallback, CreateScriptURLCallback,
+    TrustedTypePolicyOptions,
 };
-use crate::dom::bindings::codegen::UnionTypes::TrustedHTMLOrTrustedScriptOrTrustedScriptURLOrString as TrustedTypeOrString;
-use crate::dom::bindings::error::Error::Type;
+use crate::dom::bindings::codegen::UnionTypes::{
+    SanitizerOrSanitizerConfigOrSanitizerPresets,
+    TrustedHTMLOrTrustedScriptOrTrustedScriptURLOrString as TrustedTypeOrString,
+};
+use crate::dom::bindings::error::Error::{JSFailed, Type};
 use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
+use crate::dom::trustedtypes::trustedhtmlparseroptions::{ParserOptions, TrustedHTMLParserOptions};
 use crate::dom::trustedtypes::trustedscript::TrustedScript;
 use crate::dom::trustedtypes::trustedscripturl::TrustedScriptURL;
+use crate::dom::window::Window;
 
 #[dom_struct]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
@@ -34,6 +44,7 @@ pub struct TrustedTypePolicy {
     create_html: Option<TracedCallback<CreateHTMLCallback>>,
     create_script: Option<TracedCallback<CreateScriptCallback>>,
     create_script_url: Option<TracedCallback<CreateScriptURLCallback>>,
+    create_parser_options: Option<TracedCallback<CreateParserOptionsCallback>>,
 }
 
 #[derive(AsRefStr, Clone)]
@@ -67,6 +78,7 @@ impl TrustedTypePolicy {
             create_html: options.createHTML.clone(),
             create_script: options.createScript.clone(),
             create_script_url: options.createScriptURL.clone(),
+            create_parser_options: options.createParserOptions.clone(),
         }
     }
 
@@ -77,6 +89,54 @@ impl TrustedTypePolicy {
         global: &GlobalScope,
     ) -> DomRoot<Self> {
         reflect_dom_object(cx, Box::new(Self::new_inherited(name, options)), global)
+    }
+
+    pub(crate) fn has_create_parser_options(&self) -> bool {
+        self.create_parser_options.is_some()
+    }
+
+    /// Sanderling: what `createParserOptions` makes of the options, or nothing if that is null.
+    ///
+    /// The policy gets a copy of the sanitizer, and what comes back is copied too, so that later
+    /// changes do nothing.
+    pub(crate) fn parser_options(
+        &self,
+        cx: &mut JSContext,
+        window: &Window,
+        options: &ParserOptions,
+        arguments: Vec<HandleValue>,
+    ) -> Fallible<Option<ParserOptions>> {
+        let Some(callback) = &self.create_parser_options else {
+            return Err(Type(c"The policy has no createParserOptions".to_owned()));
+        };
+        let options = SetHTMLUnsafeOptions {
+            sanitizer: options
+                .own_sanitizer(cx, window)?
+                .map(SanitizerOrSanitizerConfigOrSanitizerPresets::Sanitizer),
+            runScripts: options.run_scripts,
+        };
+        rooted!(&in(cx) let mut value = UndefinedValue());
+        callback.Call__(
+            cx,
+            &options,
+            arguments,
+            value.handle_mut(),
+            ExceptionHandling::Rethrow,
+        )?;
+        if value.is_null_or_undefined() {
+            return Ok(None);
+        }
+        let options = match SetHTMLUnsafeOptions::new(cx, value.handle()) {
+            Ok(ConversionResult::Success(options)) => ParserOptions::from(options),
+            Ok(ConversionResult::Failure(error)) => return Err(Type(error.into_owned())),
+            Err(()) => return Err(JSFailed),
+        };
+        Ok(Some(ParserOptions {
+            sanitizer: options
+                .own_sanitizer(cx, window)?
+                .map(SanitizerOrSanitizerConfigOrSanitizerPresets::Sanitizer),
+            run_scripts: options.run_scripts,
+        }))
     }
 
     /// <https://w3c.github.io/trusted-types/dist/spec/#get-trusted-type-policy-value-algorithm>
@@ -233,5 +293,24 @@ impl TrustedTypePolicyMethods<crate::DomTypeHolder> for TrustedTypePolicy {
             arguments,
             |cx, data_string| TrustedScriptURL::new(cx, data_string, &self.global()),
         )
+    }
+
+    /// <https://w3c.github.io/trusted-types/dist/spec/#dom-trustedtypepolicy-createparseroptions>
+    fn CreateParserOptions(
+        &self,
+        cx: &mut JSContext,
+        options: &SetHTMLUnsafeOptions,
+        arguments: Vec<HandleValue>,
+    ) -> Fallible<DomRoot<TrustedHTMLParserOptions>> {
+        let global = self.global();
+        let window = global.as_window();
+        let options = ParserOptions {
+            sanitizer: options.sanitizer.clone(),
+            run_scripts: options.runScripts,
+        };
+        let Some(options) = self.parser_options(cx, window, &options, arguments)? else {
+            return Err(Type(c"The policy allowed no options".to_owned()));
+        };
+        Ok(TrustedHTMLParserOptions::new(cx, window, options))
     }
 }

@@ -20,6 +20,7 @@ use stylo_dom::ElementState;
 
 use crate::dom::NodeFlags;
 use crate::dom::activation::Activatable;
+use crate::dom::stylepropertymap::StylePropertyMap;
 use crate::dom::bindings::codegen::Bindings::CharacterDataBinding::CharacterData_Binding::CharacterDataMethods;
 use crate::dom::bindings::codegen::Bindings::EventHandlerBinding::{
     EventHandlerNonNull, OnErrorEventHandlerNonNull,
@@ -63,6 +64,7 @@ use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
 use crate::dom::html::form_controls::input_type::InputType;
 use crate::dom::html::htmlbodyelement::HTMLBodyElement;
 use crate::dom::html::htmldetailselement::HTMLDetailsElement;
+use crate::dom::html::htmlfieldsetelement::HTMLFieldSetElement;
 use crate::dom::html::htmlformelement::{FormControl, HTMLFormElement};
 use crate::dom::html::htmlframesetelement::HTMLFrameSetElement;
 use crate::dom::html::htmlhtmlelement::HTMLHtmlElement;
@@ -72,6 +74,7 @@ use crate::dom::html::internals::elementinternals::ElementInternals;
 use crate::dom::html::typing_hints;
 use crate::dom::htmlelement::PopoverState::NoPopover;
 use crate::dom::htmlformelement::FormControlElementHelpers;
+use crate::dom::validation::Validatable;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::focus::FocusTrigger;
 use crate::dom::node::virtualmethods::VirtualMethods;
@@ -212,7 +215,7 @@ impl HTMLElement {
             return node.GetTextContent().unwrap();
         }
 
-        window.layout_reflow(cx, QueryMsg::ElementInnerOuterTextQuery);
+        window.layout_reflow_inside(cx, Some(node), QueryMsg::ElementInnerOuterTextQuery);
         let text = window
             .layout()
             .query_element_inner_outer_text(node.to_trusted_node_address());
@@ -265,6 +268,17 @@ impl HTMLElement {
             .ensure_rare_data(no_gc)
             .previously_focused_element
             .set(element);
+    }
+
+    /// Sanderling: brings `:valid` and `:invalid` up to date for a custom element that is a form
+    /// field, and for the form and the `<fieldset>` around it.
+    pub(crate) fn update_validity_as_custom_element(&self, cx: &mut JSContext) {
+        if !self.is_form_associated_custom_element() {
+            return;
+        }
+        if let Some(internals) = self.upcast::<Element>().get_element_internals() {
+            internals.validity_state(cx).update_pseudo_classes(cx);
+        }
     }
 
     pub(crate) fn ensure_element_internals(&self, cx: &mut JSContext) -> DomRoot<ElementInternals> {
@@ -1204,6 +1218,13 @@ impl HTMLElement {
 }
 
 impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
+    /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-elementcssinlinestyle-attributestylemap>
+    fn AttributeStyleMap(&self, cx: &mut JSContext) -> DomRoot<StylePropertyMap> {
+        let declaration = self.Style(cx);
+        self.upcast::<Element>()
+            .attribute_style_map(cx, &declaration)
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#the-style-attribute>
     fn Style(&self, cx: &mut JSContext) -> DomRoot<CSSStyleDeclaration> {
         self.style_decl.or_init(|| {
@@ -1301,6 +1322,21 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
     make_setter!(SetInputMode, "inputmode");
     // https://html.spec.whatwg.org/multipage/#attr-title
     make_getter!(Title, "title");
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-htmlcustomelementregistry>
+    fn HtmlCustomElementRegistry(&self) -> DOMString {
+        self.as_element()
+            .get_string_attribute(&LocalName::from("customelementregistry"))
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-htmlcustomelementregistry>
+    fn SetHtmlCustomElementRegistry(&self, cx: &mut JSContext, value: DOMString) {
+        self.as_element().set_string_attribute(
+            cx,
+            &LocalName::from("customelementregistry"),
+            value,
+        );
+    }
     // https://html.spec.whatwg.org/multipage/#attr-title
     make_setter!(SetTitle, "title");
 
@@ -1865,19 +1901,7 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
         }
 
         // Step 2: Let definition be the result of looking up a custom element definition
-        let lookup_registry = {
-            // TODO: Remove this fallback when Node::adopt is aligned according to specs.
-            //       Currently elements carry stale global registry from another document.
-            let registry = self.as_element().custom_element_registry();
-            if registry
-                .as_ref()
-                .is_some_and(|registry| registry.is_scoped())
-            {
-                registry
-            } else {
-                self.upcast::<Node>().owner_doc().custom_element_registry()
-            }
-        };
+        let lookup_registry = self.as_element().custom_element_registry();
         let definition = CustomElementRegistry::lookup_custom_element_definition(
             lookup_registry.as_deref(),
             self.upcast::<Element>().namespace(),
@@ -2537,6 +2561,7 @@ impl VirtualMethods for HTMLElement {
             super_type.bind_to_tree(cx, context);
         }
         self.element.invalidate_disabled_state(cx);
+        self.update_validity_as_custom_element(cx);
         self.element.bind_direction_to_tree(cx.no_gc());
         if self.element.has_attribute(&local_name!("accesskey")) {
             self.update_assigned_access_key();
@@ -2553,6 +2578,17 @@ impl VirtualMethods for HTMLElement {
             super_type.unbind_from_tree(cx, context);
         }
         self.element.invalidate_disabled_state(cx);
+        // Sanderling: the <fieldset> that it was in has one invalid field less.
+        if self.element.state().contains(ElementState::INVALID) {
+            let fieldset = context
+                .parent
+                .inclusive_ancestors_unrooted(cx.no_gc(), ShadowIncluding::No)
+                .find_map(UnrootedDom::downcast::<HTMLFieldSetElement>)
+                .map(|node| node.as_rooted());
+            if let Some(fieldset) = fieldset {
+                fieldset.update_validity(cx);
+            }
+        }
         self.element.unbind_direction_from_tree(cx.no_gc());
         if self.as_element().has_attribute(&local_name!("accesskey")) {
             self.owner_document()
@@ -2613,11 +2649,9 @@ impl VirtualMethods for HTMLElement {
             super_type.moving_steps(cx, context);
         }
 
-        // Step 2. If movedNode is a form-associated element with a non-null form owner and
-        // movedNode and its form owner are no longer in the same tree, then reset the form owner of
-        // movedNode.
+        // Step 2. If movedNode is a form-associated element, then reset its form owner if needed.
         if let Some(form_control) = self.element.as_maybe_form_control() {
-            form_control.moving_steps(cx);
+            form_control.moving_steps(cx, context);
         }
 
         self.element.invalidate_disabled_state(cx);

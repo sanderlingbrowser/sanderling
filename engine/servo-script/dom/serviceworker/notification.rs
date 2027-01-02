@@ -149,7 +149,7 @@ impl Notification {
         notification: PersistentNotification,
     ) -> DomRoot<Self> {
         rooted!(&in(cx) let mut data = UndefinedValue());
-        if structuredclone::read(cx, global, notification.data, data.handle_mut()).is_err() {
+        if structuredclone::read_for_event(cx, global, notification.data, data.handle_mut()).is_none() {
             data.set(NullValue());
         }
         Self::new(cx, global, notification.info, true, data.handle(), None)

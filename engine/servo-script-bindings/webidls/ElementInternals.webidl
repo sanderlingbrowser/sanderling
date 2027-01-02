@@ -31,6 +31,8 @@ interface ElementInternals {
   [SameObject] readonly attribute CustomStateSet states;
 };
 
+ElementInternals includes ARIAMixin;
+
 // https://html.spec.whatwg.org/multipage/#elementinternals
 dictionary ValidityStateFlags {
   boolean valueMissing = false;

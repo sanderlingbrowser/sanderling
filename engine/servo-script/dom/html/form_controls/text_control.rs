@@ -98,10 +98,12 @@ pub(crate) trait TextControlElement {
             return false;
         }
 
+        let selected_before = self.text_input().selection_state();
         if let EditingAction::MoveCursor(direction, motion, modify_selection) = action &&
             self.move_in_shown_lines(cx, direction, motion, modify_selection)
         {
             self.handle_key_reaction(cx, KeyReaction::RedrawSelection);
+            self.note_selected_by_user(selected_before);
             return true;
         }
 
@@ -110,7 +112,11 @@ pub(crate) trait TextControlElement {
             return false;
         }
 
+        let has_moved = key_reaction == KeyReaction::RedrawSelection;
         self.handle_key_reaction(cx, key_reaction);
+        if has_moved {
+            self.note_selected_by_user(selected_before);
+        }
         true // TODO: Return true if the action can have any effect.
     }
 
@@ -695,5 +701,24 @@ pub(crate) trait TextControlElement {
                 EventCancelable::NotCancelable,
             );
         self.maybe_update_shared_selection();
+    }
+
+    /// Added for Sanderling: tells the page that the user has selected something, with the mouse
+    /// or the keyboard, as the other browsers do. `before` is what was selected until now.
+    fn note_selected_by_user(&self, before: SelectionState) {
+        if !self.has_uncollapsed_selection() || self.text_input().selection_state() == before {
+            return;
+        }
+        let element = self.as_element();
+        element
+            .owner_global()
+            .task_manager()
+            .user_interaction_task_source()
+            .queue_event(
+                element.upcast::<EventTarget>(),
+                atom!("select"),
+                EventBubbles::Bubbles,
+                EventCancelable::NotCancelable,
+            );
     }
 }

@@ -143,6 +143,13 @@ impl HTMLEmbedElementMethods<crate::DomTypeHolder> for HTMLEmbedElement {
     make_url_getter!(Src, "src");
     make_url_setter!(SetSrc, "src");
 
+    /// <https://html.spec.whatwg.org/multipage/#dom-media-getsvgdocument>
+    ///
+    /// Sanderling: an `<embed>` only shows PDF files, and a page has no access to those.
+    fn GetSVGDocument(&self) -> Option<DomRoot<Document>> {
+        None
+    }
+
     // https://html.spec.whatwg.org/multipage/#dom-embed-type
     make_getter!(Type, "type");
     make_setter!(SetType, "type");

@@ -13,7 +13,8 @@ use servo::{
     CreateNewWebViewRequest, DevicePoint, InputEvent, InputEventId, InputEventResult, JSValue,
     LoadStatus, MouseButton, MouseButtonAction, MouseButtonEvent, MouseMoveEvent,
     NavigationRequest, Preferences, RenderingContext, Servo, ServoBuilder,
-    SoftwareRenderingContext, WebView, WebViewBuilder, WebViewDelegate,
+    SoftwareRenderingContext, TouchEvent, TouchEventType, TouchId, TouchPointerType, WebView,
+    WebViewBuilder, WebViewDelegate,
 };
 use url::Url;
 use winit::dpi::PhysicalSize;
@@ -35,6 +36,7 @@ body { margin: 0 } body > * { display: block; height: 40px; width: 200px; border
 <div onclick="frames[0].postMessage('open', '*')">7</div>
 <div onclick="const page = window.open(''); setTimeout(() => page.location = '/moved', 100)">8</div>
 <div>9</div>
+<div ontouchend="active = navigator.userActivation.isActive; window.open('/touched')" style="height: 2000px">10</div>
 <script>
 onmessage = () => open('/for-frame');
 open('/at-start');
@@ -167,6 +169,37 @@ impl Browser {
         (all(&self.page.opened), all(&self.page.blocked))
     }
 
+    fn wait(&self, time: u64) {
+        let end = Instant::now() + Duration::from_millis(time);
+        self.wait_until("a moment", || Instant::now() > end);
+    }
+
+    /// One finger on part 10, which moves up by so many steps. Only a tap is for the gate, see
+    /// `touching.rs`.
+    fn touch(&self, steps: usize) -> (String, String) {
+        self.page.opened.take();
+        self.page.blocked.take();
+        let send = |kind, y: f32| {
+            let point = DevicePoint::new(10.0, y).into();
+            let touch = TouchEvent::new(kind, TouchId(1), point, TouchPointerType::Touch);
+            self.webview.notify_input_event(InputEvent::Touch(touch))
+        };
+        send(TouchEventType::Down, 450.0);
+        for step in 1..=steps {
+            self.wait(40);
+            send(TouchEventType::Move, 450.0 - 20.0 * step as f32);
+        }
+        let id = send(TouchEventType::Up, 450.0 - 20.0 * steps as f32);
+        if steps == 0 {
+            self.page.gate.borrow_mut().pressed(id, None);
+        }
+        let asked = || self.page.opened.borrow().len() + self.page.blocked.borrow().len();
+        self.wait_until("a touch", || asked() >= 1);
+        self.wait(500);
+        let all = |paths: &RefCell<Vec<String>>| paths.borrow().join(" ");
+        (all(&self.page.opened), all(&self.page.blocked))
+    }
+
     fn evaluate(&self, script: &str) -> JSValue {
         let result = Rc::new(RefCell::new(None));
         let setter = result.clone();
@@ -241,6 +274,16 @@ fn pages_need_a_click_for_each_window() {
     assert_eq!(browser.click(6, None, 1), is("/for-frame", ""));
     // A click elsewhere is not for a frame.
     assert_eq!(browser.click(7, None, 1), is("", "/frame-asked"));
+
+    // A swipe is not good for a window, once the last click is over, but a tap is.
+    browser.wait(5500);
+    assert_eq!(browser.touch(6), is("", "/touched"));
+    assert_eq!(browser.evaluate("active"), JSValue::Boolean(false));
+    browser.wait(1500);
+    browser.evaluate("scrollTo(0, 0)");
+    browser.wait(500);
+    assert_eq!(browser.touch(0), is("/touched", ""));
+    assert_eq!(browser.evaluate("active"), JSValue::Boolean(true));
 
     // The browser hears where an empty window goes, and that this is not a frame.
     assert_eq!(browser.click(8, None, 1), is("", ""));

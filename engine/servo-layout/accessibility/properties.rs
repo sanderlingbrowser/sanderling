@@ -59,11 +59,14 @@ struct Attributes<'a, 'dom>(&'a ServoLayoutElement<'dom>);
 
 impl Attributes<'_, '_> {
     fn get(&self, name: &str) -> Option<&str> {
-        self.0.attribute_as_str(&ns!(), &LocalName::from(name))
+        let name = LocalName::from(name);
+        self.0
+            .attribute_as_str(&ns!(), &name)
+            .or_else(|| self.0.aria_default(&name))
     }
 
     fn has(&self, name: &str) -> bool {
-        self.0.attribute(&ns!(), &LocalName::from(name)).is_some()
+        self.get(name).is_some()
     }
 
     /// None if it is not there, or only blank.
@@ -92,7 +95,11 @@ impl Attributes<'_, '_> {
 
     fn ids(&self, name: &str) -> Vec<String> {
         let ids = self.get(name).unwrap_or_default().split_ascii_whitespace();
-        ids.map(str::to_owned).collect()
+        let ids: Vec<String> = ids.map(str::to_owned).collect();
+        if ids.is_empty() {
+            return self.0.given_aria_ids(&LocalName::from(name));
+        }
+        ids
     }
 }
 

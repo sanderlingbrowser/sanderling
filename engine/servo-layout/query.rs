@@ -19,7 +19,7 @@ use layout_api::{
     ScrollContainerResponse,
 };
 use paint_api::display_list::ScrollTree;
-use script::layout_dom::ServoLayoutNode;
+use script::layout_dom::{ServoLayoutElement, ServoLayoutNode};
 use servo_arc::Arc as ServoArc;
 use servo_base::text::{RangeAny, Utf32CodeUnits};
 use servo_geometry::{FastLayoutTransform, au_rect_to_f32_rect, f32_rect_to_au_rect};
@@ -49,6 +49,7 @@ use style::values::generics::position::AspectRatio;
 use style::values::specified::GenericGridTemplateComponent;
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use style_traits::{CSSPixel, ParsingMode, ToCss};
+use web_atoms::{LocalName, local_name, ns};
 use webrender_api::units::{LayoutPixel, LayoutVector2D};
 
 use crate::anchor_positioning::{UsedAnchoring, tree_around};
@@ -341,11 +342,16 @@ pub fn process_resolved_style_request(
         Some(pseudo_element_type) => {
             match layout_element.with_pseudo(*pseudo_element_type) {
                 Some(layout_element) => layout_element,
+                // Changed for Sanderling: as in other browsers, it has the style that it would have.
                 None => {
-                    // The pseudo doesn't exist, return nothing.  Chrome seems to query
-                    // the element itself in this case, Firefox uses the resolved value.
-                    // https://www.w3.org/Bugs/Public/show_bug.cgi?id=29006
-                    return String::new();
+                    let style = layout_element.style(context);
+                    return property_of_missing_pseudo_element(
+                        context,
+                        layout_element,
+                        pseudo_element_type,
+                        &style,
+                        property,
+                    );
                 },
             }
         },
@@ -781,14 +787,10 @@ pub fn process_resolved_style_request_for_unstyled_node(
     pseudo: &Option<PseudoElement>,
     property: &PropertyId,
 ) -> String {
-    // In a display: none subtree. No pseudo-element exists.
-    if pseudo.is_some() {
-        return String::new();
-    }
-
     let mut tlc = ThreadLocalStyleContext::new();
+    let shared_context = context;
     let mut context = StyleContext {
-        shared: context,
+        shared: shared_context,
         thread_local: &mut tlc,
     };
 
@@ -797,10 +799,52 @@ pub fn process_resolved_style_request_for_unstyled_node(
         &mut context,
         unsafe { element.dangerous_style_element() },
         RuleInclusion::All,
-        pseudo.as_ref(),
+        None,
         None,
     );
     let style = styles.primary();
+    if let Some(pseudo_element) = pseudo {
+        return property_of_missing_pseudo_element(
+            shared_context,
+            element,
+            pseudo_element,
+            style,
+            property,
+        );
+    }
+    property_without_box(style, property)
+}
+
+/// Added for Sanderling: what `getComputedStyle()` says about a pseudo-element that an element does
+/// not have at the moment.
+#[expect(unsafe_code)]
+fn property_of_missing_pseudo_element(
+    context: &SharedStyleContext,
+    element: ServoLayoutElement<'_>,
+    pseudo_element: &PseudoElement,
+    originating_style: &ComputedValues,
+    property: &PropertyId,
+) -> String {
+    if pseudo_element.is_precomputed() || pseudo_element.is_transition_part() {
+        return String::new();
+    }
+    context
+        .stylist
+        .lazily_compute_pseudo_element_style(
+            &context.guards,
+            unsafe { element.dangerous_style_element() },
+            pseudo_element,
+            RuleInclusion::All,
+            originating_style,
+            /* is_probe = */ false,
+            /* matching_func = */ None,
+        )
+        .map(|style| property_without_box(&style, property))
+        .unwrap_or_default()
+}
+
+/// The resolved value of a property where there is no box that could have a used value.
+fn property_without_box(style: &ComputedValues, property: &PropertyId) -> String {
     let longhand_id = match *property {
         PropertyId::NonCustom(id) => match id.longhand_or_shorthand() {
             Ok(longhand_id) => longhand_id,
@@ -1394,6 +1438,8 @@ struct RenderedTextCollectionState {
     /// Is set to true when we're rendering the children of TableCell/TableCaption elements, that way we render
     /// everything inside those as normal, while omitting everything that's in a Table but NOT in a Cell/Caption
     within_table_content: bool,
+    /// Sanderling: whether this is inside of a drawing, where some elements never show.
+    within_svg: bool,
 }
 
 impl Default for RenderedTextCollectionState {
@@ -1405,6 +1451,7 @@ impl Default for RenderedTextCollectionState {
             did_truncate_trailing_white_space: false,
             within_table: false,
             within_table_content: false,
+            within_svg: false,
         }
     }
 }
@@ -1418,7 +1465,9 @@ fn collect_text_of_options(node: ServoLayoutNode<'_>, items: &mut Vec<InnerOrOut
         }
         match child.type_id() {
             Some(LayoutNodeType::Element(LayoutElementType::HTMLOptGroupElement)) => {
+                items.push(InnerOrOuterTextItem::RequiredLineBreakCount(1));
                 collect_text_of_options(child, items);
+                items.push(InnerOrOuterTextItem::RequiredLineBreakCount(1));
             },
             Some(LayoutNodeType::Element(LayoutElementType::HTMLOptionElement)) => {
                 let mut text = String::new();
@@ -1428,9 +1477,30 @@ fn collect_text_of_options(node: ServoLayoutNode<'_>, items: &mut Vec<InnerOrOut
                 items.push(InnerOrOuterTextItem::Text(Cow::Owned(words.join(" "))));
                 items.push(InnerOrOuterTextItem::RequiredLineBreakCount(1));
             },
-            _ => {},
+            // Other elements may be around the options.
+            _ => collect_text_of_options(child, items),
         }
     }
+}
+
+/// Added for Sanderling: whether an element of a drawing never shows itself or what is in it.
+/// <https://svgwg.org/svg2-draft/render.html#Rendered-vs-NonRendered>
+fn is_never_rendered_in_svg(name: &LocalName) -> bool {
+    matches!(
+        *name,
+        local_name!("defs") |
+            local_name!("symbol") |
+            local_name!("clipPath") |
+            local_name!("mask") |
+            local_name!("marker") |
+            local_name!("pattern") |
+            local_name!("linearGradient") |
+            local_name!("radialGradient") |
+            local_name!("stop") |
+            local_name!("title") |
+            local_name!("desc") |
+            local_name!("metadata")
+    )
 }
 
 fn collect_text(node: ServoLayoutNode<'_>, text: &mut String) {
@@ -1473,30 +1543,7 @@ fn rendered_text_collection_steps(
                     ) => {
                         return items;
                     },
-                    // Select/Option/OptGroup elements are handled a bit differently.
-                    // Basically: a Select can only contain Options or OptGroups, while
-                    // OptGroups may also contain Options. Everything else gets ignored.
-                    Some(LayoutNodeType::Element(LayoutElementType::HTMLOptGroupElement)) => {
-                        if let Some(grandparent_node) =
-                            unsafe { parent_node.dangerous_dom_parent() }
-                        {
-                            // The grandparent might not be an element (for example a `Document`
-                            // or a shadow root), and layout can't represent those node types,
-                            // so check for an element before asking for its type.
-                            let grandparent_is_select = grandparent_node.as_element().is_some() &&
-                                matches!(
-                                    grandparent_node.type_id(),
-                                    Some(LayoutNodeType::Element(
-                                        LayoutElementType::HTMLSelectElement
-                                    ))
-                                );
-                            if !grandparent_is_select {
-                                return items;
-                            }
-                        } else {
-                            return items;
-                        }
-                    },
+                    // The options of a `select` are collected elsewhere.
                     Some(LayoutNodeType::Element(LayoutElementType::HTMLSelectElement)) => {
                         return items;
                     },
@@ -1585,8 +1632,10 @@ fn rendered_text_collection_steps(
                     transformed_text.extend(iteration.characters());
                 }
 
-                let is_preformatted_element =
-                    white_space_collapse == &WhiteSpaceCollapseValue::Preserve;
+                // Sanderling: with `pre-line`, a line break at the end stays.
+                let is_preformatted_element = preserve_whitespace ||
+                    (white_space_collapse == &WhiteSpaceCollapseValue::PreserveBreaks &&
+                        transformed_text.ends_with('\n'));
 
                 let is_final_character_whitespace = transformed_text
                     .chars()
@@ -1709,7 +1758,8 @@ fn rendered_text_collection_steps(
                 },
                 // Step 9: If node's used value of 'display' is block-level or 'table-caption',
                 // then append 1 (a required line break count) at the beginning and end of items.
-                Display::Block => {
+                // Sanderling: that also goes for list items, `flex`, `grid` and `flow-root`.
+                display if display.outside() == DisplayOutside::Block => {
                     surrounding_line_breaks = 1;
                 },
                 Display::TableCaption => {
@@ -1778,6 +1828,31 @@ fn rendered_text_collection_steps(
                 // have no style, and their text was left out.
                 Some(LayoutNodeType::Element(LayoutElementType::HTMLSelectElement)) => {
                     collect_text_of_options(node, &mut items);
+                },
+                // Sanderling: `<audio>` has no layout type of its own.
+                _ if *element.local_name() == local_name!("audio") => {},
+                _ if state.within_svg && is_never_rendered_in_svg(element.local_name()) => {},
+                // Sanderling: a closed `<details>` only shows its summary.
+                _ if *element.local_name() == local_name!("details") &&
+                    element
+                        .attribute_as_str(&ns!(), &local_name!("open"))
+                        .is_none() =>
+                {
+                    let summary = node.dom_children().find(|child| {
+                        child
+                            .as_element()
+                            .is_some_and(|child| *child.local_name() == local_name!("summary"))
+                    });
+                    if let Some(summary) = summary {
+                        items.append(&mut rendered_text_collection_steps(summary, state));
+                    }
+                },
+                Some(LayoutNodeType::Element(LayoutElementType::SVGSVGElement)) => {
+                    let was_within_svg = std::mem::replace(&mut state.within_svg, true);
+                    for child in node.dom_children() {
+                        items.append(&mut rendered_text_collection_steps(child, state));
+                    }
+                    state.within_svg = was_within_svg;
                 },
                 _ => {
                     // Now we can finally iterate over all children, appending whatever

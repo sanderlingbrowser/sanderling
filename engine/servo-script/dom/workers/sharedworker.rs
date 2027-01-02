@@ -393,7 +393,7 @@ impl SharedWorker {
         let worker = address.root();
         let global = worker.global();
         // Enable outside port's port message queue.
-        global.start_message_port(cx, worker.port.message_port_id());
+        global.start_message_port(worker.port.message_port_id());
     }
 
     /// Set online status for all living shared workers.

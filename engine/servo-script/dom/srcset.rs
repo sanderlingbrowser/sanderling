@@ -292,10 +292,13 @@ impl SourceSet {
             // Step 5.7. Parse child's sizes attribute with img, and let source set's source size be
             // the returned value.
             let sizes = child.get_attribute_string_value(&local_name!("sizes"));
-            let source_size = if let Some(sizes) = &sizes {
-                parse_a_sizes_attribute(sizes)
-            } else {
-                SourceSizeList::empty()
+            // Sanderling: without the attribute, that of the image counts.
+            let source_size = match sizes
+                .as_deref()
+                .or(el.get_attribute_string_value(&local_name!("sizes")).as_deref())
+            {
+                Some(sizes) => parse_a_sizes_attribute(sizes),
+                None => SourceSizeList::empty(),
             };
 
             // Step 5.8. If child has a type attribute, and its value is an unknown or unsupported

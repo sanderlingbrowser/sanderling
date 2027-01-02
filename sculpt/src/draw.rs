@@ -335,7 +335,7 @@ fn grain(scene: &Scene, part: usize) -> V3 {
     let mut best = (0.0, v3(0.0, 0.0, 1.0));
     for s in scene.shapes.iter().filter(|s| s.part == part && s.used == Use::Add) {
         let (long, way) = match s.form {
-            Form::Limb { to, thick, .. } => ((to - s.at).length() + thick, to - s.at),
+            Form::Limb { to, thick, .. } | Form::Rod { to, thick, .. } => ((to - s.at).length() + thick, to - s.at),
             Form::Ball { size } | Form::Box { size, .. } => {
                 let (x, y, z) = (size.x, size.y, size.z);
                 let way = if x >= y && x >= z { s.turn.x } else if y >= z { s.turn.y } else { s.turn.z };

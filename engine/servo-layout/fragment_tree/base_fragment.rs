@@ -18,6 +18,7 @@ use style::selector_parser::PseudoElement;
 use stylo_atoms::atom;
 use web_atoms::{LocalName, local_name, ns};
 
+use crate::skipping::skips_contents;
 use crate::dom::NodeExt;
 use crate::dom_traversal::NodeAndStyleInfo;
 use crate::fragment_tree::debug::PrintableRect;
@@ -194,6 +195,9 @@ impl From<ServoLayoutNode<'_>> for BaseFragmentInfo {
         if node.as_element().is_some_and(|element| element.is_root()) {
             flags.insert(FragmentFlags::IS_ROOT_ELEMENT);
         }
+        if pseudo_element_chain.is_empty() && skips_contents(node) {
+            flags.insert(FragmentFlags::SKIPS_CONTENTS);
+        }
 
         if let Some(element) = node.as_html_element() {
             if element.is_body_element_of_html_element_root() {
@@ -301,6 +305,8 @@ bitflags! {
         const IS_CONTAINER_TIMING_IGNORE = 1 << 15;
         /// Added for Sanderling: whether `position-visibility` hides this and all that is in it.
         const HIDDEN_FOR_ANCHORS = 1 << 16;
+        /// Sanderling: what is in it has no boxes now, see `skipping`.
+        const SKIPS_CONTENTS = 1 << 17;
     }
 }
 

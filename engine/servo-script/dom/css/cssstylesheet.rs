@@ -27,6 +27,7 @@ use super::cssrule::CSSRule;
 use super::cssrulelist::{CSSRuleList, RulesSource};
 use super::stylesheet::StyleSheet;
 use super::stylesheetlist::StyleSheetListOwner;
+use crate::dom::bindings::codegen::Bindings::CSSRuleBinding::CSSRuleMethods;
 use crate::dom::bindings::codegen::Bindings::CSSStyleSheetBinding::{
     CSSStyleSheetInit, CSSStyleSheetMethods,
 };
@@ -56,6 +57,8 @@ pub(crate) struct CSSStyleSheet {
     /// Added for Sanderling: the `@import` rule that loads this sheet.
     /// <https://drafts.csswg.org/cssom/#concept-css-style-sheet-owner-css-rule>
     owner_rule: MutNullableDom<CSSImportRule>,
+
+    media_list: MutNullableDom<MediaList>,
 
     /// <https://drafts.csswg.org/cssom/#ref-for-concept-css-style-sheet-css-rules>
     rule_list: MutNullableDom<CSSRuleList>,
@@ -102,6 +105,7 @@ impl CSSStyleSheet {
             stylesheet: StyleSheet::new_inherited(type_, href),
             owner_node: MutNullableDom::new(owner),
             owner_rule: Default::default(),
+            media_list: Default::default(),
             rule_list: MutNullableDom::new(None),
             style_shared_lock: stylesheet.shared_lock.clone(),
             style_stylesheet: DomRefCell::new(stylesheet),
@@ -177,7 +181,10 @@ impl CSSStyleSheet {
             stylesheet,
             None,
         );
-        sheet.owner_rule.set(Some(rule));
+        // A rule that was taken out of its sheet no longer owns one.
+        if rule.upcast::<CSSRule>().GetParentStyleSheet().is_some() {
+            sheet.owner_rule.set(Some(rule));
+        }
         sheet.set_origin_clean(origin_clean);
         sheet
     }
@@ -256,12 +263,31 @@ impl CSSStyleSheet {
     }
 
     pub(crate) fn medialist(&self, cx: &mut JSContext) -> DomRoot<MediaList> {
-        MediaList::new(
-            cx,
-            self.global().as_window(),
-            self,
-            self.style_stylesheet().media.clone(),
-        )
+        self.media_list.or_init(|| {
+            MediaList::new(
+                cx,
+                self.global().as_window(),
+                self,
+                self.style_stylesheet().media.clone(),
+            )
+        })
+    }
+
+    pub(super) fn clear_owner_rule(&self) {
+        self.owner_rule.set(None);
+    }
+
+    /// The sheet with the `@import` rule that loaded this one.
+    pub(super) fn importing_sheet(&self) -> Option<DomRoot<CSSStyleSheet>> {
+        let rule = self.owner_rule.get()?;
+        Some(DomRoot::from_ref(rule.upcast::<CSSRule>().parent_stylesheet()))
+    }
+
+    /// The element that the sheet, or the one that imports it, belongs to. It loads what new
+    /// rules import.
+    pub(super) fn loading_element(&self) -> Option<DomRoot<Element>> {
+        self.owner_node()
+            .or_else(|| self.importing_sheet()?.loading_element())
     }
 
     /// <https://drafts.csswg.org/cssom/#concept-css-style-sheet-constructed-flag>
@@ -293,11 +319,8 @@ impl CSSStyleSheet {
     }
 
     pub(crate) fn will_modify(&self, no_gc: &NoGC) {
-        if let Some(rule) = self.owner_rule() {
-            return rule
-                .upcast::<CSSRule>()
-                .parent_stylesheet()
-                .will_modify(no_gc);
+        if let Some(sheet) = self.importing_sheet() {
+            return sheet.will_modify(no_gc);
         }
         let Some(node) = self.owner_node.get() else {
             return;
@@ -320,6 +343,9 @@ impl CSSStyleSheet {
         // stored in the CSSOMs to ensure that modifications are made only
         // on the new copy.
         *self.style_stylesheet.borrow_mut() = style_stylesheet.clone();
+        if let Some(media_list) = self.media_list.get() {
+            media_list.update_media_list(style_stylesheet.media.clone());
+        }
         if let Some(rulelist) = self.rule_list.get() {
             let rules = style_stylesheet.contents(guard).rules.clone();
             rulelist.update_rules(RulesSource::Rules(rules), guard);
@@ -358,10 +384,8 @@ impl CSSStyleSheet {
 
     /// Invalidate all stylesheet set this stylesheet is a part on.
     pub(crate) fn notify_invalidations(&self, no_gc: &NoGC) {
-        if let Some(rule) = self.owner_rule() {
-            rule.upcast::<CSSRule>()
-                .parent_stylesheet()
-                .notify_invalidations(no_gc);
+        if let Some(sheet) = self.importing_sheet() {
+            sheet.notify_invalidations(no_gc);
         }
         if let Some(owner) = self.owner_node() {
             owner.stylesheet_list_owner().invalidate_stylesheets(no_gc);
@@ -434,8 +458,15 @@ impl CSSStyleSheetMethods<crate::DomTypeHolder> for CSSStyleSheet {
         window: &Window,
         proto: Option<HandleObject>,
         options: &CSSStyleSheetInit,
-    ) -> DomRoot<Self> {
+    ) -> Fallible<DomRoot<Self>> {
         let doc = window.Document();
+        // Step 3. Set sheet’s stylesheet base URL to the baseURL attribute value from options.
+        let base_url = match &options.baseURL {
+            Some(url) => Some(doc.base_url().join(&url.str()).map_err(|_| {
+                Error::NotAllowed(Some("The base URL is not valid".to_string()))
+            })?),
+            None => None,
+        };
         let shared_lock = doc.style_shared_author_lock().clone();
         let media = Arc::new(shared_lock.wrap(match &options.media {
             MediaListOrString::MediaList(media_list) => media_list.clone_media_list(),
@@ -470,15 +501,10 @@ impl CSSStyleSheetMethods<crate::DomTypeHolder> for CSSStyleSheet {
             Some(&window.Document()), // constructor_document
         );
 
-        let base_url = options
-            .baseURL
-            .as_ref()
-            .and_then(|url| ServoUrl::parse(&url.str()).ok());
-        // Step 3. Set sheet’s stylesheet base URL to the baseURL attribute value from options.
         *sheet.stylesheet_base_url.safe_borrow_mut(cx) = base_url;
 
         // Step 14. Return sheet.
-        sheet
+        Ok(sheet)
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-cssstylesheet-cssrules>

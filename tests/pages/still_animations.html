@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>loading</title>
+<style>
+  div { width: 100px; height: 100px; background: green; }
+  @keyframes same { from { opacity: .5 } to { opacity: .5 } }
+  .same { animation: same 100ms; }
+</style>
+<div id="box"></div>
+<script>
+  // Nothing else may move here, and nothing may ask for a frame: that let animations go on.
+  const box = document.getElementById("box");
+  const sleep = (time) => new Promise((resolve) => setTimeout(resolve, time));
+  const animations = {
+    "without a change": () => box.animate({ opacity: [1, 1] }, 100),
+    "half seen": () => box.animate({ opacity: [.5, .5] }, 100),
+    "in steps": () => box.animate({ opacity: [1, 0] }, { duration: 100, easing: "steps(2)" }),
+    "with a delay": () => box.animate({ opacity: [1, 0] }, { duration: 50, delay: 100 }),
+    "without an element": () => {
+      const animation = new Animation(new KeyframeEffect(null, [], 100));
+      animation.play();
+      return animation;
+    },
+    "in no page": () => document.createElement("i").animate({ opacity: [1, 0] }, 100),
+    "of a stylesheet": () => {
+      box.className = "same";
+      return box.getAnimations()[0];
+    },
+  };
+  (async () => {
+    await sleep(500);
+    const faults = [];
+    for (const [name, start] of Object.entries(animations)) {
+      const ended = start().finished.then(() => true);
+      if (!await Promise.race([ended, sleep(1500).then(() => false)])) faults.push(name);
+      // Until the page is still again.
+      await sleep(100);
+    }
+    document.title = faults.length ? `animations stand still: ${faults.join(", ")}` : "animations ended";
+  })().catch((error) => document.title = `animations: ${error}`);
+</script>

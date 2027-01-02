@@ -42,8 +42,8 @@ pub(crate) enum PointerId {
 pub(crate) struct PointerEvent {
     mouseevent: MouseEvent,
     pointer_id: Cell<i32>,
-    width: Cell<i32>,
-    height: Cell<i32>,
+    width: Cell<f64>,
+    height: Cell<f64>,
     pressure: Cell<f32>,
     tangential_pressure: Cell<f32>,
     tilt_x: Cell<i32>,
@@ -53,6 +53,8 @@ pub(crate) struct PointerEvent {
     azimuth_angle: Cell<f64>,
     pointer_type: DomRefCell<TracedDOMString>,
     is_primary: Cell<bool>,
+    /// Sanderling: 0 unless a script made this, as nothing tells one pen from another.
+    persistent_device_id: Cell<i32>,
     coalesced_events: DomRefCell<Vec<Dom<PointerEvent>>>,
     predicted_events: DomRefCell<Vec<Dom<PointerEvent>>>,
 }
@@ -62,8 +64,8 @@ impl PointerEvent {
         PointerEvent {
             mouseevent: MouseEvent::new_inherited(),
             pointer_id: Cell::new(0),
-            width: Cell::new(0),
-            height: Cell::new(0),
+            width: Cell::new(0.),
+            height: Cell::new(0.),
             pressure: Cell::new(0.),
             tangential_pressure: Cell::new(0.),
             tilt_x: Cell::new(0),
@@ -73,6 +75,7 @@ impl PointerEvent {
             azimuth_angle: Cell::new(0.),
             pointer_type: DomRefCell::new(DOMString::new().traced()),
             is_primary: Cell::new(false),
+            persistent_device_id: Cell::new(0),
             coalesced_events: DomRefCell::new(Vec::new()),
             predicted_events: DomRefCell::new(Vec::new()),
         }
@@ -95,17 +98,17 @@ impl PointerEvent {
         cancelable: EventCancelable,
         view: Option<&Window>,
         detail: i32,
-        screen_point: Point2D<i32, CSSPixel>,
-        client_point: Point2D<i32, CSSPixel>,
-        page_point: Point2D<i32, CSSPixel>,
+        screen_point: Point2D<f64, CSSPixel>,
+        client_point: Point2D<f64, CSSPixel>,
+        page_point: Point2D<f64, CSSPixel>,
         modifiers: Modifiers,
         button: MouseButton,
         buttons: MouseButtons,
         related_target: Option<&EventTarget>,
         point_in_target: Option<Point2D<f32, CSSPixel>>,
         pointer_id: i32,
-        width: i32,
-        height: i32,
+        width: f64,
+        height: f64,
         pressure: f32,
         tangential_pressure: f32,
         tilt_x: i32,
@@ -162,17 +165,17 @@ impl PointerEvent {
         cancelable: EventCancelable,
         view: Option<&Window>,
         detail: i32,
-        screen_point: Point2D<i32, CSSPixel>,
-        client_point: Point2D<i32, CSSPixel>,
-        page_point: Point2D<i32, CSSPixel>,
+        screen_point: Point2D<f64, CSSPixel>,
+        client_point: Point2D<f64, CSSPixel>,
+        page_point: Point2D<f64, CSSPixel>,
         modifiers: Modifiers,
         button: MouseButton,
         buttons: MouseButtons,
         related_target: Option<&EventTarget>,
         point_in_target: Option<Point2D<f32, CSSPixel>>,
         pointer_id: i32,
-        width: i32,
-        height: i32,
+        width: f64,
+        height: f64,
         pressure: f32,
         tangential_pressure: f32,
         tilt_x: i32,
@@ -225,6 +228,81 @@ impl PointerEvent {
     }
 }
 
+/// Sanderling: how a pen is held can be said in two ways. Who gives one of them gets both.
+/// <https://w3c.github.io/pointerevents/#converting-between-tiltx-tilty-and-altitudeangle-azimuthangle>
+fn angles(
+    tilt_x: Option<i32>,
+    tilt_y: Option<i32>,
+    altitude: Option<f64>,
+    azimuth: Option<f64>,
+) -> (i32, i32, f64, f64) {
+    use std::f64::consts::{PI, TAU};
+
+    let has_tilt = tilt_x.is_some() || tilt_y.is_some();
+    let has_angles = altitude.is_some() || azimuth.is_some();
+    let (tilt_x, tilt_y) = (tilt_x.unwrap_or(0), tilt_y.unwrap_or(0));
+    let (altitude, azimuth) = (altitude.unwrap_or(PI / 2.0), azimuth.unwrap_or(0.0));
+    match (has_tilt, has_angles) {
+        (true, false) => {
+            let (altitude, azimuth) = angles_from_tilt(tilt_x, tilt_y);
+            (tilt_x, tilt_y, altitude, azimuth)
+        },
+        (false, true) => {
+            let (x, y) = if altitude == 0.0 {
+                // The pen lies on the surface.
+                let side = |part: f64| match part {
+                    part if part > 1e-9 => PI / 2.0,
+                    part if part < -1e-9 => -PI / 2.0,
+                    _ => 0.0,
+                };
+                (side(azimuth.cos()), side(azimuth.sin()))
+            } else {
+                let slope = altitude.tan();
+                (
+                    (azimuth.cos() / slope).atan(),
+                    (azimuth.sin() / slope).atan(),
+                )
+            };
+            let degrees = |angle: f64| (angle * 360.0 / TAU).round() as i32;
+            (degrees(x), degrees(y), altitude, azimuth)
+        },
+        _ => (tilt_x, tilt_y, altitude, azimuth),
+    }
+}
+
+fn angles_from_tilt(tilt_x: i32, tilt_y: i32) -> (f64, f64) {
+    use std::f64::consts::{PI, TAU};
+
+    let (x, y) = (
+        tilt_x as f64 * PI / 180.0,
+        tilt_y as f64 * PI / 180.0,
+    );
+    let azimuth = if tilt_x == 0 {
+        match tilt_y {
+            0 => 0.0,
+            1.. => PI / 2.0,
+            _ => 3.0 * PI / 2.0,
+        }
+    } else if tilt_y == 0 {
+        if tilt_x < 0 { PI } else { 0.0 }
+    } else if tilt_x.abs() == 90 || tilt_y.abs() == 90 {
+        0.0
+    } else {
+        let azimuth = y.tan().atan2(x.tan());
+        if azimuth < 0.0 { azimuth + TAU } else { azimuth }
+    };
+    let altitude = if tilt_x.abs() == 90 || tilt_y.abs() == 90 {
+        0.0
+    } else if tilt_x == 0 {
+        PI / 2.0 - y.abs()
+    } else if tilt_y == 0 {
+        PI / 2.0 - x.abs()
+    } else {
+        (1.0 / (x.tan().powi(2) + y.tan().powi(2)).sqrt()).atan()
+    };
+    (altitude, azimuth)
+}
+
 impl PointerEventMethods<crate::DomTypeHolder> for PointerEvent {
     /// <https://w3c.github.io/pointerevents/#dom-pointerevent-constructor>
     fn Constructor(
@@ -238,8 +316,14 @@ impl PointerEventMethods<crate::DomTypeHolder> for PointerEvent {
         let cancelable = EventCancelable::from(init.parent.parent.parent.parent.cancelable);
         let scroll_offset = window.scroll_offset(cx);
         let page_point = Point2D::new(
-            scroll_offset.x as i32 + init.parent.clientX,
-            scroll_offset.y as i32 + init.parent.clientY,
+            (scroll_offset.x as i32) as f64 + *init.parent.clientX,
+            (scroll_offset.y as i32) as f64 + *init.parent.clientY,
+        );
+        let (tilt_x, tilt_y, altitude_angle, azimuth_angle) = angles(
+            init.tiltX,
+            init.tiltY,
+            init.altitudeAngle.map(|angle| *angle),
+            init.azimuthAngle.map(|angle| *angle),
         );
         let event = PointerEvent::new_with_proto(
             cx,
@@ -250,8 +334,8 @@ impl PointerEventMethods<crate::DomTypeHolder> for PointerEvent {
             cancelable,
             init.parent.parent.parent.view.as_deref(),
             init.parent.parent.parent.detail,
-            Point2D::new(init.parent.screenX, init.parent.screenY),
-            Point2D::new(init.parent.clientX, init.parent.clientY),
+            Point2D::new(*init.parent.screenX, *init.parent.screenY),
+            Point2D::new(*init.parent.clientX, *init.parent.clientY),
             page_point,
             init.parent.parent.modifiers(),
             init.parent.button.into(),
@@ -259,15 +343,15 @@ impl PointerEventMethods<crate::DomTypeHolder> for PointerEvent {
             init.parent.relatedTarget.as_deref(),
             None,
             init.pointerId,
-            init.width,
-            init.height,
+            *init.width,
+            *init.height,
             *init.pressure,
             *init.tangentialPressure,
-            init.tiltX.unwrap_or_default(),
-            init.tiltY.unwrap_or_default(),
+            tilt_x,
+            tilt_y,
             init.twist,
-            *init.altitudeAngle.unwrap_or_default(),
-            *init.azimuthAngle.unwrap_or_default(),
+            altitude_angle,
+            azimuth_angle,
             init.pointerType.clone(),
             init.isPrimary,
             init.coalescedEvents.as_ref_slice(),
@@ -276,6 +360,7 @@ impl PointerEventMethods<crate::DomTypeHolder> for PointerEvent {
         event
             .mouseevent
             .set_movement((*init.parent.movementX, *init.parent.movementY));
+        event.persistent_device_id.set(init.persistentDeviceId);
         event
     }
 
@@ -285,13 +370,13 @@ impl PointerEventMethods<crate::DomTypeHolder> for PointerEvent {
     }
 
     /// <https://w3c.github.io/pointerevents/#dom-pointerevent-width>
-    fn Width(&self) -> i32 {
-        self.width.get()
+    fn Width(&self) -> Finite<f64> {
+        Finite::wrap(self.width.get())
     }
 
     /// <https://w3c.github.io/pointerevents/#dom-pointerevent-height>
-    fn Height(&self) -> i32 {
-        self.height.get()
+    fn Height(&self) -> Finite<f64> {
+        Finite::wrap(self.height.get())
     }
 
     /// <https://w3c.github.io/pointerevents/#dom-pointerevent-pressure>
@@ -332,6 +417,11 @@ impl PointerEventMethods<crate::DomTypeHolder> for PointerEvent {
     /// <https://w3c.github.io/pointerevents/#dom-pointerevent-pointertype>
     fn PointerType(&self) -> DOMString {
         self.pointer_type.borrow().clone().root()
+    }
+
+    /// <https://w3c.github.io/pointerevents/#dom-pointerevent-persistentdeviceid>
+    fn PersistentDeviceId(&self) -> i32 {
+        self.persistent_device_id.get()
     }
 
     /// <https://w3c.github.io/pointerevents/#dom-pointerevent-isprimary>

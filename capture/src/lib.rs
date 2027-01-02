@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 pub use mode::Wish;
 pub use picture::{Layout, Picture};
-pub use sound::{Effects, Played, Sound};
+pub use sound::{Effects, Played, RATE, Sound};
 
 #[cfg(target_os = "linux")]
 #[path = "linux/mod.rs"]

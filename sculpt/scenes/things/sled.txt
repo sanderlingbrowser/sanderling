@@ -1,0 +1,139 @@
+# A wooden sled with bent runners, steel below, and a rope.
+color ash #c48a4e gloss .35 surface wood
+color ash2 #b67b42 gloss .35 surface wood
+color dark #8d5a30 gloss .35 surface wood
+color steel #8f979d gloss .7 surface metal
+color rope #c9b184 surface cloth
+color red #a8322a gloss .4 surface paint
+part runnerl loose at 0 0 0
+  limb 0.175 0.016 -0.55 to 0.175 0.016 -0.484 size 0.0135 color ash
+  limb 0.175 0.016 -0.484 to 0.175 0.016 -0.418 size 0.0135 color ash
+  limb 0.175 0.016 -0.418 to 0.175 0.016 -0.3521 size 0.0135 color ash
+  limb 0.175 0.016 -0.3521 to 0.175 0.016 -0.2861 size 0.0135 color ash
+  limb 0.175 0.016 -0.2861 to 0.175 0.016 -0.2201 size 0.0135 color ash
+  limb 0.175 0.016 -0.2201 to 0.175 0.016 -0.1541 size 0.0135 color ash
+  limb 0.175 0.016 -0.1541 to 0.175 0.016 -0.0881 size 0.0135 color ash
+  limb 0.175 0.016 -0.0881 to 0.175 0.016 -0.0221 size 0.0135 color ash
+  limb 0.175 0.016 -0.0221 to 0.175 0.016 0.0438 size 0.0135 color ash
+  limb 0.175 0.016 0.0438 to 0.175 0.016 0.1098 size 0.0135 color ash
+  limb 0.175 0.016 0.1098 to 0.175 0.016 0.1758 size 0.0135 color ash
+  limb 0.175 0.016 0.1758 to 0.175 0.016 0.2418 size 0.0135 color ash
+  limb 0.175 0.016 0.2418 to 0.175 0.016 0.3078 size 0.0135 color ash
+  limb 0.175 0.016 0.3078 to 0.175 0.0166 0.3634 size 0.0135 color ash
+  limb 0.175 0.0166 0.3634 to 0.175 0.0248 0.3997 size 0.0135 color ash
+  limb 0.175 0.0248 0.3997 to 0.175 0.0419 0.4327 size 0.0135 color ash
+  limb 0.175 0.0419 0.4327 to 0.175 0.0668 0.4603 size 0.0135 color ash
+  limb 0.175 0.0668 0.4603 to 0.175 0.098 0.4806 size 0.0135 color ash
+  limb 0.175 0.098 0.4806 to 0.175 0.1333 0.4923 size 0.0135 color ash
+  limb 0.175 0.1333 0.4923 to 0.175 0.1704 0.4947 size 0.0135 color ash
+  limb 0.175 0.1704 0.4947 to 0.175 0.2069 0.4875 size 0.0135 color ash
+  limb 0.175 0.2069 0.4875 to 0.175 0.2404 0.4714 size 0.0135 color ash
+part steell loose at 0 0 0
+  limb 0.175 0.0045 -0.55 to 0.175 0.0045 -0.4605 size 0.006 color steel
+  limb 0.175 0.0045 -0.4605 to 0.175 0.0045 -0.371 size 0.006 color steel
+  limb 0.175 0.0045 -0.371 to 0.175 0.0045 -0.2815 size 0.006 color steel
+  limb 0.175 0.0045 -0.2815 to 0.175 0.0045 -0.1919 size 0.006 color steel
+  limb 0.175 0.0045 -0.1919 to 0.175 0.0045 -0.1024 size 0.006 color steel
+  limb 0.175 0.0045 -0.1024 to 0.175 0.0045 -0.0129 size 0.006 color steel
+  limb 0.175 0.0045 -0.0129 to 0.175 0.0045 0.0766 size 0.006 color steel
+  limb 0.175 0.0045 0.0766 to 0.175 0.0045 0.1661 size 0.006 color steel
+  limb 0.175 0.0045 0.1661 to 0.175 0.0045 0.2556 size 0.006 color steel
+  limb 0.175 0.0045 0.2556 to 0.175 0.0045 0.3452 size 0.006 color steel
+  limb 0.175 0.0045 0.3452 to 0.175 0.0123 0.397 size 0.006 color steel
+  limb 0.175 0.0123 0.397 to 0.175 0.0367 0.4411 size 0.006 color steel
+part legsl loose at 0 0 0
+  limb 0.175 0.025 -0.4 to 0.15 0.2 -0.4 size 0.0145 0.0125 flat round 0.003 color dark
+  limb 0.175 0.025 -0.08 to 0.15 0.2 -0.08 size 0.0145 0.0125 flat round 0.003 color dark
+  limb 0.175 0.025 0.24 to 0.15 0.2 0.24 size 0.0145 0.0125 flat round 0.003 color dark
+part runnerr loose at 0 0 0
+  limb -0.175 0.016 -0.55 to -0.175 0.016 -0.484 size 0.0135 color ash
+  limb -0.175 0.016 -0.484 to -0.175 0.016 -0.418 size 0.0135 color ash
+  limb -0.175 0.016 -0.418 to -0.175 0.016 -0.3521 size 0.0135 color ash
+  limb -0.175 0.016 -0.3521 to -0.175 0.016 -0.2861 size 0.0135 color ash
+  limb -0.175 0.016 -0.2861 to -0.175 0.016 -0.2201 size 0.0135 color ash
+  limb -0.175 0.016 -0.2201 to -0.175 0.016 -0.1541 size 0.0135 color ash
+  limb -0.175 0.016 -0.1541 to -0.175 0.016 -0.0881 size 0.0135 color ash
+  limb -0.175 0.016 -0.0881 to -0.175 0.016 -0.0221 size 0.0135 color ash
+  limb -0.175 0.016 -0.0221 to -0.175 0.016 0.0438 size 0.0135 color ash
+  limb -0.175 0.016 0.0438 to -0.175 0.016 0.1098 size 0.0135 color ash
+  limb -0.175 0.016 0.1098 to -0.175 0.016 0.1758 size 0.0135 color ash
+  limb -0.175 0.016 0.1758 to -0.175 0.016 0.2418 size 0.0135 color ash
+  limb -0.175 0.016 0.2418 to -0.175 0.016 0.3078 size 0.0135 color ash
+  limb -0.175 0.016 0.3078 to -0.175 0.0166 0.3634 size 0.0135 color ash
+  limb -0.175 0.0166 0.3634 to -0.175 0.0248 0.3997 size 0.0135 color ash
+  limb -0.175 0.0248 0.3997 to -0.175 0.0419 0.4327 size 0.0135 color ash
+  limb -0.175 0.0419 0.4327 to -0.175 0.0668 0.4603 size 0.0135 color ash
+  limb -0.175 0.0668 0.4603 to -0.175 0.098 0.4806 size 0.0135 color ash
+  limb -0.175 0.098 0.4806 to -0.175 0.1333 0.4923 size 0.0135 color ash
+  limb -0.175 0.1333 0.4923 to -0.175 0.1704 0.4947 size 0.0135 color ash
+  limb -0.175 0.1704 0.4947 to -0.175 0.2069 0.4875 size 0.0135 color ash
+  limb -0.175 0.2069 0.4875 to -0.175 0.2404 0.4714 size 0.0135 color ash
+part steelr loose at 0 0 0
+  limb -0.175 0.0045 -0.55 to -0.175 0.0045 -0.4605 size 0.006 color steel
+  limb -0.175 0.0045 -0.4605 to -0.175 0.0045 -0.371 size 0.006 color steel
+  limb -0.175 0.0045 -0.371 to -0.175 0.0045 -0.2815 size 0.006 color steel
+  limb -0.175 0.0045 -0.2815 to -0.175 0.0045 -0.1919 size 0.006 color steel
+  limb -0.175 0.0045 -0.1919 to -0.175 0.0045 -0.1024 size 0.006 color steel
+  limb -0.175 0.0045 -0.1024 to -0.175 0.0045 -0.0129 size 0.006 color steel
+  limb -0.175 0.0045 -0.0129 to -0.175 0.0045 0.0766 size 0.006 color steel
+  limb -0.175 0.0045 0.0766 to -0.175 0.0045 0.1661 size 0.006 color steel
+  limb -0.175 0.0045 0.1661 to -0.175 0.0045 0.2556 size 0.006 color steel
+  limb -0.175 0.0045 0.2556 to -0.175 0.0045 0.3452 size 0.006 color steel
+  limb -0.175 0.0045 0.3452 to -0.175 0.0123 0.397 size 0.006 color steel
+  limb -0.175 0.0123 0.397 to -0.175 0.0367 0.4411 size 0.006 color steel
+part legsr loose at 0 0 0
+  limb -0.175 0.025 -0.4 to -0.15 0.2 -0.4 size 0.0145 0.0125 flat round 0.003 color dark
+  limb -0.175 0.025 -0.08 to -0.15 0.2 -0.08 size 0.0145 0.0125 flat round 0.003 color dark
+  limb -0.175 0.025 0.24 to -0.15 0.2 0.24 size 0.0145 0.0125 flat round 0.003 color dark
+part bars loose at 0 0 0
+  box 0 0.205 -0.4 size 0.195 0.013 0.02 round 0.004 color dark
+  box 0 0.205 -0.08 size 0.195 0.013 0.02 round 0.004 color dark
+  box 0 0.205 0.24 size 0.195 0.013 0.02 round 0.004 color dark
+  limb -0.18 0.265 0.43 to 0.18 0.265 0.43 size 0.0125 color red
+part slats loose at 0 0 0
+  box -0.158 0.2277 -0.0695 size 0.0335 0.0095 0.47 round 0.006 color ash2
+  box -0.079 0.2279 -0.0688 size 0.0335 0.0095 0.5 round 0.006 color ash
+  box 0 0.2281 -0.0752 size 0.0335 0.0095 0.5 round 0.006 color ash2
+  box 0.079 0.2275 -0.066 size 0.0335 0.0095 0.5 round 0.006 color ash
+  box 0.158 0.2278 -0.0732 size 0.0335 0.0095 0.47 round 0.006 color ash2
+part screws loose at 0 0 0
+  ball -0.158 0.238 -0.4 size 0.006 0.003 0.006 color steel
+  ball -0.158 0.238 -0.08 size 0.006 0.003 0.006 color steel
+  ball -0.158 0.238 0.24 size 0.006 0.003 0.006 color steel
+  ball -0.079 0.238 -0.4 size 0.006 0.003 0.006 color steel
+  ball -0.079 0.238 -0.08 size 0.006 0.003 0.006 color steel
+  ball -0.079 0.238 0.24 size 0.006 0.003 0.006 color steel
+  ball 0 0.238 -0.4 size 0.006 0.003 0.006 color steel
+  ball 0 0.238 -0.08 size 0.006 0.003 0.006 color steel
+  ball 0 0.238 0.24 size 0.006 0.003 0.006 color steel
+  ball 0.079 0.238 -0.4 size 0.006 0.003 0.006 color steel
+  ball 0.079 0.238 -0.08 size 0.006 0.003 0.006 color steel
+  ball 0.079 0.238 0.24 size 0.006 0.003 0.006 color steel
+  ball 0.158 0.238 -0.4 size 0.006 0.003 0.006 color steel
+  ball 0.158 0.238 -0.08 size 0.006 0.003 0.006 color steel
+  ball 0.158 0.238 0.24 size 0.006 0.003 0.006 color steel
+part rope loose at 0 0 0
+  limb 0.175 0.262 0.44 to 0.1746 0.2188 0.5115 size 0.0065 color rope
+  limb 0.1746 0.2188 0.5115 to 0.1729 0.1756 0.5634 size 0.0065 color rope
+  limb 0.1729 0.1756 0.5634 to 0.1694 0.1325 0.6084 size 0.0065 color rope
+  limb 0.1694 0.1325 0.6084 to 0.1627 0.0893 0.6479 size 0.0065 color rope
+  limb 0.1627 0.0893 0.6479 to 0.1519 0.0461 0.6823 size 0.0065 color rope
+  limb 0.1519 0.0461 0.6823 to 0.136 0.012 0.7118 size 0.0065 color rope
+  limb 0.136 0.012 0.7118 to 0.1146 0.012 0.7361 size 0.0065 color rope
+  limb 0.1146 0.012 0.7361 to 0.088 0.012 0.7552 size 0.0065 color rope
+  limb 0.088 0.012 0.7552 to 0.0572 0.012 0.7689 size 0.0065 color rope
+  limb 0.0572 0.012 0.7689 to 0.0237 0.012 0.7772 size 0.0065 color rope
+  limb 0.0237 0.012 0.7772 to -0.0105 0.012 0.78 size 0.0065 color rope
+  limb -0.0105 0.012 0.78 to -0.0435 0.012 0.7772 size 0.0065 color rope
+  limb -0.0435 0.012 0.7772 to -0.0734 0.012 0.7689 size 0.0065 color rope
+  limb -0.0734 0.012 0.7689 to -0.0991 0.012 0.7552 size 0.0065 color rope
+  limb -0.0991 0.012 0.7552 to -0.1198 0.012 0.7361 size 0.0065 color rope
+  limb -0.1198 0.012 0.7361 to -0.1357 0.012 0.7118 size 0.0065 color rope
+  limb -0.1357 0.012 0.7118 to -0.1473 0.0461 0.6823 size 0.0065 color rope
+  limb -0.1473 0.0461 0.6823 to -0.1558 0.0893 0.6479 size 0.0065 color rope
+  limb -0.1558 0.0893 0.6479 to -0.1621 0.1325 0.6084 size 0.0065 color rope
+  limb -0.1621 0.1325 0.6084 to -0.1672 0.1756 0.5634 size 0.0065 color rope
+  limb -0.1672 0.1756 0.5634 to -0.1716 0.2188 0.5115 size 0.0065 color rope
+  limb -0.1716 0.2188 0.5115 to -0.175 0.262 0.44 size 0.0065 color rope
+  ball 0.175 0.262 0.44 size 0.014 color rope
+  ball -0.175 0.262 0.44 size 0.014 color rope

@@ -138,6 +138,22 @@ impl EagerPseudoStyles {
             .and_then(|p| p[pseudo.eager_index()].as_ref())
     }
 
+    /// Added for Sanderling: whether there is a style for a given eager pseudo.
+    pub fn has(&self, pseudo: &PseudoElement) -> bool {
+        self.get(pseudo).is_some()
+    }
+
+    /// Added for Sanderling: takes away the style for the eager pseudo.
+    pub fn remove(&mut self, pseudo: &PseudoElement) {
+        if self.has(pseudo) {
+            let arr = Arc::make_mut(self.0.as_mut().unwrap());
+            arr[pseudo.eager_index()] = None;
+            if arr.iter().all(Option::is_none) {
+                self.0 = None;
+            }
+        }
+    }
+
     /// Sets the style for the eager pseudo.
     pub fn set(&mut self, pseudo: &PseudoElement, value: Arc<ComputedValues>) {
         if self.0.is_none() {

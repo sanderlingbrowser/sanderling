@@ -11,6 +11,7 @@ use style::stylesheets::CssRules;
 use super::cssconditionrule::CSSConditionRule;
 use super::cssfunctionrule::CSSFunctionRule;
 use super::csslayerblockrule::CSSLayerBlockRule;
+use super::cssstartingstylerule::CSSStartingStyleRule;
 use super::cssrule::CSSRule;
 use super::cssrulelist::{CSSRuleList, RulesSource};
 use super::cssscoperule::CSSScopeRule;
@@ -49,6 +50,8 @@ impl CSSGroupingRule {
         self.rule_list.or_init(|| {
             let rules = if let Some(rule) = self.downcast::<CSSConditionRule>() {
                 rule.clone_rules()
+            } else if let Some(rule) = self.downcast::<CSSStartingStyleRule>() {
+                rule.clone_rules()
             } else if let Some(rule) = self.downcast::<CSSLayerBlockRule>() {
                 rule.clone_rules()
             } else if let Some(rule) = self.downcast::<CSSFunctionRule>() {
@@ -76,6 +79,12 @@ impl CSSGroupingRule {
 
     pub(crate) fn shared_lock(&self) -> &SharedRwLock {
         self.css_rule.shared_lock()
+    }
+
+    pub(super) fn deparent_children(&self) {
+        if let Some(rules) = self.rule_list.get() {
+            rules.deparent_all();
+        }
     }
 
     pub(crate) fn update_rules(

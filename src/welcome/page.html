@@ -9,29 +9,33 @@
 <body>
 <canvas id="scene" aria-hidden="true"></canvas>
 <canvas id="before" aria-hidden="true"></canvas>
+<div id="shade" aria-hidden="true"></div>
 <main>
-  <form id="ask">
-    <p class="hello">Welcome to Sanderling. One quick question, just this once.</p>
+  <form id="who">
+    <h1 class="line"><label for="name" id="hello"></label><span class="gap"><input id="name" aria-label="What should we call you?" maxlength="40" spellcheck="false" autocomplete="off" autofocus><span id="end" aria-hidden="true">.</span></span><button class="on" aria-label="Go on">→</button></h1>
+    <span id="ruler" aria-hidden="true"></span>
+    <div class="under"><button type="button" class="word" id="nameless">Skip</button></div>
+  </form>
+  <form id="ask" hidden>
     <h1><label for="words">What would make the web better for you?</label></h1>
-    <p class="lead">Say it in your own words, and your browser sets itself up to match.</p>
-    <div class="field">
-      <textarea id="words" rows="2" maxlength="400" spellcheck="false" autofocus placeholder="I read a lot at night and my eyes get tired"></textarea>
-      <button class="main" id="go">Set it up</button>
+    <div class="under">
+      <div class="field">
+        <textarea id="words" rows="1" maxlength="400" spellcheck="false" placeholder="I read a lot at night and my eyes get tired"></textarea>
+        <button class="on" aria-label="Go on">→</button>
+      </div>
+      <div id="examples"></div>
+      <p class="foot"><button type="button" class="word" id="skip">Skip</button><span>Your words stay on this computer.</span></p>
     </div>
-    <div id="examples"></div>
-    <p class="foot"><button type="button" class="plain" id="skip">Skip, just browse</button><span>Your words never leave this page.</span></p>
   </form>
   <section id="answer" hidden aria-labelledby="result">
     <h1 id="result" tabindex="-1"></h1>
-    <p id="said"><q></q> <button type="button" class="plain" id="again">Say it differently</button></p>
     <ul id="rows"></ul>
     <p id="missing"></p>
-    <div id="offers"></div>
-    <p id="already"></p>
-    <p class="end"><button type="button" class="main" id="done">Start browsing</button><span>That was the setup, and it won’t come back. You can change all of this in the settings.</span></p>
+    <p class="end"><button type="button" id="done">Open my first tab <span aria-hidden="true">→</span></button><button type="button" class="word" id="again">Say it differently</button><span id="offers"></span></p>
+    <p class="foot">This was the whole setup. The settings can change all of it.</p>
   </section>
 </main>
-<p id="meter" hidden><span id="takes"></span><button type="button" class="plain" id="pause">Pause scene</button></p>
+<button type="button" id="pause" title="Whether the scene moves" hidden>Pause</button>
 <p id="problem" role="alert"></p>
 <script src="/model.js"></script>
 <script src="/scene.js"></script>

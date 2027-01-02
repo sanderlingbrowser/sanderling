@@ -42,6 +42,7 @@ mod windows {
     mod design;
     pub mod font;
     pub mod font_list;
+    pub(crate) mod names;
 }
 
 #[cfg(all(

@@ -83,6 +83,13 @@ pub(crate) struct LayoutContext<'a> {
     /// Sanderling: whether some style makes an element a container for size queries.
     pub has_containers: AtomicBool,
 
+    /// Sanderling: whether some element has its contents left out until it is near.
+    pub has_skipped_contents: AtomicBool,
+
+    /// Sanderling: whether `content-visibility: auto` may leave out what can't be seen. Paper and
+    /// screen readers get everything.
+    pub may_skip_contents: bool,
+
     /// Sanderling: whether the size of the window has changed (or the screen).
     pub has_device_changed: bool,
 

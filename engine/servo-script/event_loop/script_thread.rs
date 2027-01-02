@@ -1662,6 +1662,12 @@ impl ScriptThread {
             // This would only slow it down. The end of that load schedules the next one.
             return;
         }
+        for (_, document) in self.documents.borrow().iter() {
+            // One that nobody sees yet comes here again when it is opened.
+            if !document.window().throttled() {
+                document.window().layout().paint_whole_page();
+            }
+        }
         let is_second_look = self.is_second_look.take();
         if self.would_collecting_stop_a_game() &&
             !self.is_settling.get() &&
@@ -2028,6 +2034,7 @@ impl ScriptThread {
             let resized = document.window().run_the_resize_steps(cx);
 
             // > 9. For each doc of docs, run the scroll steps for doc.
+            document.scroll_to_the_fragment_while_loading(cx, false);
             document.go_on_with_scrolls(cx);
             document.run_the_scroll_steps(cx);
 
@@ -2155,7 +2162,7 @@ impl ScriptThread {
         let running_animations = self.documents.borrow().iter().any(|(_, document)| {
             document.is_fully_active() &&
                 !document.window().throttled() &&
-                (document.animation_manager().running_animation_count() != 0 ||
+                (document.animation_manager().needs_next_frame() ||
                     document.has_active_request_animation_frame_callbacks())
         });
 
@@ -3816,6 +3823,15 @@ impl ScriptThread {
                     reply,
                 )
             },
+            WebDriverScriptCommand::GetComputedLabel(node_id, reply) => {
+                webdriver_handlers::handle_get_computed_label(
+                    cx,
+                    &documents,
+                    pipeline_id,
+                    node_id,
+                    reply,
+                )
+            },
             WebDriverScriptCommand::GetPageSource(reply) => {
                 webdriver_handlers::handle_get_page_source(cx, &documents, pipeline_id, reply)
             },
@@ -3986,6 +4002,8 @@ impl ScriptThread {
         let has_been_opened = webview_state.is_prepared.replace(is_prepared) && !is_prepared;
         if has_been_opened {
             prepared_work::end(new_state.id);
+            // It may have loaded long ago, and only the top of it is painted.
+            self.schedule_tidy_up_after_load();
         }
 
         if !theme_changed && !system_focus_changed && !has_been_opened {
@@ -4693,6 +4711,8 @@ impl ScriptThread {
                 window.as_global_scope().tear_down();
 
                 debug!("{pipeline_id}: Clearing JavaScript runtime");
+                // Added for Sanderling.
+                js::rust::forget_async_waits(cx, script_bindings::reflector::DomObject::reflector(window).get_jsobject());
                 window.clear_js_runtime();
             }
         }

@@ -21,11 +21,11 @@ use js::jsapi::{
     JSPROP_READONLY, JSPROP_RESOLVING, JSPropertySpec, JSString, JSTracer, ObjectOps,
     OnNewGlobalHookOption, SymbolCode, TrueHandleValue, Value, jsid,
 };
-use js::jsval::{JSVal, NullValue, PrivateValue};
+use js::jsval::{JSVal, NullValue, PrivateValue, StringValue, UndefinedValue};
 use js::realm::AutoRealm;
 use js::rust::wrappers2::{
     GetWellKnownSymbol, JS_AtomizeAndPinString, JS_DefineProperties, JS_DefineProperty3, JS_DefineProperty4,
-    JS_DefineProperty5, JS_DefinePropertyById5, JS_FireOnNewGlobalObject, JS_IterateCompartments,
+    JS_DefineProperty5, JS_DefinePropertyById2, JS_DefinePropertyById5, JS_FireOnNewGlobalObject, JS_IterateCompartments,
     JS_LinkConstructorAndPrototype, JS_NewFunction, JS_NewGlobalObject, JS_SetTrustedPrincipals,
     RUST_SYMBOL_TO_JSID,
 };
@@ -319,6 +319,33 @@ pub(crate) fn create_interface_prototype_object<D: DomTypes>(
                 JSPROP_READONLY as u32
             ))
         }
+    }
+}
+
+/// Added for Sanderling: gives a namespace object its `@@toStringTag`.
+///
+/// <https://webidl.spec.whatwg.org/#create-a-namespace-object>
+pub(crate) fn define_to_string_tag(
+    cx: &mut js::context::JSContext,
+    object: HandleObject,
+    name: &CStr,
+) {
+    unsafe {
+        let symbol = GetWellKnownSymbol(cx, SymbolCode::toStringTag);
+        assert!(!symbol.is_null());
+        rooted!(&in(cx) let mut id: jsid);
+        RUST_SYMBOL_TO_JSID(symbol, id.handle_mut());
+        rooted!(&in(cx) let mut value = UndefinedValue());
+        let string = JS_AtomizeAndPinString(cx, name.as_ptr());
+        assert!(!string.is_null());
+        value.set(StringValue(&*string));
+        assert!(JS_DefinePropertyById2(
+            cx,
+            object,
+            id.handle(),
+            value.handle(),
+            JSPROP_READONLY as u32
+        ));
     }
 }
 

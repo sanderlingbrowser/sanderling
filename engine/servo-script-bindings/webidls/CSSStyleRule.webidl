@@ -7,4 +7,6 @@
 interface CSSStyleRule : CSSGroupingRule {
   attribute DOMString selectorText;
   [SameObject, PutForwards=cssText] readonly attribute CSSStyleDeclaration style;
+  // https://drafts.css-houdini.org/css-typed-om-1/#declared-stylepropertymap-objects
+  [SameObject] readonly attribute StylePropertyMap styleMap;
 };

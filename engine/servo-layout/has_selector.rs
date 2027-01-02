@@ -22,20 +22,23 @@ use std::cell::Cell;
 use layout_api::{
     LayoutElement, LayoutNode, PendingRestyle, ReflowRequestRestyle, TrustedNodeAddress,
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use script::layout_dom::{ServoDangerousStyleElement, ServoLayoutElement, ServoLayoutNode};
 use selectors::Element as _;
+use selectors::attr::CaseSensitivity;
 use selectors::matching::ElementSelectorFlags;
 use style::Atom;
-use style::dom::{OpaqueNode, TElement};
+use style::dom::{OpaqueNode, TElement, TNode};
 use style::invalidation::element::element_wrapper::{ElementSnapshot, Snapshots};
 use style::invalidation::element::invalidation_map::TSStateForInvalidation;
 use style::invalidation::element::invalidator::{InvalidationResult, SiblingTraversalMap};
 use style::invalidation::element::relative_selector::{
     DomMutationOperation, RelativeSelectorInvalidator,
 };
-use style::selector_parser::SnapshotMap;
+use style::invalidation::element::restyle_hints::RestyleHint;
+use style::selector_parser::{Snapshot, SnapshotMap};
 use style::stylist::Stylist;
+use style::values::AtomIdent;
 use stylo_dom::ElementState;
 
 type Element<'dom> = ServoDangerousStyleElement<'dom>;
@@ -148,6 +151,108 @@ fn invalidate_neighbours(
     }
 }
 
+/// The states that a script has given to an element or taken from it.
+fn changed_custom_states(element: Element<'_>, snapshot: &Snapshot) -> Vec<AtomIdent> {
+    let mut changed = Vec::new();
+    if snapshot.has_custom_states() {
+        snapshot.each_custom_state(|state| changed.push(state.clone()));
+        element.each_custom_state(|state| {
+            match changed.iter().position(|old| old == state) {
+                Some(position) => drop(changed.swap_remove(position)),
+                None => changed.push(state.clone()),
+            }
+        });
+    }
+    changed
+}
+
+/// Handles an element that counts in an `:nth-child(2 of .shown)` now, or not any more: its
+/// siblings have other numbers then. `done` says for each parent whether all of its children are
+/// handled, which happens with the second change, so that many changes do not take the square of
+/// their number.
+fn invalidate_numbers(
+    stylist: &Stylist,
+    element: Element<'_>,
+    snapshots: &SnapshotMap,
+    done: &mut FxHashMap<OpaqueNode, bool>,
+) {
+    let parent = element.parent_element();
+    if parent.is_some_and(|parent| {
+        !parent.has_selector_flags(ElementSelectorFlags::HAS_SLOW_SELECTOR_NTH_OF)
+    }) {
+        return;
+    }
+    let around = element.as_node().parent_node().map(|node| node.opaque());
+    let was_handled = around.and_then(|around| done.get(&around).copied());
+    if was_handled == Some(true) {
+        return;
+    }
+    let Some(snapshot) = snapshots.get(&element) else {
+        return;
+    };
+    let changed_states = snapshot
+        .state()
+        .map(|state| state ^ element.state())
+        .unwrap_or(ElementState::empty());
+    let changed_custom_states = changed_custom_states(element, snapshot);
+    let counts = stylist.any_applicable_rule_data(element, |data| {
+        let mut counts = data.has_nth_of_state_dependency(changed_states) ||
+            changed_custom_states
+                .iter()
+                .any(|state| data.has_nth_of_custom_state_dependency(state));
+        if snapshot.id_changed() {
+            counts |= snapshot
+                .id_attr()
+                .into_iter()
+                .chain(element.id())
+                .any(|id| data.might_have_nth_of_id_dependency(id));
+        }
+        if snapshot.class_changed() {
+            snapshot.each_class(|class| {
+                counts |= data.might_have_nth_of_class_dependency(&class.0) &&
+                    !element.has_class(class, CaseSensitivity::CaseSensitive)
+            });
+            element.each_class(|class| {
+                counts |= data.might_have_nth_of_class_dependency(&class.0) &&
+                    !snapshot.has_class(class, CaseSensitivity::CaseSensitive)
+            });
+        }
+        snapshot.each_attr_changed(|name| {
+            counts |= data.might_have_nth_of_attribute_dependency(name);
+        });
+        counts
+    });
+    if !counts {
+        return;
+    }
+
+    let note = |sibling: Element<'_>| {
+        if let Some(mut data) = sibling.mutate_data() {
+            data.hint.insert(RestyleHint::restyle_subtree());
+        }
+    };
+    let mut next = Some(element);
+    while let Some(sibling) = next {
+        note(sibling);
+        next = sibling.next_sibling_element();
+    }
+    if let Some(around) = around {
+        done.insert(around, was_handled.is_some());
+    }
+    // Only numbers that are counted from the end change for those before it.
+    if was_handled.is_some() ||
+        parent.is_none_or(|parent| parent.has_selector_flags(ElementSelectorFlags::HAS_SLOW_SELECTOR))
+    {
+        let mut previous = element.prev_sibling_element();
+        while let Some(sibling) = previous {
+            note(sibling);
+            previous = sibling.prev_sibling_element();
+        }
+    }
+    AFFECTED.set(true);
+    mark_way_to(element);
+}
+
 /// Handles an element whose attributes or states have changed.
 fn invalidate_for_snapshot(stylist: &Stylist, element: Element<'_>, snapshots: &SnapshotMap) {
     let Some(snapshot) = snapshots.get(&element) else {
@@ -170,6 +275,7 @@ fn invalidate_for_snapshot(stylist: &Stylist, element: Element<'_>, snapshots: &
         });
     }
     let old_classes: Vec<Atom> = classes.iter().map(|class| class.0.clone()).collect();
+    let changed_custom_states = changed_custom_states(element, snapshot);
     let changed_states = snapshot
         .state()
         .map(|state| state ^ element.state())
@@ -217,6 +323,16 @@ fn invalidate_for_snapshot(stylist: &Stylist, element: Element<'_>, snapshots: &
                     collector.add_dependency(dependency, *element, scope);
                 }
             });
+            for state in &changed_custom_states {
+                for dependency in map
+                    .custom_state_affecting_selectors
+                    .get(state)
+                    .into_iter()
+                    .flatten()
+                {
+                    collector.add_dependency(dependency, *element, scope);
+                }
+            }
             if !changed_states.is_empty() {
                 map.state_affecting_selectors.lookup_with_additional(
                     *element,
@@ -362,8 +478,10 @@ pub(crate) fn invalidate_before_restyle(
         is_used_in_document || (element.containing_shadow().is_some() && is_used(stylist, element))
     };
 
+    let mut done = FxHashMap::default();
     for element in elements_with_snapshot {
         let element = unsafe { element.dangerous_style_element() };
+        invalidate_numbers(stylist, element, snapshots, &mut done);
         if is_used(element) {
             invalidate_for_snapshot(stylist, element, snapshots);
         }

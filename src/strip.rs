@@ -12,6 +12,7 @@ use winit::window::Theme;
 use crate::canvas::{Canvas, Color};
 use crate::capture_sign::{self, CaptureSign, dot_color};
 use crate::frame::FrameView;
+use crate::mood::{self, look::Look};
 use crate::profiles::About;
 use crate::tab_color::{self, TabColor};
 use crate::text::{Fonts, Line};
@@ -70,6 +71,8 @@ pub struct Colors {
     pub faint: Color,
     pub accent: Color,
     pub selection: Color,
+    /// Behind the active tab, where `front` is too close to `back` to be seen at a glance.
+    pub active: Option<Color>,
     /// Those that a double click gives to a tab.
     pub tabs: &'static [Color; tab_color::COUNT],
 }
@@ -88,6 +91,7 @@ const LIGHT: Colors = Colors {
     faint: Color::from_rgb8(0x5a, 0x5f, 0x69),
     accent: Color::from_rgb8(0xc0, 0x3c, 0x13),
     selection: Color::from_rgb8(0xf8, 0xc9, 0xb5),
+    active: None,
     tabs: &tab_color::LIGHT,
 };
 
@@ -101,6 +105,7 @@ const DARK: Colors = Colors {
     faint: Color::from_rgb8(0x9a, 0x9e, 0xa9),
     accent: Color::from_rgb8(0xff, 0x7a, 0x4a),
     selection: Color::from_rgb8(0x7a, 0x3a, 0x22),
+    active: Some(Color::from_rgb8(0xb0, 0x43, 0x1c)),
     tabs: &tab_color::DARK,
 };
 
@@ -115,15 +120,106 @@ const PRIVATE: Colors = Colors {
     faint: Color::from_rgb8(0xae, 0xa2, 0xca),
     accent: Color::from_rgb8(0xb7, 0x9c, 0xff),
     selection: Color::from_rgb8(0x5d, 0x43, 0x9c),
+    active: Some(Color::from_rgb8(0x74, 0x50, 0xcf)),
     tabs: &tab_color::DARK,
 };
 
 pub fn colors(theme: Theme) -> &'static Colors {
     match theme {
         _ if crate::private::is_private() => &PRIVATE,
-        Theme::Light => &LIGHT,
-        Theme::Dark => &DARK,
+        theme => match mood::colours() {
+            Some(colors) => &colors[usize::from(theme == Theme::Dark)],
+            None if theme == Theme::Light => &LIGHT,
+            None => &DARK,
+        },
     }
+}
+
+/// The light and the dark colours with the light of a scene on them.
+pub fn tinted(look: &Look) -> [Colors; 2] {
+    // The sky, and never so much as to become that of a private window.
+    let sky = mix(opaque(look.high()), opaque(look.low()), 0.45);
+    let tint = not_private(vivid(sky, 0.55));
+    let accent = not_private(vivid(mix(opaque(look.sun()), sky, 0.35), 0.75));
+    let colors = |base: &Colors, strength: f32| {
+        let tinted = |color: Color, part| mix(color, tint.with_alpha(color.components[3]), part * strength);
+        // A strong tint can take contrast away, then there is less of it.
+        let under = |color: Color, part: f32| {
+            let weaker = (0..10).map(|step| tinted(color, part * (1.0 - step as f32 / 10.0)));
+            let can_be_read = |back: &Color| contrast(base.faint, *back) > 4.6 && contrast(base.text, *back) > 7.0;
+            weaker.into_iter().find(can_be_read).unwrap_or(color)
+        };
+        let front = under(base.front, 0.35);
+        // Lighter or darker until it can be read.
+        let end = if light(front) > 0.3 { Color::BLACK } else { Color::WHITE };
+        let steps = (0..=20).map(|step| mix(accent, end, step as f32 / 20.0));
+        let accent = steps.into_iter().find(|accent| contrast(*accent, front) > 5.0).unwrap_or(base.accent);
+        // As bright as the title on it allows.
+        let active = base.active.map(|active| {
+            let steps = (0..=40).map(|step| mix(accent, Color::BLACK, step as f32 / 40.0));
+            let can_be_read = |back: &Color| contrast(base.text, *back) > 4.6;
+            steps.into_iter().find(can_be_read).unwrap_or(active)
+        });
+        // Less tint if the active tab would be too close to it.
+        let backs = (0..=10).map(|step| under(base.back, 1.0 - step as f32 / 10.0));
+        let stands_out = |back: &Color| active.is_none_or(|active| contrast(active, *back) > 2.8);
+        let back = backs.into_iter().find(stands_out).unwrap_or(base.back);
+        Colors {
+            back,
+            clear_back: tinted(base.clear_back, 1.0),
+            front,
+            field: under(base.field, 0.6),
+            hover: base.hover,
+            text: base.text,
+            faint: base.faint,
+            accent,
+            selection: mix(front, accent, 0.28),
+            active,
+            tabs: base.tabs,
+        }
+    };
+    [colors(&LIGHT, 0.22), colors(&DARK, 0.4)]
+}
+
+fn opaque([red, green, blue]: [f32; 3]) -> Color {
+    Color::new([red, green, blue, 1.0])
+}
+
+/// The same hue, and as strong as this.
+fn vivid(color: Color, strength: f32) -> Color {
+    let [red, green, blue, alpha] = color.components;
+    let (least, most) = (red.min(green).min(blue), red.max(green).max(blue));
+    let range = (most - least).max(0.001);
+    // A grey stays one.
+    let strength = strength * (range / 0.08).min(1.0);
+    let part = |part: f32| 0.75 * (1.0 - strength * (most - part) / range);
+    Color::new([part(red), part(green), part(blue), alpha])
+}
+
+/// Purple is the sign of private windows. It becomes blue, or pink.
+fn not_private(color: Color) -> Color {
+    let [red, green, blue, alpha] = color.components;
+    let is_purple = blue > green && red > green && red < blue * 1.15;
+    match is_purple {
+        true if red < blue * 0.85 => Color::new([green, (red + green) / 2.0, blue, alpha]),
+        true => Color::new([blue.max(red), green, (green + blue) / 2.0, alpha]),
+        false => color,
+    }
+}
+
+/// How light a colour is to the eye, as WCAG counts it.
+fn light(color: Color) -> f32 {
+    let [red, green, blue, _] = color.components.map(|part| match part {
+        part if part <= 0.04045 => part / 12.92,
+        part => ((part + 0.055) / 1.055).powf(2.4),
+    });
+    0.2126 * red + 0.7152 * green + 0.0722 * blue
+}
+
+/// From 1 to 21, as WCAG counts it.
+fn contrast(one: Color, two: Color) -> f32 {
+    let (one, two) = (light(one) + 0.05, light(two) + 0.05);
+    (one / two).max(two / one)
 }
 
 impl Colors {
@@ -161,6 +257,8 @@ pub enum Target {
     Star,
     /// Puts the film of the page into the small window, or back.
     Film,
+    /// Walks in the map of the page.
+    Map,
     /// Shows the story of the page as a book, or the page again.
     Reader,
     /// By its place on the bar.
@@ -351,6 +449,8 @@ pub struct View<'a> {
     pub is_bookmarked: Option<bool>,
     /// Whether the page's film is in the small window. None if it has no film.
     pub film: Option<bool>,
+    /// Whether the page shows a map that one can walk in.
+    pub has_map: bool,
     /// Whether this is the book. None if the page has no story.
     pub reader: Option<bool>,
     /// Where a bookmark goes if the mouse lets go of it now.
@@ -429,6 +529,7 @@ struct Parts<'a> {
     has_site: bool,
     has_star: bool,
     has_film: bool,
+    has_map: bool,
     has_reader: bool,
     bookmarks: Option<&'a BookmarksView>,
     /// How wide the button is that stops cameras and such.
@@ -454,6 +555,7 @@ struct Layout {
     site: Option<Rect>,
     star: Option<Rect>,
     film: Option<Rect>,
+    map: Option<Rect>,
     reader: Option<Rect>,
     update: Option<Rect>,
     focus: Option<Rect>,
@@ -576,6 +678,8 @@ impl Layout {
         let has_reader = parts.has_reader && address.width() > 140.0;
         let reader = Point::new(star.x - if has_star { STAR + 2.0 } else { 0.0 }, middle);
         let film = Point::new(reader.x - if has_reader { STAR + 2.0 } else { 0.0 }, middle);
+        let has_map = parts.has_map && address.width() > 200.0;
+        let map = Point::new(film.x - if has_film { STAR + 2.0 } else { 0.0 }, middle);
 
         let bar = Rect::new(0.0, height, width, height + BOOKMARKS_HEIGHT);
         let bookmark = |left: f64, width: f64| {
@@ -629,6 +733,7 @@ impl Layout {
             site: has_site.then(|| Rect::from_center_size(site, (STAR, STAR))),
             star: has_star.then(|| Rect::from_center_size(star, (STAR, STAR))),
             film: has_film.then(|| Rect::from_center_size(film, (STAR, STAR))),
+            map: has_map.then(|| Rect::from_center_size(map, (STAR, STAR))),
             reader: has_reader.then(|| Rect::from_center_size(reader, (STAR, STAR))),
             update,
             focus,
@@ -672,6 +777,7 @@ impl Layout {
         .chain(one(self.site, Target::Site))
         .chain(one(self.star, Target::Star))
         .chain(one(self.film, Target::Film))
+            .chain(one(self.map, Target::Map))
         .chain(one(self.reader, Target::Reader))
         .chain([
             (self.address, Target::Address),
@@ -726,6 +832,7 @@ impl Layout {
             Target::Site => self.site,
             Target::Star => self.star,
             Target::Film => self.film,
+            Target::Map => self.map,
             Target::Reader => self.reader,
             Target::Bookmark(index) => self.bookmarks.get(index).copied(),
             Target::MoreBookmarks => self.more,
@@ -740,7 +847,8 @@ impl Layout {
 
     fn text_area(&self) -> Rect {
         let right = self
-            .film
+            .map
+            .or(self.film)
             .or(self.reader)
             .or(self.star)
             .map_or(self.address.x1 - 12.0, |star| star.x0 - 4.0);
@@ -856,6 +964,9 @@ impl Strip {
             };
             if let Some(color) = look.back(view.tabs[*index].color, colors) {
                 canvas.fill(&rounded(*place, TAB_RADIUS, scale), color);
+            }
+            if let Some(color) = look.ring(view.tabs[*index].color, colors) {
+                draw_ring(canvas, *place, TAB_RADIUS, scale, color);
             }
             draw_tab(
                 canvas,
@@ -1057,6 +1168,13 @@ impl Strip {
             canvas.fill(&rounded(film, 0.5, scale), color);
         }
 
+        if let Some(place) = layout.map {
+            if view.hovered == Some(Target::Map) {
+                canvas.fill(&rounded(place, STAR / 2.0, scale), colors.hover);
+            }
+            draw_walker(canvas, colors, place.center(), scale);
+        }
+
         if let (Some(place), Some(is_reading)) = (layout.reader, view.reader) {
             if view.hovered == Some(Target::Reader) {
                 canvas.fill(&rounded(place, STAR / 2.0, scale), colors.hover);
@@ -1142,6 +1260,7 @@ impl View<'_> {
             has_site: self.site.is_some(),
             has_star: self.is_bookmarked.is_some(),
             has_film: self.film.is_some(),
+            has_map: self.has_map,
             has_reader: self.reader.is_some(),
             bookmarks: self.bookmarks,
             capture: self.capture.map(|sign| sign.button),
@@ -1176,7 +1295,7 @@ impl View<'_> {
             targets.insert(0, target);
         }
         let shown = |target| layout.area(target).map(|_| target);
-        targets.extend([Target::Film, Target::Reader, Target::Star, Target::Focus, Target::Update, Target::Shield, Target::Downloads].into_iter().filter_map(shown));
+        targets.extend([Target::Map, Target::Film, Target::Reader, Target::Star, Target::Focus, Target::Update, Target::Shield, Target::Downloads].into_iter().filter_map(shown));
         targets.extend((0..self.extensions.len()).map(Target::Extension));
         targets.extend(shown(Target::Profile));
         targets.push(Target::Menu);
@@ -1294,13 +1413,25 @@ impl TabLook {
         match self {
             Self {
                 is_active: true, ..
-            } => Some(colors.front),
+            } => Some(colors.active.unwrap_or(colors.front)),
             Self {
                 is_hovered: true, ..
             } => Some(colors.hover),
             _ => None,
         }
     }
+
+    /// The line around the active tab if it has a colour of its own, which others can have too.
+    pub fn ring(self, color: Option<TabColor>, colors: &Colors) -> Option<Color> {
+        (self.is_active && color.is_some() && colors.active.is_some()).then_some(colors.text)
+    }
+}
+
+/// Draws that line, inside of the tab's edge.
+pub fn draw_ring(canvas: &mut Canvas, place: Rect, radius: f64, scale: f64, color: Color) {
+    const WIDTH: f64 = 2.0;
+    let line = rounded(place.inset(-WIDTH / 2.0), radius - WIDTH / 2.0, scale);
+    canvas.stroke(&vello_cpu::kurbo::Shape::to_path(&line, 0.1), WIDTH * scale, color);
 }
 
 /// Draws what is on a tab.
@@ -1315,10 +1446,13 @@ pub fn draw_tab(
 ) {
     let is_active = look.is_active;
     let is_colored = tab.color.is_some();
+    // Signs in the accent colour would be lost on it.
+    let active_back = colors.active.filter(|_| is_active && !is_colored);
     if let Some(group) = &tab.group {
         // Not at the edges, where the tab is round.
         let line = Rect::new(place.x0 + 8.0, place.y1 - 3.0, place.x1 - 8.0, place.y1 - 1.0);
         let color = group.color.map_or(colors.faint, |color| color.of(colors.tabs));
+        let color = active_back.map_or(color, |_| mix(color, colors.text, 0.6));
         canvas.fill(&rounded(line, 1.0, scale), color);
     }
     let middle = place.center().y;
@@ -1334,7 +1468,7 @@ pub fn draw_tab(
         for dot in dots {
             let dot = Rect::from_center_size(dot, (3.0, 3.0));
             // The accent is too close to some of the colours.
-            let color = if is_colored { colors.text } else { colors.accent };
+            let color = if is_colored || active_back.is_some() { colors.text } else { colors.accent };
             canvas.fill(&rounded(dot, 1.5, scale), color);
         }
         text_left = icon.x1 + 8.0;
@@ -1355,7 +1489,8 @@ pub fn draw_tab(
     if tab.has_news && !tab.is_loading {
         let dot = Point::new(icon.center().x, icon.y1 + 4.0);
         let dot = Rect::from_center_size(dot, (4.0, 4.0));
-        canvas.fill(&rounded(dot, 2.0, scale), colors.accent);
+        let color = active_back.map_or(colors.accent, |_| colors.text);
+        canvas.fill(&rounded(dot, 2.0, scale), color);
     }
 
     if tab.is_capturing || tab.is_captured {
@@ -1366,10 +1501,11 @@ pub fn draw_tab(
             false => Point::new(place.x0 + 15.0, middle),
         };
         let dot = |size| rounded(Rect::from_center_size(center, (size, size)), size / 2.0, scale);
-        if has_icon {
-            // For telling it apart from any icon.
+        if has_icon || active_back.is_some() {
+            // For telling it apart from any icon, and from what is behind the active tab.
             canvas.fill(&dot(12.0), colors.front);
-        } else {
+        }
+        if !has_icon {
             text_left = place.x0 + 25.0;
         }
         canvas.fill(&dot(8.0), dot_color(colors.text));
@@ -1649,6 +1785,25 @@ fn draw_sliders(canvas: &mut Canvas, center: Point, scale: f64, color: Color) {
         let path = vello_cpu::kurbo::Shape::to_path(&circle, 0.1);
         canvas.stroke(&path, 1.4 * scale, color);
     }
+}
+
+/// Someone who walks.
+fn draw_walker(canvas: &mut Canvas, colors: &Colors, center: Point, scale: f64) {
+    let at = |x: f64, y: f64| Point::new((center.x + x) * scale, (center.y + y) * scale);
+    canvas.fill(&vello_cpu::kurbo::Shape::to_path(&Circle::new(at(0.8, -6.2), 1.8 * scale), 0.1), colors.accent);
+    let mut lines = BezPath::new();
+    // From one foot over the hip to the other, the back, and the arms.
+    for line in [
+        &[(-3.4, 7.0), (-1.4, 3.4), (-0.2, 1.0), (2.2, 3.2), (3.0, 7.0)][..],
+        &[(-0.2, 1.0), (0.4, -3.0)],
+        &[(-3.2, 0.2), (-2.4, -2.0), (0.4, -3.0), (2.0, -0.8), (4.0, -0.2)],
+    ] {
+        lines.move_to(at(line[0].0, line[0].1));
+        for (x, y) in &line[1..] {
+            lines.line_to(at(*x, *y));
+        }
+    }
+    canvas.stroke(&lines, 1.5 * scale, colors.accent);
 }
 
 /// An open book.
@@ -1950,22 +2105,33 @@ pub fn draw_avatar(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mood::look::Description;
 
-    /// How well a colour stands out from another, by the measure of the Web Content Accessibility
-    /// Guidelines.
-    fn contrast(one: Color, other: Color) -> f32 {
-        let light = |color: Color| {
-            let [red, green, blue, _] = color.components.map(|part| {
-                if part <= 0.04045 {
-                    part / 12.92
-                } else {
-                    ((part + 0.055) / 1.055).powf(2.4)
+    #[test]
+    fn every_scene_can_be_read() {
+        let hues = (0..360).step_by(15).map(|hue| {
+            let part = |shift: f32| (0.5 + 0.5 * (hue as f32 + shift).to_radians().cos()).clamp(0.0, 1.0);
+            [part(0.0), part(-120.0), part(120.0)]
+        });
+        for [red, green, blue] in hues.chain([[0.0; 3], [1.0; 3], [0.5; 3]]) {
+            for dim in [0.15, 0.5, 1.0] {
+                let code = [red, green, blue].map(|part| (part * dim * 255.0) as u8);
+                let code = format!("#{:02x}{:02x}{:02x}", code[0], code[1], code[2]);
+                let text = format!("sky {code} to {code}\nsun .5 .5 {code}");
+                for colors in tinted(&Description::read(&text).look) {
+                    for back in [colors.back, colors.front, colors.field] {
+                        assert!(contrast(colors.text, back) > 7.0, "text, {code}");
+                        assert!(contrast(colors.faint, back) > 4.5, "faint text, {code}");
+                    }
+                    assert!(contrast(colors.accent, colors.front) > 4.5, "accent, {code}");
+                    if let Some(active) = colors.active {
+                        assert!(contrast(colors.text, active) > 4.5, "title of the active tab, {code}");
+                        assert!(contrast(active, colors.back) > 2.5, "active tab, {code}");
+                    }
+                    assert!(contrast(colors.text, colors.selection) > 4.5, "selection, {code}");
                 }
-            });
-            0.2126 * red + 0.7152 * green + 0.0722 * blue + 0.05
-        };
-        let (one, other) = (light(one), light(other));
-        one.max(other) / one.min(other)
+            }
+        }
     }
 
     const ALL: [(&str, &Colors); 3] = [("light", &LIGHT), ("dark", &DARK), ("private", &PRIVATE)];
@@ -1999,6 +2165,22 @@ mod tests {
                 assert!(contrast >= 4.5, "{name}, {what}: {contrast}");
             }
         }
+    }
+
+    #[test]
+    fn active_tab_stands_out() {
+        let look = TabLook { is_active: true, is_hovered: false, is_close_hovered: false, has_letter: false };
+        for (name, colors) in [("dark", &DARK), ("private", &PRIVATE)] {
+            let back = look.back(None, colors).unwrap();
+            let (title, frame) = (contrast(colors.text, back), contrast(back, colors.back));
+            assert!(title >= 4.5, "{name}, title: {title}");
+            assert!(frame >= 3.0, "{name}, frame: {frame}");
+            // The sign that a page uses the camera has a ground of its own there.
+            let sign = contrast(dot_color(colors.text), colors.front);
+            assert!(sign >= 3.0, "{name}, sign of the camera: {sign}");
+            assert!(look.ring(TabColor::after(None), colors).is_some(), "{name}");
+        }
+        assert_eq!(look.back(None, &LIGHT), Some(LIGHT.front));
     }
 
     #[test]
@@ -2056,6 +2238,7 @@ mod tests {
                 has_site: true,
                 has_star: true,
                 has_film: true,
+                has_map: true,
                 has_reader: true,
                 bookmarks: Some(&bookmarks),
                 ..Parts::default()
@@ -2093,6 +2276,10 @@ mod tests {
             // With everything else there too, a narrow window has no room for both.
             let has_film = width > 500.0 || !has_focus;
             assert_eq!(layout.area(Target::Film).map(at), has_film.then_some(Target::Film));
+            assert!(layout.map.is_some() || width <= 500.0);
+            if let Some(map) = layout.map {
+                assert_eq!(at(map), Target::Map);
+            }
             assert_eq!(layout.area(Target::Tab(5)), None);
             assert_eq!(at(layout.new_tab.unwrap()), Target::NewTab);
             assert_eq!(at(layout.back), Target::Back);

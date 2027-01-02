@@ -1273,6 +1273,8 @@ impl InlineFormattingContextLayout<'_> {
         // when a soft wrap opportunity is defined by the boundary between two elements, the
         // `white-space` used is that of their nearest common ancestor.
         if inline_box_state.base.has_content.get() {
+            // Sanderling: so has the box around it.
+            self.current_inline_container_state().has_content.set(true);
             self.propagate_current_nesting_level_white_space_style();
         }
 
@@ -3671,6 +3673,11 @@ struct ContentSizesComputation<'layout_data> {
     ending_inline_pbm_stack: Vec<Au>,
     /// Stack of [`TextWrapMode`] of ongoing inline boxes.
     text_wrap_mode_stack: Vec<TextWrapMode>,
+    /// Sanderling: for each of them, whether it had any content yet.
+    has_content_stack: Vec<bool>,
+    /// Sanderling: the [`TextWrapMode`] that decides about a break before the next text, see
+    /// [`InlineFormattingContextLayout::text_wrap_mode`].
+    text_wrap_mode_before_text: TextWrapMode,
     /// Whether the inline content size depends on block constraints.
     depends_on_block_constraints: bool,
     /// Sanderling: for each `<ruby>` that we are in, how long the line was before the base that has
@@ -3730,6 +3737,7 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
 
                 self.text_wrap_mode_stack
                     .push(layout_style.style().slow_clone_text_wrap_mode());
+                self.has_content_stack.push(false);
                 if is_ruby(layout_style.style()) {
                     self.ruby_base_starts.push(self.max_content_so_far());
                 }
@@ -3742,6 +3750,9 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
                 self.commit_pending_opening_pbm_for_inline_boxes();
                 self.add_inline_size(length);
                 self.text_wrap_mode_stack.pop();
+                if self.has_content_stack.pop() == Some(true) {
+                    self.note_content();
+                }
             },
             InlineItem::TextRun(text_run) => {
                 let text_run = &*text_run.borrow();
@@ -3762,6 +3773,7 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
                             self.process_text_segment(&parent_style, segment)
                         },
                     }
+                    self.note_content();
                 }
             },
             InlineItem::Atomic(atomic, ..)
@@ -3792,6 +3804,7 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
                 self.commit_pending_whitespace();
                 let outer = self.outer_inline_content_sizes_of_float_or_atomic(&atomic.borrow());
                 self.current_line += outer;
+                self.note_content();
 
                 if can_wrap &&
                     !inline_formatting_context
@@ -3846,6 +3859,8 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
             .is_some_and(|start| *start < self.max_content_so_far());
         let can_wrap = style_text.text_wrap_mode == TextWrapMode::Wrap && !is_in_ruby_base;
         let can_wrap_inside = can_wrap && self.ruby_base_starts.is_empty();
+        let can_wrap_before =
+            self.text_wrap_mode_before_text == TextWrapMode::Wrap && !is_in_ruby_base;
         let can_break_anywhere = can_wrap_inside &&
             (style_text.overflow_wrap == OverflowWrap::Anywhere ||
                 style_text.word_break == WordBreak::BreakWord);
@@ -3874,7 +3889,8 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
         for (run_index, run) in segment.runs.iter().enumerate() {
             // Break before each unbreakable run in this TextRun, except the first unless the
             // linebreaker was set to break before the first run.
-            if (can_wrap_inside && run_index != 0) || (can_wrap && run_index == 0 && break_at_start)
+            if (can_wrap_inside && run_index != 0) ||
+                (can_wrap_before && run_index == 0 && break_at_start)
             {
                 self.line_break_opportunity();
             }
@@ -4040,6 +4056,14 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
         self.paragraph.union_assign(&end_floats);
     }
 
+    /// Sanderling: there was some content at the current level.
+    fn note_content(&mut self) {
+        if let Some(has_content) = self.has_content_stack.last_mut() {
+            *has_content = true;
+        }
+        self.text_wrap_mode_before_text = *self.text_wrap_mode();
+    }
+
     fn text_wrap_mode(&self) -> &TextWrapMode {
         self.text_wrap_mode_stack
             .last()
@@ -4065,6 +4089,8 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
             had_content_yet_for_max_content: false,
             ending_inline_pbm_stack: Vec::new(),
             text_wrap_mode_stack: Vec::new(),
+            has_content_stack: Vec::new(),
+            text_wrap_mode_before_text: *constraint_space.style.get_text_wrap_mode(),
             depends_on_block_constraints: false,
             ruby_base_starts: Vec::new(),
         }

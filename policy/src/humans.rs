@@ -90,6 +90,11 @@ fn split(wish: &str) -> Vec<Word> {
     words
 }
 
+/// Whether the wish names an animal, a robot or the like, so that a figure of it is hardly a human.
+pub fn names_creature(wish: &str) -> bool {
+    split(wish).iter().any(|word| knows(CREATURE, &word.text))
+}
+
 /// The wish with animals in place of humans and in all roles, and whether there was a human.
 pub(crate) fn animals(wish: &str) -> (String, bool) {
     let words = split(wish);

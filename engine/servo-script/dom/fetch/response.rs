@@ -515,6 +515,14 @@ impl Response {
         self.status.borrow_mut().clone_from(status);
     }
 
+    /// Added for Sanderling.
+    pub(crate) fn leave_out_null_body(&self, is_head: bool) {
+        let code = self.status.borrow().try_code().map(|code| code.as_u16());
+        if is_head || code.is_some_and(is_null_body_status) {
+            self.set_body_stream(None);
+        }
+    }
+
     pub(crate) fn set_final_url(&self, final_url: ServoUrl) {
         *self.url.borrow_mut() = Some(final_url);
     }

@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>loading</title>
+<style>
+  #menu, dialog, #box, #plain {
+    transition: opacity 300ms linear, display 300ms allow-discrete, overlay 300ms allow-discrete;
+  }
+  #menu, dialog, #box { opacity: 0; }
+  #menu:popover-open, dialog[open], #box.on { opacity: 1; }
+  @starting-style {
+    #menu:popover-open, dialog[open], #box.on { opacity: 0; }
+  }
+  dialog::backdrop { background: rgb(0 0 0 / 0); transition: background 300ms linear; }
+  dialog[open]::backdrop { background: rgb(0 0 0); }
+  @starting-style { dialog[open]::backdrop { background: rgb(0 0 0 / 0); } }
+  #box { display: none; } #box.on { display: block; }
+  #plain { transition-property: opacity; }
+  @keyframes move { from { margin-left: 0 } to { margin-left: 100px } }
+  #mover { animation: move 100s linear; }
+  #none::before { color: red; }
+</style>
+<style>@import url("data:text/css,%23imported{color:rgb(1,2,3)}") supports(display: block);</style>
+<div id="menu" popover>Menu</div>
+<dialog>Dialog</dialog>
+<div id="box">Box</div>
+<div id="plain">Plain</div>
+<div id="mover">Mover</div>
+<div id="none">None</div>
+<div id="imported">Imported</div>
+<script>
+  const faults = [];
+  const check = (what, is, wanted) => {
+    if (is !== wanted) faults.push(`${what}: ${is}, not ${wanted}`);
+  };
+  const style = (element, pseudo) => getComputedStyle(element, pseudo);
+  const frame = () => new Promise(requestAnimationFrame);
+  const ended = (element) => Promise.allSettled(
+    element.getAnimations({ subtree: true }).map((animation) => animation.finished));
+
+  // Shown from a hidden state, and hidden again only when the fade is over.
+  async function comesAndGoes(name, element, show, hide, inTopLayer) {
+    show();
+    check(`${name} starts clear`, Number(style(element).opacity) < 0.5, true);
+    check(`${name} is animated`, element.getAnimations().length > 0, true);
+    await ended(element);
+    check(`${name} is there`, style(element).opacity, "1");
+    if (inTopLayer) check(`${name} on top`, style(element).overlay, "auto");
+    hide();
+    check(`${name} stays while it fades`, style(element).display, "block");
+    if (inTopLayer) check(`${name} stays on top`, style(element).overlay, "auto");
+    await frame();
+    await frame();
+    check(`${name} still fades`, style(element).display, "block");
+    await ended(element);
+    await frame();
+    check(`${name} is gone`, style(element).display, "none");
+    if (inTopLayer) check(`${name} no longer on top`, style(element).overlay, "none");
+  }
+
+  addEventListener("load", async () => {
+    try {
+      const dialog = document.querySelector("dialog");
+      await comesAndGoes("box", box, () => box.className = "on", () => box.className = "");
+      await comesAndGoes("menu", menu, () => menu.showPopover(), () => menu.hidePopover(), true);
+      await comesAndGoes("dialog", dialog, () => dialog.showModal(), () => dialog.close(), true);
+      dialog.showModal();
+      check("backdrop starts clear",
+        style(dialog, "::backdrop").backgroundColor !== "rgb(0, 0, 0)", true);
+      await ended(dialog);
+      check("backdrop is there", style(dialog, "::backdrop").backgroundColor, "rgb(0, 0, 0)");
+      dialog.close();
+
+      // Without a transition of display, a box goes at once.
+      plain.style.display = "none";
+      check("plain is gone", style(plain).display, "none");
+      check("plain is still", plain.getAnimations().length, 0);
+
+      // No page may put a box on top by itself.
+      plain.style.cssText = "overlay: auto";
+      check("overlay of a page", style(plain).overlay, "none");
+
+      // What a script says of an animation counts more than the stylesheet.
+      const [animation] = mover.getAnimations();
+      animation.pause();
+      mover.style.animationPlayState = "paused";
+      style(mover).marginLeft;
+      mover.style.animationPlayState = "running";
+      check("paused by a script", animation.playState, "paused");
+      animation.effect.updateTiming({ duration: 5000 });
+      mover.style.animationDuration = "7s";
+      check("duration of a script", animation.effect.getTiming().duration, 5000);
+
+      // A pseudo-element without a box has a style all the same.
+      check("before without content", style(none, "::before").color, "rgb(255, 0, 0)");
+
+      const rule = document.styleSheets[1].cssRules[0];
+      check("imported", style(imported).color, "rgb(1, 2, 3)");
+      check("condition", rule.supportsText, "display: block");
+      check("owner", rule.styleSheet.ownerRule, rule);
+      check("parent", rule.styleSheet.parentStyleSheet, document.styleSheets[1]);
+      rule.styleSheet.insertRule("#imported { color: rgb(4, 5, 6) }", 1);
+      check("changed", style(imported).color, "rgb(4, 5, 6)");
+      const before = document.styleSheets.length;
+      const adopted = new CSSStyleSheet();
+      document.adoptedStyleSheets = [adopted];
+      check("adopted", document.styleSheets.length, before);
+    } catch (error) {
+      faults.push(String(error));
+    }
+    document.title = faults.join("; ") || "entry and exit ready";
+  });
+</script>

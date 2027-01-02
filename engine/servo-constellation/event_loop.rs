@@ -16,7 +16,7 @@ use std::sync::atomic::Ordering;
 
 use background_hang_monitor_api::{BackgroundHangMonitorControlMsg, HangAlert};
 #[cfg(feature = "multiprocess")]
-use embedder_traits::{HAS_PUSH, IS_AUTOMATED, REDUCES_MOTION, SKIPS_ANIMATIONS};
+use embedder_traits::{HAS_PUSH, IS_AUTOMATED, REDUCES_MOTION, SKIPS_ANIMATIONS, TOUCH_POINTS};
 use embedder_traits::ScriptToEmbedderChan;
 use embedder_traits::{debugging, remote_page_filter};
 #[cfg(feature = "multiprocess")]
@@ -36,7 +36,7 @@ use servo_config::opts;
 use servo_config::opts::Opts;
 #[cfg(feature = "multiprocess")]
 use servo_config::prefs::{self, Preferences};
-use servo_constellation_traits::{LoadData, LoadOrigin};
+use servo_constellation_traits::{LoadData, LoadOrigin, ProcessOwner};
 use servo_url::{ImmutableOrigin, ServoUrl};
 
 use crate::Constellation;
@@ -262,11 +262,12 @@ impl EventLoop {
                 style_settings: StyleSettings::current(),
                 is_automated: IS_AUTOMATED.load(Ordering::Relaxed),
                 reduces_motion: REDUCES_MOTION.load(Ordering::Relaxed),
+                touch_points: TOUCH_POINTS.load(Ordering::Relaxed),
                 skips_animations: SKIPS_ANIMATIONS.load(Ordering::Relaxed),
                 has_push: HAS_PUSH.load(Ordering::Relaxed),
                 broken_image_icon_data: constellation.broken_image_icon_data.clone(),
                 media_host: sanderling_media::Host::new(
-                    Some(crate::sandboxing::start_decoders),
+                    Some(Box::new(move || crate::sandboxing::start_decoders(id))),
                     media_pages.clone(),
                 ),
                 page_filter: remote_page_filter::answer(webviews.clone()),
@@ -306,6 +307,11 @@ impl EventLoop {
         if let Some(rights) = &self.rights {
             rights.note_webview(webview);
         }
+    }
+
+    /// Sanderling: whose pages its process has.
+    pub(crate) fn owner(&self) -> ProcessOwner {
+        self.rights.as_ref().map_or(ProcessOwner::Nobody, Rights::owner)
     }
 
     /// Sanderling: whether a process that has no pages yet can be for this address.
@@ -525,6 +531,8 @@ pub struct NewScriptEventLoopProcessInfo {
     pub is_automated: bool,
     /// Sanderling: [`REDUCES_MOTION`] in the browser.
     pub reduces_motion: bool,
+    /// Sanderling: [`TOUCH_POINTS`] in the browser.
+    pub touch_points: u8,
     /// The broken image icon data that is used to create an image to show in place of broken images.
     pub broken_image_icon_data: ResourceBytes,
     /// Sanderling: the process has no decoders and no device for sound.

@@ -31,21 +31,68 @@ pub(crate) mod csspropertyrule;
 pub(crate) mod cssrule;
 pub(crate) mod cssrulelist;
 pub(crate) mod cssscoperule;
+pub(crate) mod cssstartingstylerule;
 pub(crate) mod cssstyledeclaration;
 pub(crate) mod cssstylerule;
 pub(crate) mod cssstylesheet;
 pub(crate) mod cssstylevalue;
 pub(crate) mod csssupportsrule;
+pub(crate) mod csstransformvalue;
 pub(crate) mod cssunitvalue;
+pub(crate) mod cssunparsedvalue;
 pub(crate) mod cssunsupportedrule;
 pub(crate) mod fontface;
 pub(crate) mod fontfaceset;
 pub(crate) mod fontfacesetloadevent;
+pub(crate) mod stylepropertymap;
 pub(crate) mod stylepropertymapreadonly;
 pub(crate) mod styleblock;
 pub(crate) mod stylesheet;
 pub(crate) mod stylesheetcontentscache;
 pub(crate) mod stylesheetlist;
+pub(crate) mod typed_numeric;
 
 pub(crate) use self::css::CSS;
 pub(crate) mod cssviewtransitionrule;
+
+/// Sanderling: the generated bindings look for every interface in a module of its name.
+macro_rules! interface_modules(
+    ( $($module:ident: $($name:ident $interface:ident,)*;)* ) => (
+        $($(
+            pub(crate) mod $name {
+                pub(crate) use super::$module::$interface;
+            }
+        )*)*
+    );
+);
+
+interface_modules!(
+    cssnumericvalue:
+        cssmathclamp CSSMathClamp,
+        cssmathinvert CSSMathInvert,
+        cssmathmax CSSMathMax,
+        cssmathmin CSSMathMin,
+        cssmathnegate CSSMathNegate,
+        cssmathproduct CSSMathProduct,
+        cssmathsum CSSMathSum,
+        cssmathvalue CSSMathValue,
+        cssnumericarray CSSNumericArray,
+    ;
+    cssstylevalue:
+        cssimagevalue CSSImageValue,
+    ;
+    cssunparsedvalue:
+        cssvariablereferencevalue CSSVariableReferenceValue,
+    ;
+    csstransformvalue:
+        cssmatrixcomponent CSSMatrixComponent,
+        cssperspective CSSPerspective,
+        cssrotate CSSRotate,
+        cssscale CSSScale,
+        cssskew CSSSkew,
+        cssskewx CSSSkewX,
+        cssskewy CSSSkewY,
+        csstransformcomponent CSSTransformComponent,
+        csstranslate CSSTranslate,
+    ;
+);
