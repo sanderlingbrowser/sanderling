@@ -1,0 +1,14 @@
+name: Build PR 9 current main with only filter and JIT priority changes
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/build-pr9-lean33.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '33'
+      revision: ddf2c5d2e6380f39015d486edf8385bf5bd2f853
+      artifact: linux-pr9-lean33
