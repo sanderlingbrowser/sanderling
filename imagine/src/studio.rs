@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use sanderling_policy::{Kind, No, Use, cast, check, refuse};
+use sanderling_policy::{HUMANS, Kind, No, Use, cast, check, names_creature, refuse};
 
 use crate::files::{Fetch, Files, size};
 use crate::{Figure, Imagination, Trouble};
@@ -17,6 +17,9 @@ use crate::{Figure, Imagination, Trouble};
 const KEEP: Duration = Duration::from_secs(45);
 /// So much has to be free before they are opened. Without any left, the whole browser would end.
 const ROOM: u64 = 1500 << 20;
+/// When the wish names an animal, only what is clearly a human is refused, see
+/// [`Imagination::figure`]. A dog in a uniform can look a bit like one.
+const CREATURE: f32 = 3.0;
 /// More wishes than this cannot wait.
 const MOST_ORDERS: usize = 8;
 const MOST_FIGURES: u32 = 6;
@@ -71,6 +74,8 @@ struct Job {
     wish: String,
     /// The same with animals in the parts of humans.
     drawn: String,
+    /// See [`Imagination::figure`].
+    most_human: f32,
     seed: u64,
     count: u32,
     made: Mutex<Made>,
@@ -143,7 +148,7 @@ impl Studio {
         match inner.download {
             Some((done, _)) => State::Downloading { done, total: size() },
             None if self.0.files.are_there() => State::Ready,
-            None => State::Missing { bytes: size(), trouble: inner.trouble.clone() },
+            None => State::Missing { bytes: self.0.files.missing(), trouble: inner.trouble.clone() },
         }
     }
 
@@ -209,9 +214,15 @@ impl Studio {
         if !self.0.files.are_there() {
             return Err("The models are not there yet.".into());
         }
+        let drawn = cast(wish, used);
+        let most_human = match used {
+            Use::Avatar if !HUMANS => if names_creature(&drawn) { CREATURE } else { 0.0 },
+            _ => f32::INFINITY,
+        };
         let job = Arc::new(Job {
             wish: wish.to_string(),
-            drawn: cast(wish, used),
+            drawn,
+            most_human,
             seed,
             count: count.clamp(1, MOST_FIGURES),
             made: Mutex::default(),
@@ -296,7 +307,8 @@ fn work(shared: &Shared) {
 fn fulfil(shared: &Shared, models: &Imagination, job: &Job) -> Option<Trouble> {
     let mut trouble = None;
     for i in 0..job.count as u64 {
-        let made = models.figure(&job.drawn, job.seed.wrapping_add(i), &job.stop, |progress| {
+        let seed = job.seed.wrapping_add(i);
+        let made = models.figure(&job.drawn, seed, job.most_human, &job.stop, |progress| {
             lock(&job.made).progress = progress;
             (shared.changed)();
         });

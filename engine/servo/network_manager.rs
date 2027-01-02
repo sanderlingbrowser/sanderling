@@ -63,6 +63,16 @@ impl Downloader {
         self.fetch(Self::request(url), limit, &|_| true)
     }
 
+    /// The same, but gives up once nothing has come for a while, or it takes far too long.
+    pub fn get_or_give_up(&self, url: Url, limit: usize) -> Option<Vec<u8>> {
+        self.fetch_within(Self::request(url), limit, Some(Self::PATIENCE), &|_| true)
+    }
+
+    const PATIENCE: Patience = Patience {
+        between: Duration::from_secs(30),
+        whole: Duration::from_secs(300),
+    };
+
     /// The same, and says each time something has come how many bytes there are. It ends once
     /// `progress` returns false.
     pub fn get_with_progress(
@@ -72,6 +82,20 @@ impl Downloader {
         progress: &dyn Fn(usize) -> bool,
     ) -> Option<Vec<u8>> {
         self.fetch(Self::request(url), limit, progress)
+    }
+
+    /// Waits for a file that a page has loaded before, asked for as the page did, except that no
+    /// cookies go along. What the cache has of it is not asked for again.
+    pub fn get_again(&self, url: Url, page: &Url, limit: usize) -> Option<Vec<u8>> {
+        let page = ServoUrl::parse(&page.origin().ascii_serialization()).ok()?;
+        let mut request = Self::request(url)
+            .cache_mode(CacheMode::ForceCache)
+            .origin(page.origin());
+        request.referrer = Referrer::ReferrerUrl(page);
+        request.headers.remove(header::USER_AGENT);
+        // So the rules for pages hold for it, such as those for the local network.
+        request.is_browsers_own = false;
+        self.fetch_within(request, limit, Some(Self::PATIENCE), &|_| true)
     }
 
     /// Posts this JSON, and waits until the server has it. Returns whether it has taken it.
@@ -162,6 +186,16 @@ impl Downloader {
         limit: usize,
         progress: &dyn Fn(usize) -> bool,
     ) -> Option<Vec<u8>> {
+        self.fetch_within(request, limit, None, progress)
+    }
+
+    fn fetch_within(
+        &self,
+        request: RequestBuilder,
+        limit: usize,
+        patience: Option<Patience>,
+        progress: &dyn Fn(usize) -> bool,
+    ) -> Option<Vec<u8>> {
         let id = request.id;
         let (sender, receiver) = std::sync::mpsc::channel();
         fetch_async(
@@ -172,23 +206,27 @@ impl Downloader {
                 let _ = sender.send(message);
             }),
         );
+        let start = Instant::now();
+        let next = || match patience {
+            Some(patience) => {
+                let left = patience.whole.checked_sub(start.elapsed())?;
+                receiver.recv_timeout(left.min(patience.between)).ok()
+            },
+            None => receiver.recv().ok(),
+        };
         let mut body = Vec::new();
-        while let Ok(message) = receiver.recv() {
+        while let Some(message) = next() {
             match message {
                 FetchResponseMsg::ProcessResponse(_, response) => {
                     let metadata = response.ok()?.metadata().clone();
                     if !metadata.status.is_success() {
-                        return None;
+                        break;
                     }
                 },
                 FetchResponseMsg::ProcessResponseChunk(_, chunk) => {
                     body.extend_from_slice(&chunk);
-                    if body.len() > limit {
-                        return None;
-                    }
-                    if !progress(body.len()) {
-                        cancel_and_forget_async_fetch(vec![id], &self.0.core_thread);
-                        return None;
+                    if body.len() > limit || !progress(body.len()) {
+                        break;
                     }
                 },
                 FetchResponseMsg::ProcessResponseEOF(_, result, _) => {
@@ -197,8 +235,18 @@ impl Downloader {
                 _ => {},
             }
         }
+        // Nobody waits for the rest.
+        cancel_and_forget_async_fetch(vec![id], &self.0.core_thread);
         None
     }
+}
+
+/// How long to wait for a file.
+#[derive(Clone, Copy)]
+struct Patience {
+    /// For each next piece of it.
+    between: Duration,
+    whole: Duration,
 }
 
 /// Sanderling: a WebSocket of the browser itself. Dropping it closes the connection.

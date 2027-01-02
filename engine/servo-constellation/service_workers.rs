@@ -150,6 +150,8 @@ struct Worker {
     /// What an update is compared with.
     hashes: HashMap<ServoUrl, u64>,
     handles_fetch: bool,
+    /// See [`StoredScript::is_from_internet`].
+    is_from_internet: bool,
     skips_waiting: bool,
     /// Until when it is left out.
     is_bad_until: Option<Instant>,
@@ -179,6 +181,7 @@ impl Worker {
             handles_fetch: self.handles_fetch,
             policies: tables::WireHeaders::new(&self.policies).0,
             hashes: hashes.map(|(url, hash)| (url.to_string(), *hash)).collect(),
+            is_from_internet: self.is_from_internet,
         }
     }
 }
@@ -582,6 +585,7 @@ impl ServiceWorkers {
             worker: worker.id,
             scope: registration.scope.clone(),
             handles_fetch: worker.handles_fetch,
+            is_from_internet: worker.is_from_internet,
             preload: registration.has_preload.then(|| registration.preload_header.clone()),
         })
     }
@@ -665,6 +669,7 @@ impl ServiceWorkers {
                 policies: tables::WireHeaders(saved.policies).to_map(),
                 hashes: hashes.collect::<Option<_>>()?,
                 handles_fetch: saved.handles_fetch,
+                is_from_internet: saved.is_from_internet,
                 skips_waiting: false,
                 is_bad_until: None,
             };
@@ -760,6 +765,7 @@ impl ServiceWorkers {
                 place: registration.place.clone(),
                 scripts: worker.scripts.clone(),
                 may_be_cached: self.may_be_cached(registration, false),
+                is_from_internet: worker.is_from_internet,
             },
         );
         event_loop.add_worker(pipeline);
@@ -1222,6 +1228,15 @@ impl ServiceWorkers {
                 (next_number(), question, *hash)
             })
             .collect();
+        // One from before this was kept, or one that came from the local network at first.
+        let same = same.id;
+        if script.is_from_internet &&
+            let Some(same) = self.workers.get_mut(&same) &&
+            !std::mem::replace(&mut same.is_from_internet, true)
+        {
+            self.save(id);
+            self.note_active(&key.0);
+        }
         if imports.is_empty() {
             return self.is_up_to_date(world, key, id);
         }
@@ -1256,6 +1271,7 @@ impl ServiceWorkers {
             kind,
             state: ServiceWorkerState::Parsed,
             policies: policies_of(&script.headers.to_map()),
+            is_from_internet: script.is_from_internet,
             scripts: Arc::new(Mutex::new(Scripts {
                 is_installing: true,
                 by_url: HashMap::from([(script.url.clone(), Arc::new(script))]),

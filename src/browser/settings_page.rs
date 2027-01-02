@@ -17,6 +17,7 @@ use winit::event_loop::ActiveEventLoop;
 
 use super::leaving::Leaving;
 use super::reading_aloud::reader_of;
+use super::starting;
 use super::updating::{MOVE_IT, status_line};
 use super::windows::Shared;
 use super::{App, Browser, own_key};
@@ -114,6 +115,9 @@ pub(super) enum Change {
     PrivacyControl(bool),
     KeepHistory(bool),
     GuessLinks(bool),
+    Mood(bool),
+    /// An empty one is none.
+    Name(String),
     GmailAhead(bool),
     MachineCodeOnDisk(bool),
     UsageReport(bool),
@@ -147,6 +151,7 @@ pub(super) fn is_for_welcome(change: &Change) -> bool {
             | Change::SleepAfterMinutes(_)
             | Change::LocationQuestions(_)
             | Change::NotificationQuestions(_)
+            | Change::Name(_)
     )
 }
 
@@ -446,6 +451,18 @@ impl Browser {
                 self.save_settings();
             }
             Change::UsageReport(is_on) => self.count_usage(is_on),
+            Change::Mood(is_on) => {
+                self.settings.mood = (!is_on).then_some(false);
+                self.settings.mood_asked_on = None;
+                crate::mood::turn(is_on);
+                self.save_settings();
+                self.follow_mood();
+            }
+            Change::Name(name) => {
+                self.settings.name = starting::name_from(&name);
+                self.save_settings();
+                self.update_start_page();
+            }
             Change::GuessLinks(is_on) => {
                 self.settings.guess_links = (!is_on).then_some(false);
                 net::link_guesses::turn(is_on);
@@ -706,6 +723,8 @@ impl Browser {
             "keep_history": self.keeps_history(),
             "gmail_ahead": settings.gmail_ahead,
             "machine_code_on_disk": settings.machine_code_on_disk != Some(OnDisk::Nothing),
+            "mood": settings.mood.unwrap_or(true),
+            "name": settings.name.as_deref().unwrap_or_default(),
             "guess_links": settings.guess_links.unwrap_or(true),
             // Null in copies that do not count, which get no switch.
             "usage_report": self.can_count_usage().then(|| self.counts_usage()),

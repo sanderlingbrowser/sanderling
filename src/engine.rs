@@ -14,6 +14,8 @@ pub fn preferences(has_webgl: bool) -> Preferences {
     // Parts of the style engine that Servo has no preferences for.
     stylo_static_prefs::set_pref!("layout.css.svg-properties.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.zoom.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.starting-style-at-rules.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.display-animations.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.view-transitions.enabled", true);
     stylo_static_prefs::set_pref!("dom.viewTransitions.cross-document.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.scroll-driven-animations.enabled", true);
@@ -58,7 +60,14 @@ pub fn preferences(has_webgl: bool) -> Preferences {
     // Of these, only bold letters and small capitals are ever synthesized.
     stylo_static_prefs::set_pref!("layout.css.font-synthesis.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.font-size-adjust.enabled", true);
+    // Formulas.
+    stylo_static_prefs::set_pref!("layout.css.math-properties.enabled", true);
+    // `ontouchstart` is how many pages find out whether there is a touch screen.
+    let has_touch_screen = servo::TOUCH_POINTS.load(std::sync::atomic::Ordering::Relaxed) > 0;
     Preferences {
+        dom_touch_events_legacy_apis_enabled: has_touch_screen,
+        // `MathMLElement`.
+        mathml_core_enabled: true,
         // Servo has this switched off. The engine folder has what it lacks.
         dom_indexeddb_enabled: true,
         // Many sites and extensions use these. Servo has them, but still switched off.

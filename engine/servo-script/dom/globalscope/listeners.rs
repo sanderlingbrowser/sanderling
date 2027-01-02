@@ -198,7 +198,6 @@ impl MessageListener {
                             if global.is_managing_port(&id) {
                                 succeeded.push(id);
                                 global.complete_port_transfer(
-                                    cx,
                                     id,
                                     info.port_message_queue,
                                     info.disentangled,
@@ -217,7 +216,7 @@ impl MessageListener {
                 let context = self.context.clone();
                 self.task_source.queue(task!(complete_pending: move |cx| {
                     let global = context.root();
-                    global.complete_port_transfer(cx, port_id, info.port_message_queue, info.disentangled);
+                    global.complete_port_transfer(port_id, info.port_message_queue, info.disentangled);
                 }));
             },
             MessagePortMsg::CompleteDisentanglement(port_id) => {

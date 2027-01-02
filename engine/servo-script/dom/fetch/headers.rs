@@ -426,6 +426,9 @@ pub(crate) fn is_forbidden_request_header(name: &str, value: &[u8]) -> bool {
         // proposes this additional forbidden name, which is currently included in WPT tests. See:
         // https://wicg.github.io/private-network-access/#forbidden-header-names
         "access-control-request-private-network",
+        // Sanderling: and these belong to the draft for compression with dictionaries.
+        "available-dictionary",
+        "dictionary-id",
     ];
 
     // Step 1: If name is a byte-case-insensitive match for one of (forbidden_header_names), return

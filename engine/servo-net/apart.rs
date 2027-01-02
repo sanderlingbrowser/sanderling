@@ -14,7 +14,7 @@
 //! [`Desk`] is the browser's side, and [`Door`] the way to the browser in the other process. If that
 //! process ends, its requests fail, and the next one starts another process.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -48,11 +48,12 @@ use tungstenite::{ClientRequestBuilder, Message};
 use crate::async_runtime::{init_async_runtime, spawn_blocking, spawn_task, spawn_task_with_handle};
 use crate::connector::{
     BoxedBody, CertificateVerificationOverrideVerifier, Clients, ConnectionError,
-    ServoHttpConnector, TlsConfig, TlsHandshakeInfo, crypto_provider,
+    ServoHttpConnector, TlsConfig, TlsHandshakeInfo, crypto_provider, send,
 };
 use crate::decoder::{BodyStreamError, Decoder};
 use crate::inspector::Meter;
 use crate::proxy::{self, Failure, ProxyStream, Reason, Route, Routes, Server};
+use crate::request_filter::{has_moved, leads_here, set_moved};
 
 /// How much of one answer or one request can be on its way between the processes.
 const WINDOW: usize = 4 << 20;
@@ -113,6 +114,8 @@ enum Order {
     Cancel(u64),
     /// Connects to a site that is likely to get a request.
     Prepare { routes: Vec<Route>, address: String, unless_connected: bool },
+    /// The name of this host leads to the internet now, and no longer into the local network.
+    Moved(String),
     /// The answer to [`News::Dial`].
     Dialed(u64, Result<Dialed, Refused>),
     /// The answer to [`News::Verify`].
@@ -136,6 +139,8 @@ enum Words {
 #[derive(Deserialize, Serialize)]
 struct Dialed {
     socket: Socket,
+    /// Whether it leads into the local network, though the name of its host could move.
+    is_local: bool,
     /// The proxy at the other end, with the name and the password for it.
     proxy: Option<(Server, Option<(String, String)>)>,
 }
@@ -287,6 +292,8 @@ struct State {
     open: HashMap<u64, (mpsc::UnboundedSender<Answer>, Site)>,
     /// Sites with requests, how many, and when the last one came or ended.
     sites: HashMap<Site, (usize, Instant)>,
+    /// Hosts that the process may have connections to in the local network.
+    local_names: HashSet<String>,
     crashes: Vec<Instant>,
 }
 
@@ -387,6 +394,12 @@ impl Desk {
         let process = {
             let mut state = self.state.lock();
             let process = self.process(&mut state)?;
+            // The request could be from a page that came from the internet under this name, and must
+            // not get a connection that is still open from before.
+            if state.local_names.contains(&site.host) && has_moved(&site.host) {
+                let _ = process.orders.send(Order::Moved(site.host.clone()));
+                state.local_names.remove(&site.host);
+            }
             *state.use_site(&site) += 1;
             state.open.insert(id, (sender, site));
             process
@@ -438,7 +451,7 @@ impl Desk {
     ) -> Result<Dialed, Refused> {
         let mut problem = Refused::Other("there is no way to this site".into());
         for route in proxy::in_order(&site.routes.into()) {
-            let (stream, proxy) = match route {
+            let (stream, is_local, proxy) = match route {
                 Route::Direct => {
                     let host = match site.host.contains(':') {
                         true => format!("[{}]", site.host),
@@ -449,13 +462,23 @@ impl Desk {
                         .map_err(|error| Refused::Other(format!("{error}")))?;
                     let stream = self.connector.clone().call(address).await;
                     let stream = stream.map_err(|error| Refused::Other(format!("{error:?}")))?;
-                    (stream.into_inner(), None)
+                    let stream = stream.into_inner();
+                    let is_local = leads_here(&stream, &site.host);
+                    if is_local {
+                        let mut state = self.state.lock();
+                        if has_moved(&site.host) {
+                            let error = "the name of this site leads elsewhere by now";
+                            return Err(Refused::Other(error.into()));
+                        }
+                        state.local_names.insert(site.host.clone());
+                    }
+                    (stream, is_local, None)
                 },
                 Route::Through(server) if without.contains(&server) => continue,
                 Route::Through(server) => match proxy::reach(&server).await {
                     Ok(stream) => {
                         let credentials = proxy::credentials(&server);
-                        (stream, Some((server, credentials)))
+                        (stream, false, Some((server, credentials)))
                     },
                     Err(failure) => {
                         proxy::remember_failure(&failure);
@@ -466,7 +489,7 @@ impl Desk {
             };
             let socket = Socket::pack(stream, *process.number.wait());
             let socket = socket.map_err(|error| Refused::Other(format!("{error:?}")))?;
-            return Ok(Dialed { socket, proxy });
+            return Ok(Dialed { socket, is_local, proxy });
         }
         Err(problem)
     }
@@ -923,7 +946,7 @@ impl Door {
                 .unpack()
                 .map_err(|error| ConnectionError::HttpError(error.into()))?;
             let Some((server, credentials)) = dialed.proxy else {
-                return Ok(ProxyStream::direct(stream));
+                return Ok(ProxyStream::direct(stream, dialed.is_local.then(|| host.to_owned())));
             };
             let result = proxy::pass_through(
                 &server,
@@ -1095,7 +1118,7 @@ pub fn serve(content: Content) {
                 let window = Arc::new(Semaphore::new(WINDOW));
                 let (way, room) = (way.clone(), window.clone());
                 run(id, feed, window, Box::pin(async move {
-                    match client.request(request).await {
+                    match send(&client, request).await {
                         Ok(mut response) => {
                             if is_measured {
                                 response.extensions_mut().insert(Meter::default());
@@ -1136,6 +1159,7 @@ pub fn serve(content: Content) {
                         .prepare_if(address, unless_connected);
                 }
             },
+            Order::Moved(host) => set_moved(host),
             Order::Dialed(id, result) => {
                 if let Some(waiting) = way.dialing.lock().remove(&id) {
                     let _ = waiting.send(result);

@@ -963,8 +963,9 @@ impl Rights {
             },
             FileManagerThreadMsg::ReadFile(_, _, origin) |
             FileManagerThreadMsg::PromoteMemory(_, _, _, origin) |
-            FileManagerThreadMsg::AddSlicedURLEntry(_, _, _, origin) |
+            FileManagerThreadMsg::AddSlicedURLEntry(_, _, _, _, origin) |
             FileManagerThreadMsg::DecRef(_, origin, _) |
+            FileManagerThreadMsg::HoldForNavigation(_, origin) |
             FileManagerThreadMsg::ActivateBlobURL(_, _, origin) |
             FileManagerThreadMsg::RevokeBlobURL(_, origin, _) => self.can_have(origin),
             FileManagerThreadMsg::GetTokenForFile(..) |
@@ -1152,9 +1153,10 @@ impl Rights {
         use EmbedderMsg::*;
         match message {
             // Scripts of extensions run in web pages too, but only an extension's own pages are at
-            // its address. The message must also be for one of this process's own tabs.
+            // its address. The message must also be for one of this process's own tabs, and name one
+            // of its own pages, as that page gets what extensions send.
             WorldMessage(webview, message, _) => {
-                self.has_webview(*webview) &&
+                self.may_draw(*webview, message.document.0) &&
                     self.can_be_at(&ServoUrl::from_url(message.url.clone())) &&
                     (message.site == message.url ||
                         InheritedAddresses::are_for(&message.url) &&
@@ -1228,13 +1230,14 @@ impl Rights {
             CheckSpelling(webview, words, _) => {
                 self.has_webview(*webview) && embedder_traits::spelling::may_ask(words)
             },
+            // Extensions forget that page then.
+            WorldDocumentClosed(webview, document) => self.may_draw(*webview, document.0),
             // All of these name a webview and either act on that tab (clipboard, dialogs, window
             // geometry, print, cursor, favicon, fullscreen), ask the user something as that
             // tab (permission, geolocation, bluetooth, passkey), or report for it. A page process
             // may only send them for a tab it owns, never another tab's — the event loop records a
             // process's webview before the process is told about the pipeline, so its own always
             // pass here.
-            WorldDocumentClosed(webview, ..) |
             Status(webview, ..) |
             LinkToPrepare(webview, ..) |
             MoveTo(webview, ..) |
@@ -1828,7 +1831,9 @@ fn was_there_input(webview: WebViewId, time: Duration) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use embedder_traits::{ClipboardPicture, EmbedderControlId, PipelineRect, TooltipRequest};
+    use embedder_traits::{
+        ClipboardPicture, EmbedderControlId, PipelineRect, TooltipRequest, WorldDocumentId, WorldMessage,
+    };
     use embedder_traits::extension_clipboard::{ClipboardAccess, set_clipboard_access};
     use embedder_traits::painter_notes::PainterNote;
     use embedder_traits::frame_features::DeclaredFeatures;
@@ -1942,6 +1947,7 @@ mod tests {
                 place,
                 scripts: Default::default(),
                 may_be_cached: false,
+                is_from_internet: true,
             },
         );
         let asks = || {
@@ -2946,6 +2952,31 @@ mod tests {
         let copy = |src, dest| WebStorageThreadMsg::Clone { sender: sender.clone(), src, dest };
         assert!(may(copy(TEST_WEBVIEW_ID, TEST_WEBVIEW_ID)));
         assert!(!may(copy(other_tab, TEST_WEBVIEW_ID)) && !may(copy(TEST_WEBVIEW_ID, other_tab)));
+    }
+
+    #[test]
+    fn extensions_hear_only_from_the_page_that_speaks() {
+        let (rights, [other_page, _], other_tab) = drawing_process();
+        let may = |message| rights.check_embedder_message(&message);
+        let (tab, page) = (TEST_WEBVIEW_ID, TEST_PIPELINE_ID);
+        for (tab, page, is_right) in [
+            (tab, page, true),
+            (tab, other_page, false),
+            (other_tab, page, false),
+        ] {
+            let message = WorldMessage {
+                world: String::new(),
+                document: WorldDocumentId(page),
+                url: url("https://www.a.com/").into_url(),
+                site: url("https://www.a.com/").into_url(),
+                is_top_level: true,
+                body: String::new(),
+            };
+            let answer = GenericCallback::new(|_| {}).unwrap();
+            assert_eq!(may(EmbedderMsg::WorldMessage(tab, message, answer)), is_right);
+            let closed = EmbedderMsg::WorldDocumentClosed(tab, WorldDocumentId(page));
+            assert_eq!(may(closed), is_right);
+        }
     }
 
     #[test]

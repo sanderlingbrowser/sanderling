@@ -31,6 +31,21 @@ pub fn simplify_repeated_primitive(
     }
 }
 
+/// Sanderling: a page can repeat its picture at any size, also one far below a pixel. Pictures that
+/// fit into a texture are repeated by the graphics card. All others are taken apart here, in the
+/// process of the browser, into at most this many repetitions or tiles for each primitive. That is
+/// enough for a long line of pixels that is repeated in each row of a 4K screen.
+const MAX_TILES: usize = 1 << 15;
+
+/// Sanderling: and no further ones once a frame has so many render tasks. Each tile needs one, and
+/// 40,000 of them took 600 MB with software graphics.
+const MAX_TASKS: usize = 1 << 16;
+
+/// Sanderling: how many tiles a primitive can still have in a frame that has this many render tasks.
+pub fn tiles_left(task_count: usize) -> usize {
+    MAX_TILES.min(MAX_TASKS.saturating_sub(task_count))
+}
+
 pub struct Repetition {
     pub origin: LayoutPoint,
     pub edge_flags: EdgeMask,
@@ -109,9 +124,6 @@ pub fn repetitions(
         }
     };
 
-    assert!(stride.width > 0.0);
-    assert!(stride.height > 0.0);
-
     let nx = if visible_rect.min.x > prim_rect.min.x {
         f32::floor((visible_rect.min.x - prim_rect.min.x) / stride.width)
     } else {
@@ -135,15 +147,24 @@ pub fn repetitions(
 
     // Sanity-check that we don't have anything that may cause the iterator
     // to run indefinitely.
+    // Sanderling: WebRender stopped here with an assertion if the stride was not positive.
     let valid = x_count.is_finite()
         & y_count.is_finite()
-        & stride.is_finite();
+        & stride.is_finite()
+        & (stride.width > 0.0)
+        & (stride.height > 0.0);
 
     if !valid {
         x_count = 0.0;
         y_count = 0.0;
     }
 
+    // Sanderling: what is too much is left out at the bottom.
+    let most = MAX_TILES as f32;
+    if x_count * y_count > most {
+        x_count = x_count.min(most);
+        y_count = f32::floor(most / x_count).max(1.0);
+    }
 
     let mut row_flags = EdgeMask::TOP;
     if y_count as i32 == 1 {
@@ -701,6 +722,31 @@ mod tests {
             },
         );
         assert_eq!(count, 0);
+    }
+
+    /// Sanderling
+    #[test]
+    fn repetitions_end() {
+        let screen = rect(0., 0., 4000., 2000.).to_box2d();
+        let count = |width, height| {
+            repetitions(&screen, &screen, LayoutSize::new(width, height)).count()
+        };
+        // Usual sizes, and a line of pixels in each row.
+        assert_eq!(count(100., 100.), 40 * 20);
+        assert_eq!(count(4000., 0.5), 4000);
+        // Far too many, in both directions or in one.
+        for (width, height) in [(0.02, 0.02), (1e-6, 1e-6), (4000., 1e-9), (1e-9, 2000.)] {
+            let count = count(width, height);
+            assert!((1000..=MAX_TILES).contains(&count), "{width} by {height}: {count}");
+        }
+        // Sizes that are none.
+        for size in [0., -1., f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(count(size, 10.), 0);
+            assert_eq!(count(10., size), 0);
+        }
+        assert_eq!(tiles_left(100), MAX_TILES);
+        assert_eq!(tiles_left(MAX_TASKS - 5), 5);
+        assert_eq!(tiles_left(MAX_TASKS + 5), 0);
     }
 
     #[test]

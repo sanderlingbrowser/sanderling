@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use content_security_policy::{self as csp};
-use http::header::{AUTHORIZATION, HeaderName};
+use http::header::{ACCEPT_LANGUAGE, AUTHORIZATION, HeaderName};
 use http::{HeaderMap, Method};
 use ipc_channel::ipc::{self, IpcReceiver, IpcSender};
 use ipc_channel::router::ROUTER;
@@ -1316,6 +1316,10 @@ pub fn get_cors_unsafe_header_names(headers: &HeaderMap) -> Vec<HeaderName> {
         if !is_cors_safelisted_request_header(&name, &value) {
             unsafe_names.push(name);
         } else {
+            // Sanderling: the language that the browser adds by itself says nothing of the page.
+            if name == ACCEPT_LANGUAGE && value == crate::get_current_locale().1 {
+                continue;
+            }
             potentillay_unsafe_names.push(name);
             safelist_value_size += value.as_ref().len();
         }

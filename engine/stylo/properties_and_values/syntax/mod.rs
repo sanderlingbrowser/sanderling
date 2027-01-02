@@ -181,6 +181,14 @@ impl Descriptor {
         })
     }
 
+    /// Sanderling: the same with the string that `@property` shows for it.
+    pub fn with_string(mut self) -> Self {
+        if self.specified.is_none() {
+            self.specified = Some(self.to_css_string().into());
+        }
+        self
+    }
+
     /// Returns the dependent types this syntax might contain.
     pub fn dependent_types(&self) -> DependentDataTypes {
         let mut types = DependentDataTypes::empty();

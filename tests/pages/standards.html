@@ -301,6 +301,116 @@
     same("new fallback", object.lastChild.offsetHeight > 0, true);
   }
 
+  // `for await` over a stream.
+  async function streams() {
+    let said = [];
+    const stream = (length, fails) => {
+      let i = 0;
+      const pull = (controller) => {
+        if (i < length) controller.enqueue(i++);
+        else if (fails) controller.error(new RangeError("broken"));
+        else controller.close();
+      };
+      return new ReadableStream({ pull, cancel: (reason) => void said.push(`cancelled ${reason}`) }, { highWaterMark: 0 });
+    };
+    const expect = (what, expected) => { same(what, said.join(), expected); said = []; };
+
+    let it = stream(3);
+    for await (const chunk of it) said.push(chunk);
+    said.push(it.locked);
+    expect("all of a stream", "0,1,2,false");
+    it = stream(3);
+    for await (const chunk of it) break;
+    said.push(it.locked);
+    expect("part of a stream", "cancelled undefined,false");
+    it = stream(3);
+    for await (const chunk of it.values({ preventCancel: true })) break;
+    said.push(it.locked, (await it.getReader().read()).value);
+    expect("a stream that goes on", "false,1");
+    it = stream(1, true);
+    try { for await (const chunk of it) said.push(chunk); } catch (error) { said.push(error.message, it.locked); }
+    expect("a stream that breaks", "0,broken,false");
+
+    // Many calls at once take turns.
+    const steps = async (...calls) => said.push(JSON.stringify((await Promise.all(calls)).map((step) => [step.done, step.value])));
+    it = stream(2).values();
+    await steps(it.next(), it.next(), it.next(), it.next(), it.return(7), it.next());
+    expect("the end", "[[false,0],[false,1],[true,null],[true,null],[true,7],[true,null]]");
+    it = stream(5)[Symbol.asyncIterator]();
+    await steps(it.next(), it.return("r"), it.next(), it.return("z"));
+    expect("return in between", 'cancelled r,[[false,0],[true,"r"],[true,null],[true,"z"]]');
+    it = new ReadableStream({ cancel() { throw new RangeError(); } }).values();
+    await it.return().catch((error) => said.push(error.name));
+    it = stream(1);
+    it.getReader();
+    try { it.values(); } catch (error) { said.push(error.name); }
+    expect("refused", "RangeError,TypeError");
+
+    it = stream(1).values();
+    const prototype = Object.getPrototypeOf(it);
+    const base = Object.getPrototypeOf(Object.getPrototypeOf(async function* () {}.prototype));
+    await prototype.next.call({}).catch((error) => said.push(error.name));
+    said.push(it[Symbol.toStringTag], Object.getPrototypeOf(prototype) === base, it[Symbol.asyncIterator]() === it, typeof ReadableStreamAsyncIterator);
+    const { enumerable, writable, value } = Object.getOwnPropertyDescriptor(ReadableStream.prototype, Symbol.asyncIterator);
+    said.push(enumerable, writable, value === ReadableStream.prototype.values);
+    expect("what it is", "TypeError,ReadableStream AsyncIterator,true,true,undefined,false,true,true");
+
+    let length = 0;
+    for await (const chunk of (await fetch("page.html")).body) length += chunk.length;
+    same("a body", length, 31);
+  }
+
+  // A file that somebody has sent can have no type. Shown, it must be a text and no page of this site.
+  async function blobs() {
+    const ran = window.ranInBlob = [];
+    const page = (name) => `<!DOCTYPE html><script>parent.ranInBlob.push("${name}")<\/script><b>bold</b>`;
+    const show = async (blob) => {
+      const frame = document.createElement("iframe");
+      const loaded = new Promise((resolve) => frame.onload = resolve);
+      frame.src = URL.createObjectURL(blob);
+      document.body.append(frame);
+      await loaded;
+      frame.remove();
+    };
+    await show(new Blob([page("page")], { type: "text/html" }));
+    await show(new Blob([page("no type")]));
+    await show(new Blob([page("wrong type")], { type: "\u0000" }));
+    await show(new Blob(["--" + page("part without type")], { type: "text/html" }).slice(2));
+    await show(new Blob(["--" + page("part")]).slice(2, 999, "text/html"));
+    same("scripts that ran in files", ran, "page,part");
+
+    const part = URL.createObjectURL(new Blob(["Hello, World!"]).slice(7).slice(0, 5));
+    same("part of a file", await (await fetch(part)).text(), "World");
+    URL.revokeObjectURL(part);
+    same("after it was taken back", await fetch(part).catch((error) => error.name), "TypeError");
+
+    // An address that is taken back right after an element got it.
+    const shortly = async (element, attribute, blob) => {
+      const ended = new Promise((resolve) => {
+        element.onload = () => resolve("load");
+        element.onerror = () => resolve("error");
+      });
+      const address = URL.createObjectURL(blob);
+      element[attribute] = address;
+      document.body.append(element);
+      URL.revokeObjectURL(address);
+      return await ended;
+    };
+    const frame = document.createElement("iframe");
+    await shortly(frame, "src", new Blob(["<b>kept</b>"], { type: "text/html" }));
+    same("frame of a file", frame.contentDocument?.body.textContent, "kept");
+    frame.remove();
+    const canvas = document.createElement("canvas");
+    const picture = await new Promise((resolve) => canvas.toBlob(resolve));
+    const image = new Image();
+    same("picture of a file", await shortly(image, "src", picture), "load");
+    image.remove();
+    const address = URL.createObjectURL(new Blob(["kept"]));
+    const wanted = new Request(address);
+    URL.revokeObjectURL(address);
+    same("request for a file", await (await fetch(wanted)).text(), "kept");
+  }
+
   const frameLoaded = new Promise((resolve) => {
     document.getElementById("frame").addEventListener("load", resolve, { once: true });
   });
@@ -324,6 +434,8 @@
       await oldEventNames();
       collections();
       await changedObject();
+      await streams();
+      await blobs();
       same("good XML", (await request("good.xml"))?.documentElement.textContent, "é");
       same("XML with wrong bytes", await request("latin.xml"), null);
     } catch (error) {

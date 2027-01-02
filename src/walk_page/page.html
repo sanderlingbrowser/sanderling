@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Walk in a map</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<link rel="stylesheet" href="/page.css">
+<body>
+<canvas id="flat" aria-label="The map. Press Walk here to step into it."></canvas>
+<canvas id="view" tabindex="0" aria-label="The map in 3D" hidden></canvas>
+<section id="title" class="card">
+  <h1>Walk in this map</h1>
+  <p id="lead">Getting the map</p>
+  <progress id="part" max="1"></progress>
+  <div id="ready" hidden>
+    <button id="walk">Walk here</button>
+    <p class="note">Or click any spot on the map to land there.</p>
+    <p class="note">For the hills, Sanderling gets open elevation data from Amazon's servers when you start. They learn roughly which place this is, but not who you are or which page you were on.</p>
+  </div>
+</section>
+<nav id="bar" aria-label="Walk">
+  <button id="leave">Back to the map</button>
+  <button id="houses">Hide houses</button>
+</nav>
+<div id="compass" class="card" aria-hidden="true"><svg viewBox="-32 -32 64 64"><g id="needle"><path class="north" d="M0-17 5 0H-5Z"/><path class="south" d="M0 17 5 0H-5Z"/><text y="-19" text-anchor="middle">N</text></g></svg></div>
+<footer>
+  <div id="how" class="card"></div>
+  <details id="truth" class="card"><summary>What is real here?</summary>
+    <p><b>Real:</b> the map, every size in metres, and the shape of the hills as measured today<span class="old">; where buildings stood, read from the map's black ink</span>.</p>
+    <p class="old"><b>Guessed:</b> how high the houses were, what they looked like, and how a black row splits into single ones. Some letters and thick lines may have turned into houses too.</p>
+    <p>The map is the one that <span id="site"></span> showed you. Elevation: <a href="https://github.com/tilezen/joerd/blob/master/docs/attribution.md" target="_blank" rel="noopener">Mapzen's terrain tiles and their sources</a>.</p>
+  </details>
+</footer>
+<script type="module" src="/page.js"></script>
+</body>
+</html>

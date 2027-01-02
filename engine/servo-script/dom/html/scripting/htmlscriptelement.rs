@@ -57,6 +57,7 @@ use crate::dom::element::{
 use crate::dom::event::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmlelement::HTMLElement;
+use crate::dom::htmlstreamparser::HTMLStreamParser;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{ChildrenMutation, CloneChildrenFlag, Node, NodeTraits, UnbindContext};
 use crate::dom::performance::performanceresourcetiming::InitiatorType;
@@ -69,6 +70,7 @@ use crate::event_loop::recording::{self, Kind};
 use crate::fetch::fetch::{RequestWithGlobalScope, create_a_potential_cors_request_with_claim};
 use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
 use crate::machine_code;
+use crate::runtime::job_queue::is_in_microtask_checkpoint;
 use crate::runtime::script_runtime::IntroductionType;
 use crate::scripting::fetching_options::ScriptFetchOptions;
 use crate::scripting::import_map::{ImportMap, parse_an_import_map_string, register_import_map};
@@ -130,6 +132,13 @@ pub(crate) struct HTMLScriptElement {
     stands_for: MutNullableDom<Element>,
     /// Whether that one was in the text of the page. The parser does not wait for it in HTML.
     was_in_markup: Cell<bool>,
+
+    /// Sanderling: the markup ended before this did.
+    is_unfinished: Cell<bool>,
+
+    /// Sanderling: the parser of `streamHTML()` and the like, if that made this. It waits for
+    /// this or runs this at its end, as the parser of a document does.
+    stream: MutNullableDom<HTMLStreamParser>,
 }
 
 impl HTMLScriptElement {
@@ -155,6 +164,21 @@ impl HTMLScriptElement {
             result: DomRefCell::new(None),
             stands_for: Default::default(),
             was_in_markup: Default::default(),
+            is_unfinished: Default::default(),
+            stream: Default::default(),
+        }
+    }
+
+    pub(crate) fn set_stream(&self, parser: &HTMLStreamParser) {
+        self.stream.set(Some(parser));
+    }
+
+    /// The parser was aborted, so this will not run.
+    pub(crate) fn unblock_rendering(&self) {
+        if self.marked_as_render_blocking.replace(false) &&
+            let Some(document) = self.preparation_time_document.get()
+        {
+            document.decrement_render_blocking_element_count();
         }
     }
 
@@ -270,10 +294,18 @@ impl HTMLScriptElement {
                 document.asap_in_order_script_loaded(cx, self, load)
             },
             ExternalScriptKind::Deferred => {
+                if let Some(stream) = self.stream.get() {
+                    stream.deferred_script_loaded(self, load);
+                    return LoadBlocker::terminate(cx, &self.delaying_the_load_event);
+                }
                 let document = self.parser_document.as_rooted();
                 document.deferred_script_loaded(cx, self, load);
             },
             ExternalScriptKind::ParsingBlocking => {
+                if let Some(stream) = self.stream.get() {
+                    stream.blocking_script_loaded(cx, self, load);
+                    return LoadBlocker::terminate(cx, &self.delaying_the_load_event);
+                }
                 let document = self.parser_document.as_rooted();
                 document.pending_parsing_blocking_script_loaded(self, load, cx);
             },
@@ -986,7 +1018,20 @@ impl HTMLScriptElement {
                                 .ok_or(());
                             *script.result.borrow_mut() = Some(load.map(Into::into));
 
-                            script.finish_fetching_a_script(cx, kind);
+                            // Sanderling: this can be a microtask of the modules that it imports. What
+                            // the script itself leaves for later would then run only after its
+                            // `load` event and after the scripts that follow.
+                            if !is_in_microtask_checkpoint(cx) {
+                                return script.finish_fetching_a_script(cx, kind);
+                            }
+                            let trusted = Trusted::new(&*script);
+                            script
+                                .owner_global()
+                                .task_manager()
+                                .networking_task_source()
+                                .queue(task!(run_loaded_module: move |cx| {
+                                    trusted.root().finish_fetching_a_script(cx, kind);
+                                }));
                         },
                     );
                 },
@@ -1008,6 +1053,7 @@ impl HTMLScriptElement {
                     // while external/async/defer scripts stay at `LONG_SCRIPT = 16 KiB`.
                     const LONG_INLINE_PARSER_BLOCKING_SCRIPT: usize = 64 * 1024;
                     if was_parser_inserted &&
+                        self.stream.get().is_none() &&
                         doc.get_current_parser()
                             .is_some_and(|parser| parser.script_nesting_level() <= 1) &&
                         !doc.has_pending_parsing_blocking_script() &&
@@ -1054,6 +1100,7 @@ impl HTMLScriptElement {
                     let result = Ok(Script::Classic(script));
 
                     if was_parser_inserted &&
+                        self.stream.get().is_none() &&
                         doc.get_current_parser()
                             .is_some_and(|parser| parser.script_nesting_level() <= 1) &&
                         doc.has_a_stylesheet_that_is_blocking_scripts()
@@ -1127,6 +1174,12 @@ impl HTMLScriptElement {
 
         // Step 33.2/33.3/33.4/33.5, substeps 1-2. Add el to the corresponding script list.
         match kind {
+            ExternalScriptKind::Deferred if let Some(stream) = self.stream.get() => {
+                stream.add_deferred_script(self)
+            },
+            ExternalScriptKind::ParsingBlocking if let Some(stream) = self.stream.get() => {
+                stream.set_blocking_script(self)
+            },
             ExternalScriptKind::Deferred => delayed_document.add_deferred_script(self),
             ExternalScriptKind::ParsingBlocking => {
                 delayed_document.set_pending_parsing_blocking_script(self, None);
@@ -1248,7 +1301,10 @@ impl HTMLScriptElement {
         let element = &*self.source_element();
 
         let type_attr = element.get_attribute_string_ref(&local_name!("type"));
-        let language_attr = element.get_attribute_string_ref(&local_name!("language"));
+        // Sanderling: in an SVG this attribute means nothing, as in all other browsers.
+        let language_attr = element
+            .get_attribute_string_ref(&local_name!("language"))
+            .filter(|_| self.stands_for.get().is_none());
 
         match (type_attr, language_attr) {
             // Step 8. If any of the following are true:
@@ -1309,8 +1365,29 @@ impl HTMLScriptElement {
         self.parser_inserted.get()
     }
 
+    /// Sanderling: a parser made this, but now it runs when it is inserted, like one that a
+    /// script made.
+    pub(crate) fn start_as_if_added(&self) {
+        if self.is_unfinished.get() {
+            return;
+        }
+        self.already_started.set(false);
+        self.parser_inserted.set(false);
+        self.non_blocking.set(true);
+    }
+
     pub(crate) fn set_parser_inserted(&self, parser_inserted: bool) {
         self.parser_inserted.set(parser_inserted);
+    }
+
+    pub(crate) fn is_unfinished(&self) -> bool {
+        self.is_unfinished.get()
+    }
+
+    /// No parser will find the end of this, so it never runs.
+    pub(crate) fn set_unfinished(&self) {
+        self.is_unfinished.set(true);
+        self.already_started.set(true);
     }
 
     pub(crate) fn set_already_started(&self, already_started: bool) {
@@ -1403,9 +1480,10 @@ impl VirtualMethods for HTMLScriptElement {
 
         // https://html.spec.whatwg.org/multipage/#already-started
         if self.already_started.get() {
-            copy.downcast::<HTMLScriptElement>()
-                .unwrap()
-                .set_already_started(true);
+            let copy = copy.downcast::<HTMLScriptElement>().unwrap();
+            copy.set_already_started(true);
+            // Sanderling: the parser makes copies for `<selectedcontent>`.
+            copy.is_unfinished.set(self.is_unfinished.get());
         }
     }
 

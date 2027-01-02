@@ -11,6 +11,7 @@ use style::values::computed::font::GenericFontFamily;
 use style::values::computed::{FontStyle as StyleFontStyle, FontWeight as StyleFontWeight};
 use style::values::specified::font::FontWidthKeyword;
 
+pub(crate) use super::names::listed_name;
 use crate::{
     EmojiPresentationPreference, FallbackFontSelectionOptions, FontIdentifier, FontTemplate,
     FontTemplateDescriptor, LowercaseFontFamilyName,
@@ -233,6 +234,10 @@ pub fn fallback_font_families(options: FallbackFontSelectionOptions) -> Vec<&'st
                     UnicodeBlock::CJKUnifiedIdeographs => {
                         families.push("Microsoft YaHei");
                         families.push("Yu Gothic");
+                        // Added for Sanderling: for computers without the two above.
+                        families.push("SimSun");
+                        families.push("Microsoft JhengHei");
+                        families.push("MS Gothic");
                     },
 
                     UnicodeBlock::EnclosedCJKLettersandMonths => {
@@ -348,6 +353,7 @@ pub(crate) fn default_system_generic_font_family(
         GenericFontFamily::Cursive => "Comic Sans MS",
         GenericFontFamily::Fantasy => "Impact",
         GenericFontFamily::SystemUi => "Segoe UI",
+        GenericFontFamily::Math => "Cambria Math",
     }
     .into()
 }

@@ -1491,6 +1491,10 @@ impl RequestFilter for Rules {
     fn check_kept(&self, host: &str) -> bool {
         self.local_network.check_kept(host)
     }
+
+    fn is_local(&self, host: &str) -> Option<bool> {
+        self.local_network.is_known_local(host)
+    }
 }
 
 impl Rules {

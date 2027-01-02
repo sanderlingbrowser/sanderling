@@ -1,5 +1,17 @@
 [
   {
+    "version": "0.2.0",
+    "title": "A new tab that feels alive",
+    "share": "a new tab asks how you are and makes a scene of your answer.",
+    "items": [
+      ["look", "A scene of your own", "A new tab asks how you're doing and grows a scene from your answer. Your words never leave your computer. \"Not now\" keeps it quiet until tomorrow."],
+      ["look", "What is your main focus today?", "A small to-do list on the new tab. Drag to-dos into order and tick them off. It stays on your computer."],
+      ["speed", "Memory by site", "See in the menu how much memory each site takes. Put its tab to sleep, close it or go there."],
+      ["look", "Listen Mode and Focus Mode", "New names for what you know: \"Read aloud\" is Listen Mode now, and \"Homework mode\" is Focus Mode."],
+      ["web", "More of the web", "More pages look and work the way their makers meant them to."]
+    ]
+  },
+  {
     "version": "0.1.0-preview.33",
     "title": "Sit back and read",
     "share": "it opens stories as a book, reads aloud with a natural voice and has profiles now.",

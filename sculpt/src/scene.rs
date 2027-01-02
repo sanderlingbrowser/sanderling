@@ -16,6 +16,10 @@
 //!   ball 0 .9 .35 size .18 color white blend .1
 //! ```
 //!
+//! For things that are made, not grown: `limb A to B size .1 .05 flat round .01` has flat
+//! ends, `cut` and `paint` with `square` are boxes instead of eggs, and
+//! `web A to B to C size .01` is a thin sheet between three points. `scenes/things` has examples.
+//!
 //! Nothing here can run: a figure is only numbers, and every number has a limit.
 
 use std::fmt;
@@ -252,6 +256,8 @@ pub enum Form {
     Limb { to: V3, thick: f32, thin: f32 },
     Box { size: V3, round: f32 },
     Ring { wide: f32, thick: f32 },
+    /// A limb with flat ends, whose edges are a little round.
+    Rod { to: V3, thick: f32, thin: f32, round: f32 },
     /// A thin skin between three places.
     Web { to: V3, and: V3, thick: f32 },
 }
@@ -810,6 +816,7 @@ impl Scene {
         let at = words.place("the place")?;
         let mut to = None;
         let mut and = None;
+        let (mut flat, mut square) = (false, false);
         let mut size = None;
         let mut round = 0.0;
         let mut turn = V3::default();
@@ -839,6 +846,9 @@ impl Scene {
                 "color" => color = Some(self.color(words)?),
                 "blend" | "soft" => blend = words.number("the blend", 0.0, 2.0)?,
                 "mirror" => mirror = true,
+                // Limbs, cuts and paint with flat ends, and cuts and paint like a box.
+                "flat" => flat = true,
+                "square" => square = true,
                 other => return words.fail(format!("unknown word {other}")),
             }
         }
@@ -846,7 +856,7 @@ impl Scene {
             return words.fail("the size is missing");
         };
         let form = match (first, to) {
-            ("box", None) => {
+            ("box" | "cut" | "paint", None) if first == "box" || square => {
                 let size = v3(x, y.unwrap_or(x), z.unwrap_or(x));
                 Form::Box { size, round: round.min(size.x.min(size.y).min(size.z)) }
             },
@@ -860,6 +870,14 @@ impl Scene {
             ("ring", None) => Form::Ring { wide: x, thick: y.unwrap_or(x / 4.0) },
             ("ball" | "cut" | "paint", None) => {
                 Form::Ball { size: v3(x, y.unwrap_or(x), z.unwrap_or(y.unwrap_or(x))) }
+            },
+            ("limb" | "cut" | "paint", Some(to)) if flat => {
+                if (to - at).length() < SMALLEST {
+                    return words.fail("a flat limb needs some length");
+                }
+                let thin = y.unwrap_or(x);
+                let round = round.min(x.min(thin)).min((to - at).length() * 0.5) * 0.99;
+                Form::Rod { to, thick: x, thin, round }
             },
             ("limb" | "cut" | "paint", Some(to)) => {
                 Form::Limb { to, thick: x, thin: y.unwrap_or(x) }
@@ -877,6 +895,9 @@ impl Scene {
             at: at.mirrored(),
             form: match form {
                 Form::Limb { to, thick, thin } => Form::Limb { to: to.mirrored(), thick, thin },
+                Form::Rod { to, thick, thin, round } => {
+                    Form::Rod { to: to.mirrored(), thick, thin, round }
+                },
                 Form::Web { to, and, thick } => {
                     Form::Web { to: to.mirrored(), and: and.mirrored(), thick }
                 },

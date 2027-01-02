@@ -565,6 +565,14 @@ impl Browser {
             // Letters are for text boxes only.
             return is_chosen && modifiers.is_empty() && !self.is_field_chosen();
         };
+        if panel == Panel::Start
+            && is_chosen
+            && self.modifiers == ModifiersState::ALT
+            && matches!(key, NamedKey::ArrowUp | NamedKey::ArrowDown)
+            && let Some(part) = self.part_with_keys(panel)
+        {
+            return self.step_task(part, *key == NamedKey::ArrowUp);
+        }
         if !modifiers.is_empty() {
             return false;
         }
@@ -672,7 +680,8 @@ impl Browser {
         }
         match key {
             NamedKey::Enter if !self.is_choosing_screen() => {
-                self.focus_on(Spot::Part(Panel::Overlay, 0));
+                let first = self.shown_overlay().map_or(0, |overlay| overlay.first_button());
+                self.focus_on(Spot::Part(Panel::Overlay, first));
                 // Enter twice in a row is no answer either.
                 if let Some(overlay) = overlay(&mut self.overlays, &self.tabs) {
                     overlay.calm_down();
@@ -959,7 +968,10 @@ impl Browser {
                     outcome
                 });
             }
-            Panel::Start => browser.click_start_page(button),
+            Panel::Start => {
+                browser.click_start_page(button);
+                browser.release_start_page();
+            }
             Panel::DevTools => _ = browser.press_devtools(button),
             // Their rows are chosen by themselves.
             Panel::Menu(_) | Panel::Suggestions => {}
@@ -989,8 +1001,12 @@ impl Browser {
         chosen.unwrap_or(self.tabs.active_index())
     }
 
-    /// Draws the ring around what has the keys. The address bar has one of its own.
+    /// Draws the ring around what has the keys. The address bar and the question of the start page
+    /// have their own.
     pub(super) fn draw_focus(&self) {
+        if self.is_answering() {
+            return;
+        }
         let Some(place) = self.focus.and_then(|spot| self.place_of(spot)) else {
             return;
         };

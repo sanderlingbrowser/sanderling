@@ -509,6 +509,9 @@ pub static IS_AUTOMATED: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// Sanderling: whether the user has switched off animations in the system, for the media query
 /// `prefers-reduced-motion`. Pages see it as it was when their process was started.
 pub static REDUCES_MOTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Sanderling: how many fingers the touch screen can tell apart, 0 without one. Set it before the
+/// first page.
+pub static TOUCH_POINTS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// Sanderling: whether that program is an AI agent, which does not wait for short animations. Tests
 /// of web sites see them as people do.
 pub static SKIPS_ANIMATIONS: std::sync::atomic::AtomicBool =

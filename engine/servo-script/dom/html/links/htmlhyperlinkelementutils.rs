@@ -618,7 +618,7 @@ impl<T: HyperlinkElement + DerivedFrom<Element> + Castable> Activatable for T {
 
         // Step 3. If element is an a element, and event's target is an img
         // with an ismap attribute specified:
-        let hyperlink_suffix = if (element.is::<HTMLAnchorElement>() || element.is::<SVGAElement>()) &&
+        let hyperlink_suffix = if (element.is::<HTMLAnchorElement>() || element.is_link_outside_html()) &&
             let Some(target_element) = target.downcast::<Element>() &&
             target.is::<HTMLImageElement>() &&
             target_element.has_attribute(&local_name!("ismap"))
@@ -634,9 +634,9 @@ impl<T: HyperlinkElement + DerivedFrom<Element> + Castable> Activatable for T {
 
                 (
                     // Step 3.3. If x is negative, set x to 0.
-                    (mouse_event.ClientX().to_f32().unwrap() - rect.origin.x.to_f32_px()).max(0.0),
+                    (mouse_event.client_point().x as f32 - rect.origin.x.to_f32_px()).max(0.0),
                     // Step 3.4. If y is negative, set y to 0.
-                    (mouse_event.ClientY().to_f32().unwrap() - rect.origin.y.to_f32_px()).max(0.0),
+                    (mouse_event.client_point().y as f32 - rect.origin.y.to_f32_px()).max(0.0),
                 )
             } else {
                 // Step 3.1. Let x and y be 0.

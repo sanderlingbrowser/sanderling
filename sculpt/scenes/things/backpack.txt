@@ -1,0 +1,133 @@
+# A hiking backpack with a rolled mat, a rope and a pair of boots.
+color pack #2f6a5b surface cloth
+color lid #285a4e surface cloth
+color strap #2a2c2e surface cloth
+color tan #a06a3a surface leather
+color mat #d08b2e surface cloth
+color mat2 #a86a1c surface cloth
+color steel #a8afb3 gloss .7 surface metal
+color rope #c9503a surface cloth
+color boot #80502d gloss .35 surface skin
+color sole #26221f
+color lace #d8c49a surface cloth
+color lining #4a3323 surface cloth
+color bottle #c2cacb gloss .7 surface metal
+camera 1.05 .85 2.1 to .1 .33 .05 lens 32
+part body loose at 0 0 0
+  box 0 0.29 0 size 0.165 0.27 0.105 round 0.07 color pack
+  ball 0 0.2 0.05 size 0.17 0.17 0.1 color pack blend 0.05
+  box 0 0.22 0.135 size 0.11 0.115 0.05 round 0.04 color pack blend 0.012
+  box 0.18 0.19 0 size 0.035 0.11 0.07 round 0.032 color lid blend 0.01
+  box -0.18 0.19 0 size 0.035 0.11 0.07 round 0.032 color lid blend 0.01
+part lid loose at 0 0 0
+  box 0 0.575 0.01 size 0.168 0.05 0.125 round 0.045 color lid
+  box 0 0.545 0.115 size 0.14 0.045 0.02 round 0.018 color lid blend 0.02
+  box 0 0.35 0.15 size 0.108 0.014 0.04 round 0.012 color lid
+part straps loose at 0 0 0
+  limb 0.085 0.6 0.13 to 0.085 0.53 0.143 size 0.0095 color strap
+  limb 0.085 0.53 0.143 to 0.085 0.42 0.125 size 0.0095 color strap
+  limb 0.085 0.42 0.125 to 0.085 0.35 0.198 size 0.0095 color strap
+  limb 0.085 0.35 0.198 to 0.085 0.24 0.193 size 0.0095 color strap
+  limb 0.085 0.24 0.193 to 0.085 0.1 0.165 size 0.0095 color strap
+  box 0.085 0.475 0.14 size 0.017 0.014 0.008 round 0.003 color steel
+  box 0.085 0.29 0.198 size 0.019 0.024 0.0075 round 0.004 color tan
+  limb 0.1 0.53 -0.1 to 0.115 0.45 -0.17 size 0.022 color strap
+  limb 0.115 0.45 -0.17 to 0.12 0.3 -0.185 size 0.022 color strap
+  limb 0.12 0.3 -0.185 to 0.13 0.15 -0.12 size 0.022 color strap
+  limb -0.085 0.6 0.13 to -0.085 0.53 0.143 size 0.0095 color strap
+  limb -0.085 0.53 0.143 to -0.085 0.42 0.125 size 0.0095 color strap
+  limb -0.085 0.42 0.125 to -0.085 0.35 0.198 size 0.0095 color strap
+  limb -0.085 0.35 0.198 to -0.085 0.24 0.193 size 0.0095 color strap
+  limb -0.085 0.24 0.193 to -0.085 0.1 0.165 size 0.0095 color strap
+  box -0.085 0.475 0.14 size 0.017 0.014 0.008 round 0.003 color steel
+  box -0.085 0.29 0.198 size 0.019 0.024 0.0075 round 0.004 color tan
+  limb -0.1 0.53 -0.1 to -0.115 0.45 -0.17 size 0.022 color strap
+  limb -0.115 0.45 -0.17 to -0.12 0.3 -0.185 size 0.022 color strap
+  limb -0.12 0.3 -0.185 to -0.13 0.15 -0.12 size 0.022 color strap
+  limb 0.045 0.625 -0.06 to 0.0416 0.6441 -0.06 size 0.0085 color strap
+  limb 0.0416 0.6441 -0.06 to 0.0318 0.6604 -0.06 size 0.0085 color strap
+  limb 0.0318 0.6604 -0.06 to 0.0172 0.6712 -0.06 size 0.0085 color strap
+  limb 0.0172 0.6712 -0.06 to 0 0.675 -0.06 size 0.0085 color strap
+  limb 0 0.675 -0.06 to -0.0172 0.6712 -0.06 size 0.0085 color strap
+  limb -0.0172 0.6712 -0.06 to -0.0318 0.6604 -0.06 size 0.0085 color strap
+  limb -0.0318 0.6604 -0.06 to -0.0416 0.6441 -0.06 size 0.0085 color strap
+  limb -0.0416 0.6441 -0.06 to -0.045 0.625 -0.06 size 0.0085 color strap
+part mat loose at 0 0 0
+  limb -0.23 0.685 0 to 0.23 0.685 0 size 0.066 flat round 0.008 color mat
+  ring 0.229 .685 0 size .044 .006 turn 0 0 90 color mat2
+  ring 0.229 .685 0 size .02 .006 turn 0 0 90 color mat2
+  ring 0.11 .685 0 size .0665 .0075 turn 0 0 90 color strap
+  ring -0.229 .685 0 size .044 .006 turn 0 0 90 color mat2
+  ring -0.229 .685 0 size .02 .006 turn 0 0 90 color mat2
+  ring -0.11 .685 0 size .0665 .0075 turn 0 0 90 color strap
+part rope loose at 0 0 0
+  ring -0.245 0.3 0.03 size 0.075 .0085 turn -10 0 90 color rope
+  ring -0.249 0.304 0.02 size 0.072 .0085 turn -2 6 83 color rope
+  ring -0.253 0.308 0.01 size 0.069 .0085 turn 6 12 76 color rope
+  ring -0.257 0.312 0 size 0.066 .0085 turn 14 18 69 color rope
+  limb -0.245 0.33 0.03 to -0.245 0.42 0.02 size 0.021 flat round 0.005 color rope
+part bottle loose at 0 0 0
+  limb 0.222 0.13 0 to 0.222 0.33 0 size 0.035 flat round 0.012 color bottle
+  limb 0.222 0.325 0 to 0.222 0.365 0 size 0.02 flat round 0.004 color strap
+part solea loose at 0 0 0
+  limb 0.3924 0 0.2599 to 0.3924 0.03 0.2599 size 0.04 flat round 0.006 color sole blend 0.02
+  limb 0.3785 0 0.2171 to 0.3785 0.03 0.2171 size 0.041 flat round 0.006 color sole blend 0.02
+  limb 0.3631 0 0.1695 to 0.3631 0.03 0.1695 size 0.034 flat round 0.006 color sole blend 0.02
+  limb 0.3461 0 0.1172 to 0.3461 0.03 0.1172 size 0.039 flat round 0.006 color sole blend 0.02
+part boota loose at 0 0 0
+  ball 0.3878 0.055 0.2456 size 0.043 0.042 0.06 turn 0 18 0 color boot
+  ball 0.3461 0.06 0.1172 size 0.037 0.045 0.045 turn 0 18 0 color boot blend 0.03
+  limb 0.3724 0.075 0.198 to 0.3585 0.11 0.1552 size 0.038 0.039 color boot blend 0.03
+  limb 0.3492 0.03 0.1267 to 0.3461 0.2 0.1172 size 0.04 0.046 flat round 0.01 color boot blend 0.025
+  cut 0.3476 0.12 0.122 to 0.3458 0.25 0.1163 size 0.03 0.037 flat color lining
+  paint 0.4033 0.045 0.2931 size 0.05 0.035 0.03 turn 0 18 0 color tan blend 0.004
+part cuffa loose at 0 0 0
+  ring 0.3461 0.198 0.1172 size .042 .0085 color lining
+part lacea loose at 0 0 0
+  limb 0.356 0.094 0.2254 to 0.3838 0.104 0.2332 size 0.0042 color lace
+  limb 0.3838 0.104 0.2332 to 0.4017 0.094 0.2106 size 0.0042 color lace
+  limb 0.3498 0.106 0.2064 to 0.3776 0.116 0.2142 size 0.0042 color lace
+  limb 0.3776 0.116 0.2142 to 0.3955 0.106 0.1916 size 0.0042 color lace
+  limb 0.3434 0.124 0.1864 to 0.3711 0.134 0.1942 size 0.0042 color lace
+  limb 0.3711 0.134 0.1942 to 0.389 0.124 0.1716 size 0.0042 color lace
+  limb 0.3372 0.144 0.1674 to 0.3649 0.154 0.1752 size 0.0042 color lace
+  limb 0.3649 0.154 0.1752 to 0.3828 0.144 0.1526 size 0.0042 color lace
+  limb 0.3359 0.166 0.1636 to 0.3637 0.176 0.1714 size 0.0042 color lace
+  limb 0.3637 0.176 0.1714 to 0.3816 0.166 0.1488 size 0.0042 color lace
+  limb 0.3625 0.178 0.1676 to 0.3859 0.19 0.1684 size 0.0038 color lace
+  limb 0.3859 0.19 0.1684 to 0.3973 0.165 0.1647 size 0.0038 color lace
+  limb 0.3973 0.165 0.1647 to 0.3732 0.168 0.1683 size 0.0038 color lace
+  limb 0.3625 0.178 0.1676 to 0.344 0.19 0.182 size 0.0038 color lace
+  limb 0.344 0.19 0.182 to 0.3326 0.165 0.1857 size 0.0038 color lace
+  limb 0.3326 0.165 0.1857 to 0.3542 0.168 0.1745 size 0.0038 color lace
+part soleb loose at 0 0 0
+  limb 0.4444 0 0.159 to 0.4444 0.03 0.159 size 0.04 flat round 0.006 color sole blend 0.02
+  limb 0.4682 0 0.1209 to 0.4682 0.03 0.1209 size 0.041 flat round 0.006 color sole blend 0.02
+  limb 0.4947 0 0.0785 to 0.4947 0.03 0.0785 size 0.034 flat round 0.006 color sole blend 0.02
+  limb 0.5238 0 0.0318 to 0.5238 0.03 0.0318 size 0.039 flat round 0.006 color sole blend 0.02
+part bootb loose at 0 0 0
+  ball 0.4523 0.055 0.1463 size 0.043 0.042 0.06 turn 0 -32 0 color boot
+  ball 0.5238 0.06 0.0318 size 0.037 0.045 0.045 turn 0 -32 0 color boot blend 0.03
+  limb 0.4788 0.075 0.1039 to 0.5026 0.11 0.0658 size 0.038 0.039 color boot blend 0.03
+  limb 0.5185 0.03 0.0403 to 0.5238 0.2 0.0318 size 0.04 0.046 flat round 0.01 color boot blend 0.025
+  cut 0.5212 0.12 0.0361 to 0.5244 0.25 0.031 size 0.03 0.037 flat color lining
+  paint 0.4258 0.045 0.1887 size 0.05 0.035 0.03 turn 0 -32 0 color tan blend 0.004
+part cuffb loose at 0 0 0
+  ring 0.5238 0.198 0.0318 size .042 .0085 color lining
+part laceb loose at 0 0 0
+  limb 0.4473 0.094 0.109 to 0.4592 0.104 0.1353 size 0.0042 color lace
+  limb 0.4592 0.104 0.1353 to 0.488 0.094 0.1344 size 0.0042 color lace
+  limb 0.4579 0.106 0.0921 to 0.4698 0.116 0.1183 size 0.0042 color lace
+  limb 0.4698 0.116 0.1183 to 0.4986 0.106 0.1175 size 0.0042 color lace
+  limb 0.469 0.124 0.0742 to 0.4809 0.134 0.1005 size 0.0042 color lace
+  limb 0.4809 0.134 0.1005 to 0.5098 0.124 0.0997 size 0.0042 color lace
+  limb 0.4796 0.144 0.0573 to 0.4915 0.154 0.0836 size 0.0042 color lace
+  limb 0.4915 0.154 0.0836 to 0.5204 0.144 0.0827 size 0.0042 color lace
+  limb 0.4818 0.166 0.0539 to 0.4936 0.176 0.0802 size 0.0042 color lace
+  limb 0.4936 0.176 0.0802 to 0.5225 0.166 0.0793 size 0.0042 color lace
+  limb 0.4958 0.178 0.0768 to 0.5102 0.19 0.0952 size 0.0038 color lace
+  limb 0.5102 0.19 0.0952 to 0.5204 0.165 0.1016 size 0.0038 color lace
+  limb 0.5204 0.165 0.1016 to 0.5021 0.168 0.0855 size 0.0038 color lace
+  limb 0.4958 0.178 0.0768 to 0.4729 0.19 0.0719 size 0.0038 color lace
+  limb 0.4729 0.19 0.0719 to 0.4627 0.165 0.0656 size 0.0038 color lace
+  limb 0.4627 0.165 0.0656 to 0.4852 0.168 0.0749 size 0.0038 color lace

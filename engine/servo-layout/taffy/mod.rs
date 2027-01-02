@@ -125,7 +125,7 @@ impl fmt::Debug for TaffyItemBox {
 }
 
 impl TaffyItemBox {
-    fn new(inner: TaffyItemBoxInner) -> Self {
+    pub(crate) fn new(inner: TaffyItemBoxInner) -> Self {
         let style: Arc<ComputedValues> = match &inner {
             TaffyItemBoxInner::InFlowBox(item) => item.style().clone(),
             TaffyItemBoxInner::OutOfFlowAbsolutelyPositionedBox(absbox) => {

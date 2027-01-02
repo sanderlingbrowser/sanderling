@@ -7,7 +7,7 @@ Sanderling is installed for one user, without an administrator, by one program:
 
 ## How an update reaches people
 
-1. A minute after the start, every four hours, and after the computer has slept, the browser fetches
+1. A minute after the start, every hour, and after the computer has slept, the browser fetches
    `https://updates.sanderlingbrowser.com/v1/preview.txt`. It is the same for everybody. The request
    has no cookies and no referrer, and does not say which version asks. As with any request, the
    server sees the network address.

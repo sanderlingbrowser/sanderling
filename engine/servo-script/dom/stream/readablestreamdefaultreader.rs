@@ -33,6 +33,7 @@ use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
 use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
 use crate::dom::readablestream::ReadableStream;
 use crate::dom::stream::defaultteereadrequest::DefaultTeeReadRequest;
+use crate::dom::stream::readablestreamasynciterator::ReadableStreamAsyncIterator;
 use crate::dom::stream::readablestreamgenericreader::ReadableStreamGenericReader;
 use crate::dom::types::ReadableStreamDefaultController;
 use crate::realms::enter_auto_realm;
@@ -126,6 +127,12 @@ pub(crate) enum ReadRequest {
         steps: Rc<ReadPartsSteps>,
         reader: Dom<ReadableStreamDefaultReader>,
     },
+    /// Added for Sanderling: a step of `for await`.
+    /// <https://streams.spec.whatwg.org/#rs-get-iterator>
+    Iterate {
+        iterator: Dom<ReadableStreamAsyncIterator>,
+        promise: TracedPromise,
+    },
 }
 
 impl js::rust::Rootable for ReadRequest {}
@@ -160,6 +167,13 @@ impl ReadRequest {
         global: &GlobalScope,
     ) {
         match self {
+            ReadRequest::Iterate { promise, .. } => promise.resolve_native(
+                cx,
+                &ReadableStreamReadResult {
+                    done: Some(false),
+                    value: chunk.into_box(),
+                },
+            ),
             ReadRequest::Read(promise) => {
                 // chunk steps, given chunk
                 // Resolve promise with «[ "value" → chunk, "done" → false ]».
@@ -271,6 +285,16 @@ impl ReadRequest {
     /// <https://streams.spec.whatwg.org/#read-request-close-steps>
     pub(crate) fn close_steps(&self, cx: &mut js::context::JSContext) {
         match self {
+            ReadRequest::Iterate { iterator, promise } => {
+                iterator.finish(cx);
+                promise.resolve_native(
+                    cx,
+                    &ReadableStreamReadResult {
+                        done: Some(true),
+                        value: Heap::boxed(UndefinedValue()),
+                    },
+                );
+            },
             ReadRequest::Read(promise) => {
                 // close steps
                 // Resolve promise with «[ "value" → undefined, "done" → true ]».
@@ -314,6 +338,10 @@ impl ReadRequest {
     /// <https://streams.spec.whatwg.org/#read-request-error-steps>
     pub(crate) fn error_steps(&self, cx: &mut js::context::JSContext, e: SafeHandleValue) {
         match self {
+            ReadRequest::Iterate { iterator, promise } => {
+                iterator.finish(cx);
+                promise.reject_native(cx, &e)
+            },
             ReadRequest::Read(promise) => {
                 // error steps, given e
                 // Reject promise with e.

@@ -16,8 +16,8 @@ use crate::properties::longhands::position::computed_value::T as Position;
 #[cfg(feature = "gecko")]
 use crate::properties::longhands::{
     contain::computed_value::T as Contain, container_type::computed_value::T as ContainerType,
-    content_visibility::computed_value::T as ContentVisibility,
 };
+use crate::properties::longhands::content_visibility::computed_value::T as ContentVisibility;
 use crate::properties::{ComputedValues, LonghandIdSet, StyleBuilder};
 use crate::values::computed::position::{
     PositionTryFallbacksTryTactic, PositionTryFallbacksTryTacticKeyword, TryTacticAdjustment,
@@ -251,6 +251,34 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
                 .mutate_box()
                 .set_adjusted_display(blockified_display, is_item_or_root);
         }
+    }
+
+    /// Sanderling: only formulas can have this layout.
+    /// <https://w3c.github.io/mathml-core/#new-display-math-value>
+    #[cfg(feature = "servo")]
+    fn adjust_for_math<E>(&mut self, element: Option<E>)
+    where
+        E: TElement,
+    {
+        use crate::values::specified::box_::{DisplayInside, DisplayOutside};
+        // Nothing floats in formulas.
+        if self.style.is_floating()
+            && self.style.get_parent_box().get_display().inside() == DisplayInside::Math
+        {
+            self.style.mutate_box().set_float(Float::None);
+        }
+        let display = *self.style.get_box().get_display();
+        if display.inside() != DisplayInside::Math
+            || (self.style.pseudo.is_none() && element.is_none_or(|e| e.is_mathml_element()))
+        {
+            return;
+        }
+        let flow = if display.outside() == DisplayOutside::Inline {
+            Display::Inline
+        } else {
+            Display::Block
+        };
+        self.style.mutate_box().set_adjusted_display(flow, false);
     }
 
     /// Compute a few common flags for both text and element's style.
@@ -525,7 +553,6 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
     /// an auto value
     ///
     /// <https://github.com/w3c/csswg-drafts/issues/8407>
-    #[cfg(feature = "gecko")]
     fn adjust_for_contain_intrinsic_size(&mut self) {
         let content_visibility = *self.style.get_box().get_content_visibility();
         if content_visibility != ContentVisibility::Auto {
@@ -1201,6 +1228,8 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         self.adjust_for_arrow_of_select(element);
         #[cfg(feature = "servo")]
         self.adjust_for_native_widget(layout_parent_style);
+        #[cfg(feature = "servo")]
+        self.adjust_for_math(element);
         self.blockify_if_necessary(layout_parent_style, element);
         #[cfg(feature = "gecko")]
         self.adjust_for_webkit_line_clamp();
@@ -1211,8 +1240,8 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         #[cfg(feature = "gecko")]
         {
             self.adjust_for_contain();
-            self.adjust_for_contain_intrinsic_size();
         }
+        self.adjust_for_contain_intrinsic_size();
         self.adjust_for_justify_items();
         self.adjust_for_table_text_align();
         self.adjust_for_writing_mode(layout_parent_style, element);

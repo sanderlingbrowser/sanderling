@@ -21,7 +21,7 @@ use crate::properties::ComputedValues;
 use crate::properties::PropertyDeclarationBlock;
 use crate::properties::longhands::display::computed_value::T as Display;
 #[cfg(feature = "servo")]
-use crate::rule_tree::RuleCascadeFlags;
+use crate::rule_tree::{RuleCascadeFlags, RuleTree};
 use crate::rule_tree::{CascadeLevel, CascadeOrigin, StrongRuleNode};
 use crate::selector_parser::{PseudoElement, RestyleDamage};
 use crate::shared_lock::Locked;
@@ -344,6 +344,49 @@ trait PrivateMatchMethods: TElement {
         true
     }
 
+    /// Added for Sanderling: the style of `@starting-style`, which transitions start from if there was
+    /// no style before, or `display: none`.
+    /// <https://drafts.csswg.org/css-transitions-2/#defining-before-change-style>
+    #[cfg(feature = "servo")]
+    fn starting_style(
+        &self,
+        context: &mut StyleContext<Self>,
+        old_values: Option<&Arc<ComputedValues>>,
+        new_values: &Arc<ComputedValues>,
+        pseudo_element: Option<&PseudoElement>,
+        primary_style: Option<&crate::style_resolver::PrimaryStyle>,
+    ) -> Option<Arc<ComputedValues>> {
+        if !new_values.get_ui().specifies_transitions()
+            || new_values.get_display().is_none()
+            || old_values.is_some_and(|old_values| !old_values.get_display().is_none())
+            || !RuleTree::has_starting_style(new_values.rules())
+        {
+            return None;
+        }
+        let inputs = CascadeInputs {
+            rules: Some(new_values.rules().clone()),
+            visited_rules: new_values.visited_rules().cloned(),
+            flags: new_values.flags.for_cascade_inputs(),
+            included_cascade_flags: RuleCascadeFlags::STARTING_STYLE,
+        };
+        let mut resolver = StyleResolverForElement::new(
+            *self,
+            context,
+            RuleInclusion::All,
+            PseudoElementResolution::IfApplicable,
+        );
+        let style = match (pseudo_element, primary_style) {
+            (Some(pseudo_element), Some(primary_style)) => resolver
+                .cascade_style_and_visited_for_pseudo_with_default_parents(
+                    inputs,
+                    pseudo_element,
+                    primary_style,
+                ),
+            _ => resolver.cascade_style_and_visited_with_default_parents(inputs),
+        };
+        (!style.style().get_display().is_none()).then_some(style.0)
+    }
+
     #[cfg(feature = "gecko")]
     fn maybe_resolve_starting_style(
         &self,
@@ -600,6 +643,33 @@ trait PrivateMatchMethods: TElement {
             }
         }
 
+        // Sanderling: a transition can keep the element in the top layer, or still out of it.
+        let primary_style = new_resolved_styles.primary_style();
+        let has_backdrop = primary_style.get_box().slow_clone_overlay().is_auto() && !primary_style.get_display().is_none();
+        if has_backdrop != new_resolved_styles.pseudos.has(&PseudoElement::Backdrop) {
+            let backdrop = has_backdrop.then(|| {
+                StyleResolverForElement::new(
+                    *self,
+                    context,
+                    RuleInclusion::All,
+                    PseudoElementResolution::IfApplicable,
+                )
+                .resolve_backdrop(&new_resolved_styles.primary)
+            });
+            match backdrop.flatten() {
+                Some(style) => new_resolved_styles
+                    .pseudos
+                    .set(&PseudoElement::Backdrop, style.0),
+                None => new_resolved_styles.pseudos.remove(&PseudoElement::Backdrop),
+            }
+        }
+
+        self.process_animations_for_pseudo(
+            context,
+            old_styles,
+            new_resolved_styles,
+            PseudoElement::Backdrop,
+        );
         self.process_animations_for_pseudo(
             context,
             old_styles,
@@ -627,8 +697,11 @@ trait PrivateMatchMethods: TElement {
 
         let key = AnimationSetKey::new_for_pseudo(self.as_node().opaque(), pseudo_element.clone());
         let style = match new_resolved_styles.pseudos.get(&pseudo_element) {
-            Some(style) => Arc::clone(style),
-            None => {
+            // Sanderling: nothing moves in an element that is not shown.
+            Some(style) if !new_resolved_styles.primary_style().get_display().is_none() => {
+                Arc::clone(style)
+            },
+            _ => {
                 if self.may_have_animations() {
                     context
                         .shared
@@ -639,7 +712,11 @@ trait PrivateMatchMethods: TElement {
             },
         };
 
-        let old_style = old_styles.pseudos.get(&pseudo_element).cloned();
+        let old_style = old_styles
+            .primary
+            .as_ref()
+            .filter(|style| !style.get_display().is_none())
+            .and_then(|_| old_styles.pseudos.get(&pseudo_element).cloned());
         self.process_animations_for_style(
             context,
             &old_style,
@@ -777,7 +854,6 @@ trait PrivateMatchMethods: TElement {
         primary_style: Option<&crate::style_resolver::PrimaryStyle>,
     ) -> bool {
         use crate::animation::{AnimationSetKey, AnimationState};
-        use crate::properties::longhands::animation_fill_mode::computed_value::single_value::T as AnimationFillMode;
 
         // We need to call this before accessing the `ElementAnimationSet` from the
         // map because this call will do a RwLock::read().
@@ -790,6 +866,18 @@ trait PrivateMatchMethods: TElement {
         // Sanderling: keyframes can depend on the rest of the style.
         let has_other_rules = self.has_css_animations(context.shared, pseudo_element.clone())
             && self.has_other_rules(context, old_values.as_ref(), new_values);
+
+        let starting_style = self.starting_style(
+            context,
+            old_values.as_ref(),
+            new_values,
+            pseudo_element.as_ref(),
+            primary_style,
+        );
+        let old_values = match starting_style {
+            Some(_) => &starting_style,
+            None => old_values,
+        };
 
         let might_need_transitions_update = self.might_need_transitions_update(
             context,
@@ -832,7 +920,8 @@ trait PrivateMatchMethods: TElement {
         // for all the keyframes. We only want to do this if we think that there's a
         // chance that the animations really changed.
         let style_attribute_changed = std::mem::take(&mut animation_set.style_attribute_changed)
-            && !animation_set.animations.is_empty();
+            && animation_set.depends_on_keyframes();
+        let has_other_rules = has_other_rules && animation_set.depends_on_keyframes();
         if needs_animations_update || has_other_rules || style_attribute_changed {
             // Sanderling: without this, an animation that runs would be taken for the style that
             // it starts from or ends with.
@@ -886,18 +975,9 @@ trait PrivateMatchMethods: TElement {
             .transitions
             .retain(|transition| transition.state != AnimationState::Finished);
 
-        // Finished animations still need to be kept around if they are filling
-        // forwards, since their end values keep applying to the element
-        // (animation-fill-mode: forwards / both). Otherwise they can be dropped.
-        animation_set.animations.retain(|animation| {
-            animation.state != AnimationState::Finished ||
-            // Changed for Sanderling: one can scroll back.
-            animation.follows_progress() ||
-            matches!(
-                animation.fill_mode,
-                AnimationFillMode::Forwards | AnimationFillMode::Both
-            )
-        });
+        // Changed for Sanderling: finished animations stay, also if they change nothing any more.
+        // Without them, the next change of the styles would take them for new ones and start them
+        // again.
 
         // If the ElementAnimationSet is empty, and don't store it in order to
         // save memory and to avoid extra processing later.
@@ -1027,6 +1107,12 @@ fn need_to_unconditionally_recascade_for_reset_change(
         if old_display.is_ruby_type() != new_display.is_ruby_type() {
             return true;
         }
+    }
+
+    // Sanderling: they have no styles while the contents are skipped.
+    #[cfg(feature = "servo")]
+    if old_values.get_box().content_visibility != new_values.get_box().content_visibility {
+        return true;
     }
 
     // Children with justify-items: auto may depend on our

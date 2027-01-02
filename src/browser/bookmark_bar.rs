@@ -197,12 +197,21 @@ impl Browser {
                 BookmarkView::new(name, None, true, &mut self.fonts, scale)
             }),
         };
-        if self.tabs.shows_bookmarks.replace(bookmarks.shows_bar()) != bookmarks.shows_bar() {
-            self.tabs.resize();
-        }
         self.bookmarks = Some(bookmarks);
+        self.follow_bookmarks_bar();
         self.shared.bookmarks_from.set(Some(self.id));
         self.redraw_strip();
+    }
+
+    /// Nobody who is asked for their name needs to be told about bookmarks at the same time, and
+    /// the first tab should not jump.
+    pub(super) fn follow_bookmarks_bar(&mut self) {
+        let is_wanted = self.bookmarks.as_ref().is_some_and(Bookmarks::shows_bar) && !self.is_welcoming()
+            && !(self.has_arrived() && self.bookmarks_view.items.is_empty() && self.bookmarks_view.other.is_none());
+        if self.tabs.shows_bookmarks.replace(is_wanted) != is_wanted {
+            self.tabs.resize();
+            self.redraw_strip();
+        }
     }
 
     fn bookmark_icon(&mut self, item: &Item) -> Option<Arc<Pixmap>> {

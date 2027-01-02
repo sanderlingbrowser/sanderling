@@ -915,6 +915,11 @@ impl Tabs {
         }
     }
 
+    /// Whether the page shows a map that one can walk in.
+    pub fn has_map(&self, page: &WebView) -> bool {
+        sanderling::maps::IS_ON && page.url().is_some_and(|url| self.ad_blocker.maps.has_map(page.id(), &url))
+    }
+
     /// Whether the active tab has a film for the small window, and whether one of it is there now.
     pub fn film(&self) -> Option<bool> {
         let tabs = self.tabs.borrow();
@@ -2309,7 +2314,7 @@ impl WebViewDelegate for Tabs {
         // The engine has looked at the rest.
         let link = link.filter(|(url, _)| {
             let is_same_site = from.as_ref().is_some_and(|from| from.origin() == url.origin());
-            is_same_site && url.query().is_none() && url.username().is_empty()
+            is_same_site && next_page::is_plain(url)
         });
         next.over(from, link);
         self.window.request_redraw();

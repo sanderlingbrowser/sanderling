@@ -6,10 +6,12 @@
 
 use crate::Zero;
 use crate::derives::*;
+use crate::typed_om::{ToTyped, TypedValue};
 use crate::values::generics::rect::Rect;
 use crate::values::generics::size::Size2D;
 use std::fmt::{self, Write};
 use style_traits::{CssWriter, ToCss};
+use thin_vec::ThinVec;
 
 /// A generic value for a single side of a `border-image-width` property.
 #[derive(
@@ -93,10 +95,8 @@ pub use self::GenericBorderImageSlice as BorderImageSlice;
     ToCss,
     ToResolvedValue,
     ToShmem,
-    ToTyped,
 )]
 #[repr(C)]
-#[typed(todo_derive_fields)]
 pub struct GenericBorderCornerRadius<L>(
     #[css(field_bound)]
     #[shmem(field_bound)]
@@ -104,6 +104,16 @@ pub struct GenericBorderCornerRadius<L>(
 );
 
 pub use self::GenericBorderCornerRadius as BorderCornerRadius;
+
+/// Sanderling: one value for both directions is that value, and two have no class.
+impl<L: PartialEq + ToTyped> ToTyped for BorderCornerRadius<L> {
+    fn to_typed(&self, dest: &mut ThinVec<TypedValue>) -> Result<(), ()> {
+        if self.0.width != self.0.height {
+            return Err(());
+        }
+        self.0.width.to_typed(dest)
+    }
+}
 
 impl<L> BorderCornerRadius<L> {
     /// Trivially create a `BorderCornerRadius`.

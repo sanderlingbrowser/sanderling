@@ -59,6 +59,7 @@ use crate::fetch::network_listener::ResourceTimingListener;
 use crate::navigation::{
     determine_creation_sandboxing_flags, determine_iframe_element_referrer_policy,
 };
+use crate::url::hold_blob_for_navigation;
 
 #[derive(PartialEq)]
 enum PipelineType {
@@ -586,6 +587,7 @@ impl HTMLIFrameElement {
             self.sandboxing_flag_set(),
         );
         load_data.destination = Destination::IFrame;
+        load_data.has_transient_activation = window.has_transient_activation();
         load_data.policy_container = Some(window.as_global_scope().policy_container());
         load_data.srcdoc = String::from(
             self.upcast::<Element>()
@@ -742,7 +744,9 @@ impl HTMLIFrameElement {
             self.sandboxing_flag_set(),
         );
         load_data.destination = Destination::IFrame;
+        load_data.has_transient_activation = window.has_transient_activation();
         load_data.policy_container = Some(window.as_global_scope().policy_container());
+        hold_blob_for_navigation(window.upcast(), &load_data);
         if propagate_encoding_to_child_document {
             load_data.container_document_encoding = Some(document.encoding());
         }
@@ -823,6 +827,7 @@ impl HTMLIFrameElement {
         );
         load_data.is_initial_about_blank = true;
         load_data.destination = Destination::IFrame;
+        load_data.has_transient_activation = window.has_transient_activation();
         load_data.policy_container = Some(window.as_global_scope().policy_container());
 
         // Step 7. Let navigable be a new navigable.

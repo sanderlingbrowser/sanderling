@@ -909,6 +909,22 @@ pub(crate) fn share_between_worlds(
     }
 }
 
+/// Added for Sanderling: reads what gets an event of its own if it cannot be read. The reason is
+/// forgotten: an exception that stays behind would end the page at the next one that is made.
+pub(crate) fn read_for_event(
+    cx: &mut JSContext,
+    global: &GlobalScope,
+    data: StructuredSerializedData,
+    rval: MutableHandleValue,
+) -> Option<Vec<DomRoot<MessagePort>>> {
+    let ports = read(cx, global, data, rval).ok();
+    if ports.is_none() {
+        // SAFETY: the context is in use on this thread.
+        unsafe { JS_ClearPendingException(cx) };
+    }
+    ports
+}
+
 /// Read structured serialized data, possibly containing transferred objects.
 /// Returns a vec of rooted transfer-received ports, or an error.
 pub(crate) fn read(

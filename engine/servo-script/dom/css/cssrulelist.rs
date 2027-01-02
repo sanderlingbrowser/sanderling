@@ -52,6 +52,8 @@ impl Convert<Error> for RulesMutateError {
 pub(crate) struct CSSRuleList {
     reflector_: Reflector,
     created_by_rule: Option<Dom<CSSGroupingRule>>,
+    /// Added for Sanderling: the `@keyframes` rule whose rules these are.
+    keyframes_rule: MutNullableDom<CSSRule>,
     parent_stylesheet: Dom<CSSStyleSheet>,
     #[ignore_malloc_size_of = "Stylo"]
     rules: RefCell<RulesSource>,
@@ -89,6 +91,7 @@ impl CSSRuleList {
         CSSRuleList {
             reflector_: Reflector::new(),
             created_by_rule: created_by_rule.map(Dom::from_ref),
+            keyframes_rule: Default::default(),
             parent_stylesheet: Dom::from_ref(parent_stylesheet),
             rules: RefCell::new(rules),
             dom_rules: DomRefCell::new(dom_rules),
@@ -113,6 +116,10 @@ impl CSSRuleList {
         )
     }
 
+    pub(super) fn set_keyframes_rule(&self, rule: &CSSRule) {
+        self.keyframes_rule.set(Some(rule));
+    }
+
     /// Should only be called for CssRules-backed rules. Use append_lazy_rule
     /// for keyframes-backed rules.
     pub(crate) fn insert_rule(
@@ -133,7 +140,7 @@ impl CSSRuleList {
         let index = idx as usize;
 
         let parent_stylesheet = self.parent_stylesheet.style_stylesheet();
-        let owner = self.parent_stylesheet.owner_node();
+        let owner = self.parent_stylesheet.loading_element();
         let loader = owner
             .as_ref()
             .map(|element| ElementStylesheetLoader::new(element));
@@ -282,13 +289,15 @@ impl CSSRuleList {
                             let guard = lock.read();
                             rules.read_with(&guard).keyframes[idx as usize].clone()
                         };
-                        DomRoot::upcast(CSSKeyframeRule::new(
+                        let rule: DomRoot<CSSRule> = DomRoot::upcast(CSSKeyframeRule::new(
                             cx,
                             self.global().as_window(),
                             self.created_by_rule.as_deref(),
                             parent_stylesheet,
                             rule,
-                        ))
+                        ));
+                        rule.set_parent_keyframes_rule(self.keyframes_rule.get().as_deref());
+                        rule
                     },
                 }
             })

@@ -1,7 +1,7 @@
 //! Saves files that pages offer. The network's threads write them to disk as they arrive, and the
 //! window only looks at how far they are.
 
-use std::collections::VecDeque;
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -19,8 +19,6 @@ const MOST_AT_ONCE: u32 = 5;
 /// How long after a click or a key a page can do that. Later it can save one file, as some take a
 /// while to put it together, and a frame none: that is most likely advertising.
 const INPUT_LIMIT: Duration = Duration::from_secs(10);
-/// How many tabs from other programs are remembered that have saved nothing yet.
-const MOST_FROM_OUTSIDE: usize = 100;
 /// How often the window hears about progress.
 const PROGRESS: Duration = Duration::from_millis(200);
 /// Some file systems allow no more than 255 bytes.
@@ -97,24 +95,38 @@ struct Shared {
     /// Pages that a download has started from, for closing those that were opened only for it.
     started_from: Vec<WebViewId>,
     next_id: u64,
+    /// Anywhere in the browser.
     last_input: Option<Instant>,
-    /// Since then.
-    started: u32,
-    /// Whether the person knows that the page has tried to save more.
-    is_told: bool,
-    /// Tabs that another program has opened, the latest last. See [`Downloads::allow_one`].
-    from_outside: VecDeque<FromOutside>,
+    /// Of tabs that have saved something or had a click or a key.
+    allowances: HashMap<Option<WebViewId>, Allowance>,
     is_changed: bool,
     /// Grows with every change.
     version: u64,
     folder: PathBuf,
 }
 
-struct FromOutside {
-    webview: WebViewId,
-    has_saved: bool,
-    /// As in [`Shared`].
+/// What a page can save. A click or a key counts only for the one that gets it: a page must not save
+/// more because the user does something in another tab or in the browser's own interface.
+#[derive(Default)]
+struct Allowance {
+    /// When the last one came to the page.
+    on_page: Option<Instant>,
+    /// When the last one was for the browser while this tab was shown, such as in the address bar.
+    near_page: Option<Instant>,
+    /// Files since then.
+    started: u32,
+    /// Whether the person knows that the page has tried to save more.
     is_told: bool,
+}
+
+impl Allowance {
+    fn most(&self) -> u32 {
+        if is_recent(self.on_page) { MOST_AT_ONCE } else { 1 }
+    }
+}
+
+fn is_recent(input: Option<Instant>) -> bool {
+    input.is_some_and(|input| input.elapsed() < INPUT_LIMIT)
 }
 
 impl Shared {
@@ -173,28 +185,32 @@ impl Downloads {
         std::mem::take(&mut self.shared().started_from)
     }
 
-    /// The user has clicked or pressed a key.
-    pub fn note_input(&self) {
+    /// The user has clicked or pressed a key somewhere in the browser, with this tab on the screen.
+    /// That can have been for opening a file in it, so it can save one more.
+    pub fn note_input(&self, shown: Option<WebViewId>) {
+        let now = Instant::now();
         let mut shared = self.shared();
-        shared.last_input = Some(Instant::now());
-        shared.started = 0;
-        shared.is_told = false;
-        shared.from_outside.retain(|tab| !tab.has_saved);
+        shared.last_input = Some(now);
+        (shared.allowances).retain(|_, tab| tab.started > 0 || is_recent(tab.on_page));
+        // What comes from no tab is not the page's either.
+        for webview in [shown, None] {
+            let tab = shared.allowances.entry(webview).or_default();
+            tab.near_page = Some(now);
+            tab.started = tab.started.min(tab.most() - 1);
+            tab.is_told = false;
+        }
+    }
+
+    /// The click or the key has gone to this page.
+    pub fn note_page_input(&self, webview: WebViewId) {
+        let tab = Allowance { on_page: Some(Instant::now()), ..Allowance::default() };
+        self.shared().allowances.insert(Some(webview), tab);
     }
 
     /// Another program has opened this tab, most likely because the user has clicked there. So it can
-    /// save one file, whatever others have saved since the last click here. A page that is in it
-    /// instead of a file gets no more than that either.
+    /// save one file. A page that is in it instead of a file gets no more than that either.
     pub fn allow_one(&self, webview: WebViewId) {
-        let mut shared = self.shared();
-        if shared.from_outside.len() == MOST_FROM_OUTSIDE {
-            shared.from_outside.pop_front();
-        }
-        shared.from_outside.push_back(FromOutside {
-            webview,
-            has_saved: false,
-            is_told: false,
-        });
+        self.shared().allowances.insert(Some(webview), Allowance::default());
     }
 
     /// The network's thread notices, and removes the file.
@@ -271,32 +287,17 @@ impl Downloads {
 
     fn allowed(&self, webview: Option<WebViewId>, is_in_frame: bool) -> Permission {
         let mut shared = self.shared();
-        let shared = &mut *shared;
-        let is_recent = shared
-            .last_input
-            .is_some_and(|last_input| last_input.elapsed() < INPUT_LIMIT);
-        if !is_recent && is_in_frame {
+        // A new tab may have been opened by the last click.
+        let near_page = shared.last_input;
+        let new = || Allowance { near_page, ..Allowance::default() };
+        let tab = shared.allowances.entry(webview).or_insert_with(new);
+        if is_in_frame && !is_recent(tab.on_page) && !is_recent(tab.near_page) {
             return Permission::Refused;
         }
-        let mut from_outside = shared.from_outside.iter_mut();
-        let tab = from_outside.find(|tab| Some(tab.webview) == webview);
-        let (is_allowed, is_told) = match tab {
-            Some(tab) if !is_recent => {
-                (!std::mem::replace(&mut tab.has_saved, true), &mut tab.is_told)
-            }
-            tab => {
-                if let Some(tab) = tab {
-                    tab.has_saved = true;
-                }
-                let most = if is_recent { MOST_AT_ONCE } else { 1 };
-                let is_allowed = shared.started < most;
-                shared.started += u32::from(is_allowed);
-                (is_allowed, &mut shared.is_told)
-            }
-        };
-        if is_allowed {
+        if tab.started < tab.most() {
+            tab.started += 1;
             Permission::Given
-        } else if std::mem::replace(is_told, true) {
+        } else if std::mem::replace(&mut tab.is_told, true) {
             Permission::Refused
         } else {
             Permission::RefusedAloud
@@ -1035,8 +1036,9 @@ mod tests {
             [start(true), start(false), start(false)],
             [false, true, false]
         );
-        downloads.note_input();
-        assert_eq!([start(true), start(false)], [true, true]);
+        // One in the browser's own interface is good for one more, also from a frame.
+        downloads.note_input(None);
+        assert_eq!([start(true), start(true), start(false)], [true, false, false]);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
@@ -1065,13 +1067,47 @@ mod tests {
         let is_refused = |item: &Item| item.state == State::Failed(Problem::Unasked);
         let count = || downloads.items().iter().filter(|item| is_refused(item)).count();
         assert_eq!(count(), 3);
-        // A click counts for all tabs, and one from another program has then had its file.
         downloads.allow_one(third);
-        downloads.note_input();
+        downloads.note_page_input(third);
         let saved = [(); 6].map(|()| start(third, false));
         assert_eq!(saved, [true, true, true, true, true, false]);
-        downloads.shared().last_input = None;
-        assert!(!start(third, false));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn input_counts_for_one_page() {
+        PipelineNamespace::install(PipelineNamespaceId(1));
+        let folder = std::env::temp_dir().join(format!("input-downloads-{}", std::process::id()));
+        let downloads = Downloads::new(folder.clone(), Arc::new(Nobody));
+        let save = |webview| {
+            let start = || {
+                let mut download = download("https://a.test/a.txt", "");
+                download.webview = Some(webview);
+                downloads.start(download).is_some()
+            };
+            [(); 7].into_iter().filter(|()| start()).count()
+        };
+        let pass = |webview, time: Duration| {
+            let mut shared = downloads.shared();
+            let tab = shared.allowances.get_mut(&Some(webview)).unwrap();
+            tab.on_page = tab.on_page.and_then(|input| input.checked_sub(time));
+        };
+        let [page, other, opened] = [(); 3].map(|()| WebViewId::new(PainterId::next()));
+        downloads.note_page_input(page);
+        assert_eq!(save(page), 5);
+        // A key for the browser, such as F6, is no click on the page. It is good for one file.
+        downloads.note_input(Some(page));
+        assert_eq!(save(page), 1);
+        pass(page, INPUT_LIMIT);
+        downloads.note_input(Some(page));
+        assert_eq!(save(page), 1);
+        // What the user does in another tab is nothing for this one.
+        for _ in 0..3 {
+            downloads.note_input(Some(other));
+            downloads.note_page_input(other);
+            assert_eq!(save(page), 0);
+        }
+        assert_eq!([save(other), save(opened)], [5, 1]);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
@@ -1080,7 +1116,13 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("downloads-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         let downloads = Downloads::new(folder.clone(), Arc::new(Nobody));
-        let start = |name| downloads.start(download("https://a.test/a.txt", name));
+        PipelineNamespace::install(PipelineNamespaceId(1));
+        let page = WebViewId::new(PainterId::next());
+        let start = |name| {
+            let mut download = download("https://a.test/a.txt", name);
+            download.webview = Some(page);
+            downloads.start(download)
+        };
         let files = || {
             let mut files: Vec<_> = std::fs::read_dir(&folder)
                 .unwrap()
@@ -1090,7 +1132,7 @@ mod tests {
             files
         };
 
-        downloads.note_input();
+        downloads.note_page_input(page);
         // Two with the same name at the same time.
         let (mut first, mut second) = (start("").unwrap(), start("").unwrap());
         assert!(first.write(b"one") && second.write(b"two") && second.write(b"!"));
@@ -1124,7 +1166,7 @@ mod tests {
         let items = downloads.items();
         assert_eq!(items.len(), 6);
         assert_eq!(items[5].state, State::Failed(Problem::Unasked));
-        downloads.note_input();
+        downloads.note_page_input(page);
         assert!(start("").is_some());
 
         // An extension's, which takes the place of an older file.

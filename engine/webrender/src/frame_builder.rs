@@ -31,7 +31,7 @@ use crate::renderer::{GpuBufferAddress, GpuBufferBuilder, GpuBufferBuilderF, Gpu
 use crate::render_target::{PictureCacheTarget, PictureCacheTargetKind};
 use crate::render_target::{RenderTargetContext, RenderTargetKind, RenderTarget};
 use crate::render_task_graph::{Pass, RenderTaskGraph, RenderTaskId, SubPassSurface};
-use crate::render_task_graph::{RenderPass, RenderTaskGraphBuilder};
+use crate::render_task_graph::{RenderPass, RenderTaskGraphBuilder, max_surface_bytes};
 use crate::render_task::{RenderTaskKind, StaticRenderTaskSurface};
 use crate::resource_cache::ResourceCache;
 use crate::scene::{BuiltScene, SceneProperties};
@@ -781,6 +781,7 @@ impl FrameBuilder {
             &mut gpu_buffer_builder,
             &mut deferred_resolves,
             scene.config.max_shared_surface_size,
+            max_surface_bytes(output_size),
             &frame_memory,
         );
 

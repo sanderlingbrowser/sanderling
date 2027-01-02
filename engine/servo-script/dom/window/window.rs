@@ -27,7 +27,7 @@ use embedder_traits::user_contents::{
     InheritedAddresses, UserContentManagerId, UserScript, UserScriptRunAt,
 };
 use embedder_traits::{
-    AlertResponse, ConfirmResponse, Cursor, EmbedderMsg, LoadStatus, PromptResponse, ScriptToEmbedderChan,
+    AlertResponse, ConfirmResponse, Cursor, EmbedderMsg, InputEvent, LoadStatus, PromptResponse, ScriptToEmbedderChan,
     SimpleDialogRequest, Theme, UntrustedNodeAddress, ViewportDetails, WorldDocumentId,
 };
 use euclid::{Point2D, Rect, Scale, Size2D, Vector2D};
@@ -1327,9 +1327,20 @@ impl Window {
         // Step 2: If window's relevant settings object's origin and window's relevant settings
         // object's top-level origin are not same origin-domain, then return true.
         //
-        // TODO: This check doesn't work currently because it seems that comparing two
-        // opaque domains doesn't work between GlobalScope::top_level_creation_url and
-        // Document::origin().
+        // Sanderling: the browser says that the page of the tab is asking, so the question must not
+        // be that of a stranger in a frame.
+        if !self.is_top_level() {
+            let document = self.Document();
+            let is_at_home = match self.top_level_document_if_local() {
+                Some(top) => document.origin().same_origin_domain(&top.origin()),
+                None => document
+                    .top_level_origin()
+                    .is_some_and(|top| top == *document.origin().immutable()),
+            };
+            if !is_at_home {
+                return true;
+            }
+        }
 
         // Step 3: If window's relevant agent's event loop's termination nesting level is nonzero,
         // then optionally return true.
@@ -2914,7 +2925,8 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
 
         let first = elements.next()?;
 
-        if elements.next().is_none() {
+        // Sanderling: an element whose name and id are the same is in there twice.
+        if elements.all(|other| std::ptr::eq(first, other)) {
             // Step 3.
             return Some(NamedPropertyValue::Element(DomRoot::from_ref(first)));
         }
@@ -2927,13 +2939,13 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         }
         impl CollectionFilter for WindowNamedGetter {
             fn filter(&self, elem: &Element, _root: &Node) -> bool {
+                if elem.get_id().as_ref() == Some(&self.name) {
+                    return is_named_element_with_id_attribute(elem);
+                }
                 let type_ = match elem.upcast::<Node>().type_id() {
                     NodeTypeId::Element(ElementTypeId::HTMLElement(type_)) => type_,
                     _ => return false,
                 };
-                if elem.get_id().as_ref() == Some(&self.name) {
-                    return true;
-                }
                 match type_ {
                     HTMLElementTypeId::HTMLEmbedElement |
                     HTMLElementTypeId::HTMLFormElement |
@@ -3437,6 +3449,8 @@ impl Window {
             .then(|| recording::note(Kind::Layout, || ("layout for a script".into(), String::new())));
         let reflow_result = self.layout.borrow_mut().reflow(reflow);
         drop(note);
+        // Before anything else, as the layout names elements that only live for sure until now.
+        document.tell_of_skipped_contents();
         let Some(reflow_result) = reflow_result else {
             self.update_inline_svgs(cx, vec![], is_for_display);
             if is_for_display && self.update_referred_elements(cx) {
@@ -3790,6 +3804,38 @@ impl Window {
         self.reflow(cx, ReflowGoal::LayoutQuery(query_msg));
     }
 
+    /// Sanderling: The same for a query about one node. If it is in an element whose contents are
+    /// left out, as `content-visibility: auto` allows, they come back.
+    pub(crate) fn layout_reflow_around(&self, cx: &mut JSContext, node: &Node, query: QueryMsg) {
+        self.layout_reflow(cx, query.clone());
+        let address = node.to_trusted_node_address();
+        // Again, as there may be more such elements in the first one.
+        while self
+            .layout
+            .borrow()
+            .show_skipped_contents(address, false)
+        {
+            self.layout_reflow(cx, query.clone());
+        }
+    }
+
+    /// Sanderling: The same for a query about the text in a node, or in the whole document.
+    pub(crate) fn layout_reflow_inside(
+        &self,
+        cx: &mut JSContext,
+        node: Option<&Node>,
+        query: QueryMsg,
+    ) {
+        self.layout_reflow(cx, query.clone());
+        let document = self.Document();
+        let address = node
+            .unwrap_or_else(|| document.upcast())
+            .to_trusted_node_address();
+        while self.layout.borrow().show_skipped_contents(address, true) {
+            self.layout_reflow(cx, query.clone());
+        }
+    }
+
     /// Trigger a reflow that is required by a certain queries.
     #[expect(unsafe_code)]
     pub(crate) fn layout_reflow_deprecated(&self, query_msg: QueryMsg) {
@@ -3812,7 +3858,7 @@ impl Window {
         node: &Node,
         value: String,
     ) -> Option<ServoArc<Font>> {
-        self.layout_reflow(cx, QueryMsg::ResolvedFontStyleQuery);
+        self.layout_reflow_around(cx, node, QueryMsg::ResolvedFontStyleQuery);
 
         let document = self.Document();
         let animations = document.animation_manager().sets();
@@ -3885,7 +3931,7 @@ impl Window {
         area: BoxAreaType,
         exclude_transform_and_inline: bool,
     ) -> Option<Rect<Au, CSSPixel>> {
-        self.layout_reflow(cx, QueryMsg::BoxArea);
+        self.layout_reflow_around(cx, node, QueryMsg::BoxArea);
         self.box_area_query_without_reflow(node, area, exclude_transform_and_inline)
     }
 
@@ -3895,21 +3941,21 @@ impl Window {
         node: &Node,
         area: BoxAreaType,
     ) -> CSSPixelRectVec {
-        self.layout_reflow(cx, QueryMsg::BoxAreas);
+        self.layout_reflow_around(cx, node, QueryMsg::BoxAreas);
         self.layout
             .borrow()
             .query_box_areas(node.to_trusted_node_address(), area)
     }
 
     pub(crate) fn client_rect_query(&self, cx: &mut JSContext, node: &Node) -> Rect<i32, CSSPixel> {
-        self.layout_reflow(cx, QueryMsg::ClientRectQuery);
+        self.layout_reflow_around(cx, node, QueryMsg::ClientRectQuery);
         self.layout
             .borrow()
             .query_client_rect(node.to_trusted_node_address())
     }
 
     pub(crate) fn current_css_zoom_query(&self, cx: &mut JSContext, node: &Node) -> f32 {
-        self.layout_reflow(cx, QueryMsg::CurrentCSSZoomQuery);
+        self.layout_reflow_around(cx, node, QueryMsg::CurrentCSSZoomQuery);
         self.layout
             .borrow()
             .query_current_css_zoom(node.to_trusted_node_address())
@@ -4008,6 +4054,13 @@ impl Window {
         property: PropertyId,
     ) -> DOMString {
         self.layout_reflow_deprecated(QueryMsg::ResolvedStyleQuery(property.clone()));
+        while self
+            .layout
+            .borrow()
+            .show_skipped_contents_for_style(element, &property)
+        {
+            self.layout_reflow_deprecated(QueryMsg::ResolvedStyleQuery(property.clone()));
+        }
 
         let document = self.Document();
         let animations = document.animation_manager().sets();
@@ -4050,7 +4103,7 @@ impl Window {
         cx: &mut JSContext,
         node: &Node,
     ) -> (Option<DomRoot<Element>>, Rect<Au, CSSPixel>) {
-        self.layout_reflow(cx, QueryMsg::OffsetParentQuery);
+        self.layout_reflow_around(cx, node, QueryMsg::OffsetParentQuery);
         let response = self
             .layout
             .borrow()
@@ -4115,7 +4168,7 @@ impl Window {
         node: &Node,
         point_in_viewport: Point2D<Au, CSSPixel>,
     ) -> Option<(DomRoot<Node>, Utf32CodeUnits)> {
-        self.layout_reflow(cx, QueryMsg::TextIndexOrSegmentQuery);
+        self.layout_reflow_around(cx, node, QueryMsg::TextIndexOrSegmentQuery);
         let result = self
             .layout
             .borrow()
@@ -4132,7 +4185,7 @@ impl Window {
         node: &Node,
         point_in_viewport: Point2D<Au, CSSPixel>,
     ) -> Option<RootedSelectionBoundary> {
-        self.layout_reflow(cx, QueryMsg::TextIndexOrSegmentQuery);
+        self.layout_reflow_around(cx, node, QueryMsg::TextIndexOrSegmentQuery);
         let (node, offset) = self
             .layout
             .borrow()
@@ -4154,7 +4207,7 @@ impl Window {
         node: &Node,
         range: RangeAny<Utf32CodeUnits>,
     ) -> CSSPixelRectVec {
-        self.layout_reflow(cx, QueryMsg::TextAreasQuery);
+        self.layout_reflow_around(cx, node, QueryMsg::TextAreasQuery);
         self.layout
             .borrow()
             .query_text_areas(node.to_trusted_node_address(), range)
@@ -4172,7 +4225,7 @@ impl Window {
         offset: Utf32CodeUnitsOrNodeOffset,
         granularity: SegmentGranularity,
     ) -> Option<(RootedSelectionBoundary, RootedSelectionBoundary)> {
-        self.layout_reflow(cx, QueryMsg::TextIndexOrSegmentQuery);
+        self.layout_reflow_around(cx, node, QueryMsg::TextIndexOrSegmentQuery);
         let ((start_node, start_offset), (end_node, end_offset)) = self
             .layout()
             .query_text_segment(node.to_trusted_node_address(), offset, granularity)?;
@@ -4221,11 +4274,39 @@ impl Window {
         flags: HitTestFlags,
         input_event: &ConstellationInputEvent,
     ) -> Option<HitTestResult> {
-        self.hit_test_from_point_in_viewport(
-            cx,
-            flags,
-            input_event.hit_test_result.as_ref()?.point_in_viewport,
-        )
+        let point = input_event.hit_test_result.as_ref()?.point_in_viewport;
+        // Sanderling: as long as a button is held, and when it is released, the page hears of the
+        // mouse outside of its window or frame as well. Nothing is there, so the event is for the
+        // root element, and text is selected up to the closest place inside.
+        let is_held = match &input_event.event.event {
+            InputEvent::MouseMove(event) => {
+                !event.is_compatibility_event_for_touch &&
+                    !input_event.pressed_mouse_buttons.is_empty()
+            },
+            InputEvent::MouseButton(event) => !event.is_compatibility_event_for_touch,
+            _ => false,
+        };
+        let size = self.viewport_details.get().size;
+        let is_inside =
+            (0.0..size.width).contains(&point.x) && (0.0..size.height).contains(&point.y);
+        if !is_held || is_inside {
+            return self.hit_test_from_point_in_viewport(cx, flags, point);
+        }
+        let inside = Point2D::new(
+            point.x.clamp(0.0, (size.width - 1.0).max(0.0)),
+            point.y.clamp(0.0, (size.height - 1.0).max(0.0)),
+        );
+        let closest = self.hit_test_from_point_in_viewport(cx, flags, inside);
+        let point_in_page = point + self.scroll_offset(cx).cast_unit();
+        Some(HitTestResult {
+            node: DomRoot::upcast(self.Document().GetDocumentElement()?),
+            dom_position_for_selection: closest
+                .and_then(|closest| closest.dom_position_for_selection),
+            cursor: Cursor::Default,
+            point_in_node: point_in_page.cast_unit(),
+            point_in_frame: point,
+            point_relative_to_initial_containing_block: point_in_page,
+        })
     }
 
     #[expect(unsafe_code)]
@@ -5470,7 +5551,7 @@ impl Window {
             let mut realm = AutoRealm::new(cx, NonNull::new(obj.get()).unwrap());
             let cx = &mut *realm;
             rooted!(&in(cx) let mut message_clone = UndefinedValue());
-            if let Ok(ports) = structuredclone::read(cx, this.upcast(), data, message_clone.handle_mut()) {
+            if let Some(ports) = structuredclone::read_for_event(cx, this.upcast(), data, message_clone.handle_mut()) {
                 // Step 7.6, 7.7
                 MessageEvent::dispatch_jsval(
                     cx,
@@ -5549,7 +5630,7 @@ fn is_named_element_with_name_attribute(elem: &Element) -> bool {
 }
 
 fn is_named_element_with_id_attribute(elem: &Element) -> bool {
-    elem.is_html_element() || elem.is_svg_element()
+    elem.is_html_element() || elem.is_svg_element() || *elem.namespace() == html5ever::ns!(mathml)
 }
 
 #[expect(unsafe_code)]

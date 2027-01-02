@@ -9,4 +9,5 @@ interface MathMLElement : Element {
 };
 
 MathMLElement includes GlobalEventHandlers;
+MathMLElement includes ElementCSSInlineStyle;
 MathMLElement includes HTMLOrSVGOrMathMLElement;

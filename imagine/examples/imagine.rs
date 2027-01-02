@@ -14,7 +14,7 @@ fn main() {
     for (i, wish) in args[4..].iter().enumerate() {
         let start = Instant::now();
         let mut picture = None;
-        let made = imagination.figure(wish, args[3].parse().unwrap(), &AtomicBool::new(false), |v| {
+        let made = imagination.figure(wish, args[3].parse().unwrap(), 0.0, &AtomicBool::new(false), |v| {
             if v >= 0.4 && picture.is_none() {
                 picture = Some(start.elapsed());
             }

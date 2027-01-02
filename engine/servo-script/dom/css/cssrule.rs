@@ -20,6 +20,7 @@ use super::csskeyframesrule::CSSKeyframesRule;
 use super::cssfunctiondeclarations::CSSFunctionDeclarations;
 use super::cssfunctionrule::CSSFunctionRule;
 use super::csslayerblockrule::CSSLayerBlockRule;
+use super::cssstartingstylerule::CSSStartingStyleRule;
 use super::csslayerstatementrule::CSSLayerStatementRule;
 use super::cssviewtransitionrule::CSSViewTransitionRule;
 use super::cssmediarule::CSSMediaRule;
@@ -34,7 +35,7 @@ use super::csssupportsrule::CSSSupportsRule;
 use super::cssunsupportedrule::CSSUnsupportedRule;
 use crate::dom::bindings::codegen::Bindings::CSSRuleBinding::CSSRuleMethods;
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::root::{Dom, DomRoot};
+use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::cssgroupingrule::CSSGroupingRule;
 use crate::dom::window::Window;
@@ -61,6 +62,12 @@ pub(crate) struct CSSRule {
     /// We keep parent_stylesheet in that case because insertRule needs it
     /// for the stylesheet’s base URL and namespace prefixes.
     parent_stylesheet_removed: Cell<bool>,
+
+    /// Added for Sanderling: the `@keyframes` rule that this is in, which is not a grouping rule.
+    parent_keyframes_rule: MutNullableDom<CSSRule>,
+
+    /// Added for Sanderling: the rule has been taken out of its parent rule.
+    is_removed_from_parent: Cell<bool>,
 }
 
 impl CSSRule {
@@ -73,6 +80,8 @@ impl CSSRule {
             parent_rule: parent_rule.map(Dom::from_ref),
             parent_stylesheet: Dom::from_ref(parent_stylesheet),
             parent_stylesheet_removed: Cell::new(false),
+            parent_keyframes_rule: Default::default(),
+            is_removed_from_parent: Cell::new(false),
         }
     }
 
@@ -94,6 +103,8 @@ impl CSSRule {
         } else if let Some(rule) = self.downcast::<CSSContainerRule>() {
             rule as &dyn SpecificCSSRule
         } else if let Some(rule) = self.downcast::<CSSSupportsRule>() {
+            rule as &dyn SpecificCSSRule
+        } else if let Some(rule) = self.downcast::<CSSStartingStyleRule>() {
             rule as &dyn SpecificCSSRule
         } else if let Some(rule) = self.downcast::<CSSLayerBlockRule>() {
             rule as &dyn SpecificCSSRule
@@ -264,7 +275,14 @@ impl CSSRule {
                 parent_stylesheet,
                 s,
             )),
-            rule @ (StyleCssRule::StartingStyle(_) | StyleCssRule::CustomMedia(_)) => {
+            StyleCssRule::StartingStyle(s) => DomRoot::upcast(CSSStartingStyleRule::new(
+                cx,
+                window,
+                parent_rule,
+                parent_stylesheet,
+                s,
+            )),
+            rule @ StyleCssRule::CustomMedia(_) => {
                 DomRoot::upcast(CSSUnsupportedRule::new(
                     cx,
                     window,
@@ -318,7 +336,11 @@ impl CSSRule {
     /// Sets owner sheet/rule to null
     pub(crate) fn detach(&self) {
         self.deparent();
-        // should set parent rule to None when we add parent rule support
+        self.is_removed_from_parent.set(true);
+    }
+
+    pub(super) fn set_parent_keyframes_rule(&self, rule: Option<&CSSRule>) {
+        self.parent_keyframes_rule.set(rule);
     }
 
     /// Sets owner sheet to null (and does the same for all children)
@@ -328,6 +350,9 @@ impl CSSRule {
         // Spec doesn't ask us to do this, but it makes sense
         // and browsers implement this behavior
         self.as_specific().deparent_children();
+        if let Some(rule) = self.downcast::<CSSGroupingRule>() {
+            rule.deparent_children();
+        }
     }
 
     pub(crate) fn parent_rule(&self) -> Option<&CSSGroupingRule> {
@@ -442,7 +467,12 @@ impl CSSRule {
                     rule.update_rule(s.clone(), guard);
                 }
             },
-            StyleCssRule::StartingStyle(_) | StyleCssRule::CustomMedia(_) => {
+            StyleCssRule::StartingStyle(s) => {
+                if let Some(rule) = self.downcast::<CSSStartingStyleRule>() {
+                    rule.update_rule(s.clone(), guard);
+                }
+            },
+            StyleCssRule::CustomMedia(_) => {
                 if let Some(rule) = self.downcast::<CSSUnsupportedRule>() {
                     rule.update_rule(style_rule.clone());
                 }
@@ -485,9 +515,13 @@ impl CSSRuleMethods<crate::DomTypeHolder> for CSSRule {
 
     /// <https://drafts.csswg.org/cssom/#dom-cssrule-parentrule>
     fn GetParentRule(&self) -> Option<DomRoot<CSSRule>> {
+        if self.is_removed_from_parent.get() {
+            return None;
+        }
         self.parent_rule
             .as_ref()
             .map(|rule| DomRoot::from_ref(rule.upcast::<CSSRule>()))
+            .or_else(|| self.parent_keyframes_rule.get())
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-cssrule-parentstylesheet>

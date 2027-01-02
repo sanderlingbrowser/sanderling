@@ -35,6 +35,7 @@ pub mod ${property.ident} {
         declaration.debug_crash("Should physicalize before entering here");
         % else:
         context.for_non_inherited_property = ${"false" if property.style_struct.inherited else "true"};
+        context.for_font_number = ${"true" if property.name in ("font-weight", "font-width", "font-style", "font-size-adjust", "font-feature-settings", "font-variation-settings") else "false"};
         % if property.logical_group:
         debug_assert_eq!(
             declaration.id().as_longhand().unwrap().logical_group(),

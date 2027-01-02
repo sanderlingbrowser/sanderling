@@ -39,6 +39,8 @@ impl Type {
         let answer = match &self.codecs {
             _ if !self.is_known() => return SupportsMediaType::No,
             None => return SupportsMediaType::Maybe,
+            // `codecs=` says as much as nothing at all.
+            Some(codecs) if codecs.is_empty() => return SupportsMediaType::Maybe,
             Some(codecs) => codecs.iter().all(|codec| self.has(codec)),
         };
         if answer { SupportsMediaType::Probably } else { SupportsMediaType::No }

@@ -99,6 +99,20 @@ pub struct Line {
 }
 
 impl Line {
+    /// The same with its letters further apart, or closer together.
+    pub fn spaced(mut self, by: f32) -> Self {
+        let mut count = 0.0;
+        for glyph in self.runs.iter_mut().flat_map(|run| &mut run.glyphs) {
+            glyph.x += count * by;
+            count += 1.0;
+        }
+        for (index, (_, x)) in self.places.iter_mut().enumerate() {
+            *x += index as f32 * by;
+        }
+        self.width += count * by;
+        self
+    }
+
     /// Where a cursor at this position in the text goes.
     pub fn x(&self, position: usize) -> f32 {
         self.places
@@ -128,6 +142,16 @@ impl Fonts {
         fonts.candidates.insert(0, Candidate::new(in_system_folder("consola.ttf"), 0, false));
         #[cfg(target_os = "macos")]
         fonts.candidates.insert(0, Candidate::new(in_system_folder("/System/Library/Fonts/Menlo.ttc"), 0, false));
+        fonts
+    }
+
+    /// For headings: Newsreader, as on the page for somebody new. What it does not have comes from the
+    /// system's fonts.
+    pub fn heading() -> Self {
+        let mut fonts = Self::new();
+        let font = fontsan::process(include_bytes!("welcome/newsreader.woff2"));
+        let face = font.ok().and_then(|font| Face::new(Arc::new(font), 0, 0));
+        fonts.candidates.insert(0, Candidate { face: Some(face), ..Candidate::new(PathBuf::new(), 0, false) });
         fonts
     }
 
@@ -341,24 +365,22 @@ fn in_system_folder(file: &str) -> PathBuf {
 fn open(file: &Path, index: u32, named_instance: u16) -> Option<Face> {
     let file = File::open(file).ok()?;
     // SAFETY: the system's font files do not change while programs use them. Servo does the same.
-    let data = Arc::new(unsafe { Mmap::map(&file) }.ok()?);
-    let shared: Arc<dyn AsRef<[u8]> + Send + Sync> = data.clone();
-    let mut shaping = Font::new(shared.clone(), index)?;
-    if let Some(style) = named_instance.checked_sub(1) {
-        shaping = shaping
-            .instance_builder()
-            .named_instance(style.into())
-            .build();
+    Face::new(Arc::new(unsafe { Mmap::map(&file) }.ok()?), index, named_instance)
+}
+
+impl Face {
+    fn new(data: Arc<dyn AsRef<[u8]> + Send + Sync>, index: u32, named_instance: u16) -> Option<Self> {
+        let mut shaping = Font::new(data.clone(), index)?;
+        if let Some(style) = named_instance.checked_sub(1) {
+            shaping = shaping.instance_builder().named_instance(style.into()).build();
+        }
+        let coordinates = shaping.normalized_coords();
+        Some(Self {
+            coordinates: coordinates.iter().map(|coordinate| coordinate.to_bits()).collect(),
+            shaping,
+            drawing: FontData::new(Blob::new(data), index),
+        })
     }
-    let coordinates = shaping.normalized_coords();
-    Some(Face {
-        coordinates: coordinates
-            .iter()
-            .map(|coordinate| coordinate.to_bits())
-            .collect(),
-        shaping,
-        drawing: FontData::new(Blob::new(shared), index),
-    })
 }
 
 /// The fonts that are installed. Every distribution has others, in other places.
@@ -414,6 +436,17 @@ mod tests {
             assert_eq!(line.position(line.x(position) + 0.1, text.len()), position);
         }
         assert_eq!(line.position(1000.0, text.len()), text.len());
+    }
+
+    #[test]
+    fn headings_have_their_own_font() {
+        let (mut heading, mut plain) = (Fonts::heading(), Fonts::new());
+        let text = "How are you doing today?";
+        let line = heading.line(text, 60.0);
+        assert!(matches!(heading.candidates[0].face, Some(Some(_))));
+        assert!(line.runs.len() == 1 && line.width != plain.line(text, 60.0).width);
+        let (width, count) = (line.width, text.len() as f32);
+        assert!((line.spaced(-1.0).width - (width - count)).abs() < 0.01);
     }
 
     #[test]

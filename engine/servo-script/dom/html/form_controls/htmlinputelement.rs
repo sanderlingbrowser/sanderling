@@ -77,7 +77,7 @@ use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlformelement::{
     FormControl, FormDatum, FormDatumValue, FormSubmitterElement, HTMLFormElement,
 };
-use crate::dom::input_type::radio_input_type::radio_group_iter_unrooted;
+use crate::dom::input_type::radio_input_type::{radio_group_iter, radio_group_iter_unrooted};
 use crate::dom::input_type::step::{StepRounding, add_steps, is_on_step, round_to_step};
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::virtualmethods::VirtualMethods;
@@ -157,6 +157,9 @@ pub(crate) struct HTMLInputElement {
     /// <https://html.spec.whatwg.org/multipage/#user-validity>
     user_validity: Cell<bool>,
     changed_by_user_while_focused: Cell<bool>,
+    /// Added for Sanderling: the value that the page knows from the last `change` event, or the
+    /// one at the time of the focus. Only kept for texts that people can type.
+    committed_value: DomRefCell<Option<String>>,
 
     /// <https://w3c.github.io/selection-api/#dfn-has-scheduled-selectionchange-event>
     has_scheduled_selectionchange_event: Cell<bool>,
@@ -178,6 +181,31 @@ static DEFAULT_MIN_LENGTH: i32 = -1;
 
 #[expect(non_snake_case)]
 impl HTMLInputElement {
+    /// Sanderling: whether a link around this is followed by a click, as this does nothing of its own
+    /// with it.
+    pub(crate) fn leaves_click_to_link(&self) -> bool {
+        if self
+            .upcast::<Element>()
+            .has_attribute(&local_name!("popovertarget"))
+        {
+            return false;
+        }
+        match *self.input_type() {
+            InputType::Submit(_) | InputType::Reset(_) | InputType::Image(_) => {
+                self.form_owner().is_none()
+            },
+            InputType::Button(_) |
+            InputType::Email(_) |
+            InputType::Number(_) |
+            InputType::Password(_) |
+            InputType::Search(_) |
+            InputType::Tel(_) |
+            InputType::Text(_) |
+            InputType::Url(_) => true,
+            _ => false,
+        }
+    }
+
     fn new_inherited(
         local_name: LocalName,
         prefix: Option<Prefix>,
@@ -218,6 +246,7 @@ impl HTMLInputElement {
             internal_value: Default::default(),
             user_validity: Cell::new(false),
             changed_by_user_while_focused: Cell::new(false),
+            committed_value: Default::default(),
             form_owner: Default::default(),
             labels_node_list: MutNullableDom::new(None),
             validity_state: Default::default(),
@@ -438,9 +467,32 @@ impl HTMLInputElement {
         InputActivationType::new_from_input_type(&self.input_type()).is_some()
     }
 
-    #[inline]
-    pub(crate) fn changed_by_user_while_focused(&self) -> bool {
-        self.changed_by_user_while_focused.get()
+    /// Fires `change` if the user has changed the value since the last time and it isn't back
+    /// at what it was: when the element loses the focus, and at Enter.
+    pub(crate) fn commit_change_of_user(&self, cx: &mut JSContext) {
+        if !self.changed_by_user_while_focused.get() ||
+            !self.does_change_event_apply() ||
+            self.has_defined_activation_behavior()
+        {
+            return;
+        }
+        self.changed_by_user_while_focused.set(false);
+        self.set_user_validity(cx.no_gc(), true);
+        if self.committed_value.borrow().is_some() {
+            let value = String::from(self.Value());
+            let known = self.committed_value.borrow_mut().replace(value.clone());
+            if known.is_some_and(|known| known == value) {
+                return;
+            }
+        }
+        self.fire_value_change_events(cx, ValueChangeEvents::Change);
+    }
+
+    /// Takes the value of now as the one that the page knows.
+    fn note_committed_value(&self) {
+        *self.committed_value.borrow_mut() = self
+            .is_textual_or_password()
+            .then(|| String::from(self.Value()));
     }
 
     pub(crate) fn set_user_validity(&self, no_gc: &NoGC, value: bool) {
@@ -1386,6 +1438,7 @@ impl TextControlElement for HTMLInputElement {
     fn handle_key_reaction(&self, cx: &mut JSContext, action: KeyReaction) {
         match action {
             KeyReaction::TriggerDefaultAction => {
+                self.commit_change_of_user(cx);
                 self.implicit_submission(cx);
             },
             KeyReaction::DispatchInput(text, input_type) => {
@@ -2332,6 +2385,7 @@ impl HTMLInputElement {
     /// > state defines one.
     pub(crate) fn reset(&self, cx: &mut JSContext) {
         self.set_user_validity(cx.no_gc(), false);
+        self.changed_by_user_while_focused.set(false);
         self.value_dirty.set(false);
 
         // We set the value and sanitize all in one go.
@@ -2480,8 +2534,16 @@ impl HTMLInputElement {
     }
 
     fn value_changed_and_still_valid(&self, cx: &mut JSContext, changed_by_user: bool) {
-        self.changed_by_user_while_focused
-            .set(changed_by_user && self.upcast::<Element>().focus_state());
+        if changed_by_user {
+            self.changed_by_user_while_focused
+                .set(self.upcast::<Element>().focus_state());
+        } else if !self.changed_by_user_while_focused.get() &&
+            self.committed_value.borrow().is_some()
+        {
+            // Scripts that put a number in form while it is typed change nothing for the user, who
+            // has still made a change.
+            self.note_committed_value();
+        }
         self.upcast::<Node>()
             .note_for_accessibility(AccessibilityDamage::Node);
         self.maybe_update_shared_selection();
@@ -2622,7 +2684,10 @@ impl HTMLInputElement {
             document
                 .embedder_controls()
                 .hide_embedder_control_for_element(self.upcast());
+            *self.committed_value.borrow_mut() = None;
         } else if *event_type == *"focus" {
+            self.changed_by_user_while_focused.set(false);
+            self.note_committed_value();
             let input_type = &*self.input_type();
             let Ok(mut input_method_type) = input_type.try_into() else {
                 return;
@@ -2989,12 +3054,29 @@ impl VirtualMethods for HTMLInputElement {
     }
 
     fn moving_steps(&self, cx: &mut JSContext, context: &MoveContext) {
+        let old_form_owner = self.form_owner();
         if let Some(super_type) = self.super_type() {
             super_type.moving_steps(cx, context);
         }
         self.input_type()
             .as_specific()
             .run_shared_bind_to_tree_or_moving_steps(cx, self);
+
+        // Added for Sanderling: the group that a radio button leaves and the one that it joins.
+        if matches!(*self.input_type(), InputType::Radio(_)) {
+            let group = self.radio_group_name();
+            let old_root = context
+                .old_ancestor
+                .GetRootNode(&GetRootNodeOptions::empty());
+            let old_group: Vec<_> =
+                radio_group_iter(self, group.as_ref(), old_form_owner.as_deref(), &old_root)
+                    .collect();
+            for radio in old_group {
+                radio.update_indeterminate_state(cx.no_gc());
+                radio.validate(cx, ValidationFlags::all());
+            }
+            perform_radio_group_validation(cx, self, group.as_ref());
+        }
     }
 
     fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {

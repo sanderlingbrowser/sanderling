@@ -1,0 +1,164 @@
+day
+sky #3f8fc4 to #d3ecf0
+clouds 0.42 #ffffff
+stars 0
+sun 0.8 0.84 size 0.03 #fff3d2 glow 0.55 rays 0
+sea #17606f to #5cc3bd waves 0.8
+ground #ecc98d
+land #3f7480
+mist 0.25
+rain 0
+
+dawn
+sky #5d83b5 to #fbd9bd
+clouds 0.4 #ffe9dc
+stars 0.05
+sun 0.76 0.47 size 0.045 #ffd9a0 glow 0.75 rays 0
+sea #2c6279 to #7fb9bb waves 0.6
+ground #e6c299
+land #596f8c
+mist 0.45
+rain 0
+
+dusk
+sky #33406f to #f0a27c
+clouds 0.45 #e79b8d
+stars 0.25
+sun 0.22 0.45 size 0.05 #ffc07a glow 0.75 rays 0
+sea #26486a to #7c8fa3 waves 0.7
+ground #c99d7e
+land #3b3f63
+mist 0.3
+rain 0
+
+night
+sky #0b1430 to #2e4a6e
+clouds 0.25 #3c5074
+stars 0.9
+moon 0.78 0.8 size 0.036 #f6efd9 glow 0.22 rays 0 full 0
+sea #0b2038 to #2b5570 waves 0.55
+ground #5d6273
+land #16233f
+mist 0.25
+rain 0
+
+happy
+sky #1f93d6 to #fff0bf
+clouds 0.34 #fffdf4
+stars 0
+sun 0.8 0.8 size 0.05 #ffe27a glow 0.75 rays 0.25
+sea #0f7c8c to #5fe0cf waves 0.9
+ground #f8d58e
+land #3d9a83
+mist 0.15
+rain 0
+
+excited
+sky #5b3fa8 to #ffc06b
+clouds 0.42 #ff9fa0
+stars 0.1
+sun 0.5 0.47 size 0.085 #ffe08a glow 0.9 rays 0.9
+sea #2b4a92 to #ff9e86 waves 1.25
+ground #f5b583
+land #6a3f86
+mist 0.15
+rain 0
+
+calm
+sky #7fb0c0 to #e9f1e6
+clouds 0.3 #f8fbf7
+stars 0
+sun 0.24 0.7 size 0.034 #fff6df glow 0.45 rays 0
+sea #43808a to #a3d3c9 waves 0.28
+ground #e9dabb
+land #6f9c9c
+mist 0.6
+rain 0
+
+love
+sky #9a6fb0 to #ffd0c2
+clouds 0.46 #ffc4cf
+stars 0.05
+sun 0.66 0.5 size 0.075 #ffe0c4 glow 0.7 rays 0.1
+sea #7a5f98 to #f2a9b4 waves 0.5
+ground #eec3ae
+land #8d6494
+mist 0.35
+rain 0
+
+tired
+sky #0d1233 to #3d4778
+clouds 0.22 #3d4670
+stars 1
+moon 0.77 0.76 size 0.06 #fbf0d0 glow 0.28 rays 0 full 0
+sea #101d40 to #39527e waves 0.3
+ground #5b5c78
+land #1a2148
+mist 0.45
+rain 0
+
+sad
+sky #51677d to #e6cdb4
+clouds 0.72 #a9b4bf
+stars 0
+sun 0.7 0.45 size 0.0 #ffdcae glow 0.55 rays 0.15
+sea #3c5a6b to #8fa9ab waves 0.5
+ground #c2ab91
+land #566b7b
+mist 0.45
+rain 0.55
+
+stressed
+sky #3d7f86 to #d5ecdc
+clouds 0.16 #eaf5ee
+stars 0
+sun 0.22 0.78 size 0.03 #fff7e0 glow 0.4 rays 0
+sea #2f7478 to #8fd3c2 waves 0.3
+ground #e5d8b4
+land #5b9388
+mist 0.5
+rain 0
+
+angry
+sky #3a2b4a to #f08a55
+clouds 0.8 #8e4d55
+stars 0
+sun 0.3 0.46 size 0.055 #ff9a52 glow 0.85 rays 0.3
+sea #2b3350 to #8c6a74 waves 1.7
+ground #a67a63
+land #33264a
+mist 0.15
+rain 0
+
+focused
+sky #8fb3cf to #f4f2ea
+clouds 0.0 #ffffff
+stars 0
+sun 0.86 0.86 size 0.022 #fffaf0 glow 0.35 rays 0
+sea #4d7f94 to #b5d3d6 waves 0.35
+ground #ebe1cb
+land #7d9db0
+mist 0.45
+rain 0
+
+bored
+sky #141d4a to #2f8f95
+clouds 0.3 #7f78d8
+stars 0.9
+moon 0.78 0.74 size 0.064 #fff4c9 glow 0.5 rays 0.9 full 1.0
+sea #123a63 to #3fb5b0 waves 0.9
+ground #8f7fae
+land #241f55
+mist 0.25
+rain 0
+
+unwell
+sky #8a9dbd to #fbe3d2
+clouds 0.45 #fff4ec
+stars 0
+sun 0.24 0.5 size 0.05 #ffe9cc glow 0.6 rays 0
+sea #6688a0 to #b9cfd0 waves 0.25
+ground #eed7bd
+land #8297b0
+mist 0.75
+rain 0

@@ -36,4 +36,5 @@ partial interface HTMLEmbedElement {
   [CEReactions] attribute DOMString type;
   [CEReactions] attribute DOMString align;
   [CEReactions] attribute DOMString name;
+  Document? getSVGDocument();
 };

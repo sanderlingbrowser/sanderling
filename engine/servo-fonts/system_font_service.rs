@@ -48,6 +48,7 @@ struct ResolvedGenericFontFamilies {
     fantasy: OnceCell<LowercaseFontFamilyName>,
     cursive: OnceCell<LowercaseFontFamilyName>,
     system_ui: OnceCell<LowercaseFontFamilyName>,
+    math: OnceCell<LowercaseFontFamilyName>,
 }
 
 #[derive(Eq, Hash, MallocSizeOf, PartialEq)]
@@ -382,8 +383,6 @@ impl SystemFontService {
         descriptor_to_match: Option<&FontDescriptor>,
         family: &SingleFontFamily,
     ) -> Vec<FontTemplateRef> {
-        // TODO(Issue #188): look up localized font family names if canonical name not found
-        // look up canonical name
         #[allow(unused_mut)]
         let mut family_name = self.family_name_for_single_font_family(family);
         // Sanderling: Linux has fonts of the same size in place of Arial and others.
@@ -395,6 +394,13 @@ impl SystemFontService {
             let Some(replacement) = crate::platform::font_list::replacement(&family_name)
         {
             family_name = replacement;
+        }
+        // Sanderling: a font has several names on Windows, and only one of them is in the list.
+        #[cfg(target_os = "windows")]
+        if !self.local_families.families.contains_key(&family_name) &&
+            let Some(name) = crate::platform::font_list::listed_name(&family_name)
+        {
+            family_name = name.into();
         }
         self.local_families
             .families
@@ -487,6 +493,7 @@ impl SystemFontService {
             GenericFontFamily::Cursive => &self.generic_fonts.cursive,
             GenericFontFamily::Fantasy => &self.generic_fonts.fantasy,
             GenericFontFamily::SystemUi => &self.generic_fonts.system_ui,
+            GenericFontFamily::Math => &self.generic_fonts.math,
         };
 
         resolved_font

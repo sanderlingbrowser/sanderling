@@ -99,7 +99,7 @@ async function show() {
   const notes = await (await fetch("/notes.json")).json();
   const asked = Number(new URLSearchParams(location.search).get("new"));
   const count = Math.min(Math.max(asked || 1, 1), notes.length);
-  byId("version").textContent = `Sanderling ${spoken(notes[0].version)} is here`;
+  byId("version").textContent = `${spoken(notes[0].version).replace(/^Preview/, "Sanderling Preview")} is here`;
   byId("headline").textContent = notes[0].title;
   byId("news").append(version(notes[0], false));
   // Those between the version that was here before and this one.

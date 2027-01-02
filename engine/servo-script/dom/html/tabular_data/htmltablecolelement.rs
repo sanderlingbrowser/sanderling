@@ -19,6 +19,7 @@ use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{Node, NodeDamage};
+use crate::dom::values::clamped_uint_attribute;
 
 #[dom_struct]
 pub(crate) struct HTMLTableColElement {
@@ -136,16 +137,10 @@ impl VirtualMethods for HTMLTableColElement {
 
     fn parse_plain_attribute(&self, local_name: &LocalName, value: DOMString) -> AttrValue {
         match *local_name {
-            local_name!("span") => {
-                let mut attr = AttrValue::from_u32(value.into(), 1);
-                if let AttrValue::UInt(_, ref mut val) = attr {
-                    // From <https://html.spec.whatwg.org/multipage/#attr-col-span>:
-                    // > The span IDL attribute must reflect the content attribute of the same name.
-                    // > It is clamped to the range [1, 1000], and its default value is 1.
-                    *val = (*val).clamp(1, 1000);
-                }
-                attr
-            },
+            // From <https://html.spec.whatwg.org/multipage/#attr-col-span>:
+            // > The span IDL attribute must reflect the content attribute of the same name.
+            // > It is clamped to the range [1, 1000], and its default value is 1.
+            local_name!("span") => clamped_uint_attribute(value, 1, 1, 1000),
             local_name!("width") => AttrValue::from_dimension(value.into()),
             _ => self
                 .super_type()

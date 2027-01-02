@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Walk into San Francisco, 1899</title>
+<meta name="claude:search" content="An old map of San Francisco from 1899 that you can walk into. It starts as the flat government survey sheet; press Walk here and the hills rise, the houses drawn on the map stand up, and a traveller with a bowler hat walks through them. An interactive 3D map, a try-out for a browser feature.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Old+Standard+TT:wght@400;700&family=Libre+Franklin:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{--paper:#f6edc4;--ink:#1d1a14;--brown:#a8481f;--water:#2f6f86}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%;margin:0;overflow:hidden;background:#3c4b53;color:var(--ink);font:16px/1.45 "Libre Franklin",system-ui,sans-serif}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:crosshair;outline:none}
+body.walking canvas{cursor:grab}
+.sheet{background:var(--paper);border:1px solid var(--ink);box-shadow:0 0 0 3px var(--paper),0 0 0 4px var(--ink),0 10px 30px #0006}
+h1{font:700 clamp(26px,4vw,40px)/1.05 "Old Standard TT",Georgia,serif;margin:0}
+#title{position:fixed;left:24px;top:24px;padding:16px 20px;max-width:min(390px,calc(100vw - 48px));transition:opacity .5s,transform .5s}
+#title p{margin:8px 0 14px}
+body.walking #title{opacity:0;transform:translateY(-16px);pointer-events:none;visibility:hidden;transition:opacity .5s,transform .5s,visibility 0s .5s}
+button{font:600 16px/1 "Libre Franklin",system-ui,sans-serif;min-height:44px;padding:0 18px;border:1px solid var(--ink);background:var(--paper);color:var(--ink);cursor:pointer;border-radius:0}
+button:hover{background:#fff8d8}
+button:focus-visible{outline:3px solid var(--water);outline-offset:2px}
+#walk{background:var(--brown);color:#fff;border-color:var(--brown);font-size:18px;min-height:50px;width:100%}
+#walk:hover{background:#8d3a17}
+#bar{position:fixed;left:24px;top:24px;display:none;gap:8px;flex-wrap:wrap;right:110px}
+body.walking #bar{display:flex}
+#compass{position:fixed;right:24px;top:24px;width:64px;height:64px;border-radius:50%;display:none}
+body.walking #compass{display:block}
+#compass svg{width:100%;height:100%}
+#foot{position:fixed;left:24px;right:24px;bottom:16px;display:flex;justify-content:space-between;align-items:end;gap:16px;pointer-events:none}
+#how{display:none;padding:10px 14px}
+body.walking #how{display:block}
+#truth{pointer-events:auto;margin-left:auto;max-width:430px;padding:8px 14px;font-size:14px}
+#truth summary{cursor:pointer;font-weight:600;min-height:28px;line-height:28px}
+#truth p{margin:6px 0 8px}
+.sign{position:fixed;left:0;top:0;pointer-events:none;text-align:center;font:700 17px/1.1 "Old Standard TT",Georgia,serif;white-space:nowrap;will-change:transform;transform-origin:0 0;text-shadow:0 0 3px var(--paper),0 0 3px var(--paper),0 0 6px var(--paper)}
+.sign small{display:block;font:400 13px/1.2 "Libre Franklin",system-ui,sans-serif}
+.sign::after{content:"";display:block;width:1px;height:var(--pole,22px);background:var(--ink);margin:3px auto 0}
+#wait{position:fixed;inset:0;display:grid;place-content:center;text-align:center;background:#3c4b53;color:var(--paper);transition:opacity .6s}
+#wait.done{opacity:0;pointer-events:none}
+#wait progress{width:260px;accent-color:var(--brown)}
+@media(max-width:600px){#title,#bar{left:12px;top:12px}#compass{right:12px;top:12px}#foot{left:12px;right:12px;bottom:12px;flex-direction:column;align-items:start}#truth{margin:0}#how{font-size:14px}}
+</style>
+</head>
+<body>
+<canvas id="view" tabindex="0" aria-label="Map of San Francisco from 1899. Press Walk here to step into it."></canvas>
+<div id="signs" aria-hidden="true"></div>
+<section id="title" class="sheet">
+<h1>San Francisco, 1899</h1>
+<p>A survey map from seven years before the great earthquake. Step into it, at your own height.</p>
+<button id="walk">Walk here</button>
+<p style="margin:12px 0 0;font-size:14px">Or click any spot on the map to land there.</p>
+</section>
+<nav id="bar" aria-label="Walk">
+<button id="leave">Back to the map</button>
+<button id="houses" aria-pressed="true">Hide houses</button>
+<span id="to"></span>
+</nav>
+<div id="compass" class="sheet" aria-hidden="true"><svg viewBox="-32 -32 64 64"><g id="needle"><path d="M0-17 5 0H-5Z" fill="#a8481f"/><path d="M0 17 5 0H-5Z" fill="#1d1a14"/><text y="-19" text-anchor="middle" font-size="11" font-family="Old Standard TT,serif" font-weight="700">N</text></g></svg></div>
+<footer id="foot">
+<div id="how" class="sheet"></div>
+<details id="truth" class="sheet"><summary>What is real here?</summary>
+<p><b>Real:</b> the map, printed by the U.S. Geological Survey in 1899; where buildings stood, read from its black ink; the shape of the hills at their true height; and eight of the posters on the walls, printed in the 1890s and kept by the Library of Congress.</p>
+<p><b>From records:</b> what the blocks of merchants near the harbor were built of and sold, from an insurance map of 1899; which buildings Fort Mason had and that it was an open post with earth batteries, not a walled fort; the length, tower and clock of the Ferry Building of 1898; the height of City Hall's dome.</p>
+<p><b>Written by AI:</b> the kinds of houses in each district, the sizes and looks of Fort Mason, City Hall and the churches, and where exactly the churches stood. That is general knowledge of the city, not a record of single houses. AI also made the pictures of the materials.</p>
+<p><b>Invented or guessed:</b> the looks of each single house, how a black row splits into houses, and every shop, sign and painted advertisement.</p>
+<p>Map and elevation courtesy of the U.S. Geological Survey, elevation through Mapzen's terrain tiles. Drawn in Rust.</p></details>
+</footer>
+<div id="wait"><p id="word">Unrolling the map</p><progress id="bar2" max="1" value="0"></progress></div>
+<script type="module">
+import init, { open, Description } from './walk.js';
+const $ = id => document.getElementById(id), view = $('view');
+const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const touch = matchMedia('(pointer: coarse)').matches;
+$('how').textContent = touch ? 'Tap where you want to walk. Drag to look around.'
+  : 'Arrow keys or W A S D to walk, Shift to run. Drag to look around, scroll to rise above the town.';
+// name on the map, what it is called today, longitude, latitude
+const names = [
+  ['Alcatraz Id.', '', -122.4230, 37.8267], ['Angel Id.', '', -122.4326, 37.8609],
+  ['Goat Id.', 'today Yerba Buena Island', -122.3650, 37.8105], ['Telegraph Hill', '', -122.4058, 37.8024],
+  ['Presidio', '', -122.4640, 37.7985], ['Golden Gate', 'no bridge before 1937', -122.4790, 37.8190],
+  ['Lone Mt.', '', -122.4520, 37.7790], ['Fort Mason', '', -122.4281, 37.8041], ['Ferry Building', '', -122.3946, 37.7937], ['City Hall', 'fell in 1906', -122.4167, 37.7780],
+  ['Sausalito', '', -122.4850, 37.8590], ['Berkeley', '', -122.2727, 37.8716], ['Mission Rock', 'later buried under a pier', -122.3868, 37.7722],
+  ['Lake Merritt', '', -122.2590, 37.8045]];
+const word = text => { $('word').textContent = text; };
+const pixels = async (url, part) => {
+  const answer = await fetch(url);
+  if (!answer.ok) throw new Error(url + ' did not load');
+  const total = { 'map.jpg': 4.94e6, 'height.png': 5e5 }[url], chunks = [], reader = answer.body.getReader();
+  for (let got = 0; ;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value); got += value.length;
+    if (part) $('bar2').value = Math.min(got / total, 1);
+  }
+  const image = await createImageBitmap(new Blob(chunks), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+  const canvas = new OffscreenCanvas(image.width, image.height), pen = canvas.getContext('2d', { willReadFrequently: true });
+  pen.drawImage(image, 0, 0); image.close();
+  return pen.getImageData(0, 0, canvas.width, canvas.height);
+};
+const fit = () => {
+  const ratio = Math.min(devicePixelRatio || 1, 2);
+  return [Math.round(view.clientWidth * ratio), Math.round(view.clientHeight * ratio)];
+};
+try {
+  const materials = 'street boards party brick roof walk stone earth grass shop'.split(' ');
+  const [spot, town, map, heights, posters, ...stuffs] = await Promise.all([fetch('place.json').then(r => r.json()), fetch('town.txt').then(r => r.text()),
+    pixels('map.jpg', true), pixels('height.png'), pixels('posters.jpg'), ...materials.map(name => pixels(`materials/${name}.jpg`)), init()]);
+  word('Raising the hills');
+  await new Promise(r => setTimeout(r, 30));
+  [view.width, view.height] = fit();
+  const north = lat => Math.log(Math.tan(Math.PI / 4 + lat * Math.PI / 360));
+  const part = (lon, lat) => [(lon - spot.west) / (spot.east - spot.west), (north(spot.north) - north(lat)) / (north(spot.north) - north(spot.south))];
+  const times = new Description(town, spot.west, spot.south, spot.east, spot.north, spot.metres_across, spot.metres_down);
+  const place = await open(view, new Uint8Array(map.data.buffer), map.width, new Uint8Array(heights.data.buffer), heights.width, spot.metres_across, spot.metres_down, times);
+  const side = stuffs[0].width, all = new Uint8Array(side * side * 4 * materials.length);
+  materials.forEach((_, n) => all.set(stuffs[n].data, n * side * side * 4));
+  place.dress(all, side);
+  place.post(new Uint8Array(posters.data.buffer), posters.width, posters.height);
+  const signs = names.map(([name, now, lon, lat]) => {
+    const sign = document.createElement('div');
+    sign.className = 'sign'; sign.textContent = name;
+    if (now) { const small = document.createElement('small'); small.textContent = now; sign.append(small); }
+    sign.hidden = true; $('signs').append(sign);
+    return [sign, ...part(lon, lat)];
+  });
+  const keys = new Set();
+  let wake = () => {};
+  const mode = () => document.body.classList.toggle('walking', place.walking());
+  $('walk').onclick = () => { place.land_at(...part(-122.4200, 37.7950), 1.52, still); mode(); view.focus(); wake(); };
+  $('leave').onclick = () => { place.leave(still); mode(); $('walk').focus(); };
+  for (const [name, lon, lat, look] of [['Fort Mason', -122.42795, 37.8034, 0], ['Ferry Building', -122.3955, 37.7928, 50], ['City Hall', -122.4160, 37.7774, 313], ['Chinatown', -122.4068, 37.7965, 20], ['Hilltop view', -122.4460, 37.7560, 50], ['Posters', -122.39055, 37.78895, 246]]) {
+    const button = document.createElement('button');
+    button.textContent = name;
+    button.onclick = () => { place.land_at(...part(lon, lat), look * Math.PI / 180, true); mode(); view.focus(); wake(); };
+    $('to').append(button);
+  }
+  let built = true;
+  $('houses').onclick = () => { built = !built; place.show_houses(built); $('houses').textContent = built ? 'Hide houses' : 'Show houses'; $('houses').setAttribute('aria-pressed', built); view.focus(); };
+  const walkKeys = { KeyW: [0, 1], ArrowUp: [0, 1], KeyS: [0, -1], ArrowDown: [0, -1], KeyA: [-1, 0], ArrowLeft: [-1, 0], KeyD: [1, 0], ArrowRight: [1, 0] };
+  addEventListener('keydown', e => {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.code === 'Escape' && place.walking()) return $('leave').click();
+    if (walkKeys[e.code] && place.walking()) { keys.add(e.code); e.preventDefault(); }
+    keys.run = e.shiftKey;
+  });
+  addEventListener('keyup', e => { keys.delete(e.code); keys.run = e.shiftKey; });
+  addEventListener('blur', () => keys.clear());
+  const fingers = new Map(); let moved = 0, spread = 0;
+  view.onpointerdown = e => { view.setPointerCapture(e.pointerId); fingers.set(e.pointerId, [e.clientX, e.clientY]); if (fingers.size === 1) moved = 0; spread = 0; };
+  view.onpointermove = e => {
+    const last = fingers.get(e.pointerId);
+    if (!last) return;
+    const dx = e.clientX - last[0], dy = e.clientY - last[1];
+    fingers.set(e.pointerId, [e.clientX, e.clientY]);
+    moved += Math.abs(dx) + Math.abs(dy);
+    if (fingers.size > 1) {
+      const [a, b] = [...fingers.values()], wide = Math.hypot(a[0] - b[0], a[1] - b[1]);
+      if (spread) place.zoom(spread / wide);
+      spread = wide;
+    } else if (moved > 6) {
+      if (place.walking()) place.turn(dx * .005, dy * .004); else place.pan(dx / view.clientHeight, dy / view.clientHeight);
+    }
+    wake();
+  };
+  view.onpointerup = view.onpointercancel = e => {
+    if (e.type === 'pointerup' && moved <= 6 && fingers.size === 1) { place.press(e.clientX / view.clientWidth, e.clientY / view.clientHeight, still); mode(); }
+    fingers.delete(e.pointerId); wake();
+  };
+  view.addEventListener('wheel', e => { e.preventDefault(); place.zoom(Math.exp(Math.sign(e.deltaY) * Math.min(Math.abs(e.deltaY), 120) * .0016)); wake(); }, { passive: false });
+  let last = 0, running = false;
+  const frame = (now, fixed, hidden) => {
+    const seconds = fixed ?? Math.min((now - last) / 1000, .1); last = now;
+    let right = 0, ahead = 0;
+    for (const key of keys) { right += walkKeys[key][0]; ahead += walkKeys[key][1]; }
+    place.step(right, ahead, !!keys.run, seconds);
+    if (hidden) return true;
+    place.draw(...fit());
+    const on = place.walking(), taken = [];
+    const spots = signs.map(([sign, x, y]) => [sign, ...(on ? place.sign(x, y) : [])]);
+    // The nearest keep their place, the others stand on longer poles, so that no name covers another.
+    spots.sort((a, b) => (a[3] ?? 1e9) - (b[3] ?? 1e9));
+    for (const [sign, x, y, far] of spots) {
+      sign.hidden = far === undefined || far < 250;
+      if (sign.hidden) continue;
+      const scale = Math.max(.72, Math.min(1.25, 1.3 - far / 12000));
+      const [left, low] = [x * view.clientWidth, y * view.clientHeight];
+      if (!sign.size) sign.size = [sign.offsetWidth, sign.offsetHeight - 25];
+      const [wide, high] = sign.size.map(n => n * scale);
+      let pole = 25 * scale;
+      for (let n = 0; n < 9; n++) {
+        const hit = taken.find(t => Math.abs(t[0] - left) < (t[2] + wide) / 2 + 8 && low - pole > t[1] - t[3] - 3 && low - pole - high < t[1] + 3);
+        if (!hit) break;
+        pole = low - hit[1] + hit[3] + 4;
+      }
+      taken.push([left, low - pole, wide, high]);
+      sign.style.setProperty('--pole', `${pole / scale - 3}px`);
+      sign.style.transform = `translate(${left}px,${low}px) scale(${scale}) translate(-50%,-100%)`;
+    }
+    $('needle').setAttribute('transform', `rotate(${-place.heading() * 180 / Math.PI})`);
+    return place.moving();
+  };
+  const loop = now => { if (frame(now)) requestAnimationFrame(loop); else running = false; };
+  wake = () => { if (!running && !window.film) { running = true; last = performance.now(); requestAnimationFrame(loop); } };
+  new ResizeObserver(() => wake()).observe(view);
+  // For pictures and films: so many steps, and only the last is drawn.
+  window.step = (seconds, count = 1) => { if (count < 0) return frame(0, seconds, true); while (--count) frame(0, seconds, true); frame(0, seconds); };
+  wake();
+  $('wait').classList.add('done');
+} catch (error) {
+  $('bar2').remove();
+  word('This browser could not draw the map in 3D. It needs WebGL 2. (' + (error?.message ?? error) + ')');
+}
+</script>
+</body>
+</html>

@@ -6,13 +6,15 @@ use html5ever::{LocalName, Prefix, QualName, local_name, ns};
 use js::context::JSContext;
 use js::rust::HandleObject;
 use servo_config::pref;
+use stylo_dom::ElementState;
 
 use crate::dom::bindings::error::{report_pending_exception, throw_dom_exception};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::customelementregistry::{
-    CustomElementRegistry, CustomElementState, is_valid_custom_element_name, upgrade_element,
+    CustomElementRegistry, CustomElementState, RegistryState, is_valid_custom_element_name,
+    upgrade_element,
 };
 use crate::dom::document::Document;
 use crate::dom::element::{CustomElementCreationMode, Element, ElementCreator};
@@ -87,6 +89,7 @@ use crate::dom::html::htmlulistelement::HTMLUListElement;
 use crate::dom::html::htmlunknownelement::HTMLUnknownElement;
 use crate::dom::html::htmlvideoelement::HTMLVideoElement;
 use crate::dom::htmlmarqueeelement::HTMLMarqueeElement;
+use crate::dom::mathmlanchorelement::MathMLAnchorElement;
 use crate::dom::mathmlelement::MathMLElement;
 use crate::dom::svg::svgaelement::SVGAElement;
 use crate::dom::svg::svgcircleelement::SVGCircleElement;
@@ -254,6 +257,11 @@ fn create_mathml_element(
     assert_eq!(name.ns, ns!(mathml));
 
     if pref!(mathml_core_enabled) {
+        if name.local == local_name!("a") {
+            return DomRoot::upcast(MathMLAnchorElement::new(
+                cx, name.local, prefix, document, proto,
+            ));
+        }
         let obj = MathMLElement::new(cx, name.local, prefix, document, proto);
         DomRoot::upcast(obj)
     } else {
@@ -272,18 +280,29 @@ fn create_html_element(
     creator: ElementCreator,
     mode: CustomElementCreationMode,
     proto: Option<HandleObject>,
+    registry: Option<RegistryState>,
 ) -> DomRoot<Element> {
     assert_eq!(name.ns, ns!(html));
 
     // Step 2. If registry is "default", then set registry
     // to the result of looking up a custom element registry given document.
-    // TODO: We don't pass in any other value than "default" atm
-    let registry = CustomElementRegistry::lookup_a_custom_element_registry(document.upcast());
+    let (registry, lookup_registry) = match registry {
+        None => match document.custom_element_registry() {
+            Some(registry) if registry.is_scoped() => {
+                (RegistryState::Scoped(registry.clone()), Some(registry))
+            },
+            registry => (RegistryState::OfDocument, registry),
+        },
+        Some(registry) => {
+            let lookup_registry = registry.registry(document);
+            (registry, lookup_registry)
+        },
+    };
 
     // Step 3. Let definition be the result of looking up a custom element
     // definition given registry, namespace, localName, and is.
     let definition = CustomElementRegistry::lookup_custom_element_definition(
-        registry.as_deref(),
+        lookup_registry.as_deref(),
         &name.ns,
         &name.local,
         is.as_ref(),
@@ -300,7 +319,7 @@ fn create_html_element(
             let element = create_native_html_element(cx, name, prefix, document, creator, proto);
             element.set_is(definition.name.clone(), cx.no_gc());
             element.set_custom_element_state(CustomElementState::Undefined, cx.no_gc());
-            element.set_custom_element_registry(registry.as_deref(), cx.no_gc());
+            element.set_registry_state(&registry, cx.no_gc());
 
             match mode {
                 // Step 4.3. If synchronousCustomElements is true, then run this step while catching any exceptions:
@@ -329,10 +348,20 @@ fn create_html_element(
                         cx,
                         document,
                         prefix.clone(),
-                        registry.as_deref(),
+                        &registry,
                     ) {
                         Ok(element) => {
                             element.set_custom_element_definition(definition.clone(), cx.no_gc());
+                            // Sanderling: see `upgrade_element`.
+                            if element
+                                .downcast::<HTMLElement>()
+                                .is_some_and(HTMLElement::is_form_associated_custom_element) &&
+                                !element
+                                    .state()
+                                    .intersects(ElementState::ENABLED | ElementState::DISABLED)
+                            {
+                                element.init_state_for_internals(cx.no_gc());
+                            }
                             element
                         },
                         Err(error) => {
@@ -355,7 +384,7 @@ fn create_html_element(
                             ));
                             element
                                 .set_custom_element_state(CustomElementState::Failed, cx.no_gc());
-                            element.set_custom_element_registry(registry.as_deref(), cx.no_gc());
+                            element.set_registry_state(&registry, cx.no_gc());
                             element
                         },
                     };
@@ -371,7 +400,7 @@ fn create_html_element(
                         cx, name.local, prefix, document, proto,
                     ));
                     result.set_custom_element_state(CustomElementState::Undefined, cx.no_gc());
-                    result.set_custom_element_registry(registry.as_deref(), cx.no_gc());
+                    result.set_registry_state(&registry, cx.no_gc());
                     // Step 4.2.2. Enqueue a custom element upgrade reaction given result and definition.
                     ScriptThread::enqueue_upgrade_reaction(cx, &result, definition);
                     return result;
@@ -393,16 +422,19 @@ fn create_html_element(
         Some(is) => {
             result.set_is(is, cx.no_gc());
             result.set_custom_element_state(CustomElementState::Undefined, cx.no_gc());
-            result.set_custom_element_registry(registry.as_deref(), cx.no_gc());
+            result.set_registry_state(&registry, cx.no_gc());
         },
         None => {
             if is_valid_custom_element_name(&name.local) {
                 result.set_custom_element_state(CustomElementState::Undefined, cx.no_gc());
-                result.set_custom_element_registry(registry.as_deref(), cx.no_gc());
+                result.set_registry_state(&registry, cx.no_gc());
             } else {
                 // Note: This is a performance optimization. See the doc comment of the method for
                 // more information.
                 result.set_initial_custom_element_state_to_uncustomized();
+                if !registry.is_of_document() {
+                    result.set_registry_state(&registry, cx.no_gc());
+                }
             }
         },
     };
@@ -450,6 +482,7 @@ pub(crate) fn create_native_html_element(
         local_name!("bdo") => make!(HTMLElement),
         // https://html.spec.whatwg.org/multipage/#other-elements,-attributes-and-apis:bgsound
         local_name!("bgsound") => make!(HTMLUnknownElement),
+        local_name!("basefont") => make!(HTMLElement),
         local_name!("big") => make!(HTMLElement),
         // https://html.spec.whatwg.org/multipage/#other-elements,-attributes-and-apis:blink
         local_name!("blink") => make!(HTMLUnknownElement),
@@ -526,6 +559,7 @@ pub(crate) fn create_native_html_element(
         // https://html.spec.whatwg.org/multipage/#other-elements,-attributes-and-apis:nextid
         local_name!("nextid") => make!(HTMLUnknownElement),
         local_name!("nobr") => make!(HTMLElement),
+        local_name!("noembed") => make!(HTMLElement),
         local_name!("noframes") => make!(HTMLElement),
         local_name!("noscript") => make!(HTMLElement),
         local_name!("object") => make!(HTMLObjectElement),
@@ -536,12 +570,14 @@ pub(crate) fn create_native_html_element(
         local_name!("p") => make!(HTMLParagraphElement),
         local_name!("param") => make!(HTMLParamElement),
         local_name!("picture") => make!(HTMLPictureElement),
-        local_name!("plaintext") => make!(HTMLPreElement),
+        local_name!("plaintext") => make!(HTMLElement),
         local_name!("pre") => make!(HTMLPreElement),
         local_name!("progress") => make!(HTMLProgressElement),
         local_name!("q") => make!(HTMLQuoteElement),
+        local_name!("rb") => make!(HTMLElement),
         local_name!("rp") => make!(HTMLElement),
         local_name!("rt") => make!(HTMLElement),
+        local_name!("rtc") => make!(HTMLElement),
         local_name!("ruby") => make!(HTMLElement),
         local_name!("s") => make!(HTMLElement),
         local_name!("samp") => make!(HTMLElement),
@@ -601,11 +637,35 @@ pub(crate) fn create_element(
     mode: CustomElementCreationMode,
     proto: Option<HandleObject>,
 ) -> DomRoot<Element> {
+    create_element_for(cx, name, is, document, creator, mode, proto, None)
+}
+
+/// Sanderling: the same for an element that is to get `registry`, or the default if that is None.
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn create_element_for(
+    cx: &mut JSContext,
+    name: QualName,
+    is: Option<LocalName>,
+    document: &Document,
+    creator: ElementCreator,
+    mode: CustomElementCreationMode,
+    proto: Option<HandleObject>,
+    registry: Option<RegistryState>,
+) -> DomRoot<Element> {
     let prefix = name.prefix.clone();
-    match name.ns {
-        ns!(html) => create_html_element(cx, name, prefix, is, document, creator, mode, proto),
+    if name.ns == ns!(html) {
+        return create_html_element(
+            cx, name, prefix, is, document, creator, mode, proto, registry,
+        );
+    }
+    let registry = registry.unwrap_or_else(|| document.registry_state());
+    let element = match name.ns {
         ns!(svg) => create_svg_element(cx, name, prefix, document, proto, creator),
         ns!(mathml) => create_mathml_element(cx, name, prefix, document, proto),
         _ => Element::new(cx, name.local, name.ns, prefix, document, proto),
+    };
+    if !registry.is_of_document() {
+        element.set_registry_state(&registry, cx.no_gc());
     }
+    element
 }

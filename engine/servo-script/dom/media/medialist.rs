@@ -18,6 +18,7 @@ use style_traits::{ParseError, ParsingMode, ToCss};
 use crate::css::css::parser_context_for_document;
 use crate::dom::bindings::codegen::Bindings::MediaListBinding::MediaListMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::Window_Binding::WindowMethods;
+use crate::dom::bindings::error::{Error, ErrorResult};
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
@@ -99,6 +100,13 @@ impl MediaList {
             &url_data,
         );
         MediaQuery::parse(&context, &mut parser)
+    }
+
+    /// A query that is not valid becomes `not all`. None if there is not exactly one.
+    fn parse_single_query(value: &str, window: &Window) -> Option<MediaQuery> {
+        let mut queries = Self::parse_media_list(value, window).media_queries.into_iter();
+        let query = queries.next()?;
+        queries.next().is_none().then_some(query)
     }
 
     pub(crate) fn clone_media_list(&self) -> StyleMediaList {
@@ -194,14 +202,13 @@ impl MediaListMethods<crate::DomTypeHolder> for MediaList {
         // Step 1
         let global = self.global();
         let medium = medium.str();
-        let m = Self::parse_media_query(&medium, global.as_window());
-        // Step 2
-        if m.is_err() {
+        let Some(m) = Self::parse_single_query(&medium, global.as_window()) else {
+            // Step 2
             return;
-        }
+        };
         // Step 3
         {
-            let m_serialized = m.clone().unwrap().to_css_string();
+            let m_serialized = m.to_css_string();
             let guard = self.shared_lock().read();
             let any = self
                 .media_queries
@@ -221,23 +228,32 @@ impl MediaListMethods<crate::DomTypeHolder> for MediaList {
             .borrow()
             .write_with(&mut guard)
             .media_queries
-            .push(m.unwrap());
+            .push(m);
         self.parent_stylesheet.notify_invalidations(no_gc);
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-medialist-deletemedium>
-    fn DeleteMedium(&self, no_gc: &NoGC, medium: DOMString) {
+    fn DeleteMedium(&self, no_gc: &NoGC, medium: DOMString) -> ErrorResult {
         // Step 1
         let global = self.global();
         let medium = medium.str();
-        let m = Self::parse_media_query(&medium, global.as_window());
-        // Step 2
-        if m.is_err() {
-            return;
-        }
+        let Some(m) = Self::parse_single_query(&medium, global.as_window()) else {
+            // Step 2
+            return Ok(());
+        };
         // Step 3
+        let m_serialized = m.to_css_string();
+        if !self
+            .clone_media_list()
+            .media_queries
+            .iter()
+            .any(|query| query.to_css_string() == m_serialized)
+        {
+            return Err(Error::NotFound(Some(
+                "The list does not have this medium".to_string(),
+            )));
+        }
         self.parent_stylesheet.will_modify(no_gc);
-        let m_serialized = m.unwrap().to_css_string();
         let mut guard = self.shared_lock().write();
         let media_queries_borrowed = self.media_queries.borrow();
         let media_list = media_queries_borrowed.write_with(&mut guard);
@@ -248,5 +264,6 @@ impl MediaListMethods<crate::DomTypeHolder> for MediaList {
             .collect();
         media_list.media_queries = new_vec;
         self.parent_stylesheet.notify_invalidations(no_gc);
+        Ok(())
     }
 }

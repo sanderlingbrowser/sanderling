@@ -47,6 +47,7 @@ use style::values::computed::{
 };
 use style::values::computed::effects::BoxShadow;
 use style::values::generics::NonNegative;
+use style::values::computed::Color;
 use style::values::generics::color::ColorOrAuto;
 use style::values::generics::rect::Rect as StyleRect;
 use style::values::specified::svg::PaintOrder;
@@ -375,6 +376,7 @@ impl DisplayListBuilder<'_> {
         // Otherwise a long list is copied many times while it grows.
         webrender_display_list_builder: &mut Option<wr::DisplayListBuilder>,
         painted_parts: &mut PaintedParts,
+        is_page_whole: bool,
         scroll_bar_styles: &ScrollBarStyles<'_>,
         scratch: &mut DisplayListScratch,
     ) -> BuiltDisplayList {
@@ -424,8 +426,9 @@ impl DisplayListBuilder<'_> {
         scratch.painted_frames.clear();
 
         let _span = profile_traits::trace_span!("DisplayListBuilder::build").entered();
-        let near_parts = scrolled_away::near_parts(&paint_info.scroll_tree);
-        *painted_parts = PaintedParts::new(&paint_info.scroll_tree, &near_parts);
+        let is_page_whole = is_page_whole || paint_info.viewport_details.is_paper;
+        let near_parts = scrolled_away::near_parts(&paint_info.scroll_tree, is_page_whole);
+        *painted_parts = PaintedParts::new(&paint_info.scroll_tree, &near_parts, is_page_whole);
         let mut builder = DisplayListBuilder {
             fragment_tree,
             current_reference_frame_scroll_node_id: paint_info.root_reference_frame_id,
@@ -2689,6 +2692,38 @@ impl<'a> BuilderForBoxFragment<'a> {
         maybe_clip
     }
 
+    /// Sanderling: the lines and the long glyphs of a formula.
+    fn build_math(&self, builder: &mut DisplayListBuilder, state: &TraversalState) {
+        let specific_layout_info = self.fragment.specific_layout_info();
+        let Some(SpecificLayoutInfo::Math(drawing)) = specific_layout_info.as_deref() else {
+            return;
+        };
+        let style = self.fragment.style();
+        let origin = self.content_rect().min.to_vector();
+        let bar_color = rgba(style.painted_color(|_| &Color::CurrentColor));
+        for bar in &drawing.bars {
+            let rect = bar.to_webrender().translate(origin);
+            let common = builder.common_properties(state, rect, &style);
+            builder.wr().push_rect(&common, rect, bar_color);
+        }
+        let glyph_color = rgba(style.painted_color(|style| style.get__webkit_text_fill_color()));
+        for glyph in &drawing.glyphs {
+            let rect = glyph.rect.to_webrender().translate(origin);
+            let common = builder.common_properties(state, rect, &style);
+            let glyphs: Vec<_> = glyph
+                .pieces
+                .iter()
+                .map(|(index, x, y)| GlyphInstance {
+                    index: *index,
+                    point: rect.min + LayoutVector2D::new(*x, *y),
+                })
+                .collect();
+            builder
+                .wr()
+                .push_text(&common, rect, &glyphs, glyph.font, glyph_color, None);
+        }
+    }
+
     fn build(&mut self, builder: &mut DisplayListBuilder, state: &TraversalState) {
         if builder.has_something_to_cover() {
             builder.cover_frames(state, self.border_rect, self.fragment.style());
@@ -2714,6 +2749,7 @@ impl<'a> BuilderForBoxFragment<'a> {
         if !is_native_widget && !sf.contains(BoxStyleFlags::HAS_COLLAPSED_TABLE_BORDERS) {
             self.build_border(builder, state);
         }
+        self.build_math(builder, state);
 
         if sf.contains(BoxStyleFlags::SCROLLS_VIA_INPUT) &&
             self.fragment.style().get_inherited_ui().pointer_events != PointerEvents::None

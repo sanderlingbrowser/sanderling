@@ -71,13 +71,15 @@ impl CSSKeyframesRule {
     fn rulelist(&self, cx: &mut JSContext) -> DomRoot<CSSRuleList> {
         self.rule_list.or_init(|| {
             let parent_stylesheet = &self.upcast::<CSSRule>().parent_stylesheet();
-            CSSRuleList::new(
+            let list = CSSRuleList::new(
                 cx,
                 self.global().as_window(),
                 None,
                 parent_stylesheet,
                 RulesSource::Keyframes(self.keyframes_rule.borrow().clone()),
-            )
+            );
+            list.set_keyframes_rule(self.upcast());
+            list
         })
     }
 
@@ -168,6 +170,13 @@ impl CSSKeyframesRuleMethods<crate::DomTypeHolder> for CSSKeyframesRule {
     ) -> Option<DomRoot<CSSKeyframeRule>> {
         self.find_rule(&selector)
             .and_then(|idx| self.rulelist(cx).item(cx, idx as u32))
+            .and_then(DomRoot::downcast)
+    }
+
+    /// <https://drafts.csswg.org/css-animations/#interface-csskeyframesrule>
+    fn IndexedGetter(&self, cx: &mut JSContext, index: u32) -> Option<DomRoot<CSSKeyframeRule>> {
+        self.rulelist(cx)
+            .item(cx, index)
             .and_then(DomRoot::downcast)
     }
 

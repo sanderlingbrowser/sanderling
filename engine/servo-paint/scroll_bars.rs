@@ -50,7 +50,7 @@ pub(crate) struct BarMouse {
     /// Where a dragged thumb is to go with the next frame.
     dragged_to: Option<DevicePoint>,
     /// How many buttons are held that a page knows of. It hears of the mouse until they are up.
-    held_by_page: u32,
+    pub held_by_page: u32,
     /// Whether the bars look different from what the last frame shows.
     pub needs_frame: bool,
 }
@@ -102,6 +102,7 @@ impl WebViewRenderer {
         self.bar_mouse.needs_frame |= self.bar_mouse.press.take().is_some();
         self.bar_mouse.dragged_to = None;
         self.bar_mouse.held_by_page = 0;
+        self.pressed_page = None;
         self.set_hovered_bar(None);
     }
 

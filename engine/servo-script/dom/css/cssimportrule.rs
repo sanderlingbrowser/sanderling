@@ -17,6 +17,8 @@ use style_traits::ToCss;
 use super::cssrule::{CSSRule, SpecificCSSRule};
 use super::cssstylesheet::CSSStyleSheet;
 use crate::dom::bindings::codegen::Bindings::CSSImportRuleBinding::CSSImportRuleMethods;
+use crate::dom::bindings::codegen::Bindings::CSSRuleBinding::CSSRuleMethods;
+use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
@@ -111,6 +113,12 @@ impl SpecificCSSRule for CSSImportRule {
             .to_css_string(&guard)
             .into()
     }
+
+    fn deparent_children(&self) {
+        if let Some(style_sheet) = self.style_sheet.get() {
+            style_sheet.clear_owner_rule();
+        }
+    }
 }
 
 impl CSSImportRuleMethods<crate::DomTypeHolder> for CSSImportRule {
@@ -123,6 +131,9 @@ impl CSSImportRuleMethods<crate::DomTypeHolder> for CSSImportRule {
 
     /// <https://drafts.csswg.org/cssom-1/#dom-cssimportrule-media>
     fn Media(&self, cx: &mut JSContext) -> DomRoot<MediaList> {
+        if let Some(style_sheet) = self.GetStyleSheet(cx) {
+            return style_sheet.medialist(cx);
+        }
         self.media_list.or_init(|| {
             MediaList::new(
                 cx,

@@ -1,0 +1,151 @@
+# A picnic basket on a checked blanket, with bread, apples and a bottle.
+color wicker #b07a3e surface wood
+color wicker2 #8f5d2c surface wood
+color inside #4d331c surface wood
+color white #efe9dd surface cloth
+color red #c96a62 surface cloth
+color deep #a3211f surface cloth
+color bread #c98a42 surface skin
+color crust #8d5222 surface skin
+color apple #b3241f gloss .6
+color green #7f9a35 gloss .6
+color stem #4a3520
+color glass #2f4a2c gloss .9 surface glass
+color label #e6dcc0
+color cork #c09a68
+color leather #6b3d20 surface leather
+camera .95 1.25 1.9 to 0 .09 .09 lens 40
+part blanket loose at 0 0 0
+  box 0 0.006 0.08 size 0.62 0.0065 0.5 round 0.005 turn 0 8 0 color white
+  paint -0.4951 0.006 0.1496 size .0625 .05 .6 turn 0 8 0 square color red soft .0015
+  paint -0.2476 0.006 0.1148 size .0625 .05 .6 turn 0 8 0 square color red soft .0015
+  paint 0 0.006 0.08 size .0625 .05 .6 turn 0 8 0 square color red soft .0015
+  paint 0.2476 0.006 0.0452 size .0625 .05 .6 turn 0 8 0 square color red soft .0015
+  paint 0.4951 0.006 0.0104 size .0625 .05 .6 turn 0 8 0 square color red soft .0015
+  paint -0.0522 0.006 -0.2914 size .7 .05 .0625 turn 0 8 0 square color red soft .0015
+  paint -0.0174 0.006 -0.0438 size .7 .05 .0625 turn 0 8 0 square color red soft .0015
+  paint 0.0174 0.006 0.2038 size .7 .05 .0625 turn 0 8 0 square color red soft .0015
+  paint 0.0522 0.006 0.4514 size .7 .05 .0625 turn 0 8 0 square color red soft .0015
+  paint -0.5473 0.006 -0.2218 size .0625 .05 .0625 turn 0 8 0 square color deep soft .0015
+  paint -0.5125 0.006 0.0258 size .0625 .05 .0625 turn 0 8 0 square color deep soft .0015
+  paint -0.4777 0.006 0.2734 size .0625 .05 .0625 turn 0 8 0 square color deep soft .0015
+  paint -0.4429 0.006 0.5209 size .0625 .05 .0625 turn 0 8 0 square color deep soft .0015
+  paint -0.2998 0.006 -0.2566 size .0625 .05 .0625 turn 0 8 0 square color deep soft .0015
+  paint -0.265 0.006 -0.009 size .0625 .05 .0625 turn 0 8 0 square color deep soft .0015
+  paint -0.2302 0.006 0.2386 size .0625 .05 .0625 turn 0 8 0 square color deep soft .0015
+  paint -0.1954 0.006 0.4861 size .0625 .05 .0625 turn 0 8 0 square color deep soft .0015
+  paint -0.0522 0.006 -0.2914 size .0625 .05 .0625 turn 0 8 0 square color deep soft .0015
+  paint -0.0174 0.006 -0.0438 size .0625 .05 .0625 turn 0 8 0 square color deep soft .0015
+  paint 0.0174 0.006 0.2038 size .0625 .05 .0625 turn 0 8 0 square color deep soft .0015
+  paint 0.0522 0.006 0.4514 size .0625 .05 .0625 turn 0 8 0 square color deep soft .0015
+  paint 0.1954 0.006 -0.3261 size .0625 .05 .0625 turn 0 8 0 square color deep soft .0015
+  paint 0.2302 0.006 -0.0786 size .0625 .05 .0625 turn 0 8 0 square color deep soft .0015
+  paint 0.265 0.006 0.169 size .0625 .05 .0625 turn 0 8 0 square color deep soft .0015
+  paint 0.2998 0.006 0.4166 size .0625 .05 .0625 turn 0 8 0 square color deep soft .0015
+  paint 0.4429 0.006 -0.3609 size .0625 .05 .0625 turn 0 8 0 square color deep soft .0015
+  paint 0.4777 0.006 -0.1134 size .0625 .05 .0625 turn 0 8 0 square color deep soft .0015
+  paint 0.5125 0.006 0.1342 size .0625 .05 .0625 turn 0 8 0 square color deep soft .0015
+  paint 0.5473 0.006 0.3818 size .0625 .05 .0625 turn 0 8 0 square color deep soft .0015
+part body loose at 0 0 0
+  box 0 0.112 -0.06 size 0.178 0.1 0.108 round 0.05 color wicker2
+  cut 0 0.2 -0.06 size 0.17 0.13 0.1 round 0.05 square color inside
+part row0 loose at 0 0 0
+  limb 0.1737 0.024 -0.06 to 0.1399 0.024 0.0274 size 0.0165 color wicker
+  limb 0.1399 0.024 0.0274 to 0 0.024 0.0485 size 0.0165 color wicker
+  limb 0 0.024 0.0485 to -0.1399 0.024 0.0274 size 0.0165 color wicker
+  limb -0.1399 0.024 0.0274 to -0.1737 0.024 -0.06 size 0.0165 color wicker
+  limb -0.1737 0.024 -0.06 to -0.1399 0.024 -0.1474 size 0.0165 color wicker
+  limb -0.1399 0.024 -0.1474 to 0 0.024 -0.1685 size 0.0165 color wicker
+  limb 0 0.024 -0.1685 to 0.1399 0.024 -0.1474 size 0.0165 color wicker
+  limb 0.1399 0.024 -0.1474 to 0.1737 0.024 -0.06 size 0.0165 color wicker
+part row1 loose at 0 0 0
+  limb 0.1787 0.0595 -0.06 to 0.1439 0.0595 0.0299 size 0.0165 color wicker2
+  limb 0.1439 0.0595 0.0299 to 0 0.0595 0.0517 size 0.0165 color wicker2
+  limb 0 0.0595 0.0517 to -0.1439 0.0595 0.0299 size 0.0165 color wicker2
+  limb -0.1439 0.0595 0.0299 to -0.1787 0.0595 -0.06 size 0.0165 color wicker2
+  limb -0.1787 0.0595 -0.06 to -0.1439 0.0595 -0.1499 size 0.0165 color wicker2
+  limb -0.1439 0.0595 -0.1499 to 0 0.0595 -0.1717 size 0.0165 color wicker2
+  limb 0 0.0595 -0.1717 to 0.1439 0.0595 -0.1499 size 0.0165 color wicker2
+  limb 0.1439 0.0595 -0.1499 to 0.1787 0.0595 -0.06 size 0.0165 color wicker2
+part row2 loose at 0 0 0
+  limb 0.1836 0.095 -0.06 to 0.1479 0.095 0.0324 size 0.0165 color wicker
+  limb 0.1479 0.095 0.0324 to 0 0.095 0.0548 size 0.0165 color wicker
+  limb 0 0.095 0.0548 to -0.1479 0.095 0.0324 size 0.0165 color wicker
+  limb -0.1479 0.095 0.0324 to -0.1836 0.095 -0.06 size 0.0165 color wicker
+  limb -0.1836 0.095 -0.06 to -0.1479 0.095 -0.1524 size 0.0165 color wicker
+  limb -0.1479 0.095 -0.1524 to 0 0.095 -0.1748 size 0.0165 color wicker
+  limb 0 0.095 -0.1748 to 0.1479 0.095 -0.1524 size 0.0165 color wicker
+  limb 0.1479 0.095 -0.1524 to 0.1836 0.095 -0.06 size 0.0165 color wicker
+part row3 loose at 0 0 0
+  limb 0.1886 0.1305 -0.06 to 0.1519 0.1305 0.0349 size 0.0165 color wicker2
+  limb 0.1519 0.1305 0.0349 to 0 0.1305 0.0579 size 0.0165 color wicker2
+  limb 0 0.1305 0.0579 to -0.1519 0.1305 0.0349 size 0.0165 color wicker2
+  limb -0.1519 0.1305 0.0349 to -0.1886 0.1305 -0.06 size 0.0165 color wicker2
+  limb -0.1886 0.1305 -0.06 to -0.1519 0.1305 -0.1549 size 0.0165 color wicker2
+  limb -0.1519 0.1305 -0.1549 to 0 0.1305 -0.1779 size 0.0165 color wicker2
+  limb 0 0.1305 -0.1779 to 0.1519 0.1305 -0.1549 size 0.0165 color wicker2
+  limb 0.1519 0.1305 -0.1549 to 0.1886 0.1305 -0.06 size 0.0165 color wicker2
+part row4 loose at 0 0 0
+  limb 0.1936 0.166 -0.06 to 0.1559 0.166 0.0374 size 0.0165 color wicker
+  limb 0.1559 0.166 0.0374 to 0 0.166 0.061 size 0.0165 color wicker
+  limb 0 0.166 0.061 to -0.1559 0.166 0.0374 size 0.0165 color wicker
+  limb -0.1559 0.166 0.0374 to -0.1936 0.166 -0.06 size 0.0165 color wicker
+  limb -0.1936 0.166 -0.06 to -0.1559 0.166 -0.1574 size 0.0165 color wicker
+  limb -0.1559 0.166 -0.1574 to 0 0.166 -0.181 size 0.0165 color wicker
+  limb 0 0.166 -0.181 to 0.1559 0.166 -0.1574 size 0.0165 color wicker
+  limb 0.1559 0.166 -0.1574 to 0.1936 0.166 -0.06 size 0.0165 color wicker
+part row5 loose at 0 0 0
+  limb 0.1985 0.2015 -0.06 to 0.195 0.2015 -0.0095 size 0.013 color wicker2
+  limb 0.195 0.2015 -0.0095 to 0.1599 0.2015 0.0399 size 0.013 color wicker2
+  limb 0.1599 0.2015 0.0399 to 0.0808 0.2015 0.0619 size 0.013 color wicker2
+  limb 0.0808 0.2015 0.0619 to 0 0.2015 0.0641 size 0.013 color wicker2
+  limb 0 0.2015 0.0641 to -0.0808 0.2015 0.0619 size 0.013 color wicker2
+  limb -0.0808 0.2015 0.0619 to -0.1599 0.2015 0.0399 size 0.013 color wicker2
+  limb -0.1599 0.2015 0.0399 to -0.195 0.2015 -0.0095 size 0.013 color wicker2
+  limb -0.195 0.2015 -0.0095 to -0.1985 0.2015 -0.06 size 0.013 color wicker2
+  limb -0.1985 0.2015 -0.06 to -0.195 0.2015 -0.1105 size 0.013 color wicker2
+  limb -0.195 0.2015 -0.1105 to -0.1599 0.2015 -0.1599 size 0.013 color wicker2
+  limb -0.1599 0.2015 -0.1599 to -0.0808 0.2015 -0.1819 size 0.013 color wicker2
+  limb -0.0808 0.2015 -0.1819 to 0 0.2015 -0.1841 size 0.013 color wicker2
+  limb 0 0.2015 -0.1841 to 0.0808 0.2015 -0.1819 size 0.013 color wicker2
+  limb 0.0808 0.2015 -0.1819 to 0.1599 0.2015 -0.1599 size 0.013 color wicker2
+  limb 0.1599 0.2015 -0.1599 to 0.195 0.2015 -0.1105 size 0.013 color wicker2
+  limb 0.195 0.2015 -0.1105 to 0.1985 0.2015 -0.06 size 0.013 color wicker2
+part handle loose at 0 0 0
+  limb -0.2 0.2 -0.06 to -0.1932 0.2634 -0.06 size 0.0105 color wicker
+  limb -0.1932 0.2634 -0.06 to -0.1732 0.311 -0.06 size 0.0105 color wicker
+  limb -0.1732 0.311 -0.06 to -0.1414 0.349 -0.06 size 0.0105 color wicker
+  limb -0.1414 0.349 -0.06 to -0.1 0.377 -0.06 size 0.0105 color wicker
+  limb -0.1 0.377 -0.06 to -0.0518 0.3942 -0.06 size 0.0105 color wicker
+  limb -0.0518 0.3942 -0.06 to 0 0.4 -0.06 size 0.0105 color wicker
+  limb 0 0.4 -0.06 to 0.0518 0.3942 -0.06 size 0.0105 color wicker
+  limb 0.0518 0.3942 -0.06 to 0.1 0.377 -0.06 size 0.0105 color wicker
+  limb 0.1 0.377 -0.06 to 0.1414 0.349 -0.06 size 0.0105 color wicker
+  limb 0.1414 0.349 -0.06 to 0.1732 0.311 -0.06 size 0.0105 color wicker
+  limb 0.1732 0.311 -0.06 to 0.1932 0.2634 -0.06 size 0.0105 color wicker
+  limb 0.1932 0.2634 -0.06 to 0.2 0.2 -0.06 size 0.0105 color wicker
+part lid loose at 0 0 0
+  box -0.15 0.262 -0.06 size 0.085 0.008 0.118 round 0.007 turn 0 0 -38 color wicker
+part latch loose at 0 0 0
+  box 0.06 0.12 0.075 size 0.012 0.05 0.004 round 0.003 color leather
+  box -0.06 0.12 0.075 size 0.012 0.05 0.004 round 0.003 color leather
+part food loose at 0 0 0
+  limb 0.02 0.17 -0.09 to 0.15 0.34 -0.105 size 0.032 0.027 color bread
+  paint 0.0525 0.2325 -0.0725 size .006 .024 .03 turn 0 0 20 color crust soft .008
+  paint 0.085 0.275 -0.075 size .006 .024 .03 turn 0 0 20 color crust soft .008
+  paint 0.1175 0.3175 -0.0775 size .006 .024 .03 turn 0 0 20 color crust soft .008
+  ball 0.085 0.205 -0.015 size 0.038 color apple
+  ball 0.01 0.205 -0.01 size 0.037 color green
+  limb 0.085 0.238 -0.015 to 0.09 0.256 -0.015 size 0.0025 color stem
+part bottle loose at 0 0 0
+  limb -0.03 0.1 -0.1 to -0.045 0.275 -0.11 size 0.033 flat round 0.01 color glass
+  limb -0.044 0.265 -0.11 to -0.051 0.35 -0.114 size 0.03 0.0125 color glass blend 0.02
+  limb -0.0505 0.345 -0.114 to -0.0525 0.372 -0.115 size 0.0105 flat color cork
+part out loose at 0 0 0
+  ball 0.33 0.049 0.2 size 0.04 color apple
+  ball 0.27 0.047 0.27 size 0.038 color green
+  limb 0.33 0.084 0.2 to 0.336 0.1 0.2 size 0.0028 color stem
+  limb -0.36 0.045 0.2 to -0.18 0.045 0.3 size 0.036 0.033 color bread
+  paint -0.324 0.078 0.22 size .007 .02 .03 turn 0 -10 0 color crust soft .008
+  paint -0.27 0.078 0.25 size .007 .02 .03 turn 0 -10 0 color crust soft .008
+  paint -0.216 0.078 0.28 size .007 .02 .03 turn 0 -10 0 color crust soft .008

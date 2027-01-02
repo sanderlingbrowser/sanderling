@@ -1,0 +1,103 @@
+# A fishing rod on a forked stick, and a bucket.
+color cane #b0793c gloss .6 surface wood
+color cork #c9a578 surface leather
+color wrap #8e2a22 gloss .5
+color steel #a8afb3 gloss .7 surface metal
+color dark #2c2e30 gloss .5 surface metal
+color line #dfe5e6 gloss .5
+color float #d2332a gloss .6
+color white #f2efe6 gloss .6
+color zinc #b9c2c4 gloss .5 surface metal
+color water #2f4b52 gloss .95
+color fish #8fa0a0 gloss .7 surface scale
+color bark #6b4d35 surface wood
+camera 1.0 1.15 3.0 to .22 .55 0 lens 32
+part rod0 loose at 0 0 0
+  limb -0.62 0.1 0.1 to -0.5079 0.1959 0.0857 size 0.0095 0.0091 color cane
+  limb -0.5079 0.1959 0.0857 to -0.3957 0.2908 0.0714 size 0.0091 0.0087 color cane
+part rod1 loose at 0 0 0
+  limb -0.3957 0.2908 0.0714 to -0.2836 0.3847 0.0571 size 0.0087 0.0083 color cane
+  limb -0.2836 0.3847 0.0571 to -0.1714 0.4776 0.0429 size 0.0083 0.0079 color cane
+part rod2 loose at 0 0 0
+  limb -0.1714 0.4776 0.0429 to -0.0593 0.5694 0.0286 size 0.0079 0.0075 color cane
+  limb -0.0593 0.5694 0.0286 to 0.0529 0.6602 0.0143 size 0.0075 0.0071 color cane
+part rod3 loose at 0 0 0
+  limb 0.0529 0.6602 0.0143 to 0.165 0.75 0 size 0.0071 0.0068 color cane
+  limb 0.165 0.75 0 to 0.2771 0.8388 -0.0143 size 0.0068 0.0064 color cane
+part rod4 loose at 0 0 0
+  limb 0.2771 0.8388 -0.0143 to 0.3893 0.9265 -0.0286 size 0.0064 0.006 color cane
+  limb 0.3893 0.9265 -0.0286 to 0.5014 1.0133 -0.0429 size 0.006 0.0056 color cane
+part rod5 loose at 0 0 0
+  limb 0.5014 1.0133 -0.0429 to 0.6136 1.099 -0.0571 size 0.0056 0.0052 color cane
+  limb 0.6136 1.099 -0.0571 to 0.7257 1.1837 -0.0714 size 0.0052 0.0048 color cane
+part rod6 loose at 0 0 0
+  limb 0.7257 1.1837 -0.0714 to 0.8379 1.2673 -0.0857 size 0.0048 0.0044 color cane
+  limb 0.8379 1.2673 -0.0857 to 0.95 1.35 -0.1 size 0.0044 0.004 color cane
+part grip loose at 0 0 0
+  limb -0.62 0.1 0.1 to -0.4159 0.2738 0.074 size 0.0145 0.0135 flat round 0.005 color cork
+  limb -0.3531 0.3266 0.066 to -0.2432 0.4182 0.052 size 0.0135 0.0125 flat round 0.005 color cork
+  ball -0.62 0.1 0.1 size 0.0165 color dark
+part wraps loose at 0 0 0
+  limb -0.1145 0.5243 0.0356 to -0.0893 0.5449 0.0324 size 0.0089 flat color wrap
+  limb 0.0739 0.6772 0.0116 to 0.0991 0.6973 0.0084 size 0.0083 flat color wrap
+  limb 0.278 0.8395 -0.0144 to 0.3032 0.8592 -0.0176 size 0.0076 flat color wrap
+  limb 0.4664 0.9863 -0.0384 to 0.4916 1.0057 -0.0416 size 0.007 flat color wrap
+  limb 0.6548 1.1303 -0.0624 to 0.68 1.1492 -0.0656 size 0.0064 flat color wrap
+  limb 0.8118 1.248 -0.0824 to 0.837 1.2667 -0.0856 size 0.0059 flat color wrap
+part eye0 loose at 0 0 0
+  ring -0.0849 0.5149 0.034 size 0.0097 .0028 turn 0 0 -49.3087 color steel
+part eye1 loose at 0 0 0
+  ring 0.1025 0.6686 0.01 size 0.0092 .0028 turn 0 0 -49.3087 color steel
+part eye2 loose at 0 0 0
+  ring 0.3056 0.8319 -0.016 size 0.0087 .0028 turn 0 0 -49.3087 color steel
+part eye3 loose at 0 0 0
+  ring 0.4931 0.9796 -0.04 size 0.0082 .0028 turn 0 0 -49.3087 color steel
+part eye4 loose at 0 0 0
+  ring 0.6805 1.1245 -0.064 size 0.0077 .0028 turn 0 0 -49.3087 color steel
+part eye5 loose at 0 0 0
+  ring 0.8368 1.243 -0.084 size 0.0073 .0028 turn 0 0 -49.3087 color steel
+part reel loose at 0 0 0
+  limb -0.3845 0.3003 0.07 to -0.3454 0.2548 0.07 size 0.007 color dark
+  limb -0.3454 0.2548 0.052 to -0.3454 0.2548 0.088 size 0.034 flat round 0.004 color steel
+  limb -0.3454 0.2548 0.088 to -0.3454 0.2548 0.1 size 0.006 color dark
+  limb -0.3754 0.2448 0.1 to -0.3154 0.2648 0.1 size 0.0045 color dark
+  ball -0.3154 0.2648 0.112 size 0.008 0.008 0.011 color cork
+part line0 loose at 0 0 0
+  limb 0.95 1.35 -0.1 to 0.9675 1.1675 -0.095 size 0.0027 color line
+part line1 loose at 0 0 0
+  limb 0.9675 1.1675 -0.095 to 0.985 0.985 -0.09 size 0.0027 color line
+part line2 loose at 0 0 0
+  limb 0.985 0.985 -0.09 to 1.0025 0.8025 -0.085 size 0.0027 color line
+part line3 loose at 0 0 0
+  limb 1.0025 0.8025 -0.085 to 1.02 0.62 -0.08 size 0.0027 color line
+part float loose at 0 0 0
+  ball 1.02 0.585 -0.08 size 0.019 0.026 0.019 color float
+  paint 1.02 .565 -.08 size .03 .018 .03 color white soft .001
+  limb 1.02 0.605 -0.08 to 1.02 0.64 -0.08 size 0.0035 color float
+part fork loose at 0 0 0
+  limb -0.129 0 0.04 to -0.149 0.426 0.04 size 0.014 0.012 color bark
+  limb -0.149 0.426 0.04 to -0.149 0.516 -0.01 size 0.011 0.008 color bark
+  limb -0.149 0.426 0.04 to -0.149 0.516 0.09 size 0.011 0.008 color bark
+part bucket loose at 0 0 0
+  limb 0.35 0.004 0.28 to 0.35 0.27 0.28 size 0.105 0.145 flat round 0.004 color zinc
+  cut 0.35 0.02 0.28 to 0.35 0.3 0.28 size 0.0985 0.1425 flat
+part rims loose at 0 0 0
+  ring 0.35 .268 0.28 size .145 .0055 color zinc
+  ring 0.35 .012 0.28 size .107 .005 color zinc
+  ring 0.35 .17 0.28 size .1305 .004 color zinc
+part water loose at 0 0 0
+  limb 0.35 0.15 0.28 to 0.35 0.215 0.28 size 0.121 0.1305 flat round 0.002 color water
+part fish loose at 0 0 0
+  ball 0.34 0.226 0.3 size 0.085 0.018 0.028 turn 0 25 4 color fish
+  web 0.27 0.226 0.335 to 0.225 0.235 0.33 to 0.245 0.235 0.38 size 0.004 color fish blend 0.01
+part bail loose at 0 0 0
+  limb 0.2 0.255 0.28 to 0.2073 0.2643 0.3264 size 0.005 color dark
+  limb 0.2073 0.2643 0.3264 to 0.2286 0.2726 0.3682 size 0.005 color dark
+  limb 0.2286 0.2726 0.3682 to 0.2618 0.2793 0.4014 size 0.005 color dark
+  limb 0.2618 0.2793 0.4014 to 0.3036 0.2835 0.4227 size 0.005 color dark
+  limb 0.3036 0.2835 0.4227 to 0.35 0.285 0.43 size 0.005 color dark
+  limb 0.35 0.285 0.43 to 0.3964 0.2835 0.4227 size 0.005 color dark
+  limb 0.3964 0.2835 0.4227 to 0.4382 0.2793 0.4014 size 0.005 color dark
+  limb 0.4382 0.2793 0.4014 to 0.4714 0.2726 0.3682 size 0.005 color dark
+  limb 0.4714 0.2726 0.3682 to 0.4927 0.2643 0.3264 size 0.005 color dark
+  limb 0.4927 0.2643 0.3264 to 0.5 0.255 0.28 size 0.005 color dark

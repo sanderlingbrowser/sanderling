@@ -286,6 +286,14 @@ impl<'dom> LayoutElement<'dom> for ServoLayoutElement<'dom> {
         self.element.get_attr_val_for_layout(namespace, name)
     }
 
+    fn aria_default(&self, name: &LocalName) -> Option<&str> {
+        self.element.aria_default_for_layout(name)
+    }
+
+    fn given_aria_ids(&self, name: &LocalName) -> Vec<String> {
+        self.element.given_aria_ids_for_layout(name)
+    }
+
     fn is_shadow_host(&self) -> bool {
         self.element.get_shadow_root_for_layout().is_some()
     }

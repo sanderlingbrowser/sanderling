@@ -4,11 +4,13 @@
 
 use std::cell::LazyCell;
 use std::cmp::Ordering;
+use std::mem;
 use std::rc::Rc;
 
 use app_units::Au;
 use dom_struct::dom_struct;
 use euclid::Rect;
+use html5ever::{local_name, ns};
 use js::context::{JSContext, NoGC};
 use js::jsapi::JSTracer;
 use js::rust::HandleObject;
@@ -45,7 +47,7 @@ use crate::dom::node::{Node, NodeTraits};
 use crate::dom::selection::{Selection, SelectionLiveRangeNotification};
 use crate::dom::svg::svgscriptelement::SVGScriptElement;
 use crate::dom::text::Text;
-use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
+use crate::dom::trustedtypes::trustedhtmlparseroptions::html_with_options_from_policy;
 use crate::dom::window::Window;
 
 #[dom_struct]
@@ -1409,11 +1411,14 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
         // Step 1. Let compliantString be the result of invoking the
         // Get Trusted Type compliant string algorithm with TrustedHTML,
         // this's relevant global object, string, "Range createContextualFragment", and "script".
-        let fragment = TrustedHTML::get_trusted_type_compliant_string(
+        // Sanderling: the default policy can also ask for options.
+        let (fragment, options) = html_with_options_from_policy(
             cx,
             node.owner_window().upcast(),
             fragment,
             "Range createContextualFragment",
+            || node.owner_doc().is_html_document(),
+            true,
         )?;
 
         let owner_doc = node.owner_doc();
@@ -1432,7 +1437,25 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
         let element = Element::fragment_parsing_context(cx, &owner_doc, element.as_deref());
 
         // Step 7. Let fragment node be the result of invoking the fragment parsing algorithm steps with element and compliantString.
-        let fragment_node = element.parse_fragment(fragment, cx)?;
+        let fragment_node = match options {
+            None => element.parse_fragment(fragment, cx)?,
+            Some(mut options) => {
+                let runs_scripts = mem::replace(&mut options.run_scripts, false);
+                let parsed =
+                    element.parse_fragment_with_options(cx, fragment, Some(&options))?;
+                let fragment_node = DocumentFragment::new(cx, &owner_doc);
+                Node::pre_insert(cx, &parsed, fragment_node.upcast(), None)?;
+                if !runs_scripts {
+                    return Ok(fragment_node);
+                }
+                fragment_node
+            },
+        };
+
+        // Sanderling: the parser of XML keeps these, the one of HTML never makes them.
+        if !owner_doc.is_html_document() {
+            unwrap_document_elements(cx, fragment_node.upcast());
+        }
 
         // Step 8. For each script of fragment node's script element descendants:
         for node in fragment_node
@@ -1440,10 +1463,14 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
             .traverse_preorder(ShadowIncluding::No)
         {
             if let Some(script) = node.downcast::<HTMLScriptElement>() {
+                // Sanderling: one without an end never runs.
+                if script.is_unfinished() {
+                    continue;
+                }
                 // Step 8.1. Set script's already started to false.
-                script.set_already_started(false);
                 // Step 8.2. Set script's parser document to null.
-                script.set_parser_inserted(false);
+                // Sanderling: it also runs as soon as it is there, like one that a script made.
+                script.start_as_if_added();
             } else if let Some(script) = node.downcast::<SVGScriptElement>() {
                 script.may_run_again(cx);
             }
@@ -1787,5 +1814,34 @@ impl Document {
                 range.set_end_without_reporting(parent, range.end_offset() + 1);
             }
         });
+    }
+}
+
+/// Sanderling: replaces the `html`, `head` and `body` elements that are children of `parent` with
+/// what is in them.
+fn unwrap_document_elements(cx: &mut JSContext, parent: &Node) {
+    let mut next = parent.GetFirstChild();
+    while let Some(child) = next {
+        next = child.GetNextSibling();
+        if !child.downcast::<Element>().is_some_and(|element| {
+            *element.namespace() == ns!(html) &&
+                matches!(
+                    *element.local_name(),
+                    local_name!("html") | local_name!("head") | local_name!("body")
+                )
+        }) {
+            continue;
+        }
+        // What was in it gets looked at next.
+        let first = child.GetFirstChild();
+        while let Some(inner) = child.GetFirstChild() {
+            if parent.InsertBefore(cx, &inner, Some(&child)).is_err() {
+                break;
+            }
+        }
+        child.remove_self(cx);
+        if first.is_some() {
+            next = first;
+        }
     }
 }

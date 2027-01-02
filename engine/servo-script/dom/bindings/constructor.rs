@@ -49,12 +49,13 @@ use crate::dom::bindings::conversions::DerivedFrom;
 use crate::dom::bindings::error::{Error, throw_dom_exception};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::DomRoot;
-use crate::dom::customelementregistry::{ConstructionStackEntry, CustomElementState};
+use crate::dom::customelementregistry::{ConstructionStackEntry, CustomElementState, RegistryState};
 use crate::dom::element::create::create_native_html_element;
 use crate::dom::element::{Element, ElementCreator};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::window::Window;
+use crate::event_loop::script_thread::ScriptThread;
 
 /// <https://html.spec.whatwg.org/multipage/#htmlconstructor>
 fn html_constructor(
@@ -69,6 +70,7 @@ fn html_constructor(
     let document = window.Document();
 
     // Step 1. Let registry be current global object's custom element registry.
+    // Sanderling: see below for those that a scoped registry constructs.
     let registry = window.CustomElements(cx);
 
     // Step 2 https://html.spec.whatwg.org/multipage/#htmlconstructor
@@ -91,8 +93,15 @@ fn html_constructor(
     // Step 3. Let definition be the item in registry's custom element definition set with constructor
     // equal to NewTarget. If there is no such item, then throw a TypeError.
     rooted!(&in(cx) let new_target = call_args.new_target().to_object());
-    let definition = match registry.lookup_definition_by_constructor(new_target.handle()) {
-        Some(definition) => definition,
+    let active = ScriptThread::custom_element_reaction_stack()
+        .active_construction(new_target.handle())
+        .or_else(|| {
+            registry
+                .lookup_definition_by_constructor(new_target.handle())
+                .map(|definition| (RegistryState::OfDocument, definition))
+        });
+    let (registry, definition) = match active {
+        Some(active) => active,
         None => {
             throw_dom_exception(
                 cx,
@@ -173,6 +182,8 @@ fn html_constructor(
                     None,
                 )
             };
+
+            element.set_registry_state(&registry, cx.no_gc());
 
             // Step 7.2-7.5 are performed in the generated caller code.
 

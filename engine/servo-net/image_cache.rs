@@ -123,6 +123,11 @@ struct SvgSizes {
     /// Whether it says how wide and how high the drawing is. Percentages say nothing.
     has_width: bool,
     has_height: bool,
+    /// Whether it has a width or height of nothing. The drawing library refuses such files, but for
+    /// pages they are pictures that take no room.
+    is_empty: (bool, bool),
+    /// Whether it is nothing or negative. A negative one counts as not given.
+    is_unusable: (bool, bool),
     view_box: Option<ViewBox>,
 }
 
@@ -174,6 +179,8 @@ fn svg_sizes(bytes: &[u8]) -> SvgSizes {
     let mut sizes = SvgSizes {
         has_width: false,
         has_height: false,
+        is_empty: (false, false),
+        is_unusable: (false, false),
         view_box: None,
     };
     let Some(start) = text.find("<svg") else {
@@ -183,11 +190,21 @@ fn svg_sizes(bytes: &[u8]) -> SvgSizes {
         return sizes;
     };
     let mut preserve_aspect_ratio = "";
+    // Whether it says how long a side is, whether that is nothing, and whether it is unusable.
+    let side = |value: &str| {
+        let number = value.trim_end_matches(|c: char| c == '%' || c.is_ascii_alphabetic());
+        let number = number.trim_end().parse::<f32>().ok();
+        let is_negative = number.is_some_and(|number| number < 0.);
+        let has_length = !value.ends_with('%') && !is_negative;
+        let is_empty = has_length && number == Some(0.);
+        (has_length, is_empty, is_empty || is_negative)
+    };
+    let (mut width_side, mut height_side) = ((false, false, false), (false, false, false));
     for (name, value) in svg_attributes(&text, start + "<svg".len()) {
         let value = text[value].trim();
         match name {
-            "width" => sizes.has_width = !value.ends_with('%'),
-            "height" => sizes.has_height = !value.ends_with('%'),
+            "width" => width_side = side(value),
+            "height" => height_side = side(value),
             "viewBox" => {
                 let numbers: Vec<f32> = value
                     .split([',', ' ', '\t', '\n', '\r'])
@@ -211,6 +228,8 @@ fn svg_sizes(bytes: &[u8]) -> SvgSizes {
             _ => {},
         }
     }
+    (sizes.has_width, sizes.is_empty.0, sizes.is_unusable.0) = width_side;
+    (sizes.has_height, sizes.is_empty.1, sizes.is_unusable.1) = height_side;
     if let Some(view_box) = &mut sizes.view_box {
         let mut words = preserve_aspect_ratio.split_ascii_whitespace();
         let align = words.next().unwrap_or_default();
@@ -230,11 +249,14 @@ fn svg_sizes(bytes: &[u8]) -> SvgSizes {
 }
 
 /// Sanderling: an SVG file with another width and height. The drawing library has a setting for this,
-/// but does not look at it when it finds out how large the file is.
-fn with_size(bytes: &[u8], width: f32, height: f32) -> Option<String> {
+/// but does not look at it when it finds out how large the file is. `None` stays as it is.
+fn with_size(bytes: &[u8], width: Option<f32>, height: Option<f32>) -> Option<String> {
     let mut text = str::from_utf8(bytes).ok()?.to_owned();
     let root = text.find("<svg")? + "<svg".len();
     for (name, length) in [("width", width), ("height", height)] {
+        let Some(length) = length else {
+            continue;
+        };
         let old = svg_attributes(&text, root).find(|(other, _)| *other == name);
         match old.map(|(_, value)| value) {
             Some(value) => text.replace_range(value, &length.to_string()),
@@ -256,7 +278,7 @@ struct FlexibleSvg {
 
 impl FlexibleSvg {
     fn tree(&self, width: f32, height: f32) -> Option<usvg::Tree> {
-        let text = with_size(&self.bytes, width, height)?;
+        let text = with_size(&self.bytes, Some(width), Some(height))?;
         let resolvers = self.options.clone();
         let fallback = self.options.clone();
         let options = usvg::Options {
@@ -352,20 +374,32 @@ fn decode_bytes_sync(
     let image = if is_svg_document {
         let view = fragment.and_then(|id| svg_with_view(bytes, id));
         let bytes = view.as_deref().map_or(bytes, str::as_bytes);
+        let SvgSizes {
+            has_width,
+            has_height,
+            is_empty,
+            is_unusable,
+            view_box,
+        } = svg_sizes(bytes);
+        // Any size does for what is not drawn, or is drawn again in the right one.
+        let other_size = (is_unusable.0 || is_unusable.1)
+            .then(|| {
+                let (width, height) = view_box.map_or((300., 150.), |it| (it.width, it.height));
+                let width = is_unusable.0.then_some(width);
+                with_size(bytes, width, is_unusable.1.then_some(height))
+            })
+            .flatten();
+        let bytes = other_size.as_deref().map_or(bytes, str::as_bytes);
         parse_svg_document_in_memory(bytes, usvg_options.clone())
             .ok()
             .map(|svg_tree| {
-                let SvgSizes {
-                    has_width,
-                    has_height,
-                    view_box,
-                } = svg_sizes(bytes);
                 let has_ratio = view_box.is_some() || has_width && has_height;
                 DecodedImage::Vector(VectorImageData {
                     svg_tree: Arc::new(svg_tree),
                     cors_status: cors,
                     has_width,
                     has_height,
+                    is_empty,
                     view_box,
                     flexible: (!has_ratio).then(|| FlexibleSvg {
                         bytes: Arc::new(bytes.to_vec()),
@@ -552,6 +586,7 @@ struct VectorImageData {
     cors_status: CorsStatus,
     has_width: bool,
     has_height: bool,
+    is_empty: (bool, bool),
     view_box: Option<ViewBox>,
     /// Set if it has no aspect ratio.
     flexible: Option<FlexibleSvg>,
@@ -1030,28 +1065,36 @@ impl ImageCacheStore {
                 self.vector_images.insert(key, vector_image.clone());
                 // Sanderling: a side about which the file says nothing follows from the other one.
                 let size = vector_image.svg_tree.size();
+                let is_empty = vector_image.is_empty;
+                let (own_width, own_height) = (
+                    if is_empty.0 { 0. } else { size.width() },
+                    if is_empty.1 { 0. } else { size.height() },
+                );
                 let (has_width, has_height) = (vector_image.has_width, vector_image.has_height);
                 let view_box = vector_image.view_box.map(|it| (it.width, it.height));
                 let ((width, height), ratio) = match view_box {
                     Some((width, height)) if !(has_width && has_height) => {
                         let ratio = width / height;
                         let sizes = if has_width {
-                            (size.width(), size.width() / ratio)
+                            (own_width, own_width / ratio)
                         } else if has_height {
-                            (size.height() * ratio, size.height())
+                            (own_height * ratio, own_height)
                         } else {
                             (width, height)
                         };
                         (sizes, Some(ratio))
                     },
                     _ => (
-                        (size.width(), size.height()),
-                        (vector_image.flexible.is_none()).then(|| size.width() / size.height()),
+                        (own_width, own_height),
+                        (vector_image.flexible.is_none() && is_empty == (false, false))
+                            .then(|| own_width / own_height),
                     ),
                 };
+                // Sides of less than half a pixel still count as one.
+                let whole = |side: f32| if side == 0. { 0 } else { (side.round() as u32).max(1) };
                 let metadata = ImageMetadata {
-                    width: (width.round() as u32).max(1),
-                    height: (height.round() as u32).max(1),
+                    width: whole(width),
+                    height: whole(height),
                 };
 
                 let vector_image = VectorImage {
@@ -1880,6 +1923,9 @@ impl ImageCache for ImageCacheImpl {
         box_size: (f32, f32),
         size: DeviceIntSize,
     ) -> Option<Vec<u8>> {
+        if box_size.0 <= 0. || box_size.1 <= 0. {
+            return None;
+        }
         let mut vector_image = self.store.lock().vector_images.get(&image_id).cloned()?;
         if let Some(flexible) = &vector_image.flexible &&
             let Some(tree) = flexible.tree(box_size.0, box_size.1)

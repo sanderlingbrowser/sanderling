@@ -321,6 +321,7 @@ impl Browser {
                 .map(|printing| &mut printing.window.pages),
             Panel::Overlay => overlay(&mut self.overlays, &self.tabs)?.field(),
             Panel::DevTools => self.devtools.as_mut().map(|devtools| devtools.field()),
+            Panel::Start => self.start_page.as_mut().map(|page| &mut page.field),
             _ => None,
         }
     }
@@ -340,6 +341,11 @@ impl Browser {
             Panel::Overlay => {
                 if let Some(overlay) = overlay(&mut self.overlays, &self.tabs) {
                     overlay.typed();
+                }
+            }
+            Panel::Start => {
+                if let Some(page) = &mut self.start_page {
+                    page.typed(true);
                 }
             }
             _ => {}
@@ -512,6 +518,7 @@ impl Browser {
             Target::Star if self.is_bookmarked == Some(true) => "Edit bookmark".into(),
             Target::Star => "Bookmark this page".into(),
             Target::Film => "Small video window".into(),
+            Target::Map => "Walk in this map".into(),
             Target::Reader => "Read Mode".into(),
             Target::Bookmark(index) => {
                 let bookmark = self.bookmarks_view.items.get(index);
@@ -705,7 +712,7 @@ impl Browser {
             Panel::Reading => {
                 let (shown, bar, _) = self.shown_reading_bar()?;
                 role = Role::Group;
-                name = "Read aloud".into();
+                name = "Listen Mode".into();
                 place = bar.area();
                 live = shown.is_news.then_some(Live::Polite);
             }

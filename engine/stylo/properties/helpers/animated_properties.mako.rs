@@ -12,7 +12,8 @@
 #[cfg(feature = "gecko")] use crate::gecko_bindings::structs::NonCustomCSSPropertyId;
 use crate::properties::{
     longhands::{
-        self, display::computed_value::T as Display,
+        self, content_visibility::computed_value::T as ContentVisibility,
+        display::computed_value::T as Display,
         visibility::computed_value::T as Visibility,
     },
     CSSWideKeyword, LonghandId,
@@ -20,7 +21,6 @@ use crate::properties::{
 };
 #[cfg(feature = "gecko")] use crate::properties::{
     gecko,
-    longhands::content_visibility::computed_value::T as ContentVisibility,
     NonCustomPropertyId,
 };
 use std::ptr;
@@ -707,8 +707,41 @@ impl ToAnimatedZero for Display {
     }
 }
 
+/// Sanderling: an element stays in the top layer while it goes in or out.
+/// <https://drafts.csswg.org/css-position-4/#overlay>
+#[cfg(feature = "servo")]
+impl Animate for crate::values::computed::TopLayer {
+    #[inline]
+    fn animate(&self, other: &Self, procedure: Procedure) -> Result<Self, ()> {
+        let Procedure::Interpolate { .. } = procedure else {
+            return Err(());
+        };
+        let (this_weight, other_weight) = procedure.weights();
+        Ok(match (self, other) {
+            (Self::None, _) if other_weight > 0.0 => *other,
+            (_, Self::None) if this_weight <= 0.0 => *other,
+            _ => *self,
+        })
+    }
+}
+
+#[cfg(feature = "servo")]
+impl ComputeSquaredDistance for crate::values::computed::TopLayer {
+    #[inline]
+    fn compute_squared_distance(&self, other: &Self) -> Result<SquaredDistance, ()> {
+        Ok(SquaredDistance::from_sqrt(if *self == *other { 0. } else { 1. }))
+    }
+}
+
+#[cfg(feature = "servo")]
+impl ToAnimatedZero for crate::values::computed::TopLayer {
+    #[inline]
+    fn to_animated_zero(&self) -> Result<Self, ()> {
+        Err(())
+    }
+}
+
 /// <https://drafts.csswg.org/css-contain-3/#content-visibility-animation>
-#[cfg(feature = "gecko")]
 impl Animate for ContentVisibility {
     #[inline]
     fn animate(&self, other: &Self, procedure: Procedure) -> Result<Self, ()> {
@@ -730,7 +763,6 @@ impl Animate for ContentVisibility {
     }
 }
 
-#[cfg(feature = "gecko")]
 impl ComputeSquaredDistance for ContentVisibility {
     #[inline]
     fn compute_squared_distance(&self, other: &Self) -> Result<SquaredDistance, ()> {
@@ -738,7 +770,6 @@ impl ComputeSquaredDistance for ContentVisibility {
     }
 }
 
-#[cfg(feature = "gecko")]
 impl ToAnimatedZero for ContentVisibility {
     #[inline]
     fn to_animated_zero(&self) -> Result<Self, ()> {

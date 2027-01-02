@@ -14,6 +14,7 @@ use http::method::InvalidMethod;
 use js::context::JSContext;
 use js::gc::HandleValue;
 use js::rust::HandleObject;
+use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::cookie_context::PassedOn;
 use net_traits::fetch::headers::is_forbidden_method;
 use net_traits::request::{
@@ -218,7 +219,7 @@ impl Request {
 
         // Step 12. Set request to a new request with the following properties:
         let mut request: NetTraitsRequest;
-        request = net_request_from_global(global, temporary_request.current_url());
+        request = net_request_with_claim(global, temporary_request.current_url_with_blob_claim());
         request.method = temporary_request.method;
         request.headers = temporary_request.headers;
         request.unsafe_request = true;
@@ -577,7 +578,7 @@ impl Request {
         // We only perform this check on input_body. However, we already
         // processed the input body. Therefore, we check it all the way
         // above and throw the error at the last possible moment
-        if input_body_is_unusable {
+        if input_body_is_unusable && !init_body_is_non_null {
             return Err(Error::Type(c"Input body is unusable".to_owned()));
         }
 
@@ -659,7 +660,11 @@ impl Request {
 }
 
 pub(crate) fn net_request_from_global(global: &GlobalScope, url: ServoUrl) -> NetTraitsRequest {
-    let url = ensure_blob_referenced_by_url_is_kept_alive(global, url);
+    net_request_with_claim(global, ensure_blob_referenced_by_url_is_kept_alive(global, url))
+}
+
+/// Sanderling: the address can have been taken back since another request was made with it.
+fn net_request_with_claim(global: &GlobalScope, url: UrlWithBlobClaim) -> NetTraitsRequest {
     RequestBuilder::new(global.webview_id(), url, global.get_referrer())
         .with_global_scope(global)
         .build()

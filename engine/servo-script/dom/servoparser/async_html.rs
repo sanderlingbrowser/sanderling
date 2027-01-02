@@ -499,6 +499,7 @@ impl Tokenizer {
                     ParsingAlgorithm::Normal,
                     &self.custom_element_reaction_stack,
                     had_duplicate_attributes,
+                    None,
                 );
                 self.insert_node(node, Dom::from_ref(element.upcast()));
             },
@@ -1017,6 +1018,13 @@ impl TreeSink for Sink {
         template: &Self::Handle,
         attributes: &[HtmlAttribute],
     ) -> bool {
+        // Sanderling: `<template for>` is not done here.
+        if !attributes
+            .iter()
+            .any(|attribute| attribute.name.local == local_name!("shadowrootmode"))
+        {
+            return false;
+        }
         let attributes = attributes
             .iter()
             .map(|attribute| Attribute {

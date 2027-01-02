@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <b>Not Chromium underneath. Our own JavaScript engine, our own 3D engine, and your Chromium extensions still run.</b>
+  <b>Not Chromium underneath. Our own JavaScript engine, our own WebGL, and your Chromium extensions still run.</b>
 </p>
 
 <p align="center">
@@ -19,32 +19,9 @@ Most new browsers are Chromium with a different coat of paint. Sanderling is not
 > [!WARNING]
 > **This is an early preview, not for banking, passwords or anything private yet.** Nobody outside the project has reviewed its security, and the sandbox for web pages is new.
 
-![The page of the Servo project on GitHub in Sanderling, with the tabs in a list at the side](docs/pictures/browser.png)
+![The page of the Servo project on GitHub in Sanderling 0.2](docs/pictures/0.2/browser.webp)
 
 <p align="center"><sub>GitHub, opened in Sanderling. The scripts on it run in our own JavaScript engine.</sub></p>
-
-## Our engines
-
-**JavaScript, in Rust.** Our engine grew from the open source [j8](https://github.com/0x00-Community/j8). It reads large scripts on several processor cores at once, turns the functions a page uses most into machine code, for WebAssembly too, and moves objects together in memory so that a page left open can give memory back. It runs GitHub, big news sites and whole ad blockers.
-
-**WebGL, in Rust.** 3D pages draw through our own WebGL, built on [wgpu](https://wgpu.rs/): Vulkan on Windows and Linux, Metal on the Mac. While the graphics card draws one picture, the page is already preparing the next. In our tests it runs a ride through a whole 3D city.
-
-**Ad blocking, in the engine.** Not an extension bolted on the side: requests are checked against more than 140,000 filter rules on the network's own threads, before they leave your computer.
-
-```mermaid
-flowchart LR
-  page(["The web"]) --> net["<b>Our ad blocker</b><br>drops ads and trackers"]
-  net --> servo["<b>Servo</b><br>layout and style"]
-  servo <--> js["<b>Our JavaScript engine</b><br>machine code, in Rust"]
-  ext(["Your Chromium extensions"]) <--> js
-  js --> gl["<b>Our WebGL</b><br>3D, in Rust"]
-  servo --> screen(["Your screen"])
-  gl --> screen
-```
-
-How they work, what failed and where they are still slow: [Inside Sanderling's engines](docs/blog/README.md), a series of seven posts.
-
-Why everything is as it is, what did not work and what is left to do: [the technical wiki](docs/wiki/Home.md), for engineers.
 
 ## Built for speed
 
@@ -53,16 +30,134 @@ Pages should snap on, not trickle in. So Sanderling:
 - **starts fetching the next page when you press the mouse button**, not when you let go
 - **shows the part you can see in one piece**, instead of letting it jump around while it loads
 - **never downloads most ads and trackers**, which is the quickest way to load them
-- **puts tabs to sleep** after ten minutes and brings them back where you left them
+- **puts tabs to sleep** and brings them back where you left them
 
-And we measure it, next to Brave and Chrome, on the same PC and the same real sites. In Speedometer 3.1, preview.28 scores [about 1.8 times as much](#benchmarks) as an early preview did a few days before. Chromium-based browsers are still well ahead. [docs/building.md](docs/building.md#measuring) says how to measure it yourself.
+Chromium-based browsers are still ahead in most benchmarks. [Our numbers](#benchmarks) say by how much, and how we measured.
+
+## Our engines
+
+**JavaScript, in Rust.** It reads large scripts on several processor cores at once, turns the functions a page uses most into machine code, and passes 100 %\* of JavaScript's [standard tests](https://github.com/tc39/test262). It grew from the open source [j8](https://github.com/0x00-Community/j8).
+
+**WebGL, in Rust.** 3D pages draw through our own WebGL, built on [wgpu](https://wgpu.rs/): Vulkan on Windows and Linux, Metal on the Mac.
+
+**Ad blocking, in the engine.** Requests are checked against more than 140,000 filter rules before they leave your computer.
+
+How they work, what failed and where they are still slow: [the blog series](docs/blog/README.md) and [the technical wiki](docs/wiki/Home.md).
+
+<sub>\* 54,110 of 54,111. On the last one we do what Chrome does on purpose, because websites break otherwise.</sub>
+
+## AI that stays on your computer
+
+**Its AI runs on your computer.** No account and no key. What you tell its AI stays there. Small models read aloud, understand what you are working on and look after your new tab. Listen Mode and Focus Mode fetch theirs once, when you first use them.
+
+## Made for reading and thinking
+
+**Read Mode.** One click turns a cluttered article into a book. It keeps your place, also after a restart.
+
+| Before | After |
+|---|---|
+| ![A page with ads and menus around its story](docs/pictures/0.2/before.webp) | ![The same story in Read Mode, set in two pages like a book](docs/pictures/0.2/read-mode.webp) |
+
+**Listen Mode.** A natural voice reads the story to you, marks the sentence and turns the pages. It reads English, and it runs on your computer. You can choose between five voices.
+
+**Focus Mode.** Say what you are working on. When a page looks like something else, Sanderling asks you kindly. Nothing is blocked.
+
+![Focus Mode asks "Is this for your work?" about a page with a game, while the work is a history essay](docs/pictures/0.2/focus-mode.webp)
+
+<p align="center"><sub>Read Mode and Focus Mode in Sanderling 0.2, on test pages of our own.</sub></p>
+
+## Your Chromium extensions
+
+Sanderling runs extensions made for Chrome, unmodified. That takes background workers, popups, content scripts kept apart from the page, and the request blocking that Chrome has taken away: **the original uBlock Origin works here.**
+
+![The Dark Reader extension darkening a page in Sanderling, with its popup open](docs/pictures/0.2/extensions.webp)
+
+<p align="center"><sub>Dark Reader and the original uBlock Origin running side by side in Sanderling.</sub></p>
+
+| Extension | In our tests |
+|---|---|
+| uBlock Origin, uBlock Origin Lite | Block requests, hide ads, popup and settings open |
+| Dark Reader | Darkens pages, popup and settings work |
+| Bitwarden | Logs in, opens the vault, fills in login forms |
+| Privacy Badger, AdGuard | Block trackers and ads, popups open |
+| Vimium, Stylus, Violentmonkey | Keyboard control, your own styles, your own scripts |
+
+No extension is included. [You add the ones you want](docs/guide.md#extensions), and many we have not tried yet will not work.
+
+## Set up around you
+
+**One question instead of a tour.** Say in your own words what would make the web better for you. Sanderling suggests a few settings, and you pick.
+
+![The welcome page asks "What would make the web better for you?"](docs/pictures/0.2/welcome-question.webp)
+
+**A new tab that feels alive.** It greets you by name, asks how you are and makes a scene of your answer. Or press the small orb and say where you prefer to work. Your words never leave your computer and are not saved. "Not now" keeps it quiet until tomorrow.
+
+**Your main focus today.** The new tab has a small to-do list. Drag to-dos into order and tick them off.
+
+| "In a sunny meadow full of flowers" | Your main focus today |
+|---|---|
+| ![A new tab with a garden in bloom, and the words "Good morning, Robin. Your garden, in full bloom"](docs/pictures/0.2/garden.webp) | ![The same new tab with a short to-do list](docs/pictures/0.2/to-do.webp) |
+
+<img align="right" width="190" src="docs/pictures/0.2/profiles.webp" alt="The list of profiles: Main, Family, Homework and Work">
+
+**Profiles.** Keep work, home and family apart, each with its own tabs, history, sign-ins and a small avatar. They keep things apart, but they are no lock: whoever uses your account on the computer can open all of them.
+
+**A bird for company, if you want one.** Off until you turn it on.
+
+<br clear="right">
+
+## Features
+
+✅ works · 🧪 works, but is new and little tried · 🔨 not there yet
+
+| | Feature | |
+|:-:|---|---|
+| | **What sets it apart** | |
+| 🧪 | Our own JavaScript engine | Runs real sites, with machine code for the parts a page uses most |
+| 🧪 | Our own WebGL | Runs full 3D scenes |
+| ✅ | Chromium extensions, unmodified | With popups, background workers, notifications and request blocking |
+| 🧪 | A sandbox for web pages | On Windows, Linux and macOS, on from the start |
+| | **Reading and thinking** | |
+| 🧪 | Read Mode | Opens a story like a book (F9), with letters, paper and width as you like them |
+| 🧪 | Listen Mode | Reads stories and selected text to you, on your computer. English only |
+| 🧪 | Focus Mode | You type or say what you work on. It asks about pages that don't seem to fit, and blocks nothing |
+| 🧪 | New tab | A scene made from your words, and a to-do list. Both can be left alone |
+| | **Privacy** | |
+| ✅ | Ad and tracker blocking | On from the start, with EasyList and EasyPrivacy. One click allows a site |
+| 🧪 | Pop-up blocking | On from the start. Sign-in windows still open when you click |
+| ✅ | Private windows | In a process of their own that has no folder to write to |
+| ✅ | Local network guard | Websites cannot reach your router, printer or other devices at home |
+| ✅ | History that stays yours | On your computer, searchable from the address bar by title, address or description |
+| | **Every day** | |
+| ✅ | Tabs at the top or at the side | Drag them, shrink the list to icons, Ctrl+Tab to the last one you used |
+| 🧪 | Profiles | Several browsers in one, for work, home or family |
+| ✅ | Memory by site | Shows what each open site takes, with buttons to go to its tab, put it to sleep or close it |
+| ✅ | Sleeping tabs | Unused tabs give their memory back |
+| ✅ | Video and sound | YouTube included |
+| 🧪 | Camera, microphone, screen sharing and calls | [A page has to ask, and a sign shows while it films or listens](docs/guide.md#cameras-microphones-and-screens). New, and not yet tried with many devices and sites |
+| ✅ | Moving in | Brings bookmarks, history and settings from Chrome or Brave, and sign-ins if you want |
+| ✅ | Printing | With a preview of the sheets, on paper or as a PDF |
+| 🧪 | PDF files | [Open in a tab](docs/guide.md#pdf-files), with search, links, contents and forms to fill in |
+| ✅ | The basics | Bookmarks, downloads, uploads, search on the page, zoom, your tabs back after a crash |
+| 🔨 | Protected video | [Open Netflix and Disney+ links in an Edge or Chrome player window](docs/guide.md#protected-video). Native playback still needs a licensed decoder |
+| 🔨 | Developer tools | [F12 console, element picker and optional local chat](docs/guide.md#developer-tools-f12) |
+| 🧪 | Screen readers and keyboard | [Everything works by keyboard](docs/guide.md#using-the-keyboard). Pages and the window [describe themselves to screen readers](docs/guide.md#using-a-screen-reader): new, not yet tried with each of them |
+| | **For AI agents** | |
+| ✅ | A browser your agent can drive | An [MCP](https://modelcontextprotocol.io/) server is built in: pages as text, clicks, forms, screenshots. No port is opened, and the agent never sees your tabs or cookies |
+| 🧪 | Selenium and other test tools | `sanderling --webdriver` speaks [WebDriver](https://www.w3.org/TR/webdriver2/). Off unless you start it, only for this computer, and each session has an empty profile |
+| 🧪 | Playwright and Puppeteer | `sanderling --remote-debugging-port` speaks the main parts of Chrome's DevTools protocol, for [`connectOverCDP` and `connect`](docs/guide.md#playwright-and-puppeteer). Off unless you start it, only for this computer |
+| | **Systems** | |
+| ✅ | Windows 10 and 11 | Where we test the most |
+| 🧪 | macOS | macOS 12 or later, on Apple silicon and Intel processors |
+| 🧪 | Linux | Packages for Ubuntu, Debian and Fedora |
+| 🧪 | Installer and automatic updates | The installer is for Windows. Copies from it, the Mac app and the AppImage update themselves. Every update is signed |
 
 ## Benchmarks
 
 > [!CAUTION]
 > **Take these numbers with a lot of salt.** We ran them ourselves, on our own project, and nobody outside has checked them. Each comes from a single computer and mostly from one to three runs, and some are from development builds that you cannot download. Single runs swing by 5 to 10 %, sometimes more. Benchmarks are not real browsing, and results from different tables cannot be compared. Yours will differ.
 
-**The short version:** our JavaScript engine is much faster than Boa, another engine written in Rust. The whole browser is getting faster quickly: in Speedometer 3.1, preview.28 scores 11.6, about 1.8 times the 6.3 of an early preview on the same PC a few days before. It is still far behind Chromium-based browsers in speed.
+**The short version:** our JavaScript engine is much faster than Boa, another engine written in Rust. In the browser tests, Chromium-based browsers are still far ahead.
 
 ### The browser
 
@@ -94,80 +189,23 @@ And we measure it, next to Brave and Chrome, on the same PC and the same real si
 | 26 of Boa's own benchmark scripts | | | Ours is 4.6 times faster on average, **Boa is faster on 3** |
 | Peak memory while loading the libraries, average | 69 MB | 53 MB | **Boa needs less** |
 | Peak memory in Octane, average | | | **Boa needs about a fifth of ours** |
-| [test262](https://github.com/tc39/test262), tests of the JavaScript standard passed | 99.99 % | 96.2 % | **Ours passes more** |
+| [test262](https://github.com/tc39/test262), tests of the JavaScript standard passed | 100 %\* | 96.2 % | **Ours passes more** |
 
 <details>
 <summary>How we measured, and what is wrong with it</summary>
 
 - **It is not an even match.** Our engine turns busy functions into machine code while a script runs. Boa interprets them, which keeps it small and simple. Much of the gap comes from that.
-- **Versions:** the test262 row is from preview.20. All other rows are older: a development build of our engine, slightly newer than preview.11. Both were compared with Boa 0.22.0, its latest release on 29 December 2026. Boa's newest unreleased code of 28 December scored about the same in Octane (663), loaded the libraries faster (138.6 ms) and needed less memory (38 MB).
+- **Versions:** the test262 row has Boa's result from 29 December 2026 and ours from 0.2.0. All other rows are older: a development build of our engine, slightly newer than preview.11. Both were compared with Boa 0.22.0, its latest release on 29 December 2026. Boa's newest unreleased code of 28 December scored about the same in Octane (663), loaded the libraries faster (138.6 ms) and needed less memory (38 MB).
 - **Machine:** one shared cloud machine, 4 cores, Linux. Both engines were built with the same Rust compiler and settings, ours with the memory allocator mimalloc, Boa with jemalloc. We raised Boa's limits on call depth and stack, because the defaults are low for some scripts.
 - **Averages are geometric means.** Octane: two rounds, 15 scores from 13 tests. Two more tests are left out: Boa stopped with an error in Typescript, and took minutes for zlib. Octane was retired by Google in 2017 and is known to be a poor picture of today's web.
 - **Libraries:** the median of five starts each, with a stand-in for the page instead of a real one. We left out two of 22: Plotly, which Boa could not read, and AngularJS, which our stand-in does not suit in any engine.
 - **Boa's scripts:** one run each. Boa could not run a 27th. It is clearly faster at two: setting up text sorting for a language, and reading the settings of a date format.
-- **test262:** measured again with preview.20, on the same 54,111 tests (commit 3bdf15a, 29 December 2026), each engine in its own test program, with none skipped. Ours passes all but one, Boa 52,058. On that one we do what Chrome does, because websites rely on it. Ours ran them without turning functions into machine code. A wrong result, a crash or a test that does not end counts as failed. Of Boa's 2,053 failures, 1,321 are in tests for features that Boa's own settings skip, many of them not implemented yet or still proposals. Boa's test program did not know two new features by name, so we added the names there. Two features that our engine passes tests for, ShadowRealm and AbstractModuleSource, are not available to web pages in Sanderling.
+- **test262:** ours measured with 0.2.0 on 2 January 2027, Boa on 29 December 2026, on the same 54,111 tests (commit 3bdf15a), each engine in its own test program, with none skipped. Ours passes all but one, Boa 52,058. On that one we do what Chrome does, because websites rely on it. Ours ran them without turning functions into machine code. A wrong result, a crash or a test that does not end counts as failed. Of Boa's 2,053 failures, 1,321 are in tests for features that Boa's own settings skip, many of them not implemented yet or still proposals. Boa's test program did not know two new features by name, so we added the names there. Two features that our engine passes tests for, ShadowRealm and AbstractModuleSource, are not available to web pages in Sanderling.
 - **Nobody from Boa has reviewed this.** If we got something wrong, please [tell us](../../issues/new/choose) and we will correct it.
 
 </details>
 
-## Your Chromium extensions
-
-Sanderling runs extensions made for Chrome, unmodified. That takes background workers, popups, content scripts kept apart from the page, and the request blocking that Chrome has taken away: **the original uBlock Origin works here.**
-
-![The Dark Reader extension darkening a page in Sanderling, with its popup open](docs/pictures/extensions.png)
-
-<p align="center"><sub>Dark Reader and the original uBlock Origin running side by side in Sanderling.</sub></p>
-
-| Extension | In our tests |
-|---|---|
-| uBlock Origin, uBlock Origin Lite | Block requests, hide ads, popup and settings open |
-| Dark Reader | Darkens pages, popup and settings work |
-| Bitwarden | Logs in, opens the vault, fills in login forms |
-| Privacy Badger, AdGuard | Block trackers and ads, popups open |
-| Vimium, Stylus, Violentmonkey | Keyboard control, your own styles, your own scripts |
-
-No extension is included. [You add the ones you want](docs/guide.md#extensions), and many we have not tried yet will not work.
-
-## Features
-
-![A new tab in Sanderling: the sites that are used most, and below them a few sanderlings running along a beach](docs/pictures/start.png)
-
-✅ works · 🧪 works, but is new and little tried · 🔨 not there yet
-
-| | Feature | |
-|:-:|---|---|
-| | **What sets it apart** | |
-| 🧪 | Our own JavaScript engine | Runs real sites, with machine code for the parts a page uses most |
-| 🧪 | Our own WebGL | Runs full 3D scenes |
-| ✅ | Chromium extensions, unmodified | With popups, background workers, notifications and request blocking |
-| 🧪 | A sandbox for web pages | On Windows, Linux and macOS, on from the start |
-| | **Privacy** | |
-| ✅ | Ad and tracker blocking | On from the start, with EasyList and EasyPrivacy. One click allows a site |
-| 🧪 | Pop-up blocking | On from the start. Sign-in windows still open when you click |
-| ✅ | Private windows | In a process of their own that has no folder to write to |
-| ✅ | Local network guard | Websites cannot reach your router, printer or other devices at home |
-| ✅ | History that stays yours | On your computer, searchable from the address bar by title, address or description |
-| | **Every day** | |
-| ✅ | Tabs at the top or at the side | Drag them, shrink the list to icons, Ctrl+Tab to the last one you used |
-| ✅ | Sleeping tabs | Unused tabs give their memory back |
-| ✅ | Video and sound | YouTube included |
-| 🧪 | Camera, microphone, screen sharing and calls | [A page has to ask, and a sign shows while it films or listens](docs/guide.md#cameras-microphones-and-screens). New, and not yet tried with many devices and sites |
-| ✅ | Moving in | Brings bookmarks, history and settings from Chrome or Brave, and sign-ins if you want |
-| ✅ | Printing | With a preview of the sheets, on paper or as a PDF |
-| 🧪 | PDF files | [Open in a tab](docs/guide.md#pdf-files), with search, links, contents and forms to fill in. New |
-| ✅ | The basics | Bookmarks, downloads, uploads, search on the page, zoom, your tabs back after a crash |
-| 🔨 | Protected video | [Open Netflix and Disney+ links in an Edge or Chrome player window](docs/guide.md#protected-video). Native playback still needs a licensed decoder |
-| 🔨 | Developer tools | [F12 console, element picker and optional local chat](docs/guide.md#developer-tools-f12) |
-| 🧪 | Screen readers and keyboard | [Everything works by keyboard](docs/guide.md#using-the-keyboard). Pages and the window [describe themselves to screen readers](docs/guide.md#using-a-screen-reader): new, not yet tried with each of them |
-| | **For AI agents** | |
-| ✅ | A browser your agent can drive | An [MCP](https://modelcontextprotocol.io/) server is built in: pages as text, clicks, forms, screenshots. No port is opened, and the agent never sees your tabs or cookies |
-| 🧪 | Selenium and other test tools | `sanderling --webdriver` speaks [WebDriver](https://www.w3.org/TR/webdriver2/). Off unless you start it, only for this computer, and each session has an empty profile |
-| 🧪 | Playwright and Puppeteer | `sanderling --remote-debugging-port` speaks the main parts of Chrome's DevTools protocol, for [`connectOverCDP` and `connect`](docs/guide.md#playwright-and-puppeteer). Off unless you start it, only for this computer |
-| | **Systems** | |
-| ✅ | Windows 10 and 11 | Where we test the most |
-| 🧪 | macOS | macOS 12 or later, on Apple silicon and Intel processors |
-| 🧪 | Linux | Packages for Ubuntu, Debian and Fedora |
-| 🧪 | Installer and automatic updates | The installer is for Windows. Copies from it, the Mac app and the AppImage update themselves. Every update is signed |
+\* 54,110 of 54,111. On the last one we do what Chrome does on purpose, because websites break otherwise.
 
 ## Install
 
@@ -196,8 +234,9 @@ The Windows program is signed by James Merket. It is new, so Windows may still s
 - Our JavaScript engine is slower than Firefox's on heavy pages. Large news sites take longer to load, and big 3D games run at fewer frames a second and take longer to start. One of them needed up to 3.6 GB of memory in preview.11.
 - Pages run in a sandbox. Decoding video and sound, WebGL and reading what servers send have sandboxed processes of their own from preview.27 on, except for VP9 and AV1 video on Windows, if its decoders don't work there. Putting the finished page on the screen, with the driver of the graphics card, still happens outside of the sandbox. A malicious page that finds a bug there could reach your files.
 - It can use a lot of memory. In preview.31, Fox News took up to about 1 GB while we scrolled, and about 680 MB shortly afterwards, on GitHub's Windows machines. One playing YouTube video took about 720 MB in preview.11.
+- The new tab's scene needs memory while it is made: on a Windows PC with a graphics card, Sanderling took about 525 MB for some seconds after the start, and about 200 MB once the scene was there. In one of 44 starts it took 1.7 GB and kept most of it for as long as we watched. We don't know why yet. If yours stays that high, start Sanderling again, or turn the scene off in Settings.
 - Many Chromium extensions do not work yet. Of the 200 most used ones, tried on Linux with preview.28, 31 did their job, 7 did it in part and 2 did not work. 38 need a program of their own on the computer, and 122 start but could not be judged, mostly because they need an account or a server that our tests cannot reach.
-- Calls are new. Microsoft Teams worked in one real call. In our tests with Zoom, your own picture stayed gray. Calls do not work behind a proxy, and a shared screen has no sound.
+- Calls are new. In preview.30, Google Meet stopped right after joining. 0.2 has a repair that we have not been able to try in a real call. Microsoft Teams worked in one real call. In our tests with Zoom, your own picture stayed gray. Calls do not work behind a proxy, and a shared screen has no sound.
 - Protected video does not play in Sanderling itself. For Netflix and Disney+, the menu can open the page in an Edge or Chrome window, which on Windows sits in its tab.
 
 ## How it is built
@@ -221,6 +260,21 @@ Reports of sites that break are the most useful thing right now. [CONTRIBUTING.m
 ## Why "Sanderling"?
 
 A sanderling is the little shorebird that sprints along the edge of the waves, always a step ahead of the water. Small, quick, always running.
+
+## Thank you
+
+The AI in Sanderling stands on small models that others made and share:
+
+- **Listen Mode:** [Phonon](https://huggingface.co/gradium/phonon-31m-en) and its voices, by Gradium (Apache 2.0)
+- **Focus Mode:** [bge-small-en-v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5), by BAAI (MIT), and [Moonshine Base](https://huggingface.co/UsefulSensors/moonshine-base) for the microphone, by Moonshine AI (MIT)
+- **New tab:** [potion-base-2M](https://huggingface.co/minishlab/potion-base-2M), by The Minish Lab (MIT), trained further on [GoEmotions](https://github.com/google-research/google-research/tree/master/goemotions), by Google
+- **Avatars:**
+  - [MiniT2I](https://github.com/PeppaKing8/minit2i-jax), by Xianbang Wang, Hanhong Zhao, Yiyang Lu, Kangyang Zhou, Linrui Ma and Kaiming He, in the [compact version](https://huggingface.co/lox9973/MiniT2I-B-16-MF-compact) by lox9973, with [FLAN-T5](https://huggingface.co/google/flan-t5-small) by Google
+  - [TripoSR](https://huggingface.co/stabilityai/TripoSR), by Stability AI and Tripo AI (MIT), with [DINO](https://huggingface.co/facebook/dino-vitb16) by Meta (Apache 2.0)
+  - [nsfw-image-detection-384](https://huggingface.co/Marqo/nsfw-image-detection-384), by Marqo (Apache 2.0)
+  - [TinyCLIP](https://huggingface.co/wkcn/TinyCLIP-ViT-8M-16-Text-3M-YFCC15M), by Microsoft (MIT)
+
+None of them endorses Sanderling. If one of these is yours and something is not right, please [tell us](https://github.com/sanderlingbrowser/sanderling/issues/new/choose).
 
 ## License
 

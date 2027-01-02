@@ -313,10 +313,17 @@ pub(crate) unsafe fn StealArrayBufferContents(
     obj: HandleObject,
 ) -> *mut c_void {
     let cx = Cx::from_raw(cx);
-    let Some(bytes) = detach(cx, *obj.ptr) else {
+    let Some(mut bytes) = detach(cx, *obj.ptr) else {
         let _ = cx.scope().throw(f::ErrorKind::Type, "this ArrayBuffer cannot be detached");
         return ptr::null_mut();
     };
+    // Memory that `NewArrayBufferWithContents` got goes on without a copy. A stream hands the same
+    // buffer over at each read: with 27 MB of it, every one of hundreds of reads took 30 ms.
+    if let f::Backing::External(external) = &mut bytes {
+        if let Some(owner) = external.owner_mut::<Malloced>() {
+            return std::mem::replace(&mut owner.0, ptr::null_mut());
+        }
+    }
     let copy = libc::malloc(bytes.len().max(1));
     assert!(!copy.is_null(), "out of memory");
     ptr::copy_nonoverlapping(bytes.as_ptr(), copy.cast(), bytes.len());

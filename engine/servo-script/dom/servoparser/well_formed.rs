@@ -10,10 +10,10 @@
 
 use std::cell::{Cell, RefCell};
 
-use html5ever::QualName;
+use html5ever::{LocalName, QualName};
 use js::jsapi::JSTracer;
 use script_bindings::trace::CustomTraceable;
-use xml5ever::tokenizer::{ProcessResult, TagKind, Token, TokenSink};
+use xml5ever::tokenizer::{ProcessResult, Tag, TagKind, Token, TokenSink};
 
 /// Stands for a byte that could not be decoded. It is not a character that XML allows, so a
 /// document that has it is not well-formed either way.
@@ -30,6 +30,9 @@ pub(super) struct WellFormed<Sink> {
     pub(super) sink: Sink,
     #[ignore_malloc_size_of = "Defined in html5ever"]
     open_elements: RefCell<Vec<QualName>>,
+    /// The prefixes that the open elements declare, each with the number of elements around that.
+    #[ignore_malloc_size_of = "Defined in html5ever"]
+    prefixes: RefCell<Vec<(usize, LocalName)>>,
     has_root: Cell<bool>,
     has_doctype: Cell<bool>,
     /// The tokenizer has met a character that does not belong there. What comes next decides
@@ -38,11 +41,23 @@ pub(super) struct WellFormed<Sink> {
     mistake: Cell<Option<&'static str>>,
 }
 
+/// Whether this can be a name or a part of one. Only ASCII characters are looked at.
+pub(super) fn is_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let is_start = |byte: u8| byte.is_ascii_alphabetic() || byte == b'_' || !byte.is_ascii();
+    bytes.first().is_some_and(|&first| is_start(first)) &&
+        bytes.last() != Some(&b':') &&
+        bytes[1..].iter().all(|&byte| {
+            is_start(byte) || byte.is_ascii_digit() || matches!(byte, b'-' | b'.' | b':')
+        })
+}
+
 impl<Sink> WellFormed<Sink> {
     pub(super) fn new(sink: Sink) -> Self {
         Self {
             sink,
             open_elements: Default::default(),
+            prefixes: Default::default(),
             has_root: Default::default(),
             has_doctype: Default::default(),
             after_bad_character: Default::default(),
@@ -53,6 +68,58 @@ impl<Sink> WellFormed<Sink> {
     /// The first mistake in what has been read so far.
     pub(super) fn mistake(&self) -> Option<&'static str> {
         self.mistake.get()
+    }
+
+    /// Looks at the names in a start tag that has `depth` elements around it.
+    fn check_names(&self, tag: &Tag, depth: usize) -> Option<&'static str> {
+        const BAD_NAME: &str = "A name in a tag has a character that does not belong there.";
+
+        let mut prefixes = self.prefixes.borrow_mut();
+        for attribute in &tag.attrs {
+            let name = &attribute.name;
+            if !is_name(&name.local) {
+                return Some(BAD_NAME);
+            }
+            if name.prefix.as_deref() == Some("xmlns") {
+                if attribute.value.is_empty() {
+                    return Some("A prefix is declared without a namespace.");
+                }
+                prefixes.push((depth, name.local.clone()));
+            }
+        }
+        // Declarations in a document type can add more of them.
+        let knows_prefixes = !self.has_doctype.get();
+        let names = tag.attrs.iter().map(|attribute| &attribute.name);
+        for name in names.chain([&tag.name]) {
+            let Some(prefix) = name.prefix.as_deref() else {
+                continue;
+            };
+            if !is_name(prefix) {
+                return Some(BAD_NAME);
+            }
+            if knows_prefixes &&
+                !matches!(prefix, "xml" | "xmlns") &&
+                !prefixes.iter().any(|(_, known)| **known == *prefix)
+            {
+                return Some("The prefix of a name is not declared.");
+            }
+        }
+        drop(prefixes);
+        if !is_name(&tag.name.local) {
+            return Some(BAD_NAME);
+        }
+        if tag.kind == TagKind::EmptyTag {
+            self.forget_prefixes(depth);
+        }
+        None
+    }
+
+    /// Only the prefixes of the outer `depth` elements are left.
+    fn forget_prefixes(&self, depth: usize) {
+        let mut prefixes = self.prefixes.borrow_mut();
+        while prefixes.last().is_some_and(|(around, _)| *around >= depth) {
+            prefixes.pop();
+        }
     }
 
     /// Looks at the next token, and returns what is wrong with it.
@@ -68,8 +135,14 @@ impl<Sink> WellFormed<Sink> {
                 {
                     return Some("There are bytes that are not text in the encoding of the page.");
                 }
+                if after_bad_character && (!open_elements.is_empty() || !self.has_doctype.get()) {
+                    return Some("There is a character in a tag that does not belong there.");
+                }
                 match tag.kind {
                     TagKind::StartTag | TagKind::EmptyTag => {
+                        if let Some(mistake) = self.check_names(tag, open_elements.len()) {
+                            return Some(mistake);
+                        }
                         if open_elements.is_empty() && self.has_root.replace(true) {
                             return Some("There is more than one root element.");
                         }
@@ -78,8 +151,12 @@ impl<Sink> WellFormed<Sink> {
                         }
                         None
                     },
-                    TagKind::EndTag => (open_elements.pop().as_ref() != Some(&tag.name))
-                        .then_some("An end tag does not match the start tag before it."),
+                    TagKind::EndTag => {
+                        let start = open_elements.pop();
+                        self.forget_prefixes(open_elements.len());
+                        (start.as_ref() != Some(&tag.name))
+                            .then_some("An end tag does not match the start tag before it.")
+                    },
                     TagKind::ShortTag => Some("An end tag has no name."),
                 }
             },

@@ -1808,18 +1808,10 @@ impl SynthBuilder {
                 Ok(Synth(Box::new(self.load::<$q>(xn::CPU, inline_decode)?)))
             };
         }
+        // Each of these is a copy of the whole model's code, about 100 kB in the program. Sanderling's voice is Q80.
         match self.quant {
-            Quant::F32 => cpu!(xn::Unquantized<f32, xn::CpuDevice>),
             Quant::Q80 => cpu!(xn::quantized::Q80F32),
-            Quant::Q81 => cpu!(xn::quantized::Q81F32),
-            Quant::Q8k => cpu!(xn::quantized::Q8kF32),
-            Quant::Q6k => cpu!(xn::quantized::Q6kF32),
-            Quant::Q50 => cpu!(xn::quantized::Q50F32),
-            Quant::Q51 => cpu!(xn::quantized::Q51F32),
-            Quant::Q5k => cpu!(xn::quantized::Q5kF32),
-            Quant::Q40 => cpu!(xn::quantized::Q40F32),
-            Quant::Q41 => cpu!(xn::quantized::Q41F32),
-            Quant::Q4k => cpu!(xn::quantized::Q4kF32),
+            other => Err(Error::unsupported(format!("{other:?} is not built into Sanderling"))),
         }
     }
 

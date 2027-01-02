@@ -116,6 +116,12 @@ pub struct Settings {
     /// Whether the page behind a link may be fetched before it is clicked, when the mouse is over it
     /// for a while. None is yes.
     pub guess_links: Option<bool>,
+    /// Whether an empty tab asks how the user is. None is yes. What they say is never kept.
+    pub mood: Option<bool>,
+    /// What an empty tab calls the user. Only they give it, and no page sees it.
+    pub name: Option<String>,
+    /// The day on which they did not want to be asked, by its number.
+    pub mood_asked_on: Option<i32>,
     /// Whether Gmail is loaded before the user opens it, see `ahead.rs`. It takes much memory.
     pub gmail_ahead: bool,
     /// Whether the page behind a link is loaded whole when the mouse is about to click the link. An

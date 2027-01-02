@@ -7,6 +7,7 @@ use super::bookmark_bar::Choice;
 use crate::menu::Row;
 use crate::settings_page;
 use crate::strip::{self, ShieldView};
+use crate::walk_page;
 
 impl Browser {
     pub(super) fn shield_view(&self) -> ShieldView {
@@ -19,6 +20,15 @@ impl Browser {
             is_on: self.ad_blocker.is_on() && !is_allowed,
             blocked: page.map_or(0, |page| self.ad_blocker.blocked(page.id())),
             pop_ups: self.tabs.blocked_pop_ups().count,
+        }
+    }
+
+    /// Opens the page that lets the user walk in the map of this one.
+    pub(super) fn walk_in_map(&mut self) {
+        let page = self.tabs.page();
+        let number = page.and_then(|page| self.ad_blocker.maps.open(page.id(), &page.url()?));
+        if let Some(number) = number {
+            self.go(walk_page::address(number), true, true);
         }
     }
 

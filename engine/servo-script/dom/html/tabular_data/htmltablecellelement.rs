@@ -24,6 +24,7 @@ use crate::dom::html::htmltablerowelement::HTMLTableRowElement;
 use crate::dom::html::htmltablesectionelement::HTMLTableSectionElement;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{Node, NodeDamage};
+use crate::dom::values::clamped_uint_attribute;
 
 const DEFAULT_COLSPAN: u32 = 1;
 const DEFAULT_ROWSPAN: u32 = 1;
@@ -243,27 +244,15 @@ impl VirtualMethods for HTMLTableCellElement {
 
     fn parse_plain_attribute(&self, local_name: &LocalName, value: DOMString) -> AttrValue {
         match *local_name {
-            local_name!("colspan") => {
-                let mut attr = AttrValue::from_u32(value.into(), DEFAULT_COLSPAN);
-                if let AttrValue::UInt(_, ref mut value) = attr {
-                    // From <https://html.spec.whatwg.org/multipage/#dom-tdth-colspan>:
-                    // > The colSpan IDL attribute must reflect the colspan content attribute. It is clamped to
-                    // > the range [1, 1000], and its default value is 1.
-                    *value = (*value).clamp(1, 1000);
-                }
-                attr
-            },
-            local_name!("rowspan") => {
-                let mut attr = AttrValue::from_u32(value.into(), DEFAULT_ROWSPAN);
-                if let AttrValue::UInt(_, ref mut value) = attr {
-                    // From <https://html.spec.whatwg.org/multipage/#dom-tdth-rowspan>:
-                    // > The rowSpan IDL attribute must reflect the rowspan content attribute. It is clamped to
-                    // > the range [0, 65534], and its default value is 1.
-                    // Note Firefox floors by 1 in quirks mode, but like Chrome and Safari we don't do that.
-                    *value = (*value).clamp(0, 65534);
-                }
-                attr
-            },
+            // From <https://html.spec.whatwg.org/multipage/#dom-tdth-colspan>:
+            // > The colSpan IDL attribute must reflect the colspan content attribute. It is clamped to
+            // > the range [1, 1000], and its default value is 1.
+            local_name!("colspan") => clamped_uint_attribute(value, DEFAULT_COLSPAN, 1, 1000),
+            // From <https://html.spec.whatwg.org/multipage/#dom-tdth-rowspan>:
+            // > The rowSpan IDL attribute must reflect the rowspan content attribute. It is clamped to
+            // > the range [0, 65534], and its default value is 1.
+            // Note Firefox floors by 1 in quirks mode, but like Chrome and Safari we don't do that.
+            local_name!("rowspan") => clamped_uint_attribute(value, DEFAULT_ROWSPAN, 0, 65534),
             local_name!("bgcolor") => AttrValue::from_legacy_color(value.into()),
             local_name!("width") => AttrValue::from_nonzero_dimension(value.into()),
             local_name!("height") => AttrValue::from_nonzero_dimension(value.into()),

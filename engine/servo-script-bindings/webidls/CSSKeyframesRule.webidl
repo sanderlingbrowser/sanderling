@@ -10,6 +10,7 @@ interface CSSKeyframesRule : CSSRule {
   readonly attribute CSSRuleList cssRules;
   readonly attribute unsigned long length;
 
+  getter CSSKeyframeRule (unsigned long index);
   undefined            appendRule(DOMString rule);
   undefined            deleteRule(DOMString select);
   CSSKeyframeRule? findRule(DOMString select);

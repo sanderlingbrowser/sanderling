@@ -1,0 +1,18 @@
+# A surfboard standing in the sand.
+color foam #f1ead9 gloss .75
+color wood #8a5b34 gloss .7 surface wood
+color teal #1f8a8c gloss .75
+color coral #e2654a gloss .75
+color fin #23282b gloss .7
+color sand #d9bf93 speckles #a98b60 .4
+color shell #f0dccb gloss .3
+color star #d8763f surface skin
+camera 1.5 1.35 4.3 to 0 .85 0 lens 30
+part board loose at 0 0 0
+  ball 0 0.8536 -0.1048 size 0.285 1.08 0.036 turn -7 0 0 color foam
+  ball 0 1.4888 -0.1828 size 0.2 0.52 0.032 turn -7 0 0 color foam blend 0.05
+  paint 0 0.8933 -0.1097 size .0065 1.5 .2 turn -7 0 0 square color wood soft .002
+  paint 0 1.3102 -0.1609 size .5 .1 .2 turn -7 0 0 square color teal soft .002
+  paint 0 1.1613 -0.1426 size .5 .028 .2 turn -7 0 0 square color coral soft .002
+  paint 0 0.6154 -0.0756 size .5 .028 .2 turn -7 0 0 square color coral soft .002
+  cut 0 -.5 0 size 2 .5 2 square

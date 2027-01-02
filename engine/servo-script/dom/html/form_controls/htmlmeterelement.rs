@@ -167,7 +167,7 @@ impl HTMLMeterElementMethods<crate::DomTypeHolder> for HTMLMeterElement {
         Finite::wrap(
             self.upcast::<Element>()
                 .get_string_attribute(&local_name!("value"))
-                .parse_floating_point_number()
+                .parse_start_as_floating_point_number()
                 .map_or(0.0, |candidate_actual_value| {
                     candidate_actual_value.clamp(min, max)
                 }),
@@ -187,7 +187,7 @@ impl HTMLMeterElementMethods<crate::DomTypeHolder> for HTMLMeterElement {
         Finite::wrap(
             self.upcast::<Element>()
                 .get_string_attribute(&local_name!("min"))
-                .parse_floating_point_number()
+                .parse_start_as_floating_point_number()
                 .unwrap_or(0.0),
         )
     }
@@ -205,7 +205,7 @@ impl HTMLMeterElementMethods<crate::DomTypeHolder> for HTMLMeterElement {
         Finite::wrap(
             self.upcast::<Element>()
                 .get_string_attribute(&local_name!("max"))
-                .parse_floating_point_number()
+                .parse_start_as_floating_point_number()
                 .unwrap_or(1.0)
                 .max(*self.Min()),
         )
@@ -227,7 +227,7 @@ impl HTMLMeterElementMethods<crate::DomTypeHolder> for HTMLMeterElement {
         Finite::wrap(
             self.upcast::<Element>()
                 .get_string_attribute(&local_name!("low"))
-                .parse_floating_point_number()
+                .parse_start_as_floating_point_number()
                 .map_or(min, |candidate_low_boundary| {
                     candidate_low_boundary.clamp(min, max)
                 }),
@@ -250,7 +250,7 @@ impl HTMLMeterElementMethods<crate::DomTypeHolder> for HTMLMeterElement {
         Finite::wrap(
             self.upcast::<Element>()
                 .get_string_attribute(&local_name!("high"))
-                .parse_floating_point_number()
+                .parse_start_as_floating_point_number()
                 .map_or(max, |candidate_high_boundary| {
                     if candidate_high_boundary < low {
                         return low;
@@ -277,7 +277,7 @@ impl HTMLMeterElementMethods<crate::DomTypeHolder> for HTMLMeterElement {
         Finite::wrap(
             self.upcast::<Element>()
                 .get_string_attribute(&local_name!("optimum"))
-                .parse_floating_point_number()
+                .parse_start_as_floating_point_number()
                 .map_or(max.add(min).div(2.0), |candidate_optimum_point| {
                     candidate_optimum_point.clamp(min, max)
                 }),

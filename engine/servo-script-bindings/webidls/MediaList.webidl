@@ -9,5 +9,5 @@ interface MediaList {
   readonly attribute unsigned long length;
   getter DOMString? item(unsigned long index);
   undefined appendMedium(DOMString medium);
-  undefined deleteMedium(DOMString medium);
+  [Throws] undefined deleteMedium(DOMString medium);
 };

@@ -74,6 +74,13 @@ enum Wish {
     Break,
     EndBreak,
     Fetch,
+    /// Gets what turns speech into text.
+    FetchEar,
+    Listen,
+    /// Everything is said.
+    Finish,
+    /// Never mind.
+    StopListening,
 }
 
 impl Browser {
@@ -92,8 +99,8 @@ impl Browser {
 
     pub(super) fn focus_row(&self) -> Row<MenuChoice> {
         let label = match self.focus_mode().is_on() {
-            true => "Focus mode is on…",
-            false => "Homework and focus mode…",
+            true => "Focus Mode is on…",
+            false => "Focus Mode…",
         };
         let is_possible = self.focus_mode().is_possible();
         Row::new(label, is_possible.then_some(MenuChoice::Focus(FocusChoice::Open)))
@@ -152,6 +159,10 @@ impl Browser {
             Ok(Wish::Break) => focus.take_break(),
             Ok(Wish::EndBreak) => focus.end_break(),
             Ok(Wish::Fetch) => focus.fetch(downloader()),
+            Ok(Wish::FetchEar) => self.shared.ear.fetch(downloader()),
+            Ok(Wish::Listen) => self.shared.ear.listen(),
+            Ok(Wish::Finish) => self.shared.ear.finish(),
+            Ok(Wish::StopListening) => self.shared.ear.stop(),
             Err(error) => return question.answer(json!({ "error": error.to_string() })),
         }
         let about = |work: &Work, seconds: u64| -> Value {
@@ -168,6 +179,7 @@ impl Browser {
             "work": focus.work().map(|work| about(&work, work.lasts())),
             "last": last,
             "model": focus.model(),
+            "ear": self.shared.ear.state(),
         });
         question.answer(state);
         self.redraw_strip();

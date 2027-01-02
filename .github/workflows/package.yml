@@ -16,6 +16,9 @@ on:
       version:
         description: Version for people to download, such as 0.1.0-preview.1. Empty for a test
         default: ""
+      pieces:
+        description: Compile the two largest parts in this many pieces at once. Only for tests
+        default: "1"
 
 permissions:
   contents: read
@@ -58,7 +61,13 @@ jobs:
         shell: bash
         env:
           VERSION: ${{ inputs.version }}
+          PIECES: ${{ inputs.version == '' && inputs.pieces || '1' }}
         run: |
+          # On many processors the last step waits for the largest part, which only one of them can do.
+          pieces=()
+          if [ "${PIECES:-1}" != 1 ]; then
+            for name in servo-script sanderling; do pieces+=(--config "profile.preview.package.$name.codegen-units=$PIECES"); done
+          fi
           # Only a version for people to download counts its users, see src/usage.rs.
           [ "$GITHUB_REF_TYPE" != tag ] || VERSION="${VERSION:-${GITHUB_REF_NAME#v}}"
           export SANDERLING_RELEASE="$VERSION"
@@ -67,15 +76,18 @@ jobs:
             target=; [ "$1" != arm64 ] || target=aarch64-pc-windows-msvc
             # Cargo lets only one build at a time use a folder.
             [ "$SYSTEMS" = "$1" ] && folder=target || folder="target-$1"
-            CARGO_TARGET_DIR="$folder" python packaging/profile/build.py --profile preview --locked ${target:+--target "$target"} --bin sanderling
+            CARGO_TARGET_DIR="$folder" python packaging/profile/build.py --profile preview --locked "${pieces[@]}" ${target:+--target "$target"} --bin sanderling
             mkdir "compiled/$1"
             cp "$folder/${target:+$target/}preview/sanderling.exe" "compiled/$1/"
           }
+          jobs=()
           for system in $SYSTEMS; do
             (set -eo pipefail; compile "$system" 2>&1 | sed -u "s/^/$system: /") &
+            jobs+=($!)
           done
+          # Each by its number: `wait -n` fails when two end at the same moment.
           code=0
-          for system in $SYSTEMS; do wait -n || code=1; done
+          for job in "${jobs[@]}"; do wait "$job" || code=1; done
           exit $code
       # Kept even if a later step fails, so that the next run does not have to build Servo again.
       - uses: actions/cache/save@v4

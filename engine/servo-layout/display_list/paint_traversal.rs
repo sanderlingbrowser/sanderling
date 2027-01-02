@@ -140,6 +140,16 @@ impl<'a, 's, Handler: PaintTraversalHandler> PaintTraversal<'a, 's, Handler> {
             if !root_sf.contains(BoxStyleFlags::IS_INLINE_BOX) {
                 self.handle_box_with_flags(&state, root_fragment, root_sf);
             }
+            // Sanderling: such a box contains all that is in it.
+            if root_fragment
+                .base
+                .flags
+                .contains(FragmentFlags::SKIPS_CONTENTS)
+            {
+                self.handler
+                    .leave_stacking_context(&state, stacking_context_state);
+                return;
+            }
         }
 
         // > Step 5: For each of root’s positioned descendants with negative (non-zero) z-index

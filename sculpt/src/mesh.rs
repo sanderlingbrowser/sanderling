@@ -67,6 +67,11 @@ pub(crate) struct Mesh {
 
 const BLOCK: usize = 8;
 
+/// One processor stays free for whoever waits for the figure.
+fn threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).max(1))
+}
+
 /// The cells of a figure along its longest side.
 pub(crate) fn build(scene: &Scene, detail: usize) -> (Mesh, Option<Ground>) {
     let detail = detail.clamp(16, 200);
@@ -136,21 +141,38 @@ pub(crate) fn build(scene: &Scene, detail: usize) -> (Mesh, Option<Ground>) {
     crate::plume::quills(&ready, &mut mesh);
     for (skin, (from, to)) in skins.iter().zip(&skin_of) {
         let step = whole * 0.018;
-        for c in &mut mesh.corners[*from..*to] {
-            if matches!(c.surface, Surface::Plain | Surface::Eye) {
-                continue;
+        let corners = &mut mesh.corners[*from..*to];
+        let each = corners.len().div_ceil(threads()).max(1);
+        std::thread::scope(|scope| {
+            for corners in corners.chunks_mut(each) {
+                scope.spawn(move || {
+                    for c in corners {
+                        if matches!(c.surface, Surface::Plain | Surface::Eye) {
+                            continue;
+                        }
+                        let side = c.normal.cross(if c.normal.y.abs() < 0.8 { v3(0., 1., 0.) } else { v3(1., 0., 0.) });
+                        let side = side.unit();
+                        let other = c.normal.cross(side);
+                        let around = [side, -side, other, -other].map(|w| skin.distance(c.at + w * step));
+                        c.edge = (around.iter().sum::<f32>() / (4.0 * step)).clamp(-1.0, 1.0);
+                    }
+                });
             }
-            let side = c.normal.cross(if c.normal.y.abs() < 0.8 { v3(0., 1., 0.) } else { v3(1., 0., 0.) });
-            let side = side.unit();
-            let other = c.normal.cross(side);
-            let around = [side, -side, other, -other].map(|w| skin.distance(c.at + w * step));
-            c.edge = (around.iter().sum::<f32>() / (4.0 * step)).clamp(-1.0, 1.0);
+        });
+    }
+    // By far the most work, and each corner is on its own.
+    let each = mesh.corners.len().div_ceil(threads()).max(1);
+    std::thread::scope(|scope| {
+        for corners in mesh.corners.chunks_mut(each) {
+            let (open, lit) = (&open, &lit);
+            scope.spawn(move || {
+                for corner in corners {
+                    corner.open = open(corner.at, corner.normal, 0.0);
+                    corner.lit = lit(corner.at, corner.normal, 7.0);
+                }
+            });
         }
-    }
-    for corner in &mut mesh.corners {
-        corner.open = open(corner.at, corner.normal, 0.0);
-        corner.lit = lit(corner.at, corner.normal, 7.0);
-    }
+    });
     // Feathers on the surface take the light of their root, so they come after it.
     for c in &mut mesh.corners[bare..] {
         c.open = c.open.max(0.4);
@@ -239,27 +261,43 @@ fn cover(scene: &Scene, field: &Field, low: V3, high: V3, cell: f32, mesh: &mut 
     let index = |x: usize, y: usize, z: usize| (z * (ny + 1) + y) * (nx + 1) + x;
     let mut far = vec![0.0f32; (nx + 1) * (ny + 1) * (nz + 1)];
     let radius = cell * (BLOCK as f32 * 0.5 + 0.5) * 1.75;
-    for bz in (0..=nz).step_by(BLOCK) {
-        for by in (0..=ny).step_by(BLOCK) {
-            for bx in (0..=nx).step_by(BLOCK) {
-                let middle = low + v3(bx as f32, by as f32, bz as f32) * cell
-                    + V3::all(cell * (BLOCK as f32 * 0.5 - 1.0));
-                let here = field.distance(middle);
-                let crossed = here.abs() < radius * 1.5;
-                let near = if crossed { field.near(middle, radius) } else { Vec::new() };
-                for z in bz..(bz + BLOCK).min(nz + 1) {
-                    for y in by..(by + BLOCK).min(ny + 1) {
-                        for x in bx..(bx + BLOCK).min(nx + 1) {
-                            far[index(x, y, z)] =
-                                if crossed { distance(&near, point(x, y, z)) } else { here };
+    // Slabs of blocks, taken by whoever is free: where the figure is, there is more to do.
+    let layer = (nx + 1) * (ny + 1);
+    let slabs = std::sync::Mutex::new(far.chunks_mut(layer * BLOCK).enumerate());
+    std::thread::scope(|scope| {
+        for _ in 0..threads() {
+            scope.spawn(|| {
+                loop {
+                    let Some((slab, far)) = slabs.lock().unwrap().next() else { return };
+                    let bz = slab * BLOCK;
+                    for by in (0..=ny).step_by(BLOCK) {
+                        for bx in (0..=nx).step_by(BLOCK) {
+                            let middle = low + v3(bx as f32, by as f32, bz as f32) * cell
+                                + V3::all(cell * (BLOCK as f32 * 0.5 - 1.0));
+                            let here = field.distance(middle);
+                            let crossed = here.abs() < radius * 1.5;
+                            let near =
+                                if crossed { field.near(middle, radius) } else { Vec::new() };
+                            for z in bz..(bz + BLOCK).min(nz + 1) {
+                                for y in by..(by + BLOCK).min(ny + 1) {
+                                    for x in bx..(bx + BLOCK).min(nx + 1) {
+                                        far[index(x, y, z - bz)] = if crossed {
+                                            distance(&near, point(x, y, z))
+                                        } else {
+                                            here
+                                        };
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-            }
+            });
         }
-    }
+    });
     let mut corner_of = vec![u32::MAX; far.len()];
-    for z in 0..nz {
+    let layer_of = |z: usize| {
+        let mut made = Vec::new();
         for y in 0..ny {
             for x in 0..nx {
                 let mut d = [0.0; 8];
@@ -295,15 +333,39 @@ fn cover(scene: &Scene, field: &Field, low: V3, high: V3, cell: f32, mesh: &mut 
                     at = at - normal * step;
                 }
                 let look = field.look(scene, at);
-                corner_of[index(x, y, z)] = mesh.corners.len() as u32;
-                mesh.corners.push(Corner {
+                made.push((index(x, y, z), Corner {
                     at,
                     normal: field.normal(at, cell * 0.35),
                     pulls: field.pulls(at),
                     ..Corner::from(&look)
-                });
+                }));
             }
         }
+        made
+    };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut layers: Vec<(usize, Vec<(usize, Corner)>)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads())
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut own = Vec::new();
+                    loop {
+                        let z = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if z >= nz {
+                            return own;
+                        }
+                        own.push((z, layer_of(z)));
+                    }
+                })
+            })
+            .collect();
+        workers.into_iter().flat_map(|worker| worker.join().unwrap()).collect()
+    });
+    // In the same order as one thread would make them.
+    layers.sort_by_key(|(z, _)| *z);
+    for (cell, corner) in layers.into_iter().flat_map(|(_, made)| made) {
+        corner_of[cell] = mesh.corners.len() as u32;
+        mesh.corners.push(corner);
     }
     let mut four = |a: usize, b: usize, c: usize, d: usize, turned: bool| {
         let q = [corner_of[a], corner_of[b], corner_of[c], corner_of[d]];

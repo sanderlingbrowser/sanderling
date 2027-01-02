@@ -2301,7 +2301,8 @@ class AttrDefiner(PropertyDefiner):
                     attr["name"][2:],
                     attr["flags"],
                     attr["kind"],
-                    str_to_cstr_ptr(self.descriptor.interface.getClassName()),
+                    # Sanderling: "ReadableStream AsyncIterator"
+                    str_to_cstr_ptr(re.sub("AsyncIterator$", " AsyncIterator", self.descriptor.interface.getClassName())),
                 )
 
             flags = attr["flags"]
@@ -3012,10 +3013,10 @@ def UnionTypes(
         assert isinstance(t, IDLUnionType) and t.flatMemberTypes is not None
         for memberType in t.flatMemberTypes:
             if memberType.isDictionary() or memberType.isEnum() or memberType.isCallback():
-                memberModule = getModuleFromObject(memberType)
-                memberName = (
-                    memberType.callback.identifier.name if memberType.isCallback() else memberType.inner.identifier.name
-                )
+                # Sanderling: where it is defined, as several files can use it.
+                member = memberType.callback if memberType.isCallback() else memberType.inner
+                memberModule = getModuleFromObject(member)
+                memberName = member.identifier.name
                 imports.append(f"{memberModule}::{memberName}")
                 if memberType.isEnum():
                     imports.append(f"{memberModule}::{memberName}Values")
@@ -4052,6 +4053,9 @@ class CGCreateInterfaceObjectsMethod(CGAbstractMethod):
                 protoGetter = "InitType::RealmErrorPrototype"
             elif self.descriptor.interface.isIteratorInterface():
                 protoGetter = "InitType::RealmIteratorPrototype"
+            # Sanderling
+            elif name.endswith("AsyncIterator"):
+                protoGetter = "InitType::RealmAsyncIteratorPrototype"
             else:
                 protoGetter = "InitType::RealmObjectPrototype"
         else:
@@ -4158,9 +4162,9 @@ assert!((*cache)[PrototypeList::Constructor::{properties["id"]} as usize].is_nul
         if aliasedMembers:
 
             def defineAlias(alias: str) -> CGThing:
-                if alias == "@@iterator":
+                if alias in ("@@iterator", "@@asyncIterator"):
                     symbolJSID = (
-                        "RUST_SYMBOL_TO_JSID(GetWellKnownSymbol(cx, SymbolCode::iterator), iteratorId.handle_mut())"
+                        f"RUST_SYMBOL_TO_JSID(GetWellKnownSymbol(cx, SymbolCode::{alias[2:]}), iteratorId.handle_mut())"
                     )
                     getSymbolJSID: CGThing | None = CGGeneric(
                         fill("rooted!(&in(cx) let mut iteratorId: jsid);\n${symbolJSID};\n", symbolJSID=symbolJSID)

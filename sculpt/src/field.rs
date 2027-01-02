@@ -41,6 +41,10 @@ impl Shape {
         if let Form::Limb { to, thick, thin } = self.form {
             return limb(point, self.at, to, thick, thin);
         }
+        if let Form::Rod { to, thick, thin, round } = self.form {
+            let way = (to - self.at).unit() * round;
+            return rod(point, self.at + way, to - way, thick - round, thin - round) - round;
+        }
         if let Form::Web { to, and, thick } = self.form {
             return web(point, self.at, to, and) - thick;
         }
@@ -63,14 +67,14 @@ impl Shape {
                 let across = (p.x * p.x + p.z * p.z).sqrt() - wide;
                 (across * across + p.y * p.y).sqrt() - thick
             },
-            Form::Limb { .. } | Form::Web { .. } => unreachable!(),
+            Form::Limb { .. } | Form::Rod { .. } | Form::Web { .. } => unreachable!(),
         }
     }
 
     /// The smallest box around it, without what melting adds.
     pub fn bounds(&self) -> (V3, V3) {
         let size = match self.form {
-            Form::Limb { to, thick, thin } => {
+            Form::Limb { to, thick, thin } | Form::Rod { to, thick, thin, .. } => {
                 let (a, b) = (V3::all(thick), V3::all(thin));
                 return ((self.at - a).min(to - b), (self.at + a).max(to + b));
             },
@@ -85,6 +89,22 @@ impl Shape {
         let half = t.x.abs() * size.x + t.y.abs() * size.y + t.z.abs() * size.z;
         (self.at - half, self.at + half)
     }
+}
+
+/// A rod with flat ends of two sizes.
+fn rod(p: V3, a: V3, b: V3, ra: f32, rb: f32) -> f32 {
+    let (ba, pa) = (b - a, p - a);
+    let wider = rb - ra;
+    let long = ba.dot(ba).max(1e-12);
+    let along = pa.dot(ba) / long;
+    let x = (pa.dot(pa) - along * along * long).max(0.0).sqrt();
+    let end_x = (x - if along < 0.5 { ra } else { rb }).max(0.0);
+    let end_y = (along - 0.5).abs() - 0.5;
+    let f = ((wider * (x - ra) + along * long) / (wider * wider + long)).clamp(0.0, 1.0);
+    let (side_x, side_y) = (x - ra - f * wider, along - f);
+    let sign = if side_x < 0.0 && end_y < 0.0 { -1.0 } else { 1.0 };
+    let near = (end_x * end_x + end_y * end_y * long).min(side_x * side_x + side_y * side_y * long);
+    sign * near.sqrt()
 }
 
 /// How far it is to a triangle.

@@ -23,10 +23,13 @@ use style::context::QuirksMode as StyleContextQuirksMode;
 use xml5ever::LocalName;
 
 use crate::dom::bindings::codegen::Bindings::HTMLTemplateElementBinding::HTMLTemplateElementMethods;
-use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::ShadowRootMode;
+use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::{ShadowRootMode, SlotAssignmentMode};
 use crate::dom::bindings::codegen::GenericBindings::ShadowRootBinding::ShadowRoot_Binding::ShadowRootMethods;
 use crate::dom::bindings::inheritance::{Castable, CharacterDataTypeId, NodeTypeId};
 use crate::dom::bindings::root::{Dom, DomRoot};
+use crate::dom::customelementregistry::{
+    is_shadow_written_with_registry_attribute, is_written_with_registry_attribute,
+};
 use crate::dom::characterdata::CharacterData;
 use crate::dom::document::Document;
 use crate::dom::documentfragment::DocumentFragment;
@@ -63,6 +66,9 @@ impl Tokenizer {
             open_svg_script: Default::default(),
             parsing_algorithm,
             custom_element_reaction_stack,
+            patches: Default::default(),
+            is_xml: false,
+            has_null_registries: Cell::new(false),
         };
 
         let quirks_mode = match document.quirks_mode() {
@@ -72,7 +78,12 @@ impl Tokenizer {
         };
 
         let options = TreeBuilderOpts {
-            scripting_enabled: document.scripting_enabled(),
+            // Sanderling: a fragment has a document of its own, which never runs scripts, but
+            // `<noscript>` is as in the page.
+            scripting_enabled: match &fragment_context {
+                Some(context) => context.context_element_allows_scripting,
+                None => document.scripting_enabled(),
+            },
             iframe_srcdoc: document.url().as_str() == "about:srcdoc",
             quirks_mode,
             ..Default::default()
@@ -140,6 +151,11 @@ fn start_element<S: Serializer>(element: &Element, serializer: &mut S) -> io::Re
 
     let mut attributes = vec![];
 
+    if is_written_with_registry_attribute(element) {
+        let name = QualName::new(None, ns!(), LocalName::from("customelementregistry"));
+        attributes.push((name, AttrValue::String(String::new())));
+    }
+
     // The "is" value of an element is treated as if it was an attribute and it is serialized before all
     // other attributes. If the element already has an "is" attribute then the "is" value is ignored.
     if !element.has_attribute(&LocalName::from("is")) &&
@@ -152,7 +168,7 @@ fn start_element<S: Serializer>(element: &Element, serializer: &mut S) -> io::Re
 
     // Collect all the "normal" attributes
     attributes.extend(element.attrs().borrow().iter().map(|attr| {
-        let qname = QualName::new(None, attr.namespace().clone(), attr.local_name().clone());
+        let qname = QualName::new(attr.prefix().cloned(), attr.namespace().clone(), attr.local_name().clone());
         let value = attr.value().clone();
         (qname, value)
     }));
@@ -356,8 +372,16 @@ pub(crate) fn serialize_html_fragment<S: Serializer>(
                     push_attribute("shadowrootserializable", "");
                 }
 
+                if shadow_root.SlotAssignment() == SlotAssignmentMode::Manual {
+                    push_attribute("shadowrootslotassignment", "manual");
+                }
+
                 if shadow_root.Clonable() {
                     push_attribute("shadowrootclonable", "");
+                }
+
+                if is_shadow_written_with_registry_attribute(&shadow_root) {
+                    push_attribute("shadowrootcustomelementregistry", "");
                 }
 
                 let name = QualName::new(None, ns!(), local_name!("template"));

@@ -4,6 +4,7 @@
 
 pub(crate) use self::attributes::*;
 pub(crate) use self::element::*;
+pub(crate) mod aria;
 pub(crate) mod attributes;
 pub(crate) mod create;
 pub(crate) mod directionality;

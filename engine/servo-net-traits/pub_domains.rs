@@ -15,6 +15,7 @@
 //! those cases are not present.
 
 use std::iter::FromIterator;
+use std::net::Ipv4Addr;
 use std::sync::LazyLock;
 
 use embedder_traits::resources::{self, Resource};
@@ -145,7 +146,12 @@ pub fn pub_suffix(domain: &str) -> &str {
     PUB_DOMAINS.public_suffix(domain)
 }
 
+/// Sanderling: an IP address has no parts that belong to someone, so it stays whole. Otherwise
+/// 192.168.0.1 and 10.0.0.1 would both be the site `0.1`.
 pub fn reg_suffix(domain: &str) -> &str {
+    if domain.ends_with(|c: char| c.is_ascii_digit()) && domain.parse::<Ipv4Addr>().is_ok() {
+        return domain;
+    }
     PUB_DOMAINS.registrable_suffix(domain)
 }
 

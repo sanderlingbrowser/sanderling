@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::{Cell, RefCell};
+use std::mem;
 use std::rc::Rc;
 
 use dom_struct::dom_struct;
@@ -12,7 +13,7 @@ use js::jsapi::{ExceptionStackBehavior, Heap};
 use js::jsval::{JSVal, UndefinedValue};
 use js::realm::CurrentRealm;
 use js::rust::{HandleObject, HandleValue, MutableHandleValue};
-use script_bindings::callback::TracedCallback;
+use script_bindings::callback::{ExceptionHandling, TracedCallback};
 use script_bindings::cell::DomRefCell;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::inheritance::Castable;
@@ -24,6 +25,7 @@ use servo_constellation_traits::web_locks::WebLockNumber;
 use crate::dom::bindings::codegen::Bindings::AbortSignalBinding::AbortSignalMethods;
 use crate::dom::bindings::codegen::Bindings::EventListenerBinding::EventListener;
 use crate::dom::bindings::codegen::Bindings::EventTargetBinding::EventListenerOptions;
+use crate::dom::bindings::codegen::Bindings::ObservableBinding::ObservableInspectorAbortHandler;
 use crate::dom::bindings::error::{Error, ErrorToJsval, Fallible};
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
@@ -32,10 +34,13 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::internalclosewatcher::InternalCloseWatcher;
+use crate::dom::observables::iterable::IteratorRecord;
+use crate::dom::observables::observer::Observer;
 use crate::dom::passkeys;
 use crate::dom::promise::TracedPromise;
 use crate::dom::readablestream::PipeTo;
 use crate::dom::request::Request;
+use crate::dom::subscriber::Subscriber;
 use crate::dom::lockmanager::LockManager;
 use crate::fetch::fetch::DeferredFetchRecordId;
 use crate::realms::enter_auto_realm;
@@ -62,6 +67,18 @@ pub(crate) enum AbortAlgorithm {
     Passkey(TracedPromise),
     /// Added for Sanderling: <https://w3c.github.io/web-locks/#signal-to-abort-the-request>
     WebLock(Dom<LockManager>, WebLockNumber),
+    /// Sanderling: <https://wicg.github.io/observable/#subscribe-to-an-observable>
+    Unsubscribe(
+        Dom<Subscriber>,
+        #[ignore_malloc_size_of = "Rc"] Rc<Observer>,
+    ),
+    /// Sanderling: <https://wicg.github.io/observable/#convert-to-an-observable>
+    CloseIterator(
+        Dom<Subscriber>,
+        #[ignore_malloc_size_of = "Rc"] Rc<IteratorRecord>,
+    ),
+    /// Sanderling: <https://wicg.github.io/observable/#dom-observable-inspect>
+    InspectObservable(TracedCallback<ObservableInspectorAbortHandler>),
 }
 
 #[derive(Clone, JSTraceable, MallocSizeOf)]
@@ -222,6 +239,18 @@ impl AbortSignal {
                 reason.set(self.abort_reason.get());
                 manager.abort(cx, *number, reason.handle());
             },
+            AbortAlgorithm::Unsubscribe(subscriber, observer) => {
+                rooted!(&in(cx) let reason = self.abort_reason.get());
+                subscriber.unsubscribe(cx, observer, reason.handle());
+            },
+            AbortAlgorithm::CloseIterator(subscriber, iterator) => {
+                rooted!(&in(cx) let reason = self.abort_reason.get());
+                iterator.close(cx, subscriber, reason.handle());
+            },
+            AbortAlgorithm::InspectObservable(callback) => {
+                rooted!(&in(cx) let reason = self.abort_reason.get());
+                let _ = callback.Call__(cx, reason.handle(), ExceptionHandling::Report);
+            },
             AbortAlgorithm::Passkey(promise) => {
                 let promise = promise.root(cx);
                 if promise.is_pending() {
@@ -308,6 +337,44 @@ impl AbortSignal {
         // Step 5. Return resultSignal.
         global.register_dependent_abort_signal(&result_signal);
         result_signal
+    }
+
+    /// Sanderling: a signal that is aborted after `source`, for the inner subscriptions of
+    /// `Observable.switchMap()`. No page sees it, and it isn't kept alive for its algorithms, so
+    /// it needs an owner, which also has to call `detach`.
+    pub(crate) fn new_following(cx: &mut JSContext, source: &AbortSignal) -> DomRoot<AbortSignal> {
+        let signal = Self::new_with_proto(cx, &source.global(), None);
+        if source.aborted() {
+            signal.abort_reason.set(source.abort_reason.get());
+            return signal;
+        }
+        signal
+            .source_signals
+            .borrow_mut()
+            .insert(WeakRef::new(source));
+        source
+            .dependent_signals
+            .borrow_mut()
+            .insert(WeakRef::new(&*signal));
+        signal
+    }
+
+    /// Sanderling: for dependent signals that no page sees, once they are no longer needed.
+    pub(crate) fn detach(&self) {
+        let this = WeakRef::new(self);
+        for source in mem::take(&mut *self.source_signals.borrow_mut()) {
+            if let Some(source) = source.root() {
+                source.dependent_signals.borrow_mut().shift_remove(&this);
+            }
+        }
+    }
+
+    /// Sanderling: <https://dom.spec.whatwg.org/#abortsignal-remove>
+    /// Does nothing while the algorithms run, as they are all dropped after that.
+    pub(crate) fn remove_algorithms(&self, is_removed: impl Fn(&AbortAlgorithm) -> bool) {
+        if let Ok(mut algorithms) = self.abort_algorithms.try_borrow_mut() {
+            algorithms.retain(|algorithm| !is_removed(algorithm));
+        }
     }
 
     /// Remove weak references whose target has been collected.

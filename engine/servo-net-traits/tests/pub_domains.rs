@@ -97,6 +97,15 @@ fn test_pub_suffix() {
 }
 
 #[test]
+fn test_reg_suffix_of_addresses() {
+    for address in ["192.168.0.1", "10.0.0.1", "[::1]", "::1", "localhost"] {
+        assert_eq!(reg_suffix(address), address);
+    }
+    // No address, although it ends with a number.
+    assert_eq!(reg_suffix("a.b.c1"), "b.c1");
+}
+
+#[test]
 fn test_reg_suffix() {
     assert_eq!(reg_suffix("city.yokohama.jp"), "city.yokohama.jp");
     assert_eq!(reg_suffix("com"), "com");

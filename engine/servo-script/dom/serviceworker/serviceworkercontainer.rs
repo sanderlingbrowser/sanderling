@@ -196,9 +196,9 @@ impl ServiceWorkerContainer {
         // source, and abort these steps.
         rooted!(&in(cx) let mut data = UndefinedValue());
         let (type_, ports) =
-            match structuredclone::read(cx, &global, *message.data, data.handle_mut()) {
-                Ok(ports) => (atom!("message"), ports),
-                Err(_) => {
+            match structuredclone::read_for_event(cx, &global, *message.data, data.handle_mut()) {
+                Some(ports) => (atom!("message"), ports),
+                None => {
                     data.set(NullValue());
                     (atom!("messageerror"), Vec::new())
                 },

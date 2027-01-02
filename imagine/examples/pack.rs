@@ -1,6 +1,6 @@
 //! Makes our small files from the published ones:
 //! `pack BITS OUT words tokenizer.json model.safetensors`, `pack BITS OUT picture FILE`,
-//! `pack BITS OUT solid FILE`.
+//! `pack BITS OUT solid FILE`, `pack BITS OUT people FILE ROW`, where ROW has our own numbers.
 
 use std::borrow::Cow;
 
@@ -27,7 +27,11 @@ fn main() {
     let mut lists = Vec::new();
     for (name, about) in names.as_object().unwrap() {
         // The last one is a part of DINO that nobody asks.
-        if name == "__metadata__" || name.contains("pooler") {
+        if name == "__metadata__" || name.contains("pooler") || name.contains("position_ids") {
+            continue;
+        }
+        // We only look, and read nothing.
+        if what == "people" && !name.starts_with("vis") {
             continue;
         }
         let end = |i: usize| head + about["data_offsets"][i].as_u64().unwrap() as usize;
@@ -41,6 +45,13 @@ fn main() {
         let bits = if large { bits } else { 16 };
         let name = name.strip_prefix("model.net.").unwrap_or(name).to_string();
         lists.push((name, bits, Cow::Owned(numbers)));
+    }
+    if what == "people" {
+        let row = std::fs::read_to_string(&args[5]).unwrap();
+        let mut row: Vec<f32> = row.split_whitespace().map(|v| v.parse().unwrap()).collect();
+        let shift = row.pop().unwrap();
+        lists.push(("people.weight".into(), 32, Cow::Owned(row)));
+        lists.push(("people.bias".into(), 32, Cow::Owned(vec![shift])));
     }
     let packed = write(&lists);
     println!("{what}: {} lists, {} MB", lists.len(), packed.len() / 1_000_000);

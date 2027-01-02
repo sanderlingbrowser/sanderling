@@ -161,6 +161,15 @@ fn the_browser_opens_no_model_yet() {
     assert_ne!(title.as_deref(), Some("Water molecule in 3D"));
 }
 
+/// Off until then too, see `IS_ON` in `src/maps.rs`.
+#[test]
+fn the_browser_opens_no_walk_yet() {
+    let browser = Path::new(env!("CARGO_BIN_EXE_sanderling"));
+    let result = bench::measure(browser, "sanderling://walk/?map=1");
+    let title = result.ok().and_then(|result| result.title);
+    assert_ne!(title.as_deref(), Some("Walk in a map"));
+}
+
 #[test]
 fn the_browser_opens_the_welcome() {
     let browser = Path::new(env!("CARGO_BIN_EXE_sanderling"));

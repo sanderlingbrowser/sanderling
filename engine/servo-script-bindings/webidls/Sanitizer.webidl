@@ -8,11 +8,16 @@ dictionary SetHTMLOptions {
   (Sanitizer or SanitizerConfig or SanitizerPresets) sanitizer = "default";
 };
 dictionary SetHTMLUnsafeOptions {
-  (Sanitizer or SanitizerConfig or SanitizerPresets) sanitizer = {};
+  (Sanitizer or SanitizerConfig or SanitizerPresets) sanitizer;
+  boolean runScripts = false;
+};
+dictionary ParseHTMLUnsafeOptions {
+  (Sanitizer or SanitizerConfig or SanitizerPresets) sanitizer;
 };
 
 // https://html.spec.whatwg.org/multipage/#sanitizer
-[Exposed=Window, Pref="dom_sanitizer_enabled"]
+// Sanderling: always there.
+[Exposed=Window]
 interface Sanitizer {
   [Throws] constructor(optional (SanitizerConfig or SanitizerPresets) configuration = "default");
 

@@ -1519,6 +1519,30 @@ pub(crate) fn handle_get_computed_role(
         .or_ignore();
 }
 
+pub(crate) fn handle_get_computed_label(
+    cx: &mut JSContext,
+    documents: &DocumentCollection,
+    pipeline: PipelineId,
+    node_id: String,
+    reply: GenericSender<Result<Option<String>, ErrorStatus>>,
+) {
+    if !pref!(accessibility_enabled) {
+        return reply.send(Err(ErrorStatus::UnsupportedOperation)).or_ignore();
+    }
+    reply
+        .send(
+            get_known_element(documents, pipeline, node_id).map(|element| {
+                let document = element.upcast::<Node>().owner_doc();
+                let window = document.window();
+                window
+                    .layout()
+                    .set_accessibility_active(true, Epoch::default());
+                element.get_computed_label(cx).map(String::from)
+            }),
+        )
+        .or_ignore();
+}
+
 pub(crate) fn handle_get_page_source(
     cx: &mut JSContext,
     documents: &DocumentCollection,
@@ -1535,7 +1559,7 @@ pub(crate) fn handle_get_page_source(
                         Ok(source) => Ok(String::from(source)),
                         Err(_) => {
                             match XMLSerializer::new(cx, document.window(), None)
-                                .SerializeToString(element.upcast::<Node>())
+                                .SerializeToString(cx, element.upcast::<Node>())
                             {
                                 Ok(source) => Ok(String::from(source)),
                                 Err(_) => Err(ErrorStatus::UnknownError),

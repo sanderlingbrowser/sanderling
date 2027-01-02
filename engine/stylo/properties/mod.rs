@@ -669,11 +669,25 @@ impl LonghandId {
         NonCustomPropertyId::from(self).is_animatable()
     }
 
+    /// Sanderling: whether this is `overlay`, which Gecko does not have.
+    #[inline]
+    pub fn is_overlay(self) -> bool {
+        #[cfg(feature = "servo")]
+        {
+            self == LonghandId::Overlay
+        }
+        #[cfg(feature = "gecko")]
+        {
+            false
+        }
+    }
+
     /// Returns whether this property is animatable in a discrete way.
     #[inline]
     pub fn is_discrete_animatable(self) -> bool {
         // `display` is discrete but has a custom Animate impl, so it's not in the set.
         LonghandIdSet::discrete_animatable().contains(self) || self == LonghandId::Display
+            || cfg!(feature = "servo") && self.is_overlay()
     }
 
     /// Converts from a LonghandId to an adequate NonCustomCSSPropertyId.

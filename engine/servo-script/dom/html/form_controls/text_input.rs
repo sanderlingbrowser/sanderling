@@ -682,7 +682,12 @@ impl<T: ClipboardProvider> TextInput<T> {
             },
             EditingAction::InsertNewline | EditingAction::InsertParagraph => self.handle_return(),
             EditingAction::InsertText(text) => {
+                let length = (!self.has_uncollapsed_selection()).then(|| self.len_utf16());
                 self.insert(&text);
+                // Added for Sanderling: `maxlength` has left nothing of it, so nothing changes.
+                if length == Some(self.len_utf16()) {
+                    return KeyReaction::RedrawSelection;
+                }
                 KeyReaction::DispatchInput(Some(text), InputEventType::InsertText)
             },
             EditingAction::InsertCompositionText(text) => {
@@ -943,16 +948,20 @@ impl TextInputSelectionDragHandler {
         }
 
         if let Some(input) = self.0.downcast::<HTMLInputElement>() {
+            let selected_before = input.text_input().selection_state();
             input
                 .text_input_mut()
                 .drag_moved(cx, input, hit_test_result);
             input.maybe_update_shared_selection();
+            input.note_selected_by_user(selected_before);
             true
         } else if let Some(text_area) = self.0.downcast::<HTMLTextAreaElement>() {
+            let selected_before = text_area.text_input().selection_state();
             text_area
                 .text_input_mut()
                 .drag_moved(cx, text_area, hit_test_result);
             text_area.maybe_update_shared_selection();
+            text_area.note_selected_by_user(selected_before);
             true
         } else {
             false

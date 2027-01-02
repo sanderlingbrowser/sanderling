@@ -45,9 +45,11 @@ pub enum PseudoElement {
     // APPLIES_TO_PLACEHOLDER properties expect!
     FirstLetter,
     FirstLine,
+    // Sanderling: only elements in the top layer have one. It is eager so that it can have
+    // transitions and animations.
+    Backdrop,
 
     // Non-eager pseudos.
-    Backdrop,
     DetailsContent,
     Marker,
 
@@ -281,7 +283,7 @@ impl ::selectors::parser::PseudoElement for PseudoElement {
 }
 
 /// The number of eager pseudo-elements. Keep this in sync with cascade_type.
-pub const EAGER_PSEUDO_COUNT: usize = 5;
+pub const EAGER_PSEUDO_COUNT: usize = 6;
 
 impl PseudoElement {
     /// Gets the canonical index of this eagerly-cascaded pseudo-element.
@@ -387,6 +389,7 @@ impl PseudoElement {
             PseudoElement::Selection,
             PseudoElement::FirstLetter,
             PseudoElement::FirstLine,
+            PseudoElement::Backdrop,
         ][i];
         debug_assert_eq!(result.index(), i);
         debug_assert!(result.is_eager());
@@ -507,9 +510,9 @@ impl PseudoElement {
             | PseudoElement::Before
             | PseudoElement::FirstLetter
             | PseudoElement::FirstLine
-            | PseudoElement::Selection => PseudoElementCascadeType::Eager,
-            PseudoElement::Backdrop
-            | PseudoElement::ColorSwatch
+            | PseudoElement::Selection
+            | PseudoElement::Backdrop => PseudoElementCascadeType::Eager,
+            PseudoElement::ColorSwatch
             | PseudoElement::Cue
             | PseudoElement::FileSelectorButton
             | PseudoElement::Marker
@@ -664,6 +667,8 @@ pub enum NonTSPseudoClass {
     FocusWithin,
     FocusVisible,
     Fullscreen,
+    /// Sanderling: `:heading` and `:heading(1, 2)`. `headingoffset` is not looked at.
+    Heading(Option<Box<[i32]>>),
     /// Sanderling: only for the parts of scroll bars.
     Horizontal,
     Hover,
@@ -765,6 +770,17 @@ impl ToCss for NonTSPseudoClass {
             Self::FocusVisible => ":focus-visible",
             Self::FocusWithin => ":focus-within",
             Self::Fullscreen => ":fullscreen",
+            Self::Heading(None) => ":heading",
+            Self::Heading(Some(ref levels)) => {
+                dest.write_str(":heading(")?;
+                for (index, level) in levels.iter().enumerate() {
+                    if index > 0 {
+                        dest.write_str(", ")?;
+                    }
+                    write!(dest, "{level}")?;
+                }
+                return dest.write_char(')');
+            },
             Self::Horizontal => ":horizontal",
             Self::Hover => ":hover",
             Self::InRange => ":in-range",
@@ -843,6 +859,7 @@ impl NonTSPseudoClass {
             Self::Valid => ElementState::VALID,
             Self::Visited => ElementState::VISITED,
             Self::CustomState(_)
+            | Self::Heading(_)
             | Self::Horizontal
             | Self::Lang(_)
             | Self::ServoNonZeroBorder
@@ -859,7 +876,11 @@ impl NonTSPseudoClass {
     pub fn needs_cache_revalidation(&self) -> bool {
         // Sanderling: only an element with a direction of its own has it in its state.
         matches!(self, Self::Dir(_) | Self::ActiveViewTransitionType(_))
-            || self.state_flag().is_empty() && !matches!(self, Self::Horizontal | Self::Vertical)
+            || self.state_flag().is_empty() && !matches!(
+                self,
+                // Elements with the same style have the same name.
+                Self::Heading(_) | Self::Horizontal | Self::Vertical
+            )
     }
 }
 
@@ -949,6 +970,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
             "focus-visible" => NonTSPseudoClass::FocusVisible,
             "focus-within" => NonTSPseudoClass::FocusWithin,
             "fullscreen" => NonTSPseudoClass::Fullscreen,
+            "heading" => NonTSPseudoClass::Heading(None),
             "horizontal" => NonTSPseudoClass::Horizontal,
             "hover" => NonTSPseudoClass::Hover,
             "in-range" => NonTSPseudoClass::InRange,
@@ -1017,6 +1039,10 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
                 NonTSPseudoClass::ActiveViewTransitionType(types.into())
             },
             "dir" => NonTSPseudoClass::Dir(Direction::parse(parser)?),
+            "heading" => {
+                let levels = parser.parse_comma_separated(|input| Ok(input.expect_integer()?))?;
+                NonTSPseudoClass::Heading(Some(levels.into()))
+            },
             "lang" if !after_part => {
                 NonTSPseudoClass::Lang(parser.expect_ident_or_string()?.as_ref().into())
             },
@@ -1208,6 +1234,8 @@ pub struct ServoElementSnapshot {
     pub id_changed: bool,
     /// Whether other attributes other than id or class changed or not.
     pub other_attributes_changed: bool,
+    /// Sanderling: the states that a script had given the element, if they changed.
+    pub custom_states: Option<Vec<AtomIdent>>,
 }
 
 impl ServoElementSnapshot {
@@ -1318,20 +1346,23 @@ impl ElementSnapshot for ServoElementSnapshot {
     /// Returns true if the snapshot has stored state for custom states
     #[inline]
     fn has_custom_states(&self) -> bool {
-        false
+        self.custom_states.is_some()
     }
 
     /// Returns true if the snapshot has a given CustomState
     #[inline]
-    fn has_custom_state(&self, _state: &AtomIdent) -> bool {
-        false
+    fn has_custom_state(&self, state: &AtomIdent) -> bool {
+        self.custom_states
+            .as_ref()
+            .is_some_and(|states| states.contains(state))
     }
 
     #[inline]
-    fn each_custom_state<F>(&self, mut _callback: F)
+    fn each_custom_state<F>(&self, callback: F)
     where
         F: FnMut(&AtomIdent),
     {
+        self.custom_states.iter().flatten().for_each(callback)
     }
 }
 

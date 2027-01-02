@@ -306,12 +306,13 @@ impl Serializable<crate::DomTypeHolder> for DOMException {
     where
         Self: Sized,
     {
-        Ok(Self::new_with_custom_message(
-            cx,
-            owner,
-            DOMErrorName::from(&DOMString::from(serialized.name)).ok_or(())?,
-            serialized.message,
-        ))
+        // Changed for Sanderling: a script can make one with any name.
+        let message = DOMString::from(serialized.message);
+        let name = DOMString::from(serialized.name);
+        let exception =
+            reflect_dom_object(cx, Box::new(DOMException::new_inherited(message, name)), owner);
+        exception.note_stack(cx, owner);
+        Ok(exception)
     }
 
     fn serialized_storage<'a>(

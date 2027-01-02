@@ -865,12 +865,14 @@ impl TextControlElementEditingContext {
 
     fn handle_mousedown_event(&self, mouse_event: &MouseEvent, hit_test_result: &HitTestResult) {
         let text_control = self.text_control_element();
+        let selected_before = text_control.text_input().selection_state();
         if text_control.text_input_mut().handle_mousedown_event(
             text_control.as_element(),
             mouse_event,
             hit_test_result,
         ) {
             text_control.maybe_update_shared_selection();
+            text_control.note_selected_by_user(selected_before);
             mouse_event.upcast::<Event>().mark_as_handled();
         }
     }
@@ -1196,7 +1198,12 @@ impl EditingContext {
 
     pub(crate) fn select_all(&self, cx: &mut JSContext) {
         match self {
-            EditingContext::TextControl(element) => element.text_control_element().select_all(),
+            EditingContext::TextControl(element) => {
+                let text_control = element.text_control_element();
+                let selected_before = text_control.text_input().selection_state();
+                text_control.select_all();
+                text_control.note_selected_by_user(selected_before);
+            },
             EditingContext::Document(document) => {
                 let Some(selection) = document.GetSelection(cx) else {
                     return;

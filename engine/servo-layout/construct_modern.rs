@@ -290,11 +290,21 @@ impl<'a, 'dom> ModernContainerBuilder<'a, 'dom> {
         self.has_text_runs = true;
     }
 
-    pub(crate) fn finish(mut self) -> Vec<ModernItem<'dom>> {
+    pub(crate) fn finish(self) -> Vec<ModernItem<'dom>> {
+        let mut children = self.finish_in_document_order();
+
+        // https://drafts.csswg.org/css-flexbox/#order-modified-document-order
+        children.sort_by_key(|child| child.order);
+
+        children
+    }
+
+    /// Sanderling: for formulas, where `order` does nothing.
+    pub(crate) fn finish_in_document_order(mut self) -> Vec<ModernItem<'dom>> {
         self.wrap_any_text_in_anonymous_block_container();
 
         let jobs = std::mem::take(&mut self.jobs);
-        let mut children: Vec<_> = if self.context.should_parallelize(jobs.iter().len()) {
+        if self.context.should_parallelize(jobs.iter().len()) {
             self.context.in_rayon_pool(|| {
                 jobs.into_par_iter()
                     .filter_map(|job| job.finish(&self))
@@ -304,11 +314,6 @@ impl<'a, 'dom> ModernContainerBuilder<'a, 'dom> {
             jobs.into_iter()
                 .filter_map(|job| job.finish(&self))
                 .collect()
-        };
-
-        // https://drafts.csswg.org/css-flexbox/#order-modified-document-order
-        children.sort_by_key(|child| child.order);
-
-        children
+        }
     }
 }

@@ -10,6 +10,7 @@ mod eye;
 mod figure;
 mod files;
 mod numbers;
+mod people;
 mod picture;
 mod solid;
 mod studio;
@@ -26,8 +27,8 @@ pub use studio::{Made, Order, Say, State, Studio};
 use weights::Weights;
 
 /// The files of a folder that [`Imagination::open`] needs.
-pub const FILES: [&str; 5] =
-    ["words.txt", "words.sand", "picture.sand", "solid.sand", "eye.sand"];
+pub const FILES: [&str; 6] =
+    ["words.txt", "words.sand", "picture.sand", "solid.sand", "eye.sand", "people.sand"];
 
 /// From here on a picture is refused.
 const MOST_ADULT: f32 = 0.35;
@@ -58,6 +59,7 @@ pub struct Imagination {
     picture: Weights,
     solid: Weights,
     eye: Weights,
+    people: Weights,
 }
 
 impl Imagination {
@@ -71,15 +73,18 @@ impl Imagination {
             picture: weights(FILES[2])?,
             solid: weights(FILES[3])?,
             eye: weights(FILES[4])?,
+            people: weights(FILES[5])?,
         })
     }
 
     /// Takes some seconds on four processors. Ask the `policy` crate about the wish before.
-    /// Another `seed` gives another figure. `done` hears how far it is, from 0 to 1.
+    /// Another `seed` gives another figure. One that looks more like a human than `most_human` is
+    /// refused: at 0 it is as likely one as not, and with infinity humans are allowed. `done` hears how far it is, from 0 to 1.
     pub fn figure(
         &self,
         wish: &str,
         seed: u64,
+        most_human: f32,
         stop: &AtomicBool,
         mut done: impl FnMut(f32),
     ) -> Result<Figure, Trouble> {
@@ -90,13 +95,20 @@ impl Imagination {
             cut::Ground::Green => cut::Ground::Blue,
             cut::Ground::Blue => cut::Ground::Green,
         };
-        // If the thing has the color of its ground, the other ground is better.
-        let cut = match self.picture(&wish, first, seed, stop, |v| done(v * 0.4))? {
-            Some(cut) => cut,
-            None => self
-                .picture(&wish, other, seed, stop, |v| done(v * 0.4))?
-                .ok_or(Trouble::Nothing)?,
-        };
+        let mut cut = Err(Trouble::Nothing);
+        // If the thing has the color of its ground, the other ground is better. And another
+        // picture of the same wish may look less like a human.
+        for ground in [first, other] {
+            cut = match self.picture(&wish, ground, seed, stop, |v| done(v * 0.4))? {
+                Some(cut) if self.human(&cut.picture, stop)? > most_human => Err(Trouble::Human),
+                Some(cut) => Ok(cut),
+                None => cut,
+            };
+            if cut.is_ok() {
+                break;
+            }
+        }
+        let cut = cut?;
         let model = Model { weights: &self.solid, stop };
         let solid = solid::build(&model, &cut.picture, 128, |v| done(0.4 + v * 0.58))?;
         if solid.triangles.is_empty() {
@@ -111,9 +123,13 @@ impl Imagination {
         Ok(figure)
     }
 
+    fn human(&self, picture: &[f32], stop: &AtomicBool) -> Result<f32, Trouble> {
+        Ok(people::human(&Model { weights: &self.people, stop }, picture)?)
+    }
+
     /// How likely a picture is for adults only, from 0 to 1. A square of RGB rows, 0 to 1.
     pub fn adult(&self, picture: &[f32], stop: &AtomicBool) -> Result<f32, Trouble> {
-        Ok(eye::look(&Model { weights: &self.eye, stop }, picture)?.adult)
+        Ok(eye::adult(&Model { weights: &self.eye, stop }, picture)?)
     }
 
     fn look(&self, picture: &[f32], stop: &AtomicBool) -> Result<(), Trouble> {

@@ -17,7 +17,7 @@ use crate::properties::{
     restyle_damage_rebuild_stacking_context, restyle_damage_recalculate_overflow,
     restyle_damage_repaint, style_structs,
 };
-use crate::values::computed::{ContainerType, Image, Perspective};
+use crate::values::computed::{Contain, ContainerType, ContentVisibility, Image, Perspective};
 use crate::values::specified::box_::{DisplayInside, Overflow};
 use crate::values::computed::basic_shape::ClipPath;
 use crate::values::generics::transform::{GenericRotate, GenericScale, GenericTranslate};
@@ -256,6 +256,79 @@ impl ComputedValues {
             return ContainerType::NORMAL;
         }
         box_style.container_type & (ContainerType::SIZE | ContainerType::INLINE_SIZE)
+    }
+
+    /// Sanderling: `content-visibility`, as far as it applies to this box.
+    pub fn used_content_visibility(&self) -> ContentVisibility {
+        let box_style = self.get_box();
+        if box_style.content_visibility == ContentVisibility::Visible
+            || !self.can_contain_size()
+        {
+            return ContentVisibility::Visible;
+        }
+        box_style.content_visibility
+    }
+
+    /// Whether size containment applies to this box. Nobody knows here which inline boxes are
+    /// replaced ones.
+    fn can_contain_size(&self) -> bool {
+        let display = self.get_box().display;
+        !display.is_none()
+            && !display.is_contents()
+            && !display.is_inline_flow()
+            && matches!(
+                display.inside(),
+                DisplayInside::Flow
+                    | DisplayInside::FlowRoot
+                    | DisplayInside::Flex
+                    | DisplayInside::Grid
+            )
+    }
+
+    /// Sanderling: the containment of this box, from `contain` and from the properties that bring
+    /// some with them. <https://drafts.csswg.org/css-contain-2/#contain-property>
+    pub fn used_containment(&self) -> Contain {
+        let box_style = self.get_box();
+        if box_style.contain.is_empty()
+            && box_style.content_visibility == ContentVisibility::Visible
+            && !box_style.container_type.is_size_container_type()
+        {
+            return Contain::empty();
+        }
+        let display = box_style.display;
+        if display.is_none() || display.is_contents() {
+            return Contain::empty();
+        }
+        let mut contain = box_style.contain;
+        match self.used_content_visibility() {
+            ContentVisibility::Visible => {},
+            ContentVisibility::Auto => contain |= Contain::LAYOUT | Contain::STYLE | Contain::PAINT,
+            ContentVisibility::Hidden => {
+                contain |= Contain::LAYOUT | Contain::STYLE | Contain::PAINT | Contain::SIZE
+            },
+        }
+        let container_type = self.used_container_type();
+        if container_type.intersects(ContainerType::SIZE) {
+            contain |= Contain::STYLE | Contain::SIZE;
+        } else if !container_type.is_empty() {
+            contain |= Contain::STYLE | Contain::INLINE_SIZE;
+        }
+        let is_part_of_table = matches!(
+            display.inside(),
+            DisplayInside::TableRow
+                | DisplayInside::TableRowGroup
+                | DisplayInside::TableHeaderGroup
+                | DisplayInside::TableFooterGroup
+                | DisplayInside::TableColumn
+                | DisplayInside::TableColumnGroup
+        );
+        if display.is_inline_flow() || is_part_of_table {
+            return contain & Contain::STYLE;
+        }
+        if !self.can_contain_size() {
+            contain &= Contain::LAYOUT | Contain::PAINT | Contain::STYLE;
+        }
+        contain
     }
 
     /// Sanderling: whether `mask-image` or `mask-border-source` is anything but `none`.

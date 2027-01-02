@@ -27,6 +27,8 @@ use crate::permissions::{self, OfPage, Stored};
 const MOST_OPEN: usize = 16;
 /// How many frames of a tab can wait to hear of new devices.
 const MOST_WATCHERS: usize = 32;
+/// How many questions for the devices of a tab can wait for an answer.
+const MOST_LOOKS: usize = 64;
 
 /// Has the browser look at what is new.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -224,11 +226,10 @@ pub fn list_devices(tab: WebViewId, request: CaptureDevicesRequest, may_use: imp
     if !request.origin.is_potentially_trustworthy() {
         return;
     }
-    // Asking the system can take a moment.
-    let _ = thread::Builder::new().name("Capture devices".into()).spawn(move || {
-        let all = sanderling_capture::devices();
+    let answer = move |all: Option<&[Device]>| {
+        let Some(all) = all else { return request.answer(Vec::new()) };
         let ids = |device: &Device| names::ids(&request.origin, device);
-        let list = listed(&all, &kinds, ids);
+        let list = listed(all, &kinds, ids);
         if kinds.iter().any(|(kind, _, is_allowed)| *kind == Kind::Speaker && *is_allowed) {
             let speakers = all.iter().filter(|device| device.kind == Kind::Speaker);
             sanderling_media::allow_speakers(
@@ -237,7 +238,63 @@ pub fn list_devices(tab: WebViewId, request: CaptureDevicesRequest, may_use: imp
             );
         }
         request.answer(list);
+    };
+    look(&LOOKING, tab, sanderling_capture::devices, Box::new(answer));
+}
+
+/// Gets the devices, or nothing if too many wait already.
+type Answer = Box<dyn FnOnce(Option<&[Device]>) + Send>;
+
+/// The questions for the devices that wait. Asking the system can take a moment, so a thread does it:
+/// one for all, as a page can ask as often as it likes.
+struct Looking {
+    has_thread: bool,
+    waiting: Vec<(WebViewId, Answer)>,
+}
+
+static LOOKING: Mutex<Looking> = Mutex::new(Looking { has_thread: false, waiting: Vec::new() });
+
+fn look(looking: &'static Mutex<Looking>, tab: WebViewId, devices: fn() -> Vec<Device>, answer: Answer) {
+    let lock = || looking.lock().unwrap_or_else(PoisonError::into_inner);
+    {
+        let mut now = lock();
+        if now.waiting.iter().filter(|(other, _)| *other == tab).count() >= MOST_LOOKS {
+            drop(now);
+            return answer(None);
+        }
+        now.waiting.push((tab, answer));
+        if now.has_thread {
+            return;
+        }
+        now.has_thread = true;
+    }
+    let started = thread::Builder::new().name("Capture devices".into()).spawn(move || {
+        loop {
+            // Who asks from now on gets the next look, as this one may miss what is new.
+            let waiting = {
+                let mut now = lock();
+                if now.waiting.is_empty() {
+                    now.has_thread = false;
+                    return;
+                }
+                std::mem::take(&mut now.waiting)
+            };
+            let all = std::panic::catch_unwind(devices).ok();
+            for (_, answer) in waiting {
+                answer(all.as_deref());
+            }
+        }
     });
+    if started.is_err() {
+        let waiting = {
+            let mut now = lock();
+            now.has_thread = false;
+            std::mem::take(&mut now.waiting)
+        };
+        for (_, answer) in waiting {
+            answer(None);
+        }
+    }
 }
 
 fn listed(
@@ -355,6 +412,46 @@ mod tests {
 
     fn origin(address: &str) -> ImmutableOrigin {
         ServoUrl::parse(address).unwrap().origin()
+    }
+
+    #[test]
+    fn one_look_answers_all_who_wait() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::mpsc;
+
+        static LOOKING: Mutex<Looking> = Mutex::new(Looking { has_thread: false, waiting: Vec::new() });
+        static LOOKS: AtomicUsize = AtomicUsize::new(0);
+        static GATE: Mutex<()> = Mutex::new(());
+        fn devices() -> Vec<Device> {
+            LOOKS.fetch_add(1, Ordering::SeqCst);
+            drop(GATE.lock());
+            Vec::new()
+        }
+
+        let (send, answers) = mpsc::channel();
+        let ask = |tab| {
+            let send = send.clone();
+            look(&LOOKING, tab, devices, Box::new(move |all| send.send(all.is_some()).unwrap()));
+        };
+        servo_base::id::PipelineNamespace::install(servo_base::id::PipelineNamespaceId(1));
+        let tab = || WebViewId::new(servo_base::id::PainterId::next());
+        let (busy, other) = (tab(), tab());
+        let gate = GATE.lock().unwrap();
+        ask(other);
+        while LOOKS.load(Ordering::SeqCst) == 0 {
+            thread::yield_now();
+        }
+        for _ in 0..1000 {
+            ask(busy);
+        }
+        // Those too many are told at once, and a tab that asks much takes no other's place.
+        let refused: Vec<_> = answers.try_iter().collect();
+        assert_eq!(refused, vec![false; 1000 - MOST_LOOKS]);
+        ask(other);
+        drop(gate);
+        let rest: Vec<_> = (0..MOST_LOOKS + 2).map(|_| answers.recv().unwrap()).collect();
+        assert!(rest.iter().all(|answered| *answered));
+        assert_eq!(LOOKS.load(Ordering::SeqCst), 2);
     }
 
     #[test]

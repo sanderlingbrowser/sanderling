@@ -1,0 +1,16 @@
+# A storm lantern to stand on the ground. Its flame, which stands at .17, is not in it.
+color iron #2a2d30 gloss .5 surface metal
+color brass #a9813f gloss .6 surface metal
+camera .8 .6 1.2 to 0 .2 0 lens 50
+part lantern loose at 0 0 0
+  limb 0 0 0 to 0 0.05 0 size 0.085 flat round 0.012 color iron
+  limb 0 0.05 0 to 0 0.075 0 size 0.055 flat round 0.008 color brass
+  limb 0 0.29 0 to 0 0.31 0 size 0.085 flat round 0.008 color iron
+  limb 0 0.31 0 to 0 0.38 0 size 0.07 0.025 flat color iron
+  limb 0.07 0.04 0 to 0.07 0.3 0 size 0.006 color iron
+  limb -0.07 0.04 0 to -0.07 0.3 0 size 0.006 color iron
+  limb 0 0.04 0.07 to 0 0.3 0.07 size 0.006 color iron
+  limb 0 0.04 -0.07 to 0 0.3 -0.07 size 0.006 color iron
+  limb -0.06 0.37 0 to -0.045 0.46 0 size 0.006 color iron
+  limb 0.06 0.37 0 to 0.045 0.46 0 size 0.006 color iron
+  limb -0.045 0.46 0 to 0.045 0.46 0 size 0.006 color iron

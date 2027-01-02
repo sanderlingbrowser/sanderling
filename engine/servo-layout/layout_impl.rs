@@ -9,14 +9,14 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::{Duration, Instant};
 
 use accesskit::{ActionRequest, Node};
 use app_units::Au;
 use bitflags::bitflags;
 use embedder_traits::{
-    EmbedderMsg, REDUCES_MOTION, ScriptToEmbedderChan, Theme, UntrustedNodeAddress,
+    EmbedderMsg, REDUCES_MOTION, ScriptToEmbedderChan, TOUCH_POINTS, Theme, UntrustedNodeAddress,
     ViewportDetails, opacities, transforms,
 };
 use encoding_rs::ISO_8859_8;
@@ -69,6 +69,7 @@ use style::device::servo::{FontMetricsProvider, MediaData};
 use style::dom::{OpaqueNode, ShowSubtreeDataAndPrimaryValues, TDocument, TElement, TNode};
 use style::font_metrics::FontMetrics;
 use style::global_style_data::GLOBAL_STYLE_DATA;
+use style::invalidation::element::relative_selector::forget_handled_anchors;
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::invalidation::stylesheets::{RuleChangeKind, StylesheetInvalidationSet};
 use style::media_queries::{MediaList, MediaType};
@@ -110,7 +111,7 @@ use crate::disposal::{collect_unused_rules, dispose};
 use crate::dom::NodeExt;
 use crate::fades::{Fades, FadingFragment, Names};
 use crate::flow::inline::text_run::height_of_upright_letter;
-use crate::fragment_tree::Fragment;
+use crate::fragment_tree::{BoxFragment, Fragment};
 use crate::layout_box_base::LayoutBoxBase;
 use crate::moves::{self, Move, MovingNodes};
 use crate::numbering::{CurrentNumbering, Numbering};
@@ -128,7 +129,7 @@ use crate::scroll_anchoring::{ScrollAnchors, Scroller};
 use crate::selection::PositionInInlineFormattingContext;
 use crate::style_ext::ComputedValuesExt;
 use crate::traversal::{RecalcStyle, compute_damage_and_rebuild_box_tree};
-use crate::{BoxTree, FragmentTree, container_queries, has_selector, host_context};
+use crate::{BoxTree, FragmentTree, container_queries, skipping, has_selector, host_context};
 
 // This mutex is necessary due to syncronisation issues between two different types of thread-local storage
 // which manifest themselves when the layout thread tries to layout iframes in parallel with the main page
@@ -150,6 +151,9 @@ static SERVO_CSS: &[u8] = include_bytes!("./stylesheets/servo.css");
 /// A CSS file to style the presentational hints.
 static PRESENTATIONAL_HINTS_CSS: &[u8] = include_bytes!("./stylesheets/presentational-hints.css");
 
+/// Sanderling: A CSS file to style formulas.
+static MATHML_CSS: &[u8] = include_bytes!("./stylesheets/mathml.css");
+
 /// A CSS file to style the quirks mode.
 static QUIRKS_MODE_CSS: &[u8] = include_bytes!("./stylesheets/quirks-mode.css");
 
@@ -159,6 +163,9 @@ static ISO_8859_8_CSS: &[u8] = include_bytes!("./stylesheets/iso-8859-8.css");
 /// Sanderling: how many times one reflow computes styles again for containers that change their size
 /// each time.
 const MAX_CONTAINER_SIZE_PASSES: usize = 10;
+
+/// Sanderling: how many times one reflow looks for contents that were left out and are near now.
+const MAX_PASSES_FOR_NEW_CONTENTS: usize = 8;
 
 /// Information needed by layout.
 pub struct LayoutThread {
@@ -229,6 +236,8 @@ pub struct LayoutThread {
 
     /// Sanderling: What the current display list has of long things that scroll.
     painted_parts: RefCell<PaintedParts>,
+    /// Sanderling: whether the page is painted as a whole by now, however long it is.
+    is_page_whole: Cell<bool>,
 
     /// Sanderling: Whether there are changes since the last display list that the painter cannot
     /// make without a new one, see [`moves`].
@@ -270,6 +279,26 @@ pub struct LayoutThread {
 
     /// Sanderling: Whether there may be containers for size queries.
     has_containers: Cell<bool>,
+
+    /// Sanderling: Whether `content-visibility: auto` has left something out.
+    has_skipped_contents: Cell<bool>,
+
+    /// Sanderling: Whether elements are to get their contents, which has not happened yet.
+    has_new_contents: Cell<bool>,
+
+    /// Sanderling: The boxes in the latest stacking context tree whose contents are left out. Only to
+    /// be used within a reflow, see `skipping.rs`.
+    skipped: RefCell<Vec<Weak<BoxFragment>>>,
+
+    /// Sanderling: How far everything was scrolled when it was last checked which of them are near.
+    looked_for_skipped_from: RefCell<FxHashMap<ExternalScrollId, LayoutVector2D>>,
+
+    /// Sanderling: The boxes in it whose sizes have to be remembered after the next layout for the
+    /// display.
+    remembered: RefCell<Vec<Weak<BoxFragment>>>,
+
+    /// Sanderling: See [`Layout::take_skipping_changes`].
+    skipping_changes: RefCell<Vec<(UntrustedNodeAddress, bool)>>,
 
     /// Sanderling: Whether `RecalcStyle` has styled the document at least once.
     has_styled_once: Cell<bool>,
@@ -1019,12 +1048,14 @@ impl Layout for LayoutThread {
 
     fn reflow(&mut self, reflow_request: ReflowRequest) -> Option<ReflowResult> {
         let is_shown = matches!(reflow_request.reflow_goal, ReflowGoal::UpdateTheRendering);
+        forget_handled_anchors();
         let result = time_profile!(
             profile_time::ProfilerCategory::Layout,
             self.profiler_metadata(),
             self.time_profiler_chan.clone(),
             || with_layout_state(|| self.handle_reflow(reflow_request)),
         );
+        forget_handled_anchors();
         if is_shown {
             self.shown_times.set(self.shown_times.get() + 1);
         }
@@ -1058,8 +1089,8 @@ impl Layout for LayoutThread {
         if self.has_old_looks_out_of_sight.get() {
             self.set_needs_new_display_list();
         }
-        let mut stacking_context_tree = self.stacking_context_tree.borrow_mut();
-        let Some(stacking_context_tree) = stacking_context_tree.as_mut() else {
+        let mut stacking_context_tree_ref = self.stacking_context_tree.borrow_mut();
+        let Some(stacking_context_tree) = stacking_context_tree_ref.as_mut() else {
             warn!("Received scroll offsets before finishing layout.");
             return;
         };
@@ -1069,8 +1100,10 @@ impl Layout for LayoutThread {
             .scroll_tree
             .set_all_scroll_offsets(scroll_states);
         self.note_scrolling(&stacking_context_tree.paint_info.scroll_tree);
+        drop(stacking_context_tree_ref);
         if !offsets.is_empty() {
             self.note_moved_anchors();
+            self.note_scrolling_to_skipped(&offsets);
         }
 
         // Accessibility node bounds are relative to the viewport origin, so a renderer scroll
@@ -1109,6 +1142,34 @@ impl Layout for LayoutThread {
         })
     }
 
+    fn show_skipped_contents(&self, node: TrustedNodeAddress, inside: bool) -> bool {
+        if !self.has_skipped_contents.get() {
+            return false;
+        }
+        let has_shown = with_layout_state(|| {
+            skipping::measure_around(unsafe { ServoLayoutNode::new(&node) }, inside)
+        });
+        if has_shown {
+            self.has_new_contents.set(true);
+        }
+        has_shown
+    }
+
+    fn take_skipping_changes(&self) -> Vec<(UntrustedNodeAddress, bool)> {
+        self.skipping_changes.take()
+    }
+
+    fn show_skipped_contents_for_style(
+        &self,
+        node: TrustedNodeAddress,
+        property: &PropertyId,
+    ) -> bool {
+        let goal = ReflowGoal::LayoutQuery(QueryMsg::ResolvedStyleQuery(property.clone()));
+        self.has_skipped_contents.get() &&
+            !ReflowPhases::necessary(&goal).is_empty() &&
+            self.show_skipped_contents(node, false)
+    }
+
     fn needs_new_display_list(&self) -> bool {
         self.need_new_display_list.get() ||
             self.has_new_opacities.get() ||
@@ -1118,6 +1179,19 @@ impl Layout for LayoutThread {
     fn set_needs_new_display_list(&self) {
         self.need_new_display_list.set(true);
         self.needs_whole_display_list.set(true);
+    }
+
+    fn paint_whole_page(&self) {
+        if self.is_page_whole.replace(true) {
+            return;
+        }
+        if let Some(tree) = self.stacking_context_tree.borrow().as_ref() &&
+            self.painted_parts
+                .borrow()
+                .lack_some_of_page(&tree.paint_info.scroll_tree)
+        {
+            self.set_needs_new_display_list();
+        }
     }
 
     fn has_pending_layout_damage(&self) -> bool {
@@ -1213,7 +1287,12 @@ impl LayoutThread {
                 device_pixel_ratio: Scale::new(config.viewport_details.hidpi_scale_factor.get()),
                 prefers_color_scheme: config.theme.into(),
                 primary_pointer_capabilities: PointerCapabilities::default(),
-                all_pointer_capabilities: PointerCapabilities::default(),
+                // Changed for Sanderling: there may be a touch screen beside the mouse.
+                all_pointer_capabilities: if TOUCH_POINTS.load(Ordering::Relaxed) > 0 {
+                    PointerCapabilities::default() | PointerCapabilities::COARSE
+                } else {
+                    PointerCapabilities::default()
+                },
                 // TODO: Obtain these from the embedder via a delegate or preferences.
                 prefers_contrast: PrefersContrast::NoPreference,
                 // Changed for Sanderling: what the system says.
@@ -1261,6 +1340,7 @@ impl LayoutThread {
             has_new_opacities: Cell::new(false),
             has_old_looks_out_of_sight: Cell::new(false),
             painted_parts: Default::default(),
+            is_page_whole: Default::default(),
             needs_whole_display_list: Cell::new(true),
             moving_nodes: Default::default(),
             new_moves: Default::default(),
@@ -1271,6 +1351,12 @@ impl LayoutThread {
             wanted_filters: Default::default(),
             viewport_details: Cell::new(config.viewport_details),
             has_containers: Cell::new(false),
+            has_skipped_contents: Cell::new(false),
+            has_new_contents: Cell::new(false),
+            skipped: Default::default(),
+            looked_for_skipped_from: Default::default(),
+            remembered: Default::default(),
+            skipping_changes: Default::default(),
             has_styled_once: Cell::new(false),
             has_pending_layout_damage: Cell::new(false),
             pending_device_damage: Cell::new(false),
@@ -1345,7 +1431,7 @@ impl LayoutThread {
         if reflow_request.restyle.is_some() {
             return false;
         }
-        if self.has_to_move_anchored_boxes(reflow_request) {
+        if self.has_to_move_anchored_boxes(reflow_request) || self.has_new_contents.get() {
             return false;
         }
         // If the accessibility tree needs an update, we need reflow to build the accessibility tree.
@@ -1560,6 +1646,13 @@ impl LayoutThread {
         if self.has_to_move_anchored_boxes(&reflow_request) {
             reflow_request.restyle = Some(restyle_nothing());
         }
+        if self.has_new_contents.take() {
+            let root = root_element.as_node().trusted_address();
+            reflow_request
+                .restyle
+                .get_or_insert_with(restyle_nothing)
+                .dirty_root = Some(root);
+        }
 
         let mut reflow_accessibility = std::mem::take(&mut reflow_request.accessibility);
         let mut accessibility_damage = to_accessibility_damage_map(
@@ -1617,6 +1710,54 @@ impl LayoutThread {
                 self.build_stacking_context_tree_for_reflow(&reflow_request);
             }
         }
+
+        // Sanderling: what is near gets its contents. There may be more such elements in them, and
+        // what was far away can have moved.
+        let mut pass = 0;
+        while pass < MAX_PASSES_FOR_NEW_CONTENTS &&
+            ReflowPhases::necessary(&reflow_request.reflow_goal)
+                .contains(ReflowPhases::DisplayListConstruction) &&
+            self.show_near_contents()
+        {
+            pass += 1;
+            self.has_new_contents.set(false);
+            loop {
+                reflow_request.restyle = Some(restyle_nothing());
+                let (phases_run, sizes, _) = self.restyle_and_build_trees(
+                    &mut reflow_request,
+                    document,
+                    root_element,
+                    &image_resolver,
+                    accessibility_damage.as_mut(),
+                );
+                reflow_phases_run.insert(phases_run);
+                iframe_sizes.extend(sizes);
+                // Containers for size queries may be among the new contents.
+                if !self.has_containers.get() || !container_queries::note_sizes(root_element, true) {
+                    break;
+                }
+            }
+            self.build_stacking_context_tree_for_reflow(&reflow_request);
+        }
+
+        if ReflowPhases::necessary(&reflow_request.reflow_goal)
+            .contains(ReflowPhases::DisplayListConstruction)
+        {
+            let boxes = self.remembered.take();
+            let skipped = self.skipped.borrow();
+            if (!boxes.is_empty() || !skipped.is_empty()) && !self.needs_stacking_context_tree() {
+                self.note_where_skipped_was_looked_for();
+                // SAFETY: The stacking context tree was built above, in this reflow or in one after
+                // which no box has changed.
+                let mut changes = self.skipping_changes.borrow_mut();
+                unsafe {
+                    skipping::remember_sizes(&boxes);
+                    skipping::changes(&boxes, false, &mut changes);
+                    skipping::changes(&skipped, true, &mut changes);
+                }
+            }
+        }
+
         let mut early_scroll = None;
         if self.has_to_paint_before_scrolling(&reflow_request) &&
             let ReflowGoal::UpdateScrollNode(id, offset) = reflow_request.reflow_goal
@@ -1929,6 +2070,9 @@ impl LayoutThread {
             anchoring: self.anchor_context(),
             fades: Fades::default(),
             has_containers: AtomicBool::new(false),
+            has_skipped_contents: AtomicBool::new(false),
+            may_skip_contents: !reflow_request.viewport_details.is_paper &&
+                !self.accessibility_active(),
             has_device_changed: device_has_changed || self.pending_device_damage.get(),
             numbering: CurrentNumbering::new(self.numbering.borrow().clone().unwrap_or_default()),
             style_context: self.build_shared_style_context(
@@ -1983,6 +2127,9 @@ impl LayoutThread {
                 let traversed_root =
                     driver::traverse_dom(&recalc_style_traversal, token, rayon_pool);
                 self.has_styled_once.set(true);
+                if layout_context.has_skipped_contents.load(Ordering::Relaxed) {
+                    self.has_skipped_contents.set(true);
+                }
                 if layout_context.has_containers.load(Ordering::Relaxed) {
                     self.has_containers.set(true);
                 }
@@ -2588,6 +2735,8 @@ impl LayoutThread {
         // ScrollTree. We want to preserve any existing scroll offsets in that tree,
         // adjusted by any new scroll constraints.
         *self.scrollers.borrow_mut() = std::mem::take(&mut new_stacking_context_tree.scrollers);
+        *self.skipped.borrow_mut() = std::mem::take(&mut new_stacking_context_tree.skipped);
+        *self.remembered.borrow_mut() = std::mem::take(&mut new_stacking_context_tree.remembered);
         self.find_snap_containers(fragment_tree);
         if let Some(old_scroll_offsets) = old_scroll_offsets {
             let adjustments = self.scroll_anchors.borrow().adjustments(
@@ -2803,6 +2952,7 @@ impl LayoutThread {
             &mut self.masks.borrow_mut(),
             &mut self.display_list_builder.borrow_mut(),
             &mut self.painted_parts.borrow_mut(),
+            self.is_page_whole.get(),
             &scroll_bar_styles,
             &mut self.display_list_scratch.borrow_mut(),
         );
@@ -2903,6 +3053,10 @@ impl LayoutThread {
             );
         if offset.is_some() {
             self.note_moved_anchors();
+            // The next display list looks for what is near now.
+            if !self.skipped.borrow().is_empty() {
+                self.set_needs_new_display_list();
+            }
         }
         offset
     }
@@ -2914,6 +3068,65 @@ impl LayoutThread {
             self.has_moved_anchors.set(true);
             self.set_needs_new_display_list();
         }
+    }
+
+    /// Sanderling: Keeps how far everything was scrolled when [`Self::show_near_contents`] was last
+    /// asked.
+    fn note_where_skipped_was_looked_for(&self) {
+        if !self.skipped.borrow().is_empty() &&
+            let Some(tree) = self.stacking_context_tree.borrow().as_ref()
+        {
+            *self.looked_for_skipped_from.borrow_mut() = tree.paint_info.scroll_tree.scroll_offsets();
+        }
+    }
+
+    /// Sanderling: Asks for a layout that looks for what is near, once something was scrolled a good
+    /// way since the last time. Elements are not looked at here: a script may have removed them.
+    fn note_scrolling_to_skipped(&self, offsets: &FxHashMap<ExternalScrollId, LayoutVector2D>) {
+        if self.skipped.borrow().is_empty() {
+            return;
+        }
+        let viewport = self.viewport_details.get().size;
+        let far = skipping::FAR * viewport.height;
+        let before = self.looked_for_skipped_from.borrow();
+        let has_come_far = offsets.iter().any(|(id, offset)| {
+            let way = *offset - before.get(id).copied().unwrap_or_default();
+            way.x.abs() > far || way.y.abs() > far
+        });
+        if has_come_far {
+            self.set_needs_new_display_list();
+        }
+    }
+
+    /// Sanderling: What was left out and is near now gets its contents with the next layout. Only
+    /// for within a reflow, see [`skipping::show_near`].
+    fn show_near_contents(&self) -> bool {
+        // Without a new tree the list would be an old one.
+        if self.skipped.borrow().is_empty() || self.needs_stacking_context_tree() {
+            return false;
+        }
+        let viewport = self.viewport_details.get().size;
+        let viewport = Size2D::new(
+            Au::from_f32_px(viewport.width),
+            Au::from_f32_px(viewport.height),
+        );
+        let tree = self.stacking_context_tree.borrow();
+        let Some(tree) = tree.as_ref() else {
+            return false;
+        };
+        let movement = Movement::ByTree(tree);
+        let place_of = |node: ServoLayoutNode<'_>| {
+            process_box_area_request(
+                self,
+                &movement,
+                node,
+                BoxAreaType::Border,
+                BoxAreaInclusion::Transforms,
+            )
+            .map(|place| place.to_untyped())
+        };
+        // SAFETY: This is within a reflow, and the tree is the one of the document as it is now.
+        unsafe { skipping::show_near(&self.skipped.borrow(), viewport, place_of) }
     }
 
     /// Sanderling: Whether scrolling is a reason for a layout. As in other browsers, scripts do not
@@ -2990,6 +3203,10 @@ impl LayoutThread {
     /// one soon doesn't have what is shown.
     fn note_scrolling(&self, scroll_tree: &ScrollTree) {
         if !self.painted_parts.borrow().are_enough(scroll_tree) {
+            self.is_page_whole.set(
+                self.is_page_whole.get() ||
+                    self.painted_parts.borrow().lack_some_of_page(scroll_tree),
+            );
             self.set_needs_new_display_list();
         }
     }
@@ -3132,6 +3349,7 @@ fn get_ua_stylesheets(shared_lock: &SharedRwLock) -> Rc<UserAgentStylesheets> {
                 let user_agent_stylesheets = vec![
                     parse_ua_stylesheet(shared_lock, "user-agent.css", USER_AGENT_CSS),
                     parse_ua_stylesheet(shared_lock, "servo.css", SERVO_CSS),
+                    parse_ua_stylesheet(shared_lock, "mathml.css", MATHML_CSS),
                     parse_ua_stylesheet(
                         shared_lock,
                         "presentational-hints.css",
@@ -3230,7 +3448,7 @@ impl FontMetricsProvider for LayoutFontMetricsProvider {
         vertical: bool,
         font: &Font,
         base_size: CSSPixelLength,
-        _flags: QueryFontMetricsFlags,
+        flags: QueryFontMetricsFlags,
     ) -> FontMetrics {
         let font_context = &self.0;
         let font_group = self
@@ -3276,14 +3494,22 @@ impl FontMetricsProvider for LayoutFontMetricsProvider {
             })
             .map(CSSPixelLength::from);
 
+        // Sanderling: only formulas need these.
+        let (script_percent_scale_down, script_script_percent_scale_down) =
+            if flags.contains(QueryFontMetricsFlags::NEEDS_MATH_SCALES) {
+                first_font.math_script_scales()
+            } else {
+                (None, None)
+            };
+
         FontMetrics {
             x_height,
             zero_advance_measure,
             cap_height: first_font.cap_height().map(CSSPixelLength::from),
             ic_width,
             ascent: first_font_metrics.ascent.into(),
-            script_percent_scale_down: None,
-            script_script_percent_scale_down: None,
+            script_percent_scale_down,
+            script_script_percent_scale_down,
         }
     }
 

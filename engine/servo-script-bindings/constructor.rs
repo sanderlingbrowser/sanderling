@@ -11,7 +11,8 @@ use js::jsapi::{CallArgs, JSClass, JSFunctionSpec, JSObject, JSPropertySpec};
 use js::rooted;
 use js::rust::HandleObject;
 use js::rust::wrappers2::{
-    GetRealmErrorPrototype, GetRealmIteratorPrototype, GetRealmObjectPrototype, JS_NewPlainObject,
+    GetRealmAsyncIteratorPrototype, GetRealmErrorPrototype, GetRealmIteratorPrototype,
+    GetRealmObjectPrototype, JS_NewPlainObject,
 };
 
 use crate::DomTypes;
@@ -90,6 +91,8 @@ pub(crate) struct CallbackInit {
 pub(crate) enum InitType {
     RealmErrorPrototype,
     RealmIteratorPrototype,
+    /// Added for Sanderling.
+    RealmAsyncIteratorPrototype,
     RealmObjectPrototype,
     Parent(ParentFn),
 }
@@ -181,6 +184,9 @@ pub(crate) unsafe fn create_interface<D: DomTypes>(
         },
         InitType::RealmIteratorPrototype => unsafe {
             prototype_proto.set(GetRealmIteratorPrototype(cx));
+        },
+        InitType::RealmAsyncIteratorPrototype => unsafe {
+            prototype_proto.set(GetRealmAsyncIteratorPrototype(cx));
         },
         InitType::RealmObjectPrototype => unsafe {
             prototype_proto.set(GetRealmObjectPrototype(cx));

@@ -28,14 +28,16 @@ use super::scrolling_box::{ScrollingBox, ScrollingBoxSource};
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
     DocumentMethods, DocumentReadyState,
 };
+use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::document::Document;
 use crate::dom::element::Element;
 use crate::dom::event::Event;
+use crate::dom::event::contentvisibilityautostatechangeevent::ContentVisibilityAutoStateChangeEvent;
 use crate::dom::event::snapevent::SnapEvent;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::iterators::ShadowIncluding;
-use crate::dom::node::{Node, NodeTraits};
+use crate::dom::node::{Node, NodeTraits, from_untrusted_node_address};
 use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
 use crate::dom::userscripts::is_agent_waiting;
 
@@ -587,6 +589,40 @@ impl Document {
                 inline.as_deref(),
             );
             event.upcast::<Event>().fire(cx, &target);
+        }
+    }
+
+    /// Queues the events about `content-visibility: auto`.
+    /// <https://drafts.csswg.org/css-contain-2/#content-visibility-auto-state-change>
+    #[expect(unsafe_code)]
+    pub(crate) fn tell_of_skipped_contents(&self) {
+        let changes = self.window().layout().take_skipping_changes();
+        for (node, skipped) in changes {
+            // SAFETY: This is called right after a reflow, and these are elements that it has met.
+            let node = unsafe { from_untrusted_node_address(node) };
+            let Some(element) = node.downcast::<Element>() else {
+                continue;
+            };
+            let element = Trusted::new(element);
+            self.owner_global()
+                .task_manager()
+                .dom_manipulation_task_source()
+                .queue(task!(content_visibility_auto_state_change: move |cx| {
+                    let element = element.root();
+                    if !element.is_connected() {
+                        return;
+                    }
+                    let event = ContentVisibilityAutoStateChangeEvent::new(
+                        cx,
+                        &element.owner_window(),
+                        None,
+                        Atom::from("contentvisibilityautostatechange"),
+                        true,
+                        false,
+                        skipped,
+                    );
+                    event.upcast::<Event>().fire(cx, element.upcast());
+                }));
         }
     }
 

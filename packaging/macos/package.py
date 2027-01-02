@@ -138,7 +138,8 @@ def image(version):
     (folder / "README.txt").write_text(readme, encoding="utf-8")
     (folder / "Applications").symlink_to("/Applications")
     image = OUT / f"{file_name(version)}.dmg"
-    run("hdiutil", "create", "-quiet", "-ov", "-fs", "HFS+", "-format", "UDZO", "-volname", "Sanderling",
+    # LZMA, which macOS reads since 10.15: about a quarter smaller than the older "UDZO".
+    run("hdiutil", "create", "-quiet", "-ov", "-fs", "HFS+", "-format", "ULMO", "-volname", "Sanderling",
         "-srcfolder", str(folder), str(image))
     sign_as = os.environ.get("SANDERLING_SIGN_AS")
     if sign_as:

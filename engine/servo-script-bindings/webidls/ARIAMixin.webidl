@@ -11,6 +11,7 @@
 
 interface mixin ARIAMixin {
   [CEReactions] attribute DOMString? role;
+  [CEReactions] attribute Element? ariaActiveDescendantElement;
   [CEReactions] attribute DOMString? ariaAtomic;
   [CEReactions] attribute DOMString? ariaAutoComplete;
   [CEReactions] attribute DOMString? ariaBrailleLabel;
@@ -54,4 +55,13 @@ interface mixin ARIAMixin {
   [CEReactions] attribute DOMString? ariaValueMin;
   [CEReactions] attribute DOMString? ariaValueNow;
   [CEReactions] attribute DOMString? ariaValueText;
+
+  // Sanderling: our generator has no frozen arrays.
+  [CEReactions, SetterThrows] attribute /*FrozenArray<Element>?*/any ariaControlsElements;
+  [CEReactions, SetterThrows] attribute /*FrozenArray<Element>?*/any ariaDescribedByElements;
+  [CEReactions, SetterThrows] attribute /*FrozenArray<Element>?*/any ariaDetailsElements;
+  [CEReactions, SetterThrows] attribute /*FrozenArray<Element>?*/any ariaErrorMessageElements;
+  [CEReactions, SetterThrows] attribute /*FrozenArray<Element>?*/any ariaFlowToElements;
+  [CEReactions, SetterThrows] attribute /*FrozenArray<Element>?*/any ariaLabelledByElements;
+  [CEReactions, SetterThrows] attribute /*FrozenArray<Element>?*/any ariaOwnsElements;
 };

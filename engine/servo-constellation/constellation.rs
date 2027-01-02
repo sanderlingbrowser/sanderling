@@ -4425,7 +4425,7 @@ where
             event.event,
             InputEvent::MouseButton(_) | InputEvent::Keyboard(_) | InputEvent::EditingAction(_)
         ) || matches!(&event.event, InputEvent::Touch(touch)
-            if matches!(touch.event_type, TouchEventType::Down | TouchEventType::Up));
+            if matches!(touch.event_type, TouchEventType::Up));
         if is_use {
             gateway::note_input(webview_id);
         }

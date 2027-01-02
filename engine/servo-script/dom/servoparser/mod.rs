@@ -58,6 +58,7 @@ use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::{
     ShadowRootMode, SlotAssignmentMode,
 };
+use crate::dom::bindings::error::{Error, ErrorResult};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
@@ -67,14 +68,16 @@ use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::characterdata::CharacterData;
 use crate::dom::comment::Comment;
 use crate::dom::csp::parse_csp_list_from_metadata;
-use crate::dom::customelementregistry::{CustomElementReactionStack, CustomElementRegistry};
+use crate::dom::customelementregistry::{
+    CustomElementReactionStack, CustomElementRegistry, RegistryState,
+};
 use crate::dom::document::{
     AbortReason, Document, HasBrowsingContext, IsHTMLDocument, SetParserReason,
 };
 use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::documenttype::DocumentType;
 use crate::dom::domstringlist::DOMStringList;
-use crate::dom::element::create::{create_element, create_native_html_element};
+use crate::dom::element::create::{create_element, create_element_for, create_native_html_element};
 use crate::dom::element::{CustomElementCreationMode, Element, ElementCreator};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::document_metadata::processingoptions::{
@@ -86,7 +89,7 @@ use crate::dom::html::htmlimageelement::HTMLImageElement;
 use crate::dom::html::htmlscriptelement::{HTMLScriptElement, ScriptResult};
 use crate::dom::html::htmltemplateelement::HTMLTemplateElement;
 use crate::dom::iterators::ShadowIncluding;
-use crate::dom::node::Node;
+use crate::dom::node::{Node, NodeTraits};
 use crate::dom::node::virtualmethods::vtable_for;
 use crate::dom::pdf::pdffile::{self, FileDetails, PdfFile};
 use crate::dom::performance::performanceentry::PerformanceEntry;
@@ -95,6 +98,7 @@ use crate::dom::processinginstruction::ProcessingInstruction;
 use crate::dom::reporting::reportingendpoint::ReportingEndpoint;
 use crate::dom::security::csp::CspReporting;
 use crate::dom::security::xframeoptions::check_a_navigation_response_adherence_to_x_frame_options;
+use crate::dom::servoparser::patch::Patches;
 use crate::dom::shadowroot::IsUserAgentWidget;
 use crate::dom::svg::svgscriptelement::SVGScriptElement;
 use crate::dom::svg::svgstyleelement::SVGStyleElement;
@@ -109,6 +113,7 @@ use crate::runtime::script_runtime::IntroductionType;
 mod async_html;
 pub(crate) mod encoding;
 pub(crate) mod html;
+pub(crate) mod patch;
 mod prefetch;
 mod simple_html;
 mod well_formed;
@@ -178,6 +183,44 @@ pub(crate) struct ServoParser {
     // TODO: use a faster type for concatenating strings?
     #[cfg(feature = "devtools")]
     content_for_devtools: Option<DomRefCell<String>>,
+}
+
+/// Sanderling: the prefixes that mean something in `context`, and the default namespace.
+fn namespaces_in_scope(context: &Element) -> Vec<(Option<String>, Namespace)> {
+    let mut prefixes: Vec<String> = vec![];
+    for node in context
+        .upcast::<Node>()
+        .inclusive_ancestors(ShadowIncluding::No)
+    {
+        let Some(element) = node.downcast::<Element>() else {
+            continue;
+        };
+        if let Some(prefix) = &*element.prefix() {
+            prefixes.push(prefix.to_string());
+        }
+        for attribute in element.attrs().borrow().iter() {
+            if *attribute.namespace() == ns!(xmlns) && attribute.prefix().is_some() {
+                prefixes.push(attribute.local_name().to_string());
+            }
+        }
+    }
+    prefixes.sort_unstable();
+    prefixes.dedup();
+    // The DOM allows names that cannot be written in XML.
+    prefixes.retain(|prefix| {
+        well_formed::is_name(prefix) &&
+            !prefix.contains(':') &&
+            !matches!(&**prefix, "xml" | "xmlns")
+    });
+
+    let mut namespaces = vec![(None, context.locate_namespace(None))];
+    for prefix in prefixes {
+        let namespace = context.locate_namespace(Some(DOMString::from(&*prefix)));
+        if namespace != ns!() {
+            namespaces.push((Some(prefix), namespace));
+        }
+    }
+    namespaces
 }
 
 const PARSER_ERROR_NAMESPACE: &str = "http://www.mozilla.org/newlayout/xml/parsererror.xml";
@@ -263,6 +306,7 @@ impl ServoParser {
         context: &'el Element,
         input: DOMString,
         allow_declarative_shadow_roots: bool,
+        registry: &RegistryState,
     ) -> impl Iterator<Item = DomRoot<Node>> + use<'el> {
         let context_node = context.upcast::<Node>();
         let context_document = context_node.owner_doc();
@@ -298,6 +342,8 @@ impl ServoParser {
             context_document.image_cache(),
         );
 
+        document.set_is_for_parsed_fragment();
+
         // Step 2. If context's node document is in quirks mode, then set document's mode to "quirks".
         // Step 3. Otherwise, if context's node document is in limited-quirks mode, then set document's
         // mode to "limited-quirks".
@@ -316,7 +362,9 @@ impl ServoParser {
         let fragment_context = FragmentContext {
             context_elem: context_node,
             form_elem: form.as_deref(),
-            context_element_allows_scripting: context_document.scripting_enabled(),
+            // Sanderling: what goes into a template belongs to a document without scripts.
+            context_element_allows_scripting: context_document.scripting_enabled() &&
+                !context_node.is::<HTMLTemplateElement>(),
         };
 
         let parser = ServoParser::new(
@@ -340,6 +388,8 @@ impl ServoParser {
 
         // Step 14.
         let root_element = document.GetDocumentElement().expect("no document element");
+        // Sanderling: nothing in the document of the parser is upgraded, so this is soon enough.
+        registry.give_to_parsed_descendants(cx, root_element.upcast());
         FragmentParsingResult {
             inner: root_element.upcast::<Node>().children(),
         }
@@ -400,6 +450,7 @@ impl ServoParser {
                 ParsingAlgorithm::Normal,
                 &reaction_stack,
                 false,
+                None,
             );
             DomRoot::upcast::<Node>(element)
         };
@@ -536,6 +587,7 @@ impl ServoParser {
                         parsing_algorithm,
                         &reaction_stack,
                         false,
+                        None,
                     );
                     let element = DomRoot::upcast::<Node>(element);
                     Node::insert(cx, &element, &parent, None, SuppressObserver::Unsuppressed);
@@ -608,6 +660,104 @@ impl ServoParser {
                 .document
                 .set_current_parser(Some(&parser), SetParserReason::ParsingXmlDocument);
         }
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#parsing-xhtml-fragments>
+    ///
+    /// Sanderling: puts the nodes into `target`.
+    pub(crate) fn parse_xml_fragment(
+        cx: &mut JSContext,
+        context: &Element,
+        input: &DOMString,
+        target: &Node,
+    ) -> ErrorResult {
+        let context_document = context.owner_document();
+        let url = context_document.url();
+        let loader = DocumentLoader::new_with_threads(
+            context_document.loader().resource_threads().clone(),
+            Some(url.clone()),
+        );
+        let document = Document::new(
+            cx,
+            context_document.window(),
+            HasBrowsingContext::No,
+            Some(url.clone()),
+            context_document.about_base_url(),
+            context_document.origin().clone(),
+            IsHTMLDocument::NonHTMLDocument,
+            None,
+            None,
+            DocumentActivity::Inactive,
+            loader,
+            None,
+            None,
+            false,
+            false,
+            Some(context_document.insecure_requests_policy()),
+            context_document.has_trustworthy_ancestor_or_current_origin(),
+            context_document.custom_element_reaction_stack(),
+            context_document.creation_sandboxing_flag_set(),
+            context_document.pipeline_id(),
+            context_document.image_cache(),
+        );
+        document.set_is_for_parsed_fragment();
+
+        // An element around the markup has the namespaces that are known in the context.
+        let mut xml = String::from("<fragment");
+        for (prefix, namespace) in namespaces_in_scope(context) {
+            xml.push_str(" xmlns");
+            if let Some(prefix) = prefix {
+                xml.push(':');
+                xml.push_str(&prefix);
+            }
+            xml.push_str("=\"");
+            for character in namespace.chars() {
+                match character {
+                    '"' | '&' | '<' | '>' | '\t' | '\n' | '\r' => {
+                        xml.push_str(&format!("&#{};", character as u32));
+                    },
+                    _ => xml.push(character),
+                }
+            }
+            xml.push('"');
+        }
+        xml.push('>');
+        xml.push_str(&input.str());
+        xml.push_str("</fragment>");
+
+        let parser = ServoParser::new(
+            cx,
+            &document,
+            Tokenizer::Xml(self::xml::Tokenizer::new(&document, url)),
+            ParserKind::Fragment,
+            None,
+            None,
+        );
+        parser.parse_complete_string_chunk(cx, xml, SetParserReason::ParsingXmlDocument);
+
+        let root = document
+            .GetDocumentElement()
+            .filter(|_| !Self::is_parser_error(&document))
+            .ok_or_else(|| Error::Syntax(Some("The markup is not well-formed XML".into())))?;
+
+        // Scripts from a fragment do not run.
+        let mut roots = vec![DomRoot::from_ref(root.upcast::<Node>())];
+        while let Some(root) = roots.pop() {
+            for node in root.traverse_preorder(ShadowIncluding::No) {
+                if let Some(script) = node.downcast::<HTMLScriptElement>() {
+                    script.set_already_started(true);
+                } else if let Some(script) = node.downcast::<SVGScriptElement>() {
+                    script.forget(cx);
+                } else if let Some(template) = node.downcast::<HTMLTemplateElement>() {
+                    roots.push(DomRoot::upcast(template.Content(cx)));
+                }
+            }
+        }
+
+        while let Some(child) = root.upcast::<Node>().GetFirstChild() {
+            target.AppendChild(cx, &child)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn script_nesting_level(&self) -> usize {
@@ -1459,7 +1609,13 @@ impl ParserContext {
         assert!(!self.has_loaded_document);
         self.has_loaded_document = true;
         // Step 1. Let type be the computed type of navigationParams's response.
-        let content_type = &self.navigation_params.content_type;
+        // Sanderling: a Blob without a type is a text here, whatever is in it. It can be something that
+        // somebody else has sent, and a page from it would belong to the site that opens it.
+        let is_blob = document.url().scheme() == "blob";
+        let content_type = &match &self.navigation_params.content_type {
+            None if is_blob => Some(mime::TEXT_PLAIN),
+            content_type => content_type.clone(),
+        };
         let mime_type = MimeClassifier::default().classify(
             LoadContext::Browsing,
             NoSniffFlag::Off,
@@ -2239,18 +2395,19 @@ fn insert(
             if parent.is::<Document>() {
                 return;
             }
-            let text = reference_child
-                .and_then(Node::GetPreviousSibling)
-                .or_else(|| parent.GetLastChild())
-                .and_then(DomRoot::downcast::<Text>);
+            // Sanderling: not the last one if nothing is before the reference child.
+            let text = match reference_child {
+                Some(reference_child) => reference_child.GetPreviousSibling(),
+                None => parent.GetLastChild(),
+            }
+            .and_then(DomRoot::downcast::<Text>);
 
             if let Some(text) = text {
                 text.upcast::<CharacterData>().append_data(cx, &t);
             } else {
                 let text = Text::new(cx, String::from(t).into(), &parent.owner_doc());
-                parent
-                    .InsertBefore(cx, text.upcast(), reference_child)
-                    .unwrap();
+                // Sanderling: a patch can be for a place that takes no text.
+                let _ = parent.InsertBefore(cx, text.upcast(), reference_child);
             }
         },
     }
@@ -2262,6 +2419,8 @@ pub(crate) struct Sink {
     #[no_trace]
     base_url: ServoUrl,
     document: Dom<Document>,
+    /// Sanderling: xml5ever does not know that what is in a template goes into its contents.
+    is_xml: bool,
     current_line: Cell<u64>,
     script: MutNullableDom<HTMLScriptElement>,
     /// Sanderling: the `<style>` of an SVG whose text is being read. The parser does not say when
@@ -2274,9 +2433,74 @@ pub(crate) struct Sink {
     parsing_algorithm: ParsingAlgorithm,
     #[conditional_malloc_size_of]
     custom_element_reaction_stack: Rc<CustomElementReactionStack>,
+    /// Sanderling: see `patch.rs`.
+    patches: Patches,
+    /// Sanderling: whether there has been an element or a shadow root without a registry of custom
+    /// elements. From then on, elements get the registry of their parent when they are inserted,
+    /// as it is not known before. They are upgraded only then.
+    has_null_registries: Cell<bool>,
 }
 
 impl Sink {
+    /// Sanderling: starts a `<template for>`, if there is a marker for it.
+    fn start_patch(
+        &self,
+        cx: &mut JSContext,
+        parent: &Node,
+        template: &Node,
+        attributes: &[Attribute],
+    ) -> bool {
+        let Some(name) = attributes
+            .iter()
+            .find(|attribute| attribute.name.local == local_name!("for"))
+        else {
+            return false;
+        };
+        // Until it is among the patches, only the parser knows of it.
+        let _template = DomRoot::from_ref(template);
+        let Some(content) = template
+            .downcast::<HTMLTemplateElement>()
+            .map(|template| template.Content(cx))
+        else {
+            return false;
+        };
+        let outer = self.patches.of_content(parent).map(|patch| patch.place().0);
+        let parent = outer.as_deref().unwrap_or(parent);
+        let Some(patch) = self.patches.markers.find_patch(
+            cx,
+            parent,
+            self.parsing_algorithm == ParsingAlgorithm::Fragment,
+            &name.value,
+        ) else {
+            return false;
+        };
+        self.patches.open(template, content.upcast(), patch.clone());
+        // Nothing may write into this parser while it is at work.
+        self.document
+            .increment_throw_on_dynamic_markup_insertion_counter();
+        self.custom_element_reaction_stack.push_new_element_queue();
+        patch.clear(cx);
+        self.custom_element_reaction_stack
+            .pop_current_element_queue(cx);
+        self.document
+            .decrement_throw_on_dynamic_markup_insertion_counter();
+        true
+    }
+
+    /// Gives `child` the registry that it gets in `parent`.
+    fn pass_registry_on(&self, cx: &JSContext, parent: &Node, child: &NodeOrText<Dom<Node>>) {
+        if self.has_null_registries.get() &&
+            let NodeOrText::AppendNode(child) = child &&
+            let Some(element) = child.downcast::<Element>() &&
+            matches!(
+                element.registry_state(),
+                RegistryState::Null { kept: false }
+            )
+        {
+            element.set_registry_state(&RegistryState::of(parent), cx.no_gc());
+        }
+    }
+
     fn same_tree(&self, x: &Dom<Node>, y: &Dom<Node>) -> bool {
         let x = x.downcast::<Element>().expect("Element node expected");
         let y = y.downcast::<Element>().expect("Element node expected");
@@ -2352,6 +2576,17 @@ impl TreeSink for Sink {
         let mut cx = unsafe { temp_cx() };
         let cx = &mut cx;
         self.close_svg_style(cx);
+        let registry = if name.ns == ns!(html) &&
+            attrs.iter().any(|attr| {
+                attr.name.ns == ns!() && *attr.name.local == *"customelementregistry"
+            }) {
+            self.has_null_registries.set(true);
+            Some(RegistryState::Null { kept: true })
+        } else if self.has_null_registries.get() {
+            Some(RegistryState::Null { kept: false })
+        } else {
+            None
+        };
         let attrs = attrs
             .into_iter()
             .map(|attr| ElementAttribute::new(attr.name, DOMString::from(String::from(attr.value))))
@@ -2370,6 +2605,7 @@ impl TreeSink for Sink {
             parsing_algorithm,
             &self.custom_element_reaction_stack,
             flags.had_duplicate_attributes,
+            registry,
         );
         if let Some(style) = element.downcast::<SVGStyleElement>() {
             style.style_block().set_open();
@@ -2460,11 +2696,21 @@ impl TreeSink for Sink {
         let parent = sibling
             .GetParentNode()
             .expect("append_before_sibling called on node without parent");
+        // Sanderling: a script can have put the table into a template.
+        // <https://html.spec.whatwg.org/multipage/#appropriate-place-for-inserting-a-node> Step 3
+        let contents = parent
+            .downcast::<HTMLTemplateElement>()
+            .map(|template| DomRoot::upcast::<Node>(template.Content(cx)));
+        let (parent, sibling) = match contents {
+            Some(contents) => (contents, None),
+            None => (parent, Some(&**sibling)),
+        };
+        self.pass_registry_on(cx, &parent, &new_node);
 
         insert(
             cx,
             &parent,
-            Some(sibling),
+            sibling,
             new_node,
             self.parsing_algorithm,
             &self.custom_element_reaction_stack,
@@ -2491,6 +2737,16 @@ impl TreeSink for Sink {
         let mut cx = unsafe { temp_cx() };
         let cx = &mut cx;
 
+        let contents;
+        let parent = if self.is_xml &&
+            let Some(template) = parent.downcast::<HTMLTemplateElement>()
+        {
+            contents = Dom::from_ref(template.Content(cx).upcast::<Node>());
+            &contents
+        } else {
+            parent
+        };
+
         // Text that is not for it.
         if matches!(child, NodeOrText::AppendText(_)) &&
             (self
@@ -2502,6 +2758,22 @@ impl TreeSink for Sink {
                     .is_some_and(|script| *script.upcast::<Node>() != **parent))
         {
             self.close_svg_style(cx);
+        }
+        self.pass_registry_on(cx, parent, &child);
+
+        if self.patches.is_any_open() &&
+            let Some(patch) = self.patches.of_content(parent)
+        {
+            let (parent, before) = patch.place();
+            insert(
+                cx,
+                &parent,
+                before.as_deref(),
+                child,
+                self.parsing_algorithm,
+                &self.custom_element_reaction_stack,
+            );
+            return;
         }
 
         insert(
@@ -2584,6 +2856,11 @@ impl TreeSink for Sink {
     fn mark_script_already_started(&self, node: &Dom<Node>) {
         let script = node.downcast::<HTMLScriptElement>();
         if let Some(script) = script {
+            // Sanderling: the parser of fragments says so at the start of each, and once more if
+            // one has no end.
+            if script.already_started() {
+                script.set_unfinished();
+            }
             script.set_already_started(true)
         }
     }
@@ -2626,6 +2903,11 @@ impl TreeSink for Sink {
 
         self.close_svg_style(cx);
         let node = DomRoot::from_ref(&**node);
+        if self.patches.is_any_open() &&
+            let Some(patch) = self.patches.close(&node)
+        {
+            patch.finish(cx);
+        }
         vtable_for(&node).pop(cx);
     }
 
@@ -2647,6 +2929,16 @@ impl TreeSink for Sink {
         let mut cx = unsafe { temp_cx() };
         let cx = &mut cx;
 
+        // Sanderling: without a mode, it is for a `<template for>`.
+        if !attributes
+            .iter()
+            .any(|attribute| attribute.name.local == local_name!("shadowrootmode"))
+        {
+            return self.start_patch(cx, host, template, attributes);
+        }
+        if attributes.iter().any(is_null_registry_for_shadow) {
+            self.has_null_registries.set(true);
+        }
         attach_declarative_shadow_inner(cx, host, template, attributes)
     }
 
@@ -2670,7 +2962,13 @@ impl TreeSink for Sink {
     }
 }
 
+fn is_null_registry_for_shadow(attribute: &Attribute) -> bool {
+    *attribute.name.local == *"shadowrootcustomelementregistry"
+}
+
 /// <https://html.spec.whatwg.org/multipage/#create-an-element-for-the-token>
+///
+/// Sanderling: `registry` is given only if it is not that of the document.
 #[expect(clippy::too_many_arguments)]
 fn create_element_for_token(
     cx: &mut JSContext,
@@ -2681,6 +2979,7 @@ fn create_element_for_token(
     parsing_algorithm: ParsingAlgorithm,
     custom_element_reaction_stack: &CustomElementReactionStack,
     had_duplicate_attributes: bool,
+    registry: Option<RegistryState>,
 ) -> DomRoot<Element> {
     // Step 1. If the active speculative HTML parser is not null, then return the result
     // of creating a speculative mock element given namespace, token's tag name, and
@@ -2705,12 +3004,16 @@ fn create_element_for_token(
         .map(|attr| LocalName::from(&attr.value));
 
     // Step 6. Let registry be the result of looking up a custom element registry given intendedParent.
-    // TODO: Implement registries other than `Document`.
+    // Sanderling: see `Sink::has_null_registries`.
+    let lookup_registry = match &registry {
+        None => document.custom_element_registry(),
+        Some(registry) => registry.registry(document),
+    };
 
     // Step 7. Let definition be the result of looking up a custom element definition
     // given registry, namespace, localName, and is.
     let definition = CustomElementRegistry::lookup_custom_element_definition(
-        document.custom_element_registry().as_deref(),
+        lookup_registry.as_deref(),
         &name.ns,
         &name.local,
         is.as_ref(),
@@ -2742,7 +3045,16 @@ fn create_element_for_token(
     } else {
         CustomElementCreationMode::Asynchronous
     };
-    let element = Element::create(cx, name, is, document, creator, creation_mode, None);
+    let element = create_element_for(
+        cx,
+        name,
+        is,
+        document,
+        creator,
+        creation_mode,
+        None,
+        registry,
+    );
 
     // Step 11. Append each attribute in the given token to element.
     element.attrs().reserve_exact(attrs.len());
@@ -2795,7 +3107,7 @@ fn create_element_for_token(
     element
 }
 
-fn attach_declarative_shadow_inner(
+pub(crate) fn attach_declarative_shadow_inner(
     cx: &mut JSContext,
     host: &Node,
     template: &Node,
@@ -2865,6 +3177,10 @@ fn attach_declarative_shadow_inner(
         slot_assignment_mode,
     ) {
         Ok(shadow_root) => {
+            if attributes.iter().any(is_null_registry_for_shadow) {
+                shadow_root.set_registry_state(&RegistryState::Null { kept: true });
+            }
+
             // Step 8.3. Set shadow's declarative to true.
             shadow_root.set_declarative(true);
 

@@ -135,6 +135,15 @@ impl Browser {
         self.key(Key::Character(letter.into()), COMMAND);
     }
 
+    /// On a Mac, Cmd+Y belongs to the browser and not to text.
+    fn redo(&self) {
+        if IS_MAC {
+            self.key(Key::Character("Z".into()), COMMAND | Modifiers::SHIFT);
+        } else {
+            self.control("y");
+        }
+    }
+
     fn type_text(&self, text: &str) {
         for character in text.chars() {
             self.key(Key::Character(character.to_string()), Modifiers::empty());
@@ -235,11 +244,7 @@ fn rich_text_can_be_edited() {
     // Undo, one word at a time.
     browser.control("z");
     assert_eq!(text("paragraphs"), "one two\nthree\nfour");
-    if IS_MAC {
-        browser.key(Key::Character("Z".into()), COMMAND | Modifiers::SHIFT);
-    } else {
-        browser.control("y");
-    }
+    browser.redo();
     assert_eq!(text("paragraphs"), "one 2\nthree\nfour");
 
     // Joining paragraphs.
@@ -444,8 +449,8 @@ fn rich_text_can_be_edited() {
     assert_eq!(value(), "");
     browser.control("z");
     assert_eq!(value(), "");
-    browser.control("y");
-    browser.control("y");
+    browser.redo();
+    browser.redo();
     assert_eq!(value(), "one two");
     assert_eq!(browser.evaluate("kinds.at(-1)"), "historyRedo");
     browser.control("a");

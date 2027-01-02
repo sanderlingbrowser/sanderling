@@ -27,15 +27,14 @@ use crate::conversions::Convert;
 use crate::css::stylesheet_set::StylesheetSetRef;
 use crate::dom::bindings::codegen::Bindings::ElementBinding::GetHTMLOptions;
 use crate::dom::bindings::codegen::Bindings::HTMLSlotElementBinding::HTMLSlotElement_Binding::HTMLSlotElementMethods;
-use crate::dom::bindings::codegen::Bindings::SanitizerBinding::{
-    SetHTMLOptions, SetHTMLUnsafeOptions,
-};
+use crate::dom::bindings::codegen::Bindings::SanitizerBinding::SetHTMLOptions;
 use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::ShadowRoot_Binding::ShadowRootMethods;
 use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::{
     ShadowRootMode, SlotAssignmentMode,
 };
 use crate::dom::bindings::codegen::UnionTypes::{
-    TrustedHTMLOrNullIsEmptyString, TrustedHTMLOrString,
+    SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions, TrustedHTMLOrNullIsEmptyString,
+    TrustedHTMLOrString,
 };
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::num::Finite;
@@ -43,7 +42,7 @@ use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::css::cssstylesheet::CSSStyleSheet;
 use crate::dom::css::stylesheetlist::{StyleSheetList, StyleSheetListOwner};
-use crate::dom::customelementregistry::CustomElementRegistry;
+use crate::dom::customelementregistry::{CustomElementRegistry, NullRegistry, RegistryState};
 use crate::dom::document::Document;
 use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::documentorshadowroot::{
@@ -52,14 +51,18 @@ use crate::dom::documentorshadowroot::{
 use crate::dom::element::Element;
 use crate::dom::html::htmlslotelement::HTMLSlotElement;
 use crate::dom::htmldetailselement::DetailsNameGroups;
+use crate::dom::htmlstreamparser::{HTMLStreamParser, StreamPlace};
+use crate::dom::stream::writablestream::WritableStream;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::virtualmethods::{VirtualMethods, vtable_for};
 use crate::dom::node::{
     BindContext, IsShadowTree, Node, NodeDamage, NodeFlags, NodeTraits, UnbindContext,
     VecPreOrderInsertionHelper,
 };
-use crate::dom::sanitizer::Sanitizer;
-use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
+use crate::dom::sanitizer::{HTMLPlace, Sanitizer};
+use crate::dom::trustedtypes::trustedhtmlparseroptions::{
+    UnvettedParserOptions, html_with_options_from_policy,
+};
 use crate::dom::types::EventTarget;
 use crate::dom::window::Window;
 
@@ -78,7 +81,9 @@ pub(crate) enum IsUserAgentWidget {
 pub(crate) struct ShadowRoot {
     /// The [`DocumentFragment`] that this [`ShadowRoot`] inherits from.
     document_fragment: DocumentFragment,
+    /// Sanderling: this holds the registry of custom elements only if it is a scoped one.
     document_or_shadow_root: DocumentOrShadowRoot,
+    null_registry: Cell<NullRegistry>,
     document: Dom<Document>,
     /// List of author styles associated with nodes in this shadow tree.
     #[custom_trace]
@@ -142,6 +147,7 @@ impl ShadowRoot {
         ShadowRoot {
             document_fragment,
             document_or_shadow_root: DocumentOrShadowRoot::new(document.window()),
+            null_registry: Default::default(),
             document: Dom::from_ref(document),
             author_styles: DomRefCell::new(AuthorStyles::new()),
             stylesheet_list: MutNullableDom::new(None),
@@ -197,6 +203,14 @@ impl ShadowRoot {
 
     pub(crate) fn stylesheet_count(&self) -> usize {
         self.author_styles.borrow().stylesheets.len()
+    }
+
+    pub(crate) fn stylesheets_of_elements(&self) -> usize {
+        let stylesheets = &self.author_styles.borrow().stylesheets;
+        (0..stylesheets.len())
+            .filter_map(|index| stylesheets.get(index))
+            .take_while(|sheet| !sheet.owner.is_constructed())
+            .count()
     }
 
     pub(crate) fn stylesheet_at(
@@ -385,13 +399,20 @@ impl ShadowRoot {
         )
     }
 
-    pub(crate) fn custom_element_registry(&self) -> Option<DomRoot<CustomElementRegistry>> {
-        self.document_or_shadow_root.custom_element_registry()
+    pub(crate) fn registry_state(&self) -> RegistryState {
+        RegistryState::from_parts(self.scoped_registry().as_deref(), self.null_registry.get())
     }
 
-    pub(crate) fn set_custom_element_registry(&self, registry: Option<&CustomElementRegistry>) {
+    pub(crate) fn set_registry_state(&self, state: &RegistryState) {
+        let (registry, null) = state.to_parts();
         self.document_or_shadow_root
             .set_custom_element_registry(registry);
+        self.null_registry.set(null);
+    }
+
+    /// The registry of this, if it is a scoped one.
+    pub(crate) fn scoped_registry(&self) -> Option<DomRoot<CustomElementRegistry>> {
+        self.document_or_shadow_root.custom_element_registry()
     }
 }
 
@@ -402,8 +423,12 @@ impl ShadowRootMethods<crate::DomTypeHolder> for ShadowRoot {
     }
 
     /// <https://dom.spec.whatwg.org/#dom-documentorshadowroot-customelementregistry>
-    fn GetCustomElementRegistry(&self) -> Option<DomRoot<CustomElementRegistry>> {
-        self.custom_element_registry()
+    fn GetCustomElementRegistry(
+        &self,
+        cx: &mut JSContext,
+    ) -> Option<DomRoot<CustomElementRegistry>> {
+        self.registry_state()
+            .registry_for_script(cx, &self.upcast::<Node>().owner_doc())
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-document-elementfrompoint>
@@ -529,11 +554,13 @@ impl ShadowRootMethods<crate::DomTypeHolder> for ShadowRoot {
     ) -> ErrorResult {
         // Step 1. Let compliantString be the result of invoking the Get Trusted Type compliant string algorithm
         // with TrustedHTML, this's relevant global object, the given value, "ShadowRoot innerHTML", and "script".
-        let value = TrustedHTML::get_trusted_type_compliant_string(
+        let (value, options) = html_with_options_from_policy(
             cx,
             &self.owner_global(),
             value.convert(),
             "ShadowRoot innerHTML",
+            || self.owner_document().is_html_document(),
+            false,
         )?;
 
         // Step 2. Let context be this's host.
@@ -544,10 +571,15 @@ impl ShadowRootMethods<crate::DomTypeHolder> for ShadowRoot {
         //
         // NOTE: The spec doesn't strictly tell us to bail out here, but
         // we can't continue if parsing failed
-        let frag = context.parse_fragment(value, cx)?;
+        let frag = context.parse_fragment_with_options_for(
+            cx,
+            value,
+            options.as_deref(),
+            &RegistryState::of(self.upcast()),
+        )?;
 
         // Step 4. Replace all with fragment within this.
-        Node::replace_all(cx, Some(frag.upcast()), self.upcast());
+        Node::replace_all(cx, Some(&frag), self.upcast());
         Ok(())
     }
 
@@ -560,47 +592,243 @@ impl ShadowRootMethods<crate::DomTypeHolder> for ShadowRoot {
     fn SetHTMLUnsafe(
         &self,
         cx: &mut JSContext,
-        value: TrustedHTMLOrString,
-        options: &SetHTMLUnsafeOptions,
+        html: TrustedHTMLOrString,
+        options: SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions,
     ) -> ErrorResult {
-        // Step 1. Let compliantHTML be the result of invoking the
-        // Get Trusted Type compliant string algorithm with TrustedHTML,
-        // this's relevant global object, html, "ShadowRoot setHTMLUnsafe", and "script".
-        let compliant_html = TrustedHTML::get_trusted_type_compliant_string(
+        let (html, options) = UnvettedParserOptions::from(options).vet_with_html(
             cx,
             &self.owner_global(),
-            value,
+            html,
             "ShadowRoot setHTMLUnsafe",
         )?;
-
-        // Step 2. Set and filter HTML given this, this's shadow host, compliantHTML, options, and
-        // false.
-        Sanitizer::set_and_filter_html(
+        Sanitizer::filter_and_insert_html(
             cx,
             self.upcast(),
             &self.Host(),
-            compliant_html,
-            options,
+            html,
+            &options,
             false,
-        )?;
-
-        Ok(())
+            HTMLPlace::All,
+        )
     }
 
-    /// <https://wicg.github.io/sanitizer-api/#dom-shadowroot-sethtml>
+    /// <https://html.spec.whatwg.org/multipage/#dom-shadowroot-sethtml>
     fn SetHTML(
         &self,
         cx: &mut JSContext,
         html: DOMString,
         options: &SetHTMLOptions,
     ) -> ErrorResult {
-        // Step 1. Set and filter HTML using this (as target), this (as context element), html,
-        // options, and true.
-        // NOTE: The specification text is incorrect. We should use this's shadow host as context
-        // element.
-        let target = self.upcast::<Node>();
-        let context_element = self.Host();
-        Sanitizer::set_and_filter_html(cx, target, &context_element, html, options, true)
+        Sanitizer::filter_and_insert_html(
+            cx,
+            self.upcast(),
+            &self.Host(),
+            html,
+            &options.into(),
+            true,
+            HTMLPlace::All,
+        )
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-shadowroot-appendhtmlunsafe>
+    fn AppendHTMLUnsafe(
+        &self,
+        cx: &mut JSContext,
+        html: TrustedHTMLOrString,
+        options: SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions,
+    ) -> ErrorResult {
+        let (html, options) = UnvettedParserOptions::from(options).vet_with_html(
+            cx,
+            &self.owner_global(),
+            html,
+            "ShadowRoot appendHTMLUnsafe",
+        )?;
+        Sanitizer::filter_and_insert_html(
+            cx,
+            self.upcast(),
+            &self.Host(),
+            html,
+            &options,
+            false,
+            HTMLPlace::End,
+        )
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-shadowroot-appendhtml>
+    fn AppendHTML(
+        &self,
+        cx: &mut JSContext,
+        html: DOMString,
+        options: &SetHTMLOptions,
+    ) -> ErrorResult {
+        Sanitizer::filter_and_insert_html(
+            cx,
+            self.upcast(),
+            &self.Host(),
+            html,
+            &options.into(),
+            true,
+            HTMLPlace::End,
+        )
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-shadowroot-prependhtmlunsafe>
+    fn PrependHTMLUnsafe(
+        &self,
+        cx: &mut JSContext,
+        html: TrustedHTMLOrString,
+        options: SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions,
+    ) -> ErrorResult {
+        let (html, options) = UnvettedParserOptions::from(options).vet_with_html(
+            cx,
+            &self.owner_global(),
+            html,
+            "ShadowRoot prependHTMLUnsafe",
+        )?;
+        Sanitizer::filter_and_insert_html(
+            cx,
+            self.upcast(),
+            &self.Host(),
+            html,
+            &options,
+            false,
+            HTMLPlace::Start,
+        )
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-shadowroot-prependhtml>
+    fn PrependHTML(
+        &self,
+        cx: &mut JSContext,
+        html: DOMString,
+        options: &SetHTMLOptions,
+    ) -> ErrorResult {
+        Sanitizer::filter_and_insert_html(
+            cx,
+            self.upcast(),
+            &self.Host(),
+            html,
+            &options.into(),
+            true,
+            HTMLPlace::Start,
+        )
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-shadowroot-streamhtmlunsafe>
+    fn StreamHTMLUnsafe(
+        &self,
+        cx: &mut JSContext,
+        options: SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions,
+    ) -> Fallible<DomRoot<WritableStream>> {
+        let (options, _) = UnvettedParserOptions::from(options).vet(
+            cx,
+            &self.owner_global(),
+            "ShadowRoot streamHTMLUnsafe",
+        )?;
+        HTMLStreamParser::start(
+            cx,
+            self.upcast(),
+            &self.Host(),
+            self.upcast(),
+            &options,
+            false,
+            StreamPlace::All,
+        )
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-shadowroot-streamhtml>
+    fn StreamHTML(
+        &self,
+        cx: &mut JSContext,
+        options: &SetHTMLOptions,
+    ) -> Fallible<DomRoot<WritableStream>> {
+        HTMLStreamParser::start(
+            cx,
+            self.upcast(),
+            &self.Host(),
+            self.upcast(),
+            &options.into(),
+            true,
+            StreamPlace::All,
+        )
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-shadowroot-streamappendhtmlunsafe>
+    fn StreamAppendHTMLUnsafe(
+        &self,
+        cx: &mut JSContext,
+        options: SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions,
+    ) -> Fallible<DomRoot<WritableStream>> {
+        let (options, _) = UnvettedParserOptions::from(options).vet(
+            cx,
+            &self.owner_global(),
+            "ShadowRoot streamAppendHTMLUnsafe",
+        )?;
+        HTMLStreamParser::start(
+            cx,
+            self.upcast(),
+            &self.Host(),
+            self.upcast(),
+            &options,
+            false,
+            StreamPlace::End,
+        )
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-shadowroot-streamappendhtml>
+    fn StreamAppendHTML(
+        &self,
+        cx: &mut JSContext,
+        options: &SetHTMLOptions,
+    ) -> Fallible<DomRoot<WritableStream>> {
+        HTMLStreamParser::start(
+            cx,
+            self.upcast(),
+            &self.Host(),
+            self.upcast(),
+            &options.into(),
+            true,
+            StreamPlace::End,
+        )
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-shadowroot-streamprependhtmlunsafe>
+    fn StreamPrependHTMLUnsafe(
+        &self,
+        cx: &mut JSContext,
+        options: SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions,
+    ) -> Fallible<DomRoot<WritableStream>> {
+        let (options, _) = UnvettedParserOptions::from(options).vet(
+            cx,
+            &self.owner_global(),
+            "ShadowRoot streamPrependHTMLUnsafe",
+        )?;
+        HTMLStreamParser::start(
+            cx,
+            self.upcast(),
+            &self.Host(),
+            self.upcast(),
+            &options,
+            false,
+            StreamPlace::Start,
+        )
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-shadowroot-streamprependhtml>
+    fn StreamPrependHTML(
+        &self,
+        cx: &mut JSContext,
+        options: &SetHTMLOptions,
+    ) -> Fallible<DomRoot<WritableStream>> {
+        HTMLStreamParser::start(
+            cx,
+            self.upcast(),
+            &self.Host(),
+            self.upcast(),
+            &options.into(),
+            true,
+            StreamPlace::Start,
+        )
     }
 
     // https://dom.spec.whatwg.org/#dom-shadowroot-onslotchange

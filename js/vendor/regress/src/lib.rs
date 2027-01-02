@@ -143,6 +143,7 @@ The major interpreter is the "classical backtracking" which uses an explicit bac
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![cfg_attr(feature = "pattern", feature(pattern))]
+#![feature(portable_simd)]
 #![warn(clippy::all)]
 #![allow(
     clippy::upper_case_acronyms,

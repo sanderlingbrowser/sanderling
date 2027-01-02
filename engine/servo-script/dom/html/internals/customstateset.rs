@@ -11,10 +11,13 @@ use script_bindings::like::Setlike;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use script_bindings::root::{Dom, DomRoot};
 use script_bindings::str::DOMString;
+use style::selector_parser::Snapshot;
+use style::values::AtomIdent;
 
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::html::htmlelement::HTMLElement;
-use crate::dom::node::{Node, NodeDamage};
+use crate::dom::element::Element;
+use crate::dom::node::NodeTraits;
 use crate::dom::window::Window;
 
 /// <https://html.spec.whatwg.org/multipage/#customstateset>
@@ -43,10 +46,26 @@ impl CustomStateSet {
         self.internal.borrow()
     }
 
-    fn states_did_change(&self, no_gc: &NoGC) {
-        self.owner_element
-            .upcast::<Node>()
-            .dirty(no_gc, NodeDamage::Other);
+    /// Sanderling: only notes the states as they were, as with attributes. Which elements have to
+    /// match selectors again follows from that, and what has to be laid out from their new styles.
+    fn states_will_change(&self, no_gc: &NoGC) {
+        let element = self.owner_element.upcast::<Element>();
+        let document = element.owner_document_unrooted(no_gc);
+        if !element.is_connected() || !document.has_browsing_context() {
+            return;
+        }
+        let mut restyle = document.ensure_pending_restyle(element);
+        restyle
+            .snapshot
+            .get_or_insert_with(Snapshot::new)
+            .custom_states
+            .get_or_insert_with(|| {
+                self.internal
+                    .borrow()
+                    .iter()
+                    .map(|state| AtomIdent::from(&*state.str()))
+                    .collect()
+            });
     }
 }
 
@@ -65,8 +84,10 @@ impl Setlike for CustomStateSet {
 
     #[inline(always)]
     fn add(&self, cx: &mut JSContext, key: Self::Key) {
-        self.internal.add(cx, key);
-        self.states_did_change(cx.no_gc());
+        if !self.internal.borrow().contains(&key) {
+            self.states_will_change(cx.no_gc());
+            self.internal.add(cx, key);
+        }
     }
 
     #[inline(always)]
@@ -76,21 +97,20 @@ impl Setlike for CustomStateSet {
 
     #[inline(always)]
     fn clear(&self, cx: &mut JSContext) {
-        let old_size = self.internal.size(cx);
-        self.internal.clear(cx);
-        if old_size != 0 {
-            self.states_did_change(cx.no_gc());
+        if self.internal.size(cx) != 0 {
+            self.states_will_change(cx.no_gc());
+            self.internal.clear(cx);
         }
     }
 
     #[inline(always)]
     fn delete(&self, cx: &mut JSContext, key: Self::Key) -> bool {
-        if self.internal.delete(cx, key) {
-            self.states_did_change(cx.no_gc());
-            true
-        } else {
-            false
+        if !self.internal.borrow().contains(&key) {
+            return false;
         }
+        self.states_will_change(cx.no_gc());
+        // The order is what a script goes through, so the others keep their places.
+        self.internal.borrow_mut().shift_remove(&key)
     }
 }
 

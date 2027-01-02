@@ -5,8 +5,10 @@
 use std::cell::Cell;
 
 use dom_struct::dom_struct;
-use html5ever::local_name;
+use html5ever::{LocalName, local_name};
 use js::context::{JSContext, NoGC};
+use js::rust::{HandleValue, MutableHandleValue};
+use layout_api::AccessibilityDamage;
 use script_bindings::cell::DomRefCell;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
@@ -21,6 +23,10 @@ use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom, ToLayoutOptional};
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::element::Element;
+use crate::dom::element::aria::{
+    AriaReferences, aria_element_lists, aria_string_attributes, array_of_elements,
+    elements_from_value,
+};
 use crate::dom::file::File;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlformelement::{
@@ -82,6 +88,12 @@ pub(crate) struct ElementInternals {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-elementinternals-states>
     states: MutNullableDom<CustomStateSet>,
+
+    /// Sanderling: what the element is for screen readers, unless its attributes say otherwise.
+    /// <https://w3c.github.io/aria/#ARIAMixin>
+    #[no_trace]
+    aria_defaults: DomRefCell<Vec<(LocalName, String)>>,
+    aria_references: DomRefCell<AriaReferences>,
 }
 
 impl ElementInternals {
@@ -99,6 +111,8 @@ impl ElementInternals {
             form_owner: MutNullableDom::new(None),
             labels_node_list: MutNullableDom::new(None),
             states: MutNullableDom::new(None),
+            aria_defaults: Default::default(),
+            aria_references: Default::default(),
         }
     }
 
@@ -203,6 +217,72 @@ impl ElementInternals {
             !self.satisfies_constraints()
     }
 
+    #[expect(unsafe_code)]
+    pub(crate) fn aria_default_for_layout(&self, name: &LocalName) -> Option<&str> {
+        unsafe { self.aria_defaults.borrow_for_layout() }
+            .iter()
+            .find(|(other, _)| other == name)
+            .map(|(_, value)| &**value)
+    }
+
+    #[expect(unsafe_code)]
+    pub(crate) fn aria_references_for_layout(&self) -> Option<&AriaReferences> {
+        Some(unsafe { self.aria_references.borrow_for_layout() })
+    }
+
+    fn aria_default(&self, name: &LocalName) -> Option<DOMString> {
+        self.aria_defaults
+            .borrow()
+            .iter()
+            .find(|(other, _)| other == name)
+            .map(|(_, value)| DOMString::from(&**value))
+    }
+
+    fn set_aria_default(&self, cx: &JSContext, name: LocalName, value: Option<DOMString>) {
+        let mut defaults = self.aria_defaults.borrow_mut();
+        defaults.retain(|(other, _)| *other != name);
+        if let Some(value) = value {
+            defaults.push((name, value.to_string()));
+        }
+        drop(defaults);
+        self.note_aria_change(cx);
+    }
+
+    fn note_aria_change(&self, cx: &JSContext) {
+        self.target_element
+            .upcast::<Node>()
+            .add_pending_accessibility_damage(cx.no_gc(), AccessibilityDamage::Node);
+    }
+
+    fn aria_elements(&self, cx: &mut JSContext, name: &LocalName, result: MutableHandleValue) {
+        let elements: Option<Vec<DomRoot<Element>>> = self
+            .aria_references
+            .borrow()
+            .given(name)
+            .map(|elements| elements.iter().map(|element| element.as_rooted()).collect());
+        array_of_elements(
+            cx,
+            elements,
+            result,
+            |cx, show| show(&mut self.aria_references.safe_borrow_mut(cx.no_gc())),
+            name,
+        );
+    }
+
+    fn set_aria_elements(
+        &self,
+        cx: &mut JSContext,
+        name: &LocalName,
+        value: HandleValue,
+    ) -> ErrorResult {
+        let elements = elements_from_value(cx, value)?;
+        self.aria_references
+            .safe_borrow_mut(cx.no_gc())
+            .give(name, elements.as_deref());
+        self.note_aria_change(cx);
+        Ok(())
+    }
+
     pub(crate) fn custom_states_for_layout<'a>(&'a self) -> Option<LayoutDom<'a, CustomStateSet>> {
         #[expect(unsafe_code)]
         unsafe {
@@ -211,7 +291,59 @@ impl ElementInternals {
     }
 }
 
+macro_rules! reflect_aria_defaults {
+    ($($get:ident $set:ident $name:tt,)*) => {
+        $(
+            fn $get(&self) -> Option<DOMString> {
+                self.aria_default(&local_name!($name))
+            }
+
+            fn $set(&self, cx: &mut JSContext, value: Option<DOMString>) {
+                self.set_aria_default(cx, local_name!($name), value)
+            }
+        )*
+    };
+}
+
+macro_rules! reflect_element_lists {
+    ($($get:ident $set:ident $name:tt,)*) => {
+        $(
+            fn $get(&self, cx: &mut JSContext, result: MutableHandleValue) {
+                self.aria_elements(cx, &local_name!($name), result)
+            }
+
+            fn $set(&self, cx: &mut JSContext, value: HandleValue) -> ErrorResult {
+                self.set_aria_elements(cx, &local_name!($name), value)
+            }
+        )*
+    };
+}
+
 impl ElementInternalsMethods<crate::DomTypeHolder> for ElementInternals {
+    aria_string_attributes!(reflect_aria_defaults);
+    aria_element_lists!(reflect_element_lists);
+
+    /// <https://w3c.github.io/aria/#dom-ariamixin-ariaactivedescendantelement>
+    fn GetAriaActiveDescendantElement(&self) -> Option<DomRoot<Element>> {
+        self.aria_references
+            .borrow()
+            .given(&local_name!("aria-activedescendant"))?
+            .first()
+            .map(|element| element.as_rooted())
+    }
+
+    /// <https://w3c.github.io/aria/#dom-ariamixin-ariaactivedescendantelement>
+    fn SetAriaActiveDescendantElement(&self, cx: &mut JSContext, value: Option<&Element>) {
+        let value = value.map(|element| [DomRoot::from_ref(element)]);
+        self.aria_references
+            .safe_borrow_mut(cx.no_gc())
+            .give(
+                &local_name!("aria-activedescendant"),
+                value.as_ref().map(|value| &value[..]),
+            );
+        self.note_aria_change(cx);
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-elementinternals-shadowroot>
     fn GetShadowRoot(&self) -> Option<DomRoot<ShadowRoot>> {
         // Step 1. Let target be this's target element.
@@ -289,7 +421,16 @@ impl ElementInternalsMethods<crate::DomTypeHolder> for ElementInternals {
         if bits.is_empty() {
             self.set_validation_message(DOMString::new());
         } else {
-            self.set_validation_message(message.unwrap_or_default());
+            // Sanderling: with the line breaks of all systems made the same.
+            let message = message.unwrap_or_default();
+            let has_other_breaks = message.str().contains('\r');
+            let message = if has_other_breaks {
+                let text = message.str().replace("\r\n", "\n").replace('\r', "\n");
+                DOMString::from(text)
+            } else {
+                message
+            };
+            self.set_validation_message(message);
         }
 
         // Step 6: If element's customError validity flag is true, then set element's custom validity error

@@ -16,6 +16,7 @@ use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::characterdata::CharacterData;
 use crate::dom::clipboard::clean_html::BLOCKS;
+use crate::dom::customelementregistry::RegistryState;
 use crate::dom::document::Document;
 use crate::dom::element::Element;
 use crate::dom::execcommand::commands::insertparagraph::execute_insert_paragraph_command;
@@ -376,7 +377,8 @@ fn paste(cx: &mut JSContext, document: &Document, selection: &Selection, html: D
     // What the page itself has around it changes nothing about how this is read.
     let context = document.create_element(cx, "div");
     let nodes: Vec<DomRoot<Node>> =
-        ServoParser::parse_html_fragment(cx, &context, html, false).collect();
+        ServoParser::parse_html_fragment(cx, &context, html, false, &RegistryState::OfDocument)
+            .collect();
     let fragment = document.CreateDocumentFragment(cx);
     let fragment = fragment.upcast::<Node>();
     for node in &nodes {

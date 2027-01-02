@@ -45,6 +45,24 @@ const KEEP_FOR: Duration = Duration::from_secs(30);
 /// to open pages, or the user only points at them.
 const WASTED_LIMIT: u32 = 6;
 
+/// How many clicks of a site's links may bring no page, until no more are prepared there.
+const SWAPS_LIMIT: u32 = 2;
+
+/// Whether the address only names a page. Parameters can ask for something to be done, except for
+/// those that only say where the link was.
+pub fn is_plain(url: &Url) -> bool {
+    let says_where = |name: &str| {
+        const NAMES: [&str; 6] = ["ref", "ref_src", "from", "source", "src", "rw_from"];
+        NAMES.contains(&name) || name.starts_with("utm_")
+    };
+    let is_word = |value: &str| {
+        value.len() <= 40 && value.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    };
+    url.username().is_empty()
+        && url.query_pairs().count() <= 8
+        && url.query_pairs().all(|(name, value)| says_where(&name) && is_word(&value))
+}
+
 /// Whether a test wants it, which also hears what happens.
 pub fn is_tested() -> bool {
     std::env::var_os("SANDERLING_TEST_NEXT_PAGE").is_some()
@@ -65,6 +83,13 @@ pub struct NextPage {
     from: RefCell<Option<Url>>,
     page: RefCell<Option<Page>>,
     wasted: Cell<u32>,
+    /// Where the mouse was last, and whether it has moved since the page that shows was opened. One
+    /// that still rests where a link was clicked says nothing about the link that is there now.
+    place: Cell<(f32, f32)>,
+    has_moved: Cell<bool>,
+    /// Sites whose links were clicked without another page coming, as they only change the one that
+    /// shows, and how often in a row.
+    swapping: RefCell<Vec<(url::Origin, u32)>>,
     /// Links that led to something else than a page that can be prepared.
     no_pages: RefCell<Vec<Url>>,
     /// For tests and measurements.
@@ -80,6 +105,8 @@ pub struct Page {
     since: Instant,
     /// When the link was clicked, if it was.
     clicked_at: Option<Instant>,
+    /// Whether the button went up over the link. The click follows, unless the page takes it.
+    is_released: bool,
 }
 
 impl NextPage {
@@ -94,6 +121,9 @@ impl NextPage {
             from: RefCell::default(),
             page: RefCell::default(),
             wasted: Cell::default(),
+            place: Cell::default(),
+            has_moved: Cell::default(),
+            swapping: RefCell::default(),
             no_pages: RefCell::default(),
             is_told: is_tested(),
         }
@@ -105,6 +135,9 @@ impl NextPage {
 
     /// The mouse has moved over the page, to this place in its pixels.
     pub fn moved(&self, x: f32, y: f32) {
+        if self.place.replace((x, y)) != (x, y) {
+            self.has_moved.set(true);
+        }
         let now = self.time(Instant::now());
         self.hand.borrow_mut().moved(now, x, y);
     }
@@ -120,6 +153,7 @@ impl NextPage {
         if *self.from.borrow() != from {
             self.visits.borrow_mut().clear();
             self.no_pages.borrow_mut().clear();
+            self.has_moved.set(false);
             self.from.replace(from);
         }
         self.hand.borrow_mut().over(self.time(now), link.is_some());
@@ -141,6 +175,8 @@ impl NextPage {
         }
         let (link, _) = self.link.borrow().clone()?;
         if self.wasted.get() >= WASTED_LIMIT
+            || !self.has_moved.get()
+            || self.only_swaps(&link)
             || self.no_pages.borrow().contains(&link)
             || (self.page.borrow().as_ref())
                 .is_some_and(|page| page.url == link || page.clicked_at.is_some())
@@ -186,12 +222,38 @@ impl NextPage {
             keeper,
             since: Instant::now(),
             clicked_at: None,
+            is_released: false,
         };
         self.tell("prepares", &page);
         let before = self.page.replace(Some(page))?;
-        self.wasted.set(self.wasted.get() + 1);
-        self.tell("drops", &before);
+        self.dropped(&before);
         Some(before.webview)
+    }
+
+    /// The left button went up over the page.
+    pub fn released(&self) {
+        let link = self.link.borrow();
+        if let Some(page) = self.page.borrow_mut().as_mut() {
+            page.is_released |= link.as_ref().is_some_and(|(link, _)| *link == page.url);
+        }
+    }
+
+    fn only_swaps(&self, link: &Url) -> bool {
+        let swapping = self.swapping.borrow();
+        swapping.iter().any(|(site, times)| *site == link.origin() && *times >= SWAPS_LIMIT)
+    }
+
+    fn dropped(&self, page: &Page) {
+        self.wasted.set(self.wasted.get() + 1);
+        self.tell("drops", page);
+        if page.is_released && page.clicked_at.is_none() {
+            let mut swapping = self.swapping.borrow_mut();
+            let site = page.url.origin();
+            match swapping.iter_mut().find(|(known, _)| *known == site) {
+                Some((_, times)) => *times += 1,
+                None => swapping.push((site, 1)),
+            }
+        }
     }
 
     /// The user has clicked a link. Returns whether there is a page for it, which the next
@@ -215,6 +277,7 @@ impl NextPage {
         })?;
         self.wasted.set(0);
         self.link.take();
+        self.swapping.borrow_mut().retain(|(site, _)| *site != page.url.origin());
         self.tell(if page.is_lost() { "fails" } else { "shows" }, &page);
         Some(page)
     }
@@ -233,8 +296,7 @@ impl NextPage {
         if page.is_lost() {
             self.no_pages.borrow_mut().push(page.url.clone());
         }
-        self.wasted.set(self.wasted.get() + 1);
-        self.tell("drops", &page);
+        self.dropped(&page);
         Some(page.webview)
     }
 
@@ -310,5 +372,23 @@ impl WebViewDelegate for Keeper {
 
     fn handle_world_document_closed(&self, _: WebView, document: WorldDocumentId) {
         self.extensions.document_closed(document);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_plain_addresses_are_prepared() {
+        let is_plain = |rest: &str| is_plain(&Url::parse(&format!("https://a.example/{rest}")).unwrap());
+        assert!(is_plain("article/some-news"));
+        assert!(is_plain("article/some-news?rw_from=featured"));
+        assert!(is_plain("article?utm_source=home&utm_medium=top#part"));
+        assert!(!is_plain("article?id=1"));
+        assert!(!is_plain("article?utm_source=home&action=delete"));
+        assert!(!is_plain("article?from=https://b.example/"));
+        assert!(!is_plain("article?token"));
+        assert!(!is_plain("account?transfer_from=1"));
     }
 }

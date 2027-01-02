@@ -89,6 +89,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         // Colored edges come and go with what is behind a text, and two pages that should look
         // the same would not. Other browsers are tested without them too.
         gfx_subpixel_text_antialiasing_enabled: false,
+        // As in the browser. It costs nothing until a test asks for the role of an element.
+        accessibility_enabled: true,
         ..sanderling::engine::preferences(true)
     };
     for name in switched_on {

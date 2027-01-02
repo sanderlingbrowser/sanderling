@@ -81,7 +81,7 @@ pub fn parse_property_block(
     // https://drafts.css-houdini.org/css-properties-values-api-1/#the-syntax-descriptor
     let syntax = descriptors
         .syntax
-        .get_or_insert_with(SyntaxDescriptor::universal)
+        .get_or_insert_with(|| SyntaxDescriptor::universal().with_string())
         .clone();
     descriptors.inherits.get_or_insert(Inherits::True);
 
@@ -107,6 +107,66 @@ pub fn parse_property_block(
     })
 }
 
+/// Sanderling: parses what is after the name in `@property --name <length>: 10px;`.
+/// https://drafts.css-houdini.org/css-properties-values-api-1/#shorthand
+pub fn parse_property_statement(
+    context: &ParserContext,
+    input: &mut Parser,
+    name: PropertyRuleName,
+) -> Result<PropertyRegistration, ParseError> {
+    let location = input.current_source_location();
+    let invalid = || ParseError::from_basic_kind(BasicParseErrorKind::AtRuleBodyInvalid);
+    let syntax = if input.try_parse(|i| i.expect_function_matching("type")).is_ok() {
+        input.parse_nested_block(|i| {
+            if i.try_parse(|i| i.expect_string().map(|_| ())).is_ok() {
+                return Err(invalid());
+            }
+            let syntax = SyntaxDescriptor::from_css_parser(i)?;
+            i.expect_exhausted()?;
+            Ok(syntax)
+        })?
+    } else if input.try_parse(|i| i.expect_delim('<')).is_ok() {
+        // One type alone needs no `type()`.
+        let data_type = input.expect_ident_cloned()?;
+        input.expect_delim('>')?;
+        let mut text = format!("<{}>", &*data_type);
+        for multiplier in ['+', '#'] {
+            if input.try_parse(|i| i.expect_delim(multiplier)).is_ok() {
+                text.push(multiplier);
+                break;
+            }
+        }
+        SyntaxDescriptor::from_str(&text, /* save_specified = */ false)
+            .map_err(|error| ParseError::custom(StyleParseErrorKind::PropertySyntaxField(error)))?
+    } else {
+        SyntaxDescriptor::universal()
+    };
+    let initial_value = if input.try_parse(|i| i.expect_colon()).is_ok() {
+        input.skip_whitespace();
+        Some(Arc::new(SpecifiedValue::parse(context, input)?))
+    } else {
+        None
+    };
+    input.expect_exhausted()?;
+    if initial_value.is_some()
+        && PropertyRegistration::validate_initial_value(
+            PropertyIdRef::from(&name.0),
+            &syntax,
+            initial_value.as_deref(),
+        )
+        .is_err()
+    {
+        return Err(invalid());
+    }
+    Ok(PropertyRegistration::of_statement(
+        name,
+        syntax,
+        initial_value,
+        context,
+        location,
+    ))
+}
+
 /// Errors that can happen when registering a property.
 #[allow(missing_docs)]
 pub enum PropertyRegistrationError {
@@ -116,6 +176,26 @@ pub enum PropertyRegistrationError {
 }
 
 impl PropertyRegistration {
+    /// Sanderling: what a rule without a block registers.
+    pub fn of_statement(
+        name: PropertyRuleName,
+        syntax: SyntaxDescriptor,
+        initial_value: Option<InitialValue>,
+        context: &ParserContext,
+        source_location: SourceLocation,
+    ) -> Self {
+        Self {
+            name,
+            descriptors: Descriptors {
+                syntax: Some(syntax.with_string()),
+                inherits: Some(Inherits::True),
+                initial_value,
+            },
+            url_data: context.url_data.clone(),
+            source_location,
+        }
+    }
+
     /// Measure heap usage.
     pub fn size_of(&self, _: &SharedRwLockReadGuard, ops: &mut MallocSizeOfOps) -> usize {
         MallocSizeOf::size_of(self, ops)

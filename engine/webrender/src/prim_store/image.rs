@@ -427,8 +427,9 @@ impl ImageData {
                     stride,
                 );
 
+                let mut tiles_left = image_tiling::tiles_left(frame_state.rg_builder.task_count());
                 let tiles_open = scratch.frame.visible_image_tiles.open_range();
-                for image_tiling::Repetition { origin, edge_flags } in repetitions {
+                'repetitions: for image_tiling::Repetition { origin, edge_flags } in repetitions {
                     let edge_flags = base_edge_flags | edge_flags;
 
                     let layout_image_rect = LayoutRect::from_origin_and_size(
@@ -444,6 +445,11 @@ impl ImageData {
                     );
 
                     for tile in tiles {
+                        if tiles_left == 0 {
+                            break 'repetitions;
+                        }
+                        tiles_left -= 1;
+
                         let request = request.with_tile(tile.offset);
                         let size = frame_state.resource_cache.request_image(
                             request,
@@ -654,7 +660,8 @@ pub fn prepare_image_quads(
 
             let base_edge_flags = edge_flags_for_tile_spacing(&image_data.tile_spacing);
 
-            for image_tiling::Repetition { origin, edge_flags } in repetitions {
+            let mut tiles_left = image_tiling::tiles_left(frame_state.rg_builder.task_count());
+            'repetitions: for image_tiling::Repetition { origin, edge_flags } in repetitions {
                 let rep_edge_flags = base_edge_flags & edge_flags;
 
                 let layout_image_rect = LayoutRect::from_origin_and_size(
@@ -670,6 +677,11 @@ pub fn prepare_image_quads(
                 );
 
                 for tile in tiles {
+                    if tiles_left == 0 {
+                        break 'repetitions;
+                    }
+                    tiles_left -= 1;
+
                     let request = request.with_tile(tile.offset);
                     let size = frame_state.resource_cache.request_image(
                         request,

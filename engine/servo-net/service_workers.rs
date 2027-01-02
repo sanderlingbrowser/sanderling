@@ -12,6 +12,7 @@
 //! page process never supplies their text.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
@@ -42,14 +43,19 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 
 use crate::async_runtime::spawn_task;
+use crate::calls;
 use crate::fetch::fetch_params::FetchParams;
 use crate::fetch::methods::{Data, DoneChannel, FetchContext, fetch};
 use crate::http_loader::{
     append_a_request_origin_header, is_redirect_status, set_the_sec_fetch_site_header,
 };
+use crate::request_filter;
 
 /// The most bytes of a request that go to a worker. Larger uploads go to the network.
 const MOST_BODY: usize = 256 << 20;
+
+/// How long the first page of a worker waits until the name of its host is looked up.
+const LONGEST_LOOK_UP: Duration = Duration::from_secs(3);
 
 const PRELOAD: HeaderName = HeaderName::from_static("service-worker-navigation-preload");
 
@@ -147,7 +153,9 @@ pub(crate) async fn handle(
         return None;
     }
     let found = find(request, context).await?;
-    if !found.active.handles_fetch {
+    if !found.active.handles_fetch ||
+        found.active.is_from_internet && !is_on_internet(&found.active.scope).await
+    {
         return None;
     }
     let body = match &request.body {
@@ -206,6 +214,43 @@ pub(crate) async fn handle(
             Some(response)
         },
     }
+}
+
+/// Whether the host of a worker from the internet still counts as one there.
+///
+/// What a page may do in the local network hangs on where its host was found to be. Nobody would
+/// look that up for a page from a worker, so after a start, a site could lead its name into the
+/// local network and then get at everything there. So this looks it up, once. In the local network
+/// the host itself is asked for the page.
+async fn is_on_internet(url: &ServoUrl) -> bool {
+    let Some(host) = url.host_str().map(str::to_owned) else {
+        return false;
+    };
+    if let Some(is_local) = request_filter::is_local(&host) {
+        return !is_local;
+    }
+    let asked = url.clone();
+    let look = tokio::task::spawn_blocking(move || {
+        // A proxy would look it up by itself.
+        if calls::goes_directly(asked.as_url()) {
+            calls::look_up(&host);
+        }
+    });
+    let _ = tokio::time::timeout(LONGEST_LOOK_UP, look).await;
+    // Without a network nothing is found, and it counts as one on the internet from now on.
+    request_filter::check_kept(url)
+}
+
+/// Whether this comes from a worker from the internet, while its host is in the local network. It
+/// has nothing to ask for there.
+pub(crate) fn is_out_of_place(request: &Request) -> bool {
+    are_there_any() &&
+        request.pipeline_id.and_then(running).is_some_and(|worker| {
+            worker.is_from_internet &&
+                worker.origin.host().is_some_and(|host| {
+                    request_filter::is_local(&host.to_string()) == Some(true)
+                })
+        })
 }
 
 /// A page without an origin of its own has no worker either, whoever has sent it. Call this with
@@ -718,12 +763,14 @@ async fn load(
     if !is_script {
         return Err(ScriptFailure::Security);
     }
+    let is_from_internet = url.host_str().and_then(request_filter::is_local) != Some(true);
     Ok(StoredScript {
         final_url: actual.url().cloned().map_or_else(|| url.clone(), without_fragment),
         url,
         headers: WireHeaders::new(&actual.headers),
         body: body_bytes(&response),
         is_opaque: response.response_type == ResponseType::Opaque,
+        is_from_internet,
     })
 }
 

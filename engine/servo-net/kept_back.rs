@@ -186,7 +186,17 @@ fn look(kind: Kind, start: &[u8]) -> Result<bool, usize> {
         // Scripts can have these comments too.
         while let Some(comment) = rest.strip_prefix(b"<!--") {
             let end = comment.windows(3).position(|bytes| bytes == b"-->");
-            rest = skip_space(&comment[end.ok_or(LOOK_BEHIND_COMMENT)? + 3..]);
+            let behind = &comment[end.ok_or(LOOK_BEHIND_COMMENT)? + 3..];
+            rest = skip_space(behind);
+            // In a script, what follows on the same line belongs to the comment. Some scripts are a
+            // page too that way. Chromium lets these pass as well.
+            if rest.starts_with(b"<") && !rest.starts_with(b"<!--") {
+                let line = behind.iter().position(|byte| matches!(byte, b'\n' | b'\r'));
+                rest = skip_space(line.map_or(&[][..], |line| &behind[line..]));
+                if rest.is_empty() {
+                    return Ok(true);
+                }
+            }
         }
         if b"<!--".starts_with(rest) {
             is_too_short = true;
@@ -306,6 +316,9 @@ mod tests {
         for (kind, body) in [
             (Kind::Html, &b"<!DOCTYPE html><title>Mail</title>"[..]),
             (Kind::Html, b"\xEF\xBB\xBF \n<!-- a --> <!-- b -->\n<p>Mail"),
+            (Kind::Html, b"<!-- a --><!DOCTYPE html><title>Mail</title>"),
+            (Kind::Html, b"<!-- a --><html>Mail\n"),
+            (Kind::Html, b"<!-- a --><html>\n<title>Mail</title>"),
             (Kind::Html, b"\xFF\xFE<\0h\0t\0m\0l\0"),
             (Kind::Html, b")]}'\n[1]"),
             (Kind::Xml, b"<?xml version=\"1.0\"?><feed/>"),
@@ -331,6 +344,8 @@ mod tests {
             (Kind::Html, &b"globalThis.ran = true;"[..]),
             (Kind::Html, b"<!-- a\nran = 1;\n//-->"),
             (Kind::Html, b"<!-- a\n// -->\nran = 1;"),
+            (Kind::Html, b"<!-- a --> <script>\n//<![CDATA[\nran = 1;\n//]]>--></script>"),
+            (Kind::Html, b"<!--/*--><html><script><!--//*/\n\nran = 1;\n//--></script></html>"),
             (Kind::Text, b"{ let a = 1; }"),
             (Kind::Text, b"[1, 2].forEach(run);"),
             (Kind::Text, b"body { color: red }"),

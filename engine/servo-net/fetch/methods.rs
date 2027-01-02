@@ -28,7 +28,7 @@ use net_traits::request::{
     CredentialsMode, Destination, Initiator,
     InsecureRequestsPolicy, InternalRequest, Origin, ParserMetadata, RedirectMode, Referrer,
     Request, RequestBody, RequestId, RequestMode, ResponseTainting, UpgradeInsecureNavigations,
-    is_cors_safelisted_method, is_cors_safelisted_request_header,
+    get_cors_unsafe_header_names, is_cors_safelisted_method,
 };
 use net_traits::response::{CacheState, RedirectTaint, Response, ResponseBody, ResponseType, TerminationReason};
 use net_traits::{
@@ -70,6 +70,7 @@ use crate::http_loader::{
 use crate::outside_links;
 use crate::protocols::{ProtocolRegistry, is_url_potentially_trustworthy};
 use crate::request_filter::{self, Action, Stage, Verdict};
+use crate::service_workers;
 use crate::written_pages;
 use crate::request_interceptor::RequestInterceptor;
 use crate::subresource_integrity::is_response_integrity_valid;
@@ -835,7 +836,12 @@ pub async fn main_fetch(
 
     // Sanderling: this takes the place of the request interceptor, for which each request had to wait
     // until the embedder's main thread had time.
-    let verdict = if response.is_none() {
+    let verdict = if response.is_none() && service_workers::is_out_of_place(request) {
+        Verdict {
+            action: Action::Block,
+            ..Verdict::default()
+        }
+    } else if response.is_none() {
         request_filter::check(request)
     } else {
         Verdict::default()
@@ -1020,9 +1026,7 @@ pub async fn main_fetch(
             } else if request.use_cors_preflight ||
                 (request.unsafe_request &&
                     (!is_cors_safelisted_method(&request.method) ||
-                        request.headers.iter().any(|(name, value)| {
-                            !is_cors_safelisted_request_header(&name, &value)
-                        })))
+                        !get_cors_unsafe_header_names(&request.headers).is_empty()))
             {
                 // Substep 1. Set request’s response tainting to "cors".
                 request.response_tainting = ResponseTainting::CorsTainting;

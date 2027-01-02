@@ -30,6 +30,7 @@ interface HTMLElement : Element {
   [CEReactions] attribute DOMString autocapitalize;
   [CEReactions] attribute boolean autocorrect;
   [CEReactions] attribute DOMString enterKeyHint;
+  [CEReactions] attribute DOMString htmlCustomElementRegistry;
 
   [CEReactions] attribute [LegacyNullToEmptyString] DOMString innerText;
   [CEReactions, Throws] attribute [LegacyNullToEmptyString] DOMString outerText;

@@ -238,6 +238,7 @@ pub(crate) fn default_system_generic_font_family(
         GenericFontFamily::Cursive => "Apple Chancery",
         GenericFontFamily::Fantasy => "Papyrus",
         GenericFontFamily::SystemUi => "Helvetica",
+        GenericFontFamily::Math => "STIX Two Math",
     }
     .into()
 }

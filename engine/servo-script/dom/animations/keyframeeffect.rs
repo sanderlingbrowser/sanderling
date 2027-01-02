@@ -24,6 +24,7 @@ use rustc_hash::FxHashMap;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::KeyframeEffectBinding::{
     BaseKeyframe, CompositeOperation, CompositeOperationOrAuto,
+    IterationCompositeOperation,
 };
 use script_bindings::codegen::GenericBindings::AnimationEffectBinding::OptionalEffectTiming;
 use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
@@ -94,6 +95,9 @@ pub(crate) struct KeyframeEffect {
 
     composite: Cell<CompositeOperation>,
 
+    /// <https://drafts.csswg.org/web-animations-1/#iteration-composite-operation>
+    iteration_composite: Cell<IterationCompositeOperation>,
+
     /// <https://drafts.csswg.org/web-animations-1/#keyframe>
     keyframes: DomRefCell<Vec<Keyframe>>,
 
@@ -109,6 +113,7 @@ impl KeyframeEffect {
             target_element: Default::default(),
             pseudo_element: Default::default(),
             composite: Cell::new(CompositeOperation::Replace),
+            iteration_composite: Cell::new(IterationCompositeOperation::Replace),
             keyframes: Default::default(),
             named_offsets: Default::default(),
         }
@@ -197,6 +202,11 @@ impl KeyframeEffect {
             CompositeOperation::Add => AnimationComposition::Add,
             CompositeOperation::Accumulate => AnimationComposition::Accumulate,
         }
+    }
+
+    /// Whether each iteration builds on the one before.
+    pub(crate) fn iterations_accumulate(&self) -> bool {
+        self.iteration_composite.get() == IterationCompositeOperation::Accumulate
     }
 
     /// The names of the properties in the keyframes, as stylesheets write them.
@@ -372,6 +382,7 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
                     let pseudo_element = match &*name.str() {
                         "::before" | ":before" => PseudoElement::Before,
                         "::after" | ":after" => PseudoElement::After,
+                        "::backdrop" => PseudoElement::Backdrop,
                         name => name
                             .strip_prefix("::")
                             .and_then(PseudoElement::parse_transition_part)
@@ -382,6 +393,7 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
                 // Step 6. If options is a KeyframeEffectOptions object, assign the composite property of
                 // effect to the corresponding value from options.
                 effect.composite.set(options.composite);
+                effect.iteration_composite.set(options.iterationComposite);
                 let timing = &options.parent;
                 OptionalEffectTiming {
                     delay: Some(timing.delay),
@@ -417,7 +429,7 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
         // If that procedure causes an exception to be thrown, propagate the exception and abort this procedure.
         effect
             .upcast::<AnimationEffect>()
-            .update_the_timing_properties(&timing)?;
+            .update_the_timing_properties(cx, &timing)?;
 
         // Step 7. Initialize the set of keyframes by performing the procedure defined for setKeyframes()
         // passing keyframes as the input.
@@ -453,6 +465,17 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
     /// <https://drafts.csswg.org/web-animations-1/#dom-keyframeeffect-composite>
     fn SetComposite(&self, cx: &mut JSContext, composite: CompositeOperation) {
         self.composite.set(composite);
+        self.changed(cx);
+    }
+
+    /// <https://drafts.csswg.org/web-animations-2/#dom-keyframeeffect-iterationcomposite>
+    fn IterationComposite(&self) -> IterationCompositeOperation {
+        self.iteration_composite.get()
+    }
+
+    /// <https://drafts.csswg.org/web-animations-2/#dom-keyframeeffect-iterationcomposite>
+    fn SetIterationComposite(&self, cx: &mut JSContext, composite: IterationCompositeOperation) {
+        self.iteration_composite.set(composite);
         self.changed(cx);
     }
 

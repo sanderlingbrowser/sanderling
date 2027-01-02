@@ -16,7 +16,7 @@ use std::sync::atomic::Ordering;
 
 use background_hang_monitor_api::{BackgroundHangMonitorControlMsg, HangAlert};
 #[cfg(feature = "multiprocess")]
-use embedder_traits::{HAS_PUSH, IS_AUTOMATED, REDUCES_MOTION, SKIPS_ANIMATIONS};
+use embedder_traits::{HAS_PUSH, IS_AUTOMATED, REDUCES_MOTION, SKIPS_ANIMATIONS, TOUCH_POINTS};
 use embedder_traits::ScriptToEmbedderChan;
 use embedder_traits::{debugging, remote_page_filter};
 #[cfg(feature = "multiprocess")]
@@ -262,6 +262,7 @@ impl EventLoop {
                 style_settings: StyleSettings::current(),
                 is_automated: IS_AUTOMATED.load(Ordering::Relaxed),
                 reduces_motion: REDUCES_MOTION.load(Ordering::Relaxed),
+                touch_points: TOUCH_POINTS.load(Ordering::Relaxed),
                 skips_animations: SKIPS_ANIMATIONS.load(Ordering::Relaxed),
                 has_push: HAS_PUSH.load(Ordering::Relaxed),
                 broken_image_icon_data: constellation.broken_image_icon_data.clone(),
@@ -530,6 +531,8 @@ pub struct NewScriptEventLoopProcessInfo {
     pub is_automated: bool,
     /// Sanderling: [`REDUCES_MOTION`] in the browser.
     pub reduces_motion: bool,
+    /// Sanderling: [`TOUCH_POINTS`] in the browser.
+    pub touch_points: u8,
     /// The broken image icon data that is used to create an image to show in place of broken images.
     pub broken_image_icon_data: ResourceBytes,
     /// Sanderling: the process has no decoders and no device for sound.

@@ -333,6 +333,8 @@ pub struct StoredScript {
     pub body: Vec<u8>,
     /// Whether the worker may read it, or is from another origin that has not agreed.
     pub is_opaque: bool,
+    /// Whether its host was not in the local network when it came.
+    pub is_from_internet: bool,
 }
 
 /// What the browser wants to know from the network code about a worker's script.
@@ -412,6 +414,8 @@ pub struct Running {
     pub scripts: Arc<Mutex<Scripts>>,
     /// Whether imported scripts may come from the HTTP cache.
     pub may_be_cached: bool,
+    /// See [`StoredScript::is_from_internet`].
+    pub is_from_internet: bool,
 }
 
 /// A registration that has an active worker.
@@ -422,6 +426,8 @@ pub struct Active {
     pub scope: ServoUrl,
     /// Whether it listens for requests. If not, these go to the network as if it weren't there.
     pub handles_fetch: bool,
+    /// See [`StoredScript::is_from_internet`].
+    pub is_from_internet: bool,
     /// The value of `Service-Worker-Navigation-Preload`, if the worker wants pages to be asked for
     /// at the same time.
     pub preload: Option<Vec<u8>>,
@@ -687,6 +693,7 @@ mod tests {
             worker: ServiceWorkerId::new(),
             scope: url(scope),
             handles_fetch: true,
+            is_from_internet: true,
             preload: None,
         };
         servo_base::id::PipelineNamespace::install(servo_base::id::PipelineNamespaceId(1));

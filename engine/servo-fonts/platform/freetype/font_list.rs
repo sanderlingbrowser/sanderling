@@ -141,11 +141,34 @@ pub fn fallback_font_families(options: FallbackFontSelectionOptions) -> Vec<&'st
     families
 }
 
+const MATH_FAMILIES: [&str; 10] = [
+    "Latin Modern Math",
+    "STIX Two Math",
+    "XITS Math",
+    "STIX Math",
+    "Libertinus Math",
+    "Cambria Math",
+    "TeX Gyre Termes Math",
+    "Asana Math",
+    "DejaVu Math TeX Gyre",
+    "Noto Sans Math",
+];
+
 pub(crate) fn default_system_generic_font_family(
     generic: GenericFontFamily,
 ) -> LowercaseFontFamilyName {
+    // Sanderling: fonts with a `MATH` table. Without one of them, formulas look like other text.
+    if generic == GenericFontFamily::Math {
+        let installed = MATH_FAMILIES
+            .iter()
+            .find(|name| Installed::get().family(name).next().is_some());
+        return match installed {
+            Some(name) => (*name).into(),
+            None => default_system_generic_font_family(GenericFontFamily::Serif),
+        };
+    }
     let name = match generic {
-        GenericFontFamily::None | GenericFontFamily::Serif => "serif",
+        GenericFontFamily::None | GenericFontFamily::Serif | GenericFontFamily::Math => "serif",
         GenericFontFamily::SansSerif | GenericFontFamily::SystemUi => "sans-serif",
         GenericFontFamily::Monospace => "monospace",
         GenericFontFamily::Cursive => "cursive",
@@ -163,7 +186,7 @@ pub(crate) fn default_system_generic_font_family(
     }
 
     match generic {
-        GenericFontFamily::None | GenericFontFamily::Serif => "Noto Serif",
+        GenericFontFamily::None | GenericFontFamily::Serif | GenericFontFamily::Math => "Noto Serif",
         GenericFontFamily::SansSerif => "Noto Sans",
         GenericFontFamily::Monospace => "Deja Vu Sans Mono",
         GenericFontFamily::Cursive => "Comic Sans MS",

@@ -38,7 +38,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, IDCANCEL, SendMessageW};
 use windows::core::{BOOL, GUID, HRESULT, HSTRING, Interface, PCWSTR, Result, w};
 
-use crate::install::Installation;
+use crate::install::{Installation, without_reopening};
 use crate::{NAME, UNINSTALLER, default_browser};
 
 /// What Windows knows the browser by. Windows and shortcuts that have it share one button on
@@ -241,7 +241,8 @@ pub fn forget_restart(window: isize) -> Result<()> {
 // Shortcuts
 
 /// Leads what the user has pinned to the taskbar, and what was made from that, to the launcher, if it
-/// leads to the program of one version. Returns how many there were.
+/// leads to the program of one version, and takes out what was only for one restart. Returns how many
+/// there were.
 pub fn repair_pins(installation: &Installation) -> Result<usize> {
     let pins = known_folder(&FOLDERID_UserPinned)?.join("TaskBar");
     Ok(repair_shortcuts(installation, &pins))
@@ -273,7 +274,16 @@ fn repair_shortcut(installation: &Installation, path: &Path) -> Result<bool> {
         link.GetPath(&mut target, std::ptr::null_mut(), 0)?;
         let length = target.iter().position(|letter| *letter == 0).unwrap_or(0);
         let target = PathBuf::from(OsString::from_wide(&target[..length]));
-        if !installation.is_of_one_version(&target) {
+        let mut arguments = [0; 2048];
+        link.GetArguments(&mut arguments)?;
+        let length = arguments.iter().position(|letter| *letter == 0);
+        let arguments = String::from_utf16_lossy(&arguments[..length.unwrap_or(0)]);
+        let is_of_one_version = installation.is_of_one_version(&target);
+        let arguments = without_reopening(&arguments)
+            .filter(|_| is_of_one_version || installation.is_launcher(&target));
+        if let Some(arguments) = &arguments {
+            link.SetArguments(&HSTRING::from(arguments))?;
+        } else if !is_of_one_version {
             return Ok(false);
         }
         let program = HSTRING::from(installation.launcher().as_path());

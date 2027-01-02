@@ -35,7 +35,6 @@ use crate::dom::bindings::root::{Dom, DomRoot, UnrootedDom};
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::csp::Violation;
 use crate::dom::document::Document;
-use crate::dom::element::Element;
 use crate::dom::element::storage::AttrRef;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
@@ -250,32 +249,14 @@ impl HTMLTrackElement {
 }
 
 impl HTMLTrackElementMethods<crate::DomTypeHolder> for HTMLTrackElement {
-    /// <https://html.spec.whatwg.org/multipage/#dom-track-kind>
-    fn Kind(&self) -> DOMString {
-        let element = self.upcast::<Element>();
-        // Get the value of "kind" and transform all uppercase
-        // chars into lowercase.
-        let kind = element
-            .get_string_attribute(&local_name!("kind"))
-            .to_lowercase();
-        match &*kind {
-            "subtitles" | "captions" | "descriptions" | "chapters" | "metadata" => {
-                // The value of "kind" is valid. Return the lowercase version
-                // of it.
-                DOMString::from(kind)
-            },
-            _ if kind.is_empty() => {
-                // The default value should be "subtitles". If "kind" has not
-                // been set, the real value for "kind" is "subtitles"
-                DOMString::from_static("subtitles")
-            },
-            _ => {
-                // If "kind" has been set but it is not one of the valid
-                // values, return the default invalid value of "metadata"
-                DOMString::from_static("metadata")
-            },
-        }
-    }
+    // https://html.spec.whatwg.org/multipage/#dom-track-kind
+    make_enumerated_getter!(
+        Kind,
+        "kind",
+        "subtitles" | "captions" | "descriptions" | "chapters" | "metadata",
+        missing => "subtitles",
+        invalid => "metadata"
+    );
 
     // https://html.spec.whatwg.org/multipage/#dom-track-kind
     // Do no transformations on the value of "kind" when setting it.

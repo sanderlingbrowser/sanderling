@@ -96,6 +96,7 @@ dictionary ShadowRootInit {
   SlotAssignmentMode slotAssignment = "named";
   boolean clonable = false;
   boolean serializable = false;
+  CustomElementRegistry? customElementRegistry;
 };
 
 // http://dev.w3.org/csswg/cssom-view/#extensions-to-the-element-interface
@@ -139,7 +140,12 @@ dictionary CheckVisibilityOptions {
 
 // https://html.spec.whatwg.org/multipage/#dom-parsing-and-serialization
 partial interface Element {
-  [CEReactions, Throws] undefined setHTMLUnsafe((TrustedHTML or DOMString) html, optional SetHTMLUnsafeOptions options = {});
+  [CEReactions, Throws] undefined setHTMLUnsafe((TrustedHTML or DOMString) html, optional (SetHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
+  [CEReactions, Throws] undefined appendHTMLUnsafe((TrustedHTML or DOMString) html, optional (SetHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
+  [CEReactions, Throws] undefined prependHTMLUnsafe((TrustedHTML or DOMString) html, optional (SetHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
+  [CEReactions, NewObject, Throws] WritableStream streamHTMLUnsafe(optional (SetHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
+  [CEReactions, NewObject, Throws] WritableStream streamAppendHTMLUnsafe(optional (SetHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
+  [CEReactions, NewObject, Throws] WritableStream streamPrependHTMLUnsafe(optional (SetHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
   DOMString getHTML(optional GetHTMLOptions options = {});
 
   [CEReactions, Throws] attribute (TrustedHTML or [LegacyNullToEmptyString] DOMString) innerHTML;
@@ -205,7 +211,17 @@ partial interface Element {
 // https://wicg.github.io/sanitizer-api/#sanitizer-api
 partial interface Element {
   [CEReactions, Throws] undefined setHTML(DOMString html, optional SetHTMLOptions options = {});
+  [CEReactions, Throws] undefined appendHTML(DOMString html, optional SetHTMLOptions options = {});
+  [CEReactions, Throws] undefined prependHTML(DOMString html, optional SetHTMLOptions options = {});
+  [CEReactions, NewObject, Throws] WritableStream streamHTML(optional SetHTMLOptions options = {});
+  [CEReactions, NewObject, Throws] WritableStream streamAppendHTML(optional SetHTMLOptions options = {});
+  [CEReactions, NewObject, Throws] WritableStream streamPrependHTML(optional SetHTMLOptions options = {});
 };
 
 // https://drafts.csswg.org/web-animations-1/#extensions-to-the-element-interface
 Element includes Animatable;
+
+// https://drafts.css-houdini.org/css-typed-om-1/#computed-stylepropertymapreadonly-objects
+partial interface Element {
+  StylePropertyMapReadOnly computedStyleMap();
+};

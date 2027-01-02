@@ -25,7 +25,7 @@ use crate::properties::{
 use crate::rule_tree::{CascadeLevel, CascadeOrigin, RuleCascadeFlags};
 use crate::selector_parser::PseudoElement;
 use crate::servo::scripted_animation::{
-    self, GivenTimes, ScriptedAnimation, ScriptedTiming, SharedTiming, TimelineTime,
+    self, GivenTimes, ScriptedAnimation, SetByScript, ScriptedTiming, SharedTiming, TimelineTime,
 };
 use crate::shared_lock::{Locked, SharedRwLock};
 use crate::style_resolver::StyleResolverForElement;
@@ -358,6 +358,10 @@ pub(super) struct ComputedKeyframe {
     /// The animation values to transition to and from when processing this
     /// keyframe animation step.
     pub(super) values: Box<[AnimationValueOrReference]>,
+
+    /// Sanderling: for the last keyframe of an effect whose iterations build on each other, the
+    /// values without those of the element.
+    pub(super) own_values: Option<Box<[AnimationValue]>>,
 }
 
 /// Composite a keyframe value with the underlying value according to the
@@ -478,6 +482,7 @@ impl ComputedKeyframe {
         base_style: &Arc<ComputedValues>,
         default_timing_function: TimingFunction,
         default_composition: AnimationComposition,
+        iterations_accumulate: bool,
         resolver: &mut StyleResolverForElement<E>,
         animating_properties: PropertyDeclarationIdSet,
         number_of_animating_properties: usize,
@@ -514,6 +519,17 @@ impl ComputedKeyframe {
                 .unwrap_or_else(|| default_timing_function.clone());
             let composition = step.composition.unwrap_or(default_composition);
             let step_style = step.resolve_style(element, context, base_style, resolver);
+            let own_values = (iterations_accumulate && remaining_steps.as_slice().is_empty())
+                .then(|| {
+                    animating_properties
+                        .iter()
+                        .enumerate()
+                        .map(|(index, property)| {
+                            AnimationValue::from_computed_values(property, &step_style)
+                                .unwrap_or_else(|| animation_values_from_style[index].clone())
+                        })
+                        .collect()
+                });
 
             let values: Box<[_]> = {
                 // For each property that is animating, pull the value from the resolved
@@ -588,6 +604,7 @@ impl ComputedKeyframe {
                 timing_function,
                 start_percentage,
                 values,
+                own_values,
             });
 
             step_index += 1;
@@ -659,6 +676,9 @@ pub struct Animation {
     /// Sanderling: tells it from others.
     pub id: u64,
 
+    /// Sanderling: whether it was over when it was cancelled.
+    pub was_over: bool,
+
     /// Sanderling: whether `animation-play-state` is `paused`.
     is_paused_by_style: bool,
 
@@ -678,6 +698,24 @@ impl Animation {
             KeyframesIterationState::Infinite(current) => (current, f64::INFINITY),
             KeyframesIterationState::Finite(current, max) => (current, max),
         }
+    }
+
+    /// Sanderling: whether its last values stay after its end.
+    pub fn fills_forwards(&self) -> bool {
+        let fill_mode = match &self.script.timing {
+            Some(timing) => timing.read().fill_mode,
+            None => self.fill_mode,
+        };
+        matches!(
+            fill_mode,
+            AnimationFillMode::Forwards | AnimationFillMode::Both
+        )
+    }
+
+    /// Sanderling: ends it early, unless it is over.
+    fn cancel(&mut self) {
+        self.was_over |= self.state == AnimationState::Finished;
+        self.state = AnimationState::Canceled;
     }
 
     /// Sanderling: hands the timing over to scripts, which can change it from now on.
@@ -953,15 +991,30 @@ impl Animation {
             {
                 let mut timing = timing.write();
                 let new_timing = other.script.timing.as_ref().map(|timing| timing.read());
-                (_, timing.iterations) = other.iterations();
-                timing.direction = other.direction;
-                timing.fill_mode = other.fill_mode;
+                let set_by_script = timing.set_by_script;
+                if !set_by_script.contains(SetByScript::ITERATIONS) {
+                    (_, timing.iterations) = other.iterations();
+                }
+                if !set_by_script.contains(SetByScript::DIRECTION) {
+                    timing.direction = other.direction;
+                }
+                if !set_by_script.contains(SetByScript::FILL_MODE) {
+                    timing.fill_mode = other.fill_mode;
+                }
                 let given = GivenTimes {
                     delay: other.delay,
                     end_delay: 0.,
                     duration: Some(other.duration),
                 };
-                timing.set_given(new_timing.as_ref().map_or(given, |timing| timing.given));
+                let mut given = new_timing.as_ref().map_or(given, |timing| timing.given);
+                if set_by_script.contains(SetByScript::DELAY) {
+                    given.delay = timing.given.delay;
+                }
+                if set_by_script.contains(SetByScript::DURATION) {
+                    given.duration = timing.given.duration;
+                }
+                given.end_delay = timing.given.end_delay;
+                timing.set_given(given);
                 let timeline_of = |progress: &Option<Box<ProgressStyle>>| {
                     progress.as_ref().map(|progress| progress.timeline.clone())
                 };
@@ -979,7 +1032,9 @@ impl Animation {
                         timing.start_time = start_time;
                     }
                 }
-                if other.is_paused_by_style != old.is_paused_by_style {
+                if other.is_paused_by_style != old.is_paused_by_style
+                    && !set_by_script.contains(SetByScript::PLAY_STATE)
+                {
                     timing.set_paused(other.is_paused_by_style, now);
                 }
             }
@@ -1524,12 +1579,34 @@ pub struct ElementAnimationSet {
 }
 
 impl ElementAnimationSet {
+    /// Added for Sanderling: whether an animation that is not over sets `display`, so that the element
+    /// may have no box for a while.
+    pub fn animates_display(&self) -> bool {
+        let display = PropertyDeclarationId::Longhand(LonghandId::Display);
+        self.animations.iter().any(|animation| {
+            !matches!(
+                animation.state,
+                AnimationState::Canceled | AnimationState::Finished
+            ) && animation.properties_changed.contains(display)
+        })
+    }
+
+    /// Added for Sanderling: whether an animation uses its keyframes, or will. Those that are over and
+    /// leave nothing behind do not.
+    pub fn depends_on_keyframes(&self) -> bool {
+        self.animations.iter().any(|animation| {
+            animation.state != AnimationState::Finished
+                || animation.script.timing.is_some()
+                || animation.fills_forwards()
+        })
+    }
+
     /// Cancel all animations in this `ElementAnimationSet`. This is typically called
     /// when the element has been removed from the DOM.
     pub fn cancel_all_animations(&mut self) {
         self.dirty = !self.animations.is_empty();
         for animation in self.animations.iter_mut() {
-            animation.state = AnimationState::Canceled;
+            animation.cancel();
         }
         self.cancel_active_transitions();
     }
@@ -1620,7 +1697,8 @@ impl ElementAnimationSet {
             || self.dirty
             || self.animations.iter().any(|animation| match &animation.script.timing {
                 Some(timing) => !timing.read().follows_progress(),
-                None => true,
+                // What is over does not change any more.
+                None => animation.state != AnimationState::Finished,
             })
             || self
                 .scripted
@@ -1673,7 +1751,7 @@ impl ElementAnimationSet {
     {
         for animation in self.animations.iter_mut() {
             if animation.is_cancelled_in_new_style(new_style) {
-                animation.state = AnimationState::Canceled;
+                animation.cancel();
                 // Sanderling: the new style still has its values. A finished animation that fills
                 // forwards would keep them, as nothing asks for the style again.
                 self.dirty = true;
@@ -1700,7 +1778,10 @@ impl ElementAnimationSet {
         };
 
         // If the style of this element is display:none, then cancel all active transitions.
-        if after_change_style.get_box().get_display().is_none() {
+        // Sanderling: unless `display` has a transition itself, which keeps the element visible.
+        if after_change_style.get_box().get_display().is_none()
+            && !self.keeps_display(&before_change_style, after_change_style)
+        {
             self.cancel_active_transitions();
             return;
         }
@@ -1745,6 +1826,35 @@ impl ElementAnimationSet {
             transition.state = AnimationState::Canceled;
             self.dirty = true;
         }
+    }
+
+    /// Added for Sanderling: whether a transition of `display` shows the element a while longer that is
+    /// `display: none` in the new style.
+    fn keeps_display(&self, old_style: &ComputedValues, new_style: &ComputedValues) -> bool {
+        if old_style.get_box().get_display().is_none() {
+            return false;
+        }
+        let display = PropertyDeclarationId::Longhand(LonghandId::Display);
+        let ui = new_style.get_ui();
+        // The last one that names the property counts.
+        let Some(index) = new_style
+            .transition_properties()
+            .filter(|transition| transition.property.as_borrowed() == display)
+            .map(|transition| transition.index)
+            .last()
+        else {
+            return false;
+        };
+        if let Some(transition) = self.transitions.iter().rev().find(|transition| {
+            transition.state != AnimationState::Canceled
+                && transition.property_animation.property_id() == display
+        }) && matches!(transition.property_animation.to, AnimationValue::Display(to) if to.is_none())
+        {
+            return transition.state != AnimationState::Finished;
+        }
+        let duration = ui.transition_duration_mod(index).seconds()
+            + ui.transition_delay_mod(index).seconds();
+        ui.transition_behavior_mod(index) == TransitionBehavior::AllowDiscrete && duration > 0.
     }
 
     fn start_transition_if_applicable(
@@ -1982,7 +2092,7 @@ impl ElementAnimationSet {
             return None;
         }
 
-        let mut map = Default::default();
+        let mut map = AnimationValueMap::default();
         for animation in &self.animations {
             animation.get_property_declaration_at_time(now, &mut map);
         }
@@ -1990,7 +2100,8 @@ impl ElementAnimationSet {
             animation.add_values(now, &mut map);
         }
 
-        Some(map)
+        // Sanderling: those that are over stay, and mostly have no values.
+        (!map.is_empty()).then_some(map)
     }
 }
 
@@ -2204,7 +2315,8 @@ pub fn start_transitions_if_applicable(
                     let longhands = shorthand
                         .longhands()
                         .map(|longhand| longhand.to_physical(writing_mode))
-                        .filter(|longhand| of_interest.contains(*longhand))
+                        // `all` does not mean `overlay`.
+                        .filter(|longhand| of_interest.contains(*longhand) && !longhand.is_overlay())
                         .collect::<SmallVec<[_; 8]>>();
                     for longhand in longhands.into_iter().rev() {
                         consider(PropertyDeclarationId::Longhand(longhand), index);
@@ -2375,6 +2487,7 @@ pub fn maybe_start_animations<E>(
             new_style,
             style.animation_timing_function_mod(i),
             style.animation_composition_mod(i),
+            false,
             resolver,
             animating_properties,
             number_of_animating_properties,
@@ -2395,6 +2508,7 @@ pub fn maybe_start_animations<E>(
             number_of_animating_properties,
             is_new: true,
             id: next_id(),
+            was_over: false,
             is_paused_by_style,
             script: Default::default(),
             progress,

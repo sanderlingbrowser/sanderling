@@ -4,7 +4,7 @@
 use winit::window::Theme;
 
 use super::bookmark_bar::Choice;
-use super::Browser;
+use super::{Browser, servo_theme};
 use crate::address;
 use crate::appearance::{Appearance, SystemTheme};
 use crate::menu::Row;
@@ -65,7 +65,18 @@ impl Browser {
     /// Puts the frame of the window, the browser's own interface and the pages into the theme that
     /// the settings and the system say. Call this when one of them changes.
     pub(super) fn apply_appearance(&mut self) {
-        let theme = show_appearance(&self.settings, &self.shared.system_theme, &self.window);
+        let pages = show_appearance(&self.settings, &self.shared.system_theme, &self.window);
+        if pages != self.page_theme {
+            self.page_theme = pages;
+            self.tabs.set_theme(servo_theme(pages));
+            if let Some(popup) = &self.popup {
+                popup.set_theme(servo_theme(pages));
+            }
+            self.side_panel.set_theme(servo_theme(pages));
+        }
+        // Whoever has chosen a theme gets that one in every mood.
+        let is_darker = self.settings.appearance.is_none() && crate::mood::is_night();
+        let theme = if is_darker { Theme::Dark } else { pages };
         self.window.frame.set_theme(&self.window, frame_theme(theme));
         if theme != self.theme {
             self.set_theme(theme);

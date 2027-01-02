@@ -59,7 +59,7 @@ fn shown(state: &State) -> Option<Shown> {
         Phase::NeedsDownload { bytes } => {
             let size = bytes / 1_000_000;
             let text =
-                format!("Reading aloud needs a voice ({size} MB). It runs on this computer.");
+                format!("Listen Mode needs a voice ({size} MB). It runs on this computer.");
             (text, vec![DOWNLOAD.into(), NOT_NOW.into()], true)
         }
         Phase::Downloading { done, total } => {
@@ -67,10 +67,10 @@ fn shown(state: &State) -> Option<Shown> {
             (format!("Getting the voice\u{2026} {percent} %"), vec![CANCEL.into()], false)
         }
         Phase::Preparing | Phase::Speaking => {
-            ("Reading aloud".into(), vec![PAUSE.into(), speed(), STOP.into()], false)
+            ("Listen Mode".into(), vec![PAUSE.into(), speed(), STOP.into()], false)
         }
         Phase::Paused => {
-            ("Reading is paused".into(), vec![RESUME.into(), speed(), STOP.into()], false)
+            ("Listen Mode is paused".into(), vec![RESUME.into(), speed(), STOP.into()], false)
         }
         Phase::Failed(error) => (error.clone(), vec![OK.into()], true),
     };

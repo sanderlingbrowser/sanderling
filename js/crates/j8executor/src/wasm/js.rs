@@ -1505,7 +1505,7 @@ impl Js {
         }
         Ok(Self::cached(a, &m.buffer, || {
             let data = m.data();
-            let owner: Box<dyn Send> = Box::new(m.bytes.0.clone());
+            let owner = Box::new(m.bytes.0.clone());
             let ext = unsafe { External::from_raw(data.as_mut_ptr(), data.len(), owner) };
             Self::buffer(a, BufferData::for_wasm_memory(Backing::from(ext)))
         }))

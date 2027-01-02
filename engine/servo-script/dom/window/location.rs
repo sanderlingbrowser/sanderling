@@ -243,6 +243,7 @@ impl Location {
             source_document.creation_sandboxing_flag_set_considering_parent_iframe(),
         );
         load_data.navigation_state = navigation_state;
+        load_data.has_transient_activation = source_window.has_transient_activation();
         let source = NavigateSource::default();
         navigate(cx, window, history_handling, reload_triggered, load_data, source);
     }

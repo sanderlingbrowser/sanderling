@@ -2066,6 +2066,10 @@ fn run_process(token: String, last_error: fn() -> Option<String>, work: Work) {
                 new_event_loop_info.reduces_motion,
                 std::sync::atomic::Ordering::Relaxed,
             );
+            embedder_traits::TOUCH_POINTS.store(
+                new_event_loop_info.touch_points,
+                std::sync::atomic::Ordering::Relaxed,
+            );
             embedder_traits::HAS_PUSH.store(
                 new_event_loop_info.has_push,
                 std::sync::atomic::Ordering::Relaxed,

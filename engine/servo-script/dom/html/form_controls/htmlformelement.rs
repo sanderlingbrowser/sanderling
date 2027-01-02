@@ -84,7 +84,9 @@ use crate::dom::html::links::relations::{
     LinkRelations, get_element_target, valid_navigable_target_name_or_keyword,
 };
 use crate::dom::node::virtualmethods::VirtualMethods;
-use crate::dom::node::{Node, NodeFlags, NodeTraits, UnbindContext, VecPreOrderInsertionHelper};
+use crate::dom::node::{
+    MoveContext, Node, NodeFlags, NodeTraits, UnbindContext, VecPreOrderInsertionHelper,
+};
 use crate::dom::nodelist::{NodeList, RadioListMode};
 use crate::dom::radionodelist::RadioNodeList;
 use crate::dom::submitevent::SubmitEvent;
@@ -1058,6 +1060,8 @@ impl HTMLFormElement {
             settings_document.has_trustworthy_ancestor_origin(),
             settings_document.creation_sandboxing_flag_set_considering_parent_iframe(),
         );
+
+        load_data.has_transient_activation = doc.window().has_transient_activation();
 
         // Sanderling: <https://w3c.github.io/webappsec-csp/#directive-form-action>
         let csp_list = doc.get_csp_list().clone();
@@ -2162,13 +2166,18 @@ pub(crate) trait FormControl: DomObject<ReflectorType = ()> + NodeTraits {
         }
     }
 
-    fn moving_steps(&self, cx: &mut JSContext) {
-        // If movedNode is a form-associated element with a non-null form owner and movedNode and
-        // its form owner are no longer in the same tree, then reset the form owner of movedNode.
-        let same_subtree = self
-            .form_owner()
-            .is_none_or(|form| self.to_element().is_in_same_home_subtree(&*form));
-        if !same_subtree {
+    /// Changed for Sanderling: the form owner also changes within one tree. It only stays if the form
+    /// is in the part that has moved, where the parser can have put a control into a form that is
+    /// not around it, or if it is still the nearest one.
+    fn moving_steps(&self, cx: &mut JSContext, context: &MoveContext) {
+        let has_form_attribute =
+            self.is_listed() && self.to_element().has_attribute(&local_name!("form"));
+        let form_has_moved_too = self.form_owner().is_some_and(|form| {
+            context
+                .subtree_root
+                .is_inclusive_ancestor_of(form.upcast::<Node>())
+        });
+        if has_form_attribute || !form_has_moved_too {
             self.reset_form_owner(cx)
         }
     }
@@ -2193,6 +2202,31 @@ impl VirtualMethods for HTMLFormElement {
                 .borrow()
                 .iter()
                 .filter(|c| !c.is_in_same_home_subtree(self))
+                .cloned(),
+        );
+
+        for control in to_reset.iter() {
+            control
+                .as_maybe_form_control()
+                .expect("Element must be a form control")
+                .reset_form_owner(cx);
+        }
+    }
+
+    /// Added for Sanderling: the form leaves the controls behind that are not inside of it.
+    fn moving_steps(&self, cx: &mut JSContext, context: &MoveContext) {
+        self.super_type().unwrap().moving_steps(cx, context);
+
+        rooted_vec!(let mut to_reset);
+        to_reset.extend(
+            self.controls
+                .borrow()
+                .iter()
+                .filter(|control| {
+                    !context
+                        .subtree_root
+                        .is_inclusive_ancestor_of(control.upcast::<Node>())
+                })
                 .cloned(),
         );
 

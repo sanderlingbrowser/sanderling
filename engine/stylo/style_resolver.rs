@@ -347,6 +347,9 @@ where
             let layout_parent_style_for_pseudo =
                 layout_parent_style_for_pseudo(&primary_style, layout_parent_style);
             SelectorImpl::each_eagerly_cascaded_pseudo_element(|pseudo| {
+                if self.is_backdrop_outside_of_top_layer(&pseudo, &primary_style) {
+                    return;
+                }
                 let pseudo_style = self.resolve_pseudo_style(
                     &pseudo,
                     &primary_style,
@@ -470,7 +473,9 @@ where
                     if let Some(inputs) = inputs.take() {
                         let pseudo = PseudoElement::from_eager_index(i);
 
-                        if self.is_certainly_not_generated(&pseudo, inputs.rules.as_ref()) {
+                        if self.is_certainly_not_generated(&pseudo, inputs.rules.as_ref())
+                            || self.is_backdrop_outside_of_top_layer(&pseudo, &primary_style)
+                        {
                             continue;
                         }
 
@@ -509,6 +514,33 @@ where
         !matches!(self.pseudo_resolution, PseudoElementResolution::Force)
             && (no_rule_has_content(pseudo, rules, &self.context.shared.guards)
                 || (*pseudo == PseudoElement::Selection && has_usual_selection(rules)))
+    }
+
+    /// Sanderling: whether this is a `::backdrop` of an element that has none, like most.
+    fn is_backdrop_outside_of_top_layer(
+        &self,
+        pseudo: &PseudoElement,
+        primary_style: &PrimaryStyle,
+    ) -> bool {
+        #[cfg(feature = "servo")]
+        {
+            *pseudo == PseudoElement::Backdrop && !primary_style.style().get_box().slow_clone_overlay().is_auto()
+        }
+        #[cfg(feature = "gecko")]
+        {
+            let _ = (pseudo, primary_style);
+            false
+        }
+    }
+
+    /// Sanderling: the style of the `::backdrop` of an element in the top layer.
+    #[cfg(feature = "servo")]
+    pub fn resolve_backdrop(&mut self, primary_style: &PrimaryStyle) -> Option<ResolvedStyle> {
+        with_default_parent_styles(self.element, |_, layout_parent_style| {
+            let layout_parent_style =
+                layout_parent_style_for_pseudo(primary_style, layout_parent_style);
+            self.resolve_pseudo_style(&PseudoElement::Backdrop, primary_style, layout_parent_style)
+        })
     }
 
     fn resolve_pseudo_style(

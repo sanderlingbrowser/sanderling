@@ -21,6 +21,7 @@ use crate::properties::{ComputedValues, PropertyDeclarationIdSet};
 use crate::servo::animation::{AnimationValueOrReference, ComputedKeyframe, PropertyAnimation};
 use crate::style_resolver::StyleResolverForElement;
 use crate::stylesheets::keyframes_rule::KeyframesAnimation;
+use crate::values::animated::{Animate, Procedure};
 use crate::values::computed::TimingFunction;
 use crate::values::generics::easing::BeforeFlag;
 use parking_lot::RwLock;
@@ -51,6 +52,31 @@ pub struct GivenTimes {
     pub end_delay: f64,
     /// The duration of an iteration. `None` is `auto`.
     pub duration: Option<f64>,
+}
+
+bitflags::bitflags! {
+    /// What a script has set of an animation of a stylesheet, so that changes of the property of the
+    /// same name do nothing any more.
+    ///
+    /// <https://drafts.csswg.org/css-animations-2/#animations>
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub struct SetByScript: u8 {
+        /// `animation-play-state`
+        const PLAY_STATE = 1 << 0;
+        /// `animation-duration`
+        const DURATION = 1 << 1;
+        /// `animation-delay`
+        const DELAY = 1 << 2;
+        /// `animation-iteration-count`
+        const ITERATIONS = 1 << 3;
+        /// `animation-direction`
+        const DIRECTION = 1 << 4;
+        /// `animation-fill-mode`
+        const FILL_MODE = 1 << 5;
+        /// All but the first one, if the animation has got another effect.
+        const EFFECT = Self::DURATION.bits() | Self::DELAY.bits() | Self::ITERATIONS.bits()
+            | Self::DIRECTION.bits() | Self::FILL_MODE.bits();
+    }
 }
 
 /// Where an animation is, in seconds.
@@ -94,6 +120,9 @@ pub struct ScriptedTiming {
     pub fill_mode: AnimationFillMode,
     /// The timing function for each whole iteration.
     pub easing: TimingFunction,
+    /// What stylesheets cannot change any more.
+    #[ignore_malloc_size_of = "Has no heap memory"]
+    pub set_by_script: SetByScript,
 }
 
 impl ScriptedTiming {
@@ -125,6 +154,7 @@ impl ScriptedTiming {
             direction: AnimationDirection::Normal,
             fill_mode: AnimationFillMode::None,
             easing: TimingFunction::Keyword(crate::values::generics::easing::TimingKeyword::Linear),
+            set_by_script: SetByScript::empty(),
         }
     }
 
@@ -558,6 +588,8 @@ pub struct ScriptedAnimation {
     keyframes: std::sync::Arc<KeyframesAnimation>,
     /// How values combine with those of the element, for keyframes that do not say it.
     composition: AnimationComposition,
+    /// Whether each iteration builds on the one before.
+    iterations_accumulate: bool,
     /// Where the animation is.
     #[ignore_malloc_size_of = "Arc"]
     pub timing: SharedTiming,
@@ -583,12 +615,14 @@ impl ScriptedAnimation {
         id: u64,
         keyframes: std::sync::Arc<KeyframesAnimation>,
         composition: AnimationComposition,
+        iterations_accumulate: bool,
         timing: SharedTiming,
     ) -> Self {
         Self {
             id,
             keyframes,
             composition,
+            iterations_accumulate,
             timing,
             steps: None,
             properties: Default::default(),
@@ -626,6 +660,7 @@ impl ScriptedAnimation {
             style,
             TimingFunction::Keyword(crate::values::generics::easing::TimingKeyword::Linear),
             self.composition,
+            self.iterations_accumulate,
             resolver,
             properties.clone(),
             count,
@@ -651,8 +686,21 @@ pub(super) fn add_values(
     if steps.len() < 2 {
         return;
     }
-    let Some((progress, _)) = timing.progress(now) else {
+    let Some((progress, iteration)) = timing.progress(now) else {
         return;
+    };
+    // https://drafts.csswg.org/web-animations-1/#effect-accumulation-section
+    let own_values = steps
+        .last()
+        .and_then(|step| step.own_values.as_deref())
+        .filter(|_| iteration.is_finite() && iteration >= 1.);
+    let accumulated = |index: usize, value: AnimationValue| {
+        let Some(last) = own_values.and_then(|values| values.get(index)) else {
+            return value;
+        };
+        let count = iteration.min(u32::MAX as f64) as u64;
+        last.animate(&value, Procedure::Accumulate { count })
+            .unwrap_or(value)
     };
     // Timing functions can go beyond the first and last keyframe.
     for index in 0..steps[0].values.len() {
@@ -679,6 +727,7 @@ pub(super) fn add_values(
         };
         let length = end.start_percentage - start.start_percentage;
         if length <= 0. {
+            let to = accumulated(index, to);
             map.insert(to.id().to_owned(), to);
             continue;
         }
@@ -689,6 +738,7 @@ pub(super) fn add_values(
             duration: (length * timing.duration).max(0.001),
         }
         .calculate_value((progress - start.start_percentage) / length);
+        let value = accumulated(index, value);
         map.insert(value.id().to_owned(), value);
     }
 }

@@ -74,7 +74,7 @@ dialog:modal {
   inset-block: 0;
   max-width: calc(100% - 6px - 2em);
   max-height: calc(100% - 6px - 2em);
-  -servo-top-layer: auto !important;
+  overlay: auto !important;
 }
 dialog::backdrop {
   background: rgba(0,0,0,0.1);
@@ -102,7 +102,7 @@ dialog:popover-open {
 }
 
 :popover-open {
-  -servo-top-layer: auto !important;
+  overlay: auto !important;
 }
 
 :popover-open::backdrop {
@@ -116,7 +116,7 @@ dialog:popover-open {
 ::backdrop {
   position: fixed;
   inset: 0;
-  -servo-top-layer: auto !important;
+  overlay: auto !important;
 }
 
 /* https://drafts.csswg.org/css-view-transitions-1/#ua-styles */
@@ -126,7 +126,7 @@ dialog:popover-open {
 :root::view-transition {
   position: absolute;
   inset: 0;
-  -servo-top-layer: auto !important;
+  overlay: auto !important;
 }
 :root::view-transition-group(*) {
   position: absolute;
@@ -497,9 +497,9 @@ textarea { white-space: pre-wrap; }
   /* intentionally not !important */
   object-fit:contain;
 
-  /* The internal-only -servo-top-layer property is used
+  /* The property overlay is used
      to implement https://fullscreen.spec.whatwg.org/#top-layer */
-  -servo-top-layer: auto !important;
+  overlay: auto !important;
 }
 
 iframe:fullscreen {

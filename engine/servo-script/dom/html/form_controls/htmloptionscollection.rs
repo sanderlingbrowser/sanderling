@@ -110,13 +110,18 @@ impl HTMLOptionsCollectionMethods<crate::DomTypeHolder> for HTMLOptionsCollectio
     ) -> ErrorResult {
         if let Some(value) = value {
             // Step 2
-            let length = self.upcast().Length(cx);
+            let length = self.Length(cx);
 
             // Step 3
-            let n = index as i32 - length as i32;
+            // Sanderling: an index can be larger than an `i32`.
+            let n = i64::from(index) - i64::from(length);
 
             // Step 4
             if n > 0 {
+                // Sanderling: the same limit as for the length.
+                if index > 100_000 {
+                    return Ok(());
+                }
                 self.add_new_elements(cx, n as u32)?;
             }
 
@@ -126,7 +131,9 @@ impl HTMLOptionsCollectionMethods<crate::DomTypeHolder> for HTMLOptionsCollectio
             if n >= 0 {
                 Node::pre_insert(cx, node, &root, None).map(|_| ())
             } else {
-                let child = self.upcast().IndexedGetter(cx, index).unwrap();
+                let Some(child) = self.upcast().IndexedGetter(cx, index) else {
+                    return Ok(());
+                };
                 let child_node = child.upcast::<Node>();
 
                 root.ReplaceChild(cx, node, child_node).map(|_| ())
@@ -139,14 +146,20 @@ impl HTMLOptionsCollectionMethods<crate::DomTypeHolder> for HTMLOptionsCollectio
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-htmloptionscollection-length>
-    fn Length(&self, cx: &JSContext) -> u32 {
-        self.upcast().Length(cx)
+    fn Length(&self, _cx: &JSContext) -> u32 {
+        // Sanderling: the select counts its options. Going through them again after each one added
+        // took time with the square of their number.
+        self.upcast()
+            .root_node()
+            .downcast::<HTMLSelectElement>()
+            .expect("HTMLOptionsCollection not rooted on a HTMLSelectElement")
+            .option_count()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-htmloptionscollection-length>
     fn SetLength(&self, cx: &mut JSContext, length: u32) {
         // Step 1. Let current be the number of nodes represented by the collection.
-        let current = self.upcast().Length(cx);
+        let current = self.Length(cx);
 
         match length.cmp(&current) {
             // Step 2. If the given value is greater than current, then:
@@ -167,8 +180,16 @@ impl HTMLOptionsCollectionMethods<crate::DomTypeHolder> for HTMLOptionsCollectio
             Ordering::Less => {
                 // Step 3.1. Let n be current − value.
                 // Step 3.2 Remove the last n nodes in the collection from their parent nodes.
-                for index in (length..current).rev() {
-                    self.Remove(cx, index as i32)
+                //
+                // Sanderling: they are found once, not each one from the start again.
+                let mut options: Vec<DomRoot<Element>> = self
+                    .upcast()
+                    .elements_iter(cx.no_gc())
+                    .skip(length as usize)
+                    .map(|option| option.as_rooted())
+                    .collect();
+                while let Some(option) = options.pop() {
+                    option.Remove(cx);
                 }
             },
             _ => {},

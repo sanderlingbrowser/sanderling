@@ -50,7 +50,7 @@ pub(crate) struct MouseEvent {
     /// <https://w3c.github.io/uievents/#dom-mouseevent-screenx>
     /// <https://w3c.github.io/uievents/#dom-mouseevent-screeny>
     #[no_trace]
-    screen_point: Cell<Point2D<i32, CSSPixel>>,
+    screen_point: Cell<Point2D<f64, CSSPixel>>,
 
     /// The point in the viewport of where this [`MouseEvent`] was originally triggered,
     /// to use during the dispatch phase.
@@ -59,7 +59,7 @@ pub(crate) struct MouseEvent {
     /// <https://w3c.github.io/uievents/#dom-mouseevent-clientx>
     /// <https://w3c.github.io/uievents/#dom-mouseevent-clienty>
     #[no_trace]
-    client_point: Cell<Point2D<i32, CSSPixel>>,
+    client_point: Cell<Point2D<f64, CSSPixel>>,
 
     /// The point in the initial containing block of where this [`MouseEvent`] was
     /// originally triggered to use during the dispatch phase.
@@ -68,7 +68,7 @@ pub(crate) struct MouseEvent {
     /// <https://w3c.github.io/uievents/#dom-mouseevent-pagex>
     /// <https://w3c.github.io/uievents/#dom-mouseevent-pagey>
     #[no_trace]
-    page_point: Cell<Point2D<i32, CSSPixel>>,
+    page_point: Cell<Point2D<f64, CSSPixel>>,
 
     /// The keyboard modifiers that were active when this mouse event was triggered.
     #[no_trace]
@@ -126,9 +126,9 @@ impl MouseEvent {
         cancelable: EventCancelable,
         view: Option<&Window>,
         detail: i32,
-        screen_point: Point2D<i32, CSSPixel>,
-        client_point: Point2D<i32, CSSPixel>,
-        page_point: Point2D<i32, CSSPixel>,
+        screen_point: Point2D<f64, CSSPixel>,
+        client_point: Point2D<f64, CSSPixel>,
+        page_point: Point2D<f64, CSSPixel>,
         modifiers: Modifiers,
         button: MouseButton,
         buttons: MouseButtons,
@@ -165,9 +165,9 @@ impl MouseEvent {
         cancelable: EventCancelable,
         view: Option<&Window>,
         detail: i32,
-        screen_point: Point2D<i32, CSSPixel>,
-        client_point: Point2D<i32, CSSPixel>,
-        page_point: Point2D<i32, CSSPixel>,
+        screen_point: Point2D<f64, CSSPixel>,
+        client_point: Point2D<f64, CSSPixel>,
+        page_point: Point2D<f64, CSSPixel>,
         modifiers: Modifiers,
         button: MouseButton,
         buttons: MouseButtons,
@@ -202,9 +202,9 @@ impl MouseEvent {
         cancelable: EventCancelable,
         view: Option<&Window>,
         detail: i32,
-        screen_point: Point2D<i32, CSSPixel>,
-        client_point: Point2D<i32, CSSPixel>,
-        page_point: Point2D<i32, CSSPixel>,
+        screen_point: Point2D<f64, CSSPixel>,
+        client_point: Point2D<f64, CSSPixel>,
+        page_point: Point2D<f64, CSSPixel>,
         modifiers: Modifiers,
         button: MouseButton,
         buttons: MouseButtons,
@@ -267,11 +267,11 @@ impl MouseEvent {
             0i32,
             screen_point
                 .unwrap_or(hit_test_result.point_in_frame)
-                .to_i32(),
-            hit_test_result.point_in_frame.to_i32(),
+                .to_f64(),
+            hit_test_result.point_in_frame.to_f64(),
             hit_test_result
                 .point_relative_to_initial_containing_block
-                .to_i32(),
+                .to_f64(),
             input_event.active_keyboard_modifiers,
             MouseButton::Primary,
             input_event.pressed_mouse_buttons,
@@ -301,10 +301,10 @@ impl MouseEvent {
         modifiers: Modifiers,
         click_count: usize,
     ) -> DomRoot<Self> {
-        let client_point = hit_test_result.point_in_frame.to_i32();
+        let client_point = hit_test_result.point_in_frame.to_f64();
         let page_point = hit_test_result
             .point_relative_to_initial_containing_block
-            .to_i32();
+            .to_f64();
 
         let mouse_event = Self::new(
             cx,
@@ -316,7 +316,7 @@ impl MouseEvent {
             click_count as i32,
             event
                 .screen_point
-                .map_or(client_point, |point| point.to_i32()),
+                .map_or(client_point, |point| point.to_f64()),
             client_point,
             page_point,
             modifiers,
@@ -352,7 +352,9 @@ impl MouseEvent {
             0.0
         };
 
-        let button = if is_pointer_down || is_pointer_up {
+        // Sanderling: a move that stands for a further button says which one it is.
+        let is_button_event = is_pointer_move && *self.upcast::<Event>().type_() != *"mousemove";
+        let button = if is_pointer_down || is_pointer_up || is_button_event {
             self.button.get()
         } else {
             MouseButton::None
@@ -384,8 +386,8 @@ impl MouseEvent {
             self.GetRelatedTarget().as_deref(),
             self.point_in_target.get(),
             PointerId::Mouse as i32, // Mouse pointer ID is always -1
-            1,                       // width
-            1,                       // height
+            1.0,                       // width
+            1.0,                       // height
             pressure,
             0.0,      // tangential_pressure
             0,        // tilt_x
@@ -408,6 +410,53 @@ impl MouseEvent {
                 .set_movement(self.movement.get());
         }
 
+        pointer_event
+    }
+
+    /// Sanderling: a click is a pointer event, and says which kind of pointer it was.
+    /// <https://w3c.github.io/pointerevents/#the-click-auxclick-and-contextmenu-events>
+    pub(crate) fn to_click_event(
+        &self,
+        cx: &mut JSContext,
+        event_type: Atom,
+        touch: Option<(i32, &'static str)>,
+    ) -> DomRoot<PointerEvent> {
+        let window = self.global();
+        let window = window.as_window();
+        let pointer_event = PointerEvent::new(
+            cx,
+            window,
+            event_type,
+            EventBubbles::Bubbles,
+            EventCancelable::Cancelable,
+            self.uievent.GetView().as_deref(),
+            self.uievent.Detail(),
+            self.screen_point.get(),
+            self.client_point.get(),
+            self.page_point.get(),
+            self.modifiers.get(),
+            self.button.get(),
+            self.buttons.get(),
+            None,
+            self.point_in_target.get(),
+            touch.map_or(PointerId::Mouse as i32, |(id, _)| id),
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+            0,
+            0,
+            0,
+            PI / 2.0,
+            0.0,
+            DOMString::from_static(touch.map_or("mouse", |(_, kind)| kind)),
+            true,
+            &[],
+            &[],
+        );
+        let event = pointer_event.upcast::<Event>();
+        event.set_composed(true);
+        event.set_trusted(true);
         pointer_event
     }
 
@@ -450,8 +499,8 @@ impl MouseEvent {
             self.GetRelatedTarget().as_deref(),
             self.point_in_target.get(),
             PointerId::Mouse as i32, // Mouse pointer ID is always -1
-            1,                       // width
-            1,                       // height
+            1.0,                       // width
+            1.0,                       // height
             0.0,                     // pressure: 0.0 for hover events
             0.0,                     // tangential_pressure
             0,                       // tilt_x
@@ -482,7 +531,39 @@ impl MouseEvent {
     }
 
     pub(crate) fn screen_point(&self) -> Point2D<i32, CSSPixel> {
-        self.screen_point.get()
+        self.screen_point.get().floor().to_i32()
+    }
+
+    /// Sanderling: only pointer events other than clicks have parts of pixels. All others round
+    /// down, as in Chromium.
+    fn coordinate(&self, value: f64) -> f64 {
+        if self.is::<PointerEvent>() &&
+            !matches!(
+                &*self.upcast::<Event>().type_(),
+                "click" | "auxclick" | "contextmenu"
+            )
+        {
+            return value;
+        }
+        value.floor()
+    }
+
+    /// The point relative to the padding edge of the target while the event is on its way.
+    fn offset(&self, cx: &mut JSContext) -> Option<Point2D<f64, CSSPixel>> {
+        let event = self.upcast::<Event>();
+        if !event.dispatching() {
+            return None;
+        }
+        let target = event.GetTarget();
+        let Some(node) = target.as_deref().and_then(|target| target.downcast::<Node>()) else {
+            return Some(Point2D::zero());
+        };
+        let client = self.client_point.get();
+        let origin = node.client_rect(cx).origin;
+        Some(Point2D::new(
+            self.coordinate(client.x) - origin.x as f64,
+            self.coordinate(client.y) - origin.y as f64,
+        ))
     }
 
     pub(crate) fn set_movement(&self, movement: (f64, f64)) {
@@ -494,7 +575,7 @@ impl MouseEvent {
     }
 
     pub(crate) fn client_point(&self) -> Point2D<i32, CSSPixel> {
-        self.client_point.get()
+        self.client_point.get().floor().to_i32()
     }
 
     pub(crate) fn buttons(&self) -> MouseButtons {
@@ -515,8 +596,8 @@ impl MouseEventMethods<crate::DomTypeHolder> for MouseEvent {
         let cancelable = EventCancelable::from(init.parent.parent.parent.cancelable);
         let scroll_offset = window.scroll_offset(cx);
         let page_point = Point2D::new(
-            scroll_offset.x as i32 + init.clientX,
-            scroll_offset.y as i32 + init.clientY,
+            (scroll_offset.x as i32) as f64 + *init.clientX,
+            (scroll_offset.y as i32) as f64 + *init.clientY,
         );
         let event = MouseEvent::new_with_proto(
             cx,
@@ -527,8 +608,8 @@ impl MouseEventMethods<crate::DomTypeHolder> for MouseEvent {
             cancelable,
             init.parent.parent.view.as_deref(),
             init.parent.parent.detail,
-            Point2D::new(init.screenX, init.screenY),
-            Point2D::new(init.clientX, init.clientY),
+            Point2D::new(*init.screenX, *init.screenY),
+            Point2D::new(*init.clientX, *init.clientY),
             page_point,
             init.parent.modifiers(),
             init.button.into(),
@@ -544,83 +625,78 @@ impl MouseEventMethods<crate::DomTypeHolder> for MouseEvent {
     }
 
     /// <https://w3c.github.io/pointerevents/#dom-mouseevent-screenx>
-    fn ScreenX(&self) -> i32 {
-        self.screen_point.get().x
+    fn ScreenX(&self) -> Finite<f64> {
+        Finite::wrap(self.coordinate(self.screen_point.get().x))
     }
 
     /// <https://w3c.github.io/pointerevents/#dom-mouseevent-screeny>
-    fn ScreenY(&self) -> i32 {
-        self.screen_point.get().y
+    fn ScreenY(&self) -> Finite<f64> {
+        Finite::wrap(self.coordinate(self.screen_point.get().y))
     }
 
     /// <https://w3c.github.io/pointerevents/#dom-mouseevent-clientx>
-    fn ClientX(&self) -> i32 {
-        self.client_point.get().x
+    fn ClientX(&self) -> Finite<f64> {
+        Finite::wrap(self.coordinate(self.client_point.get().x))
     }
 
     /// <https://w3c.github.io/pointerevents/#dom-mouseevent-clienty>
-    fn ClientY(&self) -> i32 {
-        self.client_point.get().y
+    fn ClientY(&self) -> Finite<f64> {
+        Finite::wrap(self.coordinate(self.client_point.get().y))
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-mouseevent-pagex>
-    fn PageX(&self, cx: &mut JSContext) -> i32 {
+    fn PageX(&self, cx: &mut JSContext) -> Finite<f64> {
         // The pageX attribute must follow these steps:
         // > 1. If the event’s dispatch flag is set, return the horizontal coordinate of the
         // > position where the event occurred relative to the origin of the initial containing
         // > block and terminate these steps.
         if self.upcast::<Event>().dispatching() {
-            return self.page_point.get().x;
+            return Finite::wrap(self.coordinate(self.page_point.get().x));
         }
 
         // > 2. Let offset be the value of the scrollX attribute of the event’s associated
         // > Window object, if there is one, or zero otherwise.
         // > 3. Return the sum of offset and the value of the event’s clientX attribute.
-        self.global().as_window().ScrollX(cx) as i32 + self.ClientX()
+        let scroll = (self.global().as_window().ScrollX(cx) as i32) as f64;
+        Finite::wrap(scroll + *self.ClientX())
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-mouseevent-pagey>
-    fn PageY(&self, cx: &mut JSContext) -> i32 {
+    fn PageY(&self, cx: &mut JSContext) -> Finite<f64> {
         // The pageY attribute must follow these steps:
         // > 1. If the event’s dispatch flag is set, return the vertical coordinate of the
         // > position where the event occurred relative to the origin of the initial
         // > containing block and terminate these steps.
         if self.upcast::<Event>().dispatching() {
-            return self.page_point.get().y;
+            return Finite::wrap(self.coordinate(self.page_point.get().y));
         }
 
         // > 2. Let offset be the value of the scrollY attribute of the event’s associated
         // > Window object, if there is one, or zero otherwise.
         // > 3. Return the sum of offset and the value of the event’s clientY attribute.
-        self.global().as_window().ScrollY(cx) as i32 + self.ClientY()
+        let scroll = (self.global().as_window().ScrollY(cx) as i32) as f64;
+        Finite::wrap(scroll + *self.ClientY())
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-mouseevent-x>
-    fn X(&self) -> i32 {
+    fn X(&self) -> Finite<f64> {
         self.ClientX()
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-mouseevent-y>
-    fn Y(&self) -> i32 {
+    fn Y(&self) -> Finite<f64> {
         self.ClientY()
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-mouseevent-offsetx>
-    fn OffsetX(&self, cx: &mut JSContext) -> i32 {
+    fn OffsetX(&self, cx: &mut JSContext) -> Finite<f64> {
         // > The offsetX attribute must follow these steps:
         // > 1. If the event’s dispatch flag is set, return the x-coordinate of the position
         // >    where the event occurred relative to the origin of the padding edge of the
         // >    target node, ignoring the transforms that apply to the element and its
         // >    ancestors, and terminate these steps.
-        let event = self.upcast::<Event>();
-        if event.dispatching() {
-            let Some(target) = event.GetTarget() else {
-                return 0;
-            };
-            let Some(node) = target.downcast::<Node>() else {
-                return 0;
-            };
-            return self.ClientX() - node.client_rect(cx).origin.x;
+        if let Some(offset) = self.offset(cx) {
+            return Finite::wrap(offset.x);
         }
 
         // > 2. Return the value of the event’s pageX attribute.
@@ -628,25 +704,50 @@ impl MouseEventMethods<crate::DomTypeHolder> for MouseEvent {
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-mouseevent-offsety>
-    fn OffsetY(&self, cx: &mut JSContext) -> i32 {
+    fn OffsetY(&self, cx: &mut JSContext) -> Finite<f64> {
         // > The offsetY attribute must follow these steps:
         // > 1. If the event’s dispatch flag is set, return the y-coordinate of the
         // >    position where the event occurred relative to the origin of the padding edge of
         // >    the target node, ignoring the transforms that apply to the element and its
         // >    ancestors, and terminate these steps.
-        let event = self.upcast::<Event>();
-        if event.dispatching() {
-            let Some(target) = event.GetTarget() else {
-                return 0;
-            };
-            let Some(node) = target.downcast::<Node>() else {
-                return 0;
-            };
-            return self.ClientY() - node.client_rect(cx).origin.y;
+        if let Some(offset) = self.offset(cx) {
+            return Finite::wrap(offset.y);
         }
 
         // 2. Return the value of the event’s pageY attribute.
         self.PageY(cx)
+    }
+
+    /// Sanderling: not in a standard, but all other browsers have it.
+    fn LayerX(&self, cx: &mut JSContext) -> i32 {
+        *self.PageX(cx) as i32
+    }
+
+    /// Sanderling: not in a standard, but all other browsers have it.
+    fn LayerY(&self, cx: &mut JSContext) -> i32 {
+        *self.PageY(cx) as i32
+    }
+
+    /// Sanderling: from Internet Explorer, as in Chromium and WebKit.
+    fn GetFromElement(&self) -> Option<DomRoot<EventTarget>> {
+        match &*self.upcast::<Event>().type_() {
+            "mouseout" | "mouseleave" => {
+                self.upcast::<Event>().GetTarget()
+            },
+            "mouseover" | "mouseenter" => self.GetRelatedTarget(),
+            _ => None,
+        }
+    }
+
+    /// Sanderling: from Internet Explorer, as in Chromium and WebKit.
+    fn GetToElement(&self) -> Option<DomRoot<EventTarget>> {
+        match &*self.upcast::<Event>().type_() {
+            "mouseout" | "mouseleave" => self.GetRelatedTarget(),
+            "mouseover" | "mouseenter" => {
+                self.upcast::<Event>().GetTarget()
+            },
+            _ => None,
+        }
     }
 
     /// <https://w3c.github.io/pointerlock/#dom-mouseevent-movementx>
@@ -726,15 +827,15 @@ impl MouseEventMethods<crate::DomTypeHolder> for MouseEvent {
             detail_arg,
         );
         self.screen_point
-            .set(Point2D::new(screen_x_arg, screen_y_arg));
+            .set(Point2D::new(screen_x_arg, screen_y_arg).to_f64());
         self.client_point
-            .set(Point2D::new(client_x_arg, client_y_arg));
+            .set(Point2D::new(client_x_arg, client_y_arg).to_f64());
 
         let global = self.global();
         let scroll_offset = global.as_window().scroll_offset(cx);
         self.page_point.set(Point2D::new(
-            scroll_offset.x as i32 + client_x_arg,
-            scroll_offset.y as i32 + client_y_arg,
+            (scroll_offset.x as i32) as f64 + client_x_arg as f64,
+            (scroll_offset.y as i32) as f64 + client_y_arg as f64,
         ));
 
         let mut modifiers = Modifiers::empty();

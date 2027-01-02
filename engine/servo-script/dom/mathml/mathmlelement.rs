@@ -15,13 +15,16 @@ use style::parser::ParserContext;
 use style::properties::{PropertyDeclaration, longhands};
 use style::stylesheets::{CssRuleType, Origin, UrlExtraData};
 use style::values::specified::FontSize;
-use style_traits::ParsingMode;
+use style_traits::{ParseError, ParsingMode, StyleParseErrorKind};
 use stylo_dom::ElementState;
 
 use crate::dom::bindings::codegen::Bindings::HTMLOrSVGOrMathMLElementBinding::FocusOptions;
 use crate::dom::bindings::codegen::Bindings::MathMLElementBinding::MathMLElementMethods;
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::root::{DomRoot, LayoutDom, MutNullableDom};
+use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom};
+use crate::dom::css::cssstyledeclaration::{
+    CSSModificationAccess, CSSStyleDeclaration, CSSStyleOwner,
+};
 use crate::dom::document::Document;
 use crate::dom::document::focus::FocusableArea;
 use crate::dom::domstringmap::DOMStringMap;
@@ -29,12 +32,14 @@ use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::node::focus::FocusTrigger;
 use crate::dom::node::virtualmethods::VirtualMethods;
-use crate::dom::node::{Node, NodeTraits};
+use crate::dom::node::{BindContext, Node, NodeDamage, NodeTraits};
+use crate::dom::stylepropertymap::StylePropertyMap;
 use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollRequirement};
 
 #[dom_struct]
 pub(crate) struct MathMLElement {
     element: Element,
+    style_decl: MutNullableDom<CSSStyleDeclaration>,
     dataset: MutNullableDom<DOMStringMap>,
 }
 
@@ -53,6 +58,7 @@ impl MathMLElement {
                 prefix,
                 document,
             ),
+            style_decl: Default::default(),
             dataset: Default::default(),
         }
     }
@@ -104,14 +110,51 @@ impl VirtualMethods for MathMLElement {
                 },
             }
         }
+        // Sanderling: layout reads these when it makes the boxes.
+        if matches!(
+            &**attr.local_name(),
+            "accent" |
+                "accentunder" |
+                "columnspan" |
+                "depth" |
+                "form" |
+                "height" |
+                "largeop" |
+                "linethickness" |
+                "lspace" |
+                "maxsize" |
+                "minsize" |
+                "movablelimits" |
+                "rowspan" |
+                "rspace" |
+                "stretchy" |
+                "symmetric" |
+                "voffset" |
+                "width"
+        ) {
+            self.upcast::<Node>()
+                .dirty(cx.no_gc(), NodeDamage::Other);
+        }
+    }
+
+    fn bind_to_tree(&self, cx: &mut JSContext, context: &BindContext) {
+        self.super_type().unwrap().bind_to_tree(cx, context);
+        let element = self.as_element();
+        if context.tree_connected && element.has_attribute(&local_name!("autofocus")) {
+            self.owner_document()
+                .focus_handler()
+                .add_autofocus_candidate(element);
+        }
     }
 
     fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {
-        // TODO(tannal) Add `displaystyle` and `scriptlevel`.
         match attr.local_name() {
             &local_name!("mathcolor") |
             &local_name!("mathbackground") |
             &local_name!("mathsize") |
+            &local_name!("mathvariant") |
+            &local_name!("displaystyle") |
+            &local_name!("scriptlevel") |
             &local_name!("dir") => true,
             _ => self
                 .super_type()
@@ -130,117 +173,130 @@ impl<'dom> LayoutDom<'dom, MathMLElement> {
         document: LayoutDom<'dom, Document>,
         push: &mut impl FnMut(PropertyDeclaration),
     ) {
+        // Sanderling: most elements of formulas have no attributes at all.
+        let element = self.upcast::<Element>();
+        if !element.has_attributes_for_layout() {
+            return;
+        }
         let url_data = UrlExtraData(document.url_for_layout().get_arc());
-        let parsing_mode =
-            ParsingMode::ALLOW_UNITLESS_LENGTH | ParsingMode::ALLOW_ALL_NUMERIC_VALUES;
-
         let parser_context = ParserContext::new(
             Origin::Author,
             &url_data,
             Some(CssRuleType::Style),
-            parsing_mode,
+            ParsingMode::DEFAULT,
             document.quirks_mode(),
             Default::default(),
             None,
             None,
             Default::default(),
         );
-
-        // Standard MathML Core presentational hints
-        // TODO(tannal) Add `displaystyle` and `scriptlevel`.
-        // https://w3c.github.io/mathml-core/#dfn-mathcolor
-        // https://w3c.github.io/mathml-core/#dfn-mathbackground
-        // > In that case, the user agent is expected to treat
-        // > these attributes as a presentational hint setting the element's
-        // > color and background-color properties to the corresponding values.
-        self.parse_mathml_attribute(
-            &parser_context,
-            "mathcolor",
-            longhands::color::parse_declared,
-            push,
-        );
-        self.parse_mathml_attribute(
-            &parser_context,
-            "mathbackground",
-            longhands::background_color::parse_declared,
-            push,
-        );
-
-        // https://w3c.github.io/mathml-core/#dfn-mathsize
-        // > In that case, the user agent is expected to treat
-        // > the attribute as a presentational hint setting the element's
-        // > font-size property to the corresponding value.
-        // We should only accept <length-percentage> value.
-        self.parse_mathml_attribute_matching(
-            &parser_context,
-            "mathsize",
-            |decl| {
-                matches!(
-                    decl,
-                    PropertyDeclaration::FontSize(size)
-                        if matches!(size, FontSize::Length(..))
-                )
-            },
-            longhands::font_size::parse_declared,
-            push,
-        );
-        // https://w3c.github.io/mathml-core/#dfn-dir
-        // > if present, must be an ASCII case-insensitive match to ltr or rtl.
-        // > In that case, the user agent is expected to treat
-        // > the attribute as a presentational hint setting the element's
-        // > direction property to the corresponding value.
-        self.parse_mathml_attribute(
-            &parser_context,
-            "dir",
-            longhands::direction::parse_declared,
-            push,
-        );
-    }
-
-    fn parse_mathml_attribute<F>(
-        self,
-        parser_context: &ParserContext,
-        attr_name: &str,
-        parse: F,
-        push: &mut impl FnMut(PropertyDeclaration),
-    ) where
-        F: for<'i> FnOnce(
-            &ParserContext,
-            &mut cssparser::Parser<'i>,
-        ) -> Result<PropertyDeclaration, style_traits::ParseError>,
-    {
-        self.parse_mathml_attribute_matching(parser_context, attr_name, |_| true, parse, push)
-    }
-
-    fn parse_mathml_attribute_matching<P, F>(
-        self,
-        parser_context: &ParserContext,
-        attr_name: &str,
-        predicate: P,
-        parse: F,
-        push: &mut impl FnMut(PropertyDeclaration),
-    ) where
-        P: FnOnce(&PropertyDeclaration) -> bool,
-        F: for<'i> FnOnce(
-            &ParserContext,
-            &mut cssparser::Parser<'i>,
-        ) -> Result<PropertyDeclaration, style_traits::ParseError>,
-    {
-        let element = self.upcast::<Element>();
-        if let Some(value) = element.get_attr_val_for_layout(&ns!(), &LocalName::from(attr_name)) {
+        let attribute = |name| element.get_attr_val_for_layout(&ns!(), &name);
+        let mut parse = |value: Option<&str>, parse: ParseDeclaration| {
+            let Some(value) = value else {
+                return;
+            };
             let mut parser = cssparser::Parser::new(value);
-            if let Ok(property) =
-                parser.parse_entirely(|parse_input| parse(parser_context, parse_input)) &&
-                predicate(&property)
-            {
+            if let Ok(property) = parser.parse_entirely(|input| parse(&parser_context, input)) {
                 push(property);
             }
+        };
+
+        // https://w3c.github.io/mathml-core/#dfn-mathcolor
+        // https://w3c.github.io/mathml-core/#dfn-mathbackground
+        parse(
+            attribute(local_name!("mathcolor")),
+            longhands::color::parse_declared,
+        );
+        parse(
+            attribute(local_name!("mathbackground")),
+            longhands::background_color::parse_declared,
+        );
+        // https://w3c.github.io/mathml-core/#dfn-mathsize
+        // Keywords such as `big` and `larger` are not allowed.
+        parse(
+            attribute(local_name!("mathsize")),
+            |context, input| match longhands::font_size::parse_declared(context, input)? {
+                size @ PropertyDeclaration::FontSize(FontSize::Length(..)) => Ok(size),
+                _ => Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError)),
+            },
+        );
+        // https://w3c.github.io/mathml-core/#dfn-dir
+        parse(
+            attribute(local_name!("dir")).filter(|dir| is_one_of(dir, ["ltr", "rtl"])),
+            longhands::direction::parse_declared,
+        );
+        // https://w3c.github.io/mathml-core/#dfn-displaystyle
+        parse(
+            match attribute(local_name!("displaystyle")) {
+                Some(value) if value.eq_ignore_ascii_case("true") => Some("normal"),
+                Some(value) if value.eq_ignore_ascii_case("false") => Some("compact"),
+                _ => None,
+            },
+            longhands::math_style::parse_declared,
+        );
+        // https://w3c.github.io/mathml-core/#dfn-scriptlevel
+        let script_level = attribute(local_name!("scriptlevel")).and_then(script_level);
+        parse(
+            script_level.as_deref(),
+            longhands::math_depth::parse_declared,
+        );
+        // https://w3c.github.io/mathml-core/#dfn-mathvariant
+        if *element.local_name() == local_name!("mi") {
+            parse(
+                attribute(local_name!("mathvariant"))
+                    .filter(|variant| is_one_of(variant, ["normal"]))
+                    .map(|_| "none"),
+                longhands::text_transform::parse_declared,
+            );
         }
     }
 }
 
+type ParseDeclaration =
+    fn(&ParserContext, &mut cssparser::Parser<'_>) -> Result<PropertyDeclaration, ParseError>;
+
+fn is_one_of<const COUNT: usize>(value: &str, keywords: [&str; COUNT]) -> bool {
+    keywords
+        .iter()
+        .any(|keyword| value.eq_ignore_ascii_case(keyword))
+}
+
+/// The `math-depth` for a `scriptlevel`: with a sign, it is added to the one of the parent.
+fn script_level(value: &str) -> Option<String> {
+    let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some(if digits.len() == value.len() {
+        value.to_owned()
+    } else {
+        format!("add({value})")
+    })
+}
+
 impl MathMLElementMethods<crate::DomTypeHolder> for MathMLElement {
     global_event_handlers!();
+
+    /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-elementcssinlinestyle-attributestylemap>
+    fn AttributeStyleMap(&self, cx: &mut JSContext) -> DomRoot<StylePropertyMap> {
+        let declaration = self.Style(cx);
+        self.upcast::<Element>()
+            .attribute_style_map(cx, &declaration)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#the-style-attribute>
+    fn Style(&self, cx: &mut JSContext) -> DomRoot<CSSStyleDeclaration> {
+        self.style_decl.or_init(|| {
+            let global = self.owner_window();
+            CSSStyleDeclaration::new(
+                cx,
+                &global,
+                CSSStyleOwner::Element(Dom::from_ref(self.upcast())),
+                None,
+                CSSModificationAccess::ReadWrite,
+            )
+        })
+    }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-dataset>
     fn Dataset(&self, cx: &mut JSContext) -> DomRoot<DOMStringMap> {

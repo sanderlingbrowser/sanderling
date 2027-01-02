@@ -92,11 +92,14 @@ where
     }
 }
 
-/// Whether the children of a node have no styles yet, as they wait for a layout.
+/// Whether the children of a node have no styles yet, as they wait for a layout, or as they are
+/// skipped.
 pub(crate) fn children_await_layout(node: ServoLayoutNode<'_>) -> bool {
     node.as_element()
         .and_then(|element| element.style_data())
-        .is_some_and(|data| data.container_query.size() == ContainerSize::Awaited)
+        .is_some_and(|data| {
+            data.container_query.size() == ContainerSize::Awaited || data.skipping.leaves_out()
+        })
 }
 
 /// The size that queries see. The box of the element may be missing.

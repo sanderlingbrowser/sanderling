@@ -1,8 +1,9 @@
-//! The page for somebody new, at `sanderling://welcome`: one question about how they use the web,
+//! The page for somebody new, at `sanderling://welcome`: what to call them, one question about how they use the web,
 //! and what Sanderling sets up for that. README.md says how to add to it.
 //!
 //! The page understands the answer by itself, with a small model, see `tools/welcome`. The browser
-//! never gets the words, only which settings to change, see `browser/welcoming.rs`.
+//! gets the words once, at the end, for the scene in the first tab, and forgets them, see
+//! `browser/welcoming.rs`. Nothing writes them down. Only the name is kept.
 
 use url::Url;
 
@@ -31,9 +32,6 @@ pub fn file(path: &str) -> Option<(&'static [u8], &'static str)> {
         _ => return None,
     })
 }
-
-/// How much code draws the scene, in bytes, as the page tells.
-pub const SCENE_BYTES: usize = include_bytes!("scene.frag").len() + include_bytes!("scene.js").len();
 
 pub fn address() -> Url {
     Url::parse(&format!("{SCHEME}://{HOST}/")).expect("is an address")

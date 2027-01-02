@@ -29,6 +29,7 @@ use crate::address;
 use crate::focus_page;
 use crate::appearance::SystemTheme;
 use crate::focus::Focus;
+use crate::listening::Ear;
 use crate::history::{History, News};
 use crate::private;
 use crate::session::Saved;
@@ -124,6 +125,8 @@ pub struct Shared {
     pub travelling: RefCell<Option<Travel>>,
     /// What the user wants to keep to.
     pub focus: Focus,
+    /// Lets the user speak instead of typing that.
+    pub ear: Ear,
 }
 
 pub enum Wish {

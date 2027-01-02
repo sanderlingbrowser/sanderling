@@ -48,6 +48,16 @@ impl CachedFrozenArray {
             .set(retval.get());
     }
 
+    /// Sanderling: for who makes the array elsewhere.
+    pub(crate) fn get(&self) -> Option<JSVal> {
+        self.frozen_value.borrow().as_ref().map(|value| value.get())
+    }
+
+    pub(crate) fn set(&self, value: JSVal) {
+        *self.frozen_value.borrow_mut() = Some(Heap::default());
+        self.frozen_value.borrow().as_ref().unwrap().set(value);
+    }
+
     pub(crate) fn clear(&self) {
         *self.frozen_value.borrow_mut() = None;
     }

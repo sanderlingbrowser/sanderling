@@ -18,7 +18,6 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::document::visited;
 use crate::dom::element::referrer_policy_for_element;
 use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
-use crate::dom::svg::svgaelement::SVGAElement;
 use crate::dom::html::htmlareaelement::HTMLAreaElement;
 use crate::dom::html::htmlformelement::HTMLFormElement;
 use crate::dom::html::htmllinkelement::HTMLLinkElement;
@@ -210,7 +209,7 @@ impl LinkRelations {
             Self::ALLOWED_LINK_RELATIONS
         } else if element.is::<HTMLAnchorElement>() ||
             element.is::<HTMLAreaElement>() ||
-            element.is::<SVGAElement>()
+            element.is_link_outside_html()
         {
             Self::ALLOWED_ANCHOR_OR_AREA_RELATIONS
         } else if element.is::<HTMLFormElement>() {
@@ -353,7 +352,7 @@ pub(crate) fn get_element_target(
     assert!(
         subject.is::<HTMLAreaElement>() ||
             subject.is::<HTMLAnchorElement>() ||
-            subject.is::<SVGAElement>() ||
+            subject.is_link_outside_html() ||
             subject.is::<HTMLFormElement>()
     );
 
@@ -465,7 +464,7 @@ pub(crate) fn follow_hyperlink(
     let target_attribute_value =
         if subject.is::<HTMLAreaElement>() ||
             subject.is::<HTMLAnchorElement>() ||
-            subject.is::<SVGAElement>()
+            subject.is_link_outside_html()
         {
             if document
                 .event_handler()
@@ -562,7 +561,7 @@ pub(crate) fn follow_hyperlink(
             .as_global_scope()
             .upgrade_insecure_navigations_set()
             .clone();
-        let load_data = LoadData::new(
+        let mut load_data = LoadData::new(
             LoadOrigin::Script(document.origin().snapshot()),
             url,
             document.about_base_url(),
@@ -575,6 +574,7 @@ pub(crate) fn follow_hyperlink(
             document.has_trustworthy_ancestor_origin(),
             document.creation_sandboxing_flag_set_considering_parent_iframe(),
         );
+        load_data.has_transient_activation = window.has_transient_activation();
         debug!("following hyperlink to {}", load_data.url);
         match target_document {
             Some(target_document) => navigate(

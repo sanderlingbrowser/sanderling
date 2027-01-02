@@ -592,6 +592,24 @@ impl Font {
         cap_height(&self.skrifa_font, self.descriptor.pt_size)
     }
 
+    /// Added for Sanderling: how much smaller the first and the second level of scripts in a
+    /// formula are, if the font has a `MATH` table.
+    pub fn math_script_scales(&self) -> (Option<f32>, Option<f32>) {
+        let Ok(constants) = self
+            .skrifa_font
+            .tables()
+            .math()
+            .and_then(|table| table.math_constants())
+        else {
+            return (None, None);
+        };
+        let scale = |percent: i16| (percent > 0).then(|| f32::from(percent) / 100.);
+        (
+            scale(constants.script_percent_scale_down()),
+            scale(constants.script_script_percent_scale_down()),
+        )
+    }
+
     /// A unique identifier for the font, allowing comparison.
     pub fn identifier(&self) -> AtomicRef<'_, FontIdentifier> {
         self.template.identifier()

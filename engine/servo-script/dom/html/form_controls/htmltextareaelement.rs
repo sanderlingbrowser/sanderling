@@ -63,6 +63,9 @@ pub(crate) struct HTMLTextAreaElement {
     /// <https://html.spec.whatwg.org/multipage/#user-validity>
     user_validity: Cell<bool>,
     changed_by_user_while_focused: Cell<bool>,
+    /// Added for Sanderling: the value that the page knows from the last `change` event, or the
+    /// one at the time of the focus.
+    committed_value: DomRefCell<Option<String>>,
     form_owner: MutNullableDom<HTMLFormElement>,
     labels_node_list: MutNullableDom<NodeList>,
     validity_state: MutNullableDom<ValidityState>,
@@ -137,6 +140,7 @@ impl HTMLTextAreaElement {
             value_dirty: Cell::new(false),
             user_validity: Cell::new(false),
             changed_by_user_while_focused: Cell::new(false),
+            committed_value: Default::default(),
             form_owner: Default::default(),
             labels_node_list: Default::default(),
             validity_state: Default::default(),
@@ -186,6 +190,29 @@ impl HTMLTextAreaElement {
         self.update_user_valid_state(cx.no_gc());
     }
 
+    /// Fires `change` if the user has changed the text and it isn't back at what it was. Called
+    /// when the element loses the focus.
+    pub(crate) fn commit_change_of_user(&self, cx: &mut JSContext) {
+        if !self.changed_by_user_while_focused.replace(false) {
+            return;
+        }
+        self.set_user_validity(cx.no_gc(), true);
+        let value = String::from(self.Value());
+        if self.committed_value.borrow().as_ref() == Some(&value) {
+            return;
+        }
+        *self.committed_value.borrow_mut() = Some(value);
+        self.upcast::<EventTarget>()
+            .fire_bubbling_event(cx, atom!("change"));
+    }
+
+    /// A script has set the text: the page knows it, if it wasn't an answer to what the user typed.
+    fn note_value_of_script(&self) {
+        if !self.changed_by_user_while_focused.get() && self.committed_value.borrow().is_some() {
+            *self.committed_value.borrow_mut() = Some(String::from(self.Value()));
+        }
+    }
+
     fn handle_focus_event(&self, cx: &mut JSContext, event: &FocusEvent) {
         let event_type = event.upcast::<Event>().type_();
         let document = self.owner_document();
@@ -193,8 +220,10 @@ impl HTMLTextAreaElement {
             document
                 .embedder_controls()
                 .hide_embedder_control_for_element(self.upcast());
-            self.set_user_validity(cx.no_gc(), self.changed_by_user_while_focused.get());
+            *self.committed_value.borrow_mut() = None;
         } else if *event_type == *"focus" {
+            self.changed_by_user_while_focused.set(false);
+            *self.committed_value.borrow_mut() = Some(String::from(self.Value()));
             // If there is a Document selection collapse it. This isn't really specified
             // and there are quite a few open specification issues about the interaction
             // of input and Document selection:
@@ -412,7 +441,7 @@ impl HTMLTextAreaElementMethods<crate::DomTypeHolder> for HTMLTextAreaElement {
     make_uint_getter!(Cols, "cols", DEFAULT_COLS);
 
     // https://html.spec.whatwg.org/multipage/#dom-textarea-cols
-    make_limited_uint_setter!(SetCols, "cols", DEFAULT_COLS);
+    make_limited_uint_setter_with_fallback!(SetCols, "cols", DEFAULT_COLS);
 
     // https://html.spec.whatwg.org/multipage/#dom-input-dirName
     make_getter!(DirName, "dirname");
@@ -471,7 +500,7 @@ impl HTMLTextAreaElementMethods<crate::DomTypeHolder> for HTMLTextAreaElement {
     make_uint_getter!(Rows, "rows", DEFAULT_ROWS);
 
     // https://html.spec.whatwg.org/multipage/#dom-textarea-rows
-    make_limited_uint_setter!(SetRows, "rows", DEFAULT_ROWS);
+    make_limited_uint_setter_with_fallback!(SetRows, "rows", DEFAULT_ROWS);
 
     // https://html.spec.whatwg.org/multipage/#dom-textarea-wrap
     make_getter!(Wrap, "wrap");
@@ -524,6 +553,7 @@ impl HTMLTextAreaElementMethods<crate::DomTypeHolder> for HTMLTextAreaElement {
                 .safe_borrow_mut(cx.no_gc())
                 .clear_selection_to_end();
             self.handle_text_content_changed(cx);
+            self.note_value_of_script();
         }
     }
 
@@ -677,6 +707,8 @@ impl HTMLTextAreaElement {
             .safe_borrow_mut(cx.no_gc())
             .set_content(self.DefaultValue());
         self.handle_text_content_changed(cx);
+        self.changed_by_user_while_focused.set(false);
+        self.note_value_of_script();
     }
 }
 

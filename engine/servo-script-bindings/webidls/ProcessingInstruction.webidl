@@ -8,6 +8,16 @@
 
 [Exposed=Window]
 interface ProcessingInstruction : CharacterData {
+  [Throws] constructor(DOMString target, optional DOMString data = "");
+
   [Constant]
   readonly attribute DOMString target;
+
+  boolean hasAttributes();
+  sequence<DOMString> getAttributeNames();
+  DOMString? getAttribute(DOMString name);
+  [Throws] undefined setAttribute(DOMString name, DOMString value);
+  undefined removeAttribute(DOMString name);
+  [Throws] boolean toggleAttribute(DOMString name, optional boolean force);
+  boolean hasAttribute(DOMString name);
 };

@@ -265,6 +265,10 @@ impl Popup {
         (is_inside && self.is_visible()).then_some(point)
     }
 
+    pub fn id(&self) -> servo::WebViewId {
+        self.webview.id()
+    }
+
     pub fn notify_input_event(&self, event: InputEvent) {
         self.page.shrinks_left.set(SHRINKS);
         self.webview.notify_input_event(event);

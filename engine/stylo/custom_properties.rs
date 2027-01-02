@@ -182,13 +182,15 @@ fn reify_variable_value_range(
         };
         let (fallback, has_fallback) = if let Some(fallback) = var.fallback.as_ref() {
             debug_assert!(fallback.start <= fallback.end);
+            // Sanderling: the spaces after the comma belong to the fallback.
+            let start = css[..fallback.start.get()].trim_end().len();
 
             (
                 reify_variable_value_range(
                     css,
                     references,
                     reference_index,
-                    fallback.start.get(),
+                    start,
                     fallback.end.get(),
                 )?,
                 true,

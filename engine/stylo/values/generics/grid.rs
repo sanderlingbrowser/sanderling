@@ -7,7 +7,7 @@
 
 use crate::derives::*;
 use crate::parser::{Parse, ParserContext};
-use crate::typed_om::{NumericType, NumericValue, ToTyped, TypedValue, UnitValue};
+use crate::typed_om::{KeywordValue, NumericType, NumericValue, ToTyped, TypedValue, UnitValue};
 use crate::values::specified;
 use crate::values::{CSSFloat, CustomIdent};
 use crate::{One, Zero};
@@ -30,10 +30,8 @@ use thin_vec::ThinVec;
     ToComputedValue,
     ToResolvedValue,
     ToShmem,
-    ToTyped,
 )]
 #[repr(C)]
-#[typed(todo_derive_fields)]
 pub struct GenericGridLine<Integer> {
     /// A custom identifier for named lines, or the empty atom otherwise.
     ///
@@ -79,6 +77,17 @@ where
         } else {
             other.is_auto()
         }
+    }
+}
+
+/// Sanderling: only `auto` has a class.
+impl<Integer: PartialEq + Zero> ToTyped for GridLine<Integer> {
+    fn to_typed(&self, dest: &mut ThinVec<TypedValue>) -> Result<(), ()> {
+        if !self.is_auto() {
+            return Err(());
+        }
+        dest.push(TypedValue::Keyword(KeywordValue(CssString::from("auto"))));
+        Ok(())
     }
 }
 

@@ -23,6 +23,7 @@ use style::data::ElementStyles;
 use style::dom::OpaqueNode;
 use style::properties::ComputedValues;
 use style::selector_parser::{PseudoElement, RestyleDamage};
+use style::values::computed::Contain;
 use style::values::generics::counters::{Content, ContentItem};
 use style::values::specified::Quotes;
 use stylo_atoms::Atom;
@@ -184,6 +185,9 @@ struct Walk<'a, 'dom> {
     /// All counters that are in scope, the innermost ones last.
     counters: Vec<Counter>,
     quote_depth: usize,
+    /// Which of them the element that is visited can change: with style containment, only those made
+    /// in it. <https://drafts.csswg.org/css-contain-2/#containment-style>
+    first_to_change: usize,
     changed: Vec<ServoLayoutElement<'dom>>,
     /// The reversed counters that say no first value, in the order in which they are made.
     reversed: Vec<ReversedCounter>,
@@ -199,6 +203,7 @@ impl<'a, 'dom> Walk<'a, 'dom> {
             new: Numbering::default(),
             counters: Vec::new(),
             quote_depth: 0,
+            first_to_change: 0,
             changed: Vec::new(),
             reversed: Vec::new(),
             reversed_starts,
@@ -223,8 +228,15 @@ impl<'a, 'dom> Walk<'a, 'dom> {
             self.count(&style, Some(element), depth);
         }
 
+        let outside = style
+            .used_containment()
+            .contains(Contain::STYLE)
+            .then(|| (self.first_to_change, self.quote_depth));
         let info = NodeAndStyleInfo::new(node, style);
         self.visit_marker(&info, element, depth);
+        if outside.is_some() {
+            self.first_to_change = self.counters.len();
+        }
         self.visit_pseudo(&info, element, PseudoElement::Before, child_depth);
         if !children_await_layout(node) {
             for child in node.flat_tree_children() {
@@ -232,6 +244,11 @@ impl<'a, 'dom> Walk<'a, 'dom> {
             }
         }
         self.visit_pseudo(&info, element, PseudoElement::After, child_depth);
+        if let Some((first_to_change, quote_depth)) = outside {
+            self.counters.truncate(self.first_to_change);
+            self.first_to_change = first_to_change;
+            self.quote_depth = quote_depth;
+        }
         let still_in_scope = self
             .counters
             .iter()
@@ -319,7 +336,7 @@ impl<'a, 'dom> Walk<'a, 'dom> {
     /// Adds something to a counter, or its own step. `is_set` says whether the same element sets
     /// the counter afterwards.
     fn increment(&mut self, name: &Atom, increment: Option<i32>, is_set: bool, depth: usize) {
-        let counter = self.counter(name, depth);
+        let counter = self.counter_to_change(name, depth);
         let increment = increment.unwrap_or(counter.step);
         // What would be too large leaves the counter as it is.
         counter.value = counter.value.checked_add(increment).unwrap_or(counter.value);
@@ -336,7 +353,7 @@ impl<'a, 'dom> Walk<'a, 'dom> {
     }
 
     fn set(&mut self, name: &Atom, value: i32, depth: usize) {
-        let counter = self.counter(name, depth);
+        let counter = self.counter_to_change(name, depth);
         counter.value = value;
         if let Some(index) = counter.reversed {
             let reversed = &mut self.reversed[index];
@@ -360,8 +377,12 @@ impl<'a, 'dom> Walk<'a, 'dom> {
 
     /// Makes a counter, which takes the place of one that a sibling has made.
     fn reset(&mut self, name: Atom, value: i32, step: i32, depth: usize) {
-        self.counters
-            .retain(|counter| counter.depth != depth || counter.name != name);
+        let mut index = 0;
+        let first_to_change = self.first_to_change;
+        self.counters.retain(|counter| {
+            index += 1;
+            index <= first_to_change || counter.depth != depth || counter.name != name
+        });
         self.counters.push(Counter {
             name,
             value,
@@ -373,10 +394,19 @@ impl<'a, 'dom> Walk<'a, 'dom> {
 
     /// The innermost counter with a name. If there is none, it is made.
     fn counter(&mut self, name: &Atom, depth: usize) -> &mut Counter {
-        let index = self
-            .counters
+        self.counter_from(0, name, depth)
+    }
+
+    /// The same, but not one that is outside of an element with style containment.
+    fn counter_to_change(&mut self, name: &Atom, depth: usize) -> &mut Counter {
+        self.counter_from(self.first_to_change, name, depth)
+    }
+
+    fn counter_from(&mut self, first: usize, name: &Atom, depth: usize) -> &mut Counter {
+        let index = self.counters[first..]
             .iter()
             .rposition(|counter| counter.name == *name)
+            .map(|index| first + index)
             .unwrap_or_else(|| {
                 self.counters.push(Counter {
                     name: name.clone(),

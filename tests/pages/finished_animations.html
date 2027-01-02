@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>loading</title>
+<style>
+  @keyframes appear { from { opacity: 0 } to { opacity: .5 } }
+  @keyframes pulse { from { left: 0 } to { left: 10px } }
+  div { position: relative; width: 50px; height: 20px; background: green; animation: appear .1s; }
+  #beside-endless { animation: appear .1s, pulse 1s infinite; }
+  #fills { animation: appear .1s both; }
+  #longer.changed { animation-duration: .2s; }
+  #before { animation: none; }
+  #before::before { content: "x"; animation: appear .1s; }
+  .changed, #before.changed::before { color: red; }
+  #hidden.changed { display: none; }
+  #renamed.changed { animation: none; }
+</style>
+<div id="alone"></div>
+<div id="beside-endless"></div>
+<div id="fills"></div>
+<div id="longer"></div>
+<div id="before"></div>
+<div id="hidden"></div>
+<div id="renamed"></div>
+<script>
+  const boxes = [...document.querySelectorAll("div")];
+  const starts = Object.fromEntries(boxes.map((box) => [box.id, 0]));
+  const cancelled = [];
+  addEventListener("animationstart", (event) => {
+    if (event.animationName == "appear") starts[event.target.id]++;
+  });
+  addEventListener("animationcancel", (event) => {
+    if (event.animationName == "appear") cancelled.push(event.target.id);
+  });
+  const sleep = (time) => new Promise((resolve) => setTimeout(resolve, time));
+  (async () => {
+    const faults = [];
+    const check = (when, again = []) => {
+      for (const box of boxes) {
+        const wanted = again.includes(box.id) ? 2 : 1;
+        if (starts[box.id] != wanted) faults.push(`${box.id} ${starts[box.id]} times ${when}`);
+        const opacity = getComputedStyle(box).opacity;
+        if (opacity != (box.id == "fills" ? .5 : 1)) faults.push(`${box.id} has ${opacity} ${when}`);
+      }
+    };
+    await sleep(600);
+    check("at first");
+    for (const box of boxes) box.className = "changed";
+    await sleep(400);
+    check("after a class");
+    for (const box of boxes) box.className = "";
+    await sleep(400);
+    const again = ["hidden", "renamed"];
+    check("without the class", again);
+    document.head.append(Object.assign(document.createElement("style"), { textContent: "p { color: red }" }));
+    await sleep(400);
+    check("after a stylesheet", again);
+    for (const box of boxes) box.style.color = "blue";
+    await sleep(400);
+    check("after a style attribute", again);
+    for (const box of boxes) box.style.animation = "none";
+    await sleep(200);
+    if (cancelled.length) faults.push(`cancelled: ${cancelled}`);
+    document.title = faults.length ? `animations: ${faults.join(", ")}` : "animations stay finished";
+  })().catch((error) => document.title = `animations: ${error}`);
+</script>

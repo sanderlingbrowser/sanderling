@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::RefCell;
 use std::default::Default;
 use std::f64::consts::{FRAC_PI_2, PI};
 use std::ops::Range;
@@ -21,6 +22,50 @@ use servo_base::generic_channel::GenericSender;
 use strum::{Display, EnumString};
 use style::color::AbsoluteColor;
 use webrender_api::ImageKey;
+
+/// Added for Sanderling: an arc around the origin, as curves.
+#[derive(Default)]
+struct LastArc {
+    /// Both radii, the angle of the start, the sweep and the rotation.
+    shape: [f64; 5],
+    start: Point,
+    curves: Vec<[Point; 3]>,
+}
+
+impl LastArc {
+    fn new(shape: [f64; 5]) -> Self {
+        let [radius_x, radius_y, start_angle, sweep, rotation] = shape;
+        let arc = kurbo::Arc::new((0., 0.), (radius_x, radius_y), start_angle, sweep, rotation);
+        let mut result = Self {
+            shape,
+            ..Default::default()
+        };
+        // A huge radius would need more curves than fit into memory.
+        let tolerance = (radius_x.abs().max(radius_y.abs()) * 1e-9).max(0.01);
+        for element in arc.path_elements(tolerance) {
+            match element {
+                PathEl::MoveTo(start) => {
+                    result.start = start;
+                    if !has_curves(sweep) {
+                        break;
+                    }
+                },
+                PathEl::CurveTo(a, b, c) => result.curves.push([a, b, c]),
+                _ => unreachable!("an arc consists of curves"),
+            }
+        }
+        result
+    }
+}
+
+/// Whether an arc with this sweep is more than a point.
+fn has_curves(sweep: f64) -> bool {
+    sweep.abs() > 1e-3
+}
+
+thread_local! {
+    static LAST_ARC: RefCell<LastArc> = RefCell::default();
+}
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Path(pub BezPath);
@@ -571,16 +616,25 @@ impl Path {
         sweep: f64,
         rotation: f64,
     ) {
-        let arc = kurbo::Arc::new(center, radii, start_angle, sweep, rotation);
-        let mut iter = arc.path_elements(0.01);
-
-        let Some(PathEl::MoveTo(start_point)) = iter.next() else {
-            unreachable!()
-        };
-        self.line_to(start_point.x, start_point.y);
-        if sweep.abs() > 1e-3 {
-            self.0.extend(iter);
-        }
+        // Sanderling: charts draw the same arc at thousands of places, so the last one is kept.
+        LAST_ARC.with_borrow_mut(|arc| {
+            let shape = [radii.0, radii.1, start_angle, sweep, rotation];
+            if arc.shape != shape {
+                *arc = LastArc::new(shape);
+            }
+            let center = kurbo::Vec2::from(center);
+            let start = arc.start + center;
+            self.line_to(start.x, start.y);
+            self.0.extend(
+                arc.curves
+                    .iter()
+                    .map(|[a, b, c]| PathEl::CurveTo(*a + center, *b + center, *c + center)),
+            );
+            // A huge one has many parts.
+            if arc.curves.len() > 256 {
+                *arc = LastArc::default();
+            }
+        });
     }
 
     /// Appends a quarter arc, sweeping clockwise by [`FRAC_PI_2`], for a `roundRect` corner.
@@ -1122,5 +1176,43 @@ impl std::fmt::Debug for TextRun {
             .field("glyphs_and_positions", &self.glyphs_and_positions)
             .field("size", &self.bounds)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_kept_arc_is_the_same_as_a_new_one() {
+        let arcs = [
+            ((10.5, 20.25), (3., 3.), 0., 2. * PI, 0.),
+            ((700.1, -20.7), (3., 3.), 0., 2. * PI, 0.),
+            ((1. / 3., 5.), (3., 4.), 0.3, -1.2, 0.7),
+            ((99.9, 1e6), (3., 4.), 0.3, -1.2, 0.7),
+            ((1., 2.), (0., 0.), 0., 0., 0.),
+            ((1., 2.), (200., 200.), 1., 1e-4, 0.),
+            // Its curves would not fit into memory.
+            ((1., 2.), (1e300, 1e300), 1., 1e-4, 0.),
+        ];
+        for (center, radii, start, sweep, rotation) in arcs {
+            let mut path = Path::default();
+            path.append_ellipse_arc(center, radii, start, sweep, rotation);
+            let arc = kurbo::Arc::new(center, radii, start, sweep, rotation);
+            let count = if has_curves(sweep) { usize::MAX } else { 1 };
+            let expected: Vec<_> = arc.path_elements(0.01).take(count).collect();
+            let elements = path.0.elements();
+            assert_eq!(elements[0], expected[0]);
+            assert_eq!(elements[elements.len() + 1 - expected.len()..], expected[1..]);
+        }
+    }
+
+    #[test]
+    fn a_huge_arc_has_few_curves() {
+        for radius in [1e7, 1e20, 1e300] {
+            let mut path = Path::default();
+            path.append_ellipse_arc((0., 0.), (radius, 1.), 0., 2. * PI, 0.);
+            assert!(path.0.elements().len() < 100);
+        }
     }
 }

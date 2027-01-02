@@ -33,7 +33,7 @@ use script_bindings::reflector::{DomObject, reflect_dom_object_with_proto};
 use script_bindings::root::DomRoot;
 use script_bindings::str::DOMString;
 use style::animation::ProgressStyle;
-use style::servo::scripted_animation::{
+use style::servo::scripted_animation::{SetByScript, 
     GivenTimes, ScriptedAnimation, ScriptedTiming, SharedTiming, TimelineTime,
 };
 use style::stylesheets::CssRuleType;
@@ -279,11 +279,16 @@ impl Animation {
     }
 
     /// Lets styles that have been set take effect on an animation of a stylesheet.
-    fn update_styles(&self, cx: &mut JSContext) {
+    pub(crate) fn update_styles(&self, cx: &mut JSContext) {
         if self.id_in_style.is_some() {
             self.window
                 .layout_reflow(cx, QueryMsg::ResolvedFontStyleQuery);
         }
+    }
+
+    /// From now on stylesheets do not change this any more.
+    pub(crate) fn set_by_script(&self, what: SetByScript) {
+        self.timing.write().set_by_script.insert(what);
     }
 
     fn kind_of(timeline: Option<&AnimationTimeline>) -> TimelineTime {
@@ -362,7 +367,7 @@ impl Animation {
         };
         // The shortest way to write the number.
         let number = number.to_string().parse().unwrap_or(number as f64);
-        let offset = CSSUnitValue::new(cx, &self.window, None, number, unit);
+        let offset = CSSUnitValue::new(cx, &*self.window, None, number, unit);
         let name = match value.name {
             TimelineRangeName::None => None,
             name => Some(DOMString::from(name.to_css_string())),
@@ -531,6 +536,7 @@ impl Animation {
             self.number,
             Arc::new(effect.keyframes_for_style(&document)),
             effect.composition(),
+            effect.iterations_accumulate(),
             self.timing.clone(),
         ))
     }
@@ -769,6 +775,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
             effect.set_animation(Some(self));
         }
         self.associated_effect.set(effect);
+        self.set_by_script(SetByScript::EFFECT);
         self.effect_changed(cx, true);
     }
 
@@ -839,11 +846,15 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         cx: &mut JSContext,
         time: Option<DoubleOrCSSNumericValue>,
     ) -> ErrorResult {
+        self.update_styles(cx);
         self.look_at_timeline(cx);
         let now = self.now();
         let time = time.map(|time| self.time_from_script(&time)).transpose()?;
         {
             let mut timing = self.timing.write();
+            if timing.start_time.is_some() != time.is_some() {
+                timing.set_by_script.insert(SetByScript::PLAY_STATE);
+            }
             timing.playback_rate = timing.effective_rate();
             timing.pending_rate = None;
             timing.hold_time = match time {
@@ -1105,11 +1116,16 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-play>
     fn Play(&self, cx: &mut JSContext) -> ErrorResult {
-        self.play(cx, true)
+        self.update_styles(cx);
+        self.play(cx, true)?;
+        self.set_by_script(SetByScript::PLAY_STATE);
+        Ok(())
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-pause>
     fn Pause(&self, cx: &mut JSContext) {
+        self.update_styles(cx);
+        self.set_by_script(SetByScript::PLAY_STATE);
         let time = self.current_time_in_seconds(self.now());
         if self.timing.read().follows_progress() {
             let mut timing = self.timing.write();
@@ -1188,8 +1204,10 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-reverse>
     fn Reverse(&self, cx: &mut JSContext) -> ErrorResult {
+        self.update_styles(cx);
         self.look_at_timeline(cx);
         let now = self.now();
+        let was_paused = self.timing.read().is_paused();
         let old = {
             let mut timing = self.timing.write();
             if timing.timeline_time(now).is_none() {
@@ -1203,6 +1221,8 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         let result = self.play(cx, true);
         if result.is_err() {
             self.timing.write().pending_rate = old;
+        } else if was_paused {
+            self.set_by_script(SetByScript::PLAY_STATE);
         }
         result
     }

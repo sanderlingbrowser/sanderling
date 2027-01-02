@@ -590,7 +590,8 @@ impl CanvasState {
             CanvasImageSource::HTMLCanvasElement(canvas) => canvas.origin_is_clean(),
             CanvasImageSource::ImageBitmap(bitmap) => bitmap.origin_is_clean(),
             CanvasImageSource::OffscreenCanvas(canvas) => canvas.origin_is_clean(),
-            CanvasImageSource::CSSStyleValue(_) => true,
+            // Sanderling: pages can get a value with the address of any image.
+            CanvasImageSource::CSSStyleValue(_) => false,
         }
     }
 

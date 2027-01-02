@@ -1174,6 +1174,13 @@ pub fn describe_scripted_caller(cx: &crate::context::JSContext) -> Result<Script
     })
 }
 
+/// Whether there is native stack left for more calls, for loops of native functions that call each
+/// other without a script in between.
+pub fn has_native_stack(cx: &crate::context::JSContext) -> bool {
+    let cx = unsafe { crate::engine::Cx::from_raw(cx.raw_cx_no_gc()) };
+    cx.scope().stack_left().1 > 0
+}
+
 /// Whether the running script has muted errors: see [`CompileOptionsWrapper::set_muted_errors`].
 pub fn is_scripted_caller_muted(cx: &crate::context::JSContext) -> bool {
     unsafe { crate::engine::Cx::from_raw(cx.raw_cx_no_gc()) }.is_caller_muted()
@@ -1242,6 +1249,14 @@ pub fn error_info_from_exception_stack(
 pub fn pin_array_buffer(cx: &mut crate::context::JSContext, buffer: HandleObject) {
     unsafe {
         crate::engine::pin(crate::engine::Cx::from_raw(cx.raw_cx()), buffer.get(), true);
+    }
+}
+
+/// Nobody hears of the `Atomics.waitAsync` of this global's scripts any more, which would otherwise keep it in memory.
+pub fn forget_async_waits(cx: &crate::context::JSContext, global: HandleObject) {
+    unsafe {
+        let owner = crate::engine::object_owner(global.get());
+        crate::engine::Cx::from_raw(cx.raw_cx_no_gc()).scope().forget_waits(owner);
     }
 }
 

@@ -27,6 +27,7 @@ use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::messageport::MessagePort;
+use crate::dom::htmlstreamparser::HTMLStreamParser;
 use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
 use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
 use crate::dom::readablestreamdefaultcontroller::{EnqueuedValue, QueueWithSizes, ValueWithSize};
@@ -292,6 +293,8 @@ pub enum UnderlyingSinkType {
     },
     /// Algorithms supporting transform streams are implemented in Rust.
     Transform(Dom<TransformStream>, TracedPromise),
+    /// Sanderling: for `streamHTML()` and its relatives.
+    HTML(Dom<HTMLStreamParser>),
 }
 
 /// The type of sink algorithms we are using.
@@ -317,6 +320,7 @@ pub(crate) enum UnderlyingSinkTypeRef<'a> {
     },
     /// Algorithms supporting transform streams are implemented in Rust.
     Transform(&'a TransformStream, &'a RootedPromise),
+    HTML(&'a HTMLStreamParser),
 }
 
 impl<'a> UnderlyingSinkTypeRef<'a> {
@@ -358,6 +362,9 @@ impl From<UnderlyingSinkTypeRef<'_>> for UnderlyingSinkType {
             },
             UnderlyingSinkTypeRef::Transform(stream, promise) => {
                 UnderlyingSinkType::Transform(Dom::from_ref(stream), promise.to_traced())
+            },
+            UnderlyingSinkTypeRef::HTML(parser) => {
+                UnderlyingSinkType::HTML(Dom::from_ref(parser))
             },
         }
     }
@@ -476,6 +483,7 @@ impl WritableStreamDefaultController {
             UnderlyingSinkType::Transform(_, _) => {
                 return;
             },
+            UnderlyingSinkType::HTML(_) => {},
         }
 
         // Set controller.[[strategySizeAlgorithm]] to undefined.
@@ -591,7 +599,7 @@ impl WritableStreamDefaultController {
 
                 Ok(start_promise)
             },
-            UnderlyingSinkType::Transfer { .. } => {
+            UnderlyingSinkType::Transfer { .. } | UnderlyingSinkType::HTML(_) => {
                 // Let startAlgorithm be an algorithm that returns undefined.
                 Ok(Promise::new_resolved(cx, global, ()))
             },
@@ -661,6 +669,10 @@ impl WritableStreamDefaultController {
                 stream
                     .transform_stream_default_sink_abort_algorithm(cx, global, reason)
                     .expect("Transform stream default sink abort algorithm should not fail.")
+            },
+            UnderlyingSinkType::HTML(parser) => {
+                parser.abort(cx);
+                Promise::new_resolved(cx, global, ())
             },
         };
 
@@ -746,6 +758,7 @@ impl WritableStreamDefaultController {
                     .transform_stream_default_sink_write_algorithm(cx, global, chunk)
                     .expect("Transform stream default sink write algorithm should not fail.")
             },
+            UnderlyingSinkType::HTML(parser) => parser.write(cx, global, chunk),
         }
     }
 
@@ -793,6 +806,7 @@ impl WritableStreamDefaultController {
                     .transform_stream_default_sink_close_algorithm(cx, global)
                     .expect("Transform stream default sink close algorithm should not fail.")
             },
+            UnderlyingSinkType::HTML(parser) => parser.close(cx, global),
         }
     }
 

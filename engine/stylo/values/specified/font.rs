@@ -515,7 +515,6 @@ pub enum FontSizeKeyword {
     XXXLarge,
     /// Indicate whether to apply font-size: math is specified so that extra
     /// scaling due to math-depth changes is applied during the cascade.
-    #[cfg(feature = "gecko")]
     Math,
     #[css(skip)]
     None,
@@ -529,15 +528,8 @@ impl FontSizeKeyword {
     }
 
     /// Returns true if the font size is the math keyword
-    #[cfg(feature = "gecko")]
     pub fn is_math(self) -> bool {
         matches!(self, Self::Math)
-    }
-
-    /// Returns true if the font size is the math keyword
-    #[cfg(feature = "servo")]
-    pub fn is_math(self) -> bool {
-        false
     }
 }
 
@@ -595,7 +587,6 @@ impl KeywordInfo {
     /// text-zoom.
     fn to_computed_value(&self, context: &Context) -> CSSPixelLength {
         debug_assert_ne!(self.kw, FontSizeKeyword::None);
-        #[cfg(feature = "gecko")]
         debug_assert_ne!(self.kw, FontSizeKeyword::Math);
         let base = context.maybe_zoom_text(self.kw.to_length(context).0);
         let zoom_factor = context.style().effective_zoom.value();
@@ -822,7 +813,6 @@ impl FontSizeKeyword {
         quirks_mode: QuirksMode,
         base_size: Length,
     ) -> NonNegativeLength {
-        #[cfg(feature = "gecko")]
         debug_assert_ne!(*self, FontSizeKeyword::Math);
         // The tables in this function are originally from
         // nsRuleNode::CalcFontPointSize in Gecko:
@@ -944,8 +934,6 @@ impl FontSize {
                     if i.kw.is_math() {
                         // Scaling is done in recompute_math_font_size_if_needed().
                         info = compose_keyword(1.);
-                        // i.kw will always be FontSizeKeyword::Math here. But writing it this
-                        // allows this code to compile for servo where the Math variant is cfg'd out.
                         info.kw = i.kw;
                         NoCalcLength::from_em(1.).to_computed_value_with_base_size(
                             context,

@@ -46,7 +46,8 @@ use stylo_atoms::Atom;
 use stylo_dom::ElementState;
 
 use crate::dom::bindings::inheritance::{
-    CharacterDataTypeId, DocumentFragmentTypeId, ElementTypeId, HTMLElementTypeId, NodeTypeId,
+    CharacterDataTypeId, DocumentFragmentTypeId, ElementTypeId, HTMLElementTypeId,
+    MathMLElementTypeId, NodeTypeId,
 };
 use crate::dom::bindings::root::LayoutDom;
 use crate::dom::element::Element;
@@ -601,6 +602,13 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
                 return true;
             }
 
+            // The size of an inline picture also depends on it.
+            if old.used_containment() != new.used_containment() ||
+                old.get_box().content_visibility != new.get_box().content_visibility
+            {
+                return true;
+            }
+
             // Only consider changes to the `quotes` attribute if they actually apply to this
             // style (if it is a pseudo-element that supports it).
             if matches!(
@@ -625,7 +633,6 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
                 let old_column = old.get_column();
                 let new_column = new.get_column();
                 if old_box.overflow_x.is_scrollable() != new_box.overflow_x.is_scrollable() ||
-                    old.used_container_type().is_empty() != new.used_container_type().is_empty() ||
                     old_column.is_multicol() != new_column.is_multicol() ||
                     old_column.column_span != new_column.column_span ||
                     alignment_establishes_new_block_formatting_context(old) !=
@@ -872,6 +879,21 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
                     (direction == HorizontalDirection::Rtl) ==
                         self.element.is_right_to_left_for_layout()
                 }),
+            NonTSPseudoClass::Heading(ref levels) => {
+                let level = match *self.element.local_name() {
+                    _ if !self.element.is_html_element() => None,
+                    local_name!("h1") => Some(1),
+                    local_name!("h2") => Some(2),
+                    local_name!("h3") => Some(3),
+                    local_name!("h4") => Some(4),
+                    local_name!("h5") => Some(5),
+                    local_name!("h6") => Some(6),
+                    _ => None,
+                };
+                level.is_some_and(|level| {
+                    levels.as_ref().is_none_or(|levels| levels.contains(&level))
+                })
+            },
             NonTSPseudoClass::Lang(ref lang) => self.match_element_lang(None, lang),
 
             NonTSPseudoClass::ServoNonZeroBorder => !matches!(
@@ -940,7 +962,10 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
                 HTMLElementTypeId::HTMLAnchorElement,
             )) |
             NodeTypeId::Element(ElementTypeId::HTMLElement(HTMLElementTypeId::HTMLAreaElement)) |
-            NodeTypeId::Element(ElementTypeId::HTMLElement(HTMLElementTypeId::HTMLLinkElement)) => {
+            NodeTypeId::Element(ElementTypeId::HTMLElement(HTMLElementTypeId::HTMLLinkElement)) |
+            NodeTypeId::Element(ElementTypeId::MathMLElement(
+                MathMLElementTypeId::MathMLAnchorElement,
+            )) => {
                 self.element
                     .get_attr_val_for_layout(&ns!(), &local_name!("href"))
                     .is_some()

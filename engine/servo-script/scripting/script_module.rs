@@ -337,7 +337,8 @@ impl ModuleTree {
             disabled: false,
             media: MediaListOrString::String(DOMString::new()),
         };
-        let sheet = CSSStyleSheet::Constructor(cx, global.as_window(), None, &dictionary);
+        let sheet = CSSStyleSheet::Constructor(cx, global.as_window(), None, &dictionary)
+            .expect("the URL of a loaded script is valid");
 
         // Step 6. Run the steps to synchronously replace the rules of a CSSStyleSheet on sheet
         // given source.

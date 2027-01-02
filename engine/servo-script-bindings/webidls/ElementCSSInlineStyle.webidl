@@ -7,4 +7,6 @@
 [Exposed=Window]
 interface mixin ElementCSSInlineStyle {
   [SameObject, PutForwards=cssText] readonly attribute CSSStyleDeclaration style;
+  // https://drafts.css-houdini.org/css-typed-om-1/#declared-stylepropertymap-objects
+  [SameObject] readonly attribute StylePropertyMap attributeStyleMap;
 };

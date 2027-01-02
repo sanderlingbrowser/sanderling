@@ -272,14 +272,18 @@ pub(crate) unsafe fn owner_realm(owner: u16) -> Option<Rc<RealmData>> {
     (!realm.is_null()).then(|| RealmData::held(realm))
 }
 
+/// Whether there is still the realm that marked its objects `owner`, and never was another one with the number.
+pub(crate) fn is_there(owner: u16) -> bool {
+    REALMS.with(|r| {
+        let known = &r.borrow().known[usize::from(owner)];
+        !known.realm.is_null() && !known.again
+    })
+}
+
 /// Whether a function of the realm with the number `owner` that the current one calls runs there. Not across a wall, which functions only pass in
 /// wrappers, and not if the number was that of another realm before, whose objects are not to get into this one.
 pub(crate) fn can_enter(owner: u16) -> bool {
-    let is_there = REALMS.with(|r| {
-        let known = &r.borrow().known[usize::from(owner)];
-        !known.realm.is_null() && !known.again
-    });
-    is_there && compartment(owner) == current().compartment()
+    is_there(owner) && compartment(owner) == current().compartment()
 }
 
 pub(crate) unsafe fn JS_NewRealmOptions() -> *mut root::JS::RealmOptions {
@@ -467,6 +471,10 @@ pub(crate) unsafe fn GetRealmErrorPrototype(cx: *mut root::JSContext) -> *mut ro
 
 pub(crate) unsafe fn GetRealmIteratorPrototype(cx: *mut root::JSContext) -> *mut root::JSObject {
     from_object(Cx::from_raw(cx).scope().context.iterator_proto)
+}
+
+pub(crate) unsafe fn GetRealmAsyncIteratorPrototype(cx: *mut root::JSContext) -> *mut root::JSObject {
+    from_object(Cx::from_raw(cx).scope().context.async_iterator_proto)
 }
 
 pub(crate) unsafe fn GetRealmPrincipals(realm: *mut root::JS::Realm) -> *mut root::JSPrincipals {

@@ -333,6 +333,7 @@ impl Panel {
             faint: MUTED,
             accent: MINT,
             selection: Color::from_rgb8(40, 86, 100),
+            active: None,
             tabs: &crate::tab_color::DARK,
         };
         draw_field(

@@ -95,6 +95,19 @@ impl HTMLButtonElement {
         self.button_type.get()
     }
 
+    /// Sanderling: whether a link around this is followed by a click, as this sends and resets no form
+    /// and opens or commands nothing.
+    pub(crate) fn leaves_click_to_link(&self) -> bool {
+        let element = self.upcast::<Element>();
+        if element.has_attribute(&local_name!("popovertarget")) ||
+            element.has_attribute(&local_name!("commandfor"))
+        {
+            return false;
+        }
+        self.form_owner().is_none() ||
+            !(self.is_submit_button() || self.button_type.get() == ButtonType::Reset)
+    }
+
     pub(crate) fn is_submit_button(&self) -> bool {
         match self.button_type.get() {
             ButtonType::Auto => {

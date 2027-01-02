@@ -58,6 +58,7 @@ use servo_media::{Backend, BackendInit, ClientContextId, SupportsMediaType};
 use servo_media_dummy::DummyBackend;
 
 pub use crate::canvas::{CanvasFeed, Drawing};
+pub use crate::jitter::Resampler;
 pub use crate::decode::{hardware_decoding, set_hardware_decoding};
 pub use crate::decode::live::{LiveAudio, LiveVideo};
 pub use crate::decode::{Failed, Picture, Sound, supports};

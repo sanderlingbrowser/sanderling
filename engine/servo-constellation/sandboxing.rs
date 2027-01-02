@@ -463,7 +463,7 @@ pub fn spawn_multiprocess(
     ipc_channel::ipc::expect_untrusted_messages();
     let (server, token) = IpcOneShotServer::<Result<IpcSender<UnprivilegedContent>, String>>::new()?;
     // Programs can have secrets in their environment. A page must not find them there.
-    let environment = ["RUST_BACKTRACE", "RUST_LOG", "LD_LIBRARY_PATH", "LD_PRELOAD"]
+    let environment = ["RUST_BACKTRACE", "RUST_LOG", "SANDERLING_SLOW_STEPS", "LD_LIBRARY_PATH", "LD_PRELOAD"]
         .into_iter()
         .chain(content.variables().iter().copied())
         .filter_map(|name| Some((name.into(), env::var_os(name)?)))

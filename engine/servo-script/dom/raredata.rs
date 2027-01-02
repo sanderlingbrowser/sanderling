@@ -19,8 +19,10 @@ use crate::dom::bindings::trace::HashMapTracedValues;
 use crate::dom::closewatcher::internalclosewatcher::InternalCloseWatcher;
 use crate::dom::customelementregistry::{
     CustomElementDefinition, CustomElementReaction, CustomElementRegistry, CustomElementState,
+    NullRegistry,
 };
 use crate::dom::domtokenlist::DOMTokenList;
+use crate::dom::element::aria::AriaReferences;
 use crate::dom::html::htmlcollection::HTMLCollection;
 use crate::dom::html::htmlelement::{HTMLElement, PopoverState};
 use crate::dom::html::htmlslotelement::SlottableData;
@@ -29,6 +31,8 @@ use crate::dom::intersectionobserver::IntersectionObserverRegistration;
 use crate::dom::mutationobserver::RegisteredObserver;
 use crate::dom::nodelist::NodeList;
 use crate::dom::shadowroot::shadowroot::ShadowRoot;
+use crate::dom::stylepropertymap::StylePropertyMap;
+use crate::dom::stylepropertymapreadonly::StylePropertyMapReadOnly;
 use crate::dom::toggleevent::ToggleTaskTracker;
 use crate::dom::types::Element;
 use crate::dom::window::LayoutValue;
@@ -83,7 +87,9 @@ pub(crate) struct ElementRareData {
     /// <https://dom.spec.whatwg.org/#concept-element-custom-element-state>
     pub(crate) custom_element_state: CustomElementState,
     /// <https://dom.spec.whatwg.org/#dom-element-customelementregistry>
+    /// Sanderling: only if it is a scoped one. See `RegistryState`.
     pub(crate) custom_element_registry: Option<Dom<CustomElementRegistry>>,
+    pub(crate) null_registry: NullRegistry,
     /// The "name" content attribute; not used as frequently as id, but used
     /// in named getter loops so it's worth looking up quickly when present
     #[no_trace]
@@ -105,6 +111,12 @@ pub(crate) struct ElementRareData {
 
     /// <https://drafts.csswg.org/css-shadow-parts/#dom-element-part>
     pub(crate) part: MutNullableDom<DOMTokenList>,
+
+    /// Sanderling: <https://drafts.css-houdini.org/css-typed-om-1/#dom-elementcssinlinestyle-attributestylemap>
+    pub(crate) attribute_style_map: MutNullableDom<StylePropertyMap>,
+
+    /// Sanderling: <https://drafts.css-houdini.org/css-typed-om-1/#dom-element-computedstylemap>
+    pub(crate) computed_style_map: MutNullableDom<StylePropertyMapReadOnly>,
 
     /// Sanderling: the types of the running view transition, on the root element.
     #[no_trace]
@@ -148,4 +160,7 @@ pub(crate) struct ElementRareData {
     /// > element or null. It is initially null.
     pub(crate) explicitly_set_attr_elements:
         HashMapTracedValues<LocalName, Dom<Element>, FxBuildHasher>,
+
+    /// Sanderling: the same for lists of elements, see `element/aria.rs`.
+    pub(crate) aria_references: Option<Box<AriaReferences>>,
 }

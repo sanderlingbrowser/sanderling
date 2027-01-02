@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use servo::{AuthenticationRequest, DevicePoint, WebViewId};
 use vello_cpu::kurbo::Rect;
 use winit::dpi::PhysicalPosition;
-use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event::{ElementState, MouseButton, TouchPhase, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key, NamedKey};
 
@@ -199,6 +199,17 @@ impl App {
             } => {
                 if let Some(travel) = shared.travelling.borrow_mut().as_mut() {
                     travel.is_let_go = true;
+                }
+                true
+            }
+            WindowEvent::Touch(touch) => {
+                if matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+                    if let Some(travel) = shared.travelling.borrow_mut().as_mut() {
+                        travel.is_let_go = true;
+                    }
+                    for browser in &mut self.windows {
+                        browser.forget_fingers();
+                    }
                 }
                 true
             }

@@ -354,6 +354,13 @@ impl TrustedTypePolicyFactory {
         // TODO(https://github.com/w3c/trusted-types/issues/566): Implement when spec is resolved
     }
 
+    pub(crate) fn default_policy_of(
+        cx: &mut JSContext,
+        global: &GlobalScope,
+    ) -> Option<DomRoot<TrustedTypePolicy>> {
+        global.trusted_types(cx).default_policy.get()
+    }
+
     /// <https://www.w3.org/TR/trusted-types/#dom-trustedtypepolicyfactory-isscript>
     pub(crate) fn is_trusted_script(
         cx: &mut JSContext,

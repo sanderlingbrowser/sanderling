@@ -1,0 +1,41 @@
+:root { --card: #fffdf8; --ink: #1f2328; --soft: #5b626b; --accent: #0b6a76; --line: #0002; }
+* { box-sizing: border-box; min-width: 0; }
+[hidden] { display: none !important; }
+html, body { height: 100%; margin: 0; overflow: hidden; background: #3c4b53; color: var(--ink); font: 16px/1.45 system-ui, sans-serif; }
+canvas { position: fixed; display: block; touch-action: none; cursor: crosshair; outline: none; }
+#view { inset: 0; width: 100%; height: 100%; }
+#flat { left: 50%; top: 50%; transform: translate(-50%, -50%); box-shadow: 0 8px 40px #0007; }
+.walking #view { cursor: grab; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 6px 24px #0005; }
+h1 { margin: 0; font-size: 1.375rem; line-height: 1.2; }
+a { color: var(--accent); }
+#title { position: fixed; left: 24px; top: 24px; width: min(340px, calc(100vw - 48px)); padding: 18px 20px; }
+#title p { margin: 8px 0 12px; }
+#title .note { margin: 12px 0 0; color: var(--soft); font-size: .875rem; }
+.walking #title { display: none; }
+progress { width: 100%; accent-color: var(--accent); }
+button { min-height: 44px; padding: 0 18px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); color: var(--ink); font: 600 16px/1 system-ui, sans-serif; cursor: pointer; }
+button:hover { background: #eef3f3; }
+button:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+#walk { width: 100%; min-height: 48px; background: var(--accent); color: #fff; }
+#walk:hover { background: #095a64; }
+#bar { position: fixed; left: 24px; right: 110px; top: 24px; display: none; flex-wrap: wrap; gap: 8px; }
+.walking #bar { display: flex; }
+#compass { position: fixed; right: 24px; top: 24px; display: none; width: 64px; height: 64px; border-radius: 50%; }
+.walking #compass { display: block; }
+#compass svg { width: 100%; height: 100%; }
+#compass text { font: 700 11px system-ui, sans-serif; }
+.north { fill: #c2452d; }
+.south { fill: var(--ink); }
+footer { position: fixed; left: 24px; right: 24px; bottom: 16px; display: none; justify-content: space-between; align-items: end; gap: 16px; pointer-events: none; }
+.walking footer { display: flex; }
+#how { padding: 10px 14px; }
+#truth { max-width: 430px; margin-left: auto; padding: 8px 14px; font-size: 14px; pointer-events: auto; }
+#truth summary { min-height: 28px; font-weight: 600; line-height: 28px; cursor: pointer; }
+#truth p { margin: 6px 0 8px; }
+@media (max-width: 600px) {
+  #title, #bar { left: 12px; top: 12px; }
+  #compass { right: 12px; top: 12px; }
+  footer { left: 12px; right: 12px; bottom: 12px; flex-direction: column; align-items: start; }
+  #truth { margin: 0; }
+}

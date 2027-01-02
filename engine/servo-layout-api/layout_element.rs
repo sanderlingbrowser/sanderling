@@ -94,6 +94,13 @@ pub trait LayoutElement<'dom>: Copy + Debug + Send + Sync {
     /// exists and converting the result to a `&str`, otherwise return `None`.
     fn attribute_as_str<'a>(&'a self, namespace: &Namespace, name: &LocalName) -> Option<&'a str>;
 
+    /// Sanderling: what the `ElementInternals` of a custom element say in place of an attribute of
+    /// ARIA that is not there.
+    fn aria_default(&self, name: &LocalName) -> Option<&str>;
+
+    /// Sanderling: the ids of the elements that a script gave for such an attribute.
+    fn given_aria_ids(&self, name: &LocalName) -> Vec<String>;
+
     /// Get a reference to the inner [`ElementDataRef`] for this element's [`StyleData`]. This will
     /// panic if the element is unstyled.
     fn element_data(&self) -> ElementDataRef<'dom>;

@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>line breaks</title>
+<style>
+    body { margin: 0; font: 16px/20px sans-serif }
+    .case { width: 300px }
+    .fits { width: min-content }
+    ul { margin: 0; padding: 0 }
+    li { display: inline }
+    .dots li::after { content: "\a0· " }
+    .whole { white-space: nowrap }
+</style>
+<body>
+<script>
+    // Each has so many entries that they need several lines, or one line if they may not wrap.
+    const entry = "<span class=whole>two words: <b>12345</b></span>";
+    const nested = "<span class=whole><b>onetwothree</b></span>";
+    const list = (content, between = " ", count = 5) =>
+        `<ul>${Array(count).fill(`<li>${content}</li>`).join(between)}</ul>`;
+    const spans = (content, between = " ") => Array(5).fill(content).join(between);
+    const table = content => `<table cellspacing=0 cellpadding=0><td>${content}</table>`;
+    const cases = {
+        // The entries of a list are isolated, which puts characters around them that are not seen.
+        list: [list(entry), true],
+        listWithDots: [list(entry), true, "dots"],
+        listWithDotsOnly: [list(entry, ""), true, "dots"],
+        listWithoutSpaces: [list(entry, ""), false],
+        isolated: [spans(`<bdi>${entry}</bdi>`), true],
+        turned: [spans(`<bdo dir=rtl>${entry}</bdo>`), true],
+        // Nothing but another box in a box.
+        nested: [spans(nested), true],
+        nestedInList: [list(nested), true],
+        nestedWithoutSpaces: [spans(nested, ""), false],
+        // A table is as wide as its contents need it at least.
+        table: [table(list(entry)), true],
+        tableWithDots: [table(list(entry)), true, "dots"],
+        tableOfSpans: [table(spans(entry)), true],
+        tableWithoutSpaces: [table(list(entry, "")), false],
+    };
+    const wrong = [];
+    for (const [name, [content, wraps, more = ""]] of Object.entries(cases)) {
+        const box = document.createElement("div");
+        box.className = `case ${more}`;
+        box.innerHTML = content;
+        document.body.append(box);
+        if (wraps !== box.scrollWidth <= 300 || wraps !== box.offsetHeight > 30)
+            wrong.push(`${name} ${box.scrollWidth}x${box.offsetHeight}`);
+    }
+    // At its narrowest, a list is as wide as its widest entry.
+    for (const [name, content] of [["entry", entry], ["nested", nested]]) {
+        const box = document.createElement("div");
+        box.className = "fits";
+        box.innerHTML = list(content);
+        document.body.append(box);
+        const width = box.querySelector(".whole").getBoundingClientRect().width;
+        if (Math.abs(box.getBoundingClientRect().width - width) > 1)
+            wrong.push(`narrowest ${name} ${box.getBoundingClientRect().width} ${width}`);
+    }
+    document.title = wrong.length ? wrong.join(", ") : "lines ready";
+</script>

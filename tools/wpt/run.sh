@@ -11,7 +11,7 @@ binary=${SANDERLING_WPT:-$here/../../target/release/sanderling-wpt}
 cd "$wpt"
 export PYTHONPATH="$wpt:$wpt/tools/wptrunner${PYTHONPATH:+:$PYTHONPATH}"
 # The runner itself talks to the browser and the servers on this computer.
-export no_proxy=localhost,127.0.0.1,web-platform.test NO_PROXY=localhost,127.0.0.1,web-platform.test
+servers=localhost,127.0.0.1,web-platform.test,not-web-platform.test; export no_proxy=$servers NO_PROXY=$servers
 exec python3 "$here/run.py" --product sanderling --binary "$binary" \
     --tests "$wpt" --metadata "$out/metadata" --manifest "$wpt/MANIFEST.json" \
     --no-manifest-update --ssl-type pregenerated --ca-cert-path "$wpt/tools/certs/cacert.pem" --host-key-path "$wpt/tools/certs/web-platform.test.key" --host-cert-path "$wpt/tools/certs/web-platform.test.pem" --processes "${PROCESSES:-4}" --no-fail-on-unexpected --no-restart-on-unexpected \

@@ -114,18 +114,20 @@ impl LocalNetwork {
         }
         origin
             .host()
-            .is_some_and(|host| self.is_local_host(host) || self.is_allowed_on(&host.to_string()))
+            .is_some_and(|host| self.is_local_host(host) || self.is_allowed_on(host))
     }
 
-    fn is_allowed_on(&self, host: &str) -> bool {
-        let host = name_of(host);
+    fn is_allowed_on(&self, host: &Host) -> bool {
+        // Nothing can stand before an IP address as `www` does before a name.
+        let has_subdomains = matches!(host, Host::Domain(_));
+        let host = name_of(&host.to_string());
         let sites = self
             .allowed_on
             .read()
             .unwrap_or_else(PoisonError::into_inner);
         sites.iter().any(|site| {
             host.strip_suffix(site.as_str())
-                .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+                .is_some_and(|rest| rest.is_empty() || (has_subdomains && rest.ends_with('.')))
         })
     }
 
@@ -182,6 +184,16 @@ impl LocalNetwork {
         }
         self.names().insert(name_of(host), Standing::Public);
         true
+    }
+
+    /// Whether a host is in the local network, or None if nobody has looked up its name yet.
+    pub fn is_known_local(&self, host: &str) -> Option<bool> {
+        if self.is_local_name(host) {
+            return Some(true);
+        }
+        let is_name = matches!(Host::parse(host), Ok(Host::Domain(_)));
+        let is_public = self.names().get(&name_of(host)) == Some(&Standing::Public);
+        (!is_name || is_public).then_some(false)
     }
 
     fn is_local_name(&self, host: &str) -> bool {
@@ -260,7 +272,40 @@ mod tests {
         assert_eq!(look_up("evil.test", &["127.0.0.1"]), "");
         network.allow("evil.test");
         assert_eq!(look_up("evil.test", &["::ffff:127.0.0.1"]), "");
+        network.allow("new.test");
+        for (host, is_local) in [
+            ("nas.test", Some(true)),
+            ("localhost", Some(true)),
+            ("192.168.0.7", Some(true)),
+            ("evil.test", Some(false)),
+            ("1.1.1.1", Some(false)),
+            ("new.test", None),
+            ("other.test", None),
+        ] {
+            assert_eq!(network.is_known_local(host), is_local, "{host}");
+        }
         assert_eq!(look_up("localhost", &["127.0.0.1"]), "127.0.0.1");
+    }
+
+    #[test]
+    fn allowed_sites() {
+        let network = LocalNetwork::default();
+        // The first two were saved when addresses were shortened like names.
+        let sites = ["0.1", "113.1", "example.com", "198.51.100.7", "[2001:db8::1]"];
+        network.allow_sites(&sites.map(String::from));
+        for (host, is_allowed) in [
+            ("203.0.0.1", false),
+            ("203.0.113.1", false),
+            ("198.51.100.7", true),
+            ("[2001:db8::1]", true),
+            ("[2001:db8::2]", false),
+            ("example.com", true),
+            ("www.example.com", true),
+            ("other-example.com", false),
+        ] {
+            let host = Host::parse(host).unwrap();
+            assert_eq!(network.is_allowed_on(&host), is_allowed, "{host}");
+        }
     }
 
     #[test]

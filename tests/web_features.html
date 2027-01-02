@@ -703,6 +703,62 @@
             const top = get("bar").getBoundingClientRect().top - around.getBoundingClientRect().top;
             return [atOnce.interrupted, snap.scrollTop, await changed, top, get("bar").offsetTop];
         }, [false, 100, true, 5, 310]);
+        await once("numbers of some siblings", () => {
+            const box = make(`<div><style>.rows>i{display:block;width:10px}.a>:nth-child(2 of .shown),.b>:nth-child(2 of [data-a]),.c>:nth-last-child(1 of .shown){width:20px}</style>${["a", "b", "c"].map((name) => `<div class="rows ${name}">${"<i class='shown' data-a></i>".repeat(3)}</div>`).join("")}</div>`);
+            const widths = (rows) => Array.from(rows.children, (row) => row.offsetWidth).join(" ");
+            const [, a, b, c] = box.children;
+            const seen = [widths(a), widths(b), widths(c)];
+            a.firstChild.className = "";
+            seen.push(widths(a));
+            a.firstChild.className = "shown";
+            seen.push(widths(a));
+            b.firstChild.removeAttribute("data-a");
+            seen.push(widths(b));
+            c.lastChild.className = "";
+            seen.push(widths(c));
+            return seen;
+        }, ["10 20 10", "10 20 10", "10 10 20", "10 10 20", "10 20 10", "10 10 20", "10 20 10"]);
+        await once("states of own elements", () => {
+            customElements.define("x-state", class extends HTMLElement {
+                static formAssociated = true;
+                inner = this.attachInternals();
+            });
+            const box = make(`<fieldset><style>x-state{display:block;width:10px}:state(on){width:20px}:state(on)+b{color:rgb(1,2,3)}fieldset:has(:state(on)){background-color:rgb(4,5,6)}</style><x-state></x-state><b></b></fieldset>`);
+            const own = box.querySelector("x-state");
+            const look = () => `${own.offsetWidth} ${getComputedStyle(own.nextSibling).color} ${getComputedStyle(box).backgroundColor}`;
+            const seen = [look()];
+            own.inner.states.add("on");
+            seen.push(look());
+            own.inner.states.delete("on");
+            seen.push(look());
+            own.inner.setValidity({ customError: true }, "no");
+            seen.push(box.matches(":invalid"));
+            own.remove();
+            seen.push(box.matches(":invalid"));
+            return seen;
+        }, ["10 rgb(0, 0, 0) rgba(0, 0, 0, 0)", "20 rgb(1, 2, 3) rgb(4, 5, 6)", "10 rgb(0, 0, 0) rgba(0, 0, 0, 0)", true, false]);
+        await once("skipped contents that are gone", async () => {
+            const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            const box = make(`<div><div style="height:100px">first</div><div style="height:9000px"></div><section></section><p>last</p></div>`);
+            const texts = [];
+            for (let round = 0; round < 3; round++) {
+                const around = box.querySelector("section");
+                around.innerHTML = "<div style='content-visibility:auto;contain-intrinsic-size:100px 50px'>gone <b>too</b></div>".repeat(200);
+                await frame();
+                around.textContent = "";
+                // Enough to have memory cleaned up.
+                for (let i = 0; i < 60; i++) Array.from({ length: 20000 }, (_, n) => ({ n }));
+                await new Promise((resolve) => setTimeout(resolve, 20));
+                getSelection().selectAllChildren(box);
+                texts.push(getSelection().toString().split(/\s+/).join(" ").trim());
+                scrollTo(0, 3000 * (round + 1));
+                await frame();
+            }
+            getSelection().removeAllRanges();
+            scrollTo(0, 0);
+            await frame();
+            return texts;
+        }, ["first last", "first last", "first last"]);
         await once("boxes whose contents grow", async () => {
             const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
             const seen = [];
@@ -730,6 +786,81 @@
             const at = box.getBoundingClientRect();
             return [box.offsetHeight, ...Array.from(box.children, child => { const r = child.getBoundingClientRect(); return `${r.left - at.left} ${r.top - at.top}`; })];
         }, [50, "0 0", "0 10", "50 0", "50 10", "0 30", "0 40", "50 30"]);
+        await once("contain", () => {
+            const box = make(`<div style="position:relative;width:200px">
+                <div id=size style="contain:size;contain-intrinsic-size:50px 30px;float:left"><p style="height:90px;width:90px"></p></div>
+                <div id=none style="contain:size;float:left"><p style="height:90px"></p></div>
+                <div id=layout style="contain:layout;clear:both"><div id=fixed style="position:fixed;top:5px;left:7px;width:1px;height:1px"></div><p style="margin:40px 0;height:10px"></p></div>
+                <div id=clip style="contain:paint;width:20px;height:20px;overflow:visible"><p style="height:400px"></p></div>
+                <canvas id=canvas width=80 height=80 style="contain:size;contain-intrinsic-width:25px"></canvas></div>`);
+            const get = id => box.querySelector("#" + id);
+            const at = get("layout").getBoundingClientRect(), fixed = get("fixed").getBoundingClientRect();
+            return [get("size").offsetWidth, get("size").offsetHeight, get("none").offsetHeight, get("layout").offsetHeight, fixed.left - at.left, fixed.top - at.top,
+                get("canvas").offsetWidth, get("canvas").offsetHeight, getComputedStyle(get("size")).containIntrinsicSize, CSS.supports("contain", "strict")];
+        }, [50, 30, 0, 90, 7, 5, 25, 0, "50px 30px", true]);
+        await once("content-visibility", async () => {
+            const box = make(`<div><style>.v{content-visibility:auto;contain-intrinsic-height:auto 500px} .v p{height:120px;margin:0}</style>
+                ${"<section class=v><p>here</p></section>".repeat(40)}<div id=hidden style="content-visibility:hidden"><p style="height:90px">gone</p></div></div>`);
+            const frames = async () => { for (let i = 0; i < 3; i++) await new Promise(resolve => requestAnimationFrame(resolve)); };
+            const all = [...box.querySelectorAll(".v")], told = [];
+            for (const index of [0, 20]) all[index].oncontentvisibilityautostatechange = event => told.push(`${index} ${event.skipped}`);
+            await frames();
+            const before = [all[0].offsetHeight, all[20].offsetHeight, all[39].offsetHeight];
+            // Who asks for something in there gets an answer.
+            const asked = [all[39].firstChild.offsetHeight, all[39].offsetHeight, all[38].offsetHeight];
+            const text = all[30].innerText, hidden = box.querySelector("#hidden");
+            all[20].scrollIntoView();
+            await frames();
+            const scrolled = all[20].offsetHeight;
+            scrollTo(0, 0);
+            const heights = [hidden.offsetHeight, hidden.checkVisibility(), hidden.firstChild.checkVisibility()];
+            hidden.style.contentVisibility = "visible";
+            heights.push(hidden.offsetHeight);
+            hidden.style.contentVisibility = "hidden";
+            heights.push(hidden.offsetHeight);
+            return [before, asked, text, scrolled, heights, getComputedStyle(all[0]).contentVisibility, told];
+        }, [[120, 500, 500], [120, 500, 500], "here", 120, [0, true, false, 90, 0], "auto", ["0 false", "20 true", "20 false"]]);
+        await once("other tasks while pictures are decoded", async () => {
+            const canvas = document.createElement("canvas");
+            const image = new Image();
+            image.src = canvas.toDataURL();
+            await image.decode();
+            let count = 0, is_over = false;
+            const end = performance.now() + 2000;
+            setTimeout(() => is_over = true);
+            while (!is_over && performance.now() < end) {
+                image.src = image.src;
+                await image.decode();
+                count++;
+            }
+            return [is_over, count > 0];
+        }, [true, true]);
+        for (const [attribute, type, url] of [
+            ["src", "error", "data:image/png;base64,AAAA"],
+            ["srcset", "error", "data:image/png;base64,AAAA 1x"],
+            ["srcset", "load", `${document.createElement("canvas").toDataURL()} 1x`],
+        ]) {
+            await once(`other tasks while a picture is set for each ${type} of ${attribute}`, async () => {
+                const image = new Image();
+                const end = performance.now() + 2000;
+                let is_over = false;
+                image.addEventListener(type, () => {
+                    if (!is_over && performance.now() < end) image[attribute] = url;
+                });
+                image[attribute] = url;
+                await event(image, type);
+                await new Promise((resolve) => setTimeout(resolve));
+                is_over = true;
+                return performance.now() < end;
+            }, true);
+        }
+        await once("the line of a field's text", () => {
+            const box = make(`<div style="font:20px/30px monospace"><style>input,span{font:inherit;box-sizing:border-box}input{width:40px;height:80px}</style>
+                <span>a</span><input value=b><input><input type=search placeholder=p></div>`);
+            const middle = element => { const { top, bottom } = element.getBoundingClientRect(); return (top + bottom) / 2; };
+            const text = middle(box.querySelector("span"));
+            return [...box.querySelectorAll("input")].map(input => Math.abs(middle(input) - text) < 6);
+        }, [true, true, true]);
         window.answer = wrong.join("\n") || "ok";
     };
     window.onload = run;

@@ -5,7 +5,7 @@
 use js::context::{JSContext, NoGC};
 use script_bindings::codegen::GenericBindings::ElementBinding::ElementMethods;
 use script_bindings::codegen::GenericBindings::ShadowRootBinding::ShadowRootMethods;
-use script_bindings::codegen::InheritTypes::{ElementTypeId, HTMLElementTypeId, NodeTypeId};
+use script_bindings::codegen::InheritTypes::{ElementTypeId, HTMLElementTypeId, MathMLElementTypeId, NodeTypeId};
 use script_bindings::inheritance::Castable;
 use script_bindings::root::DomRoot;
 use style::computed_values::visibility::T as Visibility;
@@ -21,7 +21,7 @@ use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
 use crate::dom::html::form_controls::input_type::InputType;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::NodeTraits;
-use crate::dom::types::{Element, HTMLAreaElement, HTMLElement, HTMLImageElement};
+use crate::dom::types::{Element, HTMLAreaElement, HTMLCanvasElement, HTMLElement, HTMLImageElement};
 
 impl Element {
     /// Sanderling: whether an image with the map of this `<area>` is on the page.
@@ -69,10 +69,16 @@ impl Element {
 
         // <https://www.w3.org/TR/css-display-4/#visibility>
         // Invisible elements are removed from navigation.
-        if self
-            .style(cx)
-            .is_some_and(|style| style.get_inherited_box().visibility != Visibility::Visible)
-        {
+        // Sanderling: and those with `display: contents`, such as slots, have no box.
+        if self.style(cx).is_some_and(|style| {
+            style.get_inherited_box().visibility != Visibility::Visible ||
+                (style.get_box().display.is_contents() &&
+                    // Nothing in a canvas has a box.
+                    !self
+                        .upcast::<Node>()
+                        .ancestors()
+                        .any(|ancestor| ancestor.is::<HTMLCanvasElement>()))
+        }) {
             return Default::default();
         }
 
@@ -126,6 +132,9 @@ impl Element {
             NodeTypeId::Element(ElementTypeId::HTMLElement(
                 HTMLElementTypeId::HTMLAreaElement,
             )) => self.has_attribute(&local_name!("href")),
+            NodeTypeId::Element(ElementTypeId::MathMLElement(
+                MathMLElementTypeId::MathMLAnchorElement,
+            )) => self.has_attribute(&local_name!("href")),
             NodeTypeId::Element(ElementTypeId::SVGElement(..))
                 if *self.local_name() == local_name!("a") =>
             {
@@ -150,12 +159,14 @@ impl Element {
             _ => {
                 // >  - summary elements that are the first summary element child of a details element
                 // >  - Editing hosts
-                // > -  Elements with a draggable attribute set, if that would enable the user agent to allow
-                // >    the user to begin drag operations for those elements without the use of a pointing device
+                //
+                // Changed for Sanderling: the standard adds elements with a `draggable` attribute if
+                // they can be dragged without a mouse, which we don't offer. In the other browsers
+                // they take no focus, neither at a click nor with Tab.
                 self.downcast::<HTMLElement>().is_some_and(|html_element| {
                     html_element.is_a_summary_for_its_parent_details() ||
                         html_element.is_editing_host()
-                }) || self.get_string_attribute(&local_name!("draggable")) == "true"
+                })
             },
         };
 

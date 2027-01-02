@@ -71,6 +71,7 @@ use crate::refresh_driver::{
 };
 use crate::render_notifier::RenderNotifier;
 use crate::screenshot::ScreenshotTaker;
+use crate::slow_steps;
 use crate::web_content_animation::WebContentAnimator;
 #[cfg(feature = "webgl")]
 use crate::webrender_external_images::{SharedImporter, WebGLExternalImages};
@@ -623,6 +624,7 @@ impl Painter {
 
     #[servo_tracing::instrument(skip_all)]
     pub(crate) fn render(&mut self, time_profiler_channel: &ProfilerChan) {
+        let started = Instant::now();
         let refresh_driver = self.refresh_driver.clone();
         let notified_refresh_driver_observers = refresh_driver.notify_will_paint(self);
         if notified_refresh_driver_observers || !self.needs_repaint.get().is_empty() {
@@ -665,6 +667,7 @@ impl Painter {
             }
         );
 
+        slow_steps::tell_if_slow("drawing", started);
         self.clean_webgl_pictures();
         #[cfg(feature = "webgl")]
         if self
@@ -1533,6 +1536,9 @@ impl Painter {
         let pipeline_id = display_list_info.pipeline_id;
         let details = webview_renderer.ensure_pipeline_details(pipeline_id.into());
 
+        if !details.has_display_list {
+            slow_steps::tell("first display list of a page");
+        }
         details.has_display_list = true;
         let old_frames = std::mem::take(&mut details.iframes);
         details.install_new_scroll_tree_and_iframes(
@@ -1562,6 +1568,7 @@ impl Painter {
             details.first_contentful_paint_metric =
                 PaintMetricState::Seen(epoch, first_reflow, display_list_info.paint_timing_info);
             details.has_content_since = Some(Instant::now());
+            slow_steps::tell("a page has content");
             // That was about an empty page. The next report comes right after this.
             details.visible_area = VisibleArea::default();
             // Makes sure that `perform_updates` runs when the page has waited long enough.
@@ -1992,6 +1999,7 @@ impl Painter {
         if let (Some(held_page), Some(now)) = (held_page, self.webview_renderer_mut(now)) {
             now.hold_page_of(held_page);
         }
+        slow_steps::tell("another page is shown in its tab");
         self.set_webview_hidden(now, false)?;
         self.set_webview_hidden(before, true)
     }
@@ -2233,6 +2241,12 @@ impl Painter {
 
         if repaint_needed || self.animation_callbacks_running() {
             self.set_needs_repaint(RepaintReason::NewWebRenderFrame);
+        }
+
+        // Changed for Sanderling: a frame that looks like the last one is not painted, but animations
+        // go on. The page relies on us for its next frame, as it has sent a display list.
+        if !repaint_needed && !self.animating_webviews().is_empty() {
+            self.wants_early_tick.set(true);
         }
 
         // If we received a new frame and a repaint isn't necessary, it may be that this

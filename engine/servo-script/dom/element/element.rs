@@ -28,7 +28,7 @@ use js::context::{JSContext, NoGC};
 use js::jsapi::{Heap, JSObject};
 use js::jsval::{JSVal, UndefinedValue};
 use js::realm::CurrentRealm;
-use js::rust::HandleObject;
+use js::rust::{HandleObject, HandleValue, MutableHandleValue};
 use layout_api::{
     ACCESSKIT_ROLE_TO_ARIA_ROLE, AccessibilityDamage, LayoutDamage, QueryMsg,
     ScrollContainerQueryFlags, StyleData, TextAreaSize, with_layout_state,
@@ -69,7 +69,7 @@ use style::shared_lock::Locked;
 use style::str::string_as_ascii_lowercase;
 use style::stylesheets::layer_rule::LayerOrder;
 use style::stylesheets::{CssRuleType, UrlExtraData};
-use style::values::computed::{Overflow, UserSelect};
+use style::values::computed::{ContentVisibility, Overflow, UserSelect};
 use style::values::generics::NonNegative;
 use style::values::generics::position::PreferredRatio;
 use style::values::generics::ratio::Ratio;
@@ -79,9 +79,6 @@ use style_traits::CSSPixel;
 use webrender_api::units::LayoutVector2D;
 use stylo_atoms::Atom;
 use stylo_dom::ElementState;
-use xml5ever::serialize::TraversalScope::{
-    ChildrenOnly as XmlChildrenOnly, IncludeNode as XmlIncludeNode,
-};
 
 use crate::conversions::Convert;
 use crate::css::stylesheet_loader::StylesheetOwner;
@@ -91,6 +88,9 @@ use crate::dom::activation::Activatable;
 use crate::dom::animation::Animation;
 use crate::dom::animations::keyframeeffect::KeyframeEffect;
 use crate::dom::attr::{Attr, is_relevant_attribute};
+use crate::dom::cssstyledeclaration::CSSStyleDeclaration;
+use crate::dom::stylepropertymap::StylePropertyMap;
+use crate::dom::stylepropertymapreadonly::StylePropertyMapReadOnly;
 use crate::dom::bindings::cell::AtomicSafeBorrowMut;
 use crate::dom::bindings::codegen::Bindings::AnimatableBinding::GetAnimationsOptions;
 use crate::dom::bindings::codegen::Bindings::AttrBinding::AttrMethods;
@@ -103,9 +103,7 @@ use crate::dom::bindings::codegen::Bindings::EventHandlerBinding::EventHandlerNo
 use crate::dom::bindings::codegen::Bindings::FunctionBinding::Function;
 use crate::dom::bindings::codegen::Bindings::HTMLTemplateElementBinding::HTMLTemplateElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::{GetRootNodeOptions, NodeMethods};
-use crate::dom::bindings::codegen::Bindings::SanitizerBinding::{
-    SetHTMLOptions, SetHTMLUnsafeOptions,
-};
+use crate::dom::bindings::codegen::Bindings::SanitizerBinding::SetHTMLOptions;
 use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::{
     ShadowRootMethods, ShadowRootMode, SlotAssignmentMode,
 };
@@ -114,8 +112,8 @@ use crate::dom::bindings::codegen::Bindings::WindowBinding::{
 };
 use crate::dom::bindings::codegen::PrototypeList::{ID as PrototypeID, PROTO_OR_IFACE_LENGTH};
 use crate::dom::bindings::codegen::UnionTypes::{
-    BooleanOrScrollIntoViewOptions, NodeOrString, TrustedHTMLOrNullIsEmptyString,
-    TrustedHTMLOrString,
+    BooleanOrScrollIntoViewOptions, NodeOrString, SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions,
+    TrustedHTMLOrNullIsEmptyString, TrustedHTMLOrString,
     TrustedHTMLOrTrustedScriptOrTrustedScriptURLOrString as TrustedTypeOrString,
     UnrestrictedDoubleOrKeyframeAnimationOptions, UnrestrictedDoubleOrKeyframeEffectOptions,
 };
@@ -125,7 +123,8 @@ use crate::dom::bindings::domname::{
 };
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
 use crate::dom::bindings::inheritance::{
-    Castable, ElementTypeId, HTMLElementTypeId, NodeTypeId, SVGElementTypeId,
+    Castable, ElementTypeId, HTMLElementTypeId, MathMLElementTypeId, NodeTypeId,
+    SVGElementTypeId,
     SVGGraphicsElementTypeId,
 };
 use crate::dom::bindings::num::Finite;
@@ -136,6 +135,7 @@ use crate::dom::csp::{CspReporting, InlineCheckType, SourcePosition};
 use crate::dom::css::styleblock::StyleBlock;
 use crate::dom::customelementregistry::{
     CallbackReaction, CustomElementDefinition, CustomElementReaction, CustomElementRegistry,
+    RegistryState,
     CustomElementState, is_valid_custom_element_name,
 };
 use crate::dom::document::Document;
@@ -144,6 +144,7 @@ use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::domrect::DOMRect;
 use crate::dom::domrectlist::DOMRectList;
 use crate::dom::domtokenlist::DOMTokenList;
+use crate::dom::element::aria::aria_element_lists;
 use crate::dom::element::attributes::storage::{
     AttrName, AttrRef, AttrValueRef, AttributeEntry, AttributeStorage, ContentAttributeData,
     RemovedAttribute,
@@ -189,7 +190,10 @@ use crate::dom::html::htmlvideoelement::HTMLVideoElement;
 use crate::dom::html::interactive::htmldialogelement::HTMLDialogElement;
 use crate::dom::html::internals::elementinternals::ElementInternals;
 use crate::dom::intersectionobserver::{IntersectionObserver, IntersectionObserverRegistration};
+use crate::dom::htmlstreamparser::{StreamPlace, stream_html_into_element};
+use crate::dom::stream::writablestream::WritableStream;
 use crate::dom::iterators::ShadowIncluding;
+use crate::dom::mathmlanchorelement::MathMLAnchorElement;
 use crate::dom::mathmlelement::MathMLElement;
 use crate::dom::medialist::MediaList;
 use crate::dom::mutationobserver::{Mutation, MutationObserver};
@@ -200,8 +204,10 @@ use crate::dom::node::{
     NodeFlags, NodeTraits, UnbindContext,
 };
 use crate::dom::nodelist::NodeList;
+use crate::dom::pointerevent::PointerId;
 use crate::dom::raredata::ElementRareData;
-use crate::dom::sanitizer::Sanitizer;
+use crate::dom::sanitizer::{HTMLPlace, Sanitizer};
+use crate::dom::security::html_insertion::insert_html_into_element;
 use crate::dom::servoparser::{KnownClasses, ServoParser};
 use crate::dom::shadowroot::shadowroot::{IsUserAgentWidget, ShadowRoot};
 use crate::dom::svg::geometry;
@@ -209,13 +215,16 @@ use crate::dom::svg::svgelement::SVGElement;
 use crate::dom::svg::svgscriptelement::SVGScriptElement;
 use crate::dom::svg::svgstyleelement::SVGStyleElement;
 use crate::dom::text::Text;
-use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
+use crate::dom::trustedtypes::trustedhtmlparseroptions::{
+    ParserOptions, UnvettedParserOptions, html_with_options_from_policy,
+};
 use crate::dom::trustedtypes::trustedtypepolicyfactory::TrustedTypePolicyFactory;
 use crate::dom::validation::Validatable;
 use crate::dom::validitystate::ValidationFlags;
 use crate::dom::window::Window;
 use crate::dom::window::scrolling::ScrollIntention;
 use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollingBox, ScrollingBoxSource};
+use crate::dom::xml::serialization::serialize_as_xml;
 use crate::dom::{FlatTreeParent, Promise, RootedPromise};
 use crate::event_loop::script_thread::ScriptThread;
 use crate::layout_dom::ServoDangerousStyleElement;
@@ -883,6 +892,12 @@ impl Element {
             selection.set_visible_selection_dirty();
         }
 
+        // Sanderling: a shadow root has the registry of the document, whatever its host has.
+        let registry = document.registry_state();
+        if !registry.is_of_document() {
+            shadow_root.set_registry_state(&registry);
+        }
+
         // Step 6. Set shadow's delegates focus to delegatesFocus
         shadow_root.set_delegates_focus(delegates_focus);
 
@@ -1187,8 +1202,28 @@ impl Element {
         document.finish_handle_scroll_event(self.upcast());
     }
 
+    /// Sanderling: the map of the `style` attribute, whose declarations are given.
+    pub(crate) fn attribute_style_map(
+        &self,
+        cx: &mut JSContext,
+        declaration: &CSSStyleDeclaration,
+    ) -> DomRoot<StylePropertyMap> {
+        let map = self
+            .rare_data()
+            .as_ref()
+            .and_then(|data| data.attribute_style_map.get());
+        map.unwrap_or_else(|| {
+            let map = StylePropertyMap::new(cx, declaration);
+            self.ensure_rare_data(cx.no_gc())
+                .attribute_style_map
+                .set(Some(&*map));
+            map
+        })
+    }
+
     pub(crate) fn style(&self, cx: &mut JSContext) -> Option<ServoArc<ComputedValues>> {
-        self.owner_window().layout_reflow(cx, QueryMsg::StyleQuery);
+        self.owner_window()
+            .layout_reflow_around(cx, self.upcast(), QueryMsg::StyleQuery);
         self.style_without_reflow()
     }
 
@@ -1828,12 +1863,24 @@ impl<'dom> LayoutDom<'dom, Element> {
         // Don't panic since `display` can cause this to be called on arbitrary elements.
         self.downcast::<HTMLTableCellElement>()
             .and_then(|element| element.get_colspan())
+            .or_else(|| self.span_of_math_cell(&local_name!("columnspan"), 1, 1000))
     }
 
     pub(crate) fn get_rowspan(self) -> Option<u32> {
         // Don't panic since `display` can cause this to be called on arbitrary elements.
         self.downcast::<HTMLTableCellElement>()
             .and_then(|element| element.get_rowspan())
+            .or_else(|| self.span_of_math_cell(&local_name!("rowspan"), 0, 65534))
+    }
+
+    /// Sanderling: how many columns or rows an `<mtd>` is wide or high.
+    fn span_of_math_cell(self, name: &LocalName, min: u32, max: u32) -> Option<u32> {
+        if !self.is::<MathMLElement>() {
+            return None;
+        }
+        let value = self.get_attr_val_for_layout(&ns!(), name)?;
+        let value = style::attr::parse_unsigned_integer(value.chars()).ok()?;
+        Some(if value < min { 1 } else { value.min(max) })
     }
 
     /// Changed for Sanderling: also for `<input>`, where a `width` would keep the field from stretching
@@ -2016,6 +2063,13 @@ impl<'dom> LayoutDom<'dom, Element> {
         get_attr_for_layout(self, namespace, name)
     }
 
+    /// Sanderling: whether there is anything to look for.
+    #[expect(unsafe_code)]
+    #[inline]
+    pub(crate) fn has_attributes_for_layout(self) -> bool {
+        unsafe { self.unsafe_get().attrs.borrow_for_layout() }.len() != 0
+    }
+
     #[inline]
     pub(crate) fn get_attr_val_for_layout(
         self,
@@ -2043,6 +2097,45 @@ impl<'dom> LayoutDom<'dom, Element> {
         unsafe { self.unsafe_get().rare_data.borrow_for_layout() }
             .as_ref()
             .is_some_and(|data| data.transition_types.iter().any(|own| wanted.contains(own)))
+    }
+
+    /// Sanderling: what a custom element says about itself, for screen readers.
+    #[expect(unsafe_code)]
+    pub(crate) fn aria_default_for_layout(self, name: &LocalName) -> Option<&'dom str> {
+        let rare_data = unsafe { self.unsafe_get().rare_data.borrow_for_layout() };
+        let internals = rare_data.as_ref()?.element_internals.as_ref()?;
+        let internals: LayoutDom<'dom, _> = unsafe { internals.to_layout() };
+        internals.unsafe_get().aria_default_for_layout(name)
+    }
+
+    /// Sanderling: the ids of the elements that a script has given for an attribute such as
+    /// `aria-labelledby`.
+    #[expect(unsafe_code)]
+    pub(crate) fn given_aria_ids_for_layout(self, name: &LocalName) -> Vec<String> {
+        let rare_data = unsafe { self.unsafe_get().rare_data.borrow_for_layout() };
+        let Some(rare_data) = rare_data.as_ref() else {
+            return Vec::new();
+        };
+        let own = rare_data.aria_references.as_ref();
+        let own = own.and_then(|references| references.given(name));
+        let given = own.or_else(|| {
+            if self.get_attr_for_layout(&ns!(), name).is_some() {
+                return None;
+            }
+            let internals = rare_data.element_internals.as_ref()?;
+            let internals: LayoutDom<'dom, _> = unsafe { internals.to_layout() };
+            internals.unsafe_get().aria_references_for_layout()?.given(name)
+        });
+        let Some(given) = given else {
+            return Vec::new();
+        };
+        given
+            .iter()
+            .filter_map(|element| {
+                let element: LayoutDom<'dom, Element> = unsafe { element.to_layout() };
+                element.id_attribute().map(|id| id.to_string())
+            })
+            .collect()
     }
 
     #[expect(unsafe_code)]
@@ -2101,20 +2194,34 @@ impl Element {
         *self.prefix.borrow_mut() = prefix;
     }
 
-    pub(crate) fn set_custom_element_registry(
-        &self,
-        registry: Option<&CustomElementRegistry>,
-        no_gc: &NoGC,
-    ) {
-        // Sanderling: most elements have none, and get none when they move to another document.
-        if registry.is_none() &&
-            self.rare_data()
-                .as_ref()
-                .is_none_or(|data| data.custom_element_registry.is_none())
-        {
+    pub(crate) fn registry_state(&self) -> RegistryState {
+        match self.rare_data().as_ref() {
+            Some(data) => RegistryState::from_parts(
+                data.custom_element_registry.as_deref(),
+                data.null_registry,
+            ),
+            None => RegistryState::OfDocument,
+        }
+    }
+
+    pub(crate) fn set_registry_state(&self, state: &RegistryState, no_gc: &NoGC) {
+        // Sanderling: most elements have that of their document, which needs no memory.
+        if state.is_of_document() && self.rare_data().is_none() {
             return;
         }
-        self.ensure_rare_data(no_gc).custom_element_registry = registry.map(Dom::from_ref);
+        let (registry, null) = state.to_parts();
+        let mut data = self.ensure_rare_data(no_gc);
+        data.custom_element_registry = registry.map(Dom::from_ref);
+        data.null_registry = null;
+    }
+
+    /// The registry of this, if it is a scoped one.
+    pub(crate) fn scoped_registry(&self) -> Option<DomRoot<CustomElementRegistry>> {
+        self.rare_data()
+            .as_ref()?
+            .custom_element_registry
+            .as_deref()
+            .map(DomRoot::from_ref)
     }
 
     /// Sanderling: whether nothing but the `id` and `name` of this element has to be looked at when
@@ -2153,8 +2260,7 @@ impl Element {
             }
     }
 
-    /// Sanderling: whether nothing of this but its document changes when it goes to another one
-    /// that has no registry of custom elements either.
+    /// Sanderling: whether nothing of this but its document changes when it goes to another one.
     pub(crate) fn is_adopted_quickly(&self) -> bool {
         (self.is_of_plain_kind() || self.is::<HTMLInputElement>() || self.is::<HTMLButtonElement>()) &&
             self.rare_data().is_none() &&
@@ -2288,11 +2394,7 @@ impl Element {
     }
 
     pub(crate) fn custom_element_registry(&self) -> Option<DomRoot<CustomElementRegistry>> {
-        self.rare_data()
-            .as_ref()?
-            .custom_element_registry
-            .as_deref()
-            .map(DomRoot::from_ref)
+        self.registry_state().registry(&self.owner_document())
     }
 
     pub(crate) fn attrs(&self) -> &AttributeStorage {
@@ -2453,7 +2555,10 @@ impl Element {
 
             // Step 2.
             for attr in element.attrs.borrow().iter() {
-                if attr.prefix() == Some(&namespace_prefix!("xmlns")) &&
+                // Sanderling: the parser of XML does not always keep the prefix.
+                if (attr.prefix() == Some(&namespace_prefix!("xmlns")) ||
+                    (*attr.namespace() == ns!(xmlns) &&
+                        *attr.local_name() != local_name!("xmlns"))) &&
                     **attr.value() == *namespace
                 {
                     return Some(TracedDOMString::from(attr.local_name().clone()).root());
@@ -3539,6 +3644,25 @@ impl Element {
         markup: DOMString,
         cx: &mut JSContext,
     ) -> Fallible<DomRoot<DocumentFragment>> {
+        self.parse_fragment_for(markup, cx, &self.registry_for_parser())
+    }
+
+    /// Sanderling: the registry of what the parser puts into this.
+    fn registry_for_parser(&self) -> RegistryState {
+        if self.is::<HTMLTemplateElement>() {
+            RegistryState::OfDocument
+        } else {
+            self.registry_state()
+        }
+    }
+
+    /// The same for elements that are to get `registry`.
+    fn parse_fragment_for(
+        &self,
+        markup: DOMString,
+        cx: &mut JSContext,
+        registry: &RegistryState,
+    ) -> Fallible<DomRoot<DocumentFragment>> {
         // Step 3.
         // See https://github.com/w3c/DOM-Parsing/issues/61.
         let context_document = {
@@ -3549,6 +3673,12 @@ impl Element {
             }
         };
         let fragment = DocumentFragment::new(cx, &context_document);
+        // Sanderling: documents of XML have a parser of their own.
+        if !self.owner_document().is_html_document() {
+            ServoParser::parse_xml_fragment(cx, self, &markup, fragment.upcast())?;
+            registry.give_to_parsed_descendants(cx, fragment.upcast());
+            return Ok(fragment);
+        }
         if ServoParser::parse_simple_html_fragment(
             cx,
             self,
@@ -3556,17 +3686,44 @@ impl Element {
             &context_document,
             fragment.upcast(),
         ) {
+            registry.give_to_parsed_descendants(cx, fragment.upcast());
             return Ok(fragment);
         }
         // Steps 1-2.
-        // TODO(#11995): XML case.
-        let new_children = ServoParser::parse_html_fragment(cx, self, markup, false);
+        let new_children = ServoParser::parse_html_fragment(cx, self, markup, false, registry);
         // Step 4.
         for child in new_children {
             fragment.upcast::<Node>().AppendChild(cx, &child).unwrap();
         }
         // Step 5.
         Ok(fragment)
+    }
+
+    /// Sanderling: the same with what [`html_with_options_from_policy`] returned.
+    pub(crate) fn parse_fragment_with_options(
+        &self,
+        cx: &mut JSContext,
+        markup: DOMString,
+        options: Option<&ParserOptions>,
+    ) -> Fallible<DomRoot<Node>> {
+        self.parse_fragment_with_options_for(cx, markup, options, &self.registry_for_parser())
+    }
+
+    pub(crate) fn parse_fragment_with_options_for(
+        &self,
+        cx: &mut JSContext,
+        markup: DOMString,
+        options: Option<&ParserOptions>,
+        registry: &RegistryState,
+    ) -> Fallible<DomRoot<Node>> {
+        match options {
+            Some(options) => Sanitizer::parse_and_filter_html(
+                cx, self, markup, options, false, false, registry,
+            ),
+            None => self
+                .parse_fragment_for(markup, cx, registry)
+                .map(DomRoot::upcast),
+        }
     }
 
     /// Step 4 of <https://html.spec.whatwg.org/multipage/#dom-element-insertadjacenthtml>
@@ -3671,7 +3828,7 @@ impl Element {
         // > 3. Return 0 if this is an a, area, button, frame, iframe, input, object, select, textarea,
         // > or SVG a element, or is a summary element that is a summary for its parent details;
         // > otherwise -1.
-        if self.is::<SVGAElement>() {
+        if self.is_link_outside_html() {
             return 0;
         }
         if matches!(
@@ -3876,6 +4033,20 @@ impl Element {
             .explicitly_set_attr_elements
             .insert(attr.clone(), Dom::from_ref(value));
     }
+}
+
+macro_rules! reflect_element_lists {
+    ($($get:ident $set:ident $name:tt,)*) => {
+        $(
+            fn $get(&self, cx: &mut JSContext, result: MutableHandleValue) {
+                self.aria_elements(cx, &local_name!($name), result)
+            }
+
+            fn $set(&self, cx: &mut JSContext, value: HandleValue) -> ErrorResult {
+                self.set_aria_elements(cx, &local_name!($name), value)
+            }
+        )*
+    };
 }
 
 impl ElementMethods<crate::DomTypeHolder> for Element {
@@ -4742,6 +4913,24 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             let Some(style) = element.style_without_reflow() else {
                 return false;
             };
+            // Sanderling: what is skipped by an element around it.
+            if *element != *self {
+                let hides = match style.get_box().content_visibility {
+                    ContentVisibility::Hidden => true,
+                    ContentVisibility::Auto => {
+                        options.contentVisibilityAuto &&
+                            element
+                                .style_data
+                                .borrow()
+                                .as_ref()
+                                .is_some_and(|data| data.skipping.skips())
+                    },
+                    ContentVisibility::Visible => false,
+                };
+                if hides {
+                    return false;
+                }
+            }
             // Step 2 is for opacity, which also hides what is inside.
             if style.get_display().is_none() || checks_opacity && style.get_effects().opacity == 0.
             {
@@ -4769,46 +4958,146 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         &self,
         cx: &mut JSContext,
         html: TrustedHTMLOrString,
-        options: &SetHTMLUnsafeOptions,
+        options: SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions,
     ) -> ErrorResult {
-        // Step 1. Let compliantHTML be the result of invoking the
-        // Get Trusted Type compliant string algorithm with TrustedHTML,
-        // this's relevant global object, html, "Element setHTMLUnsafe", and "script".
-        let compliant_html = TrustedHTML::get_trusted_type_compliant_string(
+        let (html, options) = UnvettedParserOptions::from(options).vet_with_html(
             cx,
             &self.owner_global(),
             html,
             "Element setHTMLUnsafe",
         )?;
-        // Step 2. Let target be this's template contents if this is a template element; otherwise this.
-        let target = if let Some(template) = self.downcast::<HTMLTemplateElement>() {
-            DomRoot::upcast(template.Content(cx))
-        } else {
-            DomRoot::from_ref(self.upcast())
-        };
-
-        // Step 3. Set and filter HTML given target, this, compliantHTML, options, and false.
-        Sanitizer::set_and_filter_html(cx, &target, self, compliant_html, options, false)?;
-
-        Ok(())
+        insert_html_into_element(cx, self, html, &options, false, HTMLPlace::All)
     }
 
-    /// <https://wicg.github.io/sanitizer-api/#dom-element-sethtml>
+    /// <https://html.spec.whatwg.org/multipage/#dom-element-sethtml>
     fn SetHTML(
         &self,
         cx: &mut JSContext,
         html: DOMString,
         options: &SetHTMLOptions,
     ) -> ErrorResult {
-        // Step 1. Let target be this’s template contents if this is a template; otherwise this.
-        let target = if let Some(template) = self.downcast::<HTMLTemplateElement>() {
-            DomRoot::upcast(template.Content(cx))
-        } else {
-            DomRoot::from_ref(self.upcast())
-        };
+        insert_html_into_element(cx, self, html, &options.into(), true, HTMLPlace::All)
+    }
 
-        // Step 2. Set and filter HTML given target, this, html, options, and true.
-        Sanitizer::set_and_filter_html(cx, &target, self, html, options, true)
+    /// <https://html.spec.whatwg.org/multipage/#dom-element-appendhtmlunsafe>
+    fn AppendHTMLUnsafe(
+        &self,
+        cx: &mut JSContext,
+        html: TrustedHTMLOrString,
+        options: SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions,
+    ) -> ErrorResult {
+        let (html, options) = UnvettedParserOptions::from(options).vet_with_html(
+            cx,
+            &self.owner_global(),
+            html,
+            "Element appendHTMLUnsafe",
+        )?;
+        insert_html_into_element(cx, self, html, &options, false, HTMLPlace::End)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-element-appendhtml>
+    fn AppendHTML(
+        &self,
+        cx: &mut JSContext,
+        html: DOMString,
+        options: &SetHTMLOptions,
+    ) -> ErrorResult {
+        insert_html_into_element(cx, self, html, &options.into(), true, HTMLPlace::End)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-element-prependhtmlunsafe>
+    fn PrependHTMLUnsafe(
+        &self,
+        cx: &mut JSContext,
+        html: TrustedHTMLOrString,
+        options: SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions,
+    ) -> ErrorResult {
+        let (html, options) = UnvettedParserOptions::from(options).vet_with_html(
+            cx,
+            &self.owner_global(),
+            html,
+            "Element prependHTMLUnsafe",
+        )?;
+        insert_html_into_element(cx, self, html, &options, false, HTMLPlace::Start)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-element-prependhtml>
+    fn PrependHTML(
+        &self,
+        cx: &mut JSContext,
+        html: DOMString,
+        options: &SetHTMLOptions,
+    ) -> ErrorResult {
+        insert_html_into_element(cx, self, html, &options.into(), true, HTMLPlace::Start)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-element-streamhtmlunsafe>
+    fn StreamHTMLUnsafe(
+        &self,
+        cx: &mut JSContext,
+        options: SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions,
+    ) -> Fallible<DomRoot<WritableStream>> {
+        let (options, _) = UnvettedParserOptions::from(options).vet(
+            cx,
+            &self.owner_global(),
+            "Element streamHTMLUnsafe",
+        )?;
+        stream_html_into_element(cx, self, &options, false, StreamPlace::All)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-element-streamhtml>
+    fn StreamHTML(
+        &self,
+        cx: &mut JSContext,
+        options: &SetHTMLOptions,
+    ) -> Fallible<DomRoot<WritableStream>> {
+        stream_html_into_element(cx, self, &options.into(), true, StreamPlace::All)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-element-streamappendhtmlunsafe>
+    fn StreamAppendHTMLUnsafe(
+        &self,
+        cx: &mut JSContext,
+        options: SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions,
+    ) -> Fallible<DomRoot<WritableStream>> {
+        let (options, _) = UnvettedParserOptions::from(options).vet(
+            cx,
+            &self.owner_global(),
+            "Element streamAppendHTMLUnsafe",
+        )?;
+        stream_html_into_element(cx, self, &options, false, StreamPlace::End)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-element-streamappendhtml>
+    fn StreamAppendHTML(
+        &self,
+        cx: &mut JSContext,
+        options: &SetHTMLOptions,
+    ) -> Fallible<DomRoot<WritableStream>> {
+        stream_html_into_element(cx, self, &options.into(), true, StreamPlace::End)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-element-streamprependhtmlunsafe>
+    fn StreamPrependHTMLUnsafe(
+        &self,
+        cx: &mut JSContext,
+        options: SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions,
+    ) -> Fallible<DomRoot<WritableStream>> {
+        let (options, _) = UnvettedParserOptions::from(options).vet(
+            cx,
+            &self.owner_global(),
+            "Element streamPrependHTMLUnsafe",
+        )?;
+        stream_html_into_element(cx, self, &options, false, StreamPlace::Start)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-element-streamprependhtml>
+    fn StreamPrependHTML(
+        &self,
+        cx: &mut JSContext,
+        options: &SetHTMLOptions,
+    ) -> Fallible<DomRoot<WritableStream>> {
+        stream_html_into_element(cx, self, &options.into(), true, StreamPlace::Start)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-element-gethtml>
@@ -4838,8 +5127,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             self.upcast::<Node>()
                 .html_serialize(cx, ChildrenOnly(Some(qname)), false, vec![])
         } else {
-            self.upcast::<Node>()
-                .xml_serialize(XmlChildrenOnly(Some(qname)))?
+            serialize_as_xml(cx, self.upcast(), true, true)?
         };
 
         Ok(TrustedHTMLOrNullIsEmptyString::NullIsEmptyString(result))
@@ -4854,11 +5142,14 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         // Step 1: Let compliantString be the result of invoking the
         // Get Trusted Type compliant string algorithm with TrustedHTML,
         // this's relevant global object, the given value, "Element innerHTML", and "script".
-        let value = TrustedHTML::get_trusted_type_compliant_string(
+        // Sanderling: the default policy can also ask for options.
+        let (value, options) = html_with_options_from_policy(
             cx,
             &self.owner_global(),
             value.convert(),
             "Element innerHTML",
+            || self.owner_document().is_html_document(),
+            false,
         )?;
         // https://github.com/w3c/DOM-Parsing/issues/1
         let target = if let Some(template) = self.downcast::<HTMLTemplateElement>() {
@@ -4869,6 +5160,12 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             // Step 2: Let context be this.
             DomRoot::from_ref(self.upcast())
         };
+
+        if let Some(options) = options {
+            let fragment = self.parse_fragment_with_options(cx, value, Some(&options))?;
+            Node::replace_all(cx, Some(&fragment), &target);
+            return Ok(());
+        }
 
         // Fast path for when the value is small, doesn't contain any markup and doesn't require
         // extra work to set innerHTML.
@@ -4899,7 +5196,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             self.upcast::<Node>()
                 .html_serialize(cx, IncludeNode, false, vec![])
         } else {
-            self.upcast::<Node>().xml_serialize(XmlIncludeNode)?
+            serialize_as_xml(cx, self.upcast(), false, true)?
         };
 
         Ok(TrustedHTMLOrNullIsEmptyString::NullIsEmptyString(result))
@@ -4914,11 +5211,13 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         // Step 1: Let compliantString be the result of invoking the
         // Get Trusted Type compliant string algorithm with TrustedHTML,
         // this's relevant global object, the given value, "Element outerHTML", and "script".
-        let value = TrustedHTML::get_trusted_type_compliant_string(
+        let (value, options) = html_with_options_from_policy(
             cx,
             &self.owner_global(),
             value.convert(),
             "Element outerHTML",
+            || self.owner_document().is_html_document(),
+            false,
         )?;
         let context_document = self.owner_document();
         let context_node = self.upcast::<Node>();
@@ -4959,11 +5258,13 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
         // Step 6: Let fragment be the result of invoking the
         // fragment parsing algorithm steps given parent and compliantString.
-        let frag = parent.parse_fragment(value, cx)?;
+        let frag = parent.parse_fragment_with_options(cx, value, options.as_deref())?;
         // Step 7: Replace this with fragment within this's parent.
-        context_parent.ReplaceChild(cx, frag.upcast(), context_node)?;
+        context_parent.ReplaceChild(cx, &frag, context_node)?;
         Ok(())
     }
+
+    crate::dom::security::html_insertion::html_insertion_beside_node!();
 
     /// <https://dom.spec.whatwg.org/#dom-nondocumenttypechildnode-previouselementsibling>
     fn GetPreviousElementSibling(&self) -> Option<DomRoot<Element>> {
@@ -5154,11 +5455,13 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         // Step 1: Let compliantString be the result of invoking the
         // Get Trusted Type compliant string algorithm with TrustedHTML,
         // this's relevant global object, string, "Element insertAdjacentHTML", and "script".
-        let text = TrustedHTML::get_trusted_type_compliant_string(
+        let (text, options) = html_with_options_from_policy(
             cx,
             &self.owner_global(),
             text,
             "Element insertAdjacentHTML",
+            || self.owner_document().is_html_document(),
+            false,
         )?;
         let position = position.parse::<AdjacentPosition>()?;
 
@@ -5201,10 +5504,10 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
         // Step 5: Let fragment be the result of invoking the
         // fragment parsing algorithm steps with context and compliantString.
-        let fragment = context.parse_fragment(text, cx)?;
+        let fragment = context.parse_fragment_with_options(cx, text, options.as_deref())?;
 
         // Step 6.
-        self.insert_adjacent(cx, position, fragment.upcast())
+        self.insert_adjacent(cx, position, &fragment)
             .map(|_| ())
     }
 
@@ -5427,6 +5730,13 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         // We intentionally do not throw here in that case to avoid being stricter than
         // the spec.
 
+        // Sanderling: a touch that is over, or a number that the page has made up, as in Chromium.
+        if pointer_id != PointerId::Mouse as i32 && !event_handler.is_active_pointer(pointer_id) {
+            return Err(Error::NotFound(Some(
+                "Can't capture a pointer that is not active".into(),
+            )));
+        }
+
         // Step 2. If the element is not connected, throw a "InvalidStateError" DOMException.
         if !self.upcast::<Node>().is_connected() {
             return Err(Error::InvalidState(Some(
@@ -5493,6 +5803,11 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         cx: &mut JSContext,
         init: &ShadowRootInit,
     ) -> Fallible<DomRoot<ShadowRoot>> {
+        let registry = self
+            .owner_document()
+            .registry_from_option(&init.customElementRegistry)?;
+        let is_new = !self.is_shadow_host();
+
         // Step 1. Run attach a shadow root with this, init["mode"], init["clonable"], init["serializable"],
         // init["delegatesFocus"], and init["slotAssignment"].
         let shadow_root = self.attach_shadow(
@@ -5504,6 +5819,11 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             init.delegatesFocus,
             init.slotAssignment,
         )?;
+        if let Some(registry) = registry &&
+            is_new
+        {
+            shadow_root.set_registry_state(&registry);
+        }
 
         // Step 2. Return this’s shadow root.
         Ok(shadow_root)
@@ -5525,10 +5845,26 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     }
 
     /// <https://dom.spec.whatwg.org/#dom-element-customelementregistry>
-    fn GetCustomElementRegistry(&self) -> Option<DomRoot<CustomElementRegistry>> {
+    fn GetCustomElementRegistry(
+        &self,
+        cx: &mut JSContext,
+    ) -> Option<DomRoot<CustomElementRegistry>> {
         // The customElementRegistry getter steps are to return this’s custom element registry.
-        self.custom_element_registry()
+        self.registry_state()
+            .registry_for_script(cx, &self.owner_document())
     }
+
+    /// <https://w3c.github.io/aria/#dom-ariamixin-ariaactivedescendantelement>
+    fn GetAriaActiveDescendantElement(&self, cx: &mut JSContext) -> Option<DomRoot<Element>> {
+        self.get_attr_associated_element(cx, &local_name!("aria-activedescendant"))
+    }
+
+    /// <https://w3c.github.io/aria/#dom-ariamixin-ariaactivedescendantelement>
+    fn SetAriaActiveDescendantElement(&self, cx: &mut JSContext, value: Option<&Element>) {
+        self.set_attr_associated_element(cx, &local_name!("aria-activedescendant"), value)
+    }
+
+    aria_element_lists!(reflect_element_lists);
 
     /// <https://w3c.github.io/aria/#ref-for-dom-ariamixin-role-1>
     fn GetRole(&self) -> Option<DOMString> {
@@ -5892,6 +6228,21 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         Some(slottable.find_a_slot(cx.no_gc(), true)?.as_rooted())
     }
 
+    /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-element-computedstylemap>
+    fn ComputedStyleMap(&self, cx: &mut JSContext) -> DomRoot<StylePropertyMapReadOnly> {
+        let map = self
+            .rare_data()
+            .as_ref()
+            .and_then(|data| data.computed_style_map.get());
+        map.unwrap_or_else(|| {
+            let map = StylePropertyMapReadOnly::new_computed(cx, self);
+            self.ensure_rare_data(cx.no_gc())
+                .computed_style_map
+                .set(Some(&*map));
+            map
+        })
+    }
+
     /// <https://drafts.csswg.org/css-shadow-parts/#dom-element-part>
     fn Part(&self, cx: &mut JSContext) -> DomRoot<DOMTokenList> {
         let Some(part) = self.rare_data().as_ref().and_then(|data| data.part.get()) else {
@@ -6049,6 +6400,9 @@ impl VirtualMethods for Element {
             rare_data
                 .explicitly_set_attr_elements
                 .remove(attr.local_name());
+            if let Some(references) = rare_data.aria_references.as_mut() {
+                references.forget(attr.local_name());
+            }
         }
 
         let node = self.upcast::<Node>();
@@ -6322,9 +6676,7 @@ impl VirtualMethods for Element {
         // and its form owner are no longer in the same tree, then reset the form owner of
         // removedNode.
         if let Some(form_control) = self.as_maybe_form_control() {
-            // TODO: The valid state of ancestors might be wrong if the form control element
-            // has a fieldset ancestor, for instance: `<form><fieldset><input>`,
-            // if `<input>` is unbound, `<form><fieldset>` should trigger a call to `update_validity()`.
+            // Sanderling: a <fieldset> around it is told in `HTMLElement::unbind_from_tree`.
             form_control.unbind_form_control_from_tree(cx);
         }
 
@@ -6503,6 +6855,12 @@ impl Element {
                 SVGGraphicsElementTypeId::SVGAElement,
             ))) => {
                 let element = self.downcast::<SVGAElement>().unwrap();
+                Some(element as &dyn Activatable)
+            },
+            NodeTypeId::Element(ElementTypeId::MathMLElement(
+                MathMLElementTypeId::MathMLAnchorElement,
+            )) => {
+                let element = self.downcast::<MathMLAnchorElement>().unwrap();
                 Some(element as &dyn Activatable)
             },
             _ => None,
@@ -6899,11 +7257,18 @@ impl Element {
         })
     }
 
+    /// Added for Sanderling: whether this is an `<a>` of a drawing or a formula.
+    pub(crate) fn is_link_outside_html(&self) -> bool {
+        self.is::<SVGAElement>() || self.is::<MathMLAnchorElement>()
+    }
+
     /// Added for Sanderling: the whole address, if this is a link.
     pub(crate) fn link_url(&self) -> Option<ServoUrl> {
         if let Some(link) = self.downcast::<HTMLAnchorElement>() {
             link.full_href_url_for_user_interface()
         } else if let Some(link) = self.downcast::<HTMLAreaElement>() {
+            link.full_href_url_for_user_interface()
+        } else if let Some(link) = self.downcast::<MathMLAnchorElement>() {
             link.full_href_url_for_user_interface()
         } else {
             self.downcast::<SVGAElement>()?.full_href_url_for_user_interface()
@@ -6918,7 +7283,7 @@ impl Element {
         let document = self.owner_document();
         !document.is_fully_active() || 
             (!self.is::<HTMLAnchorElement>() &&
-                !self.is::<SVGAElement>() &&
+                !self.is_link_outside_html() &&
                 !self.is_connected())
     }
 
@@ -6928,6 +7293,12 @@ impl Element {
             .accesskit_node_query(cx, self.upcast::<Node>().to_trusted_node_address())?;
         let aria_role = ACCESSKIT_ROLE_TO_ARIA_ROLE.get(&accesskit_node.role())?;
         Some(TracedDOMString::from(aria_role.clone()).root())
+    }
+    pub(crate) fn get_computed_label(&self, cx: &mut JSContext) -> Option<DOMString> {
+        let accesskit_node = self
+            .owner_window()
+            .accesskit_node_query(cx, self.upcast::<Node>().to_trusted_node_address())?;
+        Some(DOMString::from(accesskit_node.label().unwrap_or_default()))
     }
 }
 

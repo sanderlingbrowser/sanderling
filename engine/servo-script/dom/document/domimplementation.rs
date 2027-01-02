@@ -7,11 +7,12 @@ use html5ever::{QualName, local_name, ns};
 use js::context::JSContext;
 use script_bindings::error::Error;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
+use script_bindings::trace::RootedTraceableBox;
 use script_traits::DocumentActivity;
 
 use crate::dom::bindings::codegen::Bindings::DOMImplementationBinding::DOMImplementationMethods;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
-    DocumentMethods, ElementCreationOptions,
+    DocumentMethods,
 };
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::UnionTypes::StringOrElementCreationOptions;
@@ -132,10 +133,7 @@ impl DOMImplementationMethods<crate::DomTypeHolder> for DOMImplementation {
         let maybe_elem = if qname.is_empty() {
             None
         } else {
-            let options =
-                StringOrElementCreationOptions::ElementCreationOptions(ElementCreationOptions {
-                    is: None,
-                });
+            let options = StringOrElementCreationOptions::String(DOMString::new());
             Some(
                 doc.upcast::<Document>()
                     .CreateElementNS(cx, maybe_namespace, qname, options)?,

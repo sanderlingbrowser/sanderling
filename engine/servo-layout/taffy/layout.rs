@@ -1066,6 +1066,90 @@ impl ComputeInlineContentSizes for TaffyContainer {
         layout_context: &LayoutContext,
         _constraint_space: &ConstraintSpace,
     ) -> InlineContentSizesResult {
+        self.inline_content_sizes_with(layout_context, &self.children)
+    }
+}
+
+impl TaffyContainer {
+    /// Sanderling: for size containment.
+    pub(crate) fn inline_sizes_without_items(&self, layout_context: &LayoutContext) -> ContentSizes {
+        self.inline_content_sizes_with(layout_context, &[]).sizes
+    }
+
+    /// Sanderling: the same for the block size, if the grid is as wide as this.
+    pub(crate) fn block_size_without_items(
+        &self,
+        layout_context: &LayoutContext,
+        inline_size: Au,
+    ) -> Au {
+        let containing_block = &ContainingBlock {
+            size: ContainingBlockSize::new(inline_size, SizeConstraint::default()),
+            style: &self.style,
+        };
+        let pb_sums = self
+            .layout_style()
+            .padding_border_margin(containing_block)
+            .padding_border_sums;
+        let inputs = taffy::LayoutInput {
+            run_mode: taffy::RunMode::ComputeSize,
+            sizing_mode: taffy::SizingMode::InherentSize,
+            axis: taffy::RequestedAxis::Vertical,
+            vertical_margins_are_collapsible: taffy::Line::FALSE,
+            known_dimensions_are_definite: taffy::Size {
+                width: true,
+                height: true,
+            },
+            known_dimensions: taffy::Size {
+                width: Some((inline_size + pb_sums.inline).to_f32_px()),
+                height: None,
+            },
+            parent_size: taffy::Size::NONE,
+            available_space: taffy::Size::MAX_CONTENT,
+        };
+        let mut positioning_context = PositioningContext::default();
+        let mut context = self.context_with(
+            layout_context,
+            &mut positioning_context,
+            containing_block,
+            &[],
+        );
+        let output = taffy::compute_grid_layout(&mut context, DUMMY_NODE_ID, inputs);
+        Au::from_f32_px(output.size.height) - pb_sums.block
+    }
+
+    fn context_with<'a>(
+        &'a self,
+        layout_context: &'a LayoutContext,
+        positioning_context: &'a mut PositioningContext,
+        containing_block: &'a ContainingBlock<'a>,
+        children: &'a [ArcRefCell<TaffyItemBox>],
+    ) -> TaffyContainerContext<'a> {
+        TaffyContainerContext {
+            layout_context,
+            positioning_context,
+            content_box_size_override: containing_block,
+            style: &self.style,
+            fragment_flags: self.fragment_flags,
+            source_child_nodes: children,
+            specific_layout_info: None,
+            child_specific_layout_infos: vec![None; children.len()],
+            child_depends_on_block_constraints: vec![false; children.len()],
+            child_measured_intrinsic_block_size: Vec::new(),
+            child_in_flow_layout_records: Vec::new(),
+            look_ahead: LookAhead::new(layout_context, children.len()),
+            purpose: Purpose::Layout,
+            inherited_tracks: self.inherited_tracks(),
+            places: Vec::new(),
+            all_placed: false,
+            items_of_subgrids: Vec::new(),
+        }
+    }
+
+    fn inline_content_sizes_with(
+        &self,
+        layout_context: &LayoutContext,
+        children: &[ArcRefCell<TaffyItemBox>],
+    ) -> InlineContentSizesResult {
         let style = &self.style;
 
         let max_content_inputs = taffy::LayoutInput {
@@ -1096,25 +1180,13 @@ impl ComputeInlineContentSizes for TaffyContainer {
             style,
         };
 
-        let mut grid_context = TaffyContainerContext {
+        let mut positioning_context = PositioningContext::default();
+        let mut grid_context = self.context_with(
             layout_context,
-            positioning_context: &mut PositioningContext::default(),
-            content_box_size_override: containing_block,
-            style,
-            fragment_flags: self.fragment_flags,
-            source_child_nodes: &self.children,
-            specific_layout_info: None,
-            child_specific_layout_infos: vec![None; self.children.len()],
-            child_depends_on_block_constraints: vec![false; self.children.len()],
-            child_measured_intrinsic_block_size: Vec::new(),
-            child_in_flow_layout_records: Vec::new(),
-            look_ahead: LookAhead::new(layout_context, self.children.len()),
-            purpose: Purpose::Layout,
-            inherited_tracks: self.inherited_tracks(),
-            places: Vec::new(),
-            all_placed: false,
-            items_of_subgrids: Vec::new(),
-        };
+            &mut positioning_context,
+            containing_block,
+            children,
+        );
 
         let (max_content_output, min_content_output) = match style.get_display().inside() {
             DisplayInside::Grid => {
