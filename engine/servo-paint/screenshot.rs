@@ -91,6 +91,10 @@ pub(crate) struct ScreenshotTaker {
 }
 
 impl ScreenshotTaker {
+    pub(crate) fn has_requests(&self) -> bool {
+        !self.requests.borrow().is_empty()
+    }
+
     /// Sanderling: for a page that goes to another painter.
     pub(crate) fn take_requests(&self, webview_id: WebViewId) -> Vec<ScreenshotRequest> {
         let mut requests = self.requests.borrow_mut();
