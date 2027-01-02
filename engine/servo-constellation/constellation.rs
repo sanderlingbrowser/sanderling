@@ -188,7 +188,8 @@ use servo_constellation_traits::{
     EmbedderToConstellationMessage, HistoryTraversalSource, IFrameLoadInfo, IFrameLoadInfoWithData,
     IFrameSizeMsg, LeavingWindow, LoadData, LoadOrigin, LogEntry, MessagePortMsg, NavigationHistoryBehavior,
     NavigationRequestId,
-    PaintMetricEvent, PortMessageTask, PortTransferInfo, RemoteFocusOperation,
+    PageRole, PaintMetricEvent, PortMessageTask, PortTransferInfo, ProcessOwner, ProcessUse,
+    RemoteFocusOperation,
     ScreenshotReadinessResponse, ScriptToConstellationMessage, ScrollStateUpdate,
     SessionHistoryTraversalRequest, StructuredSerializedData, TargetSnapshotParams,
     TraversalDirection, UserContentManagerAction, WindowSizeType, WorkerAnimationFrameTick,
@@ -1961,6 +1962,9 @@ where
             },
             EmbedderToConstellationMessage::CreateMemoryReport(sender) => {
                 self.mem_profiler_chan.send(ProfilerMsg::Report(sender));
+            },
+            EmbedderToConstellationMessage::ListProcesses(sender) => {
+                let _ = sender.send(self.list_processes());
             },
             EmbedderToConstellationMessage::SendImageKeysForPipeline(pipeline_id, image_keys) => {
                 if let Some(pipeline) = self.pipelines.get(&pipeline_id) {
@@ -3839,6 +3843,45 @@ where
         let mut workers = std::mem::take(&mut self.service_workers);
         act(&mut workers, self);
         self.service_workers = workers;
+    }
+
+    /// Added for Sanderling: the processes that this one has started, and whose they are.
+    fn list_processes(&self) -> Vec<ProcessUse> {
+        let mut uses: FxHashMap<ScriptEventLoopId, (ProcessOwner, Vec<_>)> = FxHashMap::default();
+        for pipeline in self.pipelines.values() {
+            let event_loop = &pipeline.event_loop;
+            let (_, pages) = (uses.entry(event_loop.id()))
+                .or_insert_with(|| (event_loop.owner(), Vec::new()));
+            pages.push((pipeline.webview_id, self.role_of(pipeline)));
+        }
+        let helpers = crate::sandboxing::helpers();
+        (self.process_manager.numbers().chain(helpers))
+            .map(|(id, event_loop)| {
+                let found = event_loop.and_then(|event_loop| uses.get(&event_loop)).cloned();
+                let (owner, pages) = found.unwrap_or((ProcessOwner::Browser, Vec::new()));
+                ProcessUse { id, owner, pages }
+            })
+            .collect()
+    }
+
+    /// Added for Sanderling.
+    fn role_of(&self, pipeline: &Pipeline) -> PageRole {
+        let is_top = pipeline.browsing_context_id == pipeline.webview_id;
+        // The frames of a page that was left are still those of the page.
+        let around = |page: &&Pipeline| {
+            let context = self.browsing_contexts.get(&page.browsing_context_id)?;
+            self.pipelines.get(&context.parent_pipeline_id?)
+        };
+        let mut pages = std::iter::successors(Some(pipeline), around);
+        if is_top && pipeline.load_data.url.as_str() == SLEEPING_PAGE {
+            PageRole::Asleep
+        } else if pages.any(|page| page.left_at.is_some()) {
+            PageRole::Left
+        } else if is_top {
+            PageRole::Top
+        } else {
+            PageRole::Frame
+        }
     }
 
     /// Added for Sanderling: what service workers have to know of a page.

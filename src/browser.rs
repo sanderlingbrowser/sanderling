@@ -21,6 +21,7 @@ mod importing;
 mod interface_tree;
 mod keyboard;
 mod main_menu;
+mod memory_page;
 mod moving_tabs;
 mod passkeys;
 mod pop_ups;

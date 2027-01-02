@@ -3,10 +3,11 @@
 //! Those that were added from a file are below `programs` in the folder for extensions' data, each
 //! version in a folder of its own. Others are where the user has copied them.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use base64::prelude::{BASE64_STANDARD, Engine};
@@ -16,7 +17,7 @@ use serde_json::{Value, json};
 use super::manifest::Access;
 use super::package::Package;
 use super::updating::{Block, Mark, Next};
-use super::{Extension, Extensions, permissions, random_name};
+use super::{Extension, Extensions, Installed, permissions, random_name};
 use crate::whole_file::write as write_whole;
 
 const LIST: &str = "installed.json";
@@ -561,6 +562,12 @@ impl Extensions {
             added.map_err(|error| error.to_string())?;
         }
         Ok(())
+    }
+
+    /// What those that run are called, by their ids.
+    pub fn names(&self) -> HashMap<String, String> {
+        let name = |it: &Rc<Installed>| (it.extension.id.clone(), short_name(&it.extension.name));
+        self.all().iter().map(name).collect()
     }
 
     /// All extensions for the page that shows them, also those that are switched off.

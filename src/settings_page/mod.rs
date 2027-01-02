@@ -7,7 +7,8 @@
 //! neither extensions nor web pages can ask anything.
 //!
 //! It also serves the page with what is new, see `whats_new`, which cannot ask either, and the one
-//! for reporting a problem, see `report_page`, which asks questions of its own.
+//! for reporting a problem, see `report_page`, and the one with the memory of each site, see
+//! `memory_page`, which ask questions of their own.
 
 use std::future::{Future, ready};
 use std::pin::Pin;
@@ -27,7 +28,7 @@ use servo::{EventLoopWaker, WebViewId};
 use tokio::sync::oneshot;
 use url::Url;
 
-use crate::{report_page, whats_new};
+use crate::{memory_page, report_page, whats_new};
 
 pub const SCHEME: &str = "sanderling";
 const HOST: &str = "settings";
@@ -59,10 +60,17 @@ pub fn is_settings(url: &Url) -> bool {
     is_own(url) && url.host_str() == Some(HOST)
 }
 
+/// Which page asks.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Asker {
+    Settings,
+    Report,
+    Memory,
+}
+
 /// What the page wants to know or to change.
 pub struct Question {
-    /// Whether it comes from the page for reporting a problem, and not from the settings.
-    pub is_report: bool,
+    pub asker: Asker,
     /// The tab that asks.
     pub tab: WebViewId,
     pub content: Value,
@@ -93,10 +101,10 @@ impl SettingsPage {
     }
 
     /// Returns where the answer will be.
-    fn ask(&self, is_report: bool, tab: WebViewId, content: Value) -> oneshot::Receiver<Value> {
+    fn ask(&self, asker: Asker, tab: WebViewId, content: Value) -> oneshot::Receiver<Value> {
         let (answer, answered) = oneshot::channel();
         let question = Question {
-            is_report,
+            asker,
             tab,
             content,
             answer,
@@ -123,7 +131,8 @@ impl ProtocolHandler for SettingsPage {
         let url = request.current_url();
         let host = url.host_str().unwrap_or_default();
         // Each of the pages only reaches its own files.
-        if !matches!(host, HOST | whats_new::HOST | report_page::HOST) || !is_from(&request.origin, host) {
+        let is_known = matches!(host, HOST | whats_new::HOST | report_page::HOST | memory_page::HOST);
+        if !is_known || !is_from(&request.origin, host) {
             return Box::pin(ready(failure("only the browser opens its own pages")));
         }
         let is_page = request.destination == Destination::Document;
@@ -137,18 +146,23 @@ impl ProtocolHandler for SettingsPage {
                 None => failure("there is no such file"),
             }));
         }
-        let is_report = host == report_page::HOST;
-        if is_report && url.path() != ASK {
-            let file = match is_page {
-                true => Some((report_page::PAGE.as_bytes(), HTML)),
-                false => report_page::file(url.path()),
+        let (asker, policy) = match host {
+            report_page::HOST => (Asker::Report, report_page::POLICY),
+            memory_page::HOST => (Asker::Memory, memory_page::POLICY),
+            _ => (Asker::Settings, POLICY),
+        };
+        if asker != Asker::Settings && url.path() != ASK {
+            let file = match (asker, is_page) {
+                (Asker::Memory, true) => Some((memory_page::PAGE.as_bytes(), HTML)),
+                (Asker::Memory, false) => memory_page::file(url.path()),
+                (_, true) => Some((report_page::PAGE.as_bytes(), HTML)),
+                (_, false) => report_page::file(url.path()),
             };
             return Box::pin(ready(match file {
-                Some((content, mime)) => respond(request, content, mime, report_page::POLICY),
+                Some((content, mime)) => respond(request, content, mime, policy),
                 None => failure("there is no such file"),
             }));
         }
-        let policy = if is_report { report_page::POLICY } else { POLICY };
         let respond = move |request: &Request, content: &str, mime| {
             respond(request, content.as_bytes(), mime, policy)
         };
@@ -169,7 +183,7 @@ impl ProtocolHandler for SettingsPage {
                 let (Some(tab), Some(question)) = (request.target_webview_id, question) else {
                     return Box::pin(ready(failure("this is no question")));
                 };
-                let answered = self.ask(is_report, tab, question);
+                let answered = self.ask(asker, tab, question);
                 Box::pin(async move {
                     match answered.await {
                         Ok(answer) => respond(request, &answer.to_string(), "application/json"),

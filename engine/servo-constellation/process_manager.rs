@@ -84,6 +84,11 @@ impl ProcessManager {
         self.processes.push((process, receiver, event_loop, browser));
     }
 
+    /// Added for Sanderling: the number of each process, and the event loop in it.
+    pub(crate) fn numbers(&self) -> impl Iterator<Item = (u32, Option<ScriptEventLoopId>)> {
+        (self.processes.iter()).map(|(process, _, event_loop, _)| (process.pid(), *event_loop))
+    }
+
     pub fn register<'a>(&'a self, select: &mut Select<'a>) {
         for (_, receiver, ..) in &self.processes {
             select.recv(receiver);

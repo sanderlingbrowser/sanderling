@@ -632,6 +632,12 @@ impl Tabs {
         self.tabs.borrow().get(index)?.url.clone()
     }
 
+    /// The page and the address of each tab.
+    pub fn pages(&self) -> Vec<(Option<WebViewId>, Option<Url>)> {
+        let tabs = self.tabs.borrow();
+        tabs.iter().map(|tab| (tab.webview.as_ref().map(WebView::id), tab.url.clone())).collect()
+    }
+
     pub fn id_at(&self, index: usize) -> Option<TabId> {
         Some(self.tabs.borrow().get(index)?.id)
     }

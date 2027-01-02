@@ -42,6 +42,7 @@ const element = (name, set) => new Promise((done, fail) => {
         link.href = SETTINGS + "page.css";
     }));
     await refused("report", async () => (await fetch("sanderling://report/_ask?%7B%22get%22%3A0%7D")).text());
+    await refused("memory", async () => (await fetch("sanderling://memory/_ask?%22list%22")).text());
     await refused("what is new", async () => (await fetch("sanderling://whats-new/notes.json")).text());
     try { if (open(SETTINGS)) failures.push("window"); } catch {}
     const worker = new Worker(URL.createObjectURL(new Blob([
@@ -131,4 +132,12 @@ fn the_browser_opens_the_page_for_reports() {
     let browser = Path::new(env!("CARGO_BIN_EXE_sanderling"));
     let result = bench::measure(browser, "sanderling://report/?problem=1").unwrap();
     assert_eq!(result.title.as_deref(), Some("Report a problem to Sanderling"));
+}
+
+/// It only gets its title once the browser has answered it.
+#[test]
+fn the_browser_opens_the_memory_of_sites() {
+    let browser = Path::new(env!("CARGO_BIN_EXE_sanderling"));
+    let result = bench::measure(browser, "sanderling://memory/").unwrap();
+    assert_eq!(result.title.as_deref(), Some("Memory used by sites"));
 }

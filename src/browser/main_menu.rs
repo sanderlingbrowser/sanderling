@@ -37,6 +37,7 @@ impl Browser {
             Row::separator(),
             row("Settings (Ctrl+,)", Choice::OpenSettings("")),
             row("Extensions", Choice::OpenSettings("extensions")),
+            row("Memory used by sites", Choice::ShowMemory),
             Row::new("Updates", Choice::Updates).with_arrow(),
             Row::new("Report a problem…", Choice::Report),
         ];

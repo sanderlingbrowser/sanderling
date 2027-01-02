@@ -38,7 +38,7 @@ fn prepare() {
         start::show_warnings();
         let start: Option<StartDecoders> = match module_path!().split("::").next() {
             Some("host") => None,
-            Some("apart") => Some(start::start),
+            Some("apart") => Some(Box::new(start::start)),
             _ => return,
         };
         use_channels_between_processes();

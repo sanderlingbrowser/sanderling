@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Memory</title>
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<link rel="stylesheet" href="/settings.css">
+<link rel="stylesheet" href="/page.css">
+<body hidden>
+<main>
+  <h1 id="title">Memory</h1>
+  <p class="lead">What the open sites use, the largest first. Private windows are never listed here.</p>
+  <table class="card" aria-labelledby="title">
+    <thead><tr><th scope="col">Site</th><th scope="col">Tabs</th><th scope="col">Memory</th></tr></thead>
+    <tbody id="sites"></tbody>
+    <tfoot><tr><th scope="row">Browser<div class="note">What all sites share, and the browser's own pages</div></th><td></td><td id="browser"></td></tr></tfoot>
+  </table>
+  <p id="said" class="problem" role="status"></p>
+</main>
+<script src="/page.js"></script>
+</html>

@@ -36,6 +36,7 @@ mod inspect;
 mod keys;
 #[cfg(target_os = "macos")]
 mod mac;
+mod memory_page;
 mod menu;
 mod no_sandbox;
 mod notice;

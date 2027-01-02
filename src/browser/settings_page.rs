@@ -18,7 +18,7 @@ use super::windows::Shared;
 use super::{App, Browser};
 use crate::appearance::Appearance;
 use crate::settings::OnDisk;
-use crate::settings_page::{Question, address, is_own, is_settings};
+use crate::settings_page::{Asker, Question, address, is_own, is_settings};
 use crate::updates::{Status, name_of_this_version};
 use crate::{address as addresses, default_browser, files, private};
 
@@ -105,6 +105,11 @@ impl App {
     /// Answers what pages with the settings have asked, and tells them if something has changed.
     pub(super) fn answer_settings_pages(&mut self, shared: &Shared, has_update_news: bool) {
         while let Ok(question) = shared.questions.try_recv() {
+            if question.asker == Asker::Memory {
+                // About the tabs of all windows.
+                self.answer_memory(shared, question);
+                continue;
+            }
             let window = self
                 .windows
                 .iter_mut()
@@ -145,7 +150,7 @@ impl Browser {
     }
 
     fn answer(&mut self, question: Question) {
-        if question.is_report {
+        if question.asker == Asker::Report {
             return self.answer_report(question);
         }
         let answer = match Wish::deserialize(&question.content) {

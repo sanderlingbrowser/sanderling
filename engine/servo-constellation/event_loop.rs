@@ -31,7 +31,7 @@ use servo_config::opts;
 use servo_config::opts::Opts;
 #[cfg(feature = "multiprocess")]
 use servo_config::prefs::{self, Preferences};
-use servo_constellation_traits::{LoadData, LoadOrigin};
+use servo_constellation_traits::{LoadData, LoadOrigin, ProcessOwner};
 use servo_url::{ImmutableOrigin, ServoUrl};
 
 use crate::Constellation;
@@ -235,7 +235,7 @@ impl EventLoop {
                 skips_animations: SKIPS_ANIMATIONS.load(Ordering::Relaxed),
                 broken_image_icon_data: constellation.broken_image_icon_data.clone(),
                 media_host: sanderling_media::Host::new(
-                    Some(crate::sandboxing::start_decoders),
+                    Some(Box::new(move || crate::sandboxing::start_decoders(id))),
                     media_pages.clone(),
                 ),
                 page_filter: remote_page_filter::answer(webviews.clone()),
@@ -271,6 +271,11 @@ impl EventLoop {
         if let Some(rights) = &self.rights {
             rights.note_webview(webview);
         }
+    }
+
+    /// Sanderling: whose pages its process has.
+    pub(crate) fn owner(&self) -> ProcessOwner {
+        self.rights.as_ref().map_or(ProcessOwner::Nobody, Rights::owner)
     }
 
     /// Sanderling: whether a process that has no pages yet can be for this address.
