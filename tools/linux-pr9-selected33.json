@@ -1,0 +1,99 @@
+{
+  "cases": [
+    [
+      "dom-live-ledger.js",
+      "live ledger ok"
+    ],
+    [
+      "dom-parser-style.js",
+      "CSS1Compat / BackCompat 7px unset 5px / CSS1Compat 7px unset 5px"
+    ],
+    [
+      "j8-object-keys-length.js",
+      "keys length ok"
+    ],
+    [
+      "j8-type-tests.js",
+      "type comparisons ok"
+    ],
+    [
+      "j8-register-update33.js",
+      "literal arithmetic ok"
+    ]
+  ],
+  "snapshots": [
+    [
+      "stacking-mutations.js",
+      "stacking mutations ok",
+      18
+    ]
+  ],
+  "servo_parity": true,
+  "preview27_parity": true,
+  "description": "Confirm selected sealed pricing and report changes on official and business workloads",
+  "cycles": 2,
+  "builds": {
+    "W": {
+      "run": 52978640310,
+      "artifact": "linux-linux-blended-package25",
+      "revision": "5ad306456edb9e5407ea2d3be5456102018d737c",
+      "sha256": "3950059e83441a9f2bad4223b75efb2b973ddc3117cc8ac8a24eca77f0b045c6"
+    },
+    "3": {
+      "tag": "v0.1.0-preview.33",
+      "revision": "e67034cf5ce1c70aa956dec955122d30c4c7eb5c",
+      "asset": "sanderling-0.1.0-preview.33-linux-x64.tar.xz",
+      "asset_id": 987553547,
+      "archive_sha256": "52c6e0e3d5a2fd4d1a1a4ea3019d588ba6e9ebccd514b5545a5f44babd52368f",
+      "sha256": "15c88771a7751cea666f944a4a5e81a75e6630afba2b104617c286f77e4de0d9",
+      "checksums_sha256": "ef65fca58019a3526ee503c98f4b231035ba8aeada6361c91b3be376d741699d"
+    },
+    "n": {
+      "revision": "cd9c1dced26bc4ebd3f81c231afc020aa1553178",
+      "run": 53256635966,
+      "artifact": "linux-pr9-current33"
+    },
+    "-": {
+      "revision": "d36c7cf50ab0eadad0db7a84943a40ac4b703279",
+      "run": 53269683617,
+      "artifact": "linux-pr9-ensemble33",
+      "sha256": "ebe7056df842d78835d8c8e7a65b52343d598279a963e8d0a01317900ad48a57",
+      "archive_id": 18454184293,
+      "archive_sha256": "a249020af5f1efa6a619f0e93f4a79f1003737b77e63bc3dcc433613f6050708",
+      "filter_image": {
+        "sha256": "17361a73d82c566df52e9764c8eca7ba37fb56ec55b9e765161bb35ce76a6af2",
+        "bytes": 2389304,
+        "seal": "90c308f5e845b669aca54d5318b0684fe775a57be94a3fc9604ade843bc165a5"
+      }
+    },
+    ";": {
+      "revision": "5c91c81605473a7e04cefaab649ec891e25ad4b3",
+      "run": 53284230135,
+      "artifact": "linux-pr9-selected33",
+      "sha256": "15da39697d78ff8d2007cca9e3667feff7274bcba93c9b41b2cc9706369e46e4",
+      "archive_id": 18461665200,
+      "archive_sha256": "9e08dca12d207fa128e4b9169a91341f3beb182882717d6b9b103210c082b574",
+      "filter_image": {
+        "sha256": "7e961a24dbda4eed36a2327e08f2511c709feb3c5d555104b05a7b5c1f4db698",
+        "bytes": 2389304,
+        "seal": "eddd9d63b5f60983fa731482dbc1383b08a22b345320bfbfcc36aa8859bfe242"
+      }
+    }
+  },
+  "extra_references": {
+    "n": [
+      "3"
+    ],
+    "-": [
+      "3",
+      "n"
+    ],
+    ";": [
+      "3",
+      "n",
+      "-"
+    ]
+  },
+  "build_wait_minutes": 105,
+  "verify_repository_suites": true
+}

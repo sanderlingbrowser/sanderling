@@ -1,0 +1,13 @@
+name: Confirm selected sealed pricing and report changes on official and business workloads
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/measure-pr9-selected33.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    uses: ./.github/workflows/compare-release-variants.yml
+    with:
+      study: linux-pr9-selected33
