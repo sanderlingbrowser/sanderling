@@ -1808,7 +1808,7 @@ fn short['c, 'p, 'scope, 'x, 'b, const OP: u16](
                 }
                 if native.quick.is_some() {
                     window.set(w.b(), callee.unwrap_or_default());
-                    tail!(quick_call::<OP>(core, st, prepared, w, f, window, insns));
+                    tail!(quick_call::<OP, false>(core, st, prepared, w, f, window, insns));
                 }
                 if native.forward == j8framework::Forward::No && native.twin.is_none() {
                     if const { OP == Op::CallNamed.code() } {
@@ -1910,7 +1910,7 @@ fn light['c, 'p, 'scope, 'x, 'b, const OP: u16](
 #[cfg(tail_calls)]
 threaded! {
 #[inline(never)]
-fn quick_call['c, 'p, 'scope, 'x, 'b, const OP: u16](
+fn quick_call['c, 'p, 'scope, 'x, 'b, const OP: u16, const DIRECT: bool](
     core: &mut Core<'c, 'p, 'scope, 'x, 'b>,
     st: &mut State<'scope>,
     prepared: &ExecutionData,
@@ -1919,13 +1919,24 @@ fn quick_call['c, 'p, 'scope, 'x, 'b, const OP: u16](
     window: Window<'scope>,
     insns: &[Insn],
 ) -> Result<Flow<'scope>, Error> {
+    // The ordinary short handler checks this before looking at the native. A site
+    // that comes straight here still owes the same budget and debugger checks.
+    if DIRECT && !core.exe.runs_on(core.budget) {
+        tail!(handler::<OP, false>(core, st, prepared, w, f, window, insns));
+    }
     let (callee, this) = (window.get(w.b()), window.get(w.b() + 1));
     if let Some(native) = callee.as_object().filter(|&o| !core.a.is_elsewhere(o)).and_then(|o| o.get().fast_native())
         && let Some(quick) = native.quick
         && let Some(answer) = quick(core.a, this, window.list(w.b() + 2, w.a()))
     {
         // SAFETY: it is the running frame, which nobody else looks at now. The function ran no script and collected nothing.
-        Executor::record_call(core.a.mc.owner(), prepared, unsafe { f.as_ref() }.insn, callee, this);
+        let pc = unsafe { f.as_ref() }.insn;
+        Executor::record_call(core.a.mc.owner(), prepared, pc, callee, this);
+        if !DIRECT && OP == Op::Call.code() && prepared.handlers[pc].get() == HandlerIndex(Op::Call.code()) {
+            // Call already has its actual callee in the register. CallNamed must look
+            // the property up again, and recorded and machine entries have their own handlers.
+            prepared.handlers[pc].set(HandlerIndex::QUICK_CALL);
+        }
         window.set(if const { OP == Op::Call.code() } { w.d() } else { w.b() }, answer);
         // As `Executor::served`.
         if core.budget.poll_soon() {
@@ -1933,6 +1944,13 @@ fn quick_call['c, 'p, 'scope, 'x, 'b, const OP: u16](
         }
         next_in!(core, st, prepared, f, window, insns);
         return Ok(Flow::Next);
+    }
+    if DIRECT {
+        // SAFETY: this is the running frame and the declined quick path did nothing.
+        let slot = &prepared.handlers[unsafe { f.as_ref() }.insn];
+        if slot.get() == HandlerIndex::QUICK_CALL {
+            slot.set(HandlerIndex(Op::Call.code()));
+        }
     }
     tail!(handler::<OP, false>(core, st, prepared, w, f, window, insns))
 }
@@ -2054,13 +2072,15 @@ macro_rules! operations {
 
 macro_rules! handling {
     ($($op:ident)*) => {{
-        let mut all = [unsupported as Handler; 2 * CODES + 2];
+        let mut all = [unsupported as Handler; 2 * CODES + 3];
         $(
             all[Op::$op.code() as usize] = unrecorded::<{ Op::$op.code() }>();
             all[CODES + Op::$op.code() as usize] = handler::<{ Op::$op.code() }, true>;
         )*
         all[2 * CODES] = into_machine;
         all[2 * CODES + 1] = first_run;
+        #[cfg(tail_calls)]
+        { all[2 * CODES + 2] = quick_call::<{ Op::Call.code() }, true>; }
         all
     }};
 }
@@ -2073,8 +2093,8 @@ macro_rules! stepping {
     }};
 }
 
-/// All handlers: of raw instructions, by operation code, of those that record their type history, [`into_machine`] and [`first_run`].
-static HANDLERS: [Handler; 2 * CODES + 2] = operations!(handling);
+/// Handlers for raw and recorded instructions, machine entries, first observations and quick native calls.
+static HANDLERS: [Handler; 2 * CODES + 3] = operations!(handling);
 
 /// What machine code calls, by operation code.
 pub(crate) const fn steps() -> [machine::Step; CODES] {
@@ -2094,6 +2114,10 @@ impl HandlerIndex {
 
     /// Of [`first_run`].
     pub const UNRUN: Self = Self(2 * CODES as u16 + 1);
+
+    /// An ordinary Call site whose native quick path answered on its preceding call.
+    #[cfg(tail_calls)]
+    const QUICK_CALL: Self = Self(2 * CODES as u16 + 2);
 
     /// Of instruction `w`; `record`: a tier reads the type histories.
     pub fn of(w: Insn, record: bool) -> Self {
