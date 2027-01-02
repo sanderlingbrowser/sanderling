@@ -4,8 +4,7 @@ on:
     branches: [codex/agent-cost-baseline]
     paths:
       - .github/workflows/agent-cost-smoke.yml
-      - tools/agent_maps.py
-      - tools/agent_cost.py
+      - tools/agent_*.py
       - tools/test_agent_cost.py
 
 permissions:
@@ -43,19 +42,30 @@ jobs:
           binary=$(find release -type f -name sanderling -print -quit)
           test -x "$binary"
           lscpu | grep 'Model name'
-          du -h "$binary" "$(dirname "$binary")/lists"
-          failures=0
-          for variant in default without-filter-work; do
-            if [[ "$variant" == without-filter-work ]]; then
-              printf '#!/bin/bash\nexec "%s" --allow-ads "$@"\n' "$PWD/$binary" > ./local-control
-              chmod +x ./local-control
-              binary=./local-control
-            fi
-            echo "$variant"
-            xvfb-run -a python3 tools/agent_maps.py "$binary" | tee -a cold.jsonl
-            xvfb-run -a python3 tools/agent_cost.py "$binary" --build "$variant" --runs 5 | tee -a cold.jsonl || failures=1
-          done
-          exit "$failures"
+          xvfb-run -a python3 - "$binary" <<'PY' | tee cold.jsonl
+          import sys, threading, time
+          sys.path.insert(0, "tools")
+          from agent_cost import Handler, CASES, ThreadingHTTPServer
+          from agent_batch import read_batch
+          from agent_maps import snapshot
+          with ThreadingHTTPServer(("127.0.0.1",0),Handler) as server:
+              threading.Thread(target=server.serve_forever, daemon=True).start()
+              names = (list(CASES)*11)[:32]
+              for trial in (1,2):
+                  count = 0
+                  def observe(pid):
+                      global count
+                      count += 1
+                      if count in (1,3,9,16,24,32):
+                          snapshot(pid, f"{trial}-{count}")
+                      if count == 32:
+                          time.sleep(5)
+                          snapshot(pid, f"{trial}-idle")
+                  urls = [f'http://127.0.0.1:{server.server_port}/{n}' for n in names]
+                  texts = read_batch(sys.argv[1], urls, ready=[CASES[n][1][-1] for n in names], observe=observe)
+                  assert len(texts)==32 and all(all(m in t for m in CASES[n][1]) and 'HiddenMarker' not in t for t,n in zip(texts,names))
+              server.shutdown()
+          PY
       - uses: actions/upload-artifact@v4
         if: always() && hashFiles('cold.jsonl') != ''
         with:
