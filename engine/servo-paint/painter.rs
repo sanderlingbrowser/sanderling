@@ -399,8 +399,11 @@ impl Painter {
             ),
             property_binding_key_counter: Default::default(),
         };
-        painter.assert_gl_framebuffer_complete();
-        painter.clear_background();
+        if !painter.defer_composite {
+            painter.rendering_context.ensure_full_surface();
+            painter.assert_gl_framebuffer_complete();
+            painter.clear_background();
+        }
         painter.update_document_view();
         painter
     }
@@ -658,6 +661,7 @@ impl Painter {
                 // Keep renderer.update() above for scene changes and required
                 // intermediate targets. Only the final framebuffer is optional.
                 if self.defer_composite && self.screenshot_taker.has_requests() {
+                    self.rendering_context.ensure_full_surface();
                     self.defer_composite = false;
                     if let Some(renderer) = self.webrender_renderer.as_mut() {
                         renderer.force_redraw();
@@ -683,10 +687,7 @@ impl Painter {
         slow_steps::tell_if_slow("drawing", started);
         self.clean_webgl_pictures();
         #[cfg(feature = "webgl")]
-        if self
-            .needs_repaint
-            .get()
-            .contains(RepaintReason::NewWebRenderFrame)
+        if !self.defer_composite && self.needs_repaint.get().contains(RepaintReason::NewWebRenderFrame)
         {
             webgl::SHOWN.count();
         }
