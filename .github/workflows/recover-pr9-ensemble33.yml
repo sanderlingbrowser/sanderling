@@ -1,0 +1,18 @@
+name: Verify the original ensemble binary on a fresh VM
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/recover-pr9-ensemble33.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  test:
+    uses: ./.github/workflows/check-archived-preview28.yml
+    with:
+      revision: d36c7cf50ab0eadad0db7a84943a40ac4b703279
+      archive_id: '18454184293'
+      archive_sha256: a249020af5f1efa6a619f0e93f4a79f1003737b77e63bc3dcc433613f6050708
+      binary_sha256: ebe7056df842d78835d8c8e7a65b52343d598279a963e8d0a01317900ad48a57
+      artifact: linux-pr9-ensemble33-recovered
+      suite_timeout: 180

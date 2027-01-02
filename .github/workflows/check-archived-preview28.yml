@@ -20,6 +20,9 @@ on:
       linux_profile:
         type: string
         default: ''
+      suite_timeout:
+        type: number
+        default: 120
 permissions:
   contents: read
   actions: read
@@ -27,7 +30,7 @@ jobs:
   test:
     if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: ${{ inputs.suite_timeout }}
     env:
       RELEASE: '28'
       CARGO_INCREMENTAL: '0'
