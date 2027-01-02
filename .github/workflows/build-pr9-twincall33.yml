@@ -1,0 +1,14 @@
+name: Build PR 9 local callback realm specialization
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/build-pr9-twincall33.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '33'
+      revision: 472b06c69460b03c77a2ad0d2c88f76929bf1a2c
+      artifact: linux-pr9-twincall33
