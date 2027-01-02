@@ -19,3 +19,9 @@ In 18 official Speedometer sessions on three GitHub-hosted Linux VMs, shipped Pr
 | Report aggregation | +19.64% | +18.79% to +20.49% |
 
 The earlier PR package used SHA-256 `3950059e83441a9f2bad4223b75efb2b973ddc3117cc8ac8a24eca77f0b045c6`. The Linux executable from the Preview 33 release used `15c88771a7751cea666f944a4a5e81a75e6630afba2b104617c286f77e4de0d9`.
+
+## Original profile and JSON records
+
+With the older PR profile selected, the merged source scored 4.30% below an otherwise identical current-main build (95% interval −5.76% to −2.83%). The 100 official sessions covered 58,000 timed actions. Relative to PR #9, the merge took 16.42% longer to load pricing, 8.65% longer on warmed calls and 24.49% longer on aggregation. These runs used six independent workers per business page. [Merge comparison](https://github.com/sanderlingbrowser/sanderling/actions/runs/53248297946)
+
+On that same source and profile, a separate JSON trial reduced report aggregation time by 4.47% (−7.38% to −1.47%). Pricing load changed +0.65% (−6.47% to +8.31%) and Speedometer changed +0.12% (−0.90% to +1.15%). The JSON build still took 19.45% longer than the existing PR to aggregate. The trial reused bounded scratch space for small records and checked duplicate keys, nested records, escaped keys and revivers. A separate trial measures it with current main’s compiler profile. [JSON results](https://github.com/sanderlingbrowser/sanderling/actions/runs/53248589809) · [Current-profile trial](https://github.com/sanderlingbrowser/sanderling/actions/runs/53253701450)
