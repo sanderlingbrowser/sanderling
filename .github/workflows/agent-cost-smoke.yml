@@ -35,28 +35,35 @@ jobs:
       - name: Install software rendering libraries
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libegl1 libgl1-mesa-dri libxkbcommon-x11-0 heaptrack
-      - name: Profile parent native allocations at idle and during local rendering
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1-mesa-dri libxkbcommon-x11-0
+      - name: Compare anonymous mappings across six local runs
         run: |
           set -euo pipefail
           binary=$(find release -type f -name sanderling -print -quit)
           test -x "$binary"
           lscpu | grep 'Model name'
-          mkdir fixture
-          printf '<!doctype html><p>PageReady</p><button>PressMe</button>' > fixture/index.html
-          python3 -m http.server 18971 --bind 127.0.0.1 --directory fixture >/dev/null 2>&1 &
-          server=$!
-          trap 'kill "$server" || true' EXIT
-          for mode in idle text; do
-            echo "Profile $mode"
-            if [ "$mode" = idle ]; then
-              sleep 4 | xvfb-run -a heaptrack -o "$RUNNER_TEMP/$mode" "$binary" --mcp
-            else
-              xvfb-run -a heaptrack -o "$RUNNER_TEMP/$mode" "$binary" --read http://127.0.0.1:18971/
-            fi
-            file=$(find "$RUNNER_TEMP" -maxdepth 1 -type f -name "$mode*" -print -quit)
-            test -n "$file"
-            heaptrack_print -f "$file" > "$mode.txt"
-            grep -E 'peak heap|peak RSS|total runtime' "$mode.txt" || true
-            awk '/PEAK MEMORY CONSUMERS/{p=1} /MOST TEMPORARY ALLOCATIONS/{p=0} p' "$mode.txt" | sed -n '1,340p'
-          done
+          xvfb-run -a python3 - "$binary" <<'PY'
+          import sys, threading
+          sys.path.insert(0, "tools")
+          import agent_maps as m, agent_anon as a
+          class Image(m.Hold):
+              def do_GET(self):
+                  self.send_response(200)
+                  self.send_header('Content-Type','text/html' if self.path=='/' else 'image/svg+xml')
+                  self.end_headers()
+                  if self.path=='/':
+                      self.wfile.write(b'<!doctype html><p>ReadReady</p><img src="/hold.svg">')
+                  elif self.path=='/hold.svg':
+                      self.server.reached.set()
+                      self.server.release.wait(8)
+                      self.wfile.write(b'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>')
+          old=m.snapshot
+          def snap(pid,stage):
+              stage=stage.replace('script','image')
+              a.measure(pid,stage,'normal',i)
+              old(pid,stage)
+          m.snapshot=snap
+          m.Hold=Image
+          for i in range(4):
+              m.measure(sys.argv[1])
+          PY
