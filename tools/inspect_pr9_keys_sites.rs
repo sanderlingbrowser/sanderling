@@ -7,11 +7,11 @@ fn main() {
     let unit = Unit::compile(&Source { text: &input, file: "report.js" }, CodeKind::Script, DebugInfo::Omit).unwrap();
     let mut functions = 0;
     for f in &unit.functions {
-        if !matches!(f.name.as_str(), "read" | "add") {
+        if !matches!(&*f.name, "read" | "add") {
             continue;
         }
         functions += 1;
-        println!("function {} registers {} params {}", f.name.as_str(), f.code.registers, f.code.params);
+        println!("function {} registers {} params {}", &*f.name, f.code.registers, f.code.params);
         for (i, constant) in f.code.constants.iter().enumerate() {
             if let Constant::String(s) = constant {
                 println!("constant {i} = {s:?}");
