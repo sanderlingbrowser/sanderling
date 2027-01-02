@@ -15,6 +15,8 @@ const OUT_MAX: usize = 3 * j8framework::MAX_STRING_LENGTH;
 const MAX_GAP: usize = 10;
 
 const SHAPES_CACHED: usize = 8;
+/// The largest record layout cached between parse calls.
+const SMALL_RECORD: usize = 16;
 
 const PAR_ARRAY: usize = 1 << 14;
 
@@ -137,6 +139,8 @@ struct Parser<'s, 'a, 'scope, 'x> {
     shapes: Vec<(ShapeRef<'scope>, bool)>,
     /// The one of the last object.
     expected: Option<(ShapeRef<'scope>, bool)>,
+    /// One buffer per parse, shared with nested records whenever the outer object does not need it.
+    small_record: Option<&'a mut [Value<'scope>; SMALL_RECORD]>,
     spare_pairs: Vec<Vec<(Cow<'s, str>, Value<'scope>)>>,
     spare_items: Vec<Vec<Value<'scope>>>,
     scratch: String,
@@ -284,7 +288,9 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
         let mut pairs = self.spare_pairs.pop().unwrap_or_default();
         pairs.clear();
         if let Some(o) = self.expected_object(&mut pairs)? {
-            self.spare_pairs.push(pairs);
+            if pairs.capacity() != 0 {
+                self.spare_pairs.push(pairs);
+            }
             return Ok(o.into());
         }
         loop {
@@ -314,29 +320,39 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
     /// Reads an object with the same names in the same order as the last one, as the rows of a table have them: they are only compared, and nothing else has
     /// to be done for them. None if the next name is another one, and what came before it is in `pairs`.
     fn expected_object(&mut self, pairs: &mut Vec<(Cow<'s, str>, Value<'scope>)>) -> Result<Option<JsObject<'scope>>, Error> {
-        let Some((shape, true)) = self.expected.or_else(|| self.a.context.json_shape.get().map(|shape| (shape, Self::names_are_plain(&shape)))) else { return Ok(None) };
+        let Some((shape, true)) = self.expected.or_else(|| self.a.context.plain_json_shape.get().map(|shape| (shape, true))) else { return Ok(None) };
         let n = shape.len();
         if n == 0 || !self.is_at_name(shape.key(0)) {
             return Ok(None);
         }
-        let mut items = self.spare_items.pop().unwrap_or_default();
-        items.clear();
+        let mut small = self.small_record.take_if(|_| n <= SMALL_RECORD);
+        let mut heap = Vec::new();
+        let items = if let Some(buf) = small.as_deref_mut() {
+            &mut buf[..n]
+        } else {
+            heap = self.spare_items.pop().unwrap_or_default();
+            heap.resize(n, Value::Undefined);
+            &mut heap[..]
+        };
+        let mut count = 0;
         let ended = loop {
-            self.pos += shape.key(items.len()).len() + 2;
+            self.pos += shape.key(count).len() + 2;
             self.skip_ws();
             self.expect(b':', "expected ':'")?;
-            items.push(self.value()?);
+            items[count] = self.value()?;
+            count += 1;
             match self.peek() {
                 Some(b',') => self.pos += 1,
                 Some(b'}') => break true,
                 _ => return Err(self.error("expected ',' or '}'")),
             }
             self.skip_ws();
-            if items.len() == n || !self.is_at_name(shape.key(items.len())) {
+            if count == n || !self.is_at_name(shape.key(count)) {
                 break false;
             }
         };
-        let o = if ended && items.len() == n {
+        let items = &items[..count];
+        let o = if ended && count == n {
             let o = self.a.object_with(n);
             o.fill(self.a.mc, shape, items.iter().map(|&v| Slot::Data(v)));
             self.expected = Some((shape, true));
@@ -346,8 +362,12 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
             ended.then(|| self.build(pairs))
         };
         self.pos += usize::from(ended);
-        items.clear();
-        self.spare_items.push(items);
+        if let Some(buf) = small {
+            self.small_record = Some(buf);
+        } else {
+            heap.clear();
+            self.spare_items.push(heap);
+        }
         Ok(o)
     }
 
@@ -370,13 +390,13 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
         let matches = |shape: &ShapeRef<'scope>| {
             shape.len() == n && pairs.iter().enumerate().all(|(i, (key, _))| shape.key(i) == key.as_ref())
         };
-        let last = &self.a.context.json_shape;
+        let last = &self.a.context.plain_json_shape;
         let hit = if let Some(i) = self.shapes.iter().rposition(|(shape, _)| matches(shape)) {
             let end = self.shapes.len() - 1;
             self.shapes.swap(i, end);
             Some(self.shapes[end])
         } else {
-            last.get().filter(matches).map(|shape| (shape, Self::names_are_plain(&shape)))
+            last.get().filter(matches).map(|shape| (shape, true))
         };
         if let Some((shape, _)) = hit {
             self.expected = hit;
@@ -395,7 +415,7 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
             self.shapes.push(known);
             self.expected = Some(known);
             // Bound the names kept beyond this parse, even for large user input.
-            if n <= 16 && pairs.iter().all(|(key, _)| key.len() <= 64) {
+            if known.1 && n <= SMALL_RECORD && pairs.iter().all(|(key, _)| key.len() <= 64) {
                 last.set(Some(shape));
             }
         }
@@ -1235,7 +1255,8 @@ impl Json {
         let text = a.to_string(args.at(0))?;
         a.work(text.len() / 4)?;
         let words = if text.len() < WORDS_FROM { Vec::new() } else { alloc::vec![None; WORDS_KEPT] };
-        let mut p = Parser { a, text: &text, pos: 0, shapes: Vec::with_capacity(SHAPES_CACHED), expected: None, spare_pairs: Vec::new(), spare_items: Vec::new(), scratch: String::new(), words, lone: false };
+        let mut record = [Value::Undefined; SMALL_RECORD];
+        let mut p = Parser { a, text: &text, pos: 0, shapes: Vec::new(), expected: None, small_record: Some(&mut record), spare_pairs: Vec::new(), spare_items: Vec::new(), scratch: String::new(), words, lone: false };
         let v = p.value()?;
         if p.pos != text.len() {
             return Err(p.error("unexpected trailing input"));
@@ -1253,7 +1274,7 @@ impl Json {
             return Self::revive(a, root.into(), key, reviver, None, false);
         }
         a.work(text.len() / 4)?;
-        let mut p = Parser { a, text: &text, pos: 0, shapes: Vec::new(), expected: None, spare_pairs: Vec::new(), spare_items: Vec::new(), scratch: String::new(), words: Vec::new(), lone: false };
+        let mut p = Parser { a, text: &text, pos: 0, shapes: Vec::new(), expected: None, small_record: None, spare_pairs: Vec::new(), spare_items: Vec::new(), scratch: String::new(), words: Vec::new(), lone: false };
         let source = p.source(v)?;
         let root = a.object();
         root.set(a.mc, "", v);
@@ -1319,7 +1340,7 @@ impl Json {
         if space(bytes.first()) || space(bytes.last()) || matches!(bytes.first(), Some(b'{' | b'[')) {
             return Err(a.throw(ErrorKind::Syntax, "the text for JSON.rawJSON must be that of a primitive value, without space around it"));
         }
-        let mut p = Parser { a, text: &text, pos: 0, shapes: Vec::new(), expected: None, spare_pairs: Vec::new(), spare_items: Vec::new(), scratch: String::new(), words: Vec::new(), lone: false };
+        let mut p = Parser { a, text: &text, pos: 0, shapes: Vec::new(), expected: None, small_record: None, spare_pairs: Vec::new(), spare_items: Vec::new(), scratch: String::new(), words: Vec::new(), lone: false };
         p.value()?;
         if p.pos != text.len() {
             return Err(p.error("unexpected trailing input"));
