@@ -66,6 +66,9 @@ def evidence(builds, recoveries, folder, verified):
             rescue = recoveries[revision]
             rerun, repaired, rart = collect(rescue["run"])
             job, = repaired["jobs"]
+            recovery_name = source["artifact"].removeprefix("linux-")
+            check(rerun["path"] == f".github/workflows/recover-{recovery_name}.yml" and
+                  rescue["artifact"] == source["artifact"]+"-recovered", "Recovery workflow " + label)
             check(rerun["conclusion"] == job["conclusion"] == "success" and
                   {unit_step, test_step} <= {s["name"] for s in job["steps"] if s["conclusion"] == "success"},
                   "Replacement suite status " + label)

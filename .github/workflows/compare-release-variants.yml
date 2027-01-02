@@ -18,6 +18,7 @@ jobs:
     outputs:
       digest: ${{ steps.bundle.outputs.digest }}
       blocks: ${{ steps.plan.outputs.blocks }}
+      suite_evidence: ${{ steps.plan.outputs.suite_evidence }}
     steps:
       - &checkout
         uses: actions/checkout@v4
@@ -47,6 +48,7 @@ jobs:
           blocks += [f"{page}-{i}" for page in ("pricing", "reports") for i in range(3 * cycles)]
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               print("blocks=" + json.dumps(blocks), file=out)
+              print("suite_evidence=" + json.dumps(spec.get("verify_repository_suites", False)), file=out)
           PY
       - name: Wait for the candidate packages
         env:
@@ -80,13 +82,26 @@ jobs:
   repository_tests:
     needs: prepare
     runs-on: ubuntu-24.04
-    timeout-minutes: 155
+    timeout-minutes: ${{ needs.prepare.outputs.suite_evidence == 'true' && 205 || 155 }}
     steps:
       - *checkout
       - name: Require successful repository tests for every candidate before accepting scores
+        if: needs.prepare.outputs.suite_evidence != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 harness/tools/wait_release_build.py "harness/tools/$STUDY.json" complete
+      - name: Require original or recovered tests for the exact measured packages
+        if: needs.prepare.outputs.suite_evidence == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -u harness/tools/check_pr9_suite_gate.py "harness/tools/$STUDY.json" "$GITHUB_RUN_ID"
+      - uses: actions/upload-artifact@v4
+        if: needs.prepare.outputs.suite_evidence == 'true'
+        with:
+          name: ${{ inputs.study }}-suites
+          path: verified-suites.json
+          if-no-files-found: error
+          retention-days: 14
   measure:
     needs: prepare
     runs-on: ubuntu-24.04
@@ -150,6 +165,21 @@ jobs:
           sha256sum receipts/*.zip > receipts.sha256
           python3 harness/tools/review_release_variants.py receipts "$STUDY" summary.json | tee report.txt
           { echo '### Paired Speedometer and page results'; echo 'Percent changes show candidate / reference. Intervals use independent host means.'; echo '```'; cat report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/download-artifact@v4
+        if: needs.prepare.outputs.suite_evidence == 'true'
+        with:
+          name: ${{ inputs.study }}-suites
+      - name: Attach exact repository suite and package receipts to the benchmark result
+        if: needs.prepare.outputs.suite_evidence == 'true'
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          path = Path("summary.json")
+          report = json.loads(path.read_bytes())
+          report["tests"] = json.loads(Path("verified-suites.json").read_bytes())
+          path.write_text(json.dumps(report,indent=2)+"\n")
+          PY
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.study }}-summary
