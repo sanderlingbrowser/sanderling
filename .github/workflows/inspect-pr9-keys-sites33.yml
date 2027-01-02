@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 6
       - name: Compile the pinned page source and dump its original bytecode
         run: |
           set -euo pipefail
@@ -30,7 +30,8 @@ jobs:
           Path("evidence/page.sha256").write_text(sha256(html).hexdigest() + "\n")
           Path("evidence/input.js").write_bytes(html.partition(b"<script>")[2].partition(b"</script>")[0])
           PY
-          cargo run --locked -p j8compiler --example report_key_sites -- evidence/input.js | tee evidence/bytecode.txt
+          cp Cargo.lock js/Cargo.lock
+          cargo run --manifest-path js/Cargo.toml -p j8compiler --features j8framework/whole,hashbrown/default-hasher --example report_key_sites -- evidence/input.js | tee evidence/bytecode.txt
           rustc -Vv > evidence/rust.txt
       - uses: actions/upload-artifact@v4
         with:
