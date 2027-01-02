@@ -36,7 +36,7 @@ What isn't in the record gets treated as seldom used. Generators weren't, and go
 
 **Linux.** Built on Ubuntu 22.04, since a program needs at least the glibc that it was built with, and 2.35 covers Debian 12, Fedora 36 and later. There are `.deb`, `.rpm`, AppImage and a plain archive, for x64 and since preview.29 for ARM. There is also a Flatpak, for x64, which gets each version a little later. FFmpeg isn't included because of patents.
 
-**macOS.** macOS 12 or later, on Apple silicon and since preview.31 on Intel processors too. These are two downloads. One app for both would double every download and every update. We have no Mac of our own. Everything is built and tested on GitHub's, which are virtual machines without a real graphics card. Homebrew installs it too. What we know about real Macs comes from people who write to us.
+**macOS.** macOS 12 or later, on Apple silicon and since preview.31 on Intel processors too. These are two downloads. One app for both would double every download and every update. Homebrew installs it too. The Mac version is newer than the one for Windows, and less tested. Reports from people who use it help a great deal.
 
 ### What a second processor brings up
 
@@ -69,6 +69,10 @@ Some decisions in there:
 - **It expires.** Otherwise someone who controls the network could show an old file forever and keep a hole open. After 30 days without news, the button says so.
 - **A version that fails to start three times is given up**, and the one before comes back, unless that one is known to have a hole.
 - **There is a second key** in a drawer. If the first is lost, an update signed with the second replaces it. If both are lost, nobody can be reached any more. That is the one mistake in this project that couldn't be repaired.
+
+### A pin that outlives its version
+
+Every version on Windows is in a folder of its own, and old ones are deleted. The taskbar doesn't know that. Who pinned the running browser sometimes pinned the program of that very version, and two updates later the pin led nowhere. Since preview.32, each window [tells the taskbar](https://github.com/sanderlingbrowser/sanderling/blob/main/updater/src/windows.rs) to start the launcher, and the browser repairs old pins when it starts. It looks small, but for the person in front of it the browser was gone.
 
 ### Replacing the program that runs
 

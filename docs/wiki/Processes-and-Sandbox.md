@@ -125,6 +125,8 @@ Security work here means going through what goes wrong in other browsers. For ea
 
 None of this replaces a review by somebody else.
 
+**A scan by a machine.** We also let Daybreak, an automated AI review, look for faults in preview.20, preview.22 and preview.30. It found 10, 58 and 37, some of them counted more than once, and five of those in preview.30 are rated High. The [release notes](https://github.com/sanderlingbrowser/sanderling/releases/tag/v0.1.0-preview.32) say how many are repaired. They don't describe what is still open. It is no replacement for people who look at it.
+
 ## What is left
 
 - **Drawing the finished page still happens in the browser's process**, with the driver of the graphics card. The README says this openly. [The process for it](#helpers-that-know-one-thing) exists and isn't switched on.

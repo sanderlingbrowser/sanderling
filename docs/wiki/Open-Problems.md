@@ -27,7 +27,7 @@ Web apps ask for sizes in the middle of changing things, and each question means
 Twenty-six crates, with changes in the most active files. The project hasn't done it yet. A tool that shows which of our changes touches which upstream change would help more than muscle. We have [counted](Working-on-the-Servo-Fork.md#a-rehearsal) how often both sides change the same file: about half of ours. [The plan](Working-on-the-Servo-Fork.md#moving-to-a-newer-servo)
 
 ### Drawing in a process of its own
-[It is written](Processes-and-Sandbox.md#helpers-that-know-one-thing) and off. Try it with `SANDERLING_DRAW_APART=1`. It hasn't been tried with real graphics cards, and what it costs per frame on them is the question to begin with.
+[It is written](Processes-and-Sandbox.md#helpers-that-know-one-thing) and off. Try it with `SANDERLING_DRAW_APART=1`. What it costs per frame on real graphics cards is the question to begin with.
 
 ## Medium
 
@@ -73,5 +73,5 @@ Pages are printed [as pictures](Browser-Shell.md#printing-and-pdf). Layout in Se
 
 - **Why do two boxes of text with round corners get coloured edges?** We believe that WebRender draws text with subpixels only where it is sure of an opaque background, and that round corners make it unsure in one place and not in the other. Nobody has checked.
 - **How much does the sandbox cost on slow computers?** On ours it is lost in the noise.
-- **What does it take to get good on a real Mac?** All we know comes from virtual ones without a graphics card.
+- **What does it take to get as good on the Mac as on Windows?** That version is newer and less tested.
 - **Which of our limits are wrong?** Many caches have sizes from measuring a few sites. [The table](Memory-Across-the-Browser.md#caches-with-limits)

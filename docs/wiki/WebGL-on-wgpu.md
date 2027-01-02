@@ -91,8 +91,19 @@ WebGL 1 and 2 are available everywhere that Vulkan or Metal are. Contexts are al
 - **`OffscreenCanvas`** can't have a WebGL context, so pages that draw in a worker can't.
 - **Lost devices.** If the graphics driver restarts, contexts should be told and restored. We don't handle that well.
 - **Most extensions.** `EXT_color_buffer_float`, `OES_texture_float_linear`, `KHR_parallel_shader_compile` and `WEBGL_debug_renderer_info` are there.
-- **WebGPU.** wgpu would do most of the work. It is planned for after 1.0. One 3D site that we use as a test chooses its highest quality only if WebGPU is available.
 
 Since preview.27, all of this runs in [a locked-in process of its own](Processes-and-Sandbox.md#helpers-that-know-one-thing), so a fault in a graphics driver that a page provokes doesn't happen in the browser's.
+
+## WebGPU, which is off
+
+preview.32 has a first version of WebGPU in it, and pages can't see it. It stays off until it has run on many more graphics cards. Whoever wants to try it writes `"webgpu": true` into `settings.json`.
+
+Servo has one, for an older wgpu than ours. Two versions of wgpu in one program would mean two of everything that talks to the graphics card. So [our crate](https://github.com/sanderlingbrowser/sanderling/tree/main/engine/servo-webgpu) is mostly written anew for the version that WebGL and the painter use. Three decisions:
+
+- **A process for each process with pages.** It has the graphics driver and is locked in. If it ends, the page hears that its device is lost and can go on in the same canvas with a new one.
+- **Commands travel in batches**, and the page names its objects itself, so it never waits for an answer ([messages](https://github.com/sanderlingbrowser/sanderling/tree/main/engine/servo-webgpu-traits/messages)).
+- **Pages learn who made the card, and not which one it is.** They get one of a few sets of limits. The exact ones would be a good way to recognize a computer.
+
+[Its known limits](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/README.md#known-limits-of-webgpu) are in the engine's README. We have measured no speed that is worth telling.
 
 For looking at a page: `SANDERLING_WEBGL_STATS=<file>` writes one line of JSON per second with frames, pipelines, uploads and graphics memory.

@@ -2,6 +2,10 @@
 
 Newest first.
 
+## 2 January 2027
+- **preview.32**: [PDF files in a tab](Browser-Shell.md#pdf-files-in-a-tab), [spelling](Browser-Shell.md#spelling), [subtitles](Media.md#subtitles), [a film in a small window](Media.md#a-film-in-a-small-window), [messages from sites](Networking-Cookies-and-Storage.md#messages-from-sites), [passkeys](Networking-Cookies-and-Storage.md#passkeys), [what a site may do](Networking-Cookies-and-Storage.md#what-a-site-may-do), [WebGPU, which is off](WebGL-on-wgpu.md#webgpu-which-is-off), and [pins on the taskbar](Build-and-Releases.md#a-pin-that-outlives-its-version). Decisions 44 to 46.
+- The [roadmap](Roadmap.md) and the lists of what is missing lost what is done.
+
 ## 1 January 2027
 - **preview.31**: [test machines that allow too much](Build-and-Releases.md#test-machines-that-allow-too-much), about Intel Macs, [telling us about a problem](Browser-Shell.md#telling-us-about-a-problem), [what is new](Browser-Shell.md#what-is-new), the height of a flex column under [Chrome is the specification](Web-Compatibility.md#chrome-is-the-specification), and a limit for the pictures of [view transitions](Painting-and-Frame-Pacing.md#views-that-flow-into-each-other). Decisions 42 and 43.
 - **preview.30**: [views that flow into each other](Painting-and-Frame-Pacing.md#views-that-flow-into-each-other), [searching from a page](Browser-Shell.md#searching-from-a-page), [asking not to be sold](Networking-Cookies-and-Storage.md#asking-not-to-be-sold), and where a little [more speed](JavaScript-Performance.md#speed-that-isnt-in-the-engine) came from. Decisions 40 and 41. [The compiler](JavaScript-Compiler.md) links to the third post on the blog.

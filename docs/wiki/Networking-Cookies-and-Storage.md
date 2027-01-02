@@ -94,7 +94,23 @@ They are a strange thing for a browser with a process for each site. A script fr
 
 **A broken worker must not lock a site away.** That is the fear of everyone who has shipped one: a fault in the script, and the site never opens again, not even to fetch the repair. So a worker that throws, hangs, or doesn't answer a page within 25 seconds is left out, and the request goes to the network.
 
-Push messages, sync in the background and notifications aren't there.
+Sync in the background isn't there.
+
+### Messages from sites
+
+Since preview.32, sites can show notifications, and reach their service worker while none of their pages is open. Sending is standardized, but between the sender and the browser there has to be a server that always knows where the browser is. Large browsers have their own. We had to choose between using somebody else's and running one.
+
+We run one, a small program in Rust at Cloudflare ([push-relay/](https://github.com/sanderlingbrowser/sanderling/blob/main/push-relay/README.md)). What it may know was the whole design:
+
+- **It can't read the messages.** The site encrypts them, and only the browser has the key. That part is the standard's.
+- **There is no account.** A browser makes up a secret, and the name of its mailbox is the hash of it.
+- **Two sites can't see that they have the same user.** The address that a site gets is encrypted, so those of two sites for one browser have nothing in common.
+- **No site, no connection.** The browser only connects while some site has a subscription. Private windows have none.
+- **What it does see** is the network address while the browser is connected, and when messages come for a random name. We keep no log of it. Cloudflare sees requests, as with any server there.
+
+A message that the browser doesn't confirm within ten seconds is kept for up to seven days. They only arrive while Sanderling runs, as nothing of ours stays in the background after you close it.
+
+**A site mustn't work unseen.** If one gets a message and shows nothing, while no page of it is in front, the browser shows a plain notification in its place. So nobody can wake a worker all day without the user finding out who it is ([push.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/src/push.rs)).
 
 ### Private windows
 
@@ -102,13 +118,31 @@ A private window is a process of its own that isn't told where the profile is. W
 
 ## Signing in
 
-Sign-in windows ("Continue with …") need a surprising number of things to be exactly right at the same time: the window has to open from a click, know who opened it, send a message back, have its cookies, and close itself. Each of these has a rule that restricts it. Passkeys work on Windows through the system.
+Sign-in windows ("Continue with …") need a surprising number of things to be exactly right at the same time: the window has to open from a click, know who opened it, send a message back, have its cookies, and close itself. Each of these has a rule that restricts it.
+
+### Passkeys
+
+On Windows, the system asks for passkeys, in a window of its own. Linux has nothing like that, and on a Mac the system's own keychain is only open to browsers that Apple has approved. So since preview.32 we [do it ourselves](https://github.com/sanderlingbrowser/sanderling/blob/main/authenticator/README.md) on these two: about 5,000 lines of Rust that speak to security keys on USB, to phones, and to a store on this computer.
+
+**A phone** is the strangest part. The screen shows a secret as a QR code. The phone reads it, connects to a server of its maker, and says over Bluetooth, encrypted with the secret, where that is. Then both talk through the server, which can't read any of it. Why Bluetooth? Because it proves that the phone is near. Somebody who sends you a code from far away gets nothing, even if you scan it.
+
+**On this computer** the passkeys are in an encrypted file. A Mac asks for a finger or the password before one is used. Linux has no such service that all desktops share, so there is a PIN, and after eight wrong ones in a row the passkeys no longer work. Without a keyring there is no safe place for the file's key, and then sites hear that this computer can't keep any. The README says what this doesn't protect from: a program that runs as the same user.
+
+The tests go through whole rounds with keys and phones that are simulated. Reports from people with real ones are very welcome.
+
+## What a site may do
+
+The camera, the microphone, your location and notifications are decided in one place since preview.32 ([permissions.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/src/permissions.rs)). A button at the left end of the address bar shows it for the site, and the settings have a list of all sites.
+
+- **The engine keeps nothing.** It asks the browser each time, so a permission that is taken back is gone at once.
+- **What you allow for good counts only for the site itself**, and not for its frames in other sites. Any other site could have it in a frame that nobody sees. What you block is blocked everywhere.
+- **Notifications can only be asked for after a click or a key.** A site that asks on arrival is asking before you know it.
+- **The location comes from the system**, and only while an allowed page waits for it. Many browsers ask a service on the internet, which then knows where everyone is. We have none, and so a computer whose system doesn't know its place can't tell it.
 
 ## What is left
 
 - **HTTP/3.**
 - **Encryption on Linux without a keyring**, if there is an honest way.
-- **A password manager**, and passkeys on macOS.
-- **Permissions** that belong to a site and can be looked at and taken back in one place.
-- **Push messages and sync in the background**, which wake a service worker without a page.
+- **A password manager**, and passkeys from iCloud Keychain.
+- **Sync in the background**, which wakes a service worker once there is a connection again.
 - **Quotas** for how much a site may store.

@@ -87,6 +87,30 @@ It looks right since it is the same painter. The price is 0.7 MB per sheet, no r
 
 Never test this with a printer connected. A hidden test of ours once printed a blank page on a real one. `--pdf FILE URL` doesn't look for printers.
 
+## PDF files in a tab
+
+Since preview.32, a PDF file opens in its tab. [hayro](https://github.com/LaurenzV/hayro), a PDF reader in Rust, draws the pages. What we wrote is the part around it ([pdf/](https://github.com/sanderlingbrowser/sanderling/blob/main/pdf/src/lib.rs)) and the viewer.
+
+**Where does a file from a stranger belong?** Not in the browser's process. It is read and drawn on a thread of the page's process, which is [locked in](Processes-and-Sandbox.md#the-walls). Nothing new passes between pages and the browser for it. Scripts and programs inside a file are never looked at.
+
+**The viewer is a page**, in HTML and JavaScript ([dom/pdf](https://github.com/sanderlingbrowser/sanderling/tree/main/engine/servo-script/dom/pdf)). It belongs to no site, so the site that sent the file can't reach into it. What the file says goes into it as text only. Since it is a page, zooming, selecting, copying, printing and screen readers came for little.
+
+**The text is a layer of its own.** The pages are pictures, and over each lies its text without being seen, so that one can select and find it. In a file with 500 pages, making boxes for all this text took 34 seconds and most of the memory. Now pages far from the window keep their text and get no boxes. All of it can be searched after 4 seconds, and the page's process takes 212 MB and not 489. These are single runs on a cloud machine with four cores.
+
+**A site can still ask for a download**, and then gets one. Everything else that is a PDF file is shown.
+
+We went through the 1,109 files that the project pdf.js has collected for its tests, four pages of each. About a dozen were refused as broken, one page couldn't be drawn, and nothing crashed. Missing are forms, signatures, and showing the first pages while the rest is on its way. Printing makes a picture of each page, as [for other pages](#printing-and-pdf), and is slow for a whole book.
+
+## Spelling
+
+Wavy lines under misspelled words, since preview.32. The first rule was there before the code: what people type doesn't leave their computer. So the dictionary is [in the program](https://github.com/sanderlingbrowser/sanderling/blob/main/src/spelling/mod.rs), about 190 KB for English as it is written in four countries.
+
+- **Typing never waits.** The browser has the dictionary, and a page's process asks it about single words and remembers the answers. They come when they come. On Linux, a letter is seen after 7 to 8 milliseconds, with the check on or off.
+- **The word that you are typing gets no line** until you go on. Otherwise every word is wrong until its last letter.
+- **The page must not see any of it** ([spelling.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-script/dom/document/spelling.rs)). Which words someone has added to their dictionary says something about them, and a page could find out by writing words and looking for lines.
+- **A text where most words are unknown is in another language**, and is left alone. So are names, addresses, passwords and code.
+- **Nobody types for a while?** Then the browser lets go of the dictionary. Reading it again takes about 20 milliseconds.
+
 ## Screen readers and the keyboard
 
 A browser that draws its own buttons has nothing that a screen reader could read. It sees one large picture. This should have been there from the start, and wasn't.
@@ -147,6 +171,7 @@ After an update, `sanderling://whats-new` opens once and says what has changed s
 - **A page for history**, profiles, tab groups that people can make themselves, search in open tabs.
 - **Translations** of the interface. It is English only.
 - **Passwords**: saving and filling in.
-- **Spell checking.**
+- **Spelling in other languages than English.** The format is the common one, but each dictionary has a licence of its own.
+- **Forms in PDF files.**
 - **Portable mode**: all data in the program's folder.
 - **Real printing.**

@@ -72,8 +72,13 @@ Then everything repeats, for each change, at best within a few milliseconds.
 | `vault/` | 1,900 | Encrypts what is kept on disk |
 | `updater/` | 3,300 | Installer, updates, signatures |
 | `passkeys/` | 1,000 | Windows' passkeys |
+| `authenticator/` | 5,000 | Passkeys on Linux and macOS |
+| `pdf/` | 1,600 | Reads PDF files for the viewer |
+| `notifications/` | 1,200 | Notifications through each system |
+| `push/`, `push-relay/` | 1,000 | Messages from sites, and the server for them |
+| `location/` | 600 | Asks the system where the computer is |
 
-Counted with `wc -l`, tests and generated code included, at preview.28. Most of `engine/` was written by the Servo project and Mozilla.
+Counted with `wc -l`, tests and generated code included, at preview.28, and the last five at preview.32. Most of `engine/` was written by the Servo project and Mozilla.
 
 Not in the table: some hundreds of crates from crates.io, among them the parts of Servo that we don't change.
 

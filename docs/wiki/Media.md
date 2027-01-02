@@ -93,6 +93,16 @@ Pictures are VP8 and sound is Opus, in Rust and the same on all systems. H.264 i
 
 We have tried it with made-up devices against Chromium, and with one real camera, microphone and screen on one Windows PC. We haven't tried it with the well known services yet. Calls don't work behind a proxy, a shared screen has no sound, and you can't choose the loudspeaker.
 
+## Subtitles
+
+Films show their subtitles since preview.32. Servo could read the files but not show them. A cue is a box that says where it wants to be, as a part of the height and width of the film, and two of them mustn't cover each other. We [put them there with CSS](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-script/dom/webvtt/cue_boxes.rs), so layout does most of the work, and a file's own styles count only for its own cues.
+
+## A film in a small window
+
+A film can play in a small window that stays above all others, also those of other programs. The obvious way would be to open a window and let the page draw into it. But a page has no business in a window without an address bar. So the window [belongs to the browser](https://github.com/sanderlingbrowser/sanderling/blob/main/src/small_window.rs), and the page sends pictures, already [as small as they are shown](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-script/dom/media/smallwindow.rs). If the window is slow, the page waits after two pictures.
+
+There is one at a time, and none for a page that you haven't clicked. A button in the address bar offers it while a film plays that can be heard or has controls. Silent films without controls are decoration on most pages, and a button for each of them would be a nuisance. Subtitles don't show there yet.
+
 ## When sound may start
 
 A page may only make sound after you have clicked or typed in it. Without that rule, the web is unbearable. But if you open the address of a video, you want it to play. A short list has the video sites where that is the point of the page, for their own pages and not for their players embedded elsewhere ([playback_sites.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-net-traits/playback_sites.rs)). Browsers with many users learn such a list from behaviour. Ours is written by hand, and debatable.
@@ -105,11 +115,13 @@ Netflix and others need a DRM module. Those are closed programs, which their mak
 
 Servo's implementation, with fixes. One panic there ended all sound of a page if an echo effect received silence.
 
+Since preview.32 a page can work on sound with a script of its own, an audio worklet. It runs on a thread for itself. Sound can't wait, so if the script is late, [the sound goes on without it](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-media-audio/worklet_node.rs).
+
 ## What is left
 
 1. **Calls with real services**, many devices, and bad networks. Reports are very welcome.
 2. **Decoding on the graphics card on Linux** (VA-API). preview.28 has [the code](https://github.com/sanderlingbrowser/sanderling/blob/main/media/src/decode/card.rs). Our Linux machines have no graphics card, so the tests put a pretended driver in its place, and somebody with a real one has to tell us what happens.
-3. **Subtitles** (`<track>`).
+3. **Subtitles in the small window.**
 4. **Fewer copies.** Decoded pictures travel through main memory on some systems. They could stay on the card.
 5. **Changing quality** in the middle of a piece without a stop.
 6. **Recording as MP4.** `MediaRecorder` writes WebM. WebCodecs and picture in picture are missing.

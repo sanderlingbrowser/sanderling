@@ -6,7 +6,7 @@ It assumes that you know how to program and have some idea of what a browser doe
 
 If you want to *use* Sanderling, read [the README](https://github.com/sanderlingbrowser/sanderling/blob/main/README.md) and [the guide](https://github.com/sanderlingbrowser/sanderling/blob/main/docs/guide.md) instead. For the story in shorter pieces, there is [the blog](https://github.com/sanderlingbrowser/sanderling/blob/main/docs/blog/README.md).
 
-> **State of this wiki:** it describes 0.1.0-preview.31 and is updated daily. [What changed](Changelog.md). Numbers are our own, mostly from single computers, and nobody outside has checked them. Like most of the code, the text was written by Claude, Anthropic's AI, under the direction of one person. If something is wrong, please [say so](https://github.com/sanderlingbrowser/sanderling/issues/new/choose).
+> **State of this wiki:** it describes 0.1.0-preview.32 and is updated daily. [What changed](Changelog.md). Numbers are our own, mostly from single computers, and nobody outside has checked them. Like most of the code, the text was written by Claude, Anthropic's AI, under the direction of one person. If something is wrong, please [say so](https://github.com/sanderlingbrowser/sanderling/issues/new/choose).
 
 ## Where to begin
 

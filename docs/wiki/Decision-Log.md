@@ -143,6 +143,15 @@ A decision is only written down once something depends on it. "Chosen" means tha
 ### 43. Two downloads for Macs, not one for both
 **Instead of** a universal app. **Because** everybody would fetch twice as much, with every update too. **Cost:** people have to know which processor they have. Who picks the one for Intel by mistake gets the right one with the next update. [Each system](Build-and-Releases.md#each-system)
 
+### 44. A relay of our own for messages from sites
+**Instead of** using the one of another company, or leaving push messages out. **Because** it learns when somebody gets messages, and we can only promise things about our own. **Cost:** a server that must keep running. [Messages from sites](Networking-Cookies-and-Storage.md#messages-from-sites)
+
+### 45. The location comes from the system or not at all
+**Instead of** asking a service on the internet that knows the wireless networks around you. **Because** it would know where all our users are. **Cost:** on some computers, pages get no location. [What a site may do](Networking-Cookies-and-Storage.md#what-a-site-may-do)
+
+### 46. PDF files are read where pages are
+**Instead of** a viewer in the browser's process, or the system's program. **Because** a file from a stranger deserves no more trust than a page. **Cost:** the viewer can use nothing that a page couldn't. [PDF files in a tab](Browser-Shell.md#pdf-files-in-a-tab)
+
 ## Open
 
 Not decided yet, with the arguments so far:

@@ -112,12 +112,10 @@ Our own ad blocker caused some of the trouble. The filter lists block scripts of
 
 In the order of how often sites stumble over it, by our estimate:
 
-1. **Push messages, notifications and sync in the background**, the parts of service workers that are missing.
-2. **Location**, and permissions for sites in one place.
-3. **Animations in SVG files** that are used as pictures.
-4. **Dragging out of a page**, into another frame, window or program, and dragging selected text.
-5. **`::first-line`**, parts of ruby and of masks, and a number of smaller selectors and properties.
-6. **A PDF viewer.**
-7. **Pasting formatted text** into editors that don't handle it themselves.
+1. **Animations in SVG files** that are used as pictures.
+2. **Dragging out of a page**, into another frame, window or program, and dragging selected text.
+3. **`::first-line`**, parts of ruby and of masks, and a number of smaller selectors and properties.
+4. **Pasting formatted text** into editors that don't handle it themselves.
+5. **Sync in the background**, the part of service workers that is missing.
 
 Beyond features there are single sites. If you want a task with a clear end, open one that you use, compare it with Chrome, and [report or fix](https://github.com/sanderlingbrowser/sanderling/blob/main/CONTRIBUTING.md) the first difference.
