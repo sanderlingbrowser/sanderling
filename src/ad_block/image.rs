@@ -1,8 +1,10 @@
 //! Optional index built when packaging the browser. The text lists remain authoritative.
 
-use std::fs::File;
-use std::io::{self, Read};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use sha2::{Digest, Sha256};
 
@@ -40,14 +42,32 @@ pub(super) fn write(folder: &Path, texts: &[&str]) -> io::Result<()> {
 }
 
 pub(super) fn read(folder: &Path, texts: &[&str]) -> Option<Filters> {
-    let mut file = File::open(folder.join(FILE)).ok()?;
+    static SEAL: OnceLock<Option<[u8; 32]>> = OnceLock::new();
+    let file = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(folder.join(FILE)).ok()?;
+    let seal = SEAL.get_or_init(|| {
+        // An update can replace our pathname while we are running. Read this process's
+        // executable, including when it was started through a symlink or renamed.
+        let mut exe = File::open("/proc/self/exe").ok()?;
+        let mut trailer = [0u8; 48];
+        exe.seek(SeekFrom::End(-(trailer.len() as i64))).ok()?;
+        exe.read_exact(&mut trailer).ok()?;
+        if trailer[..16] != *b"SanderlingRules1" {
+            return None;
+        }
+        trailer[16..].try_into().ok()
+    });
+    read_sealed(file, texts, seal.as_ref()?)
+}
+
+pub(super) fn read_sealed(mut file: File, texts: &[&str], seal: &[u8; 32]) -> Option<Filters> {
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() || !(HEADER as u64..=MAX_BYTES as u64).contains(&metadata.len()) {
         return None;
     }
     let mut header = [0; HEADER];
     file.read_exact(&mut header).ok()?;
-    if header[..8] != *MAGIC || header[8..40] != inputs(texts) {
+    // Authenticate both the selected text digest and the payload digest before deserialization.
+    if header[..8] != *MAGIC || Sha256::digest(header)[..] != seal[..] || header[8..40] != inputs(texts) {
         return None;
     }
     // The opened file can still change size. Never reserve from an unchecked length.

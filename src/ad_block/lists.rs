@@ -232,6 +232,7 @@ mod tests {
     fn an_old_or_damaged_index_falls_back_to_the_selected_lists() {
         use super::super::{Answer, image};
         use crate::extensions::rules::Facts;
+        use sha2::{Digest, Sha256};
 
         let root = std::env::temp_dir().join(format!("sanderling-filter-image-{}", std::process::id()));
         let program = root.join("program");
@@ -248,11 +249,12 @@ mod tests {
         compile_bundled(&program).unwrap();
         let texts = [text.as_str(), neutral.as_str()];
         let answer = || folders.read().unwrap().check(&facts);
-        let loaded = || image::read(&program, &texts);
-        assert!(loaded().is_some());
-        assert_eq!(answer(), Answer::Block);
         let path = program.join("compiled-v1.bin");
         let original = fs::read(&path).unwrap();
+        let seal: [u8; 32] = Sha256::digest(&original[..72]).into();
+        let loaded = || image::read_sealed(fs::File::open(&path).ok()?, &texts, &seal);
+        assert!(loaded().is_some());
+        assert_eq!(answer(), Answer::Block);
         for index in [0, 8, 40, original.len() - 1] {
             let mut changed = original.clone();
             changed[index] ^= 0x20;
@@ -260,6 +262,13 @@ mod tests {
             assert!(loaded().is_none());
             assert_eq!(answer(), Answer::Block);
         }
+        let mut rehashed = original.clone();
+        *rehashed.last_mut().unwrap() ^= 1;
+        let changed_digest = Sha256::digest(&rehashed[72..]);
+        rehashed[40..72].copy_from_slice(&changed_digest);
+        fs::write(&path, rehashed).unwrap();
+        assert!(loaded().is_none());
+        assert_eq!(answer(), Answer::Block);
         fs::write(&path, &original[..original.len() / 2]).unwrap();
         assert!(loaded().is_none());
         assert_eq!(answer(), Answer::Block);
@@ -269,7 +278,7 @@ mod tests {
         // A local edit can retain the same version and length.
         let edited = text.replace("a.com", "z.net");
         fs::write(program.join(LISTS[0].0), &edited).unwrap();
-        assert!(image::read(&program, &[&edited, &neutral]).is_none());
+        assert!(image::read_sealed(fs::File::open(&path).unwrap(), &[&edited, &neutral], &seal).is_none());
         assert_eq!(answer(), Answer::Pass);
         fs::write(program.join(LISTS[0].0), &text).unwrap();
         for current in [neutral.clone(), neutral.replace("Version: 5", "Version: 6")] {

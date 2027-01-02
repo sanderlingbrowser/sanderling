@@ -36,6 +36,7 @@ ROOT = HERE.parent.parent
 sys.path.insert(0, str(HERE.parent))
 
 from package import check_release, native_licenses, run, source_note  # noqa: E402
+from filter_image import install as install_filter_image  # noqa: E402
 
 BUILT = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
 
@@ -176,7 +177,7 @@ def program_folder(folder, version):
     (folder / "sanderling").chmod(0o755)
     shutil.copytree(ROOT / "lists", folder / "lists", copy_function=shutil.copyfile)
     if KIND == "x64":
-        run(str(folder / "sanderling"), "--compile-filter-lists", str(folder / "lists"))
+        install_filter_image(folder)
     write(folder / "extensions" / "README.txt", (HERE.parent / "extensions.txt").read_text(encoding="utf-8"))
     readme = (HERE / "README.txt").read_text(encoding="utf-8")
     write(folder / "README.txt", readme.replace("VERSION", version, 1).replace("PROCESSOR", PROCESSOR["needs"], 1))
