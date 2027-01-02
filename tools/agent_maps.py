@@ -1,6 +1,6 @@
 """Attribute Linux PSS at two checkpoints. Run under Xvfb with a release binary.
 
-The --read case blocks a local image request so the document stays alive.
+The --read case blocks a local script request so the document stays alive.
 The --mcp case samples a separate process before opening any page.
 This is a diagnostic snapshot, not a timed benchmark.
 """
@@ -66,14 +66,14 @@ def snapshot(session, label):
 class Hold(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
-        self.send_header('Content-Type', 'text/html' if self.path == '/' else 'image/svg+xml')
+        self.send_header('Content-Type', 'text/html' if self.path == '/' else 'application/javascript')
         self.end_headers()
         if self.path == '/':
-            self.wfile.write(b'<!doctype html><p>ReadReady</p><img src="/hold.svg">')
-        elif self.path == '/hold.svg':
+            self.wfile.write(b'<!doctype html><p>ReadReady</p><script src="/hold.js"></script>')
+        elif self.path == '/hold.js':
             self.server.reached.set()
             self.server.release.wait(8)
-            self.wfile.write(b'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>')
+            self.wfile.write(b'/* released */')
 
     def log_message(self, *args):
         pass
@@ -103,9 +103,9 @@ def measure(binary):
                                   stdout=subprocess.PIPE) as proc:
                 try:
                     if not server.reached.wait(5):
-                        raise RuntimeError('fixture did not request image')
+                        raise RuntimeError('fixture did not request script')
                     time.sleep(.1)
-                    snapshot(proc.pid, 'pending-image')
+                    snapshot(proc.pid, 'pending-script')
                 finally:
                     server.release.set()
                     try:
