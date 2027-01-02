@@ -117,4 +117,12 @@
   function set(target, key, value, proxy, check) {
     check(target, key, value, this.set(target, key, value, proxy), proxy);
   },
+  // Only when the callback cannot observe the index and the array.
+  function everyValue(f, n) {
+    for (let i = 0; i < n; i++) {
+      const v = this[i];
+      if ((v !== undefined || i in this) && !f(v)) return false;
+    }
+    return true;
+  },
 ];

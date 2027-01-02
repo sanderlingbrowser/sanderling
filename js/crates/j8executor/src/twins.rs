@@ -5,9 +5,9 @@
 
 use j8bytecode::{Insn, Op, Unit as CodeUnit};
 use j8compiler::Compile;
-use j8framework::{Error, Scope, Twin, Value};
+use j8framework::{Error, JsObject, Scope, Twin, Value};
 
-use crate::Executor;
+use crate::{Executor, Loaded};
 
 /// What a [`Twin`] is called with: the function itself and its arguments.
 pub(crate) type TwinCall<'scope> = (Value<'scope>, [Value<'scope>; Twin::ARGUMENTS]);
@@ -22,7 +22,9 @@ impl Executor<'_> {
     /// Where among them those are that do what proxies do, and after them all [`j8framework::ProxyChecks`].
     const PROXY_GET: usize = 9;
     const PROXY_SET: usize = 10;
-    const PROXY_CHECKS: usize = 11;
+    const EVERY: u8 = 4;
+    const EVERY_VALUE: usize = 11;
+    const PROXY_CHECKS: usize = 12;
 
     /// The twin that does what reading property `key` of the proxy `o` is, or writing `value` to it, in `strict` code or other: with the handler, for which it
     /// is called, and its arguments. None if that is no proxy with a function of a script for it. Runs no script that anybody could see.
@@ -50,27 +52,41 @@ impl Executor<'_> {
     /// The twin to call instead of the native function that has `twin`, with its arguments, if it can do the same. Runs no script and does not collect.
     #[inline]
     pub(crate) fn twin_for<'scope>(&self, a: &mut Scope<'scope, '_>, twin: &Twin, this: Value<'scope>, args: &[Value<'scope>]) -> Option<TwinCall<'scope>> {
-        let twins = (*a.context.twins.get())?;
-        self.may_be_twin(a, args)?;
-        let function = twins.elements().get(twin.which.into())?;
+        let function = self.twin_function(a, twin, args)?;
         Some((function, (twin.ready)(a, this, args)?))
     }
 
     /// Whether [`Self::twin_for`] may give one that has no machine code yet.
     #[inline]
     pub(crate) fn interprets_twin<'scope>(&self, a: &Scope<'scope, '_>, twin: &Twin, args: &[Value<'scope>]) -> bool {
-        let function = (*a.context.twins.get()).and_then(|twins| twins.elements().get(twin.which.into())).and_then(|f| f.as_object());
-        function.and_then(|f| f.closure()).is_some_and(|f| self.code(&f).prepared.get().is_none_or(|p| !p.heat.is_made())) && self.may_be_twin(a, args).is_some()
+        self.twin_function(a, twin, args).and_then(|f| f.as_object()?.closure()).is_some_and(|f| self.code(&f).prepared.get().is_none_or(|p| !p.heat.is_made()))
+    }
+
+    /// The full callback argument list is observable to rest parameters, arguments, direct eval and legacy function reflection.
+    /// The narrower private loop is for same-realm, nonconstructable callbacks whose existing frame metadata proves the extra values unused.
+    #[inline]
+    fn twin_function<'scope>(&self, a: &Scope<'scope, '_>, twin: &Twin, args: &[Value<'scope>]) -> Option<Value<'scope>> {
+        let twins = (*a.context.twins.get())?;
+        let (callback, code) = self.may_be_twin(a, args)?;
+        let which = if twin.which == Self::EVERY && !code.constructs && !code.generator && !code.asynchronous && !a.is_elsewhere(callback)
+            && code.prepared.get().is_some_and(|p| p.params <= 1 && !p.keeps_args)
+        {
+            Self::EVERY_VALUE
+        } else {
+            usize::from(twin.which)
+        };
+        twins.elements().get(which)
     }
 
     /// Whether the callback is one that a twin could call, and nobody watches. Only one with machine code: the native functions call the others with less
     /// around it, and while a page loads most run a few times.
     #[inline]
-    fn may_be_twin<'scope>(&self, a: &Scope<'scope, '_>, args: &[Value<'scope>]) -> Option<()> {
-        let closure = args.first()?.as_object()?.closure()?;
+    fn may_be_twin<'scope>(&self, a: &Scope<'scope, '_>, args: &[Value<'scope>]) -> Option<(JsObject<'scope>, &Loaded)> {
+        let callback = args.first()?.as_object()?;
+        let closure = callback.closure()?;
         let code = self.code(&closure);
         let is_made = code.prepared.get().is_some_and(|p| p.heat.is_made());
-        (is_made && self.tier.is_none() && self.debug.is_none() && !a.profiler.is_enabled() && !code.class_constructor).then_some(())
+        (is_made && self.tier.is_none() && self.debug.is_none() && !a.profiler.is_enabled() && !code.class_constructor).then_some((callback, code))
     }
 
     /// Makes the twins of this realm if a callback is there that has machine code: the native functions are as good for others.
