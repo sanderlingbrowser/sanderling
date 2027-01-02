@@ -1,7 +1,7 @@
-name: Inspect the JIT inline decisions on existing report binaries
+name: Check compiler selection and executed guarded inline bodies on the original report
 on:
   push:
-    branches: [bench/pr9-keys-sites33]
+    branches: [bench/pr9-twin-execution33]
     paths: [.github/workflows/probe-pr9-inline-metadata33.yml, tools/probe_pr9_inline_metadata.py, tools/pr9_read_inline_gdb.py]
 permissions:
   contents: read
@@ -37,6 +37,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: pr9-inline-decisions33
+          name: pr9-local-inline-execution33
           path: receipt
           retention-days: 14
