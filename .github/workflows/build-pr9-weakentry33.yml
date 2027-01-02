@@ -1,0 +1,14 @@
+name: Build PR 9 weak native enumeration call entry
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/build-pr9-weakentry33.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '33'
+      revision: a56fca46e6f798392681f037c9d592db17905225
+      artifact: linux-pr9-weakentry33
