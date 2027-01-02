@@ -42,15 +42,5 @@ jobs:
           binary=$(find release -type f -name sanderling -print -quit)
           test -x "$binary"
           lscpu | grep 'Model name'
-          xvfb-run -a python3 - "$binary" <<'PY'
-          import sys, threading
-          sys.path.insert(0, "tools")
-          import agent_maps as m, agent_anon as a
-          old=m.snapshot
-          def snap(pid,stage):
-              a.measure(pid,stage,'normal',i)
-              old(pid,stage)
-          m.snapshot=snap
-          for i in range(4):
-              m.measure(sys.argv[1])
-          PY
+          python3 tools/test_agent_anon.py -v
+          xvfb-run -a python3 tools/agent_anon.py "$binary" --pending
