@@ -1,0 +1,30 @@
+name: Verify recovered PR 9 early comparisons
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/review-pr9-early33.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  review:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - study: linux-pr9-merge33
+            source_run: '53248297946'
+          - study: linux-pr9-json33
+            source_run: '53248589809'
+          - study: linux-pr9-entry33
+            source_run: '53248589900'
+          - study: linux-pr9-profile33
+            source_run: '53251055773'
+          - study: linux-pr9-context33
+            source_run: '53252482620'
+          - study: linux-pr9-stockjson33
+            source_run: '53253701450'
+    uses: ./.github/workflows/review-pr9-archives33.yml
+    with:
+      study: ${{ matrix.study }}
+      source_run: ${{ matrix.source_run }}
