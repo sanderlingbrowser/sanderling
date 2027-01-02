@@ -1,6 +1,6 @@
 """Pinned source and compatibility groups shared by capture and offline replay."""
 from preview28_release import REVISIONS28
-from preview33_release import REVISIONS33
+from preview33_release import CURRENT_MAIN_LABELS, REVISIONS33
 
 PREVIEW27_INPUTS = {
     "lock": "4f517b7f04943f0f39af36f09a3477c92d28217df380bd7a03535b6aa1a4a715",
@@ -55,6 +55,8 @@ PREVIEW27_LABELS = frozenset("YMJBFKH")
 
 
 def release_name(label):
+    if label in CURRENT_MAIN_LABELS:
+        return "main at cd9c1dce"
     if label == "3":
         return "shipped Preview 33"
     if label in REVISIONS33:
@@ -72,6 +74,8 @@ def stocks(labels):
         names["33-shipped"] = "3"
     if "0" in labels:
         names["33-main"] = "0"
+    if "n" in labels:
+        names["33-current-main"] = "n"
     if "Y" in labels:
         names["27" if "Z" not in labels else "27-initial"]="Y"
     if "C" in labels:
@@ -93,7 +97,8 @@ def exact_references(labels):
         check_labels = set(REVISIONS33) | {"R", "W"}
         if not labels.startswith("RW3") or set(labels) - check_labels or len(set(labels)) != len(labels):
             raise ValueError("Unrecognized Preview 33 comparison "+labels)
-        pairs = {"W": "R", **{k: "0" for k in labels if k in REVISIONS33 and k not in "03"}}
+        pairs = {"W": "R", **{k: ("n" if k in CURRENT_MAIN_LABELS else "0") for k in labels
+                              if k in REVISIONS33 and k not in "03n"}}
         if not set(pairs.values()) <= set(labels):
             raise ValueError("Missing source-matched control")
         return pairs
