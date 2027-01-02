@@ -103,6 +103,8 @@ with open(f"/proc/{inf.pid}/maps") as handle:
             break
 assert address, cfg["path"]
 entry = Enter("*"+hex(address),internal=True)
+with open(cfg["ready"],"w") as status:
+    status.write(str(inf.pid))
 gdb.execute("continue")
 stats["pending"] = len(active)
 with open(cfg["receipt"],"w") as receipt:
