@@ -23,6 +23,17 @@ public=$(gpg --batch --export "$key" | base64 -w0)
 flatpak-builder --user --force-clean --disable-rofiles-fuse --state-dir="$work/state" \
     --default-branch=preview --repo="$site/repo" --gpg-sign="$key" --subject="Sanderling" \
     "$work/build" "$files/$app.yml"
+python3 - "$work/build/files/lib/sanderling" <<'PY'
+import hashlib, pathlib, sys
+folder = pathlib.Path(sys.argv[1])
+image = folder / "lists/compiled-v1.bin"
+if image.is_file():
+    with image.open("rb") as source, (folder / "sanderling").open("rb") as program:
+        expected = b"SanderlingRules1" + hashlib.sha256(source.read(72)).digest()
+        program.seek(-len(expected), 2)
+        if program.read() != expected:
+            sys.exit("Flatpak did not preserve the packaged filter-index seal")
+PY
 flatpak build-update-repo --title=Sanderling --default-branch=preview --gpg-sign="$key" \
     --generate-static-deltas --prune "$site/repo"
 

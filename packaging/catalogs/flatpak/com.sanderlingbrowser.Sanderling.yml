@@ -28,6 +28,11 @@ finish-args:
 modules:
   - name: sanderling
     buildsystem: simple
+    build-options:
+      arch:
+        x86_64:
+          # The release archive already contains its stripped ELF and its filter-index seal.
+          no-debuginfo: true
     build-commands:
       - install -Dm755 sanderling /app/lib/sanderling/sanderling
       - cp -r lists /app/lib/sanderling/
