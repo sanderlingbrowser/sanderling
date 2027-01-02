@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 
-from agent_cost import ThreadingHTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from console import Browser
 
 
@@ -113,12 +113,15 @@ def trial(binary, port, mode, iteration):
             browser.request('tools/list')
             time.sleep(2)
             take('idle')
-            assert 'PageReady' in str(call('open', url=f'http://127.0.0.1:{port}/'))
+            if 'PageReady' not in str(call('open', url=f'http://127.0.0.1:{port}/')):
+                raise RuntimeError('incomplete page')
             take('text')
             call('click', element='PressMe')
-            assert 'Done' in str(call('read'))
+            if 'Done' not in str(call('read')):
+                raise RuntimeError('missing click result')
             take('click')
-            assert any(c['type'] == 'image' and len(c['data']) > 500 for c in call('screenshot'))
+            if not any(c['type'] == 'image' and len(c['data']) > 500 for c in call('screenshot')):
+                raise RuntimeError('missing screenshot')
             take('pixels')
             time.sleep(3)
             take('rest')
