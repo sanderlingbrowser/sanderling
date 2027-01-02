@@ -1,0 +1,90 @@
+name: Build the exact preview on Ubuntu 22.04 and check installed behavior
+on:
+  push:
+    branches: [bench/pr9-package-proof33]
+    paths: [.github/workflows/check-pr9-jammy33.yml]
+permissions:
+  contents: read
+jobs:
+  jammy:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    env:
+      SOURCE: d36c7cf50ab0eadad0db7a84943a40ac4b703279
+      VERSION: 0.0.0-test.gd36c7cf5
+      CARGO_INCREMENTAL: "0"
+      SANDERLING_USAGE: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: tools
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify the shipping platform, source and selected toolchain
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          . /etc/os-release
+          test "$VERSION_ID" = 22.04
+          test "$(uname -m)" = x86_64
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          mkdir results
+          cat /etc/os-release > results/os-release
+          getconf GNU_LIBC_VERSION | tee results/glibc.txt | grep -Fx 'glibc 2.35'
+          rustc -vV | tee results/rustc.txt | grep -F '09a4ad6b65feb4e363c5625faf96a1e53db026b5'
+          git rev-parse HEAD > results/source.txt
+          sha256sum Cargo.lock rust-toolchain.toml packaging/profile/often.profdata.xz lists/*.txt > results/build-inputs.sha256
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libegl1-mesa-dev libgl1-mesa-dev libx11-dev libxkbcommon-x11-dev libwayland-dev rpm squashfs-tools xvfb xauth imagemagick strace libgl1-mesa-dri
+          gh api repos/EmbarkStudios/cargo-about/releases/tags/0.9.3 > "$RUNNER_TEMP/license-tool.json"
+          sel=$(jq -ce '[.assets[] | select(.name=="cargo-about-0.9.3-x86_64-unknown-linux-musl.tar.gz")][0] | select(.digest | startswith("sha256:"))' "$RUNNER_TEMP/license-tool.json")
+          gh api -H 'Accept: application/octet-stream' "repos/EmbarkStudios/cargo-about/releases/assets/$(jq -r .id <<< "$sel")" > "$RUNNER_TEMP/license-tool.tar.gz"
+          echo "3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4  $RUNNER_TEMP/license-tool.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/license-tool" "$RUNNER_TEMP/license-bin"
+          tar -xzf "$RUNNER_TEMP/license-tool.tar.gz" -C "$RUNNER_TEMP/license-tool"
+          install -m755 "$(find "$RUNNER_TEMP/license-tool" -type f -name cargo-about -print -quit)" "$RUNNER_TEMP/license-bin/cargo-about"
+          echo "$RUNNER_TEMP/license-bin" >> "$GITHUB_PATH"
+      - name: Run the documented locked release build without overrides
+        run: |
+          set -euo pipefail
+          python3 packaging/profile/build.py --profile preview --locked --bin sanderling 2>&1 | tee results/build.log
+          grep -F 'Using often.profdata.xz' results/build.log
+          cmp target/profile/often.profdata <(xz -dc packaging/profile/often.profdata.xz)
+          sha256sum target/preview/sanderling > results/unpackaged.sha256
+          git diff --exit-code -- Cargo.lock
+      - name: Run the complete release packager, including its ELF ABI floor
+        run: |
+          set -euo pipefail
+          readelf --version-info --wide target/preview/sanderling > results/elf-symbol-versions.txt
+          readelf --dynamic --wide target/preview/sanderling > results/elf-needed.txt
+          python3 packaging/linux/package.py "$VERSION" 2>&1 | tee results/packaging.log
+          (cd target/package/linux && sha256sum -c SHA256SUMS-linux.txt)
+          cp target/package/linux/SHA256SUMS-linux.txt results/
+          mkdir package
+          tar -xJf "target/package/linux/sanderling-$VERSION-linux-x64.tar.xz" --strip-components=1 -C package
+          cmp package/lists/easylist.txt lists/easylist.txt
+          cmp package/lists/easyprivacy.txt lists/easyprivacy.txt
+          (cd package && sha256sum sanderling lists/*.txt lists/compiled-v1.bin) > results/installed.sha256
+          package/sanderling --version | tee results/installed-version.txt | grep -F Sanderling
+          xvfb-run -a package/sanderling --measure "file://$PWD/pages/article.html" > results/installed-article.json
+          jq -e '.title == "article ready"' results/installed-article.json
+      - name: Trace the installed reader and compare complete frames in eleven real states
+        env:
+          CHECK_ELF_SEAL: '1'
+        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -uB harness/tools/verify_pr9_filter_image33.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr9-ubuntu2204-release-compatibility
+          path: results/
+          retention-days: 14
+          if-no-files-found: error
