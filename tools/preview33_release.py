@@ -35,6 +35,7 @@ def verify_filter_image(source, binary, manifest, observed):
 
 
 REVISIONS33 = {
+    "}": "90cb653cada6fd4def78af5cf6b345b546c67750",
     "{": "dc2930fe09e2e50e0d48304d973e8e6dfdf3e859",
     "-": "d36c7cf50ab0eadad0db7a84943a40ac4b703279",
     "@": "ab78daef3f912a43a65c4b240ba32f567aae01fc",
@@ -83,7 +84,7 @@ LINUX_PROFILES = {
 }
 
 # Independent final confirmation uses this unmodified main as its source control.
-CURRENT_MAIN_LABELS = frozenset({"n","i","p","r","_","+","=","~","!","^","%","&","#","@","-","{"})
+CURRENT_MAIN_LABELS = frozenset({"n","i","p","r","_","+","=","~","!","^","%","&","#","@","-","{","}"})
 
 
 def verify_metadata(metadata):
