@@ -28,17 +28,17 @@ def snapshot(leader):
         if pid in group and (name.startswith("Script#") or name == "Machine code"):
             try:
                 stats = (Path("/proc")/pid/"task"/tid/"schedstat").read_text()
-                records[tid] = [name, *map(int, stats.split())]
-            except FileNotFoundError:
+                records[tid] = [name, *map(int, stats.split()), os.getpriority(os.PRIO_PROCESS,int(tid))]
+            except (FileNotFoundError, ProcessLookupError):
                 pass
     return {"begin":started,"end":time.monotonic_ns(),"threads":records}
 
 
-def collect():
+def collect(study, labels):
     output = Path("results")
     output.mkdir()
-    spec = json.loads(Path("base/tools/linux-pr9-merge33.json").read_text())
-    spec["builds"] = {k:spec["builds"][k] for k in ("W","3")}
+    spec = json.loads(Path(study).read_text())
+    spec["builds"] = {k:spec["builds"][k] for k in dict.fromkeys(("3", *labels))}
     exes = {k:Path("engines")/k/"sanderling" for k in spec["builds"]}
     stage_binaries(spec, exes)
     sent = threading.Event()
@@ -56,7 +56,7 @@ def collect():
             for page in (("pricing","reports") if block % 2 else ("reports","pricing")):
                 html, names, expected = bench_engine.workload(page)
                 server.pages = {"/suite":html}
-                for label in (("W","3") if (block + (page=="reports"))%2 else ("3","W")):
+                for label in (labels if (block + (page=="reports"))%2 else reversed(labels)):
                     sent.clear()
                     marks.clear()
                     app = exes[label].resolve()
@@ -85,4 +85,8 @@ def collect():
 if __name__=="__main__":
     if os.environ.get("RUNNER_ENVIRONMENT")!="github-hosted":
         sys.exit("Use GitHub-hosted Linux.")
-    collect()
+    if len(sys.argv)==1:
+        collect("base/tools/linux-pr9-merge33.json", ("W","3"))
+    else:
+        study, reference, candidate = sys.argv[1:]
+        collect(study, (reference,candidate))
