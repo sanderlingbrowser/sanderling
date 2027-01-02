@@ -11,13 +11,14 @@ from agent_cost import CASES, Handler, ThreadingHTTPServer, cpu, sample
 def trial(binary, base, size, pair):
     names = list(CASES) * 3
     urls = [base + name for name in names]
+    ready = [CASES[name][1][-1] for name in names]
     observed = []
     output = []
     start = time.monotonic()
     initial = cpu()
     for i in range(0, len(urls), size):
         output.extend(read_batch(binary, urls[i:i + size],
-                                 observe=lambda pid: observed.append(sample(pid))))
+                                 ready=ready[i:i + size], observe=lambda pid: observed.append(sample(pid))))
     elapsed = time.monotonic() - start
     used = cpu() - initial
     correct = 0
@@ -41,7 +42,7 @@ def main(binary):
             base = f"http://127.0.0.1:{server.server_port}/"
             passed = True
             for pair in range(6):
-                for size in ((1, 9) if pair % 2 == 0 else (9, 1)):
+                for size in ((1, 3, 9) if pair % 2 == 0 else (9, 3, 1)):
                     passed &= trial(binary, base, size, pair)
             return int(not passed)
         finally:
