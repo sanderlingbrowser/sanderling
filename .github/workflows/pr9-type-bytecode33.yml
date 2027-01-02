@@ -38,6 +38,11 @@ jobs:
           (Path(os.environ["GITHUB_WORKSPACE"]) / "receipt"/"report.js").write_bytes(html.partition(b"<script>")[2].partition(b"</script>")[0])
           PY
           cp Cargo.lock js/Cargo.lock
+          # Standalone J8 has a separate workspace. Cargo prunes the browser lock and
+          # resolves that workspace's existing development targets once for both revisions.
+          cargo metadata --manifest-path js/Cargo.toml --format-version 1 > /dev/null
+          sha256sum js/Cargo.lock > "$dir/js-lock.sha256"
+          git diff --exit-code -- Cargo.toml Cargo.lock
           for rev in 4718ab0cd35b6c95b354b792460b8c771018e6a8 f06edc8ab8829fcba8b28f6bb455a6ae63068ebb; do
             git checkout "$rev" -- js/crates
             for mode in debug regular; do
