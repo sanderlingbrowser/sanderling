@@ -32,6 +32,10 @@ jobs:
           grep -F "$archive" SHA256SUMS.txt | sha256sum --check --strict -
           mkdir release
           tar -xJf "$archive" -C release
+      - name: Install software rendering libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1-mesa-dri libxkbcommon-x11-0
       - name: Measure three local fixtures with the release binary
         run: |
           set -euo pipefail
