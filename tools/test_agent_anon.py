@@ -18,7 +18,8 @@ class AnonymousTests(unittest.TestCase):
                    mapping('[stack]') + mapping(perms='rwxp') + mapping('/lib/libLLVM.so', anon=0))
         totals, top = maps(regions.splitlines())
         self.assertEqual(totals, dict(pss=80, driver_pss=32, file_cow=4,
-                                      libc_heap=12, special=12, executable=12))
+                                      libc_heap=12, special=12, executable=12,
+                                      libc_heap_pss=16, executable_pss=16))
         self.assertEqual(top, [])
 
     def test_reservation_requires_both_size_and_noreserve(self):
@@ -26,5 +27,6 @@ class AnonymousTests(unittest.TestCase):
         regions = (mapping(size=large, flags='rd nr') + mapping(size=large) +
                    mapping(flags='rd nr') + mapping('[anon:arena]'))
         totals, top = maps(regions.splitlines())
-        self.assertEqual(totals, dict(pss=64, large_reservation=12, other_anon=36))
+        self.assertEqual(totals, dict(pss=64, large_reservation=12, other_anon=36,
+                                      large_reservation_pss=16, other_anon_pss=48))
         self.assertEqual(top, [(64, 24), (large, 12)])
