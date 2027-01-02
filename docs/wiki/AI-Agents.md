@@ -39,6 +39,14 @@ Every answer that contains words of a page has to go through `fence()` in [sessi
 
 Text, with a number for each link, button and field. At most 10,000 characters at a time. After a click, only what is *new* on the page comes back, without the menus that it has seen already. There are screenshots for when text isn't enough.
 
+The text is made by [page.js](https://github.com/sanderlingbrowser/sanderling/blob/main/src/agent/page.js), a script that runs in every document, in a world of its own. It works on the same elements as the page, but the page's scripts can't see it or change its functions. Three things in it are worth knowing.
+
+**A number belongs to one element for good.** Numbers aren't counted anew when a page is read again, and the next page goes on where the last one stopped. So an old number never means something else. If its element is gone, the answer says so, and asks the agent to read again. The other way round would be worse than any error: a model that clicks on "7" from two answers ago, and hits whatever is the seventh thing now.
+
+**A name has to be clear.** An agent can also say "Add to cart". Then all frames are searched, for up to 1.5 seconds if the button isn't there yet. An exact name goes before one that only contains the words. Two links with the same target count as one, as pages often link a picture and its title to the same place. If several are left, nothing is clicked. The agent gets a list with numbers and chooses. We don't guess, because a wrong click can buy something.
+
+**A click goes where a person's would.** The script scrolls the element into view and tries several points on it: the middle, and then towards the sides. It takes the first where nothing else lies on top. Only an element without any box is clicked by script. If something covers it, such as a cookie notice, the agent learns what that is, and can deal with it as a person would.
+
 Twelve tools are few on purpose. Each one takes a place in the agent's context all the time, and a model chooses better among twelve than among sixty.
 
 ## Not waiting
@@ -48,6 +56,18 @@ Our first version took 1,503 ms for eight small tasks in a row, a test of our ow
 Nearly all of it was waiting for nothing:
 
 - **When is a page done?** Tools wait until the network is quiet for half a second, or just a fixed time. We have the engine at hand. It knows which requests, timers and layouts the click has started, and says when they are finished. So the answer goes out at that moment. No fixed waits may be added to `session.rs`.
+- **Nothing is waited for without end.** Real pages are never quite done, so each kind of waiting has a budget:
+
+  | What | At most |
+  |---|---|
+  | Everything together | 20 s for opening a page, 6 s after a click |
+  | Scripts, styles, frames | 4 s |
+  | Data that a script has asked for | 2.5 s, as some requests stay open on purpose |
+  | Pictures, when all else is there | 1 s |
+  | A page that only keeps moving | 1.5 s |
+  | A timer of the page | Counts if it is due within 80 ms, or 350 ms after typing, when many pages wait for a pause before they search |
+
+  Without any of these, 12 ms in which nothing changes are enough. The budgets are in [session.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/src/agent/session.rs) and [requests.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/src/agent/requests.rs). When one runs out, the agent gets the page as it is, which is nearly always what it needs.
 - **`steps`** does several things in one call. The agent can name a button by its words: open the shop, search for a kettle, click the first result.
 - **Frames.** Without a display there is no reason to draw at 60 a second. While an agent waits, the next frame comes after 2 ms.
 
