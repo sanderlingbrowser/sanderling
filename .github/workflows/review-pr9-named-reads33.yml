@@ -1,0 +1,36 @@
+name: Look up named-read instruction samples in the verified binaries
+on:
+  push:
+    branches: [bench/pr9-cpu33]
+    paths: [.github/workflows/review-pr9-named-reads33.yml, tools/profile_pr9_named_reads33.py]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            tools
+            metrics
+            tests
+            pages
+      - name: Match the measured profiles to executable instructions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          download() { gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$1/zip" > "$2.zip"; echo "$3  $2.zip" | sha256sum -c -; }
+          download 18448139700 navigation e571fdac6ad9df32990e279d6cafea0e8cfe805edb7ad037aa43a6a41bc5b4a2
+          download 18448795510 original-symbols 8f1bb5f40377299045641182af3ea2d9b355cdb34fe8b2875ee0f2f3f10dfdda
+          download 18445917677 merge 38f0d554809cc22af18550052de3cd2b175cb87c72d15264d6d2799775fc4cc7
+          python3 -B tools/profile_pr9_named_reads33.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pr9-named-read-instructions33
+          path: result/
+          retention-days: 14
