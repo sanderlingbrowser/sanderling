@@ -1,0 +1,34 @@
+name: Inspect key lookups in the optimized JSON parser
+on:
+  push:
+    branches: [bench/pr9-json-codegen33]
+    paths: [.github/workflows/inspect-pr9-json-code33.yml, tools/pr9_json_disassembly33.py]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools
+          persist-credentials: false
+      - name: Match the executable and symbols before inspecting the parser
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18445913271/zip" > package.zip
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18445903411/zip" > symbols.zip
+          echo "b0f64778874a221c069bf788383c7db623ad596a8d1dc1f7ea54e09d9b81aa80  package.zip" | sha256sum -c -
+          echo "458e7c99b6755a4d26c7340ab18390ac8e66aa17c980347a45ed779b19dfd913  symbols.zip" | sha256sum -c -
+          python3 tools/pr9_json_disassembly33.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr9-json-call-sites33
+          path: result/
+          retention-days: 14
