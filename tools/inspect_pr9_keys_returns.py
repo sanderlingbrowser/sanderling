@@ -77,7 +77,12 @@ def file_offset(app, symbols, revision):
     offset = int(address,16) - sec["vma"] + off
     assert off <= offset < off + sec["size"]
     (OUT / "probe.json").write_text(json.dumps(dict(name=name,elf_address=address,file_offset=offset,size=size)))
-    return offset
+    start = int(address,16)
+    asm = subprocess.check_output(["objdump","-d","--no-show-raw-insn",f"--start-address={start}",f"--stop-address={start+int(size,16)}",str(app)],text=True)
+    (OUT/"helper.s").write_text(asm)
+    rets = [int(m[1],16)-start+offset for m in re.finditer(r"^\s*([0-9a-f]+):\s+retq?\s*$",asm,re.M)]
+    assert rets and len(set(rets)) == len(rets), asm
+    return rets
 
 
 def main():
@@ -86,7 +91,7 @@ def main():
     revision = "9701ee582e1f660271a0f2a113e5c8842d79b56c"
     run, artifact = os.environ["FINAL_RUN"], os.environ["FINAL_ARTIFACT"]
     target = stage("candidate",run,artifact,revision)
-    offset = file_offset(target, checked_artifact(run,artifact+"-symbols"),revision)
+    rets = file_offset(target, checked_artifact(run,artifact+"-symbols"),revision)
     perf = os.environ["PERF"]
     with HTTPServer(("127.0.0.1",0), Page) as server:
         threading.Thread(target=server.serve_forever,daemon=True).start()
@@ -100,11 +105,21 @@ def main():
             (OUT/(label+"-parity.log")).write_text(parity.stderr)
             assert parity.returncode == 0 and json.loads(parity.stdout)["title"] == "keys length ok"
         trace = "/sys/kernel/tracing/uprobe_events"
-        def install(line):
-            subprocess.run(["sudo","-n","tee","-a",trace],input=line+"\n",text=True,stdout=subprocess.DEVNULL,check=True)
-        event = "s33keys/count"
-        install(f"r:{event} {target}:0x{offset:x} value=$retval:u64")
+        events=[]
         try:
+            for i, offset in enumerate(rets):
+                # These are ordinary entry uprobes at the final RET instructions. No return trampoline is installed.
+                label=f"s33keys:ret{i}"
+                result=subprocess.run(["sudo","-n",perf,"probe","-x",str(target),"--add",f"{label}=0x{offset:x} value=%ax:x64"],text=True,capture_output=True)
+                print(result.stdout,result.stderr,flush=True)
+                if result.returncode:
+                    subprocess.run(["sudo","-n","tail","-12","/sys/kernel/tracing/error_log"],check=False)
+                    raise RuntimeError("could not register the helper return instruction")
+                registered=subprocess.check_output(["sudo","-n","cat",trace],text=True)
+                line, = [l for l in registered.splitlines() if label.replace(":","/")+" " in l]
+                assert int(line.split()[1].rsplit(":",1)[1],16)==offset and "value=" in line,line
+                print(line,flush=True)
+                events.append(label)
             env = [f"{k}={os.environ[k]}" for k in ("PATH","HOME","USER","LOGNAME","DISPLAY","XAUTHORITY","LANG","XDG_RUNTIME_DIR","DBUS_SESSION_BUS_ADDRESS") if k in os.environ]
             base_cmd = ["setpriv",f"--reuid={os.getuid()}",f"--regid={os.getgid()}","--init-groups","env","-i",*env,str(target),"--measure",url]
             report,_,expected = workload("reports")
@@ -116,7 +131,7 @@ def main():
                 for name, html in (("blank",blank),("known",warm),("reports",report)):
                     server.pages={"/suite":html}
                     path=f"{name}-{block}.data"
-                    cmd=["sudo","-n",perf,"record","-c","1","-e",event.replace("/",":"),"-o",path,"--",*base_cmd]
+                    cmd=["sudo","-n",perf,"record","-c","1","-m","1024","-e",",".join(events),"-o",path,"--",*base_cmd]
                     proc=subprocess.run(cmd,text=True,capture_output=True,timeout=120)
                     (OUT/f"{name}-{block}.log").write_text(proc.stderr)
                     assert proc.returncode==0,(name,proc.stderr[-800:])
@@ -125,7 +140,7 @@ def main():
                     raw=subprocess.check_output(["sudo","-n",perf,"script","-i",path,"--show-lost-events","-F","event,trace"],text=True)
                     assert "PERF_RECORD_LOST" not in raw and " LOST " not in raw, "lost tracepoint records"
                     vals=[int(v,0) for v in re.findall(r"\bvalue=(0x[0-9a-fA-F]+|[0-9]+)",raw)]
-                    assert len(vals)==sum("s33keys:count" in l for l in raw.splitlines()),raw[:500]
+                    assert len(vals)==sum(any(ev in l for ev in events) for l in raw.splitlines()),raw[:500]
                     sizes=Counter(); missed=0
                     for value in vals:
                         if value==UNINIT: missed+=1
@@ -139,7 +154,8 @@ def main():
                     Path(path).unlink()
             assert all(r["hits"].get(3,0)>0 for r in observations if r["page"]=="known"), "no positive control hits"
         finally:
-            install("-:"+event)
+            for event in reversed(events):
+                subprocess.run(["sudo","-n",perf,"probe","--del",event],check=True)
         server.shutdown()
 
 
