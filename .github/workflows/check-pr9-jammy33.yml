@@ -69,14 +69,32 @@ jobs:
           python3 packaging/linux/package.py "$VERSION" 2>&1 | tee results/packaging.log
           (cd target/package/linux && sha256sum -c SHA256SUMS-linux.txt)
           cp target/package/linux/SHA256SUMS-linux.txt results/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pr9-ubuntu2204-x64-release-tar
+          path: target/package/linux/*-linux-x64.tar.xz
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
+      - name: Verify installed resources and start the packaged browser
+        run: |
+          set -euo pipefail
           mkdir package
           tar -xJf "target/package/linux/sanderling-$VERSION-linux-x64.tar.xz" --strip-components=1 -C package
           cmp package/lists/easylist.txt lists/easylist.txt
           cmp package/lists/easyprivacy.txt lists/easyprivacy.txt
           (cd package && sha256sum sanderling lists/*.txt lists/compiled-v1.bin) > results/installed.sha256
           package/sanderling --version | tee results/installed-version.txt | grep -F Sanderling
-          xvfb-run -a package/sanderling --measure "file://$PWD/pages/article.html" > results/installed-article.json
-          jq -e '.title == "article ready"' results/installed-article.json
+          xvfb-run -a package/sanderling --measure "file://$PWD/pages/article.html" > results/installed-article.log
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          path = Path('results/installed-article.log')
+          rows = [json.loads(line) for line in path.read_text().splitlines() if line.lstrip().startswith('{')]
+          assert len(rows) == 1 and rows[0]['title'] == 'article ready'
+          assert rows[0]['url'] == (Path.cwd()/'pages/article.html').as_uri()
+          Path('results/installed-article.json').write_text(json.dumps(rows[0], indent=2))
+          PY
       - name: Trace the installed reader and compare complete frames in eleven real states
         env:
           CHECK_ELF_SEAL: '1'
