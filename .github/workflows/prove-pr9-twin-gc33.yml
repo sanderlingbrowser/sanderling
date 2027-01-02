@@ -1,7 +1,7 @@
 name: Verify captured callback lifetime and generated-code layout
 on:
   push:
-    branches: [bench/pr9-keys-sites33]
+    branches: [bench/pr9-twin-execution33]
     paths: [.github/workflows/prove-pr9-twin-gc33.yml, tools/probe_pr9_twin_gc.rs]
 permissions:
   contents: read
@@ -27,12 +27,22 @@ jobs:
           cp product/Cargo.lock product/js/Cargo.lock
           mkdir -p product/js/crates/j8cranelift/tests
           cp tools/probe_pr9_twin_gc.rs product/js/crates/j8cranelift/tests/twin_gc.rs
-          printf '\n[dev-dependencies]\nj8builtins.workspace = true\nj8platform.workspace = true\n' >>product/js/crates/j8cranelift/Cargo.toml
+          printf '\n[dev-dependencies]\nj8builtins.workspace = true\nj8platform.workspace = true\nj8compiler.workspace = true\n' >>product/js/crates/j8cranelift/Cargo.toml
           cat >>product/js/crates/j8executor/src/machine.rs <<'RS'
           #[test]
           fn pr9_layout() {
               println!("SITE ctx={} sites={} stride={} pc={} merged={} code={} ics={} strings={} data={}", MachineCtx::PREPARED, CallLayout::SITES, Site::SIZE,
                 core::mem::offset_of!(Site,pc),core::mem::offset_of!(Site,merged),Site::CODE,Site::ICS,Site::STRINGS,Site::DATA);
+          }
+          impl Machine {
+              pub fn pr9_version(&self)->(bool,usize) { (self.local,self.sites.len()) }
+          }
+          impl Executor<'_> {
+              pub fn pr9_every_versions(&self,a:&j8framework::Scope<'_, '_>)->Vec<(bool,usize)> {
+                  let twins=(*a.context.twins.get()).expect("no native twins");
+                  let callee=twins.elements().get(4).unwrap().as_object().unwrap().closure().unwrap();
+                  self.code(&callee).prepared().heat.all.borrow().iter().filter_map(|owner|owner.get()?.as_ref().map(Machine::pr9_version)).collect()
+              }
           }
           RS
           export CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
@@ -44,6 +54,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: pr9-twin-gc-proof33
+          name: pr9-twin-generic-and-local33
           path: receipt
           retention-days: 14
