@@ -40,7 +40,7 @@ jobs:
           spec = json.loads((Path("harness/tools") / (name + ".json")).read_text())
           builds = spec["builds"]
           count = len(builds) + 1
-          assert 3 <= count <= 6 and "W" in builds
+          assert 3 <= count <= (7 if spec.get("pages_only") else 6) and "W" in builds
           cycles = spec.get("cycles", 1)
           assert cycles in (1, 2)
           blocks = [] if spec.get("pages_only") else [f"speed-{i}" for i in range(count * cycles)]
