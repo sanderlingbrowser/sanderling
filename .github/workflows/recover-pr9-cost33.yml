@@ -1,0 +1,18 @@
+name: Verify the original cost binary on a fresh VM
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/recover-pr9-cost33.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  test:
+    uses: ./.github/workflows/check-archived-preview28.yml
+    with:
+      revision: 4826689ef2ad1128538e965518b45b15c0b1fc34
+      archive_id: '18447829441'
+      archive_sha256: 7ea0ed3893aa00941171d1ef1722e4d83cd83e5334aea8e83e8ba48ea083d2ae
+      binary_sha256: 987507a391565da00bdc543c37bef41b41b4a0229aecf2358f1a661adb17dec9
+      artifact: linux-pr9-cost33-recovered
+      linux_profile: 3dc26160db332153f8a411c10d9668c2c80dbeb7a59b93bbbd2e4069ba0f89e1
