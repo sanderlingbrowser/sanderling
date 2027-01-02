@@ -52,6 +52,20 @@ if ! timeout 45 flatpak remote-add --user --if-not-exists flathub https://dl.fla
     exit 0
 fi
 # The site script builds a temporary signed local repo. Nothing is published.
+# The normal host command emits only error codes. Save the composer's detailed
+# hints for any host packaging failure while keeping the release manifest intact.
+mkdir -p "$work/results/appstream-hints" "$RUNNER_TEMP/appstream-diagnostics"
+cat > "$RUNNER_TEMP/appstream-diagnostics/appstreamcli" <<'CLI'
+#!/bin/bash
+if [[ "$1" == compose ]]; then
+    shift
+    exec /usr/bin/appstreamcli compose --hints-dir="$APPSTREAM_PROOF_HINTS" "$@"
+fi
+exec /usr/bin/appstreamcli "$@"
+CLI
+chmod +x "$RUNNER_TEMP/appstream-diagnostics/appstreamcli"
+export APPSTREAM_PROOF_HINTS="$work/results/appstream-hints"
+export PATH="$RUNNER_TEMP/appstream-diagnostics:$PATH"
 if ! "$manifest/site.sh" "$work/flatpak-manifest" http://127.0.0.1/unpublished "$work/check-site" > results/full-flatpak.log 2>&1; then
     tail -35 results/full-flatpak.log
     exit 1
