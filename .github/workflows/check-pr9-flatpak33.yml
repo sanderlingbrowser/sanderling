@@ -1,0 +1,56 @@
+name: Check the deployed x64 Flatpak and signed release manifest
+on:
+  push:
+    branches: [bench/pr9-package-proof33]
+    paths: [.github/workflows/check-pr9-flatpak33.yml, tools/check_pr9_flatpak33.sh]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  flatpak:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: tools
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 04a64089864d85d966aae7f9469cf58de1c894b8
+          path: base
+          sparse-checkout: packaging/catalogs/flatpak
+          persist-credentials: false
+      - name: Prepare an exact Flatpak module from the shipped tar and sealed program
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir -p results input extracted/tar
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder ostree dbus-x11 gnupg
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18452189888/zip" > input.zip
+          echo '4423ea386c7845330d6fe3f77f7704c76b5a920f1cfaa829f99bcc6d2cc5ddc8  input.zip' | sha256sum -c -
+          unzip -q input.zip -d input
+          (cd input && sha256sum -c filter-image.sha256 && sha256sum -c builds.sha256)
+          stock=sanderling-0.1.0-preview.33-linux-x64
+          curl -fsSL --retry 3 "https://github.com/$GITHUB_REPOSITORY/releases/download/v0.1.0-preview.33/$stock.tar.xz" -o stock.tar.xz
+          echo '52c6e0e3d5a2fd4d1a1a4ea3019d588ba6e9ebccd514b5545a5f44babd52368f  stock.tar.xz' | sha256sum -c -
+          tar -xJf stock.tar.xz --strip-components=1 -C extracted/tar
+          cp input/sanderling extracted/tar/sanderling
+          chmod +x extracted/tar/sanderling
+          cp input/lists/compiled-v1.bin extracted/tar/lists/
+          (cd extracted/tar && sha256sum -c ../../input/filter-image.sha256)
+          tar --transform="s|^[.]|$stock|" -C extracted/tar -c . | xz -1 -T2 > source.tar.xz
+          echo "$PWD/source.tar.xz" > results/flatpak-source-path
+      - name: Export the exact binary, execute the production seal check and run the release manifest
+        run: dbus-run-session -- bash harness/tools/check_pr9_flatpak33.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr9-flatpak-export-proof33
+          path: results/
+          retention-days: 14
+          if-no-files-found: error

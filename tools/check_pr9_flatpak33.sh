@@ -17,7 +17,7 @@ command=sanderling
 EOF
 flatpak build-finish flatpak-partial
 flatpak build-export --arch=x86_64 partial-repo flatpak-partial preview
-ostree --repo=partial-repo checkout "app/$app/x86_64/preview" partial-checkout
+ostree --repo=partial-repo checkout --user-mode "app/$app/x86_64/preview" partial-checkout
 verify() {
   folder="$1"
   echo "44f7b9f54f038fdd0998c0cccb664a4c1ac49f3bb114f5e5938d813193539cf6  $folder/sanderling" | sha256sum -c -
@@ -56,6 +56,6 @@ if ! "$manifest/site.sh" "$work/flatpak-manifest" http://127.0.0.1/unpublished "
     tail -35 results/full-flatpak.log
     exit 1
 fi
-ostree --repo=check-site/repo checkout "app/$app/x86_64/preview" flatpak-final
+ostree --repo=check-site/repo checkout --user-mode "app/$app/x86_64/preview" flatpak-final
 verify flatpak-final/files/lib/sanderling
 echo 'PASS: native x64 module from release manifest, source archive, postprocessing, signed local OSTree repo, installed executable and sidecar' > results/flatpak-builder.txt
