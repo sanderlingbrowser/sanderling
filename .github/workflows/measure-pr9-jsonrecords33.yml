@@ -1,0 +1,13 @@
+name: Measure guarded JSON records on original pricing and report pages
+on:
+  push:
+    branches: [bench/pr9-measure33]
+    paths: [.github/workflows/measure-pr9-jsonrecords33.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    uses: ./.github/workflows/compare-release-variants.yml
+    with:
+      study: linux-pr9-jsonrecords33
