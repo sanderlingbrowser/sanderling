@@ -1,6 +1,7 @@
+import base64
 import unittest
 
-from agent_anon import maps
+from agent_anon import digest, maps
 
 
 def mapping(name='', size=64, flags='rd wr', perms='rw-p', anon=12):
@@ -30,3 +31,12 @@ class AnonymousTests(unittest.TestCase):
         self.assertEqual(totals, dict(pss=64, large_reservation=12, other_anon=36,
                                       large_reservation_pss=16, other_anon_pss=48))
         self.assertEqual(top, [(64, 24), (large, 12)])
+
+    def test_capture_checks(self):
+        def image(value):
+            return [{'type': 'image', 'data': base64.b64encode(value).decode()}]
+        with self.assertRaises(RuntimeError):
+            digest([{'type': 'text'}])
+        with self.assertRaises(RuntimeError):
+            digest(image(b'short'))
+        self.assertNotEqual(digest(image(b'a' * 800)), digest(image(b'b' * 800)))
