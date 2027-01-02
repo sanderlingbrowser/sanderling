@@ -1,0 +1,50 @@
+name: Compare the original measured PR and merge script leaves after native verification
+on:
+  push:
+    branches: [bench/pr9-cpu33]
+    paths:
+      - .github/workflows/review-pr9-native-leaves33.yml
+      - tools/review_pr9_native_leaves33.py
+permissions:
+  actions: read
+  contents: read
+jobs:
+  review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            tools
+            metrics
+            tests
+            pages
+          persist-credentials: false
+      - name: Obtain and verify original measurements, the measured W executable, and recovered symbols
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          for i in {1..140}; do
+            gh api repos/$GITHUB_REPOSITORY/actions/runs/53253011383/artifacts > listing.json
+            if jq -e '.artifacts[] | select(.name=="pr9-measured-symbol-recovery33" and .expired==false)' listing.json > symbols.json; then break; fi
+            state=$(gh api repos/$GITHUB_REPOSITORY/actions/runs/53253011383 -q '.conclusion')
+            case "$state" in ""|"success") sleep 30;; *) echo "$state"; exit 1;; esac
+          done
+          download() { gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$1/zip" > "$2.zip"; echo "$3  $2.zip" | sha256sum -c -; }
+          download "$(jq -er '.id' symbols.json)" symbols "$(jq -r '.digest | sub("^sha256:";"")' symbols.json)"
+          download 18446473266 navigation 4cc883020237cae7f8b322bfd9fe16d99053e7ae140f5515e81715cbcb4ec3b1
+          download 18335664395 measured e8c4ce38f0d39589ce26fbd1f767edd5ed7ca4188f89bf8b952f60ddf1af18ad
+      - name: Attribute the six matched pricing and report pairs
+        run: |
+          set -euo pipefail
+          python3 -B tools/review_pr9_native_leaves33.py navigation.zip symbols.zip result measured.zip
+          cp symbols.json result/symbols-artifact.json
+          cat result/attribution.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pr9-native-script-comparison33
+          path: result/
+          retention-days: 14
