@@ -59,7 +59,7 @@ function fillSite(row, site) {
 const ACTIONS = [
   ["show", "Go to", ""],
   ["sleep", "Sleep", "sleeps now."],
-  ["close", "Close", "is closed."],
+  ["close", "Close", ""],
 ];
 
 function newTab() {
@@ -98,11 +98,20 @@ async function act(action, place, name, done, button) {
   write(byId("done"), "");
   try {
     await ask({ [action]: place });
-    write(byId("done"), done && `“${name}” ${done}`);
+    write(byId("done"), done && `“\u2068${name}\u2069” ${done}`);
   } catch (error) {
-    write(byId("done"), `“${name}”: ${error.message}`);
+    write(byId("done"), `“\u2068${name}\u2069”: ${error.message}`);
   }
   await look().catch(() => {});
+  if (action !== "close" || byId("done").textContent) return;
+  const isThere = () => [...byId("sites").rows].some((row) => row.dataset.key === JSON.stringify(place));
+  // The browser asks the page first, for a second at most.
+  for (let time = 0; time < 5 && isThere(); time++) {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await look().catch(() => {});
+  }
+  if (byId("done").textContent) return;
+  write(byId("done"), isThere() ? `“\u2068${name}\u2069” may have something that is not saved. Its window asks.` : `“\u2068${name}\u2069” is closed.`);
 }
 
 /** The names of the sites, as they are on the page. */

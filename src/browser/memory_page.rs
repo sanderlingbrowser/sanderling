@@ -77,7 +77,7 @@ impl Browser {
 
 impl App {
     pub(super) fn answer_memory(
-        &self,
+        &mut self,
         event_loop: &ActiveEventLoop,
         shared: &Shared,
         question: Question,
@@ -90,8 +90,11 @@ impl App {
             return self.list_memory(shared, question);
         };
         // It can have closed since the page has listed it.
-        let window = self.windows.iter().find(|window| window.id == id);
-        let found = window.and_then(|window| Some((window, window.tabs.index_of(tab)?)));
+        let window = self.windows.iter_mut().find(|window| window.id == id);
+        let found = window.and_then(|window| {
+            let index = window.tabs.index_of(tab)?;
+            Some((window, index))
+        });
         let Some((window, index)) = found else {
             return question.answer(json!({ "error": "This tab is no longer there." }));
         };
@@ -111,7 +114,8 @@ impl App {
                     });
                 });
             }
-            Wish::Close(_) => window.tabs.close(index),
+            // Asks first if something in it is not saved.
+            Wish::Close(_) => window.close_tabs([index]),
         }
         question.answer(json!({}));
     }
