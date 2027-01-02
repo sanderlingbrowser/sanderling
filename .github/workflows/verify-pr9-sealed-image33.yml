@@ -34,11 +34,14 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/53266165791/artifacts" |
             jq -e '[.artifacts[] | select(.name=="linux-pr9-sealed33" and .expired==false)] | select(length==1) | .[0] | {id,name,digest,workflow_run}' > results/archive.json
           id=$(jq -er .id results/archive.json)
+          test "$id" = 18452189888
+          test "$(jq -er .digest results/archive.json)" = sha256:4423ea386c7845330d6fe3f77f7704c76b5a920f1cfaa829f99bcc6d2cc5ddc8
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > package.zip
           echo "$(jq -er '.digest | sub("^sha256:";"")' results/archive.json)  package.zip" | sha256sum -c -
           unzip -qo package.zip -d package
           test "$(cat package/revision.txt)" = "$(git -C base rev-parse HEAD)"
           (cd package && sha256sum -c builds.sha256 && sha256sum -c filter-image.sha256)
+          echo '44f7b9f54f038fdd0998c0cccb664a4c1ac49f3bb114f5e5938d813193539cf6  package/sanderling' | sha256sum -c -
           (cd base && sha256sum -c ../package/inputs.sha256)
           cmp package/lists/easylist.txt base/lists/easylist.txt
           cmp package/lists/easyprivacy.txt base/lists/easyprivacy.txt
